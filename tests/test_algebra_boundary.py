@@ -457,3 +457,156 @@ def test_memory_plan_decodes_executable_cost_analysis_and_empty_reports():
 
     with pytest.raises(RuntimeError, match="boom"):
         rime.memory_plan(_BrokenExec())
+
+
+def test_memory_plan_from_records_validates_and_matches_schema():
+    """`MemoryPlan.from_records` builds validated compiler-owned plans from the same mapping
+    schema `rime.plan` renders as JSON, and rejects invalid keys, types, and references."""
+    empty = rime.MemoryPlan.from_records({})
+    assert empty.format == rime.MEMORY_PLAN_FORMAT
+    assert empty.temporary_bytes == 0
+    assert empty.steps == () and empty.tensors == () and empty.loops == ()
+
+    records = {
+        "format": rime.MEMORY_PLAN_FORMAT,
+        "temporary_bytes": 4096,
+        "steps": [
+            {"kind": "loop_start", "reads": [0], "writes": [], "fills": [], "name": None, "write_names": []},
+            {"kind": "kernel", "reads": [0], "writes": [1], "data_reads": [0], "fills": [], "name": "jit(step)/remat/dot", "write_names": ["jit(step)/remat/dot"]},
+            {"kind": "transfer", "reads": [1], "writes": [2], "data_reads": [1], "fills": [], "name": None, "write_names": [None]},
+            {"kind": "loop_end", "reads": [], "writes": [2], "fills": [], "name": None, "write_names": [None]},
+        ],
+        "tensors": [
+            {
+                "bytes": 1024,
+                "shape": [16, 16],
+                "dtype": "f32",
+                "kind": "parameter",
+                "number": 0,
+                "first": 0,
+                "last": 1,
+                "storage": 0,
+                "memory_space": "device",
+                "in_workspace": False,
+                "name": "x",
+                "source": "train.py:12",
+                "names": ["input"],
+                "lifetimes": [],
+            },
+            {
+                "bytes": 2048,
+                "shape": [16, 32],
+                "dtype": "bf16",
+                "kind": "temporary",
+                "number": None,
+                "first": 1,
+                "last": 2,
+                "storage": 1,
+                "memory_space": "device",
+                "in_workspace": True,
+                "name": "remat/act",
+                "source": "model.py:88",
+                "names": ["act"],
+                "lifetimes": [
+                    {
+                        "storage": 1,
+                        "first": 1,
+                        "last": 2,
+                        "complete": False,
+                        "name": "remat/act",
+                        "source": "model.py:88",
+                        "names": ["act"],
+                    }
+                ],
+            },
+            {
+                "bytes": 4096,
+                "shape": [2, 16, 32],
+                "dtype": "bf16",
+                "kind": "output",
+                "number": 0,
+                "first": 0,
+                "last": 3,
+                "storage": 2,
+                "memory_space": "pinned_host",
+                "in_workspace": False,
+                "name": "stack",
+                "source": None,
+                "names": ["saved"],
+                "lifetimes": [],
+            },
+        ],
+        "loops": [
+            {
+                "start": 0,
+                "end": 3,
+                "stacked": [2],
+                "stack_lifetimes": [
+                    {
+                        "storage": 2,
+                        "first": 0,
+                        "last": 3,
+                        "complete": True,
+                        "name": "stack",
+                        "source": "scan.py:5",
+                        "names": ["saved"],
+                    }
+                ],
+            }
+        ],
+    }
+    plan = rime.MemoryPlan.from_records(records)
+    assert isinstance(plan, rime.MemoryPlan)
+    assert plan.format == rime.MEMORY_PLAN_FORMAT
+    assert plan.temporary_bytes == 4096
+    assert len(plan.steps) == 4
+    assert plan.steps[0].reads == (0,) and plan.steps[0].data_reads == ()
+    assert plan.steps[3].data_reads == ()
+    assert plan.steps[1].kind == "kernel"
+    assert plan.steps[1].name == "jit(step)/remat/dot"
+    assert plan.steps[1].write_names == ("jit(step)/remat/dot",)
+    assert plan.tensors[1].in_workspace is True
+    assert plan.tensors[1].lifetimes[0].source == "model.py:88"
+    assert plan.tensors[1].lifetimes[0].names == ("act",)
+    assert plan.tensors[2].memory_space == "pinned_host"
+    assert plan.loops[0].stacked == (2,)
+    assert plan.loops[0].stack_lifetimes[0].complete is True
+    assert plan.loops[0].stack_lifetimes[0].source == "scan.py:5"
+
+    # Empty filename source `":42"` (emitted from MLIR `loc("":42:1)`) round-trips intact.
+    empty_file = rime.MemoryPlan.from_records(
+        {"tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary", "source": ":42"}]}
+    )
+    assert empty_file.tensors[0].source == ":42"
+
+    # Negative validation checks: bad format, unknown key, bool-as-int, str-as-seq, bad refs, bad loop endpoints.
+    for bad in [
+        {"format": rime.MEMORY_PLAN_FORMAT + 1},
+        {"unexpected": 1},
+        {"tensors": [{"bytes": True, "dtype": "f32", "kind": "temporary"}]},
+        {"tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary", "names": "abc"}]},
+        {"tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary", "first": 0}]},
+        {"tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary", "source": "no_line"}]},
+        {"tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary", "storage": 9}]},
+        {"steps": [{"kind": "kernel", "reads": [0]}]},
+        {"steps": [{"kind": "kernel", "writes": [], "name": "orphan"}]},
+        {"steps": [{"kind": "kernel", "writes": [0], "name": "a", "write_names": ["b"]}], "tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary"}]},
+        {"steps": [{"kind": "kernel"}, {"kind": "kernel"}], "loops": [{"start": 0, "end": 1}]},
+    ]:
+        with pytest.raises(ValueError):
+            rime.MemoryPlan.from_records(bad)
+
+    from collections.abc import Mapping
+
+    class _ExplodingRecords(Mapping):
+        def __iter__(self):
+            return iter(["format"])
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _key):
+            raise RuntimeError("mapping failed")
+
+    with pytest.raises(RuntimeError, match="mapping failed"):
+        rime.MemoryPlan.from_records(_ExplodingRecords())
