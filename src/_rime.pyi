@@ -670,6 +670,18 @@ class LaunchFeatureDict(TypedDict):
     live_regs: NotRequired[float]
     shared_bytes_cta: NotRequired[int]
 
+class QuoteEmittedDict(TypedDict):
+    total: float
+    calibrated: float | None
+    launch_inputs: list[LaunchFeatureDict]
+    per_kernel: list[tuple[str, float]]
+    by_kernel: dict[str, float]
+
+class FusedPriceDict(TypedDict):
+    work: Work
+    seconds: float
+    extra: float
+
 _ResidualObservation = (
     tuple[str, str, float, float]
     | tuple[str, str, float, float, Sequence[float] | None]
@@ -1162,6 +1174,8 @@ class PlannedLoop:
     def stack_lifetimes(self) -> tuple[TensorLifetime, ...]: ...
 
 class MemoryPlan:
+    @classmethod
+    def from_records(cls, records: Mapping[str, Any]) -> MemoryPlan: ...
     @property
     def format(self) -> int: ...
     @property
@@ -1282,7 +1296,7 @@ def facts_quote_emitted(
     *,
     family: str | None = None,
     profile: NodeSiliconProfile | None = None,
-) -> dict[str, object]: ...
+) -> QuoteEmittedDict: ...
 def facts_rank_key(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
@@ -1771,7 +1785,7 @@ def facts_price_fused_equations(
     *,
     min_kernels: float = 1.0,
     forms_kind: str | None = None,
-) -> dict[str, object]: ...
+) -> FusedPriceDict: ...
 def algebra_dtype_limits(dtype_name: str) -> tuple[int, int] | None: ...
 def algebra_reduction_fact(
     prim_name: str,
