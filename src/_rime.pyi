@@ -1569,13 +1569,6 @@ class RimeNativeSession:
         exc_tb: object = None,
     ) -> None: ...
 
-class RuntimeCompiledRulesetDict(TypedDict):
-    compiled: RimeCompiledRuleset
-    head_patterns: dict[str, list[list[tuple[str, int]]]]
-    root_primitives: list[str]
-    max_lhs_depth: int
-    headless_rule_indices: list[int]
-
 class SmtObligationDict(TypedDict):
     ruleset: str
     family: str
@@ -1625,9 +1618,6 @@ class TracedRegionPriceDict(TypedDict):
     cost: list[CostLevelDict]
     work: Work
 
-def algebra_compile_runtime_ruleset(
-    egglog_id: str, rules_ast: Sequence[Mapping[str, object]]
-) -> RuntimeCompiledRulesetDict: ...
 def algebra_rulesets_ast() -> list[RulesetAstDict]: ...
 def algebra_facts_ruleset_ast() -> RulesetAstDict: ...
 def algebra_scan_rulesets_ast(
@@ -1644,7 +1634,6 @@ def algebra_scan_rulesets_ast(
     values: int = 64,
     readout_stride: int = 1,
 ) -> dict[str, object]: ...
-def algebra_root_patterns(admitted: Sequence[str]) -> dict[str, list[list[tuple[str, int]]]]: ...
 def algebra_smt_obligations(exact_only: bool = False) -> list[SmtObligationDict]: ...
 def algebra_smt_audit() -> SmtAuditDict: ...
 def algebra_smt_audit_runtime(

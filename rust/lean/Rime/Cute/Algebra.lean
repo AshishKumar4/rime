@@ -90,9 +90,6 @@ private theorem complementExtent_take_succ (ms : List layout.Mode) {i : ℕ} (hi
       else complementExtent (ms.take i) := by
   rw [List.take_succ_eq_append_getElem hi, complementExtent_append, getElem!_pos ms i hi]
 
-private theorem u64_val_le_max (x : U64) : x.val ≤ U64.max := by
-  scalar_tac
-
 /-- Every positive-stride mode before index `k` in `act` divides cleanly into the running
 `complementExtent` and fits its product `stride * shape` in `u64`. -/
 def ComplementPrefixOk (act : List layout.Mode) (k : ℕ) : Prop :=

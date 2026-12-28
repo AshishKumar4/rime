@@ -3,16 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList};
 
-use rime_algebra::ast::{
-    Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec, compile_runtime_ruleset,
-};
-use rime_algebra::egraph::compile::compile_runtime_native_ruleset;
+use rime_algebra::ast::{Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec};
 use rime_algebra::engine::{AlgebraError, SaturationReport};
 use rime_algebra::extract::ExactCost;
 use rime_algebra::lag::{self, LagGraph, LagLiteralInfo, LagNode};
@@ -29,7 +25,6 @@ use rime_canon::framing::from_hex;
 use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
 
 use crate::facts_py::{PyWork, extract_target};
-use crate::native_algebra_py::PyCompiledRuleset;
 use crate::errors::val_err;
 
 pyo3::create_exception!(_rime, GreedyDearerError, PyValueError);
@@ -407,44 +402,6 @@ fn py_to_rule(obj: &Bound<'_, PyAny>) -> PyResult<(RuleSpec, BTreeMap<String, So
 }
 
 #[pyfunction]
-fn algebra_compile_runtime_ruleset<'py>(
-    py: Python<'py>,
-    egglog_id: &str,
-    rules_ast: &Bound<'_, PyList>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let mut parsed_with_sorts = Vec::with_capacity(rules_ast.len());
-    let mut parsed = Vec::with_capacity(rules_ast.len());
-    for item in rules_ast.iter() {
-        let (spec, declared_sorts) = py_to_rule(&item)?;
-        parsed.push(spec.clone());
-        parsed_with_sorts.push((spec, declared_sorts));
-    }
-    // Statically type-check and compile every runtime rule against the closed schema BEFORE
-    // installation (unknown symbols, arities, declared variable sorts, bound vars, action sorts).
-    let native_ruleset = compile_runtime_native_ruleset(egglog_id, &parsed_with_sorts)
-        .map_err(|(idx, err)| {
-            val_err(format!("invalid runtime rule {idx} in {egglog_id:?}: {err}"))
-        })?;
-    let compiled = compile_runtime_ruleset(&parsed);
-    let out = PyDict::new(py);
-    out.set_item(
-        "compiled",
-        PyCompiledRuleset {
-            inner: Arc::new(native_ruleset),
-        },
-    )?;
-    let hp = PyDict::new(py);
-    for (root, pats) in compiled.head_patterns {
-        hp.set_item(root, pats)?;
-    }
-    out.set_item("head_patterns", hp)?;
-    out.set_item("root_primitives", compiled.root_primitives)?;
-    out.set_item("max_lhs_depth", compiled.max_lhs_depth)?;
-    out.set_item("headless_rule_indices", compiled.headless_rule_indices)?;
-    Ok(out)
-}
-
-#[pyfunction]
 fn algebra_rulesets_ast<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
     let mut all = rules::sourced_rulesets();
     let (carrying, carried) = rules::carry_rulesets();
@@ -513,42 +470,6 @@ fn algebra_scan_rulesets_ast<'py>(
     d.set_item("chunk_identities", ruleset_to_py(py, &chunk_id)?)?;
     d.set_item("chunk_shapes", ruleset_to_py(py, &chunk_shapes)?)?;
     Ok(d)
-}
-
-#[pyfunction]
-fn algebra_root_patterns<'py>(
-    py: Python<'py>,
-    admitted: Vec<String>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let mut all_sets = rules::sourced_rulesets();
-    let (carrying, carried) = rules::carry_rulesets();
-    all_sets.push(carrying);
-    all_sets.push(carried);
-    let mut sets = Vec::with_capacity(admitted.len());
-    for name in &admitted {
-        let found = all_sets
-            .iter()
-            .find(|r| r.name == name.as_str() || r.egglog_id == name.as_str())
-            .ok_or_else(|| val_err(format!("unknown ruleset {name:?}")))?;
-        sets.push(found);
-    }
-    let mut merged: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>> = BTreeMap::new();
-    for rs in &sets {
-        for (root, pats) in rs.head_patterns() {
-            let entry = merged.entry(root).or_default();
-            for pat in pats {
-                if !entry.contains(&pat) {
-                    entry.push(pat);
-                }
-            }
-        }
-    }
-    let out = PyDict::new(py);
-    for (root, mut pats) in merged {
-        pats.sort();
-        out.set_item(root, pats)?;
-    }
-    Ok(out)
 }
 
 fn audit_report_to_py<'py>(
@@ -1300,11 +1221,9 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<GreedyDearerError>(),
     )?;
     m.add("StoreTornError", m.py().get_type::<StoreTornError>())?;
-    m.add_function(wrap_pyfunction!(algebra_compile_runtime_ruleset, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_rulesets_ast, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_facts_ruleset_ast, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_scan_rulesets_ast, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_root_patterns, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_smt_obligations, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_smt_audit, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_smt_audit_runtime, m)?)?;
