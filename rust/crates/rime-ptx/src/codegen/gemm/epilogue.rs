@@ -1090,6 +1090,85 @@ pub fn hopper_mcast_b_peer_sliced(
 /// can run A's K-atom TMA loop immediately afterward. A gated pair's values are read from `up_map` at
 /// `up_cols` columns past the gates' (the same B's `ldo`, or none of the values' own map where B lies in
 /// two parts).
+/// Geometry of N-minor (`b_kn`) B TMA swizzle atoms shared by `emit_tma_kn_b_atoms` and
+/// interleaved A/B emission in `persistent::emit_tma_2d_atoms_stage4`.
+pub(crate) struct KnTmaBAtoms {
+    pub(crate) b_seg_atoms: u32,
+    pub(crate) b_atom_elems: u32,
+    pub(crate) b_atom_smem_bytes: u32,
+    pub(crate) segments: u32,
+}
+
+impl KnTmaBAtoms {
+    pub(crate) fn new(dtype: MmaDType, b_swz: SwizzleMode, tile_k: u32, rows_b: u32, is_gated: bool) -> Self {
+        let elem_bytes = match dtype {
+            MmaDType::Tf32 => 4u32,
+            MmaDType::Bf16 | MmaDType::F16 => 2u32,
+            _ => 1u32,
+        };
+        let seg_n = if is_gated { rows_b / 2 } else { rows_b };
+        let b_atom_bytes = tma_atom_bytes(dtype, b_swz, seg_n);
+        let b_seg_atoms = (seg_n * elem_bytes).checked_div(b_atom_bytes).unwrap_or(1).max(1);
+        let b_atom_elems = b_atom_bytes / elem_bytes;
+        let b_atom_smem_bytes = tile_k * b_atom_bytes;
+        let segments = if is_gated { 2u32 } else { 1u32 };
+        Self { b_seg_atoms, b_atom_elems, b_atom_smem_bytes, segments }
+    }
+
+    pub(crate) fn total_atoms(&self) -> u32 {
+        self.segments * self.b_seg_atoms
+    }
+
+    /// Emits the `idx`-th N-minor B TMA atom (`0..self.total_atoms()`), advancing `%r_bcol_u`
+    /// along each segment so callers can interleave A and B TMA atoms cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_one(
+        &self,
+        body: &mut Vec<String>,
+        idx: u32,
+        tmap_reg: &str,
+        b_base_reg: &str,
+        n_reg: &str,
+        k_reg: &str,
+        g_reg: Option<&str>,
+        (up_map, up_cols): (&str, &str),
+        bar_reg: &str,
+        cluster: TmaLoadCluster<'_>,
+    ) {
+        let seg = idx / self.b_seg_atoms;
+        let atom = idx % self.b_seg_atoms;
+        let map = if seg == 0 { tmap_reg } else { up_map };
+        if atom == 0 {
+            if seg == 0 {
+                body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
+            } else {
+                body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_cols};"));
+            }
+        } else {
+            body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", self.b_atom_elems));
+        }
+        let off = idx * self.b_atom_smem_bytes;
+        let dst = if off == 0 {
+            format!("[{b_base_reg}]")
+        } else {
+            format!("[{b_base_reg} + {off}]")
+        };
+        let (scope, tail) = cluster.scope_tail();
+        let (dim, coords) = if let Some(g) = g_reg {
+            ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
+        } else {
+            ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
+        };
+        body.push(format!(
+            "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
+        ));
+    }
+}
+
+/// Emits N-minor (`b_kn`) B TMA swizzle atoms (`b_seg_atoms` per segment across `n_reg`), leaving
+/// `k_reg` unchanged so a caller can run A's K-atom TMA loop beside it. A gated pair's values are
+/// read from `up_map` at `up_cols` columns past the gates' (the same B's `ldo`, or none of the
+/// values' own map where B lies in two parts).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_tma_kn_b_atoms(
     body: &mut Vec<String>,
@@ -1107,18 +1186,7 @@ pub fn emit_tma_kn_b_atoms(
     is_gated: bool,
     cluster: TmaLoadCluster<'_>,
 ) {
-    let elem_bytes = match dtype {
-        MmaDType::Tf32 => 4u32,
-        MmaDType::Bf16 | MmaDType::F16 => 2u32,
-        _ => 1u32,
-    };
-    let seg_n = if is_gated { rows_b / 2 } else { rows_b };
-    let b_atom_bytes = tma_atom_bytes(dtype, b_swz, seg_n);
-    let b_seg_atoms = (seg_n * elem_bytes).checked_div(b_atom_bytes).unwrap_or(1).max(1);
-    let b_atom_elems = b_atom_bytes / elem_bytes;
-    let b_atom_smem_bytes = tile_k * b_atom_bytes;
-    let segments = if is_gated { 2u32 } else { 1u32 };
-
+    let kn = KnTmaBAtoms::new(dtype, b_swz, tile_k, rows_b, is_gated);
     let (scope, tail) = cluster.scope_tail();
     let emit_atom = |body: &mut Vec<String>, base_reg: &str, off: u32, map: &str| {
         let dst = if off == 0 { format!("[{base_reg}]") } else { format!("[{base_reg} + {off}]") };
@@ -1137,52 +1205,41 @@ pub fn emit_tma_kn_b_atoms(
             // Rank 0 multicasts gate (`seg = 0`), Rank 1 multicasts up (`seg = 1`).
             body.push("@!%p_leader bra L_MCAST_B_UP;".into());
             body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
-            for atom in 0..b_seg_atoms {
+            for atom in 0..kn.b_seg_atoms {
                 if atom > 0 {
-                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
+                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", kn.b_atom_elems));
                 }
-                emit_atom(body, b_base_reg, atom * b_atom_smem_bytes, tmap_reg);
+                emit_atom(body, b_base_reg, atom * kn.b_atom_smem_bytes, tmap_reg);
             }
             body.push("bra L_MCAST_B_DONE;".into());
             body.push("L_MCAST_B_UP:".into());
             body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_cols};"));
-            for atom in 0..b_seg_atoms {
+            for atom in 0..kn.b_seg_atoms {
                 if atom > 0 {
-                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
+                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", kn.b_atom_elems));
                 }
-                emit_atom(body, b_base_reg, (b_seg_atoms + atom) * b_atom_smem_bytes, up_map);
+                emit_atom(body, b_base_reg, (kn.b_seg_atoms + atom) * kn.b_atom_smem_bytes, up_map);
             }
             body.push("L_MCAST_B_DONE:".into());
             return;
         }
-        let half_atoms = b_seg_atoms / 2;
-        body.push(format!("mad.lo.u32 %r_bcol_u, {rank}, {}, {n_reg};", half_atoms * b_atom_elems));
+        let half_atoms = kn.b_seg_atoms / 2;
+        body.push(format!("mad.lo.u32 %r_bcol_u, {rank}, {}, {n_reg};", half_atoms * kn.b_atom_elems));
         body.push(format!(
             "mad.lo.u32 %r_bbase_m, {rank}, {}, {b_base_reg};",
-            half_atoms * b_atom_smem_bytes
+            half_atoms * kn.b_atom_smem_bytes
         ));
         for atom in 0..half_atoms {
             if atom > 0 {
-                body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
+                body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", kn.b_atom_elems));
             }
-            emit_atom(body, "%r_bbase_m", atom * b_atom_smem_bytes, tmap_reg);
+            emit_atom(body, "%r_bbase_m", atom * kn.b_atom_smem_bytes, tmap_reg);
         }
         return;
     }
 
-    for seg in 0..segments {
-        let map = if seg == 0 { tmap_reg } else { up_map };
-        if seg == 0 {
-            body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
-        } else {
-            body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_cols};"));
-        }
-        for atom in 0..b_seg_atoms {
-            if atom > 0 {
-                body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
-            }
-            emit_atom(body, b_base_reg, (seg * b_seg_atoms + atom) * b_atom_smem_bytes, map);
-        }
+    for idx in 0..kn.total_atoms() {
+        kn.emit_one(body, idx, tmap_reg, b_base_reg, n_reg, k_reg, g_reg, (up_map, up_cols), bar_reg, cluster);
     }
 }
 

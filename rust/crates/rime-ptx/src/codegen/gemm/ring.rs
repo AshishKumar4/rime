@@ -98,7 +98,9 @@ pub const fn derive_pipeline_mode(
 /// `tile_n = 256` with fused epilogue/accumulate side-loads) while overlapping the last chunk's
 /// epilogue math & stores with the next tile's MMA.
 pub const fn derive_drain_chunk_cols_capped(tile_n: u32, max_cols: u32) -> u32 {
-    if max_cols >= 32 && tile_n.is_multiple_of(32) {
+    if max_cols >= 64 && tile_n.is_multiple_of(64) {
+        64
+    } else if max_cols >= 32 && tile_n.is_multiple_of(32) {
         32
     } else if max_cols >= 16 && tile_n.is_multiple_of(16) {
         16
@@ -1131,6 +1133,35 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
 ) -> u32 {
     let layout_b = super::plan::blackwell_is_layout_b(plan.exec_family(), plan.tile_m, cta_group);
     let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+    let allow_tma = !has_elem_ops
+        && super::plan::blackwell_dense_tma_epilogue_allowed(
+            req,
+            plan.exec_family(),
+            plan.uses_tma,
+            plan.b_uses_tma,
+            plan.splits,
+        );
+    let max_row_bytes = if !has_elem_ops
+        && let Some(slack) = plan
+            .stage_stride_bytes
+            .checked_mul(plan.stages)
+            .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
+            .and_then(|base| plan.smem_bytes.checked_sub(base))
+    {
+        super::plan::blackwell_epilogue_smem_box(
+            req,
+            plan.exec_family(),
+            plan.tile_m,
+            plan.tile_n,
+            cta_group,
+            plan.splits,
+            slack,
+            allow_tma,
+        )
+        .0
+    } else {
+        0
+    };
     let base_chunk = if req.epilogue.is_gated_packed() {
         let local_n = plan.tile_n / cta_group;
         let seg = local_n / 2;
@@ -1146,48 +1177,33 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
         let needs_elem_ops = has_elem_ops
             || !matches!(req.epilogue, GemmEpilogue::Plain)
             || req.accumulate;
-        derive_drain_chunk_cols_capped(ep_tile_n, if needs_elem_ops { 16 } else { 32 })
+        let max_cols = if !needs_elem_ops
+            && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
+            && max_row_bytes >= 128
+        {
+            64
+        } else if needs_elem_ops {
+            16
+        } else {
+            32
+        };
+        derive_drain_chunk_cols_capped(ep_tile_n, max_cols)
     };
     // Cap the drain chunk to the planned TMA epilogue atom width when a 2/3-stage tile's slack
     // fits a 32 B or 64 B TMA atom (`128×160×128` F32 with 10 KiB slack -> 64 B atom, 16-col chunk).
     // Hooked/element-op epilogues never use `TmaStore` and must keep their full unsplit drain chunk
     // so multi-output / row-sum stores never fire before TMEM release.
     let out_elem = req.output_dtype.element_bytes();
-    if !has_elem_ops
-        && super::plan::blackwell_dense_tma_epilogue_allowed(
-            req,
-            plan.exec_family(),
-            plan.uses_tma,
-            plan.b_uses_tma,
-            plan.splits,
-        )
-        && let Some(slack) = plan
-        .stage_stride_bytes
-        .checked_mul(plan.stages)
-        .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
-        .and_then(|base| plan.smem_bytes.checked_sub(base))
-    {
-        let (max_row_bytes, _, _) = super::plan::blackwell_epilogue_smem_box(
-            req,
-            plan.exec_family(),
-            plan.tile_m,
-            plan.tile_n,
-            cta_group,
-            plan.splits,
-            slack,
-            true,
-        );
-        if max_row_bytes > 0 && base_chunk.saturating_mul(out_elem) > max_row_bytes {
-            let cap_cols = max_row_bytes / out_elem;
-            let seg = if req.epilogue.is_gated_packed() {
-                (plan.tile_n / cta_group) / 2
-            } else {
-                ep_tile_n
-            };
-            let capped = derive_drain_chunk_cols_capped(seg, cap_cols);
-            if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
-                return capped;
-            }
+    if allow_tma && max_row_bytes > 0 && base_chunk.saturating_mul(out_elem) > max_row_bytes {
+        let cap_cols = max_row_bytes / out_elem;
+        let seg = if req.epilogue.is_gated_packed() {
+            (plan.tile_n / cta_group) / 2
+        } else {
+            ep_tile_n
+        };
+        let capped = derive_drain_chunk_cols_capped(seg, cap_cols);
+        if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
+            return capped;
         }
     }
     base_chunk
@@ -3025,7 +3041,14 @@ fn build_ws_tcgen05_kernel(
     } else if has_step_scales {
         32
     } else {
-        derive_drain_chunk_cols(plan.tile_n).max(32)
+        blackwell_tcgen05_drain_chunk(
+            req,
+            cfg.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+            plan,
+            cta_group,
+        )
+        .max(derive_drain_chunk_cols(plan.tile_n))
+        .max(32)
     };
 
     let mut body = Vec::with_capacity(800);
@@ -4463,7 +4486,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_par", "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt", "%r_di", "%r_mt", "%r_nt",
                 "%r_arow", "%r_dcol", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_koff", "%r_off",
                 "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row", "%r_sbase", "%r_bbase",
-                "%r_boff", "%r_bar", "%r_kcoord", "%r_da", "%r_db", "%r_lrow", "%r_grow",
+                "%r_boff", "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_lrow", "%r_grow",
                 "%r_wbase", "%r_tcol", "%r_gcol", "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks",
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit",
                 "%r_sf_r16", "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot",
@@ -5918,7 +5941,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_di", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
                 "%r_kbase", "%r_my_nbase", "%r_my_kbase", "%r_gstart", "%r_gend", "%r_glen",
                 "%r_sp_sz", "%r_sstart", "%r_send", "%r_t", "%r_sbase", "%r_bbase", "%r_boff",
-                "%r_bar", "%r_kcoord", "%r_koff", "%r_off", "%r_el", "%r_lr", "%r_lc", "%r_lt",
+                "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_koff", "%r_off", "%r_el", "%r_lr", "%r_lc", "%r_lt",
                 "%r_gc", "%r_gt", "%r_val", "%r_soff", "%r_dst", "%r_remk", "%r_src_row",
                 "%r_da", "%r_db", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
                 "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks", "%r_kblk", "%r_kb_lo", "%r_kb_hi",

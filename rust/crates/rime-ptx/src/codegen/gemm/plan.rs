@@ -3568,9 +3568,18 @@ pub fn blackwell_epilogue_smem_box(
         return (0, 0, 0);
     }
     let want_double = allow_double && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    if matches!(req.output_dtype, GemmOutputDType::F32) && !is_gated {
+    if matches!(
+        req.output_dtype,
+        GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+    ) && !is_gated
+    {
         let r128 = blackwell_ep_try_row(out_row_bytes, seg_bytes, ep_rows, avail_smem, 128, want_double);
-        if r128.0 > 0 {
+        if r128.0 > 0
+            && (matches!(req.output_dtype, GemmOutputDType::F32)
+                || !want_double
+                || r128.1 == 2
+                || seg_bytes == 128)
+        {
             return r128;
         }
     }
@@ -3622,6 +3631,27 @@ pub(crate) fn ampere_2cta_per_sm(
 }
 
 fn plan_gemm_rows_cluster(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    rows: GemmRows,
+    requested_cluster: u32,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    match plan_gemm_rows_cluster_once(req, facts, rows, requested_cluster) {
+        Ok(plan) => Ok(plan),
+        Err(GemmPlanError::SmemBudgetExceeded)
+            if requested_cluster == 0
+                && req.requested_tile_m == 128
+                && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+                && facts.portable_cluster_ctas >= 2 =>
+        {
+            plan_gemm_rows_cluster_once(req, facts, rows, 2)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn plan_gemm_rows_cluster_once(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     rows: GemmRows,

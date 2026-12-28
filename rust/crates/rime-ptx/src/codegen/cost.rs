@@ -14,7 +14,8 @@ use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
 use rime_facts::quote::{quote, rank_key, sku_of};
 use rime_facts::work::{
-    Chain, PricedTarget, Work, launch_seconds, mode_work_field, multiplied, nvfp4_product_depths, units,
+    Chain, PricedTarget, Work, launch_seconds, launch_seconds_with_slots, mode_work_field,
+    multiplied, nvfp4_product_depths, units,
 };
 
 use crate::codegen::attention::{
@@ -95,10 +96,33 @@ fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarge
 
 type LaunchGeometry = (i64, i64, u32, u32);
 
-fn score_launches_with_features<F, E>(
+/// Chip-wide simultaneous CTA slots when Blackwell cluster GPC limits sit below `sms * resident`
+/// (e.g. 33 4-CTA clusters = 132 CTAs on a 148-SM B200/B300); `None` when all SMs are available.
+fn blackwell_wave_ctas(
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    resident: i64,
+) -> Option<i64> {
+    if plan.cluster_ctas > 1 && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        let slots = i64::from(
+            crate::codegen::gemm::plan::blackwell_max_active_clusters(
+                facts.multiprocessors,
+                plan.cluster_ctas,
+            )
+            .saturating_mul(plan.cluster_ctas),
+        );
+        let full = i64::from(facts.multiprocessors.max(1)).saturating_mul(resident.max(1));
+        if slots > 0 && slots < full {
+            return Some(slots);
+        }
+    }
+    None
+}
+
+fn score_launches_with_slots<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
-    entries: &[(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>)],
+    entries: &[(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>, Option<i64>)],
     scorer: F,
 ) -> Result<f64, IsaLegalityError>
 where
@@ -108,9 +132,9 @@ where
     let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
     let mut analytic = 0.0;
     let mut launches = Vec::with_capacity(entries.len());
-    for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial) in entries {
+    for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial, wave_slots) in entries {
         let warps = f64::from(*threads) / 32.0;
-        analytic += launch_seconds(work, *programs, &target, *resident, warps, *serial);
+        analytic += launch_seconds_with_slots(work, *programs, &target, *resident, warps, *serial, *wave_slots);
         let (programs, resident) = (feature_programs.unsigned_abs(), resident.unsigned_abs());
         launches.push(LaunchFeatureInput {
             work: work.clone(),
@@ -119,9 +143,26 @@ where
             warps,
             live_regs: f64::from(*live_regs),
             shared_bytes_cta: (*shared).into(),
+            wave_slots: wave_slots.filter(|&s| s > 0).map(i64::unsigned_abs),
         });
     }
     scorer(sku, family, &launches, analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+}
+
+fn score_launches_with_features<F, E>(
+    facts: &NvidiaTargetFacts,
+    family: &str,
+    entries: &[(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>)],
+    scorer: F,
+) -> Result<f64, IsaLegalityError>
+where
+    F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+{
+    let expanded: Vec<_> = entries
+        .iter()
+        .map(|(w, g, regs, fp, ser)| (w.clone(), *g, *regs, *fp, *ser, None))
+        .collect();
+    score_launches_with_slots(facts, family, &expanded, scorer)
 }
 
 fn score_launches<F, E>(
@@ -427,7 +468,7 @@ fn gemm_chains(
                 BlackwellDrainKind::TmaStore(_) => {
                     if store_priced {
                         let total_tiles = gemm_tiles(req, plan)?;
-                        let active_clusters = (plan.active_ctas / cta_div).max(1);
+                        let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
                         let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
                         let drain_share = 1.0 / tiles_per_cta;
                         (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
@@ -514,14 +555,18 @@ fn gemm_chains(
                 mma_steps
             } else if plan.tmem_turns > 1 {
                 let total_tiles = gemm_tiles(req, plan)?;
-                let active_clusters = (plan.active_ctas / cta_div).max(1);
+                let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
                 1.0 / (total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64)
             } else {
                 1.0
             };
+            // `Clocked.product` per-column latency is calibrated at 128 local rows per CTA;
+            // 64-row local tiles (`M=128 cta_group::2` Layout B and `M=64` single-CTA) execute
+            // half the MACs per column.
+            let bw_m_scale = f64::from(plan.tile_m / cta_div) / 128.0;
             Chain {
                 products,
-                columns,
+                columns: columns * bw_m_scale,
                 fences: ep_tma_fences,
                 fence_bytes: ep_tma_fence_bytes,
                 barriers: barriers + ep_tma_barriers,
@@ -1774,7 +1819,8 @@ fn tma_ring_service(
         .filter(|&c| c > 0.0)
         .unwrap_or(boost_clock_hz);
     let sms = facts.multiprocessors.max(1);
-    let wave_ctas = i64::from(sms).saturating_mul(resident.max(1)).max(1);
+    let wave_ctas = blackwell_wave_ctas(plan, facts, resident)
+        .unwrap_or_else(|| i64::from(sms).saturating_mul(resident.max(1)).max(1));
     let active_ctas = programs.clamp(1, wave_ctas) as u64;
     let ctas_per_sm = active_ctas.div_ceil(u64::from(sms)).max(1);
     let l2_total_per_kcycle = pinned
@@ -2207,8 +2253,14 @@ fn product_price<E>(
             auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
         }
     }
-    let seconds = score_launch(facts, "gemm", work, geometry, 0, scorer)
-        .map_err(GemmPlanError::Legalize)?;
+    let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
+    let seconds = score_launches_with_slots(
+        facts,
+        "gemm",
+        &[(work, geometry, 0, geometry.0, None, wave_slots)],
+        scorer,
+    )
+    .map_err(GemmPlanError::Legalize)?;
     Ok(Some(seconds + auxiliary))
 }
 
@@ -2552,7 +2604,15 @@ fn rank_dense_gemm_tiles_pass(
         let ring_starved = hopper_drains_each_step(&req, plan, plan.exec_family())
             || bw_ring_starved
             || ampere_ring_starved;
-        let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
+        // On Blackwell `tcgen05`, one stage is actively consumed by the MMA, so the buffered
+        // stages hiding TMA latency ahead of the consumer are `(stages.min(k_steps) - 1) * tile_k`.
+        // Hopper keeps full `stages * tile_k` so high-stage decode ties keep wider `tile_k` (fewer steps).
+        let eff_stages = if matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+            plan.stages.min(k_steps).saturating_sub(1)
+        } else {
+            plan.stages.min(k_steps)
+        };
+        let in_flight_k = eff_stages.saturating_mul(plan.tile_k).min(red_k);
         (ring_starved, std::cmp::Reverse(in_flight_k), k_steps)
     };
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
@@ -7317,6 +7377,7 @@ mod tests {
             warps: f64::from(threads) / 32.0,
             live_regs: f64::from(live_regs),
             shared_bytes_cta: shared.into(),
+            wave_slots: None,
         };
         let sku = sku_of(TargetSm::Sm90a).unwrap();
         let (physics, _) =
@@ -8548,7 +8609,8 @@ mod tests {
             assert_eq!((cl2_plan.tile_m, cl2_plan.cluster_ctas), (256, 2));
         }
         // Unpinned Blackwell TM=256 on M<=128 Dense stays reachable via deferred fallback when
-        // `admit` requires `uses_cta_group_2`, while unrestricted ranking skips dead Rank-1 CTAs.
+        // `admit` requires `tile_m == 256 && uses_cta_group_2`, while unrestricted ranking skips
+        // dead Rank-1 CTAs (`tile_m <= 128`, including live Layout B `128xN cta_group::2`).
         let bw_m128_req = GemmPlanRequest {
             persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
             ..request(128, 4096, 4096)
@@ -8556,15 +8618,21 @@ mod tests {
         let (_, bw_m128_auto, _) = cheapest_gemm_request_for_layout(
             bw_m128_req, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
         ).unwrap();
-        assert!(!bw_m128_auto.uses_cta_group_2, "unrestricted M=128 Dense must skip dead Rank-1 2-CTA: {bw_m128_auto:?}");
+        assert!(bw_m128_auto.tile_m <= 128, "unrestricted M=128 Dense must skip dead-Rank-1 TM=256: {bw_m128_auto:?}");
         let (_, bw_m128_2cta, _) = cheapest_gemm_request_for_layout(
             bw_m128_req,
             &b300,
             (false, 1),
             GemmReads::NONE,
-            |plan, _| if plan.uses_cta_group_2 { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
+            |plan, _| {
+                if plan.tile_m == 256 && plan.uses_cta_group_2 {
+                    Ok(())
+                } else {
+                    Err(GemmPlanError::TileUnsupportedOnFamily)
+                }
+            },
         )
-        .expect("deferred Blackwell M=128 2-CTA must stay admissible when admit requires uses_cta_group_2");
+        .expect("deferred Blackwell M=128 TM=256 2-CTA must stay admissible when admit requires it");
         assert_eq!((bw_m128_2cta.tile_m, bw_m128_2cta.uses_cta_group_2), (256, true));
 
         // 5b. Ungathered GroupedGmm global TMA `[M, K]` map reads next group's rows on interior
@@ -8906,5 +8974,71 @@ mod tests {
             a100,
         ).unwrap();
         assert_eq!((p_a100_wide.warpgroups, p_a100_wide.threads_per_block, p_a100_wide.stages), (2, 256, 3));
+
+        // (g) Blackwell cost reconciliation: Layout B M=128 halves per-CTA columns (64 vs 128 local
+        //     rows), 4-CTA cluster launches use 33*4 = 132 simultaneous CTA slots across work/GBDT/ring,
+        //     and buffered-stage ranking (`(stages - 1) * tile_k`) prefers K64 s6 (320) over K128 s3 (256).
+        let req_4k = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16, persistent: true, uses_pdl: false,
+            ..request(4096, 4096, 4096)
+        };
+        let (p_f256_k64, _) = derive_gemm_plan_for_layout_cluster(
+            GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 256, requested_tile_k: 64, ..req_4k },
+            b300, (true, 1), GemmReads::NONE, 2,
+        ).unwrap();
+        let (p_f256_k128, _) = derive_gemm_plan_for_layout_cluster(
+            GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 256, requested_tile_k: 128, ..req_4k },
+            b300, (true, 1), GemmReads::NONE, 2,
+        ).unwrap();
+        let (p_b128_k64, _) = derive_gemm_plan_for_layout_cluster(
+            GemmPlanRequest { requested_tile_m: 128, requested_tile_n: 256, requested_tile_k: 64, ..req_4k },
+            b300, (true, 1), GemmReads::NONE, 2,
+        ).unwrap();
+        let (p_c4_k64, _) = derive_gemm_plan_for_layout_cluster(
+            GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 256, requested_tile_k: 64, ..req_4k },
+            b300, (true, 1), GemmReads::NONE, 4,
+        ).unwrap();
+        assert_eq!((p_f256_k64.stages, p_f256_k128.stages, p_b128_k64.stages), (6, 3, 8));
+        let cols_of = |p: &GemmLaunchPlan| {
+            gemm_chains(&req_4k, p, b300.family, GemmReads::NONE, DrainMode::default(), false)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.columns > 0.0)
+                .unwrap()
+                .columns
+        };
+        assert!(
+            (cols_of(&p_b128_k64) * 2.0 - cols_of(&p_f256_k64)).abs() < 1e-6,
+            "Layout B M=128 must charge half the columns of Layout F M=256: b128={} f256={}",
+            cols_of(&p_b128_k64),
+            cols_of(&p_f256_k64),
+        );
+        assert_eq!(blackwell_wave_ctas(&p_f256_k64, &b300, 1), None);
+        assert_eq!(blackwell_wave_ctas(&p_c4_k64, &b300, 1), Some(132));
+        let target_b300 = priced_target(&b300).unwrap();
+        let w_test = Work { flops: 2e12, device_bytes: 1e8, kernels: 1.0, ..Work::default() };
+        let s_148 = launch_seconds_with_slots(&w_test, 2080, &target_b300, 1, 8.0, None, None);
+        let s_132 = launch_seconds_with_slots(&w_test, 2080, &target_b300, 1, 8.0, None, Some(132));
+        assert!(s_132 > s_148, "132-slot c4 (16 waves at 2080 CTAs) must cost more than 148-slot (15 waves): {s_132} vs {s_148}");
+        let f_148 = rime_facts::gbdt::extract_residual_features(
+            "b300",
+            &[LaunchFeatureInput { work: w_test.clone(), programs: 2080, resident: 1, warps: 8.0, live_regs: 0.0, shared_bytes_cta: 220_000, wave_slots: None }],
+            None, None,
+        ).unwrap().0;
+        let f_132 = rime_facts::gbdt::extract_residual_features(
+            "b300",
+            &[LaunchFeatureInput { work: w_test, programs: 2080, resident: 1, warps: 8.0, live_regs: 0.0, shared_bytes_cta: 220_000, wave_slots: Some(132) }],
+            None, None,
+        ).unwrap().0;
+        assert!((f_132 - f_148).abs() > 0.0, "GBDT physics floor must reflect 132 vs 148 wave_slots: {f_132} vs {f_148}");
+        let (_, sel_4k_k, _) = cheapest_gemm_request_for_layout(
+            GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 256, ..req_4k },
+            &b300, (true, 1), GemmReads::NONE,
+            |p, _| if p.cluster_ctas == 2 && matches!(p.tile_k, 64 | 128) { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
+        ).unwrap();
+        assert_eq!(
+            (sel_4k_k.tile_k, sel_4k_k.stages), (64, 6),
+            "buffered-stage tie-break must prefer 256x256x64 s6 (320 buffered K) over K128 s3 (256), got {sel_4k_k:?}"
+        );
     }
 }

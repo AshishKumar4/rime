@@ -808,6 +808,55 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         }
         _ => TmaLoadCluster::Local,
     };
+    if let Some(b_swz) = b_kn_swz {
+        if load_b {
+            let kn = super::epilogue::KnTmaBAtoms::new(
+                dtype,
+                b_swz,
+                tile_k,
+                rows_b,
+                swiglu_b_segments == 2,
+            );
+            let total_b = kn.total_atoms();
+            let b_k_reg = if load_a && num_atoms > 1 {
+                body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
+                "%r_kcoord_b"
+            } else {
+                k_reg
+            };
+            let iters = if load_a { num_atoms.max(total_b) } else { total_b };
+            for i in 0..iters {
+                if load_a && i < num_atoms {
+                    if i > 0 {
+                        body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
+                    }
+                    emit_a_atom(body, k_reg, i);
+                }
+                if i < total_b {
+                    kn.emit_one(
+                        body,
+                        i,
+                        "%rd_tmap_b",
+                        b_base_reg,
+                        n_reg,
+                        b_k_reg,
+                        None,
+                        (up_map, up_rows),
+                        bar_reg,
+                        b_cluster,
+                    );
+                }
+            }
+        } else if load_a {
+            for atom in 0..num_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
+                }
+                emit_a_atom(body, k_reg, atom);
+            }
+        }
+        return;
+    }
     if load_b {
         emit_b_setup(body, k_reg, b_cluster);
     }
@@ -818,7 +867,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         if load_a {
             emit_a_atom(body, k_reg, atom);
         }
-        if load_b && b_kn_swz.is_none() {
+        if load_b {
             emit_b_atom(body, k_reg, atom, b_cluster);
         }
     }
@@ -2367,7 +2416,7 @@ fn build_stage4_hopper_wgmma(
                 "%r_piter",
                 "%r_citer", "%r_owner", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_sbase", "%r_bbase",
-                "%r_kcoord", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln", "%r_grp", "%r_lquad",
+                "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln", "%r_grp", "%r_lquad",
                 "%r_pr", "%r_gr0", "%r_gr1", "%r_gc_tile", "%r_gc0", "%r_gcol", "%r_bcol_ep",
                 "%r_cvt", "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
                 "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
@@ -2400,7 +2449,7 @@ fn build_stage4_hopper_wgmma(
         reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]));
         reg_decls.push(PtxRegDecl::named(
             PtxType::U32,
-            &["%r_rank", "%r_peer", "%r_clx", "%r_kcoord_b", "%r_bcol_m", "%r_bbase_m"],
+            &["%r_rank", "%r_peer", "%r_clx", "%r_bcol_m", "%r_bbase_m"],
         ));
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_pbar"]));
     }
@@ -3539,7 +3588,7 @@ fn build_stage4_mma_sync(
                 "%r_l1", "%r_la", "%r_lb", "%r_stage", "%r_par", "%r_pstage", "%r_pk", "%r_plim",
                 "%r_psbase", "%r_pbar", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_bcol_u", "%r_bcol_g1", "%r_bcol_u1", "%r_src_row",
-                "%r_kidx", "%r_sbase", "%r_bbase", "%r_boff", "%r_fbar", "%r_kcoord", "%r_koff",
+                "%r_kidx", "%r_sbase", "%r_bbase", "%r_boff", "%r_fbar", "%r_kcoord", "%r_kcoord_b", "%r_koff",
                 "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_aaddr", "%r_baddr", "%r_swz",
                 "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_a_lane_hi", "%r_rbase", "%r_cbase_tile",
                 "%r_cbase", "%r_gr0", "%r_gr1", "%r_gcol", "%r_bcol_ep", "%r_cvt",

@@ -283,6 +283,7 @@ pub fn quote_emitted(
             warps: launch.warps,
             live_regs: launch.live_regs,
             shared_bytes_cta: launch.shared_bytes_cta.unwrap_or(0),
+            wave_slots: None,
         };
         feature_inputs.push(feat.clone());
         launch_inputs.push((feat, launch.shared_bytes_cta));
@@ -408,7 +409,7 @@ mod tests {
     #[test]
     fn quotes_are_no_less_than_physics() {
         let work = Work { device_bytes: 1e9, flops: 1e12, kernels: 1.0, ..Work::default() };
-        let launch = LaunchFeatureInput { work, programs: 1024, resident: 2, warps: 8.0, live_regs: 0.0, shared_bytes_cta: 65536 };
+        let launch = LaunchFeatureInput { work, programs: 1024, resident: 2, warps: 8.0, live_regs: 0.0, shared_bytes_cta: 65536, wave_slots: None };
         for sku in shipped().sku_cells().keys() {
             let launches = std::slice::from_ref(&launch);
             let (physics, _) = extract_residual_features(sku, launches, Some(1e-3), None).expect("its facts");
@@ -442,6 +443,7 @@ mod tests {
             warps: 4.0,
             live_regs: 0.0,
             shared_bytes_cta: 1 << 17,
+            wave_slots: None,
         };
         // Well above either launch's physics bound, so that only the learnt residual tells them apart.
         let analytic = 2e-2;

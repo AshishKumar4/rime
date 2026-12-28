@@ -16503,6 +16503,130 @@ mod tests {
                 assert!((g - w).abs() <= 0.125, "{label} mismatch at {idx}: got={g} want={w}");
             }
         }
+
+        // 5. BF16 B128 (64-col) double-buffered TMA epilogue (Layout F 256x256x64 s6, Layout B
+        //    128x256x64 s8, single-chunk Layout B 128x128x64) + interleaved KN A/B TMA issue.
+        let sm103_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for (label, tm, tn, tk, b_kn, want_bufs) in [
+            ("bf16_b128_f256_k64", 256u32, 256u32, 64u32, false, 2u32),
+            ("bf16_b128_f256_k128_kn", 256u32, 256u32, 128u32, true, 2u32),
+            ("bf16_b128_b128x256_k64", 128u32, 256u32, 64u32, false, 2u32),
+            ("bf16_b128_b128x128_k64", 128u32, 128u32, 64u32, false, 1u32),
+        ] {
+            let (bm, bn, bk) = (tm as usize, tn as usize, (tk * 2) as usize);
+            let breq = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                m: bm as u32,
+                n: bn as u32,
+                k: bk as u32,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                ..base_stage4_req()
+            };
+            let bspec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: breq,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let (b_plan, bkern) = persistent::emit_stage4_gemm_with_cluster_for_test(
+                bspec, sm103_full, 2,
+            )
+            .unwrap_or_else(|e| panic!("{label} must certify: {e:?}"));
+            let base_smem = b_plan.stage_stride_bytes * b_plan.stages
+                + plan::gemm_stage_trailer_bytes(b_plan.stages);
+            let ep_box = plan::blackwell_epilogue_smem_box(
+                breq,
+                b_plan.exec_family(),
+                b_plan.tile_m,
+                b_plan.tile_n,
+                2,
+                b_plan.splits,
+                b_plan.smem_bytes.saturating_sub(base_smem),
+                true,
+            );
+            assert_eq!(
+                (ep_box.0, ep_box.1),
+                (128, want_bufs),
+                "{label}: expected B128 bufs={want_bufs}, got {ep_box:?}"
+            );
+            let out_tma = &bkern.formal_abi.tma_expectations[2];
+            assert_eq!(
+                (out_tma.box_dim[0], out_tma.swizzle),
+                (64, crate::codegen::tma::TmaSwizzle::B128),
+                "{label}: output TMA descriptor must use 64-col B128 swizzle"
+            );
+            assert_eq!(
+                bkern.ptx_text.matches("tcgen05.ld.sync.aligned.32x32b.x32.b32").count(),
+                2,
+                "{label} 64-col B128 drain must issue two x32 loads before one wait"
+            );
+            if b_kn && tk == 128 {
+                let tma_lines: Vec<&str> = bkern
+                    .ptx_text
+                    .lines()
+                    .filter(|l| l.contains("cp.async.bulk.tensor.2d.") && (l.contains("%rd_tmap_a") || l.contains("%rd_tmap_b")))
+                    .collect();
+                assert!(tma_lines.len() >= 4, "{label}: {tma_lines:?}");
+                assert!(
+                    tma_lines[0].contains("%rd_tmap_a")
+                        && tma_lines[1].contains("%rd_tmap_b")
+                        && tma_lines[2].contains("%rd_tmap_a")
+                        && tma_lines[3].contains("%rd_tmap_b"),
+                    "{label} KN K=128 must interleave A,B,A,B TMA atoms: {tma_lines:?}"
+                );
+            }
+            let ba: Vec<f32> = (0..bm * bk).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.0625).collect();
+            let bb: Vec<f32> = if b_kn {
+                (0..bk * bn).map(|i| (((i * 13 + 5) % 9) as f32 - 4.0) * 0.0625).collect()
+            } else {
+                (0..bn * bk).map(|i| (((i * 13 + 5) % 9) as f32 - 4.0) * 0.0625).collect()
+            };
+            let mut bref = vec![0.0f32; bm * bn];
+            for r in 0..bm {
+                for c in 0..bn {
+                    let mut s = 0.0f32;
+                    for p in 0..bk {
+                        let bv = if b_kn { bb[p * bn + c] } else { bb[c * bk + p] };
+                        s += ba[r * bk + p] * bv;
+                    }
+                    bref[r * bn + c] = s;
+                }
+            }
+            let b_tmap = if b_kn {
+                tma_param(&bkern, 1, 1, bk as u32, bn as u32, 2)
+            } else {
+                tma_param(&bkern, 1, 1, bn as u32, bk as u32, 2)
+            };
+            let bres = run_ptx_grid(
+                &bkern.ptx_text,
+                [b_plan.active_ctas, 1],
+                bkern.threads_per_block,
+                bkern.smem_bytes,
+                &[
+                    ("tmap_a", tma_param(&bkern, 0, 0, bm as u32, bk as u32, 2)),
+                    ("tmap_b", b_tmap),
+                    ("tmap_out", tma_param(&bkern, 2, 2, bm as u32, bn as u32, 2)),
+                    ("p_m", ParamVal::U32(bm as u32)),
+                    ("p_n", ParamVal::U32(bn as u32)),
+                    ("p_k", ParamVal::U32(bk as u32)),
+                ],
+                vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; bm * bn * 2]],
+            );
+            let bgot = read_bf16s(&bres.buffers[2]);
+            for (idx, (&g, &w)) in bgot.iter().zip(&bref).enumerate() {
+                assert!((g - w).abs() <= 0.125, "{label} mismatch at {idx}: got={g} want={w}");
+            }
+        }
     }
 }
 
