@@ -1172,37 +1172,18 @@ mod tests {
         use rime_fusion::RewriteOptions;
         use rime_fusion::ir::{AttrVal, Dtype as FusionDtype, Graph, Op as FusionOp, Shape as FusionShape};
         use rime_ptx::codegen::cost::{RowPriceSpec, row_plan_seconds};
-        use rime_ptx::codegen::rows::RowNormPriceOpts;
         let (rows, cols, out_n) = (16384u32, 1024u32, 128u32);
         let facts = crate::device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
-        let row_norm_s = |backend_config: &[u8]| match Stage4RowsPlan::decode(backend_config).unwrap().0 {
-            Stage4RowsPlan::RowNorm {
-                spec,
-                backward,
-                out_dtype,
-                weight_dtype,
-                gate_dtype,
-                branch_dtype,
-                ..
-            } => row_plan_seconds(
-                RowPriceSpec::RowNorm {
-                    spec,
-                    backward,
-                    fixed_ctas: None,
-                    opts: RowNormPriceOpts {
-                        out_dtype,
-                        weight_dtype,
-                        gate_dtype,
-                        branch_dtype,
-                        ..Default::default()
-                    },
-                },
+        let row_norm_s = |backend_config: &[u8]| {
+            let plan = Stage4RowsPlan::decode(backend_config).unwrap().0;
+            let (spec, backward, opts) = plan.row_norm_price_opts().expect("expected RowNorm plan");
+            row_plan_seconds(
+                RowPriceSpec::RowNorm { spec, backward, fixed_ctas: None, opts },
                 rows,
                 cols,
                 &facts,
             )
-            .unwrap(),
-            other => panic!("expected RowNorm plan, got {other:?}"),
+            .unwrap()
         };
 
         let x_d = desc(Dtype::Bf16, vec![rows.into(), cols.into()]);

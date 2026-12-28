@@ -5,7 +5,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
     AttentionSurface, Bias, Carried, DecodeMergeSpec, checked_tile_cols, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
-    products_family, two_passes, emit_gathered_bias_sum,
+    products_family, two_passes, emit_gathered_bias_sum, emit_attention_row_support_ptx,
     emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx,
 };
@@ -4724,5 +4724,246 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
             }
         }
         assert_near(&format!("indexer_scores {tag}"), &got, &want, 0.02);
+    }
+}
+
+/// Behavioral witness for precomputed per-row sparse `output_only` support (`emit_attention_row_support_ptx` +
+/// `AttentionSurface::precomputed_support = true`): verifies exact singleton `dQ = dK = 0` and FP64-accurate
+/// multi-key gradients across late-starting packed documents, `spans.bits` with empty words and partial word edges,
+/// overlapping `runs = 2` hitting one vs two distinct keys, and `[B, Hq, K]` per-head `key_id_heads`.
+#[test]
+fn precomputed_row_support_sparse_output_only_backward_matches_fp64() {
+    let (gpu, mut stream, target_sm) = device();
+    if !matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
+        return;
+    }
+    let (b, hq, hkv, sq, skv, d) = (1usize, 4usize, 2usize, 192usize, 192usize, 64usize);
+    let words = skv.div_ceil(32);
+    let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 29 + 5) % 17) as f32 - 8.0) * 0.08).collect();
+    let k_h: Vec<f32> = (0..b * skv * hkv * d).map(|i| (((i * 19 + 3) % 15) as f32 - 7.0) * 0.08).collect();
+    let v_h: Vec<f32> = (0..b * skv * hkv * d).map(|i| (((i * 13 + 7) % 11) as f32 - 5.0) * 0.08).collect();
+    let do_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 23 + 11) % 19) as f32 - 9.0) * 0.08).collect();
+    let call = Call {
+        layout: AttentionLayout::Bshd, batch: b, heads: hq, kv_heads: hkv,
+        queries: sq, keys: skv, width: d, value_width: d,
+    };
+    let bhsd = |buf: &[f32], heads: usize, rows: usize| -> Vec<f64> {
+        let mut out = vec![0.0; b * heads * rows * d];
+        for bi in 0..b {
+            for t in 0..rows {
+                for h in 0..heads {
+                    for c in 0..d {
+                        out[((bi * heads + h) * rows + t) * d + c] =
+                            f64::from(buf[((bi * rows + t) * heads + h) * d + c]);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let (q64, k64, v64, do64) = (bhsd(&q_h, hq, sq), bhsd(&k_h, hkv, skv), bhsd(&v_h, hkv, skv), bhsd(&do_h, hq, sq));
+    let q_buf = upload(&gpu, &mut stream, &call.dims(hq, sq, d), &q_h);
+    let k_buf = upload(&gpu, &mut stream, &call.dims(hkv, skv, d), &k_h);
+    let v_buf = upload(&gpu, &mut stream, &call.dims(hkv, skv, d), &v_h);
+    let do_buf = upload(&gpu, &mut stream, &call.dims(hq, sq, d), &do_h);
+    let sc = Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32);
+
+    let kv_call = Call { heads: hkv, queries: skv, ..call };
+    // Verify all three `emit_attention_row_support_ptx` execution paths against FP64:
+    // (1) `ids + bits` (`runs=2`, per-head `[B, Hq, K]` doc IDs, empty bitmask word),
+    // (2) `bits`-only (`runs=2`, overlapping single-bit singleton vs multi-bit rows, empty bitmask word),
+    // (3) intervals-only (`runs=2`, overlapping singleton `[3,4) U [3,4)` vs distinct `[3,4) U [160,161)`).
+    let cases = [
+        ("ids_bits", KeySpans { runs: 2, ids: true, bits: true }, Some(hq as u32)),
+        ("bits_only", KeySpans { runs: 2, ids: false, bits: true }, None),
+        ("runs_only", KeySpans { runs: 2, ids: false, bits: false }, None),
+    ];
+    for (tag, spans, kid_heads) in cases {
+        let mut starts_h = vec![0i32; b * sq * 2];
+        let mut ends_h = vec![skv as i32; b * sq * 2];
+        let mut qids_h = vec![0i32; b * sq];
+        let mut kids_h = vec![0i32; b * hq * skv];
+        let mut bits_h = vec![0i32; b * words * sq];
+        for qi in 0..sq {
+            if !spans.ids && !spans.bits {
+                // Singleton rows q<160: run 0 & run 1 both cover [3, 4); q>=160 adds distinct key 160 in run 1.
+                starts_h[qi * 2] = 3;
+                ends_h[qi * 2] = 4;
+                starts_h[qi * 2 + 1] = if qi < 160 { 3 } else { 160 };
+                ends_h[qi * 2 + 1] = if qi < 160 { 4 } else { 161 };
+            } else {
+                // Overlapping runs: run 0 covers [3, skv), run 1 covers [160, skv) (overlaps run 0 on key 160).
+                starts_h[qi * 2] = 3;
+                ends_h[qi * 2] = skv as i32;
+                starts_h[qi * 2 + 1] = 160;
+                ends_h[qi * 2 + 1] = skv as i32;
+            }
+            qids_h[qi] = if qi < 160 { 0 } else { 1 };
+            for w in 0..words {
+                // Word 2 (keys 64..95) completely zeroed to exercise empty-word skip; bits-only isolates key 160 on q==160.
+                bits_h[w * sq + qi] = if !spans.ids && qi == 160 {
+                    if w == 5 { 0b01 } else { 0 }
+                } else if w == 2 {
+                    0
+                } else {
+                    0x5555_5555u32 as i32
+                };
+            }
+            if spans.ids || qi != 160 {
+                bits_h[5 * sq + qi] |= 0b11;
+            }
+        }
+        for h in 0..hq {
+            for ki in 0..skv {
+                kids_h[h * skv + ki] = if ki < 160 {
+                    0
+                } else if h == 0 && ki == 161 {
+                    2
+                } else {
+                    1
+                };
+            }
+        }
+        let vis = |h: usize, qi: usize, ki: usize| -> bool {
+            if ki > qi {
+                return false;
+            }
+            let in_r0 = ki >= starts_h[qi * 2] as usize && ki < ends_h[qi * 2] as usize;
+            let in_r1 = ki >= starts_h[qi * 2 + 1] as usize && ki < ends_h[qi * 2 + 1] as usize;
+            if !(in_r0 || in_r1) {
+                return false;
+            }
+            if spans.bits && ((bits_h[(ki / 32) * sq + qi] as u32) >> (ki % 32)) & 1 == 0 {
+                return false;
+            }
+            !spans.ids || kids_h[h * skv + ki] == qids_h[qi]
+        };
+        let mut want_lse = vec![0.0f64; b * hq * sq];
+        let mut want_drow = vec![0.0f64; b * hq * sq];
+        let mut want_dq = vec![0.0f64; b * hq * sq * d];
+        let mut want_dk = vec![0.0f64; b * hkv * skv * d];
+        let mut want_dv = vec![0.0f64; b * hkv * skv * d];
+        let mut row_single = vec![false; b * hq * sq];
+        for h in 0..hq {
+            let kh = h / (hq / hkv);
+            for qi in 0..sq {
+                let mut scores = vec![f64::NEG_INFINITY; skv];
+                let mut n_vis = 0usize;
+                for ki in 0..skv {
+                    if vis(h, qi, ki) {
+                        n_vis += 1;
+                        let mut dot = 0.0;
+                        for c in 0..d {
+                            dot += q64[(h * sq + qi) * d + c] * k64[(kh * skv + ki) * d + c];
+                        }
+                        scores[ki] = dot * scale_of(d);
+                    }
+                }
+                row_single[h * sq + qi] = n_vis <= 1;
+                let m = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if m.is_infinite() {
+                    want_lse[h * sq + qi] = f64::NEG_INFINITY;
+                    continue;
+                }
+                let exps: Vec<f64> = scores.iter().map(|&s| if s.is_finite() { (s - m).exp() } else { 0.0 }).collect();
+                let sum: f64 = exps.iter().sum();
+                want_lse[h * sq + qi] = (m + sum.ln()) * std::f64::consts::LOG2_E;
+                let mut drow = 0.0;
+                for c in 0..d {
+                    let mut o = 0.0;
+                    for ki in 0..skv {
+                        o += (exps[ki] / sum) * v64[(kh * skv + ki) * d + c];
+                    }
+                    drow += o * do64[(h * sq + qi) * d + c];
+                }
+                // Perturb `D` on singletons to prove `output_only` reads `ptr_row_support` and zeroes `dQ`/`dK`.
+                want_drow[h * sq + qi] = if row_single[h * sq + qi] { drow + 0.25 } else { drow };
+                for ki in 0..skv {
+                    let p = exps[ki] / sum;
+                    if p == 0.0 {
+                        continue;
+                    }
+                    let mut dp = 0.0;
+                    for c in 0..d {
+                        let dv_c = do64[(h * sq + qi) * d + c];
+                        want_dv[(kh * skv + ki) * d + c] += p * dv_c;
+                        dp += dv_c * v64[(kh * skv + ki) * d + c];
+                    }
+                    let ds = if row_single[h * sq + qi] { 0.0 } else { p * (dp - drow) * scale_of(d) };
+                    for c in 0..d {
+                        want_dq[(h * sq + qi) * d + c] += ds * k64[(kh * skv + ki) * d + c];
+                        want_dk[(kh * skv + ki) * d + c] += ds * q64[(h * sq + qi) * d + c];
+                    }
+                }
+            }
+        }
+        let scan_em = emit_attention_row_support_ptx(AttentionMask::Causal, spans, kid_heads, hq as u32, target_sm).unwrap();
+        let bwd_spec = AttentionCodegenSpec {
+            symbol: format!("rime_test_precomputed_support_bwd_{tag}"), target_sm,
+            direction: AttentionDirection::BackwardDkvDq, dtype: MmaDType::Bf16,
+            block_q: 64, block_kv: 64, head_dim: d as u32, value_dim: d as u32, stages: 2,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Causal, softcap: false, gqa_ratio: (hq / hkv) as u32, swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: hq as u32, spans: Some(spans),
+                key_id_heads: kid_heads, output_only: true, precomputed_support: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 1,
+        };
+        let bwd_em = emit_attention_ptx(&bwd_spec).unwrap();
+        let scan_k = load(&gpu, &scan_em);
+        let bwd_k = load(&gpu, &bwd_em);
+        let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &want_lse.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
+        let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &tail_of(&want_lse)).unwrap();
+        let drow_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &want_drow.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
+        let starts_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq, 2]), &starts_h).unwrap();
+        let ends_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq, 2]), &ends_h).unwrap();
+        let qids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &qids_h).unwrap();
+        let kids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, hq, skv]), &kids_h).unwrap();
+        let bits_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, words, sq]), &bits_h).unwrap();
+        let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hq, sq, d)).unwrap();
+        let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, d)).unwrap();
+        let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, d)).unwrap();
+        let mut step = Step::new();
+        let mut span_args = vec![step.tensor(&starts_buf), step.tensor(&ends_buf)];
+        if spans.ids {
+            span_args.push(step.tensor(&qids_buf));
+            span_args.push(step.tensor(&kids_buf));
+        }
+        if spans.bits {
+            span_args.push(step.tensor(&bits_buf));
+        }
+        let mut bwd_args = vec![
+            step.tensor(&q_buf), step.tensor(&k_buf), step.tensor(&v_buf), step.tensor(&do_buf),
+            step.tensor(&lse_buf), step.tensor(&tail_buf), step.tensor(&drow_buf), step.tensor(&dq_buf),
+        ];
+        bwd_args.extend_from_slice(&span_args);
+        let bwd_rets = [step.tensor(&dq_buf), step.tensor(&dk_buf), step.tensor(&dv_buf)];
+        let h_eff = usize::try_from(bwd_spec.surface.support_heads()).unwrap();
+        let support_ws = step.workspace(BufferDType::U32, &[(b * h_eff * sq) as u64]).unwrap();
+        step.zero(support_ws).unwrap();
+        let scan_scalars = if spans.ids { vec![] } else { vec![Scalar::U32(skv as u32)] };
+        step.launch_with_scratch(&scan_k, &span_args, &[], &[(support_ws, 0)], &scan_scalars).unwrap();
+        step.launch_with_scratch(&bwd_k, &bwd_args, &bwd_rets, &[(support_ws, 0)], &[sc]).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        let got_dq = values(&mut stream, &dq_buf);
+        let got_dk = values(&mut stream, &dk_buf);
+        let got_dv = values(&mut stream, &dv_buf);
+        for h in 0..hq {
+            for qi in 0..sq {
+                if row_single[h * sq + qi] {
+                    for c in 0..d {
+                        let v = got_dq[(qi * hq + h) * d + c];
+                        assert_eq!(v, 0.0, "{tag}: singleton row h={h} q={qi} c={c} must produce exact 0 dQ, got {v}");
+                    }
+                }
+            }
+        }
+        assert_near(&format!("row_support {tag} dQ"), &got_dq, &laid(call, &want_dq, d), 0.03);
+        assert_near(&format!("row_support {tag} dK"), &got_dk, &laid(kv_call, &want_dk, d), 0.03);
+        assert_near(&format!("row_support {tag} dV"), &got_dv, &laid(kv_call, &want_dv, d), 0.03);
     }
 }

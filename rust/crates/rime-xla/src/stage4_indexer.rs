@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(IndexerPlan::decode(&dense_plan.backend_config).unwrap().encode(), dense_plan.backend_config);
         let dense_compiled = compile_kernel(&with_layouts(&dense_req, &dense_plan)).unwrap();
         assert_eq!(dense_compiled.launches.len(), 1);
-        assert_eq!(dense_compiled.launches[0].grid_dims, [2, 2, 1]);
+        assert_eq!(dense_compiled.launches[0].grid_dims, [2, 1, 2]);
 
         // 2. Paged F16 single-token decode (head-packed) with live + total_keys < max_pages * page_size + unaligned D=20.
         let paged_req = RegionPlanRequest {
@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(IndexerPlan::decode(&paged_plan.backend_config).unwrap().encode(), paged_plan.backend_config);
         let paged_compiled = compile_kernel(&with_layouts(&paged_req, &paged_plan)).unwrap();
         assert_eq!(paged_compiled.launches.len(), 1);
-        assert_eq!(paged_compiled.launches[0].grid_dims, [1, 4, 1]);
+        assert_eq!(paged_compiled.launches[0].grid_dims, [1, 1, 4]);
 
         // 3. Low-SMEM L4 (`101,376 B`) D=256 S=64 H=2 and large-batch B=65,536 + U32 live/offset roundtrip.
         let l4 = DeviceTarget {

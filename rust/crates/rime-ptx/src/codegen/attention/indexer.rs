@@ -83,9 +83,12 @@ pub struct IndexerScoresSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GridMapping {
-    Normal,
-    Swapped,
-    Split3D,
+    /// `[k_tiles, q_tiles, rows]` (`k_tiles <= X`, `q_tiles <= YZ`, `rows <= YZ`).
+    KFirst,
+    /// `[q_tiles, k_tiles, rows]` (`q_tiles <= X`, `k_tiles <= YZ`, `rows <= YZ`).
+    QFirst,
+    /// `[rows, q_tiles, k_tiles]` (`rows <= X`, `q_tiles <= YZ`, `k_tiles <= YZ`).
+    BatchFirst,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,8 +114,6 @@ struct IndexerLayout {
     meta0_off: u32,
     meta1_off: u32,
     smem_bytes: u32,
-    q_tiles: u32,
-    k_tiles: u32,
     grid_mapping: GridMapping,
     grid: [u32; 3],
 }
@@ -163,19 +164,21 @@ impl IndexerScoresSpec {
         let smem_bytes = sm.bytes();
         let q_tiles = if pack_heads { 1 } else { self.queries.div_ceil(block_m) };
         let k_tiles = self.chunk.div_ceil(block_k);
-        let tile_grid = q_tiles.checked_mul(k_tiles);
-        let (grid_mapping, grid) = if let Some(tg) = tile_grid
+        let (grid_mapping, grid) = if k_tiles <= CUDA_MAX_GRID_X
+            && q_tiles <= CUDA_MAX_GRID_YZ
             && self.rows <= CUDA_MAX_GRID_YZ
-            && tg <= CUDA_MAX_GRID_X
         {
-            (GridMapping::Normal, [tg, self.rows, 1])
-        } else if let Some(tg) = tile_grid
-            && self.rows <= CUDA_MAX_GRID_X
-            && tg <= CUDA_MAX_GRID_YZ
+            (GridMapping::KFirst, [k_tiles, q_tiles, self.rows])
+        } else if q_tiles <= CUDA_MAX_GRID_X
+            && k_tiles <= CUDA_MAX_GRID_YZ
+            && self.rows <= CUDA_MAX_GRID_YZ
         {
-            (GridMapping::Swapped, [self.rows, tg, 1])
-        } else if self.rows <= CUDA_MAX_GRID_X && q_tiles <= CUDA_MAX_GRID_YZ && k_tiles <= CUDA_MAX_GRID_YZ {
-            (GridMapping::Split3D, [self.rows, q_tiles, k_tiles])
+            (GridMapping::QFirst, [q_tiles, k_tiles, self.rows])
+        } else if self.rows <= CUDA_MAX_GRID_X
+            && q_tiles <= CUDA_MAX_GRID_YZ
+            && k_tiles <= CUDA_MAX_GRID_YZ
+        {
+            (GridMapping::BatchFirst, [self.rows, q_tiles, k_tiles])
         } else {
             return Err(AttentionPlanError::InvalidDimensions);
         };
@@ -201,8 +204,6 @@ impl IndexerScoresSpec {
             meta0_off,
             meta1_off,
             smem_bytes,
-            q_tiles,
-            k_tiles,
             grid_mapping,
             grid,
         })
@@ -700,25 +701,21 @@ pub fn emit_indexer_scores_ptx_with_facts(
         "shl.b32 %r_lm_bc, %r_lm_bc, 4;".into(),
     ]);
     match lay.grid_mapping {
-        GridMapping::Normal | GridMapping::Swapped => {
-            if matches!(lay.grid_mapping, GridMapping::Normal) {
-                body.extend(["mov.u32 %r_bx, %ctaid.x;".into(), "mov.u32 %r_batch, %ctaid.y;".into()]);
-            } else {
-                body.extend(["mov.u32 %r_batch, %ctaid.x;".into(), "mov.u32 %r_bx, %ctaid.y;".into()]);
-            }
-            if lay.q_tiles == 1 {
-                body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
-            } else {
-                emit_div_rem_const(&mut body, "%r_qblk", "%r_kblk", "%r_bx", lay.k_tiles);
-            }
-        }
-        GridMapping::Split3D => {
-            body.extend([
-                "mov.u32 %r_batch, %ctaid.x;".into(),
-                "mov.u32 %r_qblk, %ctaid.y;".into(),
-                "mov.u32 %r_kblk, %ctaid.z;".into(),
-            ]);
-        }
+        GridMapping::KFirst => body.extend([
+            "mov.u32 %r_kblk, %ctaid.x;".into(),
+            "mov.u32 %r_qblk, %ctaid.y;".into(),
+            "mov.u32 %r_batch, %ctaid.z;".into(),
+        ]),
+        GridMapping::QFirst => body.extend([
+            "mov.u32 %r_qblk, %ctaid.x;".into(),
+            "mov.u32 %r_kblk, %ctaid.y;".into(),
+            "mov.u32 %r_batch, %ctaid.z;".into(),
+        ]),
+        GridMapping::BatchFirst => body.extend([
+            "mov.u32 %r_batch, %ctaid.x;".into(),
+            "mov.u32 %r_qblk, %ctaid.y;".into(),
+            "mov.u32 %r_kblk, %ctaid.z;".into(),
+        ]),
     }
     emit_div_rem_const(&mut body, "%r_mw", "%r_nw", "%r_warp", lay.n_warps);
     if lay.pack_heads {
@@ -1125,7 +1122,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::B32,
             &[
-                "%r_tid", "%r_warp", "%r_lane", "%r_mw", "%r_nw", "%r_grp", "%r_t4", "%r_bx", "%r_batch", "%r_qblk",
+                "%r_tid", "%r_warp", "%r_lane", "%r_mw", "%r_nw", "%r_grp", "%r_t4", "%r_batch", "%r_qblk",
                 "%r_kblk", "%r_s0", "%r_k0", "%r_off", "%r_live", "%r_idx", "%r_r", "%r_c", "%r_k", "%r_col", "%r_pg",
                 "%r_ipg", "%r_h", "%r_h_pf", "%r_d0", "%r_d_pf", "%r_stage", "%r_kbase", "%r_qbase", "%r_kbase_pf",
                 "%r_qbase_pf", "%r_src", "%r_smem", "%r_sm_r", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
@@ -1403,7 +1400,7 @@ mod tests {
         }
 
         // Low-SMEM A10/L4 (`101,376 B`) with `S=64, H=2, D=256` (dense and paged) adapts tile to fit SMEM;
-        // large batch uses Swapped (`B=65,536`) or Split3D (`B=70,000, q_tiles=1000, k_tiles=71`) grid cleanly.
+        // oversized axes (> 65,535) select QFirst (`q_tiles=70,313`) or BatchFirst (`B=65,536`) 3D grids cleanly.
         let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
         for paged in [None, Some(IndexerPages { num_pages: 8, page_size: 16, max_pages: 4, table_kind: IndexerIntKind::S32 })] {
             let low_smem = IndexerScoresSpec::new(
@@ -1426,23 +1423,23 @@ mod tests {
             None,
             (None, None, false),
         );
-        let big_plan = plan_indexer_scores_with_facts(big_b, sm100).expect("B=65536 must be accepted via batch-on-X");
+        let big_plan = plan_indexer_scores_with_facts(big_b, sm100).expect("B=65536 must be accepted via BatchFirst");
         assert_eq!(big_plan.formal_abi.grid_rules, [GridDimRule::Fixed(65_536), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]);
         assert!(emit_indexer_scores_ptx_with_facts(big_b, sm100).is_ok());
 
-        let split3d = IndexerScoresSpec::new(
+        let big_q = IndexerScoresSpec::new(
             TargetSm::Sm100a,
             MmaDType::Bf16,
-            (70_000, 64_000, 1, 16),
-            (9_000, 9_000),
+            (1, 4_500_000, 1, 16),
+            (16, 16),
             None,
             (None, None, false),
         );
-        let s3d_plan = plan_indexer_scores_with_facts(split3d, sm100).expect("B=70000 with tile_grid>65535 must use Split3D");
+        let qfirst_plan = plan_indexer_scores_with_facts(big_q, sm100).expect("q_tiles>65535 must use QFirst");
         assert_eq!(
-            s3d_plan.formal_abi.grid_rules,
-            [GridDimRule::Fixed(70_000), GridDimRule::Fixed(1_000), GridDimRule::Fixed(71)]
+            qfirst_plan.formal_abi.grid_rules,
+            [GridDimRule::Fixed(70_313), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]
         );
-        assert!(emit_indexer_scores_ptx_with_facts(split3d, sm100).is_ok());
+        assert!(emit_indexer_scores_ptx_with_facts(big_q, sm100).is_ok());
     }
 }

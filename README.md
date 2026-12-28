@@ -162,6 +162,8 @@ sh tools/verus.sh
 sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts
 sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-algebra --features kani-pure
 sh tools/miri.sh
+# On-demand Spock crash-recovery and concurrent-cache protocol checks:
+spock check rust/spock/publish.spock rust/spock/observed.spock rust/spock/backing.spock
 ```
 
 ## Packaging

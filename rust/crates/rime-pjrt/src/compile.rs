@@ -927,6 +927,454 @@ impl Placer<'_> {
         }
     }
 
+    /// Redirects single-writer slice producers of constant-offset `DynamicUpdateSlice` and
+    /// `Concatenate` assemblies to write directly into `within(root_dst, offset)` views of the
+    /// bank's settled storage, eliminating both the temporary slice buffer and the copy launch.
+    /// Returns `(min_work, max_work, require_seed)` for each root tensor whose surviving writers
+    /// form a complete straight-line assembly eligible for `Assembly::elide`.
+    fn direct_parts(&mut self, frame: &mut Frame) -> HashMap<usize, (usize, usize, bool)> {
+        type AssemblyCandidate = (usize, Value, Option<usize>, Vec<(usize, u64)>);
+        if self.device.is_none() {
+            return HashMap::new();
+        }
+        let mut fresh_roots: HashMap<usize, usize> = HashMap::new();
+        for (&first_val, &tail_val) in &self.stacks.fresh {
+            if let (Some(&r1), Some(&r2)) = (self.of.get(&first_val), self.of.get(&tail_val))
+                && Tensor::root(&self.tensors, r1) == r1
+                && r1 == r2
+                && !frame
+                    .work
+                    .iter()
+                    .any(|w| matches!(w.doing, Doing::Loop { .. }) && w.writes.contains(&first_val))
+                && let Some(tail_wi) = frame.work.iter().rposition(|w| w.writes.contains(&tail_val))
+            {
+                fresh_roots
+                    .entry(r1)
+                    .and_modify(|max_wi| *max_wi = (*max_wi).max(tail_wi))
+                    .or_insert(tail_wi);
+            }
+        }
+        let mut placed: HashSet<Value> = HashSet::new();
+        // `root -> (max_orig_wi, require_seed)` for surviving-writer span reconstruction.
+        let mut redirected_roots: HashMap<usize, (usize, bool)> = HashMap::new();
+        let mut hoisted_roots: HashSet<usize> = HashSet::new();
+
+        for nth in (0..frame.work.len()).rev() {
+            let updates = frame.work[nth].updates();
+            let candidates: Vec<AssemblyCandidate> = {
+                let Doing::Loops(loops) = &frame.work[nth].doing else { continue };
+                frame.work[nth]
+                    .writes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(output, &result)| {
+                        let prior = updates.iter().find_map(|&(out, input)| (output == out).then_some(input));
+                        let parts = crate::fuse::assembled(loops, output, prior)?;
+                        Some((output, result, prior, parts))
+                    })
+                    .collect()
+            };
+            for (output, result, prior, parts) in candidates {
+                let Some(&dst) = self.of.get(&result) else { continue };
+                let (root_dst, base_off) = self.tensors[dst].within.unwrap_or((dst, 0));
+                if self.tensors[root_dst].space != Space::Device {
+                    continue;
+                }
+                if let Some(prior_idx) = prior {
+                    let prior_val = self.views.is(frame.work[nth].reads[prior_idx]);
+                    if self.of.get(&prior_val) != Some(&dst) {
+                        continue;
+                    }
+                }
+                if prior.is_none() && dst != root_dst && !self.is_given(root_dst) {
+                    continue;
+                }
+                let root_bytes = self.tensors[root_dst].shape.bytes() as u64;
+                let seed_zero = frame
+                    .work
+                    .iter()
+                    .position(|w| self.work_touches_root(w, root_dst))
+                    .filter(|&i| {
+                        matches!(frame.work[i].doing, Doing::Zero)
+                            && frame.work[i].reads.is_empty()
+                            && frame.work[i].writes.len() == 1
+                            && self.of.get(&self.views.is(frame.work[i].writes[0])) == Some(&root_dst)
+                    });
+
+                let mut seen_tmps: HashSet<usize> = HashSet::new();
+                let mut seen_users: HashSet<usize> = HashSet::new();
+                let mut pieces: Vec<(usize, u64, u64, usize, usize)> = Vec::with_capacity(parts.len());
+                let mut ok = true;
+                for &(input_idx, off_k) in &parts {
+                    let slice_val = self.views.is(frame.work[nth].reads[input_idx]);
+                    let Some(&tmp) = self.of.get(&slice_val) else {
+                        ok = false;
+                        break;
+                    };
+                    if tmp == root_dst
+                        || self.is_given(tmp)
+                        || self.tensors[tmp].within.is_some()
+                        || self.tensors[tmp].space != Space::Device
+                        || !seen_tmps.insert(tmp)
+                        || self.tensors.iter().any(|t| t.within.is_some_and(|(r, _)| r == tmp))
+                        || self
+                            .views
+                            .within
+                            .values()
+                            .any(|&(base, _)| self.of.get(&self.views.viewed(base).0) == Some(&tmp))
+                        || frame
+                            .results
+                            .iter()
+                            .any(|&r| self.value_interval(r).is_some_and(|(root, _, _)| root == tmp))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let slice_off = base_off + off_k;
+                    let slice_len = self.tensors[tmp].shape.bytes() as u64;
+                    if slice_len == 0
+                        || !slice_off.is_multiple_of(rime_graph::ALIGN)
+                        || slice_off.checked_add(slice_len).is_none_or(|end| end > root_bytes)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let mut writers = Vec::new();
+                    let mut readers = Vec::new();
+                    let mut bad_nth = false;
+                    for (wi, w) in frame.work.iter().enumerate() {
+                        let writes_tmp = w
+                            .writes
+                            .iter()
+                            .any(|&v| self.value_interval(v).is_some_and(|(root, _, _)| root == tmp));
+                        let reads_tmp = w.reads.iter().enumerate().any(|(ri, &v)| {
+                            !(wi == nth && ri == input_idx)
+                                && self.value_interval(v).is_some_and(|(root, _, _)| root == tmp)
+                        });
+                        if wi == nth {
+                            if writes_tmp || reads_tmp {
+                                bad_nth = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        if writes_tmp {
+                            writers.push(wi);
+                        }
+                        if reads_tmp {
+                            readers.push(wi);
+                        }
+                    }
+                    // If another surviving output of `work[nth]` (fused via `beside`) also loads
+                    // `reads[input_idx]`, record `nth` as an active reader of `tmp` so hazard and
+                    // zero-seed checks account for the surviving read of `view_k`.
+                    let shared_in_nth = match &frame.work[nth].doing {
+                        Doing::Loops(loops) => loops.parts.iter().any(|part| {
+                            part.stores.iter().any(|s| s.output != output)
+                                && part.nodes.iter().any(|n| {
+                                    matches!(n, rime_xla::loops::Node::Load { input, .. } if *input == input_idx)
+                                })
+                        }),
+                        _ => false,
+                    };
+                    if bad_nth || writers.len() != 1 || writers[0] >= nth {
+                        ok = false;
+                        break;
+                    }
+                    let writer = writers[0];
+                    let single_write_slot = frame.work[writer]
+                        .writes
+                        .iter()
+                        .filter(|&&v| self.value_interval(v).is_some_and(|(r, _, _)| r == tmp))
+                        .count()
+                        == 1;
+                    let has_tmp_update = frame.work[writer].updates().into_iter().any(|(out, _)| {
+                        self.value_interval(frame.work[writer].writes[out])
+                            .is_some_and(|(r, _, _)| r == tmp)
+                    });
+                    let eligible_writer = single_write_slot
+                        && !has_tmp_update
+                        && match &frame.work[writer].doing {
+                            Doing::Loops(_) | Doing::Phases(_) => true,
+                            Doing::Zero => {
+                                frame.work[writer].reads.is_empty() && frame.work[writer].writes.len() == 1
+                            }
+                            Doing::Kernel(k) => {
+                                k.launches.len() == 1
+                                    && !k.launches[0].cleared_results().any(|c| {
+                                        frame.work[writer]
+                                            .writes
+                                            .get(c)
+                                            .is_some_and(|&v| {
+                                                self.value_interval(v).is_some_and(|(r, _, _)| r == tmp)
+                                            })
+                                    })
+                            }
+                            _ => false,
+                        };
+                    if !eligible_writer {
+                        ok = false;
+                        break;
+                    }
+                    if std::iter::once(writer).chain(readers.iter().copied()).any(|u| {
+                        !seen_users.insert(u) || self.work_touches_root(&frame.work[u], root_dst)
+                    }) {
+                        ok = false;
+                        break;
+                    }
+                    let mut last_user = readers.iter().copied().max().unwrap_or(writer);
+                    if shared_in_nth {
+                        last_user = last_user.max(nth);
+                        // If `work[nth]` has another output touching `root_dst`, forbid sharing.
+                        let other_touches_root = frame.work[nth]
+                            .writes
+                            .iter()
+                            .enumerate()
+                            .any(|(oi, &v)| {
+                                oi != output
+                                    && self
+                                        .of
+                                        .get(&self.views.is(v))
+                                        .is_some_and(|&t| Tensor::root(&self.tensors, t) == root_dst)
+                            });
+                        if other_touches_root {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    pieces.push((tmp, slice_off, slice_len, writer, last_user));
+                }
+                if !ok || pieces.is_empty() {
+                    continue;
+                }
+                let min_writer = pieces.iter().map(|p| p.3).min().unwrap();
+                let max_writer = pieces.iter().map(|p| p.3).max().unwrap();
+                if prior.is_none() && !self.is_given(root_dst) {
+                    // Workspace `Concatenate` has no zero seed: require no prior or intervening
+                    // touches of `root_dst` in `..=max_writer` and no non-`nth` readers of any
+                    // piece inside `..=max_writer` so `Assembly` covers the entire bank cleanly.
+                    if frame.work[..=max_writer].iter().any(|w| self.work_touches_root(w, root_dst))
+                        || pieces.iter().any(|&(tmp, _, _, writer, _)| {
+                            frame.work[..=max_writer].iter().enumerate().any(|(wi, w)| {
+                                wi != writer
+                                    && wi != nth
+                                    && w.reads
+                                        .iter()
+                                        .any(|&v| self.value_interval(v).is_some_and(|(root, _, _)| root == tmp))
+                            })
+                        })
+                    {
+                        continue;
+                    }
+                }
+                for &(_, slice_off, slice_len, writer, last_user) in &pieces {
+                    let span_end = last_user.max(nth);
+                    if frame.work[writer..=span_end].iter().any(|w| {
+                        matches!(w.doing, Doing::Loop { .. } | Doing::Choose { .. })
+                            && self.work_touches_root(w, root_dst)
+                    }) {
+                        ok = false;
+                        break;
+                    }
+                    if (writer..nth).any(|wi| {
+                        Some(wi) != seed_zero
+                            && self.work_touches_root_interval(
+                                &frame.work[wi],
+                                root_dst,
+                                (slice_off, slice_len),
+                                true,
+                                true,
+                            )
+                    }) {
+                        ok = false;
+                        break;
+                    }
+                    if (nth + 1..=last_user).any(|wi| {
+                        self.work_touches_root_interval(
+                            &frame.work[wi],
+                            root_dst,
+                            (slice_off, slice_len),
+                            false,
+                            false,
+                        )
+                    }) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                for &(tmp, slice_off, _, _, _) in &pieces {
+                    let shape = self.tensors[tmp].shape.clone();
+                    let view = self.add(&shape, None, Memory::Elsewhere, Space::Device);
+                    self.tensors[view].within = Some((root_dst, slice_off));
+                    for tensor in self.of.values_mut() {
+                        if *tensor == tmp {
+                            *tensor = view;
+                        }
+                    }
+                }
+                placed.insert(result);
+                if seed_zero.is_some_and(|z| min_writer < z) {
+                    hoisted_roots.insert(root_dst);
+                }
+                if prior.is_none() && dst == root_dst && !self.is_given(root_dst) {
+                    redirected_roots.insert(root_dst, (nth, false));
+                } else if let Some(&tail_wi) = fresh_roots.get(&root_dst) {
+                    redirected_roots.entry(root_dst).or_insert((tail_wi, true));
+                }
+            }
+        }
+        if placed.is_empty() {
+            return HashMap::new();
+        }
+        let mut tagged: Vec<(usize, Work)> = frame.work.drain(..).enumerate().collect();
+        tagged.retain_mut(|(_, work)| crate::fuse::omit_assembled(work, &placed));
+        for root in hoisted_roots {
+            let Some(first_touch) = tagged.iter().position(|(_, w)| self.work_touches_root(w, root)) else {
+                continue;
+            };
+            let Some(seed_pos) = tagged[first_touch + 1..].iter().position(|(_, w)| {
+                matches!(w.doing, Doing::Zero)
+                    && w.reads.is_empty()
+                    && w.writes.len() == 1
+                    && self.of.get(&self.views.is(w.writes[0])) == Some(&root)
+            }) else {
+                continue;
+            };
+            let z = first_touch + 1 + seed_pos;
+            let seed = tagged.remove(z);
+            tagged.insert(first_touch, seed);
+        }
+        let mut out = HashMap::new();
+        for (root, (max_orig_wi, require_seed)) in redirected_roots {
+            let mut min_wi = None;
+            let mut max_wi = None;
+            for (wi, &(orig_wi, ref w)) in tagged.iter().enumerate() {
+                if orig_wi > max_orig_wi {
+                    continue;
+                }
+                if require_seed
+                    && matches!(w.doing, Doing::Zero)
+                    && w.reads.is_empty()
+                    && w.writes.len() == 1
+                    && self.of.get(&self.views.is(w.writes[0])) == Some(&root)
+                {
+                    continue;
+                }
+                let writes_root = w.writes.iter().any(|&v| {
+                    self.of
+                        .get(&self.views.is(v))
+                        .is_some_and(|&t| Tensor::root(&self.tensors, t) == root)
+                });
+                if writes_root {
+                    min_wi.get_or_insert(wi);
+                    max_wi = Some(wi);
+                }
+            }
+            if let (Some(lo), Some(hi)) = (min_wi, max_wi) {
+                out.insert(root, (lo, hi, require_seed));
+            }
+        }
+        frame.work = tagged.into_iter().map(|(_, w)| w).collect();
+        out
+    }
+
+    /// Resolves `value` to `(root_tensor, byte_offset, byte_len)`, accounting for both settled
+    /// tensors (`self.of` + `Tensor.within`) and lazy read views (`self.views.within`) not yet
+    /// materialized by `Placer::tensor`.
+    fn value_interval(&self, value: Value) -> Option<(usize, u64, u64)> {
+        let canonical = self.views.is(value);
+        let len = self.program.values[canonical].bytes() as u64;
+        if let Some(&t) = self.of.get(&canonical) {
+            let (root, off) = self.tensors[t].within.unwrap_or((t, 0));
+            return Some((root, off, len));
+        }
+        let (base, view_off) = self.views.viewed(canonical);
+        let &t = self.of.get(&base)?;
+        let (root, base_off) = self.tensors[t].within.unwrap_or((t, 0));
+        Some((root, base_off + view_off, len))
+    }
+
+    fn work_touches_root(&self, work: &Work, root: usize) -> bool {
+        work.reads.iter().chain(&work.writes).any(|&v| {
+            self.value_interval(v).is_some_and(|(r, _, _)| r == root)
+        })
+    }
+
+    fn work_touches_root_interval(
+        &self,
+        work: &Work,
+        root: usize,
+        (slice_off, slice_len): (u64, u64),
+        include_reads: bool,
+        include_barriers: bool,
+    ) -> bool {
+        if matches!(work.doing, Doing::Node(Node { op: Op::Barrier, .. })) {
+            return include_barriers && self.work_touches_root(work, root);
+        }
+        if matches!(work.doing, Doing::Loop { .. } | Doing::Choose { .. }) {
+            return self.work_touches_root(work, root);
+        }
+        let updates = work.updates();
+        if include_reads {
+            for (ri, &v) in work.reads.iter().enumerate() {
+                let Some((r, off, len)) = self.value_interval(v) else { continue };
+                if r != root {
+                    continue;
+                }
+                // An in-place alias pass-through whose input is already in the destination tensor
+                // (no implicit `Step::copy`) and is never loaded does not read bytes.
+                if let Doing::Loops(loops) = &work.doing
+                    && let Some(&t) = self.of.get(&self.views.is(v))
+                    && updates.iter().any(|&(oi, input)| {
+                        input == ri && self.of.get(&self.views.is(work.writes[oi])) == Some(&t)
+                    })
+                    && !loops.parts.iter().flat_map(|p| &p.nodes).any(|n| {
+                        matches!(n, rime_xla::loops::Node::Load { input, .. } if *input == ri)
+                    })
+                {
+                    continue;
+                }
+                if rime_graph::overlap(off, len, slice_off, slice_len) {
+                    return true;
+                }
+            }
+        }
+        for (oi, &v) in work.writes.iter().enumerate() {
+            let Some((r, off, len)) = self.value_interval(v) else { continue };
+            if r != root {
+                continue;
+            }
+            if let Doing::Loops(loops) = &work.doing
+                && let Some(&t) = self.of.get(&self.views.is(v))
+            {
+                let prior = updates.iter().find_map(|&(out, input)| (out == oi).then_some(input));
+                let in_place_prior = prior.is_none_or(|pi| {
+                    self.of.get(&self.views.is(work.reads[pi])) == Some(&t)
+                });
+                if in_place_prior
+                    && let Some(parts) = crate::fuse::assembled(loops, oi, prior)
+                {
+                    let any_hit = parts.iter().any(|&(in_idx, p_off)| {
+                        let p_val = self.views.is(work.reads[in_idx]);
+                        let p_len = self.program.values[p_val].bytes() as u64;
+                        rime_graph::overlap(off + p_off, p_len, slice_off, slice_len)
+                    });
+                    if any_hit {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            if rime_graph::overlap(off, len, slice_off, slice_len) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The steps that `frame` is once those of its results that can be computed in `goals` are settled there.
     fn steps(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
         self.update_parts(&mut frame);
@@ -941,11 +1389,25 @@ impl Placer<'_> {
                 }
             }
         }
+        let direct = self.direct_parts(&mut frame);
         let bound = self.compile_plains(&frame.work)?;
         let mut steps = Vec::with_capacity(frame.work.len());
         let mut assembly = stacks::Assembly::default();
-        for (work, parameterized) in frame.work.into_iter().zip(bound) {
+        let mut direct_starts: HashMap<usize, usize> = HashMap::new();
+        for (wi, (work, parameterized)) in frame.work.into_iter().zip(bound).enumerate() {
             self.work(work, parameterized, &mut steps, &mut assembly)?;
+            if let Some(emitted) = steps.len().checked_sub(1) {
+                for (&root, &(lo, hi, require_seed)) in &direct {
+                    if wi == lo {
+                        direct_starts.insert(root, emitted);
+                    }
+                    if wi == hi
+                        && let Some(&start_step) = direct_starts.get(&root)
+                    {
+                        assembly.register_direct(start_step, root, emitted, require_seed);
+                    }
+                }
+            }
         }
         assembly.elide(&mut steps, &self.tensors);
         // Those that are what the frame started from may be gone once others are in place.
