@@ -2106,22 +2106,11 @@ mod tests {
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::wire::{
-        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding,
-        TensorDesc,
+        AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding, TensorDesc,
     };
 
     fn b300_target(smem: u32) -> DeviceTarget {
-        DeviceTarget {
-            sm_major: 10,
-            sm_minor: 3,
-            arch_suffix: ArchSuffix::Accelerated,
-            sm_count: 148,
-            clock_mhz: 2032,
-            smem_per_block_optin: smem,
-            l2_bytes: 132_120_576,
-            driver_ptx_major: 0,
-            driver_ptx_minor: 0,
-        }
+        DeviceTarget { smem_per_block_optin: smem, ..DeviceTarget::B300 }
     }
 
     fn tensor(dtype: Dtype, dims: &[u64]) -> TensorDesc {

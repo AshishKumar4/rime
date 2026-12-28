@@ -1985,7 +1985,7 @@ mod tests {
     fn corrected_composite_slots_match_planner_contracts() {
         use std::collections::BTreeMap;
         use crate::plan::{PlanOutcome, plan_region};
-        use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, RegionPlanRequest, TensorDesc};
+        use crate::wire::{AttrValue, DeviceTarget, RegionPlanRequest, TensorDesc};
 
         let eval_atom = |atom: &str, vals: &BTreeMap<String, Option<AttrValue>>| -> bool {
             let atom = atom.trim();
@@ -2091,15 +2091,11 @@ mod tests {
         };
 
         let b300 = DeviceTarget {
-            sm_major: 10,
-            sm_minor: 3,
-            arch_suffix: ArchSuffix::Accelerated,
             sm_count: 160,
             clock_mhz: 1965,
-            smem_per_block_optin: 232_448,
             l2_bytes: 96 * 1024 * 1024,
             driver_ptx_major: 9,
-            driver_ptx_minor: 0,
+            ..DeviceTarget::B300
         };
         let td = |dtype: Dtype, dims: &[u64]| TensorDesc {
             dtype,
