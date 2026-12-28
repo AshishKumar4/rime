@@ -1530,6 +1530,8 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
             }
         }
     }
+}
+
 /// Builds the IEEE 754 `totalOrder` comparator matching `rime-pjrt/src/composed.rs::key()`.
 /// When `swapped` is true, places operand `b` on the LHS and `a` on the RHS (`op(b, a)`).
 fn total_order_before(of: &[Ty], op: Compare, swapped: bool) -> Loops {
