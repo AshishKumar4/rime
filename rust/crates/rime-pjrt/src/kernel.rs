@@ -1072,9 +1072,13 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         attrs: vec![("decay".into(), AttrValue::Str("per_head".into()))],
         has_inplace_accumulator: false,
     };
-    let work = |req: &RegionPlanRequest| {
+    let work_full = |req: &RegionPlanRequest| {
         let PlanOutcome::Accepted(plan) = rime_xla::plan::plan_region(req).unwrap() else { panic!("no plan for {}", req.composite_name) };
         work_of(&req.composite_name, &plan.backend_config, &req.operands, &[]).unwrap()
+    };
+    let work = |req: &RegionPlanRequest| {
+        let (products, turns, _) = work_full(req);
+        (products, turns)
     };
     // Four stripes read one tape, or each forms its own QK product.
     // The per-head case also multiplies the low part of the gated factor.
@@ -1144,7 +1148,12 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         ("mask".into(), AttrValue::Str("causal".into())),
         ("scale".into(), AttrValue::F64(1.0 / 128.0f64.sqrt())),
     ];
-    assert_eq!(work(&request), (16.0 * (2048.0 * 2049.0 / 2.0) * 3.0 * 128.0, 0.0));
+    let (_, _, bwd_dq_cost) = work_full(&request);
+    let bwd_dq_scores = 16.0 * (2048.0 * 2049.0 / 2.0);
+    assert_eq!(work(&request), (bwd_dq_scores * 3.0 * 128.0, 0.0));
+    assert_eq!(bwd_dq_cost.hardware_flops, 2.0 * bwd_dq_scores * 3.0 * 128.0);
+    assert_eq!(bwd_dq_cost.model_flops, 2.0 * bwd_dq_scores * 2.0 * 128.0);
+    assert!(!bwd_dq_cost.bounded && !bwd_dq_cost.unsized);
 
     // A decode with spans uses prefill kernels, despite the name of the
     // source composite. Its queries can reach the entire key cache.
@@ -1159,7 +1168,9 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         ("mask".into(), AttrValue::Str("causal".into())),
         ("scale".into(), AttrValue::F64(0.125)),
     ];
-    assert_eq!(work(&request), (2.0 * 4.0 * 2.0 * 64.0 * (64.0 + 64.0), 0.0));
+    let (dec_prod, dec_turns, dec_cost) = work_full(&request);
+    assert_eq!((dec_prod, dec_turns), (2.0 * 4.0 * 2.0 * 64.0 * (64.0 + 64.0), 0.0));
+    assert!(dec_cost.bounded && !dec_cost.unsized && dec_cost.hardware_flops == 2.0 * dec_prod);
     request.composite_name = rime_xla::schema::COMPOSITE_ATTENTION_DECODE_MERGE.into();
     request.operands = vec![
         tensor(Dtype::F32, &[16, 4, 2, 64]),
