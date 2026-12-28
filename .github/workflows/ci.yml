@@ -22,6 +22,10 @@ on:
         type: choice
         options: ["all", "rust", "packages", "verus", "miri", "kani", "lean"]
         default: "all"
+      candidate:
+        description: "A release candidate: both architectures' wheels too, kept as artifacts"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       upload_artifacts:
@@ -39,11 +43,12 @@ permissions:
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
 # branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping cells already passed on the
-# commit or on the branch parent of a disjoint clean merge); Linux x86-64 and aarch64 release wheels build only when
-# called by release.yml (inputs.upload_artifacts == true). A newer push ends a branch's run, and waits for main's.
+# commit, or on the branch it merges where they read nothing that differs there); both architectures' release wheels build
+# only when called by release.yml (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no
+# candidate's, and waits for main's.
 concurrency:
-  group: ${{ inputs.upload_artifacts && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
-  cancel-in-progress: ${{ !inputs.upload_artifacts && github.ref != 'refs/heads/main' }}
+  group: ${{ (inputs.upload_artifacts || inputs.candidate) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
+  cancel-in-progress: ${{ !inputs.upload_artifacts && !inputs.candidate && github.ref != 'refs/heads/main' }}
 
 jobs:
   # Apart from the others, which run whatever it finds: as the first step of all, a block copied by one merge hid
@@ -101,6 +106,7 @@ jobs:
           INPUT_JOB: ${{ inputs.job }}
           INPUT_UPLOAD_ARTIFACTS: ${{ inputs.upload_artifacts }}
           INPUT_PACKAGES_ONLY: ${{ inputs.packages_only }}
+          INPUT_CANDIDATE: ${{ inputs.candidate }}
         run: python3 tools/ci/plan.py --write-github-output
 
   # Isolated Clippy, doc tests, and JAX host PJRT plugin check.
@@ -126,7 +132,7 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Cache the native Rust clippy toolchain and dependencies
+      - name: Cache shared Rust toolchain, registry, and HiGHS
         uses: actions/cache@v4
         with:
           path: |
@@ -135,9 +141,21 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-            ~/.cache/dew/rust/target
-          key: rime-linux-x86_64-clippy-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
-          restore-keys: rime-linux-x86_64-clippy-
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-rust-base-
+
+      - name: Restore rolling Rust clippy target
+        id: clippy-target
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
+            rime-x86_64-clippy-target-
+
+      - name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
 
       - name: Set up Python 3.12 and ptxas environment
         run: python3 tools/ci/setup_env.py --mode clippy
@@ -152,6 +170,12 @@ jobs:
           CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked --keep-going
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --doc --release --locked --no-fail-fast
 
+      # The digest that names the audits the test shards keep leaves the emitters out. This builds the auditor without them.
+      - name: Build the auditor without the emitters
+        run: |
+          sh tools/rust_toolchain.sh cargo rustc --manifest-path rust/Cargo.toml -p rime-ptx --lib --profile check --locked -- \
+            --cfg rime_auditor -A warnings
+
       - name: Run JAX on the PJRT plugin for the host
         run: |
           set -euo pipefail
@@ -163,6 +187,16 @@ jobs:
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
 
+      - name: Keep the times of the sources this target was built of
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
+
+      - name: Save rolling Rust clippy target on main or initial seed
+        if: (github.ref == 'refs/heads/main' && steps.clippy-target.outputs.cache-hit != 'true') || steps.clippy-target.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: ${{ steps.clippy-target.outputs.cache-primary-key }}
+
   # Compile and enumerate all workspace test binaries once, then hand the archive to only the missing test shards.
   rust-test-build:
     name: Build Rust test binaries (linux-x86_64)
@@ -170,6 +204,7 @@ jobs:
     if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_rust_build == 'true' }}
     outputs:
       bundle_name: ${{ steps.bundle.outputs.name }}
+      auditor: ${{ steps.auditor.outputs.digest }}
     concurrency:
       group: linux-x86_64-test-build-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -188,7 +223,7 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Cache the native Rust test toolchain and dependencies
+      - name: Cache shared Rust toolchain, registry, and HiGHS
         uses: actions/cache@v4
         with:
           path: |
@@ -197,9 +232,21 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-            ~/.cache/dew/rust/target
-          key: rime-linux-x86_64-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
-          restore-keys: rime-linux-x86_64-tests-
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-rust-base-
+
+      - name: Restore rolling Rust test target
+        id: tests-target
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
+            rime-x86_64-tests-target-
+
+      - name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
 
       - name: Set up Python 3.12 environment
         run: python3 tools/ci/setup_env.py --mode test-build
@@ -207,15 +254,29 @@ jobs:
       - name: Ensure pinned Rust toolchain
         run: sh tools/rust_toolchain.sh rustc -vV
 
+      # Under the settings and toolchain the test binaries are built with.
+      - id: auditor
+        name: Name the auditor they hold
+        run: |
+          digest=$(sh tools/rust_toolchain.sh python3 tools/rust_inputs.py auditor-digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - id: bundle
         name: Build and enumerate workspace test binaries once
+        env:
+          TARGET_MATCHED: ${{ steps.tests-target.outputs.cache-matched-key }}
         run: |
           name="rust-test-bundle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          prune_flag=""
+          if [ "${GITHUB_REF:-}" = "refs/heads/main" ] || [ -z "$TARGET_MATCHED" ]; then
+            prune_flag="--prune-target"
+          fi
           python3 tools/ci/test_bundle.py build \
             --manifest-path rust/Cargo.toml \
             --target-dir "$CARGO_TARGET_DIR" \
-            --out "$RUNNER_TEMP/rust-tests.tar.zst"
+            --out "$RUNNER_TEMP/rust-tests.tar.zst" \
+            $prune_flag
 
       - name: Upload prebuilt test bundle
         uses: actions/upload-artifact@v4
@@ -225,6 +286,16 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+
+      - name: Keep the times of the sources this target was built of
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
+
+      - name: Save rolling Rust test target on main or initial seed
+        if: (github.ref == 'refs/heads/main' && steps.tests-target.outputs.cache-hit != 'true') || steps.tests-target.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: ${{ steps.tests-target.outputs.cache-primary-key }}
 
   # Execute only the missing shards from the single prebuilt test bundle (zero Rust compilation here).
   rust-tests:
@@ -259,15 +330,39 @@ jobs:
       - name: Set up ptxas environment
         run: python3 tools/ci/setup_env.py --mode test-run
 
+      # A shard's tests are the same from run to run.
+      - name: Restore the audits this shard's kernels passed under the same auditor
+        id: audits
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/audited
+          key: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-
+
       - name: Rust workspace tests
         env:
           RIME_AUDIT: "1"
         run: |
+          export RIME_AUDITED="$HOME/.cache/dew/audited"
+          mkdir -p "$RIME_AUDITED"
+          echo "AUDITS=$(ls "$RIME_AUDITED" | wc -l)" >> "$GITHUB_ENV"
           python3 tools/ci/test_bundle.py run \
             --bundle "$RUNNER_TEMP/rust-test-bundle/rust-tests.tar.zst" \
-            --target-dir "$CARGO_TARGET_DIR" \
+            --target-dir "$RUNNER_TEMP/rust-tests" \
             --share "${{ matrix.share }}" \
             -- --nocapture
+
+      - name: Count the audits it added
+        id: added
+        if: ${{ !cancelled() }}
+        run: echo "audits=$(($(ls ~/.cache/dew/audited | wc -l) - AUDITS))" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Keep its audits
+        if: ${{ !cancelled() && steps.added.outputs.audits > 0 }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/audited
+          key: ${{ steps.audits.outputs.cache-primary-key }}
 
   # Native manylinux wheels: linux-x86_64 on branch/main when missing, and both linux-x86_64 + linux-aarch64 on release.
   packages:
@@ -387,11 +482,11 @@ jobs:
           PY
 
       - name: Keep the manylinux dependencies for the next release
-        if: inputs.upload_artifacts
+        if: inputs.upload_artifacts || inputs.candidate
         run: bash tools/ci/wheel_deps.sh save
 
       - uses: actions/upload-artifact@v4
-        if: inputs.upload_artifacts
+        if: inputs.upload_artifacts || inputs.candidate
         with:
           name: ${{ env.DEPS }}
           path: ${{ runner.temp }}/wheel-deps.tar.zst
@@ -400,7 +495,7 @@ jobs:
           retention-days: 7
 
       - name: Upload release artifacts
-        if: inputs.upload_artifacts
+        if: inputs.upload_artifacts || inputs.candidate
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
@@ -461,8 +556,23 @@ jobs:
           restore-keys: |
             rime-miri-
 
+      - name: Restore crates that already passed Miri
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/miri-passed
+          key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            rime-miri-passed-
+
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        run: sh tools/miri_checks.sh
+        run: DEW_MIRI_PASSED="$HOME/.cache/dew/miri-passed" bash tools/miri_checks.sh
+
+      - name: Keep crates that passed Miri
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/miri-passed
+          key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
 
   # rime-algebra's harnesses take 22 of all crates' 30 minutes, and run beside the others'.
   kani:
@@ -568,14 +678,16 @@ jobs:
             ~/.cache/dew/rust/cargo/git
           key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
 
-      # What each run adds: the crates' extractions and the proofs' builds, its branch's last, or main's.
-      - name: Cache the extractions and the proofs built
-        uses: actions/cache@v4
+      # What each run adds: the crates' extractions and the proofs' builds, restored from main or an exact match
+      # and saved on main only so branch runs never duplicate 175 MB copies against the repo's 10 GB cache cap.
+      - name: Restore the extractions and the proofs built
+        id: lean-built
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/dew/verify/extracted
             rust/lean/.lake/build
-          key: rime-lean-built-${{ github.run_id }}-${{ github.run_attempt }}
+          key: rime-lean-built-${{ hashFiles('rust/lean/**', 'rust/crates/rime-algebra/src/**', 'rust/crates/rime-algebra/Cargo.toml', 'rust/crates/rime-canon/src/**', 'rust/crates/rime-canon/Cargo.toml', 'rust/crates/rime-cute/src/**', 'rust/crates/rime-cute/Cargo.toml', 'rust/crates/rime-facts/src/**', 'rust/crates/rime-facts/Cargo.toml', 'rust/crates/rime-graph/src/**', 'rust/crates/rime-graph/Cargo.toml', 'rust/crates/rime-ptx/src/**', 'rust/crates/rime-ptx/Cargo.toml', 'rust/crates/rime-schedule/src/**', 'rust/crates/rime-schedule/Cargo.toml', 'rust/crates/rime-xla/src/**', 'rust/crates/rime-xla/Cargo.toml', 'rust/Cargo.lock', 'tools/aeneas_lean.sh') }}
           restore-keys: |
             rime-lean-built-
 
@@ -587,7 +699,11 @@ jobs:
 
       - name: Run Charon/Aeneas extraction diff, Lean build, and Rime.Audit
         run: |
-          sh tools/aeneas_lean.sh
+          if [ "${{ steps.toolchains.outputs.cache-hit }}" = "true" ]; then
+            sh tools/aeneas_lean.sh --check
+          else
+            sh tools/aeneas_lean.sh
+          fi
           # An extraction a week old is made again where it is still asked for, so the cache keeps no crate's every past.
           find ~/.cache/dew/verify/extracted -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} +
 
@@ -598,9 +714,18 @@ jobs:
           path: *lean-toolchains
           key: ${{ steps.toolchains.outputs.cache-primary-key }}
 
-  # The checks of rime-runtime and rime-pjrt-cuda, workspaces of their own, on main where the commit or its disjoint merge
-  # branch parent has not passed them, and in a branch's full run. Beside the others: after them, any red elsewhere hid
-  # that a merge no longer compiled there.
+      - name: Keep the extractions and the proofs built on main
+        if: github.ref == 'refs/heads/main' && steps.lean-built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/extracted
+            rust/lean/.lake/build
+          key: ${{ steps.lean-built.outputs.cache-primary-key }}
+
+  # The checks of rime-runtime and rime-pjrt-cuda, workspaces of their own, on main where neither the commit nor the branch
+  # it merges passed them on what they read, and in a branch's full run. Beside the others: after them, any red elsewhere
+  # hid that a merge no longer compiled there.
   runtime:
     name: Runtime
     needs: passed

@@ -21,11 +21,26 @@ def ordered(x, y):
 
 
 def long(keys, x):
-    """Lines of more elements than are sorted at once, with what goes along with them."""
-    places = jnp.arange(keys.size).reshape(keys.shape)
-    along = lax.sort((keys, x, x * 2, places), num_keys=1, is_stable=True)
-    both = lax.sort((keys, x, places), num_keys=2)
-    return [jnp.sort(x), along, both, lax.top_k(x, 50), lax.top_k(x, 3000)[1], jnp.argsort(keys, 0), jnp.argsort(-x.T, 0)]
+    """Lines of more elements than are sorted at once."""
+    return [jnp.sort(x), jnp.argsort(keys, 0), jnp.argsort(-x.T, 0)]
+
+
+def long_firsts(keys, x):
+    return [lax.top_k(x, 50), lax.top_k(x, 3000)[1]]
+
+
+def long_along(keys, x):
+    """Long lines, with what goes along with them."""
+    return lax.sort((keys, x, x * 2, jnp.arange(keys.size).reshape(keys.shape)), num_keys=1, is_stable=True)
+
+
+def long_pairs(keys, x):
+    """Long lines in the order of two keys."""
+    return lax.sort((keys, x, jnp.arange(keys.size).reshape(keys.shape)), num_keys=2)
+
+
+def ordered_integers(x):
+    return jnp.sort(x), lax.top_k(x, 4), jnp.argsort(-x)
 
 
 def divided(x, y):
@@ -170,11 +185,12 @@ places = np.array([[2, 0, 2, 5], [1, 9, -1, 1]])
 
 PROGRAMS = [
     *[(ordered, ends.astype(dtype), alike.astype(dtype)) for dtype in (np.float32, np.float16, jnp.bfloat16)],
-    *[(lambda x: (jnp.sort(x), lax.top_k(x, 4), jnp.argsort(-x)), alike.astype(dtype)) for dtype in (np.int32, np.int8)],
+    *[(ordered_integers, alike.astype(dtype)) for dtype in (np.int32, np.int8)],
     *[(scattered, normal(62, 6, 8, dtype=dtype), places, normal(63, 2, 4, 8, dtype=dtype)) for dtype in (np.float32, np.float16)],
     *[(scattered, alike[:, :8].astype(dtype), places, alike[:2].reshape(2, 33)[:, :32].reshape(2, 4, 8).astype(dtype))
       for dtype in (np.int32, np.int8, np.uint8)],
-    (long, np.random.default_rng(68).integers(0, 300, (2, 9000)), normal(69, 2, 9000)),
+    *[(line, np.random.default_rng(68).integers(0, 300, (2, 9000)), normal(69, 2, 9000))
+      for line in (long, long_firsts, long_along, long_pairs)],
     *[(divided, normal(70, 5, 4, dtype=dtype) * 9, normal(71, 5, 4, dtype=dtype)) for dtype in (np.float32, np.float16)],
     (counted, places, normal(64, 6, 7)),
     (windows, normal(65, 3, 7, 9)),
