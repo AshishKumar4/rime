@@ -8,7 +8,7 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
-use rime_ptx::codegen::recurrence::{RECURRENCE_CHUNK, step::StagedReadout};
+use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
@@ -1006,7 +1006,9 @@ fn work_of(
                     return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
                 }
                 Recurrence::RecurrentStep | Recurrence::RecurrentStepPool => {
-                    let w = state * (2.0 + delta);
+                    // `step.rs:589` skips delta prediction `vhat = k @ H_{t-1}` when `!has_state_in`.
+                    let delta_pred = f64::from(u8::from(p.delta_rule && p.has_state_in));
+                    let w = state * (2.0 + delta_pred);
                     (w, w, p.has_active, false)
                 }
                 Recurrence::RecurrentStepStaged => {
@@ -1020,8 +1022,13 @@ fn work_of(
                     (hw_w, model_w, masked, false)
                 }
                 Recurrence::RecurrentBackward => {
-                    let w = state * (4.0 + 2.0 * delta);
-                    (w, w, p.has_active, false)
+                    // `step.rs:1595,1618` reconstructs `H_t` (`+1` state MAC) and `step.rs:1519`
+                    // recomputes `vhat` under delta rule (`+delta` state MACs); charge recomputation
+                    // only to hardware FLOPs and scheduler turns, keeping `model_flops` logical.
+                    let has_decay = f64::from(u8::from(p.decay != DecayKind::None));
+                    let model_w = state * (4.0 + 2.0 * delta + has_decay);
+                    let recompute = state * (1.0 + delta);
+                    (model_w + recompute, model_w, p.has_active, false)
                 }
                 // Per token, multiply by the state (K×V) or the chunk's
                 // rows (C×K, C×V). The WY solve also contracts across C.

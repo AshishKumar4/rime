@@ -361,6 +361,22 @@ pub fn validate_bshd_head_contract(
     Ok(())
 }
 
+/// Validates an explicit `key_heads` attribute against rank-4 `Q [B, S, Hk, Dk]` on no-conv staged
+/// recurrence steps. Zero means omitted (derived from `q_dims[2]`).
+pub fn validate_rank4_key_heads(
+    name: &str,
+    explicit_key_heads: u64,
+    q_dims: &[u64],
+) -> Result<(), String> {
+    if explicit_key_heads > 0 && q_dims.len() == 4 && explicit_key_heads != q_dims[2] {
+        return Err(format!(
+            "{name} key_heads={explicit_key_heads} does not match key heads {}",
+            q_dims[2]
+        ));
+    }
+    Ok(())
+}
+
 fn attention_shape(
     operands: &[TensorDesc],
     surface: &AttentionSurface,

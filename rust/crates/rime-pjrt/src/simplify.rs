@@ -329,7 +329,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
-    let mut order_roots: HashMap<Value, Vec<Value>> = HashMap::new();
+    let mut pure_operands: HashMap<Value, Vec<Value>> = HashMap::new();
+    let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
     for body in 0..program.bodies.len() {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         // Only resolve `Slice` through `DynamicUpdateSlice` chains whose results are exclusively
@@ -386,7 +387,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
             }
             mark_order_dependent(&node, &mut order_dependent);
-            record_order_roots(&node, &order_dependent, &mut order_roots);
+            record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
             // Cancel identity casts (`T -> T`) and widening-then-narrowing round trips
             // (`T -> Wide -> T`, e.g. `bf16 -> f32 -> bf16`) so downstream fusion never wraps
             // hardware-TMA operands in no-op software-staged prologues. For IEEE floats whose
@@ -444,7 +445,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         &discarded,
                         &mut hosted,
                         &mut order_dependent,
-                        &mut order_roots,
+                        &pure_operands,
+                        &mut barrier_peers,
                         &mut gather_memo,
                     );
                     record_same(node.results[0], fenced, &mut same, &mut order_dependent);
@@ -568,7 +570,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         &discarded,
                         &mut hosted,
                         &mut order_dependent,
-                        &mut order_roots,
+                        &pure_operands,
+                        &mut barrier_peers,
                         &mut gather_memo,
                     );
                     node.operands[0] = fenced;
@@ -603,7 +606,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         &discarded,
                         &mut hosted,
                         &mut order_dependent,
-                        &mut order_roots,
+                        &pure_operands,
+                        &mut barrier_peers,
                         &mut gather_memo,
                     );
                     record_same(dst, fenced, &mut same, &mut order_dependent);
@@ -643,7 +647,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                             &node.operands,
                             &mut hosted,
                             &mut order_dependent,
-                            &mut order_roots,
+                            &pure_operands,
+                            &mut barrier_peers,
                             &mut gather_memo,
                         );
                         record_same(dst, fenced, &mut same, &mut order_dependent);
@@ -778,51 +783,83 @@ fn record_same(
     same.insert(from, to);
 }
 
-/// Resolves the non-pure ordering roots (e.g., `Op::Barrier` results, outer captures, or body args)
-/// behind `value` so forwarding rules can carry ordering dependencies without retaining intermediate
-/// materialized pure banks (`DUS`/`Concatenate`).
-fn value_order_roots(
-    value: Value,
-    order_dependent: &HashSet<Value>,
-    order_roots: &HashMap<Value, Vec<Value>>,
-) -> Vec<Value> {
-    if !order_dependent.contains(&value) {
-        return Vec::new();
-    }
-    order_roots.get(&value).cloned().unwrap_or_else(|| vec![value])
-}
-
-/// Updates `order_roots` for `node`'s results: non-pure ops anchor their own results, while pure
-/// ops propagate the deduplicated union of their order-dependent operands' roots.
-fn record_order_roots(
+/// Records O(1) immediate reverse edges for pure nodes (and non-zero sibling peers for zero-byte
+/// `Op::Barrier` results) so `fence_discarded_order` can walk non-pure ordering roots lazily with
+/// a visited set only at actual discard sites (`O(|IR|)` overall instead of eager transitive sets).
+fn record_order_edges(
     node: &Node,
-    order_dependent: &HashSet<Value>,
-    order_roots: &mut HashMap<Value, Vec<Value>>,
+    program: &Program,
+    pure_operands: &mut HashMap<Value, Vec<Value>>,
+    barrier_peers: &mut HashMap<Value, Vec<Value>>,
 ) {
-    if !is_pure_value_op(&node.op) {
+    if is_pure_value_op(&node.op) {
+        let deps: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
         for &r in &node.results {
-            order_roots.insert(r, vec![r]);
+            pure_operands.insert(r, deps.clone());
         }
-        return;
-    }
-    let mut roots = Vec::new();
-    for &v in node.operands.iter().chain(&node.captures) {
-        for r in value_order_roots(v, order_dependent, order_roots) {
-            if !roots.contains(&r) {
-                roots.push(r);
+    } else if matches!(node.op, Op::Barrier)
+        && node.results.iter().any(|&r| program.values[r].bytes() == 0)
+    {
+        let nonzero: Vec<Value> = node
+            .results
+            .iter()
+            .copied()
+            .filter(|&r| program.values[r].bytes() > 0)
+            .collect();
+        if !nonzero.is_empty() {
+            for &r in &node.results {
+                if program.values[r].bytes() == 0 {
+                    barrier_peers.insert(r, nonzero.clone());
+                }
             }
         }
     }
-    if !roots.is_empty() {
-        for &r in &node.results {
-            order_roots.insert(r, roots.clone());
+}
+
+/// Lazily collects non-pure ordering roots reachable from `seeds` through `pure_operands` using a
+/// visited set. Zero-byte `Op::Barrier` roots also include their non-zero sibling barrier results
+/// so runtime lowering (`device.rs`, which skips 0-byte tensor handles) preserves the graph edge.
+fn collect_order_roots(
+    seeds: &[Value],
+    order_dependent: &HashSet<Value>,
+    pure_operands: &HashMap<Value, Vec<Value>>,
+    barrier_peers: &HashMap<Value, Vec<Value>>,
+) -> Vec<Value> {
+    let mut stack: Vec<Value> = seeds
+        .iter()
+        .copied()
+        .filter(|v| order_dependent.contains(v))
+        .collect();
+    let mut visited: HashSet<Value> = stack.iter().copied().collect();
+    let mut roots = Vec::new();
+    let mut seen_roots: HashSet<Value> = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if let Some(deps) = pure_operands.get(&v) {
+            for &dep in deps {
+                if order_dependent.contains(&dep) && visited.insert(dep) {
+                    stack.push(dep);
+                }
+            }
+        } else {
+            if seen_roots.insert(v) {
+                roots.push(v);
+            }
+            if let Some(peers) = barrier_peers.get(&v) {
+                for &p in peers {
+                    if seen_roots.insert(p) {
+                        roots.push(p);
+                    }
+                }
+            }
         }
     }
+    roots
 }
 
 /// Preserves ordering edges from `discarded` operands when forwarding/canceling a pure op directly
-/// to `kept_val`: resolves each discarded operand to its non-pure ordering roots (excluding roots
-/// already carried by `kept_val`), and emits a zero-copy `Op::Barrier` over `(kept_val, missing...)`
+/// to `kept_val`: lazily resolves discarded operands to their non-pure ordering roots (including
+/// zero-byte tokens and empty tensors, plus any non-zero barrier sibling peers), excludes roots
+/// already carried by `kept_val`, and emits a zero-copy `Op::Barrier` over `(kept_val, missing...)`
 /// so discarded intermediate banks (`DUS`/`Concatenate`) can still be dead-swept cleanly.
 #[allow(clippy::too_many_arguments)]
 fn fence_discarded_order(
@@ -832,23 +869,23 @@ fn fence_discarded_order(
     discarded: &[Value],
     hosted: &mut HashSet<Value>,
     order_dependent: &mut HashSet<Value>,
-    order_roots: &mut HashMap<Value, Vec<Value>>,
+    pure_operands: &HashMap<Value, Vec<Value>>,
+    barrier_peers: &mut HashMap<Value, Vec<Value>>,
     gather_memo: &mut GatherMemo,
 ) -> Value {
-    if program.values[kept_val].bytes() == 0 {
+    if !discarded.iter().any(|d| order_dependent.contains(d)) {
         return kept_val;
     }
-    let kept_roots = value_order_roots(kept_val, order_dependent, order_roots);
+    let kept_roots: HashSet<Value> =
+        collect_order_roots(&[kept_val], order_dependent, pure_operands, barrier_peers)
+            .into_iter()
+            .collect();
+    let discarded_roots =
+        collect_order_roots(discarded, order_dependent, pure_operands, barrier_peers);
     let mut missing = Vec::new();
-    for &d in discarded {
-        for r in value_order_roots(d, order_dependent, order_roots) {
-            if r != kept_val
-                && program.values[r].bytes() > 0
-                && !kept_roots.contains(&r)
-                && !missing.contains(&r)
-            {
-                missing.push(r);
-            }
+    for r in discarded_roots {
+        if r != kept_val && !kept_roots.contains(&r) {
+            missing.push(r);
         }
     }
     if missing.is_empty() {
@@ -877,9 +914,10 @@ fn fence_discarded_order(
     }
     for &res in &results {
         order_dependent.insert(res);
-        order_roots.insert(res, vec![res]);
     }
-    kept_nodes.push(Node { op: Op::Barrier, operands, results, captures: Vec::new() });
+    let barrier = Node { op: Op::Barrier, operands, results, captures: Vec::new() };
+    record_order_edges(&barrier, program, &mut HashMap::new(), barrier_peers);
+    kept_nodes.push(barrier);
     gather_memo.clear();
     fenced_kept
 }

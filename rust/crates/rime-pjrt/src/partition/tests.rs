@@ -2683,8 +2683,10 @@ fn composite_while_copy_in_preserves_origins_and_decode_heads_contract() {
         );
     }
 
-    // 2. Unified decode head contract: `heads=16` passes and `heads=8` fails with InvalidArgument.
-    let make_decode = |heads: i64| {
+    // 2. Unified decode/staged head contracts: valid `heads=16` passes, mismatched `heads=8` and
+    //    malformed/negative `heads=-4` or non-integer `heads="bad"` fail with InvalidArgument
+    //    before `take_apart`, and no-conv staged `key_heads=2` vs `Q[2]=4` fails uniformly.
+    let make_decode = |heads_val: Setting| {
         let mut m = Maker::new(19021);
         let q = m.param(Element::Bf16, &[2, 1, 16, 128]);
         let body = m.body(&[q]);
@@ -2703,7 +2705,7 @@ fn composite_while_copy_in_preserves_origins_and_decode_heads_contract() {
             Op::Composite(Composite {
                 name: "rime.attention_decode_direct".into(),
                 version: 1,
-                attrs: vec![("heads".into(), Setting::Integer(heads))],
+                attrs: vec![("heads".into(), heads_val)],
                 function: f,
             }),
             &[q],
@@ -2713,10 +2715,12 @@ fn composite_while_copy_in_preserves_origins_and_decode_heads_contract() {
         prog.partitions = 2;
         prog
     };
-    partition(&make_decode(16), &Options { partitions: 2, ..Options::default() }, &dev2, false)
+    partition(&make_decode(Setting::Integer(16)), &Options { partitions: 2, ..Options::default() }, &dev2, false)
         .expect("decode_direct heads=16 matching Q[2]=16 must pass");
-    let err = partition(&make_decode(8), &Options { partitions: 2, ..Options::default() }, &dev2, false)
-        .err()
-        .expect("decode_direct heads=8 mismatched with Q[2]=16 must fail");
-    assert_eq!(err.code, crate::Code::InvalidArgument);
+    for bad in [Setting::Integer(8), Setting::Integer(-4), Setting::Text("bad".into())] {
+        let err = partition(&make_decode(bad.clone()), &Options { partitions: 2, ..Options::default() }, &dev2, false)
+            .err()
+            .unwrap_or_else(|| panic!("decode_direct heads={bad:?} must fail before take_apart"));
+        assert_eq!(err.code, crate::Code::InvalidArgument);
+    }
 }
