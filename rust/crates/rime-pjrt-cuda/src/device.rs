@@ -24,30 +24,48 @@ use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, 
 use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Rendezvous, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
-/// Maps a live CUDA 13+ driver version (`cuDriverGetVersion`: `major * 1000 + minor * 10`) to its
-/// maximum supported PTX ISA (`CUDA 13.0 -> 9.0`, `13.1 -> 9.1`, `13.2 -> 9.2`, `13.3 -> 9.3`,
-/// `13.4 -> 9.4`, and `14+ -> 10.0`).
+/// Minimum CUDA driver version supported by `rime_cuda` (CUDA 12.8 / NVIDIA driver 570+).
+const MIN_CUDA_DRIVER_VERSION: i32 = 12_080;
+
+/// Maps a live CUDA 12.8+ driver version (`cuDriverGetVersion`: `major * 1000 + minor * 10`) to
+/// its maximum supported PTX ISA (`12.8 -> 8.7`, `12.9 -> 8.8`, `13.x -> 9.x`, `14+ -> 10.0`).
 fn driver_ptx_for_cuda_version(version: i32) -> (u16, u16) {
     let major = version / 1000;
     let minor = ((version % 1000) / 10).max(0) as u16;
-    if major > 13 {
-        (10, 0)
-    } else if major == 13 {
-        (9, minor)
+    match (major, minor) {
+        (12, 8) => (8, 7),
+        (12, 9..) => (8, 8),
+        (13, m) => (9, m),
+        (14.., _) => (10, 0),
+        _ => (8, 7),
+    }
+}
+
+fn driver_too_old_error(version: i32) -> Error {
+    Error::unavailable(format!(
+        "rime_cuda needs NVIDIA driver 570 or later (CUDA 12.8); this one is {}.{}",
+        version / 1000,
+        (version % 1000) / 10
+    ))
+}
+
+fn check_driver_floor(version: i32) -> Result<(), Error> {
+    if version < MIN_CUDA_DRIVER_VERSION {
+        Err(driver_too_old_error(version))
     } else {
-        rime_pjrt::DEFAULT_DRIVER_PTX
+        Ok(())
     }
 }
 
 fn unavailable_driver_error(why: DriverError, load_error: Option<&sys::DynLoadError>) -> Error {
-    if let Some(sys::DynLoadError::RuntimeTooOld { runtime_version, .. }) = load_error {
-        Error::unavailable(format!(
-            "rime_cuda needs NVIDIA driver 580 or later (CUDA 13.0); this one is {}.{}",
-            runtime_version / 1000,
-            (runtime_version % 1000) / 10
-        ))
-    } else {
-        Error::unavailable(RuntimeError::from(why).to_string())
+    match load_error {
+        Some(sys::DynLoadError::RuntimeTooOld { runtime_version, .. })
+            if (*runtime_version as i32) < MIN_CUDA_DRIVER_VERSION =>
+        {
+            driver_too_old_error(*runtime_version as i32)
+        }
+        Some(err @ sys::DynLoadError::RuntimeTooOld { .. }) => Error::unavailable(err.to_string()),
+        _ => Error::unavailable(RuntimeError::from(why).to_string()),
     }
 }
 
@@ -251,6 +269,9 @@ impl Cuda {
         let count = Context::device_count()
             .map_err(|why| unavailable_driver_error(why, sys::cuda_driver_load_error()))?
             as usize;
+        let driver = rime_runtime::driver_version()
+            .map_err(|why| Error::unavailable(RuntimeError::from(why).to_string()))?;
+        check_driver_floor(driver)?;
         let mut devices = Vec::with_capacity(count);
         let mut targets = Vec::with_capacity(count);
         for ordinal in 0..count {
@@ -2528,18 +2549,27 @@ mod tests {
 
     #[test]
     fn driver_version_maps_to_ptx_isa_and_typed_floor_refusal() {
+        assert_eq!(driver_ptx_for_cuda_version(12_080), (8, 7));
+        assert_eq!(driver_ptx_for_cuda_version(12_090), (8, 8));
         assert_eq!(driver_ptx_for_cuda_version(13_000), (9, 0));
         assert_eq!(driver_ptx_for_cuda_version(13_010), (9, 1));
         assert_eq!(driver_ptx_for_cuda_version(13_020), (9, 2));
         assert_eq!(driver_ptx_for_cuda_version(13_030), (9, 3));
         assert_eq!(driver_ptx_for_cuda_version(13_040), (9, 4));
         assert_eq!(driver_ptx_for_cuda_version(14_000), (10, 0));
+        assert_eq!(check_driver_floor(12_060).unwrap_err().code, rime_pjrt::Code::Unavailable);
+        assert!(check_driver_floor(12_080).is_ok());
+        assert!(check_driver_floor(13_040).is_ok());
         let why = DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_INITIALIZED);
-        let old = sys::DynLoadError::RuntimeTooOld { compile_version: 13_000, runtime_version: 12_080 };
+        let old = sys::DynLoadError::RuntimeTooOld { compile_version: 12_080, runtime_version: 11_080 };
+        let mismatch = sys::DynLoadError::RuntimeTooOld { compile_version: 13_040, runtime_version: 12_080 };
         let floor_err = unavailable_driver_error(why, Some(&old));
+        let mismatch_err = unavailable_driver_error(why, Some(&mismatch));
         let raw_err = unavailable_driver_error(why, None);
         assert_eq!(floor_err.code, rime_pjrt::Code::Unavailable);
+        assert_eq!(mismatch_err.code, rime_pjrt::Code::Unavailable);
         assert_eq!(raw_err.code, rime_pjrt::Code::Unavailable);
         assert_ne!(floor_err.message, raw_err.message);
+        assert_eq!(mismatch_err.message, mismatch.to_string());
     }
 }

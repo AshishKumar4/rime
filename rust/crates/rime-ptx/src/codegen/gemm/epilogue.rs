@@ -1529,25 +1529,22 @@ pub(crate) fn emit_stage_cached_gathered_rows(
     let looped = tile_rows * row_bytes > vec_stride;
     // Eight rows of the stage lie together: `row_bytes / 16` core matrices of 128 bytes.
     let group_bytes = 8 * row_bytes;
+    let invariant_k = looped && vec_stride.is_multiple_of(group_bytes);
+    let row_step = 8 * (vec_stride / group_bytes);
 
     body.push(format!("setp.ge.u32 %p_v, %r_t16, {valid_bytes};"));
     body.push(format!("@%p_v bra L_STG_DONE_{tag};"));
     body.push("mov.u32 %r_off, %r_t16;".into());
-    body.push(format!("@!{aligned} bra L_SCAL_{tag};"));
-    for whole in [true, false] {
-        let walk = if whole { format!("L_VEC_{tag}") } else { format!("L_SCAL_{tag}") };
-        if !whole {
-            body.push(format!("bra L_STG_DONE_{tag};"));
-        }
-        body.push(format!("{walk}:"));
-        // The piece at `off` of the stage: row `8 * (off / group) + (off % group / 16) % 8` of the tile, its byte
-        // `16 * (off % group / 128)` of the row.
+    if invariant_k {
+        // Every iteration steps by an exact multiple of `group_bytes`, so `%r_off % group_bytes`
+        // (and thus `%r_lc`, `%p_k_in`, clamped byte count `%r_st0`, and `gptr + %r_lc`) stays
+        // loop-invariant across all `L_VEC`/`L_SCAL` rounds; only row index `%r_lr` and `%r_dst` step.
         if group_bytes.is_power_of_two() {
-            body.push(format!("shr.u32 %r_lr, %r_off, {};", group_bytes.trailing_zeros()));
-            body.push(format!("and.b32 %r_remk, %r_off, {};", group_bytes - 1));
+            body.push(format!("shr.u32 %r_lr, %r_t16, {};", group_bytes.trailing_zeros()));
+            body.push(format!("and.b32 %r_remk, %r_t16, {};", group_bytes - 1));
         } else {
-            body.push(format!("div.u32 %r_lr, %r_off, {group_bytes};"));
-            body.push(format!("rem.u32 %r_remk, %r_off, {group_bytes};"));
+            body.push(format!("div.u32 %r_lr, %r_t16, {group_bytes};"));
+            body.push(format!("rem.u32 %r_remk, %r_t16, {group_bytes};"));
         }
         body.push("shl.b32 %r_lr, %r_lr, 3;".into());
         body.push("shr.u32 %r_lc, %r_remk, 7;".into());
@@ -1555,23 +1552,67 @@ pub(crate) fn emit_stage_cached_gathered_rows(
         body.push("shr.u32 %r_remk, %r_remk, 4;".into());
         body.push("and.b32 %r_remk, %r_remk, 7;".into());
         body.push("or.b32 %r_lr, %r_lr, %r_remk;".into());
-        body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
-        body.push("shl.b32 %r_remk, %r_lr, 2;".into());
-        body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
-        body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
-        body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+        body.push(format!("add.u32 %r_dst, {sbase}, %r_t16;"));
         body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
         body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-        // Bytes of the piece the row holds, none past its end or of no row (whose address is row 0's).
-        body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
-        body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
-        body.push("min.u32 %r_remk, %r_remk, 16;".into());
-        body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
-        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+        body.push(format!("sub.u32 %r_st0, {k_bytes}, %r_lc;"));
+        body.push("min.u32 %r_st0, %r_st0, 16;".into());
+        body.push("selp.u32 %r_st0, %r_st0, 0, %p_k_in;".into());
+        body.push("selp.u32 %r_lc, %r_lc, 0, %p_k_in;".into());
         body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+        body.push(format!("add.u64 %rd_st_tmp, {gptr}, %rd_ep_ptr;"));
+    }
+    body.push(format!("@!{aligned} bra L_SCAL_{tag};"));
+    for whole in [true, false] {
+        let walk = if whole { format!("L_VEC_{tag}") } else { format!("L_SCAL_{tag}") };
+        if !whole {
+            body.push(format!("bra L_STG_DONE_{tag};"));
+        }
+        body.push(format!("{walk}:"));
+        if invariant_k {
+            body.push("shl.b32 %r_remk, %r_lr, 2;".into());
+            body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
+            body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
+            body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            body.push("selp.u32 %r_tmp, %r_src_row, 0, %p_r_in;".into());
+            body.push("selp.u32 %r_remk, %r_st0, 0, %p_r_in;".into());
+            body.push(format!("mul.wide.u32 %rd_ep_off, %r_tmp, {k_bytes};"));
+            body.push("add.u64 %rd_ep_ptr, %rd_st_tmp, %rd_ep_off;".into());
+        } else {
+            // The piece at `off` of the stage: row `8 * (off / group) + (off % group / 16) % 8` of the tile, its byte
+            // `16 * (off % group / 128)` of the row.
+            if group_bytes.is_power_of_two() {
+                body.push(format!("shr.u32 %r_lr, %r_off, {};", group_bytes.trailing_zeros()));
+                body.push(format!("and.b32 %r_remk, %r_off, {};", group_bytes - 1));
+            } else {
+                body.push(format!("div.u32 %r_lr, %r_off, {group_bytes};"));
+                body.push(format!("rem.u32 %r_remk, %r_off, {group_bytes};"));
+            }
+            body.push("shl.b32 %r_lr, %r_lr, 3;".into());
+            body.push("shr.u32 %r_lc, %r_remk, 7;".into());
+            body.push("shl.b32 %r_lc, %r_lc, 4;".into());
+            body.push("shr.u32 %r_remk, %r_remk, 4;".into());
+            body.push("and.b32 %r_remk, %r_remk, 7;".into());
+            body.push("or.b32 %r_lr, %r_lr, %r_remk;".into());
+            body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
+            body.push("shl.b32 %r_remk, %r_lr, 2;".into());
+            body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
+            body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
+            body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+            body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
+            body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            // Bytes of the piece the row holds, none past its end or of no row (whose address is row 0's).
+            body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
+            body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
+            body.push("min.u32 %r_remk, %r_remk, 16;".into());
+            body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
+            body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+        }
         if whole {
             body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
         } else {
@@ -1583,6 +1624,10 @@ pub(crate) fn emit_stage_cached_gathered_rows(
             }
         }
         if looped {
+            if invariant_k {
+                body.push(format!("add.u32 %r_lr, %r_lr, {row_step};"));
+                body.push(format!("add.u32 %r_dst, %r_dst, {vec_stride};"));
+            }
             body.push(format!("add.u32 %r_off, %r_off, {vec_stride};"));
             body.push(format!("setp.lt.u32 %p_v, %r_off, {valid_bytes};"));
             body.push(format!("@%p_v bra {walk};"));

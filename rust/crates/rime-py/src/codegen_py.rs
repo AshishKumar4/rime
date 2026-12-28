@@ -12,7 +12,7 @@ use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
 use rime_xla::plan::{
     OutputDims as XlaOutputDims, PlanOutcome, plan_composite_output_dims,
-    plan_region_with_output_dims,
+    plan_region_standalone_with_output_dims,
 };
 use rime_xla::schema::{
     AttrDefault as XlaAttrDefault, COMPOSITE_SCHEMAS, COMPOSITE_VERSION, IO_DTYPE_TAGS,
@@ -43,7 +43,8 @@ use rime_ptx::codegen::gemm::{
     derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_ptx, emit_grouped_gmm_ptx,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx,
     emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
-    emit_stage4_gemm_ptx_with_facts, plan_stage4_gemm_with_facts, validate_gemm_round_pre_act,
+    emit_stage4_gemm_ptx_with_facts, plan_grouped_gmm_with_facts, plan_stage4_gemm_with_facts,
+    validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{
@@ -2282,6 +2283,21 @@ fn codegen_plan_gemm_launch<'py>(
         planned
             .launch_plan
             .ok_or_else(|| val_err("dense gemm planner returned no launch plan"))?
+    } else if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+        let spec = GroupedGemmSpec {
+            target_sm: sm,
+            req,
+            b_kn,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales,
+            round_pre_act,
+        };
+        let planned = plan_grouped_gmm_with_facts(spec, facts)
+            .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
+        planned
+            .launch_plan
+            .ok_or_else(|| val_err("grouped gmm planner returned no launch plan"))?
     } else {
         derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE)
             .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?
@@ -5201,9 +5217,12 @@ fn xla_composite_output_dims<'py>(
     }
 }
 
-/// Emission-free XLA composite admission query backed directly by `rime_xla::plan::plan_region`
-/// (the exact single source of truth called by XLA's `RimeCompositeRewriter`, validating target
-/// hardware, composite contract, and launch ABI without emitting PTX on Stage 4 families).
+/// Emission-free XLA composite admission query backed by `rime_xla::plan::plan_region_standalone_with_output_dims`.
+///
+/// Admits plain dense products at trace time so emitted `rime.gemm` composites remain eligible for
+/// post-emission fusion (`rms_split_fusion`, `boundary_fusion`, `b_parts=2`, saved RMS stats);
+/// unfused plain dense products on reference-deferred targets are handed back to XLA in
+/// `rime_xla::plan::plan_region` unless explicitly requested (`explicit=true`).
 ///
 /// Accepts concrete shape descriptors either as `(dtype, dims)` tuples or objects with `.dtype`
 /// and `.shape` attributes (such as `jax.ShapeDtypeStruct` or array values). Returns
@@ -5254,7 +5273,7 @@ fn codegen_plan_xla_composite<'py>(
         driver_ptx_minor,
     )?;
     let out = PyDict::new(py);
-    let res = plan_region_with_output_dims(&req).map_err(map_xla_plan_error)?;
+    let res = plan_region_standalone_with_output_dims(&req).map_err(map_xla_plan_error)?;
     out.set_item("seconds", res.gemm_seconds().map_err(map_xla_plan_error)?)?;
     match res.outcome {
         PlanOutcome::Accepted(resp) => {

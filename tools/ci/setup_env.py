@@ -18,17 +18,34 @@ PACKAGING_PKGS = (
     "ziglang==0.17.1",
     "cargo-zigbuild==0.25.0",
 )
-# Build-time CUDA 13.0 headers + libclang for `bindgen` in `rime-pjrt-cuda` (`cuda-bindings`);
-# building against 13.0 (driver 580+) covers CUDA 13.0..13.4 hosts without requiring 13.4 drivers
+# Build-time CUDA 12.8 headers + libclang for `bindgen` in `rime-pjrt-cuda` (`cuda-bindings`);
+# building against 12.8 (driver 570+) produces one binary covering CUDA 12.8 through CUDA 13.x
 # (`libcuda.so.1` and `libnccl.so.2` are loaded via `dlopen` at runtime, zero NVIDIA files bundled).
 CUDA_HEADER_PKGS = (
-    "nvidia-cuda-runtime==13.0.88",
-    "nvidia-cuda-crt==13.0.88",
-    "nvidia-curand==10.4.4.72",
-    "nvidia-cuda-nvcc==13.0.88",
+    "nvidia-cuda-runtime-cu12==12.8.90",
+    "nvidia-cuda-nvcc-cu12==12.8.93",
+    "nvidia-curand-cu12==10.3.9.90",
     "libclang==18.1.1",
 )
 PTXAS_PKGS = ("nvidia-cuda-nvcc==13.4.92",)
+
+
+def stage_cuda_headers(site: Path, dest: Path) -> Path:
+    """Merge CUDA 12 split wheel include trees (`nvidia/{cuda_runtime,cuda_nvcc,curand}/include`)
+    into one `dest/include` toolkit root that `cuda-bindings` binds directly."""
+    inc = dest / "include"
+    if dest.exists():
+        shutil.rmtree(dest)
+    inc.mkdir(parents=True)
+    for sub in ("cuda_runtime", "cuda_nvcc", "curand"):
+        src = site / "nvidia" / sub / "include"
+        if not src.is_dir():
+            raise FileNotFoundError(f"CUDA 12 header directory missing: {src}")
+        shutil.copytree(src, inc, dirs_exist_ok=True)
+    for hdr in ("cuda.h", "curand.h"):
+        if not (inc / hdr).is_file():
+            raise FileNotFoundError(f"CUDA 12 header missing after staging: {inc / hdr}")
+    return dest
 
 
 def _run(cmd: list[str]) -> str:
@@ -138,10 +155,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         site = Path(_run([str(py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]))
-        cuda_toolkit = site / "nvidia" / "cu13"
+        cuda_toolkit = stage_cuda_headers(site, runner_temp / "cuda-12.8")
         libclang_dir = site / "clang" / "native"
-        if not (cuda_toolkit / "include" / "cuda.h").is_file():
-            raise FileNotFoundError(f"CUDA headers missing under {cuda_toolkit}")
         if not libclang_dir.is_dir():
             raise FileNotFoundError(f"libclang native dir missing under {libclang_dir}")
 
