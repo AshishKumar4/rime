@@ -316,30 +316,27 @@ theorem composed_layout_new_spec (swz : swizzle.Swizzle) (offset : U64) (l : lay
 involution recovery `swizzle(addr) = offset + crd2idx(layout, idx)`. -/
 theorem composed_layout_crd2idx_spec (self : swizzle.ComposedLayout) (idx : U64)
     (hswz : SwizzleOk self.swizzle)
-    (hs_fit : (intTupleLeaves self.layout.shape).length ≤ Usize.max)
-    (hd_fit : (intTupleLeaves self.layout.stride).length ≤ Usize.max) :
+    (hs_fit : (intTupleLeaves self.layout.shape).length ≤ Usize.max) :
     swizzle.ComposedLayout.crd2idx self idx ⦃ r =>
       let lin := self.offset.val +
         crd2idxPrefix (layoutFlatModes self.layout) idx.val (layoutFlatModes self.layout).length
       match r with
       | .Err .CongruenceMismatch =>
-          (intTupleLeaves self.layout.shape).length ≠ (intTupleLeaves self.layout.stride).length
+          intTupleCongruent self.layout.shape self.layout.stride = false
       | .Err .ZeroExtent =>
-          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
+          intTupleCongruent self.layout.shape self.layout.stride = true ∧
           ∃ x ∈ intTupleLeaves self.layout.shape, x.val = 0
       | .Err .Overflow =>
-          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.layout.shape, 0 < x.val) ∧
+          LayoutOk self.layout ∧
           U64.max < lin
       | .Err _ => False
       | .Ok addr =>
-          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.layout.shape, 0 < x.val) ∧
+          LayoutOk self.layout ∧
           lin ≤ U64.max ∧
           addr.val = swizzleNat self.swizzle.bits.val self.swizzle.base.val self.swizzle.shift.val lin ∧
           swizzleNat self.swizzle.bits.val self.swizzle.base.val self.swizzle.shift.val addr.val = lin ⦄ := by
   unfold swizzle.ComposedLayout.crd2idx
-  apply WP.spec_bind (layout_crd2idx_spec self.layout idx hs_fit hd_fit)
+  apply WP.spec_bind (layout_crd2idx_spec self.layout idx hs_fit)
   intro r1 hr1
   cases r1 with
   | Err e =>
@@ -351,21 +348,21 @@ theorem composed_layout_crd2idx_spec (self : swizzle.ComposedLayout) (idx : U64)
     | Overflow =>
       simp [core.result.Result.Insts.CoreOpsTry.branch,
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-      exact ⟨hr1.1, hr1.2.1, by omega⟩
+      exact ⟨hr1.1, by omega⟩
     | CongruenceMismatch =>
       simp [core.result.Result.Insts.CoreOpsTry.branch,
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
       exact hr1
     | _ => exact False.elim hr1
   | Ok lin0 =>
-    obtain ⟨hlen, hpos, hlin0, _⟩ := hr1
+    obtain ⟨hlok, hlin0, _⟩ := hr1
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok, lift]
     cases hadd : U64.checked_add self.offset lin0 with
     | none =>
       simp [core.option.Option.ok_or, bind_ok,
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
       have hov := u64_checked_add_none hadd
-      exact ⟨hlen, hpos, by rw [← hlin0]; exact hov⟩
+      exact ⟨hlok, by rw [← hlin0]; exact hov⟩
     | some shifted =>
       have hsh := u64_checked_add_some hadd
       have hsh_le : shifted.val ≤ U64.max := by scalar_tac
@@ -373,14 +370,14 @@ theorem composed_layout_crd2idx_spec (self : swizzle.ComposedLayout) (idx : U64)
       apply WP.spec_bind (swizzle_apply_u64_spec self.swizzle hswz shifted)
       rintro addr ⟨haddr, hinv, _, _⟩
       rw [WP.spec_ok]
-      refine ⟨hlen, hpos, by rw [← hlin0, ← hsh]; exact hsh_le, ?_, ?_⟩
+      refine ⟨hlok, by rw [← hlin0, ← hsh]; exact hsh_le, ?_, ?_⟩
       · rw [← hlin0, ← hsh]; exact haddr
       · rw [← hlin0, ← hsh]; exact hinv
 
 /-- `TiledMma::accum_layout` builds the exact 2D row-major `(tile_m, tile_n)` accumulator `Layout`
 with `size = cosize = tile_m * tile_n` and `strides = [tile_n, 1]`: returns `Err Overflow` iff
-`tile_mnk` overflows `u32`, `Err ZeroExtent` iff `tile_m = 0 ∨ tile_n = 0`, and is guaranteed `Ok`
-on every valid representable `TiledMma` (since `u32::MAX * u32::MAX < u64::MAX`). -/
+`tile_mnk` overflows `u32`, `Err ZeroExtent` iff `tile_mnk` succeeds and `tile_m = 0 ∨ tile_n = 0`,
+and is guaranteed `Ok` on every valid representable `TiledMma` (since `u32::MAX * u32::MAX < u64::MAX`). -/
 theorem tiled_mma_accum_layout_spec (self : mma.TiledMma) :
     mma.TiledMma.accum_layout self ⦃ r =>
       let tm := self.atom.m.val * (self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val
@@ -505,13 +502,6 @@ def layoutRankNat (self : layout.Layout) : ℕ :=
   | .Leaf _ => 1
   | .Tuple v => v.val.length
 
-/-- Top-level shape/stride structural congruence check (O(1) shallow match). -/
-def layoutTopMatch (self : layout.Layout) : Prop :=
-  match self.shape, self.stride with
-  | .Leaf _, .Leaf _ => True
-  | .Tuple sv, .Tuple dv => sv.val.length = dv.val.length
-  | _, _ => False
-
 /-- Pure top-level child extraction `self.mode(idx)`. -/
 def layoutModeAt (self : layout.Layout) (idx : ℕ) : Option layout.Layout :=
   match self.shape, self.stride with
@@ -524,77 +514,76 @@ def layoutModeAt (self : layout.Layout) (idx : ℕ) : Option layout.Layout :=
 
 /-- Exact error characterization of `Layout::mode`. -/
 def LayoutModeErrorSpec (self : layout.Layout) (idx : ℕ) : layout.LayoutError → Prop
-  | .CongruenceMismatch =>
-      ¬layoutTopMatch self ∨
-      ∃ sub, layoutModeAt self idx = some sub ∧ intTupleCongruent sub.shape sub.stride = false
-  | .OutOfBounds => layoutTopMatch self ∧ layoutRankNat self ≤ idx
+  | .CongruenceMismatch => intTupleCongruent self.shape self.stride = false
+  | .OutOfBounds => intTupleCongruent self.shape self.stride = true ∧ layoutRankNat self ≤ idx
   | .ZeroExtent =>
-      ∃ sub, layoutModeAt self idx = some sub ∧
-        intTupleCongruent sub.shape sub.stride = true ∧
-        ∃ x ∈ intTupleLeaves sub.shape, x.val = 0
+      intTupleCongruent self.shape self.stride = true ∧
+      ∃ sub, layoutModeAt self idx = some sub ∧ ∃ x ∈ intTupleLeaves sub.shape, x.val = 0
   | _ => False
 
 /-- `Layout::mode` characterizes every error variant (`CongruenceMismatch`, `OutOfBounds`,
-`ZeroExtent`) and on `Ok sub` returns the exact valid `LayoutOk` top-level child `layoutModeAt`. -/
+`ZeroExtent`) after full structural congruence validation and on `Ok sub` returns the exact valid
+`LayoutOk` top-level child `layoutModeAt`. -/
 theorem layout_mode_spec (self : layout.Layout) (mode_idx : Usize)
     (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max) :
     layout.Layout.mode self mode_idx ⦃ r =>
       match r with
       | .Err e => LayoutModeErrorSpec self mode_idx.val e
-      | .Ok sub => LayoutOk sub ∧ layoutModeAt self mode_idx.val = some sub ⦄ := by
+      | .Ok sub =>
+          intTupleCongruent self.shape self.stride = true ∧
+          LayoutOk sub ∧ layoutModeAt self mode_idx.val = some sub ⦄ := by
   unfold layout.Layout.mode
-  rcases self with ⟨sh, st⟩
-  dsimp only
-  cases sh with
-  | Leaf s =>
-    cases st with
-    | Leaf d =>
-      by_cases h0 : mode_idx = 0#usize
-      · rw [ite_eq_left h0]
-        have hv0 : mode_idx.val = 0 := by rw [h0]; rfl
-        apply WP.spec_mono (layout_new_spec (.Leaf s) (.Leaf d) hs_fit)
-        intro r hr
-        cases r with
-        | Err e =>
-          cases e with
-          | CongruenceMismatch =>
-            exact Or.inr ⟨{ shape := .Leaf s, stride := .Leaf d }, by simp [layoutModeAt, hv0], hr⟩
-          | ZeroExtent =>
-            exact ⟨{ shape := .Leaf s, stride := .Leaf d }, by simp [layoutModeAt, hv0], hr⟩
-          | _ => exact False.elim hr
-        | Ok sub =>
-          obtain ⟨hlok, rfl⟩ := hr
-          exact ⟨hlok, by simp [layoutModeAt, hv0]⟩
-      · rw [ite_eq_right h0, WP.spec_ok]
-        have hne0 : mode_idx.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq h)
-        exact ⟨trivial, by simp [layoutRankNat]; omega⟩
-    | Tuple dv =>
-      dsimp only; rw [WP.spec_ok]; exact Or.inl (by simp [layoutTopMatch])
-  | Tuple sv =>
-    cases st with
-    | Leaf d =>
-      dsimp only; rw [WP.spec_ok]; exact Or.inl (by simp [layoutTopMatch])
-    | Tuple dv =>
-      dsimp only
-      by_cases hlen : alloc.vec.Vec.len sv ≠ alloc.vec.Vec.len dv
-      · have hne : (alloc.vec.Vec.len sv != alloc.vec.Vec.len dv) = true := bne_iff_ne.mpr hlen
-        rw [ite_eq_left hne, WP.spec_ok]
-        have hlv : sv.val.length ≠ dv.val.length := fun h =>
-          hlen (UScalar.eq_of_val_eq (by simpa [alloc.vec.Vec.len] using h))
-        exact Or.inl (by simp [layoutTopMatch, hlv])
-      · have hbe : (alloc.vec.Vec.len sv != alloc.vec.Vec.len dv) = false :=
-          bne_eq_false_iff_eq.mpr (not_not.mp hlen)
-        simp only [hbe, Bool.false_eq_true, ↓reduceIte]
-        have hlv : sv.val.length = dv.val.length := by
-          have := not_not.mp hlen
-          have := congrArg UScalar.val this
-          simpa [alloc.vec.Vec.len] using this
+  apply WP.spec_bind (layout_check_congruent_spec self)
+  intro rc hrc
+  cases rc with
+  | Err e =>
+    obtain ⟨rfl, hnc⟩ := hrc
+    simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok,
+      LayoutModeErrorSpec, hnc]
+  | Ok _ =>
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    rcases self with ⟨sh, st⟩
+    dsimp only at hrc hs_fit ⊢
+    cases sh with
+    | Leaf s =>
+      cases st with
+      | Leaf d =>
+        by_cases h0 : mode_idx = 0#usize
+        · rw [ite_eq_left h0]
+          have hv0 : mode_idx.val = 0 := by rw [h0]; rfl
+          apply WP.spec_mono (layout_new_spec (.Leaf s) (.Leaf d) hs_fit)
+          intro r hr
+          cases r with
+          | Err e =>
+            cases e with
+            | CongruenceMismatch => rw [hrc] at hr; exact nomatch hr
+            | ZeroExtent =>
+              exact ⟨hrc, { shape := .Leaf s, stride := .Leaf d }, by simp [layoutModeAt, hv0], hr.2⟩
+            | _ => exact False.elim hr
+          | Ok sub =>
+            obtain ⟨hlok, rfl⟩ := hr
+            exact ⟨hrc, hlok, by simp [layoutModeAt, hv0]⟩
+        · rw [ite_eq_right h0, WP.spec_ok]
+          have hne0 : mode_idx.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq h)
+          exact ⟨hrc, by simp [layoutRankNat]; omega⟩
+      | Tuple dv =>
+        rw [intTupleCongruent_leaf_tuple] at hrc; exact nomatch hrc
+    | Tuple sv =>
+      cases st with
+      | Leaf d =>
+        rw [intTupleCongruent_tuple_leaf] at hrc; exact nomatch hrc
+      | Tuple dv =>
+        dsimp only
+        have hcong_td := hrc
+        rw [intTupleCongruent_tuple_tuple, Bool.and_eq_true, beq_iff_eq] at hcong_td
+        obtain ⟨hlv, hlist⟩ := hcong_td
         by_cases hoob : mode_idx ≥ alloc.vec.Vec.len sv
         · rw [ite_eq_left hoob, WP.spec_ok]
           have hge : sv.val.length ≤ mode_idx.val := by
             have := (UScalar.le_equiv (alloc.vec.Vec.len sv) mode_idx).mp hoob
             simpa [alloc.vec.Vec.len] using this
-          exact ⟨by simp [layoutTopMatch, hlv], by simp [layoutRankNat, hge]⟩
+          exact ⟨hrc, by simp [layoutRankNat, hge]⟩
         · rw [ite_eq_right hoob]
           have hlt : mode_idx.val < sv.val.length := by
             have hsv_len : sv.length = sv.val.length := rfl
@@ -607,6 +596,8 @@ theorem layout_mode_spec (self : layout.Layout) (mode_idx : Usize)
           step with alloc.vec.Vec.index_usize_spec as ⟨it_d, hitd⟩
           apply WP.spec_bind (int_tuple_clone_tree_spec it_d)
           intro it3 hit3; subst it3
+          have hsub_cong : intTupleCongruent it_s it_d = true := by
+            rw [hits, hitd]; exact intTupleListCongruent_getElem sv.val dv.val hlv hlist mode_idx.val hlt
           have hsub_fit : (intTupleLeaves it_s).length ≤ Usize.max := by
             rw [intTupleLeaves_tuple] at hs_fit
             have hmem : it_s ∈ sv.val := by rw [hits]; exact List.getElem_mem hlt
@@ -629,12 +620,12 @@ theorem layout_mode_spec (self : layout.Layout) (mode_idx : Usize)
           cases r with
           | Err e =>
             cases e with
-            | CongruenceMismatch => exact Or.inr ⟨{ shape := it_s, stride := it_d }, hmode_eq, hr⟩
-            | ZeroExtent => exact ⟨{ shape := it_s, stride := it_d }, hmode_eq, hr⟩
+            | CongruenceMismatch => rw [hsub_cong] at hr; exact nomatch hr
+            | ZeroExtent => exact ⟨hrc, { shape := it_s, stride := it_d }, hmode_eq, hr.2⟩
             | _ => exact False.elim hr
           | Ok sub =>
             obtain ⟨hlok, rfl⟩ := hr
-            exact ⟨hlok, hmode_eq⟩
+            exact ⟨hrc, hlok, hmode_eq⟩
 
 /-- Prefix validity up to axis `k` for `Layout::select`. -/
 def SelectPrefixOk (self : layout.Layout) (axes : List Usize) (k : ℕ) : Prop :=
@@ -644,19 +635,23 @@ def SelectPrefixOk (self : layout.Layout) (axes : List Usize) (k : ℕ) : Prop :
 def SelectErrorSpec (self : layout.Layout) (axes : List Usize) (e : layout.LayoutError) : Prop :=
   ∃ k < axes.length, SelectPrefixOk self axes k ∧ LayoutModeErrorSpec self (axes[k]!).val e
 
-/-- `Layout::select` projects onto the ordered top-level mode subset `axes`: returns scalar
-`[1:0]` for empty `axes`, delegates to `Layout::mode` for singleton `axes`, and for `axes.len ≥ 2`
-characterizes the exact first failing axis or returns a valid `LayoutOk` tuple of the exact
-selected sub-layouts. -/
+/-- `Layout::select` validates structural congruence upfront, then projects onto the ordered
+top-level mode subset `axes`: returns scalar `[1:0]` for empty `axes`, delegates to `Layout::mode`
+for singleton `axes`, and for `axes.len ≥ 2` characterizes the exact first failing axis or returns
+a valid `LayoutOk` tuple of the exact selected sub-layouts. -/
 theorem layout_select_spec (self : layout.Layout) (axes : Slice Usize)
     (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
     (hout_fit : axes.length * (intTupleLeaves self.shape).length ≤ Usize.max) :
     layout.Layout.select self axes ⦃ r =>
       match r with
+      | .Err .CongruenceMismatch =>
+          intTupleCongruent self.shape self.stride = false
       | .Err e =>
-          (axes.length = 1 ∧ LayoutModeErrorSpec self (axes.val[0]!).val e) ∨
-          (2 ≤ axes.length ∧ SelectErrorSpec self axes.val e)
+          intTupleCongruent self.shape self.stride = true ∧
+          ((axes.length = 1 ∧ LayoutModeErrorSpec self (axes.val[0]!).val e) ∨
+           (2 ≤ axes.length ∧ SelectErrorSpec self axes.val e))
       | .Ok l =>
+          intTupleCongruent self.shape self.stride = true ∧
           LayoutOk l ∧
           (axes.length = 0 → l = { shape := .Leaf 1#u64, stride := .Leaf 0#u64 }) ∧
           (axes.length = 1 → layoutModeAt self (axes.val[0]!).val = some l) ∧
@@ -703,174 +698,194 @@ theorem layout_select_spec (self : layout.Layout) (axes : Slice Usize)
           exact hle sv.val hmem
         · contradiction
   unfold layout.Layout.select
-  step with core.slice.Slice.is_empty_spec as ⟨empty, hempty⟩
-  by_cases hemp : empty = true
-  · rw [ite_eq_left hemp]
-    have h0 : axes.length = 0 := by simpa [hempty] using hemp
-    apply WP.spec_mono (layout_new_spec (.Leaf 1#u64) (.Leaf 0#u64) (by rw [intTupleLeaves_leaf]; scalar_tac))
-    intro r hr
-    cases r with
-    | Err e =>
-      cases e with
-      | CongruenceMismatch => rw [intTupleCongruent_leaf_leaf] at hr; exact nomatch hr
-      | ZeroExtent =>
-        obtain ⟨_, x, hx, hx0⟩ := hr
-        rw [intTupleLeaves_leaf, List.mem_singleton] at hx; subst hx; simp at hx0
-      | _ => exact False.elim hr
-    | Ok l =>
-      obtain ⟨hlok, rfl⟩ := hr
-      exact ⟨hlok, fun _ => rfl, fun h => by omega, fun h => by omega⟩
-  · rw [ite_eq_right hemp]
-    have hpos : 0 < axes.length := by
-      have hax_len : axes.length = axes.val.length := rfl
-      have : axes.val.length ≠ 0 := fun h0 => hemp (by simpa [hempty] using h0)
-      omega
-    by_cases h1 : Slice.len axes = 1#usize
-    · rw [ite_eq_left h1]
-      have hl1 : axes.length = 1 := by
-        have := congrArg UScalar.val h1; simpa [Slice.len_val] using this
-      step with Slice.index_usize_spec as ⟨ax0, hax0⟩
-      have hax0' : axes.val[0]! = ax0 := by rw [getElem!_pos axes.val 0 (by omega), hax0]
-      apply WP.spec_mono (layout_mode_spec self ax0 hs_fit)
+  apply WP.spec_bind (layout_check_congruent_spec self)
+  intro rc hrc
+  cases rc with
+  | Err e =>
+    obtain ⟨rfl, hnc⟩ := hrc
+    simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok, hnc]
+  | Ok _ =>
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    step with core.slice.Slice.is_empty_spec as ⟨empty, hempty⟩
+    by_cases hemp : empty = true
+    · rw [ite_eq_left hemp]
+      have h0 : axes.length = 0 := by simpa [hempty] using hemp
+      apply WP.spec_mono (layout_new_spec (.Leaf 1#u64) (.Leaf 0#u64) (by rw [intTupleLeaves_leaf]; scalar_tac))
       intro r hr
       cases r with
-      | Err e => exact Or.inl ⟨hl1, by rwa [hax0']⟩
-      | Ok sub => exact ⟨hr.1, fun h => by omega, fun _ => by rw [hax0']; exact hr.2, fun h => by omega⟩
-    · rw [ite_eq_right h1]
-      have hge2 : 2 ≤ axes.length := by
-        have hne1 : axes.length ≠ 1 := fun h => h1 (UScalar.eq_of_val_eq (by simpa [Slice.len_val] using h))
+      | Err e =>
+        cases e with
+        | CongruenceMismatch => rw [intTupleCongruent_leaf_leaf] at hr; exact nomatch hr
+        | ZeroExtent =>
+          obtain ⟨_, x, hx, hx0⟩ := hr
+          rw [intTupleLeaves_leaf, List.mem_singleton] at hx; subst hx; simp at hx0
+        | _ => exact False.elim hr
+      | Ok l =>
+        obtain ⟨hlok, rfl⟩ := hr
+        exact ⟨hrc, hlok, fun _ => rfl, fun h => by omega, fun h => by omega⟩
+    · rw [ite_eq_right hemp]
+      have hpos : 0 < axes.length := by
+        have hax_len : axes.length = axes.val.length := rfl
+        have : axes.val.length ≠ 0 := fun h0 => hemp (by simpa [hempty] using h0)
         omega
-      apply WP.spec_bind (Pₘ := fun (p : alloc.vec.Vec layout.IntTuple × alloc.vec.Vec layout.IntTuple × Option layout.LayoutError) =>
-        match p.2.2 with
-        | some e => SelectErrorSpec self axes.val e
-        | none =>
-            p.1.val.length = axes.length ∧ p.2.1.val.length = axes.length ∧
-            intTupleListCongruent p.1.val p.2.1.val = true ∧
-            (∀ x ∈ intTupleListLeaves p.1.val, 0 < x.val) ∧
-            (intTupleListLeaves p.1.val).length ≤ axes.length * (intTupleLeaves self.shape).length ∧
-            ∀ k < axes.length,
-              layoutModeAt self (axes.val[k]!).val = some { shape := p.1.val[k]!, stride := p.2.1.val[k]! })
-      · unfold layout.Layout.select_loop
-        apply loop.spec_decr_nat
-          (fun (st : alloc.vec.Vec layout.IntTuple × alloc.vec.Vec layout.IntTuple × Option layout.LayoutError × Usize) =>
-            axes.length - st.2.2.2.val + if st.2.2.1.isNone then 1 else 0)
-          (fun st => st.2.2.2.val ≤ axes.length ∧
-            match st.2.2.1 with
-            | some e => SelectErrorSpec self axes.val e
+      by_cases h1 : Slice.len axes = 1#usize
+      · rw [ite_eq_left h1]
+        have hl1 : axes.length = 1 := by
+          have := congrArg UScalar.val h1; simpa [Slice.len_val] using this
+        step with Slice.index_usize_spec as ⟨ax0, hax0⟩
+        have hax0' : axes.val[0]! = ax0 := by rw [getElem!_pos axes.val 0 (by omega), hax0]
+        apply WP.spec_mono (layout_mode_spec self ax0 hs_fit)
+        intro r hr
+        cases r with
+        | Err e =>
+          cases e with
+          | CongruenceMismatch => dsimp only [LayoutModeErrorSpec] at hr; rw [hrc] at hr; exact nomatch hr
+          | _ => exact ⟨hrc, Or.inl ⟨hl1, by rwa [hax0']⟩⟩
+        | Ok sub =>
+          exact ⟨hrc, hr.2.1, fun h => by omega, fun _ => by rw [hax0']; exact hr.2.2, fun h => by omega⟩
+      · rw [ite_eq_right h1]
+        have hge2 : 2 ≤ axes.length := by
+          have hne1 : axes.length ≠ 1 := fun h => h1 (UScalar.eq_of_val_eq (by simpa [Slice.len_val] using h))
+          omega
+        apply WP.spec_bind (Pₘ := fun (p : alloc.vec.Vec layout.IntTuple × alloc.vec.Vec layout.IntTuple × Option layout.LayoutError) =>
+          match p.2.2 with
+          | some e => SelectErrorSpec self axes.val e
+          | none =>
+              p.1.val.length = axes.length ∧ p.2.1.val.length = axes.length ∧
+              intTupleListCongruent p.1.val p.2.1.val = true ∧
+              (∀ x ∈ intTupleListLeaves p.1.val, 0 < x.val) ∧
+              (intTupleListLeaves p.1.val).length ≤ axes.length * (intTupleLeaves self.shape).length ∧
+              ∀ k < axes.length,
+                layoutModeAt self (axes.val[k]!).val = some { shape := p.1.val[k]!, stride := p.2.1.val[k]! })
+        · unfold layout.Layout.select_loop
+          apply loop.spec_decr_nat
+            (fun (st : alloc.vec.Vec layout.IntTuple × alloc.vec.Vec layout.IntTuple × Option layout.LayoutError × Usize) =>
+              axes.length - st.2.2.2.val + if st.2.2.1.isNone then 1 else 0)
+            (fun st => st.2.2.2.val ≤ axes.length ∧
+              match st.2.2.1 with
+              | some e => SelectErrorSpec self axes.val e
+              | none =>
+                  st.1.val.length = st.2.2.2.val ∧ st.2.1.val.length = st.2.2.2.val ∧
+                  intTupleListCongruent st.1.val st.2.1.val = true ∧
+                  (∀ x ∈ intTupleListLeaves st.1.val, 0 < x.val) ∧
+                  (intTupleListLeaves st.1.val).length ≤ st.2.2.2.val * (intTupleLeaves self.shape).length ∧
+                  SelectPrefixOk self axes.val st.2.2.2.val ∧
+                  ∀ k < st.2.2.2.val,
+                    layoutModeAt self (axes.val[k]!).val = some { shape := st.1.val[k]!, stride := st.2.1.val[k]! })
+          · rintro ⟨os, od, err, i⟩ ⟨hi, hinv⟩
+            dsimp only at hi hinv ⊢
+            unfold layout.Layout.select_loop.body
+            cases err with
+            | some e =>
+              simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              exact hinv
             | none =>
-                st.1.val.length = st.2.2.2.val ∧ st.2.1.val.length = st.2.2.2.val ∧
-                intTupleListCongruent st.1.val st.2.1.val = true ∧
-                (∀ x ∈ intTupleListLeaves st.1.val, 0 < x.val) ∧
-                (intTupleListLeaves st.1.val).length ≤ st.2.2.2.val * (intTupleLeaves self.shape).length ∧
-                SelectPrefixOk self axes.val st.2.2.2.val ∧
-                ∀ k < st.2.2.2.val,
-                  layoutModeAt self (axes.val[k]!).val = some { shape := st.1.val[k]!, stride := st.2.1.val[k]! })
-        · rintro ⟨os, od, err, i⟩ ⟨hi, hinv⟩
-          dsimp only at hi hinv ⊢
-          unfold layout.Layout.select_loop.body
+              obtain ⟨hosl, hodl, hcong, hpos_l, hleaf_le, hpref, hall⟩ := hinv
+              simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
+              by_cases hlt : i.val < axes.length
+              swap
+              · rw [ite_eq_right (fun h => hlt ((lt_len_iff _ _).mp h)), WP.spec_ok]
+                have hieq : i.val = axes.length := by omega
+                dsimp only
+                exact ⟨by omega, by omega, hcong, hpos_l, by rwa [← hieq], fun k hk => hall k (by omega)⟩
+              rw [ite_eq_left ((lt_len_iff _ _).mpr hlt)]
+              step with Slice.index_usize_spec as ⟨ax, hax⟩
+              have haxv : axes.val[i.val]! = ax := by rw [getElem!_pos axes.val i.val hlt, hax]
+              apply WP.spec_bind (layout_mode_spec self ax hs_fit)
+              intro rmode hrmode
+              cases rmode with
+              | Err e =>
+                simp only [bind_ok]
+                step as ⟨i3, hi3⟩
+                refine ⟨by omega, ?_, by simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]; omega⟩
+                exact ⟨i.val, hlt, hpref, by rwa [haxv]⟩
+              | Ok sub =>
+                obtain ⟨_, hsub_ok, hsub_at⟩ := hrmode
+                have hroom_s : os.val.length < Usize.max := by
+                  have : axes.length ≤ Usize.max := by scalar_tac
+                  omega
+                have hroom_d : od.val.length < Usize.max := by
+                  have : axes.length ≤ Usize.max := by scalar_tac
+                  omega
+                step with alloc.vec.Vec.push_spec as ⟨os2, hos2⟩
+                step with alloc.vec.Vec.push_spec as ⟨od2, hod2⟩
+                step as ⟨i3, hi3⟩
+                have hcong2 : intTupleListCongruent os2.val od2.val = true := by
+                  rw [hos2, hod2, intTupleListCongruent_append _ _ _ _ (by omega),
+                    hcong, intTupleListCongruent_singleton, hsub_ok.1]; rfl
+                have hpos2 : ∀ x ∈ intTupleListLeaves os2.val, 0 < x.val := by
+                  intro x hx
+                  rw [hos2, intTupleListLeaves_append, intTupleListLeaves_singleton, List.mem_append] at hx
+                  rcases hx with h1 | h2
+                  · exact hpos_l x h1
+                  · exact hsub_ok.2 x h2
+                have hsub_leaf := hsub_le_self ax.val sub hsub_at
+                have hleaf2 : (intTupleListLeaves os2.val).length ≤ i3.val * (intTupleLeaves self.shape).length := by
+                  rw [hos2, intTupleListLeaves_append, intTupleListLeaves_singleton, List.length_append,
+                    hi3, Nat.add_mul, Nat.one_mul]
+                  omega
+                have hpref2 : SelectPrefixOk self axes.val i3.val := by
+                  intro j hj
+                  by_cases hji : j < i.val
+                  · exact hpref j hji
+                  · have hjeq : j = i.val := by omega
+                    rw [hjeq, haxv]; exact ⟨sub, hsub_at, hsub_ok⟩
+                refine ⟨by omega, by rw [hos2, List.length_append]; simp [hosl, hi3],
+                  by rw [hod2, List.length_append]; simp [hodl, hi3],
+                  hcong2, hpos2, hleaf2, hpref2, fun k hk => ?_,
+                  by simp only [Option.isNone_none, ↓reduceIte]; omega⟩
+                by_cases hki : k < i.val
+                · rw [hos2, hod2,
+                    getElem!_pos (os.val ++ [sub.shape]) k (by rw [List.length_append]; omega),
+                    getElem!_pos (od.val ++ [sub.stride]) k (by rw [List.length_append]; omega),
+                    List.getElem_append_left (by omega), List.getElem_append_left (by omega),
+                    ← getElem!_pos os.val k (by omega), ← getElem!_pos od.val k (by omega)]
+                  exact hall k hki
+                · have hkeq : k = i.val := by omega
+                  rw [hkeq, haxv, hos2, hod2,
+                    getElem!_pos (os.val ++ [sub.shape]) i.val (by rw [List.length_append]; simp [hosl]),
+                    getElem!_pos (od.val ++ [sub.stride]) i.val (by rw [List.length_append]; simp [hodl]),
+                    List.getElem_append_right (by omega), List.getElem_append_right (by omega)]
+                  simp [hosl, hodl, hsub_at]
+          · exact ⟨Nat.zero_le _, by simp [alloc.vec.Vec.with_capacity],
+              by simp [alloc.vec.Vec.with_capacity], by simp [alloc.vec.Vec.with_capacity, intTupleListCongruent_nil],
+              by simp [alloc.vec.Vec.with_capacity, intTupleListLeaves_nil],
+              by simp [alloc.vec.Vec.with_capacity, intTupleListLeaves_nil],
+              fun j hj => absurd hj (Nat.not_lt_zero _), fun k hk => absurd hk (Nat.not_lt_zero _)⟩
+        · rintro ⟨os1, od1, err⟩ h
           cases err with
           | some e =>
-            simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-            exact hinv
-          | none =>
-            obtain ⟨hosl, hodl, hcong, hpos_l, hleaf_le, hpref, hall⟩ := hinv
-            simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
-            by_cases hlt : i.val < axes.length
-            swap
-            · rw [ite_eq_right (fun h => hlt ((lt_len_iff _ _).mp h)), WP.spec_ok]
-              have hieq : i.val = axes.length := by omega
-              dsimp only
-              exact ⟨by omega, by omega, hcong, hpos_l, by rwa [← hieq], fun k hk => hall k (by omega)⟩
-            rw [ite_eq_left ((lt_len_iff _ _).mpr hlt)]
-            step with Slice.index_usize_spec as ⟨ax, hax⟩
-            have haxv : axes.val[i.val]! = ax := by rw [getElem!_pos axes.val i.val hlt, hax]
-            apply WP.spec_bind (layout_mode_spec self ax hs_fit)
-            intro rmode hrmode
-            cases rmode with
-            | Err e =>
-              simp only [bind_ok]
-              step as ⟨i3, hi3⟩
-              refine ⟨by omega, ?_, by simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]; omega⟩
-              exact ⟨i.val, hlt, hpref, by rwa [haxv]⟩
-            | Ok sub =>
-              obtain ⟨hsub_ok, hsub_at⟩ := hrmode
-              have hroom_s : os.val.length < Usize.max := by
-                have : axes.length ≤ Usize.max := by scalar_tac
-                omega
-              have hroom_d : od.val.length < Usize.max := by
-                have : axes.length ≤ Usize.max := by scalar_tac
-                omega
-              step with alloc.vec.Vec.push_spec as ⟨os2, hos2⟩
-              step with alloc.vec.Vec.push_spec as ⟨od2, hod2⟩
-              step as ⟨i3, hi3⟩
-              have hcong2 : intTupleListCongruent os2.val od2.val = true := by
-                rw [hos2, hod2, intTupleListCongruent_append _ _ _ _ (by omega),
-                  hcong, intTupleListCongruent_singleton, hsub_ok.1]; rfl
-              have hpos2 : ∀ x ∈ intTupleListLeaves os2.val, 0 < x.val := by
-                intro x hx
-                rw [hos2, intTupleListLeaves_append, intTupleListLeaves_singleton, List.mem_append] at hx
-                rcases hx with h1 | h2
-                · exact hpos_l x h1
-                · exact hsub_ok.2 x h2
-              have hsub_leaf := hsub_le_self ax.val sub hsub_at
-              have hleaf2 : (intTupleListLeaves os2.val).length ≤ i3.val * (intTupleLeaves self.shape).length := by
-                rw [hos2, intTupleListLeaves_append, intTupleListLeaves_singleton, List.length_append,
-                  hi3, Nat.add_mul, Nat.one_mul]
-                omega
-              have hpref2 : SelectPrefixOk self axes.val i3.val := by
-                intro j hj
-                by_cases hji : j < i.val
-                · exact hpref j hji
-                · have hjeq : j = i.val := by omega
-                  rw [hjeq, haxv]; exact ⟨sub, hsub_at, hsub_ok⟩
-              refine ⟨by omega, by rw [hos2, List.length_append]; simp [hosl, hi3],
-                by rw [hod2, List.length_append]; simp [hodl, hi3],
-                hcong2, hpos2, hleaf2, hpref2, fun k hk => ?_,
-                by simp only [Option.isNone_none, ↓reduceIte]; omega⟩
-              by_cases hki : k < i.val
-              · rw [hos2, hod2,
-                  getElem!_pos (os.val ++ [sub.shape]) k (by rw [List.length_append]; omega),
-                  getElem!_pos (od.val ++ [sub.stride]) k (by rw [List.length_append]; omega),
-                  List.getElem_append_left (by omega), List.getElem_append_left (by omega),
-                  ← getElem!_pos os.val k (by omega), ← getElem!_pos od.val k (by omega)]
-                exact hall k hki
-              · have hkeq : k = i.val := by omega
-                rw [hkeq, haxv, hos2, hod2,
-                  getElem!_pos (os.val ++ [sub.shape]) i.val (by rw [List.length_append]; simp [hosl]),
-                  getElem!_pos (od.val ++ [sub.stride]) i.val (by rw [List.length_append]; simp [hodl]),
-                  List.getElem_append_right (by omega), List.getElem_append_right (by omega)]
-                simp [hosl, hodl, hsub_at]
-        · exact ⟨Nat.zero_le _, by simp [alloc.vec.Vec.with_capacity],
-            by simp [alloc.vec.Vec.with_capacity], by simp [alloc.vec.Vec.with_capacity, intTupleListCongruent_nil],
-            by simp [alloc.vec.Vec.with_capacity, intTupleListLeaves_nil],
-            by simp [alloc.vec.Vec.with_capacity, intTupleListLeaves_nil],
-            fun j hj => absurd hj (Nat.not_lt_zero _), fun k hk => absurd hk (Nat.not_lt_zero _)⟩
-      · rintro ⟨os1, od1, err⟩ h
-        cases err with
-        | some e => dsimp only at h; change ok (core.result.Result.Err e) ⦃ _ ⦄; rw [WP.spec_ok]; exact Or.inr ⟨hge2, h⟩
-        | none =>
-          dsimp only at h ⊢
-          obtain ⟨hosl, hodl, hcong, hpos_l, hleaf_le, hall⟩ := h
-          have hfit_out : (intTupleLeaves (.Tuple os1)).length ≤ Usize.max := by
-            rw [intTupleLeaves_tuple]; exact le_trans hleaf_le hout_fit
-          have hcong_t : intTupleCongruent (.Tuple os1) (.Tuple od1) = true := by
-            rw [intTupleCongruent_tuple_tuple, Bool.and_eq_true, beq_iff_eq]
-            exact ⟨by omega, hcong⟩
-          apply WP.spec_mono (layout_new_spec (.Tuple os1) (.Tuple od1) hfit_out)
-          intro r2 hr2
-          cases r2 with
-          | Err e =>
+            dsimp only at h
             cases e with
-            | CongruenceMismatch => rw [hcong_t] at hr2; exact nomatch hr2
-            | ZeroExtent =>
-              obtain ⟨_, x, hx, hx0⟩ := hr2
-              rw [intTupleLeaves_tuple] at hx
-              have := hpos_l x hx; omega
-            | _ => exact False.elim hr2
-          | Ok l =>
-            obtain ⟨hlok, rfl⟩ := hr2
-            exact ⟨hlok, fun h0 => by omega, fun h1' => by omega,
-              fun _ => ⟨os1, od1, rfl, hosl, hodl, hall⟩⟩
+            | CongruenceMismatch =>
+              obtain ⟨_, _, _, hcm⟩ := h
+              dsimp only [LayoutModeErrorSpec] at hcm; rw [hrc] at hcm; exact nomatch hcm
+            | _ =>
+              change ok (core.result.Result.Err _) ⦃ _ ⦄; rw [WP.spec_ok]; exact ⟨hrc, Or.inr ⟨hge2, h⟩⟩
+          | none =>
+            dsimp only at h ⊢
+            obtain ⟨hosl, hodl, hcong, hpos_l, hleaf_le, hall⟩ := h
+            have hfit_out : (intTupleLeaves (.Tuple os1)).length ≤ Usize.max := by
+              rw [intTupleLeaves_tuple]; exact le_trans hleaf_le hout_fit
+            have hcong_t : intTupleCongruent (.Tuple os1) (.Tuple od1) = true := by
+              rw [intTupleCongruent_tuple_tuple, Bool.and_eq_true, beq_iff_eq]
+              exact ⟨by omega, hcong⟩
+            apply WP.spec_mono (layout_new_spec (.Tuple os1) (.Tuple od1) hfit_out)
+            intro r2 hr2
+            cases r2 with
+            | Err e =>
+              cases e with
+              | CongruenceMismatch => rw [hcong_t] at hr2; exact nomatch hr2
+              | ZeroExtent =>
+                obtain ⟨_, x, hx, hx0⟩ := hr2
+                rw [intTupleLeaves_tuple] at hx
+                have := hpos_l x hx; omega
+              | _ => exact False.elim hr2
+            | Ok l =>
+              obtain ⟨hlok, rfl⟩ := hr2
+              exact ⟨hrc, hlok, fun h0 => by omega, fun h1' => by omega,
+                fun _ => ⟨os1, od1, rfl, hosl, hodl, hall⟩⟩
 
 /-- Exact cumulative offset over the first `n` top-level modes of `Layout::eval_modes`. -/
 def evalModesPrefix (self : layout.Layout) (coords : List U64) : ℕ → ℕ
@@ -974,12 +989,11 @@ private theorem eval_mode_step_spec (self : layout.Layout) (i : Usize) (c off : 
       exact hrmode
     | _ => exact False.elim hrmode
   | Ok sub =>
-    obtain ⟨hsub_ok, hsub_at⟩ := hrmode
+    obtain ⟨_, hsub_ok, hsub_at⟩ := hrmode
     have hsub_sfit : (intTupleLeaves sub.shape).length ≤ Usize.max :=
       le_trans (hsub_le_self sub hsub_at) hs_fit
     have hsub_len_eq : (intTupleLeaves sub.shape).length = (intTupleLeaves sub.stride).length :=
       intTupleCongruent_leaves_length _ _ hsub_ok.1
-    have hsub_dfit : (intTupleLeaves sub.stride).length ≤ Usize.max := by omega
     have hsub_sz_eq : u64ListProd (intTupleLeaves sub.shape) = modeListSize (layoutFlatModes sub) := by
       have hzip : ∀ (ss ds : List U64), ss.length = ds.length →
           modeListSize (List.zipWith (fun s d => ({ shape := s, stride := d } : layout.Mode)) ss ds) =
@@ -1020,7 +1034,7 @@ private theorem eval_mode_step_spec (self : layout.Layout) (i : Usize) (c off : 
       · rw [ite_eq_right hge]
         have hclt : c.val < modeListSize (layoutFlatModes sub) := by
           have := mt (UScalar.le_equiv sz c).mpr hge; omega
-        apply WP.spec_bind (layout_crd2idx_spec sub c hsub_sfit hsub_dfit)
+        apply WP.spec_bind (layout_crd2idx_spec sub c hsub_sfit)
         intro rcrd hrcrd
         cases rcrd with
         | Err e =>
@@ -1031,10 +1045,10 @@ private theorem eval_mode_step_spec (self : layout.Layout) (i : Usize) (c off : 
             simp [bind_ok, core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
               WP.spec_ok, EvalModeStepErrorSpec]
             exact ⟨sub, hsub_at, hsub_ok, Or.inr ⟨hclt, by omega⟩⟩
-          | CongruenceMismatch => omega
+          | CongruenceMismatch => rw [hsub_ok.1] at hrcrd; exact nomatch hrcrd
           | _ => exact False.elim hrcrd
         | Ok part =>
-          obtain ⟨_, _, hpart, _⟩ := hrcrd
+          obtain ⟨_, hpart, _⟩ := hrcrd
           simp only [bind_ok, lift]
           cases hadd : U64.checked_add off part with
           | none =>
@@ -1046,119 +1060,127 @@ private theorem eval_mode_step_spec (self : layout.Layout) (i : Usize) (c off : 
             have hnv := u64_checked_add_some hadd
             exact ⟨sub, hsub_at, hsub_ok, hsz_le, hclt, by rw [hnv, hpart]⟩
 
-/-- `Layout::eval_modes` evaluates top-level mode coordinates `coords[0..rank]`, rejecting length
-mismatch with `CongruenceMismatch`, characterizing the exact first failing mode (`CongruenceMismatch`,
-`ZeroExtent`, `OutOfBounds`, or `Overflow`), and on `Ok off` returning the exact sum
-`evalModesPrefix self coords.val coords.length`. -/
+/-- `Layout::eval_modes` validates structural congruence upfront (including empty-rank layouts),
+evaluates top-level mode coordinates `coords[0..rank]`, rejects length mismatch with
+`CongruenceMismatch`, characterizes the exact first failing mode (`ZeroExtent`, `OutOfBounds`, or
+`Overflow`), and on `Ok off` returning the exact sum `evalModesPrefix self coords.val coords.length`. -/
 theorem layout_eval_modes_spec (self : layout.Layout) (coords : Slice U64)
     (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max) :
     layout.Layout.eval_modes self coords ⦃ r =>
       match r with
       | .Err .CongruenceMismatch =>
-          coords.length ≠ layoutRankNat self ∨
-          (coords.length = layoutRankNat self ∧
-            ∃ k < coords.length, EvalModesPrefixOk self coords.val k ∧
-              EvalModeStepErrorSpec self k (coords.val[k]!).val (evalModesPrefix self coords.val k) .CongruenceMismatch)
+          intTupleCongruent self.shape self.stride = false ∨ coords.length ≠ layoutRankNat self
       | .Err e =>
+          intTupleCongruent self.shape self.stride = true ∧
           coords.length = layoutRankNat self ∧
           ∃ k < coords.length, EvalModesPrefixOk self coords.val k ∧
             EvalModeStepErrorSpec self k (coords.val[k]!).val (evalModesPrefix self coords.val k) e
       | .Ok off =>
+          intTupleCongruent self.shape self.stride = true ∧
           coords.length = layoutRankNat self ∧
           EvalModesPrefixOk self coords.val coords.length ∧
           off.val = evalModesPrefix self coords.val coords.length ⦄ := by
   unfold layout.Layout.eval_modes
-  apply WP.spec_bind (layout_rank_spec self)
-  intro rk hrk
-  have hrk_eq : rk.val = layoutRankNat self := by
-    cases hsh : self.shape with
-    | Leaf _ => rw [hsh] at hrk; simp [layoutRankNat, hsh, hrk]
-    | Tuple v => rw [hsh] at hrk; simp [layoutRankNat, hsh, hrk]
-  by_cases hne : Slice.len coords ≠ rk
-  · have hbt : (Slice.len coords != rk) = true := bne_iff_ne.mpr hne
-    rw [ite_eq_left hbt, WP.spec_ok]
-    exact Or.inl (fun h => hne (UScalar.eq_of_val_eq (by rw [Slice.len_val, hrk_eq]; exact h)))
-  · have hbf : (Slice.len coords != rk) = false := bne_eq_false_iff_eq.mpr (not_not.mp hne)
-    simp only [hbf, Bool.false_eq_true, ↓reduceIte]
-    have hlen_eq : coords.length = layoutRankNat self := by
-      have := congrArg UScalar.val (not_not.mp hne)
-      simpa [Slice.len_val, hrk_eq] using this
-    apply WP.spec_bind (Pₘ := fun (p : U64 × Option layout.LayoutError) =>
-      match p.2 with
-      | some e =>
-          ∃ k < coords.length, EvalModesPrefixOk self coords.val k ∧
-            EvalModeStepErrorSpec self k (coords.val[k]!).val (evalModesPrefix self coords.val k) e
-      | none =>
-          EvalModesPrefixOk self coords.val coords.length ∧
-          p.1.val = evalModesPrefix self coords.val coords.length)
-    · unfold layout.Layout.eval_modes_loop
-      apply loop.spec_decr_nat
-        (fun (st : U64 × Option layout.LayoutError × Usize) =>
-          coords.length - st.2.2.val + if st.2.1.isNone then 1 else 0)
-        (fun st => st.2.2.val ≤ coords.length ∧
-          match st.2.1 with
-          | some e =>
-              ∃ k < coords.length, EvalModesPrefixOk self coords.val k ∧
-                EvalModeStepErrorSpec self k (coords.val[k]!).val (evalModesPrefix self coords.val k) e
-          | none =>
-              EvalModesPrefixOk self coords.val st.2.2.val ∧
-              st.1.val = evalModesPrefix self coords.val st.2.2.val)
-      · rintro ⟨off, err, i⟩ ⟨hi, hinv⟩
-        dsimp only at hi hinv ⊢
-        unfold layout.Layout.eval_modes_loop.body
-        cases err with
+  apply WP.spec_bind (layout_check_congruent_spec self)
+  intro rc hrc
+  cases rc with
+  | Err e =>
+    obtain ⟨rfl, hnc⟩ := hrc
+    simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok, hnc]
+  | Ok _ =>
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    apply WP.spec_bind (layout_rank_spec self)
+    intro rk hrk
+    have hrk_eq : rk.val = layoutRankNat self := by
+      cases hsh : self.shape with
+      | Leaf _ => rw [hsh] at hrk; simp [layoutRankNat, hsh, hrk]
+      | Tuple v => rw [hsh] at hrk; simp [layoutRankNat, hsh, hrk]
+    by_cases hne : Slice.len coords ≠ rk
+    · have hbt : (Slice.len coords != rk) = true := bne_iff_ne.mpr hne
+      rw [ite_eq_left hbt, WP.spec_ok]
+      exact Or.inr (fun h => hne (UScalar.eq_of_val_eq (by rw [Slice.len_val, hrk_eq]; exact h)))
+    · have hbf : (Slice.len coords != rk) = false := bne_eq_false_iff_eq.mpr (not_not.mp hne)
+      simp only [hbf, Bool.false_eq_true, ↓reduceIte]
+      have hlen_eq : coords.length = layoutRankNat self := by
+        have := congrArg UScalar.val (not_not.mp hne)
+        simpa [Slice.len_val, hrk_eq] using this
+      apply WP.spec_bind (Pₘ := fun (p : U64 × Option layout.LayoutError) =>
+        match p.2 with
         | some e =>
-          simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          exact hinv
+            ∃ k < coords.length, EvalModesPrefixOk self coords.val k ∧
+              EvalModeStepErrorSpec self k (coords.val[k]!).val (evalModesPrefix self coords.val k) e
         | none =>
-          obtain ⟨hpref, hoff⟩ := hinv
-          simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
-          by_cases hlt : i.val < coords.length
-          swap
-          · rw [ite_eq_right (fun h => hlt ((lt_len_iff _ _).mp h)), WP.spec_ok]
-            have hieq : i.val = coords.length := by omega
-            dsimp only
-            exact ⟨by rwa [← hieq], by rwa [← hieq]⟩
-          rw [ite_eq_left ((lt_len_iff _ _).mpr hlt)]
-          step with Slice.index_usize_spec as ⟨c, hc⟩
-          have hcv : coords.val[i.val]! = c := by rw [getElem!_pos coords.val i.val hlt, hc]
-          apply WP.spec_bind (eval_mode_step_spec self i c off hs_fit)
-          intro rstep hrstep
-          cases rstep with
-          | Err e =>
-            simp only [bind_ok]
-            step as ⟨i3, hi3⟩
-            refine ⟨by omega, ?_, by simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]; omega⟩
-            exact ⟨i.val, hlt, hpref, by rwa [hcv, ← hoff]⟩
-          | Ok next =>
-            obtain ⟨sub, hsub_at, hsub_ok, hsz_le, hclt, hnext⟩ := hrstep
-            simp only [bind_ok]
-            step as ⟨i3, hi3⟩
-            have hnext_pref : next.val = evalModesPrefix self coords.val i3.val := by
-              rw [hi3, evalModesPrefix, hsub_at, hcv, ← hoff, hnext]
-            have hpref1 : EvalModesPrefixOk self coords.val i3.val := by
-              intro j hj
-              by_cases hji : j < i.val
-              · exact hpref j hji
-              · have hjeq : j = i.val := by omega
-                rw [hjeq]
-                have hnext_le : next.val ≤ U64.max := by scalar_tac
-                exact ⟨sub, hsub_at, hsub_ok, hsz_le, by rwa [hcv], by rw [← hi3, ← hnext_pref]; exact hnext_le⟩
-            exact ⟨by omega, hpref1, hnext_pref, by simp only [Option.isNone_none, ↓reduceIte]; omega⟩
-      · exact ⟨Nat.zero_le _, fun j hj => absurd hj (Nat.not_lt_zero _), rfl⟩
-    · rintro ⟨off, err⟩ h
-      cases err with
-      | none =>
-        dsimp only at h
-        change ok (core.result.Result.Ok off) ⦃ _ ⦄; rw [WP.spec_ok]; exact ⟨hlen_eq, h.1, h.2⟩
-      | some e =>
-        dsimp only at h
-        cases e with
-        | CongruenceMismatch =>
-          change ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch) ⦃ _ ⦄; rw [WP.spec_ok]
-          exact Or.inr ⟨hlen_eq, h⟩
-        | _ =>
-          change ok (core.result.Result.Err _) ⦃ _ ⦄; rw [WP.spec_ok]
-          exact ⟨hlen_eq, h⟩
+            EvalModesPrefixOk self coords.val coords.length ∧
+            p.1.val = evalModesPrefix self coords.val coords.length)
+      · unfold layout.Layout.eval_modes_loop
+        apply loop.spec_decr_nat
+          (fun (st : U64 × Option layout.LayoutError × Usize) =>
+            coords.length - st.2.2.val + if st.2.1.isNone then 1 else 0)
+          (fun st => st.2.2.val ≤ coords.length ∧
+            match st.2.1 with
+            | some e =>
+                ∃ k < coords.length, EvalModesPrefixOk self coords.val k ∧
+                  EvalModeStepErrorSpec self k (coords.val[k]!).val (evalModesPrefix self coords.val k) e
+            | none =>
+                EvalModesPrefixOk self coords.val st.2.2.val ∧
+                st.1.val = evalModesPrefix self coords.val st.2.2.val)
+        · rintro ⟨off, err, i⟩ ⟨hi, hinv⟩
+          dsimp only at hi hinv ⊢
+          unfold layout.Layout.eval_modes_loop.body
+          cases err with
+          | some e =>
+            simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            exact hinv
+          | none =>
+            obtain ⟨hpref, hoff⟩ := hinv
+            simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
+            by_cases hlt : i.val < coords.length
+            swap
+            · rw [ite_eq_right (fun h => hlt ((lt_len_iff _ _).mp h)), WP.spec_ok]
+              have hieq : i.val = coords.length := by omega
+              dsimp only
+              exact ⟨by rwa [← hieq], by rwa [← hieq]⟩
+            rw [ite_eq_left ((lt_len_iff _ _).mpr hlt)]
+            step with Slice.index_usize_spec as ⟨c, hc⟩
+            have hcv : coords.val[i.val]! = c := by rw [getElem!_pos coords.val i.val hlt, hc]
+            apply WP.spec_bind (eval_mode_step_spec self i c off hs_fit)
+            intro rstep hrstep
+            cases rstep with
+            | Err e =>
+              simp only [bind_ok]
+              step as ⟨i3, hi3⟩
+              refine ⟨by omega, ?_, by simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]; omega⟩
+              exact ⟨i.val, hlt, hpref, by rwa [hcv, ← hoff]⟩
+            | Ok next =>
+              obtain ⟨sub, hsub_at, hsub_ok, hsz_le, hclt, hnext⟩ := hrstep
+              simp only [bind_ok]
+              step as ⟨i3, hi3⟩
+              have hnext_pref : next.val = evalModesPrefix self coords.val i3.val := by
+                rw [hi3, evalModesPrefix, hsub_at, hcv, ← hoff, hnext]
+              have hpref1 : EvalModesPrefixOk self coords.val i3.val := by
+                intro j hj
+                by_cases hji : j < i.val
+                · exact hpref j hji
+                · have hjeq : j = i.val := by omega
+                  rw [hjeq]
+                  have hnext_le : next.val ≤ U64.max := by scalar_tac
+                  exact ⟨sub, hsub_at, hsub_ok, hsz_le, by rwa [hcv], by rw [← hi3, ← hnext_pref]; exact hnext_le⟩
+              exact ⟨by omega, hpref1, hnext_pref, by simp only [Option.isNone_none, ↓reduceIte]; omega⟩
+        · exact ⟨Nat.zero_le _, fun j hj => absurd hj (Nat.not_lt_zero _), rfl⟩
+      · rintro ⟨off, err⟩ h
+        cases err with
+        | none =>
+          dsimp only at h
+          change ok (core.result.Result.Ok off) ⦃ _ ⦄; rw [WP.spec_ok]; exact ⟨hrc, hlen_eq, h.1, h.2⟩
+        | some e =>
+          dsimp only at h
+          cases e with
+          | CongruenceMismatch =>
+            obtain ⟨_, _, _, hcm⟩ := h
+            dsimp only [EvalModeStepErrorSpec, LayoutModeErrorSpec] at hcm; rw [hrc] at hcm; exact nomatch hcm
+          | _ =>
+            change ok (core.result.Result.Err _) ⦃ _ ⦄; rw [WP.spec_ok]
+            exact ⟨hrc, hlen_eq, h⟩
 
 end Rime.Cute

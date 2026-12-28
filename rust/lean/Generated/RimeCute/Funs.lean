@@ -257,6 +257,71 @@ def copy.TiledCopy.tile_elements
 
 mutual
 
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent_range]:
+    Source: 'crates/rime-cute/src/layout.rs' -/
+def layout.IntTuple.is_congruent_range
+  (a : Slice layout.IntTuple) (b : Slice layout.IntTuple) (lo : Std.Usize)
+  (hi : Std.Usize) :
+  Result Bool
+  := do
+  let len ← hi - lo
+  if len = 0#usize
+  then ok true
+  else
+    if len = 1#usize
+    then
+      let it ← Slice.index_usize a lo
+      let it1 ← Slice.index_usize b lo
+      layout.IntTuple.is_congruent it it1
+    else
+      let i ← len / 2#usize
+      let mid ← lo + i
+      let b1 ← layout.IntTuple.is_congruent_range a b lo mid
+      if b1
+      then layout.IntTuple.is_congruent_range a b mid hi
+      else ok false
+partial_fixpoint
+
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.IntTuple.is_congruent
+  (self : layout.IntTuple) (other : layout.IntTuple) : Result Bool := do
+  match self with
+  | layout.IntTuple.Leaf _ =>
+    match other with
+    | layout.IntTuple.Leaf _ => ok true
+    | layout.IntTuple.Tuple _ => ok false
+  | layout.IntTuple.Tuple a =>
+    match other with
+    | layout.IntTuple.Leaf _ => ok false
+    | layout.IntTuple.Tuple b =>
+      let i := alloc.vec.Vec.len a
+      let i1 := alloc.vec.Vec.len b
+      if i = i1
+      then
+        let s := alloc.vec.Vec.deref a
+        let s1 := alloc.vec.Vec.deref b
+        let i2 := alloc.vec.Vec.len a
+        layout.IntTuple.is_congruent_range s s1 0#usize i2
+      else ok false
+partial_fixpoint
+
+end
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::check_congruent]:
+    Source: 'crates/rime-cute/src/layout.rs' -/
+def layout.Layout.check_congruent
+  (self : layout.Layout) :
+  Result (core.result.Result Unit layout.LayoutError)
+  := do
+  let b ← layout.IntTuple.is_congruent self.shape self.stride
+  if b
+  then ok (core.result.Result.Ok ())
+  else ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
+
+mutual
+
 /-- [rime_cute::layout::{rime_cute::layout::IntTuple}::flatten_range]:
     Source: 'crates/rime-cute/src/layout.rs' -/
 def layout.IntTuple.flatten_range
@@ -389,17 +454,19 @@ def layout.Layout.flatten
   (self : layout.Layout) :
   Result (core.result.Result layout.FlatLayout layout.LayoutError)
   := do
-  let s ← layout.IntTuple.flatten self.shape (alloc.vec.Vec.new Std.U64)
-  let d ← layout.IntTuple.flatten self.stride (alloc.vec.Vec.new Std.U64)
-  let i := alloc.vec.Vec.len s
-  let i1 := alloc.vec.Vec.len d
-  if i != i1
-  then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-  else
-    let i2 := alloc.vec.Vec.len s
-    let modes := alloc.vec.Vec.with_capacity layout.Mode i2
+  let r ← layout.Layout.check_congruent self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let s ← layout.IntTuple.flatten self.shape (alloc.vec.Vec.new Std.U64)
+    let d ← layout.IntTuple.flatten self.stride (alloc.vec.Vec.new Std.U64)
+    let i := alloc.vec.Vec.len s
+    let modes := alloc.vec.Vec.with_capacity layout.Mode i
     let modes1 ← layout.Layout.flatten_loop s d modes 0#usize
     layout.FlatLayout.new modes1
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::add_offset]:
     Source: 'crates/rime-cute/src/layout.rs' -/
@@ -3694,60 +3761,6 @@ partial_fixpoint
 
 end
 
-mutual
-
-/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent_range]:
-    Source: 'crates/rime-cute/src/layout.rs' -/
-def layout.IntTuple.is_congruent_range
-  (a : Slice layout.IntTuple) (b : Slice layout.IntTuple) (lo : Std.Usize)
-  (hi : Std.Usize) :
-  Result Bool
-  := do
-  let len ← hi - lo
-  if len = 0#usize
-  then ok true
-  else
-    if len = 1#usize
-    then
-      let it ← Slice.index_usize a lo
-      let it1 ← Slice.index_usize b lo
-      layout.IntTuple.is_congruent it it1
-    else
-      let i ← len / 2#usize
-      let mid ← lo + i
-      let b1 ← layout.IntTuple.is_congruent_range a b lo mid
-      if b1
-      then layout.IntTuple.is_congruent_range a b mid hi
-      else ok false
-partial_fixpoint
-
-/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent]:
-    Source: 'crates/rime-cute/src/layout.rs'
-    Visibility: public -/
-def layout.IntTuple.is_congruent
-  (self : layout.IntTuple) (other : layout.IntTuple) : Result Bool := do
-  match self with
-  | layout.IntTuple.Leaf _ =>
-    match other with
-    | layout.IntTuple.Leaf _ => ok true
-    | layout.IntTuple.Tuple _ => ok false
-  | layout.IntTuple.Tuple a =>
-    match other with
-    | layout.IntTuple.Leaf _ => ok false
-    | layout.IntTuple.Tuple b =>
-      let i := alloc.vec.Vec.len a
-      let i1 := alloc.vec.Vec.len b
-      if i = i1
-      then
-        let s := alloc.vec.Vec.deref a
-        let s1 := alloc.vec.Vec.deref b
-        let i2 := alloc.vec.Vec.len a
-        layout.IntTuple.is_congruent_range s s1 0#usize i2
-      else ok false
-partial_fixpoint
-
-end
-
 /-- [rime_cute::layout::{rime_cute::layout::Layout}::new]: loop body 0:
     Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
@@ -3902,27 +3915,26 @@ def layout.Layout.mode
   (self : layout.Layout) (mode_idx : Std.Usize) :
   Result (core.result.Result layout.Layout layout.LayoutError)
   := do
-  match self.shape with
-  | layout.IntTuple.Leaf _ =>
-    match self.stride with
+  let r ← layout.Layout.check_congruent self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    match self.shape with
     | layout.IntTuple.Leaf _ =>
-      if mode_idx = 0#usize
-      then layout.Layout.new self.shape self.stride
-      else ok (core.result.Result.Err layout.LayoutError.OutOfBounds)
-    | layout.IntTuple.Tuple _ =>
-      ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-  | layout.IntTuple.Tuple sv =>
-    match self.stride with
-    | layout.IntTuple.Leaf _ =>
-      ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-    | layout.IntTuple.Tuple dv =>
-      let i := alloc.vec.Vec.len sv
-      let i1 := alloc.vec.Vec.len dv
-      if i != i1
-      then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-      else
-        let i2 := alloc.vec.Vec.len sv
-        if mode_idx >= i2
+      match self.stride with
+      | layout.IntTuple.Leaf _ =>
+        if mode_idx = 0#usize
+        then layout.Layout.new self.shape self.stride
+        else ok (core.result.Result.Err layout.LayoutError.OutOfBounds)
+      | layout.IntTuple.Tuple _ =>
+        ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
+    | layout.IntTuple.Tuple sv =>
+      match self.stride with
+      | layout.IntTuple.Leaf _ =>
+        ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
+      | layout.IntTuple.Tuple dv =>
+        let i := alloc.vec.Vec.len sv
+        if mode_idx >= i
         then ok (core.result.Result.Err layout.LayoutError.OutOfBounds)
         else
           let it ←
@@ -3934,6 +3946,9 @@ def layout.Layout.mode
               layout.IntTuple) dv mode_idx
           let it3 ← layout.IntTuple.clone_tree it2
           layout.Layout.new it1 it3
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::Layout}::select]: loop body 0:
     Source: 'crates/rime-cute/src/layout.rs'
@@ -3994,27 +4009,35 @@ def layout.Layout.select
   (self : layout.Layout) (axes : Slice Std.Usize) :
   Result (core.result.Result layout.Layout layout.LayoutError)
   := do
-  let b ← core.slice.Slice.is_empty axes
-  if b
-  then
-    layout.Layout.new (layout.IntTuple.Leaf 1#u64) (layout.IntTuple.Leaf 0#u64)
-  else
-    let i := Slice.len axes
-    if i = 1#usize
-    then let i1 ← Slice.index_usize axes 0#usize
-         layout.Layout.mode self i1
+  let r ← layout.Layout.check_congruent self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let b ← core.slice.Slice.is_empty axes
+    if b
+    then
+      layout.Layout.new (layout.IntTuple.Leaf 1#u64) (layout.IntTuple.Leaf
+        0#u64)
     else
-      let i1 := Slice.len axes
-      let out_s := alloc.vec.Vec.with_capacity layout.IntTuple i1
-      let i2 := Slice.len axes
-      let out_d := alloc.vec.Vec.with_capacity layout.IntTuple i2
-      let (out_s1, out_d1, err) ←
-        layout.Layout.select_loop self axes out_s out_d none 0#usize
-      match err with
-      | none =>
-        layout.Layout.new (layout.IntTuple.Tuple out_s1) (layout.IntTuple.Tuple
-          out_d1)
-      | some e => ok (core.result.Result.Err e)
+      let i := Slice.len axes
+      if i = 1#usize
+      then let i1 ← Slice.index_usize axes 0#usize
+           layout.Layout.mode self i1
+      else
+        let i1 := Slice.len axes
+        let out_s := alloc.vec.Vec.with_capacity layout.IntTuple i1
+        let i2 := Slice.len axes
+        let out_d := alloc.vec.Vec.with_capacity layout.IntTuple i2
+        let (out_s1, out_d1, err) ←
+          layout.Layout.select_loop self axes out_s out_d none 0#usize
+        match err with
+        | none =>
+          layout.Layout.new (layout.IntTuple.Tuple out_s1)
+            (layout.IntTuple.Tuple out_d1)
+        | some e => ok (core.result.Result.Err e)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::Layout}::rank]:
     Source: 'crates/rime-cute/src/layout.rs'
@@ -4119,16 +4142,23 @@ def layout.Layout.eval_modes
   (self : layout.Layout) (coords : Slice Std.U64) :
   Result (core.result.Result Std.U64 layout.LayoutError)
   := do
-  let i := Slice.len coords
-  let i1 ← layout.Layout.rank self
-  if i != i1
-  then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-  else
-    let (off, err) ←
-      layout.Layout.eval_modes_loop self coords 0#u64 none 0#usize
-    match err with
-    | none => ok (core.result.Result.Ok off)
-    | some e => ok (core.result.Result.Err e)
+  let r ← layout.Layout.check_congruent self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let i := Slice.len coords
+    let i1 ← layout.Layout.rank self
+    if i != i1
+    then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
+    else
+      let (off, err) ←
+        layout.Layout.eval_modes_loop self coords 0#u64 none 0#usize
+      match err with
+      | none => ok (core.result.Result.Ok off)
+      | some e => ok (core.result.Result.Err e)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Std.U64 (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::Layout}::coalesce]:
     Source: 'crates/rime-cute/src/layout.rs'
@@ -4259,90 +4289,102 @@ def layout.Layout.compose
   (self : layout.Layout) (rhs : layout.Layout) :
   Result (core.result.Result layout.Layout layout.LayoutError)
   := do
-  let r ← layout.Layout.flatten self
+  let r ← layout.Layout.check_congruent self
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    match rhs.shape with
-    | layout.IntTuple.Leaf _ =>
-      let r1 ← layout.Layout.flatten rhs
-      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let r2 ← layout.FlatLayout.compose val val1
-        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val2 =>
-          layout.Layout.from_flat val2
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            layout.Layout (core.convert.FromSame layout.LayoutError) residual
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          layout.Layout (core.convert.FromSame layout.LayoutError) residual
-    | layout.IntTuple.Tuple rs =>
-      match rhs.stride with
-      | layout.IntTuple.Leaf _ =>
-        let r1 ←
-          layout.Layout.flatten { shape := rhs.shape, stride := rhs.stride }
-        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let r2 ← layout.FlatLayout.compose val val1
-          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            layout.Layout.from_flat val2
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let r1 ← layout.Layout.check_congruent rhs
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let r2 ← layout.Layout.flatten self
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match rhs.shape with
+        | layout.IntTuple.Leaf _ =>
+          let r3 ← layout.Layout.flatten rhs
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let r4 ← layout.FlatLayout.compose val val1
+            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              layout.Layout.from_flat val2
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                layout.Layout (core.convert.FromSame layout.LayoutError)
+                residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               layout.Layout (core.convert.FromSame layout.LayoutError) residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            layout.Layout (core.convert.FromSame layout.LayoutError) residual
-      | layout.IntTuple.Tuple rd =>
-        let i := alloc.vec.Vec.len rs
-        let i1 := alloc.vec.Vec.len rd
-        if i != i1
-        then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-        else
-          let r1 ← layout.FlatLayout.coalesced val true
-          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            let digits ← layout.FlatLayout.digits val1
-            let i2 := alloc.vec.Vec.len rs
-            let out_s := alloc.vec.Vec.with_capacity layout.IntTuple i2
-            let i3 := alloc.vec.Vec.len rd
-            let out_d := alloc.vec.Vec.with_capacity layout.IntTuple i3
-            let (digits1, out_s1, out_d1, err) ←
-              layout.Layout.compose_loop rs rd val1 digits out_s out_d none
-                0#usize
-            match err with
-            | none =>
-              let r2 ←
-                layout.Layout.new (layout.IntTuple.Tuple out_s1)
-                  (layout.IntTuple.Tuple out_d1)
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
+        | layout.IntTuple.Tuple rs =>
+          match rhs.stride with
+          | layout.IntTuple.Leaf _ =>
+            let r3 ←
+              layout.Layout.flatten
+                { shape := rhs.shape, stride := rhs.stride }
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              let r4 ← layout.FlatLayout.compose val val1
+              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+              match cf4 with
               | core.ops.control_flow.ControlFlow.Continue val2 =>
-                if digits1.carry
-                then
-                  let r3 ←
-                    layout.Layout.flatten
-                      { shape := rhs.shape, stride := rhs.stride }
-                  let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                  match cf3 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let r4 ← layout.Layout.flatten val2
-                    let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                    match cf4 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let r5 ←
-                        layout.FlatLayout.matches_composition val1 val3 val4
-                      let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-                      match cf5 with
-                      | core.ops.control_flow.ControlFlow.Continue _ =>
-                        ok (core.result.Result.Ok val2)
+                layout.Layout.from_flat val2
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  layout.Layout (core.convert.FromSame layout.LayoutError)
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                layout.Layout (core.convert.FromSame layout.LayoutError)
+                residual
+          | layout.IntTuple.Tuple rd =>
+            let r3 ← layout.FlatLayout.coalesced val true
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              let digits ← layout.FlatLayout.digits val1
+              let i := alloc.vec.Vec.len rs
+              let out_s := alloc.vec.Vec.with_capacity layout.IntTuple i
+              let i1 := alloc.vec.Vec.len rd
+              let out_d := alloc.vec.Vec.with_capacity layout.IntTuple i1
+              let (digits1, out_s1, out_d1, err) ←
+                layout.Layout.compose_loop rs rd val1 digits out_s out_d none
+                  0#usize
+              match err with
+              | none =>
+                let r4 ←
+                  layout.Layout.new (layout.IntTuple.Tuple out_s1)
+                    (layout.IntTuple.Tuple out_d1)
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val2 =>
+                  if digits1.carry
+                  then
+                    let r5 ←
+                      layout.Layout.flatten
+                        { shape := rhs.shape, stride := rhs.stride }
+                    let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      let r6 ← layout.Layout.flatten val2
+                      let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        let r7 ←
+                          layout.FlatLayout.matches_composition val1 val3 val4
+                        let cf7 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r7
+                        match cf7 with
+                        | core.ops.control_flow.ControlFlow.Continue _ =>
+                          ok (core.result.Result.Ok val2)
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            layout.Layout (core.convert.FromSame
+                            layout.LayoutError) residual
                       | core.ops.control_flow.ControlFlow.Break residual =>
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                           layout.Layout (core.convert.FromSame
@@ -4351,19 +4393,22 @@ def layout.Layout.compose
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                         layout.Layout (core.convert.FromSame
                         layout.LayoutError) residual
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      layout.Layout (core.convert.FromSame layout.LayoutError)
-                      residual
-                else ok (core.result.Result.Ok val2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  layout.Layout (core.convert.FromSame layout.LayoutError)
-                  residual
-            | some e => ok (core.result.Result.Err e)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              layout.Layout (core.convert.FromSame layout.LayoutError) residual
+                  else ok (core.result.Result.Ok val2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    layout.Layout (core.convert.FromSame layout.LayoutError)
+                    residual
+              | some e => ok (core.result.Result.Err e)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                layout.Layout (core.convert.FromSame layout.LayoutError)
+                residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          layout.Layout (core.convert.FromSame layout.LayoutError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        layout.Layout (core.convert.FromSame layout.LayoutError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       layout.Layout (core.convert.FromSame layout.LayoutError) residual
@@ -4542,39 +4587,19 @@ def layout.Layout.logical_divide
   (self : layout.Layout) (tiler : layout.Layout) :
   Result (core.result.Result layout.Layout layout.LayoutError)
   := do
-  match self.shape with
-  | layout.IntTuple.Leaf _ =>
-    let r ← layout.Layout.divide_layouts self tiler
-    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (tile_l, rest_l) := val
-      let it ← layout.IntTuple.pair tile_l.shape rest_l.shape
-      let it1 ← layout.IntTuple.pair tile_l.stride rest_l.stride
-      layout.Layout.new it it1
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        layout.Layout (core.convert.FromSame layout.LayoutError) residual
-  | layout.IntTuple.Tuple asv =>
-    match self.stride with
-    | layout.IntTuple.Leaf _ =>
-      let r ← layout.Layout.divide_layouts self tiler
-      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let (tile_l, rest_l) := val
-        let it ← layout.IntTuple.pair tile_l.shape rest_l.shape
-        let it1 ← layout.IntTuple.pair tile_l.stride rest_l.stride
-        layout.Layout.new it it1
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          layout.Layout (core.convert.FromSame layout.LayoutError) residual
-    | layout.IntTuple.Tuple adv =>
-      match tiler.shape with
+  let r ← layout.Layout.check_congruent self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let r1 ← layout.Layout.check_congruent tiler
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      match self.shape with
       | layout.IntTuple.Leaf _ =>
-        let r ← layout.Layout.divide_layouts self tiler
-        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-        match cf with
+        let r2 ← layout.Layout.divide_layouts self tiler
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val =>
           let (tile_l, rest_l) := val
           let it ← layout.IntTuple.pair tile_l.shape rest_l.shape
@@ -4583,12 +4608,14 @@ def layout.Layout.logical_divide
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             layout.Layout (core.convert.FromSame layout.LayoutError) residual
-      | layout.IntTuple.Tuple tsv =>
-        match tiler.stride with
+      | layout.IntTuple.Tuple asv =>
+        match self.stride with
         | layout.IntTuple.Leaf _ =>
-          let r ← layout.Layout.divide_layouts self tiler
-          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-          match cf with
+          let r2 ←
+            layout.Layout.divide_layouts
+              { shape := self.shape, stride := self.stride } tiler
+          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+          match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val =>
             let (tile_l, rest_l) := val
             let it ← layout.IntTuple.pair tile_l.shape rest_l.shape
@@ -4597,27 +4624,50 @@ def layout.Layout.logical_divide
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               layout.Layout (core.convert.FromSame layout.LayoutError) residual
-        | layout.IntTuple.Tuple tdv =>
-          let i := alloc.vec.Vec.len asv
-          let i1 := alloc.vec.Vec.len adv
-          if i != i1
-          then
-            ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-          else
-            let i2 := alloc.vec.Vec.len tsv
-            let i3 := alloc.vec.Vec.len tdv
-            if i2 != i3
-            then
-              ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-            else
-              let i4 := alloc.vec.Vec.len asv
-              let i5 := alloc.vec.Vec.len tsv
-              if i4 = i5
+        | layout.IntTuple.Tuple adv =>
+          match tiler.shape with
+          | layout.IntTuple.Leaf _ =>
+            let r2 ←
+              layout.Layout.divide_layouts
+                { shape := self.shape, stride := self.stride } tiler
+            let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              let (tile_l, rest_l) := val
+              let it ← layout.IntTuple.pair tile_l.shape rest_l.shape
+              let it1 ← layout.IntTuple.pair tile_l.stride rest_l.stride
+              layout.Layout.new it it1
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                layout.Layout (core.convert.FromSame layout.LayoutError)
+                residual
+          | layout.IntTuple.Tuple tsv =>
+            match tiler.stride with
+            | layout.IntTuple.Leaf _ =>
+              let r2 ←
+                layout.Layout.divide_layouts
+                  { shape := self.shape, stride := self.stride }
+                  { shape := tiler.shape, stride := tiler.stride }
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                let (tile_l, rest_l) := val
+                let it ← layout.IntTuple.pair tile_l.shape rest_l.shape
+                let it1 ← layout.IntTuple.pair tile_l.stride rest_l.stride
+                layout.Layout.new it it1
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  layout.Layout (core.convert.FromSame layout.LayoutError)
+                  residual
+            | layout.IntTuple.Tuple tdv =>
+              let i := alloc.vec.Vec.len asv
+              let i1 := alloc.vec.Vec.len tsv
+              if i = i1
               then
-                let i6 := alloc.vec.Vec.len asv
-                let out_s := alloc.vec.Vec.with_capacity layout.IntTuple i6
-                let i7 := alloc.vec.Vec.len asv
-                let out_d := alloc.vec.Vec.with_capacity layout.IntTuple i7
+                let i2 := alloc.vec.Vec.len asv
+                let out_s := alloc.vec.Vec.with_capacity layout.IntTuple i2
+                let i3 := alloc.vec.Vec.len asv
+                let out_d := alloc.vec.Vec.with_capacity layout.IntTuple i3
                 let (out_s1, out_d1, err) ←
                   layout.Layout.logical_divide_loop asv adv tsv tdv out_s out_d
                     none 0#usize
@@ -4627,9 +4677,12 @@ def layout.Layout.logical_divide
                     (layout.IntTuple.Tuple out_d1)
                 | some e => ok (core.result.Result.Err e)
               else
-                let r ← layout.Layout.divide_layouts self tiler
-                let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-                match cf with
+                let r2 ←
+                  layout.Layout.divide_layouts
+                    { shape := self.shape, stride := self.stride }
+                    { shape := tiler.shape, stride := tiler.stride }
+                let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                match cf2 with
                 | core.ops.control_flow.ControlFlow.Continue val =>
                   let (tile_l, rest_l) := val
                   let it ← layout.IntTuple.pair tile_l.shape rest_l.shape
@@ -4639,6 +4692,12 @@ def layout.Layout.logical_divide
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     layout.Layout (core.convert.FromSame layout.LayoutError)
                     residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        layout.Layout (core.convert.FromSame layout.LayoutError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::Layout}::zipped_divide_step]:
     Source: 'crates/rime-cute/src/layout.rs' -/
@@ -4728,32 +4787,39 @@ def layout.Layout.zipped_divide
   (self : layout.Layout) (tilers : Slice layout.Layout) :
   Result (core.result.Result layout.Layout layout.LayoutError)
   := do
-  let i := Slice.len tilers
-  let i1 ← layout.Layout.rank self
-  if i != i1
-  then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
-  else
-    let i2 := Slice.len tilers
-    let tile_s := alloc.vec.Vec.with_capacity layout.IntTuple i2
-    let i3 := Slice.len tilers
-    let tile_d := alloc.vec.Vec.with_capacity layout.IntTuple i3
-    let i4 := Slice.len tilers
-    let rest_s := alloc.vec.Vec.with_capacity layout.IntTuple i4
-    let i5 := Slice.len tilers
-    let rest_d := alloc.vec.Vec.with_capacity layout.IntTuple i5
-    let (tile_s1, tile_d1, rest_s1, rest_d1, err) ←
-      layout.Layout.zipped_divide_loop self tilers tile_s tile_d rest_s rest_d
-        none 0#usize
-    match err with
-    | none =>
-      let it ←
-        layout.IntTuple.pair (layout.IntTuple.Tuple tile_s1)
-          (layout.IntTuple.Tuple rest_s1)
-      let it1 ←
-        layout.IntTuple.pair (layout.IntTuple.Tuple tile_d1)
-          (layout.IntTuple.Tuple rest_d1)
-      layout.Layout.new it it1
-    | some e => ok (core.result.Result.Err e)
+  let r ← layout.Layout.check_congruent self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let i := Slice.len tilers
+    let i1 ← layout.Layout.rank self
+    if i != i1
+    then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
+    else
+      let i2 := Slice.len tilers
+      let tile_s := alloc.vec.Vec.with_capacity layout.IntTuple i2
+      let i3 := Slice.len tilers
+      let tile_d := alloc.vec.Vec.with_capacity layout.IntTuple i3
+      let i4 := Slice.len tilers
+      let rest_s := alloc.vec.Vec.with_capacity layout.IntTuple i4
+      let i5 := Slice.len tilers
+      let rest_d := alloc.vec.Vec.with_capacity layout.IntTuple i5
+      let (tile_s1, tile_d1, rest_s1, rest_d1, err) ←
+        layout.Layout.zipped_divide_loop self tilers tile_s tile_d rest_s
+          rest_d none 0#usize
+      match err with
+      | none =>
+        let it ←
+          layout.IntTuple.pair (layout.IntTuple.Tuple tile_s1)
+            (layout.IntTuple.Tuple rest_s1)
+        let it1 ←
+          layout.IntTuple.pair (layout.IntTuple.Tuple tile_d1)
+            (layout.IntTuple.Tuple rest_d1)
+        layout.Layout.new it it1
+      | some e => ok (core.result.Result.Err e)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::Layout}::logical_product]:
     Source: 'crates/rime-cute/src/layout.rs'
@@ -4762,30 +4828,46 @@ def layout.Layout.logical_product
   (self : layout.Layout) (tiler : layout.Layout) :
   Result (core.result.Result layout.Layout layout.LayoutError)
   := do
-  let r ← layout.Layout.flatten self
+  let r ← layout.Layout.check_congruent self
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let r1 ← layout.Layout.flatten tiler
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let r1 ← layout.Layout.check_congruent tiler
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
-    | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let r2 ← layout.FlatLayout.logical_product val val1
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let r2 ← layout.Layout.flatten self
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
-      | core.ops.control_flow.ControlFlow.Continue val2 =>
-        let (base, rep) := val2
-        let r3 ← layout.Layout.from_flat base
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r3 ← layout.Layout.flatten tiler
         let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
         match cf3 with
-        | core.ops.control_flow.ControlFlow.Continue val3 =>
-          let r4 ← layout.Layout.from_flat rep
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r4 ← layout.FlatLayout.logical_product val val1
           let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
           match cf4 with
-          | core.ops.control_flow.ControlFlow.Continue val4 =>
-            let it ← layout.IntTuple.pair val3.shape val4.shape
-            let it1 ← layout.IntTuple.pair val3.stride val4.stride
-            layout.Layout.new it it1
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let (base, rep) := val2
+            let r5 ← layout.Layout.from_flat base
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let r6 ← layout.Layout.from_flat rep
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+              match cf6 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                let it ← layout.IntTuple.pair val3.shape val4.shape
+                let it1 ← layout.IntTuple.pair val3.stride val4.stride
+                layout.Layout.new it it1
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  layout.Layout (core.convert.FromSame layout.LayoutError)
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                layout.Layout (core.convert.FromSame layout.LayoutError)
+                residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               layout.Layout (core.convert.FromSame layout.LayoutError) residual
