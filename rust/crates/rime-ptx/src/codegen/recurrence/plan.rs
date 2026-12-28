@@ -1059,9 +1059,17 @@ fn backward_tiles(
         let sb_off = tiles.tile(b_rows, value_block, 2)?;
         keys.tile(chunk_size, key_dim, 2)?;
         tiles.overlay(keys)?;
+        // Where every input fits beside the products, the queries, the keys and the output's adjoint each
+        // have a tile of their own, which their copies fill while the state's products run; where they do
+        // not, they follow the products into the stages (`reuse`, an empty tile each).
+        let qk = chunk_tile_bytes(chunk_size, key_dim, 2)?;
+        let q_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
+        let k_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
+        let output = chunk_tile_bytes(chunk_size, value_block, 2)?;
+        let do_off = tiles.tile(1, prefetched_bytes(reuse, output, output), 1)?;
         Ok(ChunkBwdSmemLayout {
             total_bytes: tiles.bytes(),
-            g_off, q_off: 0, k_off: 0, do_off: 0, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
+            g_off, q_off, k_off, do_off, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
             ds_off, dq_off, dk_off, dw_off, sa_off, sb_off,
         })
     }
