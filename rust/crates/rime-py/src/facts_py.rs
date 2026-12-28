@@ -4265,84 +4265,83 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySerial>()?;
     m.add_class::<PyTargetHandle>()?;
 
-    m.add_function(wrap_pyfunction!(facts_capability, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_architecture_for, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_family_for, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_catalog_targets, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_catalog_skus, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sku_of, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_resolve_generation, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_has_pinned_facts, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_held_out_report, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_extract_residual_features, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_quote, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_calibrated_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_quote_emitted, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_rank_key, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_reduction_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_special_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_extra_elementwise_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_form_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_dtype_lossless_in, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_dtype_round_trips_in, m)?)?;
-    m.add_function(wrap_pyfunction!(reconcile_nvgpu_lean_facts, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_followed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_repeated, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_most, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_multiplied, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_issued, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_nvfp4_product, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_rates, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_core_rates, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_units, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_latency_bound, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_spanned, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_step_latency, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_path, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_chained, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_waited_whole, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_core_computed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_copy_exposed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_grouped, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_overlapped, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_walked, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_wave, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_spread_int, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_waved_spans, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sharing, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_busiest_programs, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_streamed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_launch_seconds, m)?)?;
-    for f in [
-        wrap_pyfunction!(facts_fused_pieces, m)?,
-        wrap_pyfunction!(facts_fused_spanned, m)?,
-        wrap_pyfunction!(facts_fused_unpriced, m)?,
-    ] {
-        m.add_function(f)?;
-    }
-    m.add_function(wrap_pyfunction!(facts_walk_pieces, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_walk_unpriced, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_walk_tiebreak, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_cheaper_values, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_mosaic_division, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_ieee_division, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_polynomial_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_kernel_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_xla_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_conversion_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_software_division, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_tpu_passes, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_tpu_algorithm_precision, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_mode_work_field, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_product_mode, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_operation_work, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_laid_reduction, m)?)?;
+    register_pyfunctions!(
+        m,
+        facts_capability,
+        facts_architecture_for,
+        facts_family_for,
+        facts_catalog_targets,
+        facts_catalog_skus,
+        facts_target_by_sku,
+        facts_sku_of,
+        facts_resolve_generation,
+        facts_has_pinned_facts,
+        facts_sku_bounds_summary,
+        facts_sku_roofline_bound,
+        facts_select_candidates,
+        facts_held_out_report,
+        facts_extract_residual_features,
+        facts_quote,
+        facts_calibrated_seconds,
+        facts_quote_emitted,
+        facts_rank_key,
+        facts_is_free_primitive,
+        facts_operation_prim_names,
+        facts_reduction_prim_names,
+        facts_special_prim_names,
+        facts_extra_elementwise_prim_names,
+        facts_form_prim_names,
+        facts_dtype_lossless_in,
+        facts_dtype_round_trips_in,
+        reconcile_nvgpu_lean_facts,
+        facts_followed,
+        facts_repeated,
+        facts_most,
+        facts_multiplied,
+        facts_issued,
+        facts_nvfp4_product,
+        facts_rates,
+        facts_core_rates,
+        facts_units,
+        facts_latency_bound,
+        facts_spanned,
+        facts_step_latency,
+        facts_path,
+        facts_chained,
+        facts_waited_whole,
+        facts_core_computed,
+        facts_copy_exposed,
+        facts_grouped,
+        facts_overlapped,
+        facts_walked,
+        facts_seconds,
+        facts_wave,
+        facts_spread_int,
+        facts_waved_spans,
+        facts_sharing,
+        facts_busiest_programs,
+        facts_streamed,
+        facts_launch_seconds,
+        facts_fused_pieces,
+        facts_fused_spanned,
+        facts_fused_unpriced,
+        facts_walk_pieces,
+        facts_walk_unpriced,
+        facts_walk_tiebreak,
+        facts_cheaper_values,
+        facts_mosaic_division,
+        facts_ieee_division,
+        facts_polynomial_form,
+        facts_kernel_form,
+        facts_xla_form,
+        facts_conversion_form,
+        facts_software_division,
+        facts_tpu_passes,
+        facts_tpu_algorithm_precision,
+        facts_mode_work_field,
+        facts_product_mode,
+        facts_operation_work,
+        facts_laid_reduction,
+    );
     Ok(())
 }

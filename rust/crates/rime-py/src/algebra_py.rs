@@ -1376,27 +1376,30 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<GreedyDearerError>(),
     )?;
     m.add("StoreTornError", m.py().get_type::<StoreTornError>())?;
-    m.add_function(wrap_pyfunction!(algebra_rulesets_ast, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_facts_ruleset_ast, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_scan_rulesets_ast, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_smt_obligations, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_smt_audit, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_smt_audit_runtime, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_product_work, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_plan_contraction_sums, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_price_fused_equations, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_dtype_limits, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_reduction_fact, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_contraction_fact, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_key_hex, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_encode, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_decode, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_write_file, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_read_file, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_read_from_dirs, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_bytes, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_file, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_axis_moves, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_lag_cancels, m)?)?;
+    register_pyfunctions!(
+        m,
+        algebra_rulesets_ast,
+        algebra_facts_ruleset_ast,
+        algebra_scan_rulesets_ast,
+        algebra_smt_obligations,
+        algebra_smt_audit,
+        algebra_smt_audit_runtime,
+        algebra_product_work,
+        algebra_plan_contraction_sums,
+        facts_price_fused_equations,
+        algebra_dtype_limits,
+        algebra_reduction_fact,
+        algebra_contraction_fact,
+        algebra_store_key_hex,
+        algebra_store_encode,
+        algebra_store_decode,
+        algebra_store_write_file,
+        algebra_store_read_file,
+        algebra_store_read_from_dirs,
+        algebra_store_verify_verdict_bytes,
+        algebra_store_verify_verdict_file,
+        algebra_axis_moves,
+        algebra_lag_cancels,
+    );
     Ok(())
 }

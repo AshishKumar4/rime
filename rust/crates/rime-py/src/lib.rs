@@ -1,6 +1,12 @@
 //! Thin PyO3 `abi3-py312` bridge (`_rime`) exposing Rime (Dew's Rust compiler core) and its XLA
 //! FFI handlers to Python with zero compile-time CUDA or `jaxlib` linkage.
 
+macro_rules! register_pyfunctions {
+    ($m:expr, $($f:ident),+ $(,)?) => {{
+        $( $m.add_function(pyo3::wrap_pyfunction!($f, $m)?)?; )+
+    }};
+}
+
 mod algebra_proofs_py;
 mod algebra_py;
 mod canon_py;
