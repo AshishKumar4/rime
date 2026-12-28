@@ -6021,7 +6021,8 @@ mod tests {
             let w = hb.read(s_w).unwrap();
             let scaled = hb.binary(Binary::Mul, x, inv).unwrap();
             let y = hb.binary(Binary::Mul, scaled, w).unwrap();
-            let prog = hb.finish(&[(HookDtype::Bf16, y)]).unwrap();
+            hb.output(y, HookDtype::Bf16).unwrap();
+            let prog = hb.finish().unwrap();
             let pro_opts = block_quantize_price_opts(Some(&prog), 512, 1024);
             assert_eq!(pro_opts.prologue_side_bytes, 512 * 4 + 1024 * 2);
             assert_eq!(pro_opts.prologue_fp_ops, 2);
@@ -6046,7 +6047,7 @@ mod tests {
                 uses_pdl: false,
                 threads_per_block: 128,
             };
-            let (w_bare, ..) = row_work_for_spec(
+            let (w_bare, ..) = row_launch_work(
                 RowPriceSpec::BlockQuantize {
                     spec: bq_spec,
                     input_parts: 1,
@@ -6060,7 +6061,7 @@ mod tests {
                 &sm103,
             )
             .unwrap();
-            let (w_pro, ..) = row_work_for_spec(
+            let (w_pro, ..) = row_launch_work(
                 RowPriceSpec::BlockQuantize {
                     spec: bq_spec,
                     input_parts: 1,
