@@ -2300,15 +2300,21 @@ fn rank_dense_gemm_tiles_pass(
         NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
     );
     let n_fit_cap = narrow_n_fit_cap(&req);
+    let tile_rows = crate::codegen::gemm::plan::hopper_tile_rows(req);
+    let underfilled_bw_2cta = req.requested_tile_m == 0
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
+        && tile_rows <= 128;
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         hopper_or_blackwell
             && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || (req.k >= row_k
                     && (plan.uses_tma || plan.b_uses_tma)
+                    && tile_rows > 64
                     && plan.swizzle.bytes() < SwizzleMode::B64.bytes())
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes())
                 || (req.requested_tile_m == 0
                     && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
+                || (underfilled_bw_2cta && plan.uses_cta_group_2)
                 || plan.tile_n > n_fit_cap)
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
@@ -2318,11 +2324,13 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             req.k
         };
-        // A 2-stage TMA ring buffers only 1 stage ahead of the executing MMA once the K loop wraps
-        // (`k_steps > stages`), so on equal-price ties prefer >= 3 stages before comparing total
-        // `stages * tile_k` and `k_steps` (preserving wider `tile_k` among deeply buffered rings).
+        // A single-CTA 2-stage TMA ring buffers only 1 stage ahead of the executing MMA once the
+        // K loop wraps (`k_steps > stages`), so on equal-price ties prefer >= 3 stages before
+        // comparing total `stages * tile_k` and `k_steps`. Paired 2-CTA Blackwell rings pay a
+        // cluster relay per K-step, so they keep wider K with fewer steps instead.
         let ring_starved = hopper_drains_each_step(&req, plan, plan.exec_family())
             || (matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && plan.cluster_ctas == 1
                 && (plan.uses_tma || plan.b_uses_tma)
                 && plan.stages < 3
                 && k_steps > plan.stages);
@@ -8663,5 +8671,42 @@ mod tests {
             b300,
         ).unwrap();
         assert_eq!(wo_sat.tile_m, 128, "saturated prefill weight-only must keep tile_m=128: {wo_sat:?}");
+
+        // (5) Blackwell `ring_starved` applies only to single-CTA (`cluster_ctas == 1`) TMA rings
+        //     (paired 2-CTA keeps K=256 s2 to avoid doubling cluster relays), underfilled M<=128
+        //     defers empty-rank-1 paired tiles while preserving constrained admission, and M<=64
+        //     `nk` keeps `64x32` instead of half-empty `128x32` while M>64 prefers `B64+`.
+        let plan_b300 = |m: u32, k: u32, n: u32, b_kn: bool| {
+            let spec = crate::codegen::gemm::Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest { persistent: true, uses_pdl: false, ..request(m, n, k) },
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            crate::codegen::gemm::plan_stage4_gemm_with_facts(spec, b300)
+                .unwrap()
+                .launch_plan
+                .unwrap()
+        };
+        let p_c1 = plan_b300(128, 4096, 6144, true);
+        assert_eq!((p_c1.tile_m, p_c1.tile_n, p_c1.tile_k, p_c1.stages, p_c1.cluster_ctas), (64, 128, 128, 4, 1));
+        let p_c2 = plan_b300(256, 4096, 6144, true);
+        assert_eq!((p_c2.tile_m, p_c2.tile_n, p_c2.tile_k, p_c2.stages, p_c2.cluster_ctas), (256, 128, 256, 2, 2));
+        let p_m64 = plan_b300(64, 12288, 4096, false);
+        assert_eq!((p_m64.tile_m, p_m64.tile_n, p_m64.tile_k, p_m64.stages, p_m64.cluster_ctas), (64, 32, 384, 3, 1));
+        let p_m512 = plan_b300(512, 4096, 512, false);
+        assert_eq!((p_m512.tile_m, p_m512.tile_n, p_m512.tile_k, p_m512.stages, p_m512.cluster_ctas), (64, 64, 256, 3, 1));
+        let forced_2cta = cheapest_gemm_request_for_layout(
+            GemmPlanRequest { persistent: true, uses_pdl: false, ..request(128, 4096, 4096) },
+            &b300,
+            (true, 1),
+            GemmReads::NONE,
+            |_, plan| if plan.uses_cta_group_2 { Ok(()) } else { Err(()) },
+        )
+        .expect("deferred underfilled 2-CTA must stay reachable when admit requires uses_cta_group_2");
+        assert!(forced_2cta.1.uses_cta_group_2);
     }
 }
