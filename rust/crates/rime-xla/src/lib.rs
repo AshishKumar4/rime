@@ -34,6 +34,7 @@ pub const RIME_XLA_ABI_VERSION: u32 = 6;
 pub mod stage4_attention;
 pub mod stage4_recurrence;
 pub mod stage4_bits;
+pub mod stage4_indexer;
 pub mod stage4_walk;
 
 /// XLA `HloCustomCallInstruction` target lowered by Rime and folded into `CustomKernelThunk`.

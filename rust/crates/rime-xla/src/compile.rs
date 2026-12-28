@@ -23,6 +23,7 @@ use rime_ptx::ptxas::assemble_ptx;
 
 use crate::stage4_attention::{Stage4AttentionKind, Stage4AttentionPlan};
 use crate::stage4_bits::BitsPlan;
+use crate::stage4_indexer::IndexerPlan;
 use crate::stage4_families::{
     MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan, compile_stage4_family_kernel,
 };
@@ -263,6 +264,12 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             family: "attention",
             arithmetic: None,
         })
+    } else if inner.starts_with(crate::stage4_indexer::MAGIC_STAGE4_INDEXER_PLAN) {
+        let plan = IndexerPlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "attention",
+            arithmetic: Some(mma_dtype_arithmetic(plan.spec.dtype)),
+        })
     } else if inner.starts_with(crate::stage4_recurrence::MAGIC_STAGE4_RECURRENCE_PLAN) {
         let plan = Stage4RecurrencePlan::decode(inner).ok()?;
         let arithmetic = match plan.kind {
@@ -294,7 +301,30 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
     }
 }
 
-fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+pub fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
@@ -521,6 +551,8 @@ fn compile_kernel_with_abi_uncached(req: &CompileKernelRequest) -> Result<Compil
         crate::stage4_walk::compile_stage4_walk_kernel(req)?
     } else if inner.starts_with(crate::stage4_bits::MAGIC_STAGE4_BITS_PLAN) {
         crate::stage4_bits::compile_stage4_bits_kernel(req)?
+    } else if inner.starts_with(crate::stage4_indexer::MAGIC_STAGE4_INDEXER_PLAN) {
+        crate::stage4_indexer::compile_stage4_indexer_kernel(req)?
     } else {
         return Err(XlaError::Wire(
             "unknown Rime backend_config plan magic header".into(),
@@ -783,26 +815,7 @@ mod tests {
     }
 
     fn b64_encode(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0];
-            let b1 = chunk.get(1).copied().unwrap_or(0);
-            let b2 = chunk.get(2).copied().unwrap_or(0);
-            out.push(TABLE[(b0 >> 2) as usize] as char);
-            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-            } else {
-                out.push('=');
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[(b2 & 0x3f) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-        out
+        encode_base64_standard(bytes)
     }
 
     #[test]

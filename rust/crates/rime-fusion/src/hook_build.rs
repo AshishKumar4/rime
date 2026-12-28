@@ -174,19 +174,14 @@ impl TileGrid {
         Some(Self { rows, cols, row_dims })
     }
 
-    /// True if `shape` has the exact same logical `[rows, cols]` element grid (either `[rows, cols]`
-    /// directly or `[*row_dims, cols]`).
+    /// True if `shape` has the exact same row-major `[rows, cols]` element grid under any
+    /// leading row-axis factorization (e.g. `[2048, 2560]` or `[1, 2048, 2560]` or `[B, S, D]`).
     pub fn matches_element_grid(&self, shape: &Shape) -> bool {
-        if shape.dims.as_slice() == [self.rows, self.cols] {
-            return true;
-        }
-        if shape.dims.len() == self.row_dims.len() + 1
-            && shape.dims[..self.row_dims.len()] == self.row_dims[..]
-            && shape.dims[self.row_dims.len()] == self.cols
-        {
-            return true;
-        }
-        false
+        let Some((&last, lead)) = shape.dims.split_last() else {
+            return false;
+        };
+        last == self.cols
+            && lead.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) == Some(self.rows)
     }
 
     /// True if `shape` has the exact same row-major `[rows, streams * cols]` layout, either
@@ -519,33 +514,25 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
     if grid.matches_element_grid(shape) {
         return Some((Index::ELEMENT, vec![grid.rows, grid.cols]));
     }
-    // Check `[R, H]` where `cols % H == 0` -> column-blocked side (e.g. per-stream `inv_rms`
-    // produced by `rime.row_norm_fwd(epilogue="stats_only")`!).
-    if dims.len() == 2
-        && dims[0] == grid.rows
-        && dims[1] > 1
-        && grid.cols.is_multiple_of(dims[1])
-        && let Ok(span_u16) = u16::try_from(grid.cols / dims[1])
-        && span_u16 > 1
+    // Check `[..., H]` where leading axes multiply to `rows` and `cols % H == 0` -> column-blocked
+    // side (e.g. per-stream `inv_rms` produced by `rime.row_norm_fwd(epilogue="stats_only")`).
+    if let Some((&last, lead)) = dims.split_last()
+        && !lead.is_empty()
+        && lead.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) == Some(grid.rows)
     {
-        return Some((
-            Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
-            vec![grid.rows, dims[1]],
-        ));
-    }
-    // Same `[B, S, H]` with leading `row_dims`.
-    if dims.len() == grid.row_dims.len() + 1
-        && dims[..grid.row_dims.len()] == grid.row_dims[..]
-        && dims[grid.row_dims.len()] > 1
-        && grid.cols.is_multiple_of(dims[grid.row_dims.len()])
-        && let Ok(span_u16) = u16::try_from(grid.cols / dims[grid.row_dims.len()])
-        && span_u16 > 1
-    {
-        let streams = dims[grid.row_dims.len()];
-        return Some((
-            Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
-            vec![grid.rows, streams],
-        ));
+        if last == 1 {
+            return Some((Index::ROW, vec![grid.rows]));
+        }
+        if last > 1
+            && grid.cols.is_multiple_of(last)
+            && let Ok(span_u16) = u16::try_from(grid.cols / last)
+            && span_u16 > 1
+        {
+            return Some((
+                Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
+                vec![grid.rows, last],
+            ));
+        }
     }
     // Note: never infer `Axis::Periodic` from shape alone (shape `[B, N]` cannot distinguish
     // `row / S` Block from `row % B` Periodic); `Periodic` and `Block` along rows are derived
@@ -559,18 +546,13 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
             return Some((Index::ROW, vec![grid.rows]));
         }
     }
-    // 2D `[R, 1]` or `[1, C]` (or `[*row_dims, 1]`).
-    if dims.len() == 2 && dims[0] == grid.rows && dims[1] == 1 {
-        return Some((Index::ROW, vec![grid.rows]));
-    }
-    if dims.len() == 2 && dims[0] == 1 && dims[1] == grid.cols {
-        return Some((Index::COL, vec![grid.cols]));
-    }
-    if dims.len() == grid.row_dims.len() + 1
-        && dims[..grid.row_dims.len()] == grid.row_dims[..]
-        && dims[grid.row_dims.len()] == 1
+    // `[1, ..., C]` column vector with unit leading dimensions.
+    if let Some((&last, lead)) = dims.split_last()
+        && !lead.is_empty()
+        && last == grid.cols
+        && lead.iter().all(|&d| d == 1)
     {
-        return Some((Index::ROW, vec![grid.rows]));
+        return Some((Index::COL, vec![grid.cols]));
     }
     None
 }
