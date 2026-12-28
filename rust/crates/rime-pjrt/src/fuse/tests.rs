@@ -5544,7 +5544,10 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
     //    (d) direct whole-slice projection `Gather(row[16,1], Barrier(i))` in `flat` must also
     //        retain `Barrier(i)` instead of dropping `starts`;
     //    (e) nested `Case` capturing outer `Barrier(i)` must retain both direct projection and
-    //        broadcast pullback gathers inside the arm.
+    //        broadcast pullback gathers inside the arm;
+    //    (f) partial-window `Gather(Broadcast(row[16]) -> [128,16], Barrier(ids[8]), slice=[1,4])`
+    //        must not pull through `Broadcast` onto `row[16]` where no dynamic `Along.start`
+    //        survives (which would let `fuse.rs` drop the `Barrier(ids)` edge).
     {
         let mut maker = Maker::new(207381);
         let x = maker.param(Element::F32, &[16, 128]);
@@ -5552,10 +5555,13 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
         let idx = maker.param(Element::S32, &[16, 1, 1]);
         let scalar = maker.param(Element::F32, &[16, 1]);
         let sel = maker.param(Element::S32, &[]);
+        let row16 = maker.param(Element::F32, &[16]);
+        let ids8 = maker.param(Element::S32, &[8]);
         let exp = maker.op(0, Op::Unary(Unary::Exp), &[x], (Element::F32, &[16, 128]));
         let exp_b = maker.value(Element::F32, &[16, 128]);
         let idx_b = maker.value(Element::S32, &[16, 1, 1]);
-        maker.node(0, Op::Barrier, &[exp, idx], vec![exp_b, idx_b]);
+        let ids8_b = maker.value(Element::S32, &[8]);
+        maker.node(0, Op::Barrier, &[exp, idx, ids8], vec![exp_b, idx_b, ids8_b]);
 
         let g_barrier_src = maker.op(0, Op::Gather(gather_row.clone()), &[exp_b, idx], (Element::F32, &[16, 1]));
         let sc_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[scalar], (Element::F32, &[16, 128]));
@@ -5567,6 +5573,17 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
         let g_chain_use = maker.op(0, Op::Gather(gather_row.clone()), &[sc_b, g_chain_idx_3d], (Element::F32, &[16, 1]));
 
         let g_direct_proj = maker.op(0, Op::Gather(gather_row.clone()), &[scalar, idx_b], (Element::F32, &[16, 1]));
+
+        // Partial-window Gather over Broadcast: projecting out the indexed axis leaves no `start`.
+        let row16_b = maker.op(0, Op::Broadcast { dims: vec![1] }, &[row16], (Element::F32, &[128, 16]));
+        let partial_gather = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 4 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let g_partial_win = maker.op(0, Op::Gather(partial_gather), &[row16_b, ids8_b], (Element::F32, &[8, 4]));
 
         // Nested Case arm capturing outer `idx_b` from main's Barrier.
         let arm0 = maker.body(&[]);
@@ -5581,17 +5598,17 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
         maker.node(0, Op::Case { bodies: vec![arm0, arm1] }, &[sel], vec![case_out]);
         maker.program.bodies[0].nodes.last_mut().unwrap().captures.extend([scalar, idx_b]);
 
-        let raw = maker.returns(&[g_barrier_src, g_barrier_idx, g_chain_use, g_direct_proj, case_out]);
+        let raw = maker.returns(&[g_barrier_src, g_barrier_idx, g_chain_use, g_direct_proj, case_out, g_partial_win]);
         let mut prog = crate::flat::flat(&raw).expect("flat barrier gather");
         crate::simplify::simplify(&mut prog).expect("simplify barrier gather");
 
         let body = &prog.bodies[prog.main().body];
         let barrier = body.nodes.iter().find(|n| matches!(n.op, Op::Barrier)).expect("barrier node");
-        let (flat_exp_b, flat_idx_b) = (barrier.results[0], barrier.results[1]);
+        let (flat_exp_b, flat_idx_b, flat_ids8_b) = (barrier.results[0], barrier.results[1], barrier.results[2]);
         let gathers: Vec<&Node> = body.nodes.iter().filter(|n| matches!(n.op, Op::Gather(_))).collect();
-        // 5 top-level gathers: (a) g_barrier_src, (b) g_barrier_idx, (c) pulled g_chain_idx on S16
-        // table + g_chain_use reading its Reshape, and (d) g_direct_proj kept by flat.
-        assert_eq!(gathers.len(), 5, "all 5 top-level barrier-preserving gathers must survive flat + simplify: {gathers:?}");
+        // 6 top-level gathers: (a) g_barrier_src, (b) g_barrier_idx, (c) pulled g_chain_idx on S16
+        // table + g_chain_use reading its Reshape, (d) g_direct_proj kept by flat, and (f) g_partial_win.
+        assert_eq!(gathers.len(), 6, "all 6 top-level barrier-preserving gathers must survive flat + simplify: {gathers:?}");
         assert!(
             gathers.iter().any(|g| g.operands[0] == flat_exp_b),
             "Gather must not cross Barrier onto pre-barrier Exp"
@@ -5613,6 +5630,20 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
         assert!(
             gathers.iter().any(|g| g.results == [body.results[3]] && g.operands[1] == flat_idx_b),
             "flat must not project away whole-slice Gather with barrier-ordered starts"
+        );
+        // Partial-window Gather must keep its dynamic `start` on the [128,16] broadcast so fuse.rs
+        // continues to read `flat_ids8_b`.
+        let partial_node = gathers
+            .iter()
+            .copied()
+            .find(|g| g.results == [body.results[5]])
+            .expect("partial-window gather must survive");
+        assert_eq!(partial_node.operands[1], flat_ids8_b);
+        assert_eq!(prog.values[partial_node.operands[0]].dims, vec![128, 16]);
+        let Op::Gather(pg) = &partial_node.op else { unreachable!() };
+        assert!(
+            pg.from.iter().zip(&prog.values[partial_node.operands[0]].dims).any(|(p, &e)| p.start.is_some() && p.size < e),
+            "partial-window gather must retain a dynamic start axis reading flat_ids8_b"
         );
         // Nested Case arm 0 must retain BOTH gathers capturing outer `flat_idx_b`.
         let case_node = body.nodes.iter().find(|n| matches!(n.op, Op::Case { .. })).expect("case node");

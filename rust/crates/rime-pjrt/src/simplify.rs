@@ -135,6 +135,16 @@ fn gather_pullback_step(
     }
 }
 
+/// Whether lowering `gather` on `source` actually reads its `starts` operand (`fuse.rs:478-485`):
+/// only axes with a dynamic start and a slice smaller than the source extent request an index.
+fn gather_reads_starts(gather: &Gather, source: &Shape) -> bool {
+    gather
+        .from
+        .iter()
+        .zip(&source.dims)
+        .any(|(part, &extent)| part.start.is_some() && part.size < extent)
+}
+
 /// Pulls a shrinking `Op::Gather(src, starts) -> dst` back through same-region pointwise ops,
 /// `Broadcast`, and splat constants when the projected gather frontier reads at most half as many
 /// bytes as `src`, preserving exact operand order, element types, and non-elidable `starts` edges.
@@ -194,7 +204,7 @@ fn pull_back_gather(
                 }
             }
             PullStep::Leaf => {
-                uses_starts = true;
+                uses_starts |= gather_reads_starts(&g, &program.values[val]);
                 frontier_bytes =
                     frontier_bytes.saturating_add(dst_count.saturating_mul(program.values[val].element.bytes()));
             }
@@ -234,11 +244,12 @@ fn pull_back_gather(
                     memo.insert(mkey, (v, false));
                 }
                 PullStep::Leaf => {
+                    let reads_starts = gather_reads_starts(&g, &program.values[val]);
                     let el = program.values[val].element;
                     program.values.push(Shape { element: el, dims: dst_dims.clone() });
                     let v = program.values.len() - 1;
                     kept.push(Node { op: Op::Gather(g), operands: vec![val, starts], results: vec![v], captures: Vec::new() });
-                    memo.insert(mkey, (v, true));
+                    memo.insert(mkey, (v, reads_starts));
                 }
                 PullStep::Broadcast(inner, next_g) => {
                     emit_stack.push((val, g, true));
