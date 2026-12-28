@@ -8,6 +8,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use rime_algebra::sharding::{CollectiveOp, ShardingSpec, plan_reshard};
+use rime_xla::schema::{
+    COMPOSITE_ATTENTION, COMPOSITE_ATTENTION_DECODE_DIRECT, COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
+    COMPOSITE_RECURRENCE_BWD, COMPOSITE_RECURRENCE_STEP_STAGED,
+};
 
 use super::choose::{Held, Layout, Site, Spec, own_axes, spec};
 use super::rules::{Dims, Role};
@@ -16,8 +20,8 @@ use crate::composed::Maker;
 use crate::exchange::{Exchange, Kind};
 use crate::number::{Element, Number};
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Origin, Program, Scatter, Shape, Value,
-    is_worth_nothing, nothing,
+    Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Origin, Program, Scatter, Setting,
+    Shape, Value, is_worth_nothing, nothing,
 };
 use crate::sharding::{Grid, name};
 
@@ -372,7 +376,7 @@ impl Writer<'_> {
                 op
             }
             Op::Reduce { dims, body } => {
-                let body = self.copy(*body, &HashMap::new(), along);
+                let body = self.copy(*body, &HashMap::new(), along, &[]);
                 if folds {
                     let count = node.results.len();
                     for (nth, by) in by.iter().enumerate() {
@@ -387,7 +391,7 @@ impl Writer<'_> {
                 }
                 Op::Reduce { dims: dims.clone(), body }
             }
-            Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, &HashMap::new(), along) },
+            Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, &HashMap::new(), along, &[]) },
             Op::Scatter(scatter) => {
                 let whole = self.from.values[node.operands[0]].dims.clone();
                 let part = self.to.values[operands[0]].dims.clone();
@@ -404,10 +408,12 @@ impl Writer<'_> {
                 Op::Scatter(Scatter { to: whole_slices(&scatter.to, &whole, &part), ..scatter.clone() })
             }
             Op::Composite(composite) => {
+                let sizes: Vec<u64> = site.rule.factors.iter().map(|f| f.size).collect();
                 let function = &self.from.functions[composite.function];
-                let body = self.copy(function.body, &site.rule.inside, along);
+                let body = self.copy(function.body, &site.rule.inside, along, &sizes);
+                let attrs = self.scaled_composite_attrs(composite, &operands, &site.rule.inside, along, &sizes);
                 self.to.functions.push(Function { body, ..function.clone() });
-                Op::Composite(Composite { function: self.to.functions.len() - 1, ..composite.clone() })
+                Op::Composite(Composite { function: self.to.functions.len() - 1, attrs, ..composite.clone() })
             }
             op => op.clone(),
         };
@@ -547,8 +553,127 @@ impl Writer<'_> {
 
     /// Body `of`, which uses nothing from around it, as it is but for the extents of its values, whose dimensions are the
     /// factors that `inside` has.
-    fn copy(&mut self, of: usize, inside: &HashMap<Value, Dims>, along: &[Vec<usize>]) -> usize {
-        self.copy_in(of, &mut HashMap::new(), inside, along)
+    fn copy(&mut self, of: usize, inside: &HashMap<Value, Dims>, along: &[Vec<usize>], sizes: &[u64]) -> usize {
+        self.copy_in(of, &mut HashMap::new(), inside, along, sizes)
+    }
+
+    /// Updates explicit Stage 4 head-count attributes (`heads`, `gqa_ratio`, `num_heads`,
+    /// `key_heads`) when partitioning shards a composite's head dimension so the lowered composite
+    /// matches its per-rank tensor shapes without failing kernel contract validation.
+    fn scaled_composite_attrs(
+        &self,
+        composite: &Composite,
+        new_operands: &[Value],
+        inside: &HashMap<Value, Dims>,
+        along: &[Vec<usize>],
+        sizes: &[u64],
+    ) -> Vec<(String, Setting)> {
+        let mut attrs = composite.attrs.clone();
+        let orig_body = self.from.body_of(composite.function);
+        let head_divisor = |pinned: u64| -> u64 {
+            let Some(&orig_arg0) = orig_body.args.first() else {
+                return 1;
+            };
+            let Some(&whole_bh) = self.from.values[orig_arg0].dims.first() else {
+                return 1;
+            };
+            let Some(factors) = inside.get(&orig_arg0).and_then(|d| d.first()) else {
+                return 1;
+            };
+            let prod: u64 = factors.iter().filter_map(|&f| sizes.get(f).copied()).product();
+            if prod != whole_bh {
+                return 1;
+            }
+            let (mut acc_size, mut acc_div) = (1u64, 1u64);
+            for &f in factors.iter().rev() {
+                let Some(&sz) = sizes.get(f) else {
+                    return 1;
+                };
+                acc_size = acc_size.saturating_mul(sz);
+                acc_div = acc_div.saturating_mul(self.grid.count(&along[f]));
+                if acc_size == pinned {
+                    return acc_div;
+                }
+                if acc_size > pinned {
+                    return 1;
+                }
+            }
+            1
+        };
+        match composite.name.as_str() {
+            COMPOSITE_ATTENTION
+            | COMPOSITE_ATTENTION_DECODE_DIRECT
+            | COMPOSITE_ATTENTION_DECODE_SPLIT_KV => {
+                let is_bshd = attrs
+                    .iter()
+                    .any(|(k, v)| k == "layout" && matches!(v, Setting::Text(s) if s == "bshd"));
+                let is_delta = attrs
+                    .iter()
+                    .any(|(k, v)| k == "direction" && matches!(v, Setting::Text(s) if s == "delta"));
+                for (key, value) in &mut attrs {
+                    if key == "heads"
+                        && let Setting::Integer(h) = value
+                        && *h > 0
+                    {
+                        if is_bshd {
+                            if let Some(&q) = new_operands.first()
+                                && let Some(&qh) = self.to.values[q].dims.get(2)
+                            {
+                                *h = qh as i64;
+                            }
+                        } else {
+                            let div = head_divisor(*h as u64);
+                            if div > 1 && (*h as u64).is_multiple_of(div) {
+                                *h = (*h as u64 / div) as i64;
+                            }
+                        }
+                    } else if key == "gqa_ratio"
+                        && !is_delta
+                        && let Setting::Integer(g) = value
+                        && *g > 0
+                        && let (Some(&q), Some(&k)) = (new_operands.first(), new_operands.get(1))
+                    {
+                        let dim = if is_bshd { 2 } else { 0 };
+                        if let (Some(&qh), Some(&kh)) = (self.to.values[q].dims.get(dim), self.to.values[k].dims.get(dim))
+                            && kh > 0
+                            && qh.is_multiple_of(kh)
+                        {
+                            *g = (qh / kh) as i64;
+                        }
+                    }
+                }
+            }
+            COMPOSITE_RECURRENCE_BWD => {
+                for (key, value) in &mut attrs {
+                    if key == "num_heads"
+                        && let Setting::Integer(h) = value
+                        && *h > 0
+                    {
+                        let div = head_divisor(*h as u64);
+                        if div > 1 && (*h as u64).is_multiple_of(div) {
+                            *h = (*h as u64 / div) as i64;
+                        }
+                    }
+                }
+            }
+            COMPOSITE_RECURRENCE_STEP_STAGED => {
+                if let Some(&q) = new_operands.first()
+                    && self.to.values[q].dims.len() == 4
+                {
+                    let hk = self.to.values[q].dims[2];
+                    for (key, value) in &mut attrs {
+                        if key == "key_heads"
+                            && let Setting::Integer(h) = value
+                            && *h > 0
+                        {
+                            *h = hk as i64;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        attrs
     }
 
     /// The same of a body in others, whose values have `names` already.
@@ -558,6 +683,7 @@ impl Writer<'_> {
         names: &mut HashMap<Value, Value>,
         inside: &HashMap<Value, Dims>,
         along: &[Vec<usize>],
+        sizes: &[u64],
     ) -> usize {
         let Body { args, nodes, results } = &self.from.bodies[of];
         let mut define = |writer: &mut Self, value: &Value| {
@@ -575,19 +701,23 @@ impl Writer<'_> {
             nodes.iter().map(|node| node.results.iter().map(|value| define(self, value)).collect()).collect();
         let mut written = Vec::with_capacity(nodes.len());
         for (node, results) in nodes.iter().zip(ends) {
+            let operands: Vec<Value> = node.operands.iter().map(|value| names[value]).collect();
             let op = match &node.op {
                 Op::While { condition, body } => {
-                    let condition = self.copy_in(*condition, names, inside, along);
-                    Op::While { condition, body: self.copy_in(*body, names, inside, along) }
+                    let condition = self.copy_in(*condition, names, inside, along, sizes);
+                    Op::While { condition, body: self.copy_in(*body, names, inside, along, sizes) }
                 }
-                Op::Case { bodies } => Op::Case { bodies: bodies.iter().map(|body| self.copy_in(*body, names, inside, along)).collect() },
-                Op::Reduce { dims, body } => Op::Reduce { dims: dims.clone(), body: self.copy(*body, inside, along) },
-                Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, inside, along) },
+                Op::Case { bodies } => Op::Case {
+                    bodies: bodies.iter().map(|body| self.copy_in(*body, names, inside, along, sizes)).collect(),
+                },
+                Op::Reduce { dims, body } => Op::Reduce { dims: dims.clone(), body: self.copy(*body, inside, along, sizes) },
+                Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, inside, along, sizes) },
                 Op::Composite(composite) => {
                     let function = &self.from.functions[composite.function];
-                    let body = self.copy(function.body, inside, along);
+                    let body = self.copy(function.body, inside, along, sizes);
+                    let attrs = self.scaled_composite_attrs(composite, &operands, inside, along, sizes);
                     self.to.functions.push(Function { body, ..function.clone() });
-                    Op::Composite(Composite { function: self.to.functions.len() - 1, ..composite.clone() })
+                    Op::Composite(Composite { function: self.to.functions.len() - 1, attrs, ..composite.clone() })
                 }
                 Op::Gather(gather) => {
                     let of = &self.to.values[names[&node.operands[0]]].dims;
@@ -601,7 +731,6 @@ impl Writer<'_> {
                 }
                 op => op.clone(),
             };
-            let operands = node.operands.iter().map(|value| names[value]).collect();
             written.push(Node { op, operands, results, captures: Vec::new() });
         }
         let results = results.iter().map(|value| names[value]).collect();

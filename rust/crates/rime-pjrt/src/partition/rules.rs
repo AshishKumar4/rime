@@ -7,9 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use rime_xla::schema::{
+    COMPOSITE_ATTENTION, COMPOSITE_ATTENTION_DECODE_DIRECT, COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
+    COMPOSITE_RECURRENCE_BWD, COMPOSITE_RECURRENCE_STEP_STAGED,
+};
+
 use crate::exchange::{Exchange, Kind, reduced_as};
 use crate::number::{Class, Element, Number};
-use crate::program::{Binary, Body, Composite, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Binary, Body, Composite, Gather, Node, Op, Program, Scatter, Setting, Shape, Unary, Value};
 
 /// The factors of each dimension of a tensor.
 pub(super) type Dims = Vec<Vec<usize>>;
@@ -468,7 +473,7 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                 }
             }
         }
-        Op::Composite(Composite { function, .. }) => composite(&mut rule, program, *function),
+        Op::Composite(composite) => self::composite(&mut rule, program, composite),
         _ => {}
     }
     rule.by = combined_by(program, node);
@@ -613,73 +618,52 @@ fn puts(rule: &mut Rule, scatter: &Scatter, [into, starts, updates]: [&Shape; 3]
     }
 }
 
+/// One `(value, dim)` place inside a composite definition.
+type Place = (Value, usize);
+
+/// A dimension of a value for each factor.
+type Places = BTreeMap<usize, Place>;
+
 /// The dimensions of a composite's operands and results that its definition computes each element along by itself. Any
 /// other of them would take it apart.
-fn composite(rule: &mut Rule, program: &Program, function: usize) {
-    let body = program.body_of(function);
-    let mut groups = Groups::default();
-    let mut values: Vec<Value> = body.args.clone();
-    // What composites in it have inside, and where each of their factors is out here.
-    let mut nested: Vec<(HashMap<Value, Dims>, Places)> = Vec::new();
-    for node in &body.nodes {
-        values.extend(&node.results);
-        let own = self::rule(program, node);
-        let known = node.op.bodies().is_empty() || matches!(node.op, Op::Reduce { .. } | Op::Sort { .. });
-        // Bodies in it are computed as they are, with all of what they use from around them.
-        for value in &node.captures {
-            (0..program.values[*value].dims.len()).for_each(|dim| groups.bar((*value, dim)));
-        }
-        let tensors = || node.operands.iter().chain(&node.results).zip(own.tensors());
-        let mut firsts = Places::new();
-        for (value, dims) in tensors() {
-            for (dim, factors) in dims.iter().enumerate() {
-                let place = (*value, dim);
-                match factors[..] {
-                    [factor] if known => {
-                        let first = *firsts.entry(factor).or_insert(place);
-                        groups.join(first, place);
-                        // Where it is counted, a device would have to know its part.
-                        let counted = matches!(node.op, Op::Iota { dim: along } if along == dim);
-                        if own.factors[factor].role != Role::Each || counted {
-                            groups.bar(place);
-                        }
-                    }
-                    _ if program.values[*value].dims[dim] > 1 => groups.bar(place),
-                    _ => {}
-                }
-            }
-        }
-        if !own.inside.is_empty() {
-            nested.push((own.inside, firsts));
-        }
-    }
-    let mut factors: BTreeMap<(Value, usize), usize> = BTreeMap::new();
+fn composite(rule: &mut Rule, program: &Program, composite: &Composite) {
+    let body_id = program.functions[composite.function].body;
+    let body = &program.bodies[body_id];
+    let mut analysis = CompositeAnalysis {
+        program,
+        groups: Groups::default(),
+        values: body.args.clone(),
+        splits: Vec::new(),
+        nested: Vec::new(),
+    };
+    analysis.visit_body(body_id);
+    analysis.resolve(composite, body);
+
+    let mut factor_ids: BTreeMap<Place, usize> = BTreeMap::new();
     let mut inside: HashMap<Value, Dims> = HashMap::new();
-    // One that a tensor has twice cannot be split in both.
-    for value in &values {
-        let rank = program.values[*value].dims.len();
-        let firsts: Vec<_> = (0..rank).map(|dim| groups.first((*value, dim))).collect();
-        for (nth, first) in firsts.iter().enumerate() {
-            if firsts[..nth].contains(first) {
-                groups.bar(*first);
-            }
-        }
+    let canonical_splits = analysis.canonical_splits();
+    for &value in &analysis.values {
+        let dims = &program.values[value].dims;
+        let dim_factors = (0..dims.len())
+            .map(|dim| {
+                analysis
+                    .expand((value, dim), &canonical_splits)
+                    .into_iter()
+                    .map(|atom| {
+                        let size = program.values[atom.0].dims[atom.1];
+                        *factor_ids.entry(atom).or_insert_with(|| rule.factor(size, Role::Each))
+                    })
+                    .collect()
+            })
+            .collect();
+        inside.insert(value, dim_factors);
     }
-    for value in values {
-        let dims = program.values[value].dims.clone();
-        let factors = dims.iter().enumerate().map(|(dim, size)| {
-            let first = groups.first((value, dim));
-            if *size == 1 || groups.barred.contains(&first) {
-                return Vec::new();
-            }
-            vec![*factors.entry(first).or_insert_with(|| rule.factor(*size, Role::Each))]
-        });
-        inside.insert(value, factors.collect());
-    }
-    for (theirs, places) in nested {
+    for (theirs, places) in analysis.nested {
         for (value, dims) in theirs {
-            // A factor that is only in there is not divided.
-            let here = |factor: &usize| places.get(factor).map(|(value, dim)| inside[value][*dim].clone()).unwrap_or_default();
+            // A factor that is only in there (or was barred on the outside) is not divided.
+            let here = |factor: &usize| {
+                places.get(factor).and_then(|&(v, d)| inside.get(&v).map(|ds| ds[d].clone())).unwrap_or_default()
+            };
             let dims = dims.iter().map(|factors| factors.iter().flat_map(here).collect()).collect();
             inside.insert(value, dims);
         }
@@ -689,26 +673,473 @@ fn composite(rule: &mut Rule, program: &Program, function: usize) {
     rule.inside = inside;
 }
 
-/// A dimension of a value for each factor.
-type Places = BTreeMap<usize, (Value, usize)>;
+struct CompositeAnalysis<'p> {
+    program: &'p Program,
+    groups: Groups,
+    values: Vec<Value>,
+    /// Flattening/splitting constraints where `whole` has exact product of `parts` (`parts.len() >= 2`).
+    splits: Vec<(Place, Vec<Place>)>,
+    /// What nested composites inside this body have in `Rule::inside`, and where each of their factors lives here.
+    nested: Vec<(HashMap<Value, Dims>, Places)>,
+}
+
+impl CompositeAnalysis<'_> {
+    fn dim_size(&self, place: Place) -> u64 {
+        self.program.values[place.0].dims[place.1]
+    }
+
+    fn bar_value(&mut self, value: Value) {
+        for dim in 0..self.program.values[value].dims.len() {
+            if self.program.values[value].dims[dim] > 1 {
+                self.groups.bar((value, dim));
+            }
+        }
+    }
+
+    fn join_values(&mut self, a: Value, b: Value) {
+        let rank = self.program.values[a].dims.len().min(self.program.values[b].dims.len());
+        for dim in 0..rank {
+            if self.program.values[a].dims[dim] > 1 && self.program.values[b].dims[dim] == self.program.values[a].dims[dim] {
+                self.groups.join((a, dim), (b, dim));
+            }
+        }
+    }
+
+    /// Bars every value touched by a `While` condition body so every rank evaluates the identical
+    /// loop predicate, while leaving untouched state args free to shard through the loop body.
+    fn bar_condition_body(&mut self, body_id: usize) {
+        let body = &self.program.bodies[body_id];
+        for node in &body.nodes {
+            self.values.extend(&node.results);
+            for &v in node.operands.iter().chain(&node.captures).chain(&node.results) {
+                self.bar_value(v);
+            }
+            for inner in node.op.bodies() {
+                self.values.extend(&self.program.bodies[inner].args);
+                self.bar_condition_body(inner);
+            }
+        }
+        for &v in &body.results {
+            self.bar_value(v);
+        }
+    }
+
+    fn visit_body(&mut self, body_id: usize) {
+        let body = &self.program.bodies[body_id];
+        for node in &body.nodes {
+            self.values.extend(&node.results);
+            match &node.op {
+                Op::While { condition, body: turn } => {
+                    let (cond, turn_body) = (&self.program.bodies[*condition], &self.program.bodies[*turn]);
+                    self.values.extend(&cond.args);
+                    self.values.extend(&turn_body.args);
+                    for ((((op, &carg), &barg), &bres), &res) in node
+                        .operands
+                        .iter()
+                        .zip(&cond.args)
+                        .zip(&turn_body.args)
+                        .zip(&turn_body.results)
+                        .zip(&node.results)
+                    {
+                        self.join_values(*op, carg);
+                        self.join_values(*op, barg);
+                        self.join_values(*op, bres);
+                        self.join_values(*op, res);
+                    }
+                    self.bar_condition_body(*condition);
+                    self.visit_body(*turn);
+                    continue;
+                }
+                Op::Case { bodies } => {
+                    if let Some(&index) = node.operands.first() {
+                        self.bar_value(index);
+                    }
+                    for &arm_id in bodies {
+                        let arm = &self.program.bodies[arm_id];
+                        self.values.extend(&arm.args);
+                        for (&arm_res, &res) in arm.results.iter().zip(&node.results) {
+                            self.join_values(arm_res, res);
+                        }
+                        self.visit_body(arm_id);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let own = self::rule(self.program, node);
+            let known = node.op.bodies().is_empty() || matches!(node.op, Op::Reduce { .. } | Op::Sort { .. });
+            for &value in &node.captures {
+                self.bar_value(value);
+            }
+            if !known {
+                for &value in node.operands.iter().chain(&node.results) {
+                    self.bar_value(value);
+                }
+                continue;
+            }
+            let mut single_place = Places::new();
+            let mut bad_factors = HashSet::new();
+            // Pass 1: link all single-factor full-dimension places of `node`.
+            for (value, dims) in node.operands.iter().chain(&node.results).zip(own.tensors()) {
+                for (dim, factors) in dims.iter().enumerate() {
+                    let place = (*value, dim);
+                    let size = self.dim_size(place);
+                    if size <= 1 {
+                        continue;
+                    }
+                    if let [factor] = factors[..]
+                        && own.factors[factor].size == size
+                    {
+                        let first = *single_place.entry(factor).or_insert(place);
+                        self.groups.join(first, place);
+                        // Where it is counted, a device would have to know its part.
+                        let counted = matches!(node.op, Op::Iota { dim: along } if along == dim);
+                        if own.factors[factor].role != Role::Each || counted {
+                            bad_factors.insert(factor);
+                            self.groups.bar(place);
+                        }
+                    }
+                }
+            }
+            // Pass 2: record clean multi-factor splits (`Reshape` / nested composite), or bar BOTH
+            // sides whenever any factor is non-`Each`, synthetic (cross-factoring reshape), or missing.
+            for (value, dims) in node.operands.iter().chain(&node.results).zip(own.tensors()) {
+                for (dim, factors) in dims.iter().enumerate() {
+                    let place = (*value, dim);
+                    let size = self.dim_size(place);
+                    if size <= 1 {
+                        continue;
+                    }
+                    if let [factor] = factors[..]
+                        && own.factors[factor].size == size
+                    {
+                        continue;
+                    }
+                    if factors.is_empty() {
+                        self.groups.bar(place);
+                        continue;
+                    }
+                    let product: u64 = factors.iter().map(|&f| own.factors[f].size).product();
+                    let splittable = product == size
+                        && factors.iter().all(|&f| {
+                            own.factors[f].role == Role::Each
+                                && !bad_factors.contains(&f)
+                                && single_place.contains_key(&f)
+                        });
+                    if splittable {
+                        let parts = factors.iter().map(|&f| single_place[&f]).collect();
+                        self.splits.push((place, parts));
+                    } else {
+                        self.groups.bar(place);
+                        for &f in factors {
+                            bad_factors.insert(f);
+                            if let Some(&p) = single_place.get(&f) {
+                                self.groups.bar(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if !own.inside.is_empty() {
+                self.nested.push((own.inside, single_place));
+            }
+        }
+    }
+
+    fn canonical_splits(&self) -> BTreeMap<Place, Vec<Place>> {
+        let mut by_whole: BTreeMap<Place, Vec<Place>> = BTreeMap::new();
+        for (whole, parts) in &self.splits {
+            let w = self.groups.first(*whole);
+            if self.groups.is_barred(w) {
+                continue;
+            }
+            by_whole.entry(w).or_insert_with(|| parts.iter().map(|&p| self.groups.first(p)).collect());
+        }
+        by_whole
+    }
+
+    /// Expands `place` to its unbarred leading sequence of atomic group roots.
+    fn expand(&self, place: Place, splits: &BTreeMap<Place, Vec<Place>>) -> Vec<Place> {
+        let mut out = Vec::new();
+        let mut visiting = BTreeSet::new();
+        self.expand_into(place, splits, &mut visiting, &mut out);
+        out
+    }
+
+    fn expand_into(
+        &self,
+        place: Place,
+        splits: &BTreeMap<Place, Vec<Place>>,
+        visiting: &mut BTreeSet<Place>,
+        out: &mut Vec<Place>,
+    ) {
+        if self.dim_size(place) <= 1 {
+            return;
+        }
+        let root = self.groups.first(place);
+        if self.groups.is_barred(root) || !visiting.insert(root) {
+            return;
+        }
+        if let Some(parts) = splits.get(&root) {
+            for &part in parts {
+                let pr = self.groups.first(part);
+                if self.groups.is_barred(pr) {
+                    break;
+                }
+                let before = out.len();
+                self.expand_into(pr, splits, visiting, out);
+                let prod: u64 = out[before..].iter().map(|&a| self.dim_size(a)).product();
+                if prod < self.dim_size(pr) {
+                    break;
+                }
+            }
+        } else {
+            out.push(root);
+        }
+        visiting.remove(&root);
+    }
+
+    /// Resolves split factorizations, barring propagation, cycles, duplicate factors per tensor,
+    /// and composite head-count attribute constraints to a fixed point.
+    fn resolve(&mut self, composite: &Composite, body: &Body) {
+        // Explicit `conv_width > 0 && key_heads > 0` pins the packed channel head count on
+        // `rime.recurrence_step_staged`; keep its state head axis unsharded.
+        if composite.name == COMPOSITE_RECURRENCE_STEP_STAGED {
+            let conv_width = composite_u32_attr(composite, "conv_width");
+            let key_heads = composite_u32_attr(composite, "key_heads");
+            let has_bias = composite_bool_attr(composite, "has_bias");
+            let state_idx = 3 + usize::from(has_bias);
+            if conv_width > 0
+                && key_heads > 0
+                && let Some(&st) = body.args.get(state_idx)
+                && self.program.values[st].dims.len() == 4
+                && self.program.values[st].dims[1] > 1
+            {
+                self.groups.bar((st, 1));
+            }
+        }
+        loop {
+            let mut changed = false;
+            // 1. Merge compatible splits on the same `whole` root, or bar conflicting ones.
+            let mut by_whole: BTreeMap<Place, Vec<usize>> = BTreeMap::new();
+            for (idx, (whole, _)) in self.splits.iter().enumerate() {
+                by_whole.entry(self.groups.first(*whole)).or_default().push(idx);
+            }
+            for (&w, idxs) in &by_whole {
+                let first_parts = self.splits[idxs[0]].1.clone();
+                for &idx in &idxs[1..] {
+                    let other_parts = self.splits[idx].1.clone();
+                    let compatible = first_parts.len() == other_parts.len()
+                        && first_parts
+                            .iter()
+                            .zip(&other_parts)
+                            .all(|(&a, &b)| self.dim_size(a) == self.dim_size(b));
+                    if compatible {
+                        for (&a, &b) in first_parts.iter().zip(&other_parts) {
+                            if self.groups.first(a) != self.groups.first(b) {
+                                self.groups.join(a, b);
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        changed |= self.groups.bar_new(w);
+                        for &p in first_parts.iter().chain(&other_parts) {
+                            changed |= self.groups.bar_new(p);
+                        }
+                    }
+                }
+            }
+            // 2. Barred `whole` bars every one of its `parts`.
+            let splits_snapshot = self.splits.clone();
+            for (whole, parts) in &splits_snapshot {
+                if self.groups.is_barred(*whole) {
+                    for &p in parts {
+                        changed |= self.groups.bar_new(p);
+                    }
+                }
+            }
+            // 3. Bar any cycle in the active `whole -> parts` split graph.
+            let active = self.canonical_splits();
+            let mut visited = BTreeSet::new();
+            for &start in active.keys() {
+                if visited.contains(&start) {
+                    continue;
+                }
+                let mut path = Vec::new();
+                let mut on_path = BTreeSet::new();
+                self.bar_split_cycles(start, &active, &mut visited, &mut path, &mut on_path, &mut changed);
+            }
+            // 4. Mark any root that cannot be split to its full size (`partial`) and bar all
+            //    subsequent parts after a barred/partial part so every surviving prefix is contiguous.
+            let active = self.canonical_splits();
+            let mut partial: BTreeSet<Place> = self.groups.barred.clone();
+            loop {
+                let before = partial.len();
+                for (&w, parts) in &active {
+                    if parts.iter().any(|&p| partial.contains(&self.groups.first(p))) {
+                        partial.insert(w);
+                    }
+                }
+                if partial.len() == before {
+                    break;
+                }
+            }
+            for (whole, parts) in &splits_snapshot {
+                if self.groups.is_barred(parts[0]) {
+                    changed |= self.groups.bar_new(*whole);
+                }
+                for (i, &p) in parts.iter().enumerate() {
+                    let pr = self.groups.first(p);
+                    if self.groups.is_barred(pr) || partial.contains(&pr) {
+                        for &later in &parts[i + 1..] {
+                            changed |= self.groups.bar_new(later);
+                        }
+                    }
+                }
+            }
+            // 5. One atomic factor cannot appear twice on the same tensor.
+            let active = self.canonical_splits();
+            for &value in &self.values {
+                let rank = self.program.values[value].dims.len();
+                let mut seen = BTreeSet::new();
+                for dim in 0..rank {
+                    for atom in self.expand((value, dim), &active) {
+                        if !seen.insert(atom) {
+                            changed |= self.groups.bar_new(atom);
+                        }
+                    }
+                }
+            }
+            // 6. Explicit flattened head-count attributes (`bhsd` `rime.attention*` `heads`,
+            //    `rime.recurrence_bwd` `num_heads`) require `[BH]` to stay divisible by the
+            //    head count: either all factors survive with a trailing suffix whose product is
+            //    `h` (so `lower.rs` divides `h` by the exact head-factor divisor), or only batch
+            //    factors dividing `BH / h` survive (so `h` stays unchanged).
+            if let Some((arg0, h)) = pinned_flattened_heads(composite, body) {
+                let q0 = (arg0, 0);
+                let atoms = self.expand(q0, &active);
+                if !atoms.is_empty() {
+                    let bh = self.dim_size(q0);
+                    let prod: u64 = atoms.iter().map(|&a| self.dim_size(a)).product();
+                    let trailing_matches_h = prod == bh && {
+                        let mut acc = 1u64;
+                        atoms.iter().rev().any(|&a| {
+                            acc = acc.saturating_mul(self.dim_size(a));
+                            acc == h
+                        })
+                    };
+                    let batch_only = bh.is_multiple_of(h) && (bh / h).is_multiple_of(prod);
+                    if !(trailing_matches_h || batch_only) {
+                        changed |= self.groups.bar_new(q0);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn bar_split_cycles(
+        &mut self,
+        node: Place,
+        active: &BTreeMap<Place, Vec<Place>>,
+        visited: &mut BTreeSet<Place>,
+        path: &mut Vec<Place>,
+        on_path: &mut BTreeSet<Place>,
+        changed: &mut bool,
+    ) {
+        on_path.insert(node);
+        path.push(node);
+        if let Some(parts) = active.get(&node) {
+            for &part in parts {
+                let pr = self.groups.first(part);
+                if on_path.contains(&pr) {
+                    if let Some(pos) = path.iter().position(|&p| p == pr) {
+                        for &cyc in &path[pos..] {
+                            *changed |= self.groups.bar_new(cyc);
+                        }
+                    }
+                } else if !visited.contains(&pr) {
+                    self.bar_split_cycles(pr, active, visited, path, on_path, changed);
+                }
+            }
+        }
+        path.pop();
+        on_path.remove(&node);
+        visited.insert(node);
+    }
+}
+
+fn composite_u32_attr(composite: &Composite, name: &str) -> u64 {
+    composite
+        .attrs
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            (key, Setting::Integer(n)) if key == name && *n > 0 => Some(*n as u64),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn composite_bool_attr(composite: &Composite, name: &str) -> bool {
+    composite
+        .attrs
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            (key, Setting::Bool(b)) if key == name => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// Returns `(arg0, pinned_heads)` when a composite carries an explicit head count over a
+/// flattened `[B * H, ...]` leading operand dimension.
+fn pinned_flattened_heads(composite: &Composite, body: &Body) -> Option<(Value, u64)> {
+    let &arg0 = body.args.first()?;
+    match composite.name.as_str() {
+        COMPOSITE_ATTENTION
+        | COMPOSITE_ATTENTION_DECODE_DIRECT
+        | COMPOSITE_ATTENTION_DECODE_SPLIT_KV => {
+            let is_bshd = composite
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "layout" && matches!(v, Setting::Text(s) if s == "bshd"));
+            if is_bshd {
+                return None;
+            }
+            let h = composite_u32_attr(composite, "heads");
+            (h > 0).then_some((arg0, h))
+        }
+        COMPOSITE_RECURRENCE_BWD => {
+            let h = composite_u32_attr(composite, "num_heads");
+            (h > 0).then_some((arg0, h))
+        }
+        _ => None,
+    }
+}
 
 /// Dimensions of values that go together, by the first of them.
 #[derive(Default)]
 struct Groups {
-    before: BTreeMap<(Value, usize), (Value, usize)>,
+    before: BTreeMap<Place, Place>,
     /// The first of those that cannot be split.
-    barred: BTreeSet<(Value, usize)>,
+    barred: BTreeSet<Place>,
 }
 
 impl Groups {
-    fn first(&self, mut place: (Value, usize)) -> (Value, usize) {
+    fn first(&self, mut place: Place) -> Place {
         while let Some(before) = self.before.get(&place) {
             place = *before;
         }
         place
     }
 
-    fn join(&mut self, a: (Value, usize), b: (Value, usize)) {
+    fn is_barred(&self, place: Place) -> bool {
+        self.barred.contains(&self.first(place))
+    }
+
+    fn join(&mut self, a: Place, b: Place) {
         let (a, b) = (self.first(a), self.first(b));
         if a != b {
             self.before.insert(b, a);
@@ -718,8 +1149,13 @@ impl Groups {
         }
     }
 
-    fn bar(&mut self, place: (Value, usize)) {
+    fn bar(&mut self, place: Place) {
         let first = self.first(place);
         self.barred.insert(first);
+    }
+
+    fn bar_new(&mut self, place: Place) -> bool {
+        let first = self.first(place);
+        self.barred.insert(first)
     }
 }

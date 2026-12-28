@@ -11,7 +11,7 @@ use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
 use crate::options::{Options, Which};
 use crate::program::{
-    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Program, Scatter, Shape, Space, Unary, Value,
+    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Param, Program, Scatter, Setting, Shape, Space, Unary, Value,
 };
 use crate::sharding::{Axis, Dim, Grid, Sharding, Split};
 
@@ -1617,5 +1617,574 @@ fn grouped_products_fold_contracting_axes_and_price_compute() {
         let out_u16: Vec<u16> = got[0][0].as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
         assert!(out_u16[..80 * 128].iter().all(|&b| b == 0x3f80), "routed rows must equal 1.0 (0x3f80)");
         assert!(out_u16[80 * 128..].iter().all(|&b| b == 0x0000), "unrouted rows must equal 0.0");
+    }
+}
+
+/// Verifies `partition::rules::composite` + `partition::lower::scaled_composite_attrs`:
+/// 1. Multi-factor `Reshape` soundness inside composites: barring a flattened dim bars its
+///    contributing factors too, conflicting factorizations (`[4,8] -> [32] -> [8,4]`) bar both
+///    sides, and barring a leading factor bars trailing factors in the same dim.
+/// 2. `Op::While` + flattening `Reshape` composites (`rime.sinkhorn` and stateful `DynamicSlice` /
+///    `DynamicUpdateSlice` loops) preserve their `Role::Each` batch/seq/head dimensions without
+///    `take_apart`, while data-dependent `While` conditions bar state tensors so ranks never diverge.
+/// 3. Stage 4 `rime.attention` (`bshd` GQA with explicit `heads=4, gqa_ratio=2` under TP=2, and
+///    `bhsd` `[B*H, S, D]` with `B == H == 2` where `H` is barred) scales explicit head attrs
+///    exact-to-rank without failing Stage 4 contract checks.
+#[test]
+fn composite_partition_preserves_while_reshape_and_scaled_heads() {
+    let dp = Axis { stride: 1, size: 2 };
+    let over2 = |dims: Vec<Dim>| Sharding { devices: vec![0, 1], dims, ..Sharding::default() };
+    let dev2 = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+    let launch_names = |c: &Compiled| -> Vec<String> {
+        c.steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(k.name.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let run_2gpu_vs_host = |program: &Program, compiled: &Compiled, host: &Compiled, seed: u64, tol: f64, label: &str| {
+        let mut rng = crate::fuse::tests::Random(seed);
+        let full_inputs: Vec<Vec<u8>> = program
+            .bodies[program.main().body]
+            .args
+            .iter()
+            .map(|&v| rng.tensor(&program.values[v]))
+            .collect();
+        let host_out = run(host, &vec![full_inputs.clone()]);
+        let mut dev_inputs = Vec::with_capacity(2);
+        for rank in 0..2 {
+            let mut rank_in = Vec::with_capacity(full_inputs.len());
+            for (i, bytes) in full_inputs.iter().enumerate() {
+                let shape = &program.values[program.bodies[program.main().body].args[i]];
+                rank_in.push(part(bytes, shape, compiled.splits.0[i].as_ref(), rank));
+            }
+            dev_inputs.push(rank_in);
+        }
+        let dev_out = run(compiled, &dev_inputs);
+        for (out_i, &res_v) in program.bodies[program.main().body].results.iter().enumerate() {
+            let shape = &program.values[res_v];
+            for rank in 0..2 {
+                let want = part(&host_out[0][out_i], shape, compiled.splits.1[out_i].as_ref(), rank);
+                let got = &dev_out[rank][out_i];
+                assert_eq!(got.len(), want.len(), "{label}: rank {rank} out {out_i} byte len mismatch");
+                let eb = shape.element.bytes();
+                for (elem_i, (g, w)) in got.chunks_exact(eb).zip(want.chunks_exact(eb)).enumerate() {
+                    let gf = Number::read(shape.element, g).float();
+                    let wf = Number::read(shape.element, w).float();
+                    assert!(
+                        (gf - wf).abs() <= tol * wf.abs().max(1.0),
+                        "{label}: rank {rank} out {out_i}[{elem_i}] got {gf} want {wf} (tol {tol})"
+                    );
+                }
+            }
+        }
+    };
+
+    let reduce_max = |m: &mut Maker, body: usize, of: Value, dim: usize| -> Value {
+        let shape = m.program.values[of].clone();
+        let comb = m.body(&[]);
+        let a = m.value(Element::F32, &[]);
+        let b = m.value(Element::F32, &[]);
+        m.program.bodies[comb].args = vec![a, b];
+        let r = m.op(comb, Op::Binary(Binary::Maximum), &[a, b], (Element::F32, &[]));
+        m.program.bodies[comb].results = vec![r];
+        let init = m.op(
+            body,
+            Op::Constant(Literal { bytes: f32::NEG_INFINITY.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[]),
+        );
+        let kept: Vec<u64> = shape.dims.iter().enumerate().filter(|&(i, _)| i != dim).map(|(_, &d)| d).collect();
+        m.op(body, Op::Reduce { dims: vec![dim], body: comb }, &[of, init], (Element::F32, &kept))
+    };
+
+    // 1a. P0 soundness witness: composite flattens `[4, 8, 16] -> [32, 16]` and reduces dim 0 -> `[16]`.
+    //     Barring `(flat, 0)` must bar `(x, 0)` and `(x, 1)` so sharding `x` on dim 0 never emits
+    //     an invalid `[2, 8, 16] -> [32, 16]` reshape.
+    {
+        let mut m = Maker::new(207420);
+        let x = m.param(Element::F32, &[4, 8, 16]);
+        let body = m.body(&[x]);
+        let arg = m.program.bodies[body].args[0];
+        let flat = m.op(body, Op::Reshape, &[arg], (Element::F32, &[32, 16]));
+        let sum = m.reduce(body, flat, &[0], Binary::Add, 0);
+        m.program.bodies[body].results = vec![sum];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "reduce_flat".into(), body, params: vec![Param::default()], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite { name: "test.reduce_flat".into(), version: 1, attrs: Vec::new(), function: func }),
+            &[x],
+            (Element::F32, &[16]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(over2(vec![along(&[dp]), along(&[]), along(&[])]));
+        prog.functions[0].results[0] = Some(over2(vec![along(&[])]));
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host 1a");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 1a");
+        run_2gpu_vs_host(&prog, &dev, &host, 207420, 1e-5, "reduce_flat");
+    }
+
+    // 1b. Conflicting reshape factorizations inside one composite (`[4, 8] -> [32] -> [8, 4]`) and
+    //     barred leading factor (`[32, 16] -> [4, 8, 16] -> reduce(dim=0) -> [8, 16]`).
+    {
+        let mut m = Maker::new(207421);
+        let x = m.param(Element::F32, &[4, 8]);
+        let body = m.body(&[x]);
+        let arg = m.program.bodies[body].args[0];
+        let flat = m.op(body, Op::Reshape, &[arg], (Element::F32, &[32]));
+        let sq = m.op(body, Op::Binary(Binary::Multiply), &[flat, flat], (Element::F32, &[32]));
+        let reshaped = m.op(body, Op::Reshape, &[sq], (Element::F32, &[8, 4]));
+        m.program.bodies[body].results = vec![reshaped];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "conflict_reshape".into(), body, params: vec![Param::default()], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite { name: "test.conflict_reshape".into(), version: 1, attrs: Vec::new(), function: func }),
+            &[x],
+            (Element::F32, &[8, 4]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(over2(vec![along(&[dp]), along(&[])]));
+        prog.functions[0].results[0] = Some(over2(vec![along(&[dp]), along(&[])]));
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host 1b");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 1b");
+        run_2gpu_vs_host(&prog, &dev, &host, 207421, 1e-5, "conflict_reshape");
+    }
+    {
+        let mut m = Maker::new(207422);
+        let x = m.param(Element::F32, &[32, 16]);
+        let body = m.body(&[x]);
+        let arg = m.program.bodies[body].args[0];
+        let unflat = m.op(body, Op::Reshape, &[arg], (Element::F32, &[4, 8, 16]));
+        let red = m.reduce(body, unflat, &[0], Binary::Add, 0);
+        m.program.bodies[body].results = vec![red];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "lead_bar".into(), body, params: vec![Param::default()], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite { name: "test.lead_bar".into(), version: 1, attrs: Vec::new(), function: func }),
+            &[x],
+            (Element::F32, &[8, 16]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(over2(vec![along(&[dp]), along(&[])]));
+        prog.functions[0].results[0] = Some(over2(vec![along(&[dp]), along(&[])]));
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host 1c");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 1c");
+        run_2gpu_vs_host(&prog, &dev, &host, 207422, 1e-5, "lead_bar");
+    }
+
+    // 2a. Real Dew-shaped Stage 4 `rime.sinkhorn` (`[B, S, 4, 4]` -> `[B*S, 16]` ->
+    //     `rime.sinkhorn` whose portable body reshapes `[M, 16] -> [M, 4, 4]` + `Op::While`
+    //     -> `[M, 16]` -> `[B, S, 4, 4]`): must stay WHOLE (zero exchanges, native `rime.sinkhorn`
+    //     launch, no `take_apart`) under DP (`B`) sharding on 2× B200.
+    // 2b. Composite directly flattening `[4, 8, 4, 4] -> [32, 4, 4]` across `Op::While` must stay
+    //     WHOLE under both DP (`B`) and SP (`S`) sharding with zero exchanges.
+    for (mode, shard_dim, tag) in [
+        (true, 0usize, "sinkhorn_dp"),
+        (false, 0usize, "while_flat_dp"),
+        (false, 1usize, "while_flat_sp"),
+    ] {
+        let mut m = Maker::new(207423 + shard_dim as u64 + if mode { 0 } else { 10 });
+        let logits = m.param(Element::F32, &[4, 8, 4, 4]);
+        let comp_in = if mode {
+            m.op(0, Op::Reshape, &[logits], (Element::F32, &[32, 16]))
+        } else {
+            logits
+        };
+        let body = m.body(&[comp_in]);
+        let arg = m.program.bodies[body].args[0];
+        let flat = m.op(body, Op::Reshape, &[arg], (Element::F32, &[32, 4, 4]));
+        // Softmax along dim 2 + eps
+        let mx = reduce_max(&mut m, body, flat, 2);
+        let mxb = m.op(body, Op::Broadcast { dims: vec![0, 1] }, &[mx], (Element::F32, &[32, 4, 4]));
+        let sh = m.op(body, Op::Binary(Binary::Subtract), &[flat, mxb], (Element::F32, &[32, 4, 4]));
+        let ex = m.op(body, Op::Unary(Unary::Exp), &[sh], (Element::F32, &[32, 4, 4]));
+        let esum = m.reduce(body, ex, &[2], Binary::Add, 0);
+        let esumb = m.op(body, Op::Broadcast { dims: vec![0, 1] }, &[esum], (Element::F32, &[32, 4, 4]));
+        let sm = m.op(body, Op::Binary(Binary::Divide), &[ex, esumb], (Element::F32, &[32, 4, 4]));
+        let eps = m.op(body, Op::Constant(Literal { bytes: 1e-6f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[32, 4, 4]));
+        let p0 = m.op(body, Op::Binary(Binary::Add), &[sm, eps], (Element::F32, &[32, 4, 4]));
+        // First column normalization (dim 1)
+        let csum0 = m.reduce(body, p0, &[1], Binary::Add, 0);
+        let csum0b = m.op(body, Op::Broadcast { dims: vec![0, 2] }, &[csum0], (Element::F32, &[32, 4, 4]));
+        let cden0 = m.op(body, Op::Binary(Binary::Add), &[csum0b, eps], (Element::F32, &[32, 4, 4]));
+        let init_m = m.op(body, Op::Binary(Binary::Divide), &[p0, cden0], (Element::F32, &[32, 4, 4]));
+        // `Op::While` for `iters - 1 = 3` row+col alternating normalizations
+        let zero_i = m.splat(body, Element::S32, &[], 0);
+        let cond_b = m.body(&[zero_i, init_m]);
+        let [ci, _cm] = m.program.bodies[cond_b].args[..] else { unreachable!() };
+        let limit = m.splat(cond_b, Element::S32, &[], 3);
+        let lt = m.op(cond_b, Op::Compare(Compare::Lt), &[ci, limit], (Element::Pred, &[]));
+        m.program.bodies[cond_b].results = vec![lt];
+        let turn_b = m.body(&[zero_i, init_m]);
+        let [ti, tm] = m.program.bodies[turn_b].args[..] else { unreachable!() };
+        let teps = m.op(turn_b, Op::Constant(Literal { bytes: 1e-6f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[32, 4, 4]));
+        let rsum = m.reduce(turn_b, tm, &[2], Binary::Add, 0);
+        let rsumb = m.op(turn_b, Op::Broadcast { dims: vec![0, 1] }, &[rsum], (Element::F32, &[32, 4, 4]));
+        let rden = m.op(turn_b, Op::Binary(Binary::Add), &[rsumb, teps], (Element::F32, &[32, 4, 4]));
+        let rm = m.op(turn_b, Op::Binary(Binary::Divide), &[tm, rden], (Element::F32, &[32, 4, 4]));
+        let csum = m.reduce(turn_b, rm, &[1], Binary::Add, 0);
+        let csumb = m.op(turn_b, Op::Broadcast { dims: vec![0, 2] }, &[csum], (Element::F32, &[32, 4, 4]));
+        let cden = m.op(turn_b, Op::Binary(Binary::Add), &[csumb, teps], (Element::F32, &[32, 4, 4]));
+        let cm = m.op(turn_b, Op::Binary(Binary::Divide), &[rm, cden], (Element::F32, &[32, 4, 4]));
+        let one = m.splat(turn_b, Element::S32, &[], 1);
+        let next_i = m.op(turn_b, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn_b].results = vec![next_i, cm];
+        let wi = m.like(zero_i);
+        let wm = m.like(init_m);
+        m.node(body, Op::While { condition: cond_b, body: turn_b }, &[zero_i, init_m], vec![wi, wm]);
+        let comp_res_dims: &[u64] = if mode { &[32, 16] } else { &[4, 8, 4, 4] };
+        let unflat = m.op(body, Op::Reshape, &[wm], (Element::F32, comp_res_dims));
+        m.program.bodies[body].results = vec![unflat];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "sinkhorn_def".into(), body, params: vec![Param::default()], results: vec![None], spaces: vec![Space::Device],
+        });
+        let comp_name = if mode { "rime.sinkhorn" } else { "test.while_flat" };
+        let comp_out = m.op(
+            0,
+            Op::Composite(Composite {
+                name: comp_name.into(),
+                version: 1,
+                attrs: if mode {
+                    vec![
+                        ("dim".into(), Setting::Integer(4)),
+                        ("iters".into(), Setting::Integer(4)),
+                        ("backward".into(), Setting::Bool(false)),
+                        ("eps".into(), Setting::Float(1e-6)),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                function: func,
+            }),
+            &[comp_in],
+            (Element::F32, comp_res_dims),
+        );
+        let out = if mode {
+            m.op(0, Op::Reshape, &[comp_out], (Element::F32, &[4, 8, 4, 4]))
+        } else {
+            comp_out
+        };
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        let mut dims = vec![along(&[]); 4];
+        dims[shard_dim] = along(&[dp]);
+        prog.functions[0].params[0].sharding = Some(over2(dims.clone()));
+        prog.functions[0].results[0] = Some(over2(dims));
+
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect(tag);
+        let kept = local.program.bodies[local.program.main().body]
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, Op::Composite(c) if c.name == comp_name));
+        assert!(kept, "{tag}: {comp_name} must stay whole without take_apart");
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host sinkhorn");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev sinkhorn");
+        assert!(exchanges(&dev.steps).is_empty(), "{tag}: expected zero exchanges, got {:?}", exchanges(&dev.steps));
+        if mode {
+            assert_eq!(
+                launch_names(&dev),
+                vec!["rime.sinkhorn"],
+                "{tag}: rime.sinkhorn must stay whole (no take_apart), got {:?}",
+                launch_names(&dev)
+            );
+        }
+        run_2gpu_vs_host(&prog, &dev, &host, 207423, 1e-4, tag);
+    }
+
+    // 3a. Stateful `Op::While` + `DynamicSlice`/`DynamicUpdateSlice` + captured operand composite
+    //     keeps `Role::Each` batch (`B`) and head (`H`) dims intact (no `take_apart`).
+    // 3b. Data-dependent `While` condition reading a state tensor bars that tensor so ranks never diverge.
+    {
+        let build_while_comp = |cond_reads_state: bool| {
+            let mut m = Maker::new(207425);
+            let x = m.param(Element::F32, &[4, 4, 4, 8]); // [B, T, H, D]
+            let body = m.body(&[x]);
+            let bx = m.program.bodies[body].args[0];
+            let init_s = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[4, 4, 8]));
+            let init_out = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[4, 4, 4, 8]));
+            let z0 = m.splat(body, Element::S32, &[], 0);
+            let cond_b = m.body(&[z0, init_s, init_out]);
+            let [ci, cs, _co] = m.program.bodies[cond_b].args[..] else { unreachable!() };
+            let lim = m.splat(cond_b, Element::S32, &[], 4);
+            let lt = m.op(cond_b, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+            let pred = if cond_reads_state {
+                let s_sum = m.reduce(cond_b, cs, &[0, 1, 2], Binary::Add, 0);
+                let big = m.op(cond_b, Op::Constant(Literal { bytes: 1e9f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[]));
+                let ok = m.op(cond_b, Op::Compare(Compare::Lt), &[s_sum, big], (Element::Pred, &[]));
+                m.op(cond_b, Op::Binary(Binary::And), &[lt, ok], (Element::Pred, &[]))
+            } else {
+                lt
+            };
+            m.program.bodies[cond_b].results = vec![pred];
+            let turn_b = m.body(&[z0, init_s, init_out]);
+            let [ti, ts, to] = m.program.bodies[turn_b].args[..] else { unreachable!() };
+            let tz = m.splat(turn_b, Element::S32, &[], 0);
+            let slice = m.op(turn_b, Op::DynamicSlice, &[bx, tz, ti, tz, tz], (Element::F32, &[4, 1, 4, 8]));
+            let step_x = m.op(turn_b, Op::Reshape, &[slice], (Element::F32, &[4, 4, 8]));
+            let next_s = m.op(turn_b, Op::Binary(Binary::Add), &[ts, step_x], (Element::F32, &[4, 4, 8]));
+            let next_row = m.op(turn_b, Op::Reshape, &[next_s], (Element::F32, &[4, 1, 4, 8]));
+            let next_o = m.op(turn_b, Op::DynamicUpdateSlice, &[to, next_row, tz, ti, tz, tz], (Element::F32, &[4, 4, 4, 8]));
+            let one = m.splat(turn_b, Element::S32, &[], 1);
+            let next_i = m.op(turn_b, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+            m.program.bodies[turn_b].results = vec![next_i, next_s, next_o];
+            let wi = m.like(z0);
+            let ws = m.like(init_s);
+            let wo = m.like(init_out);
+            m.node(body, Op::While { condition: cond_b, body: turn_b }, &[z0, init_s, init_out], vec![wi, ws, wo]);
+            m.program.bodies[body].results = vec![wo];
+            let func = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "scan_comp".into(), body, params: vec![Param::default()], results: vec![None], spaces: vec![Space::Device],
+            });
+            let out = m.op(
+                0,
+                Op::Composite(Composite { name: "test.scan_comp".into(), version: 1, attrs: Vec::new(), function: func }),
+                &[x],
+                (Element::F32, &[4, 4, 4, 8]),
+            );
+            let mut prog = m.returns(&[out]);
+            prog.partitions = 2;
+            prog.functions[0].params[0].sharding = Some(over2(vec![along(&[dp]), along(&[]), along(&[]), along(&[])]));
+            prog.functions[0].results[0] = Some(over2(vec![along(&[dp]), along(&[]), along(&[]), along(&[])]));
+            prog
+        };
+        let clean = build_while_comp(false);
+        let local_clean = partition(&clean, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 3a");
+        let kept = local_clean.program.bodies[local_clean.program.main().body]
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, Op::Composite(c) if c.name == "test.scan_comp"));
+        assert!(kept, "counter-only While composite must stay whole without take_apart");
+        let host = compile(alone(&clean), &Options::default(), &Target::default()).expect("host 3a");
+        let dev = compile(clean.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 3a");
+        assert!(exchanges(&dev.steps).is_empty(), "3a: expected zero exchanges");
+        run_2gpu_vs_host(&clean, &dev, &host, 207425, 1e-5, "while_clean");
+
+        let data_cond = build_while_comp(true);
+        let local_dc = partition(&data_cond, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 3b");
+        let kept_dc = local_dc.program.bodies[local_dc.program.main().body]
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, Op::Composite(c) if c.name == "test.scan_comp"));
+        assert!(!kept_dc, "data-dependent While condition must bar state dim and take composite apart");
+        let host_dc = compile(alone(&data_cond), &Options::default(), &Target::default()).expect("host 3b");
+        let dev_dc = compile(data_cond.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 3b");
+        run_2gpu_vs_host(&data_cond, &dev_dc, &host_dc, 207426, 1e-5, "while_data_cond");
+    }
+
+    // 3c. `Op::Case` inside a composite preserves `Role::Each` batch sharding across arms (no `take_apart`).
+    {
+        let mut m = Maker::new(207429);
+        let idx = m.param(Element::S32, &[]);
+        let x = m.param(Element::F32, &[4, 8]);
+        let body = m.body(&[idx, x]);
+        let [bidx, bx] = m.program.bodies[body].args[..] else { unreachable!() };
+        let arm0 = m.body(&[]);
+        let a0 = m.op(arm0, Op::Binary(Binary::Add), &[bx, bx], (Element::F32, &[4, 8]));
+        m.program.bodies[arm0].results = vec![a0];
+        let arm1 = m.body(&[]);
+        let a1 = m.op(arm1, Op::Binary(Binary::Multiply), &[bx, bx], (Element::F32, &[4, 8]));
+        m.program.bodies[arm1].results = vec![a1];
+        let c_out = m.op(body, Op::Case { bodies: vec![arm0, arm1] }, &[bidx], (Element::F32, &[4, 8]));
+        m.program.bodies[body].results = vec![c_out];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "case_comp".into(), body, params: vec![Param::default(); 2], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite { name: "test.case_comp".into(), version: 1, attrs: Vec::new(), function: func }),
+            &[idx, x],
+            (Element::F32, &[4, 8]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(over2(vec![]));
+        prog.functions[0].params[1].sharding = Some(over2(vec![along(&[dp]), along(&[])]));
+        prog.functions[0].results[0] = Some(over2(vec![along(&[dp]), along(&[])]));
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 3c");
+        let kept = local.program.bodies[local.program.main().body]
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, Op::Composite(c) if c.name == "test.case_comp"));
+        assert!(kept, "3c: Case composite must stay whole without take_apart");
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host 3c");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 3c");
+        assert!(exchanges(&dev.steps).is_empty(), "3c: expected zero exchanges");
+        run_2gpu_vs_host(&prog, &dev, &host, 207429, 1e-5, "case_comp");
+    }
+
+    // 4a. Stage 4 `rime.attention` (`bshd`, explicit `heads=4, gqa_ratio=2`) sharded along heads
+    //     (TP=2): keeps `rime.attention` whole, scales `heads: 4 -> 2` (keeping `gqa_ratio=2`),
+    //     compiles native B200 kernel with zero exchanges, and matches Host.
+    {
+        let mut m = Maker::new(207427);
+        let q = m.param(Element::Bf16, &[2, 64, 4, 64]);
+        let k = m.param(Element::Bf16, &[2, 64, 2, 64]);
+        let v = m.param(Element::Bf16, &[2, 64, 2, 64]);
+        let body = m.body(&[q, k, v]);
+        let [bq, bk, bv] = m.program.bodies[body].args[..] else { unreachable!() };
+        // Portable GQA causal attention in F32: expand K, V `[2, 64, 2, 64] -> [2, 64, 4, 64]`
+        let qf = m.op(body, Op::Convert, &[bq], (Element::F32, &[2, 64, 4, 64]));
+        let kf = m.op(body, Op::Convert, &[bk], (Element::F32, &[2, 64, 2, 64]));
+        let vf = m.op(body, Op::Convert, &[bv], (Element::F32, &[2, 64, 2, 64]));
+        let kb = m.op(body, Op::Broadcast { dims: vec![0, 1, 2, 4] }, &[kf], (Element::F32, &[2, 64, 2, 2, 64]));
+        let ke = m.op(body, Op::Reshape, &[kb], (Element::F32, &[2, 64, 4, 64]));
+        let vb = m.op(body, Op::Broadcast { dims: vec![0, 1, 2, 4] }, &[vf], (Element::F32, &[2, 64, 2, 2, 64]));
+        let ve = m.op(body, Op::Reshape, &[vb], (Element::F32, &[2, 64, 4, 64]));
+        // `[B, H, Sq, D]` x `[B, H, Sk, D]` -> `[B, H, Sq, Sk]`
+        let scores = m.op(
+            body,
+            Op::Dot(Dot { batch: vec![(0, 0), (2, 2)], contract: vec![(3, 3)], ..Dot::default() }),
+            &[qf, ke],
+            (Element::F32, &[2, 4, 64, 64]),
+        );
+        let sc = m.op(body, Op::Constant(Literal { bytes: 0.125f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 4, 64, 64]));
+        let scaled = m.op(body, Op::Binary(Binary::Multiply), &[scores, sc], (Element::F32, &[2, 4, 64, 64]));
+        let qi = m.op(body, Op::Iota { dim: 2 }, &[], (Element::S32, &[2, 4, 64, 64]));
+        let ki = m.op(body, Op::Iota { dim: 3 }, &[], (Element::S32, &[2, 4, 64, 64]));
+        let mask = m.op(body, Op::Compare(Compare::Ge), &[qi, ki], (Element::Pred, &[2, 4, 64, 64]));
+        let neg_inf = m.op(body, Op::Constant(Literal { bytes: f32::NEG_INFINITY.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 4, 64, 64]));
+        let masked = m.op(body, Op::Select, &[mask, scaled, neg_inf], (Element::F32, &[2, 4, 64, 64]));
+        let mx = reduce_max(&mut m, body, masked, 3);
+        let mxb = m.op(body, Op::Broadcast { dims: vec![0, 1, 2] }, &[mx], (Element::F32, &[2, 4, 64, 64]));
+        let diff = m.op(body, Op::Binary(Binary::Subtract), &[masked, mxb], (Element::F32, &[2, 4, 64, 64]));
+        let ex = m.op(body, Op::Unary(Unary::Exp), &[diff], (Element::F32, &[2, 4, 64, 64]));
+        let sum = m.reduce(body, ex, &[3], Binary::Add, 0);
+        let sumb = m.op(body, Op::Broadcast { dims: vec![0, 1, 2] }, &[sum], (Element::F32, &[2, 4, 64, 64]));
+        let probs = m.op(body, Op::Binary(Binary::Divide), &[ex, sumb], (Element::F32, &[2, 4, 64, 64]));
+        let pv = m.op(
+            body,
+            Op::Dot(Dot { batch: vec![(0, 0), (1, 2)], contract: vec![(3, 1)], ..Dot::default() }),
+            &[probs, ve],
+            (Element::F32, &[2, 4, 64, 64]),
+        );
+        let out_bshd = m.op(body, Op::Transpose { dims: vec![0, 2, 1, 3] }, &[pv], (Element::F32, &[2, 64, 4, 64]));
+        let log_sum = m.op(body, Op::Unary(Unary::Log), &[sum], (Element::F32, &[2, 4, 64]));
+        let lse = m.op(body, Op::Binary(Binary::Add), &[mx, log_sum], (Element::F32, &[2, 4, 64]));
+        m.program.bodies[body].results = vec![out_bshd, lse, mx];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "attn_gqa_def".into(), body, params: vec![Param::default(); 3], results: vec![None; 3], spaces: vec![Space::Device],
+        });
+        let (o_v, lse_v, mx_v) = (
+            m.value(Element::F32, &[2, 64, 4, 64]),
+            m.value(Element::F32, &[2, 4, 64]),
+            m.value(Element::F32, &[2, 4, 64]),
+        );
+        m.node(
+            0,
+            Op::Composite(Composite {
+                name: "rime.attention".into(),
+                version: 1,
+                attrs: vec![
+                    ("direction".into(), Setting::Text("forward".into())),
+                    ("layout".into(), Setting::Text("bshd".into())),
+                    ("heads".into(), Setting::Integer(4)),
+                    ("gqa_ratio".into(), Setting::Integer(2)),
+                    ("mask".into(), Setting::Text("causal".into())),
+                    ("scale".into(), Setting::Float(0.125)),
+                ],
+                function: func,
+            }),
+            &[q, k, v],
+            vec![o_v, lse_v, mx_v],
+        );
+        let mut prog = m.returns(&[o_v]);
+        prog.partitions = 2;
+        let h_sh = over2(vec![along(&[]), along(&[]), along(&[dp]), along(&[])]);
+        prog.functions[0].params[0].sharding = Some(h_sh.clone());
+        prog.functions[0].params[1].sharding = Some(h_sh.clone());
+        prog.functions[0].params[2].sharding = Some(h_sh.clone());
+        prog.functions[0].results[0] = Some(h_sh);
+
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 4a");
+        let attn_attrs = local.program.bodies[local.program.main().body]
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.attention" => Some(&c.attrs),
+                _ => None,
+            })
+            .expect("4a: rime.attention must stay whole under TP=2");
+        assert!(
+            attn_attrs.iter().any(|(k, v)| k == "heads" && matches!(v, Setting::Integer(2))),
+            "4a: rime.attention heads must scale 4 -> 2, got {attn_attrs:?}"
+        );
+        assert!(
+            attn_attrs.iter().any(|(k, v)| k == "gqa_ratio" && matches!(v, Setting::Integer(2))),
+            "4a: rime.attention gqa_ratio must remain 2, got {attn_attrs:?}"
+        );
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host 4a");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 4a");
+        assert!(exchanges(&dev.steps).is_empty(), "4a: expected zero exchanges, got {:?}", exchanges(&dev.steps));
+        assert_eq!(launch_names(&dev), vec!["rime.attention"], "4a: must emit native rime.attention");
+        run_2gpu_vs_host(&prog, &dev, &host, 207427, 2e-2, "attn_bshd_tp2");
+    }
+
+    // 4b. Flattened `bhsd` `[B*H, S, D]` with `B == H == 2` (`BH = 4`, `heads = 2`) where `H` is
+    //     barred (reduced inside) and only `B` is sharded: `heads` must stay `2` (never misread
+    //     the surviving `B` factor of size `2` as `H`).
+    {
+        let mut m = Maker::new(207428);
+        let q = m.param(Element::F32, &[4, 8, 8]);
+        let body = m.body(&[q]);
+        let bq = m.program.bodies[body].args[0];
+        let q4 = m.op(body, Op::Reshape, &[bq], (Element::F32, &[2, 2, 8, 8]));
+        let hsum = m.reduce(body, q4, &[1], Binary::Add, 0);
+        let hb = m.op(body, Op::Broadcast { dims: vec![0, 2, 3] }, &[hsum], (Element::F32, &[2, 2, 8, 8]));
+        let out_bhsd = m.op(body, Op::Reshape, &[hb], (Element::F32, &[4, 8, 8]));
+        m.program.bodies[body].results = vec![out_bhsd];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "bhsd_b_eq_h".into(), body, params: vec![Param::default()], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite {
+                name: "rime.attention".into(),
+                version: 1,
+                attrs: vec![
+                    ("direction".into(), Setting::Text("forward".into())),
+                    ("layout".into(), Setting::Text("bhsd".into())),
+                    ("heads".into(), Setting::Integer(2)),
+                ],
+                function: func,
+            }),
+            &[q],
+            (Element::F32, &[4, 8, 8]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(over2(vec![along(&[dp]), along(&[]), along(&[])]));
+        prog.functions[0].results[0] = Some(over2(vec![along(&[dp]), along(&[]), along(&[])]));
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 4b");
+        let attrs = local.program.bodies[local.program.main().body]
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.attention" => Some(&c.attrs),
+                _ => None,
+            })
+            .expect("4b: bhsd composite must stay whole when only B is sharded");
+        assert!(
+            attrs.iter().any(|(k, v)| k == "heads" && matches!(v, Setting::Integer(2))),
+            "4b: heads must remain 2 when only B is sharded (even when B == H == 2), got {attrs:?}"
+        );
     }
 }
