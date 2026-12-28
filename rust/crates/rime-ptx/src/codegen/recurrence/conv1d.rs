@@ -307,8 +307,8 @@ pub fn derive_conv1d_layout(
     let fitting = |limit| candidates.iter().copied().filter(move |&vec| {
         holds(vec) && thread_registers(spec, per_channel, vec, scalars, backward, streamed) <= u64::from(limit)
     });
-    let vec = fitting(budget).find(|&vec| warp_local(vec))
-        .or_else(|| fitting(warp_budget).find(|&vec| can_vec8 && vec == 8 && warp_local(vec)))
+    let vec = fitting(warp_budget).find(|&vec| can_vec8 && vec == 8 && warp_local(vec))
+        .or_else(|| fitting(budget).find(|&vec| warp_local(vec)))
         .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
         .or_else(|| fitting(budget).next())
         .unwrap_or(1);

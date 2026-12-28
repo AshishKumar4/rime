@@ -4293,6 +4293,7 @@ fn row_launch_work(
                 let has_inject = matches!(spec.residual, ResidualMode::Injected);
                 let reads = elems * elem
                     + if is_stats_only { 0.0 } else { elems * y_elem }
+                    + if opts.has_dy_add && !is_stats_only { elems * y_elem } else { 0.0 }
                     + r * if is_ln || is_stats_only { 8.0 } else { 4.0 }
                     + if spec.has_weight { f64::from(spec.weight_period) * c * w_elem } else { 0.0 }
                     + if is_gated { elems * g_elem } else { 0.0 }
@@ -4304,6 +4305,8 @@ fn row_launch_work(
                     };
                 let partial_f = f64::from(partial_rows);
                 let single_reg = bwd.single_reg_at_cols(spec, cols);
+                let two_chunk_reg = bwd.two_chunk_reg_at_cols(spec, cols);
+                let reg_resident = single_reg || two_chunk_reg;
                 let partial_smem_staged = bwd.partial_smem_at_cols(spec, cols);
                 let (partial_gmem, partial_smem) = if partial_rows == 0 {
                     (0.0, 0.0)
@@ -4315,7 +4318,7 @@ fn row_launch_work(
                         0.0
                     };
                     ((programs as f64) * partial_f * c * 4.0, flush_smem)
-                } else if single_reg {
+                } else if reg_resident {
                     // Register-resident persistent `dw`/`db`: one-shot CTA flush to global, zero SMEM traffic.
                     ((programs as f64) * partial_f * c * 4.0, 0.0)
                 } else if partial_smem_staged {
@@ -4336,18 +4339,20 @@ fn row_launch_work(
                     + partial_gmem;
                 let device_bytes = reads + writes;
                 let l2_bytes = device_bytes
-                    + if is_stats_only || single_reg {
+                    + if is_stats_only || reg_resident {
                         0.0
                     } else {
-                        elems * (elem + y_elem)
+                        elems * (elem + y_elem + if opts.has_dy_add { y_elem } else { 0.0 })
                             + if is_gated { elems * g_elem } else { 0.0 }
                             + if spec.has_weight { elems * w_elem } else { 0.0 }
                     };
                 let passes = (if is_stats_only { 0.0 } else { red_count }) + f64::from(u8::from(has_inject));
-                let narrow_terms = f64::from(u8::from(elem < 4.0)) * 2.0
-                    + f64::from(u8::from(!is_stats_only && y_elem < 4.0)) * 2.0
-                    + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
-                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
+                let pass_mult = if is_stats_only || reg_resident { 1.0 } else { 2.0 };
+                let narrow_terms = f64::from(u8::from(elem < 4.0)) * (1.0 + pass_mult)
+                    + f64::from(u8::from(!is_stats_only && y_elem < 4.0))
+                        * (pass_mult * (1.0 + f64::from(u8::from(opts.has_dy_add))) + 1.0)
+                    + f64::from(u8::from(is_gated && g_elem < 4.0)) * (1.0 + pass_mult)
+                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0)) * pass_mult;
                 let (reduce_smem, shuffles, whole_reductions) = if plan.warps_per_block == 1 || wpr_multi {
                     let cta_flushes = if plan.warps_per_block > 1 {
                         programs as f64
@@ -4366,7 +4371,11 @@ fn row_launch_work(
                     device_bytes,
                     l2_bytes,
                     shared_bytes: reduce_smem + partial_smem,
-                    operations: elems * (if is_ln { 12.0 } else { 8.0 } + if is_gated { 8.0 } else { 0.0 }),
+                    operations: elems
+                        * (if is_ln { 12.0 } else { 8.0 }
+                            + if is_gated { 8.0 } else { 0.0 }
+                            + if opts.has_dy_add && !is_stats_only { 2.0 * pass_mult } else { 0.0 }
+                            + if !is_stats_only && !reg_resident { 4.0 } else { 0.0 }),
                     exponentials: if is_gated { 2.0 * elems } else { 0.0 },
                     conversions: elems * narrow_terms,
                     shuffles,
@@ -4378,8 +4387,10 @@ fn row_launch_work(
                     4 * (spec.row_width_hint / 32) + if is_gated { 64 } else { 48 }
                 } else if single_reg {
                     4 * (16 / spec.io_dtype.element_bytes()) + 32
+                } else if two_chunk_reg {
+                    80
                 } else {
-                    56
+                    88
                 };
                 Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
             }
@@ -4649,51 +4660,59 @@ fn row_launch_work(
                 (db, reread, 2.0 * s, 2.0 * s, elems * (4.0 * s + 2.0) + extra_ops, r * (s * 16.0 + tr * 8.0), conv)
             } else {
                 let dstr_elem = if opts.stream_f32 || !spec.shifted { 4.0 } else { elem };
-                let cot_reads = elems * (out_elem + if opts.emit_stream { dstr_elem } else { 0.0 });
+                let dout_bytes = elems * out_elem;
+                let dstr_bytes = if opts.emit_stream { elems * dstr_elem } else { 0.0 };
+                let cot_reads = dout_bytes + dstr_bytes;
+                let scored_s = f64::from(spec.sources.saturating_sub(opts.fixed_scores_cols));
+                let saved_reads = if opts.saved_stats {
+                    r * (s * 4.0 + scored_s * 8.0)
+                } else {
+                    0.0
+                };
+                let dstarts_bytes = if opts.skip_dstarts { 0.0 } else { r * s * 4.0 };
                 let writes = if !table_folded {
                     elems * elem * src_io_tensors
                         + elems * 4.0 // d_query
-                        + r * s * 4.0 // d_starts_row
+                        + dstarts_bytes
                         + if is_anchored { elems * 4.0 * s } else { 0.0 } // d_bias
                         + if spec.has_known { r * s * 4.0 } else { 0.0 } // d_known
                 } else {
                     let p_f = programs as f64;
                     elems * elem * src_io_tensors
                         + p_f * tr * c * 4.0 // d_query partials
-                        + r * s * 4.0 // d_starts_row
+                        + dstarts_bytes
                         + if is_anchored { p_f * tr * c * 4.0 * s } else { 0.0 } // d_bias partials
                         + if spec.has_known { r * s * 4.0 } else { 0.0 } // d_known (d_score)
                         + if opts.want_dweights { r * tr * 4.0 } else { 0.0 }
                 };
-                let db = base_reads + cot_reads + writes;
+                let db = base_reads + saved_reads + cot_reads + writes;
                 let table_l2 = if table_folded {
                     elems * 4.0 * (active_knots * 2.0 * (1.0 + if is_anchored { s } else { 0.0 })
                         + if opts.want_dweights { tr * (1.0 + if is_anchored { s } else { 0.0 }) } else { 0.0 })
                 } else {
                     elems * 4.0 * s + if is_anchored { elems * 4.0 * s } else { 0.0 }
                 };
+                let need_score_red = !opts.saved_stats && spec.sources > opts.fixed_scores_cols;
+                let need_dv_red = !is_anchored || !opts.skip_dstarts;
+                let need_dsh_red = is_anchored;
+                let need_dsd_red = opts.emit_stream && !opts.skip_dstarts;
                 let reread = if fast_r1 {
                     (if layout.has_v_cache { 0.0 } else { elems * elem * src_io_tensors })
-                        + (if layout.has_cot_cache { 0.0 } else { cot_reads * s })
+                        + (if layout.has_cot_cache { 0.0 } else { dout_bytes * s })
+                        + (if !need_dsd_red || layout.has_dstr_cache { 0.0 } else { dstr_bytes * s })
                         + (if is_anchored { elems * 4.0 * s } else { 0.0 })
                 } else {
-                    elems * elem * src_io_tensors + table_l2 + cot_reads * s
+                    elems * elem * src_io_tensors + table_l2 + dout_bytes * s + if need_dsd_red { dstr_bytes * s } else { 0.0 }
                 };
-                let scored_s = f64::from(spec.sources.saturating_sub(opts.fixed_scores_cols));
-                let red_per_s = 3.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream));
-                let (sync_passes, shuf_passes) = if fast_r1 {
-                    (
-                        2.0,
-                        2.0 * scored_s + s * (1.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream))),
-                    )
-                } else {
-                    (red_per_s * s, red_per_s * s)
-                };
+                let active_per_s = f64::from(u8::from(need_dv_red) + u8::from(need_dsh_red) + u8::from(need_dsd_red));
+                let shuf_passes = (if need_score_red { 2.0 * scored_s } else { 0.0 }) + s * active_per_s;
+                let sync_passes = if fast_r1 { 2.0 } else { shuf_passes };
                 let cache_smem = if fast_r1 {
-                    elems * 4.0 * (scored_s + 1.0) // q_stage reads
-                        + elems * 4.0 * 2.0 * (1.0 + if layout.has_db_acc { s } else { 0.0 }) // dq/db SMEM RMW
-                        + if layout.has_cot_cache { cot_reads * (s + 2.0) } else { 0.0 } // cot stage write + P1/P2 reads
-                        + if layout.has_v_cache { elems * elem * s * 2.0 } else { 0.0 } // v_cache P1 write + P2 read
+                    elems * 4.0 * (if need_score_red { scored_s + 1.0 } else if scored_s > 0.0 { 1.0 } else { 0.0 })
+                        + elems * 4.0 * 2.0 * (if scored_s > 0.0 { 1.0 } else { 0.0 } + if layout.has_db_acc { s } else { 0.0 })
+                        + if layout.has_cot_cache { dout_bytes * (s + 2.0) } else { 0.0 }
+                        + if layout.has_dstr_cache { dstr_bytes * (s + 2.0) } else { 0.0 }
+                        + if layout.has_v_cache { elems * elem * s * 2.0 } else { 0.0 }
                 } else {
                     0.0
                 };
@@ -4724,7 +4743,7 @@ fn row_launch_work(
                 l2_bytes: device_bytes + l2_reread,
                 shared_bytes: warp_reduce_smem(r, plan.warps_per_block, sync_passes) + smem_tables,
                 operations: ops,
-                exponentials: r * s,
+                exponentials: if opts.saved_stats { 0.0 } else { r * s },
                 conversions: narrow_elems,
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, shuf_passes),
                 whole_reductions: r * sync_passes,
@@ -6494,6 +6513,8 @@ mod tests {
             want_dweights: false,
             fixed_scores_cols: 4,
             stream_f32: true,
+            saved_stats: false,
+            skip_dstarts: false,
         };
         let chosen_r1 = cheapest_row_spec(
             RowPriceSpec::MixedSources(ms_fast_r1, ms_fast_r1_opts),
@@ -6502,6 +6523,88 @@ mod tests {
             &sm103,
         )
         .unwrap();
+        let ms_saved_opts = MixedSourcesOptions {
+            saved_stats: true,
+            skip_dstarts: true,
+            ..ms_fast_r1_opts
+        };
+        let chosen_saved = cheapest_row_spec(
+            RowPriceSpec::MixedSources(ms_fast_r1, ms_saved_opts),
+            131072,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        let (w_recomp, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(
+                MixedSourcesSpec { threads_per_block: chosen_r1.requested_threads(), ..ms_fast_r1 },
+                ms_fast_r1_opts,
+            ),
+            131072,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        let (w_saved, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(
+                MixedSourcesSpec { threads_per_block: chosen_saved.requested_threads(), ..ms_fast_r1 },
+                ms_saved_opts,
+            ),
+            131072,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        assert_eq!(chosen_saved.requested_threads(), 256);
+        assert_eq!(w_saved.exponentials, 0.0);
+        assert!(w_saved.shuffles < w_recomp.shuffles && w_saved.shared_bytes < w_recomp.shared_bytes);
+
+        // 2048-col persistent RMSNorm backward with `has_dy_add` prefers register-resident
+        // (`threads >= 128`, 0 staging SMEM) over the 2-pass SMEM-RMW 64-thread schedule.
+        let rn_bwd_2048 = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Injected,
+            gate_form: crate::codegen::rows::GateForm::None,
+            gate_activation: crate::codegen::rows::GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: true,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 4,
+            inject_group_size: 4,
+            has_stream_cotangent: true,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 2048,
+        };
+        let rn_bwd_opts = RowNormPriceOpts {
+            weight_dtype: Some(ReductionIoDType::F32),
+            has_dy_add: true,
+            ..Default::default()
+        };
+        let rn_chosen = cheapest_row_spec(
+            RowPriceSpec::RowNorm {
+                spec: rn_bwd_2048,
+                backward: true,
+                fixed_ctas: Some(2368),
+                opts: rn_bwd_opts,
+            },
+            131072,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        assert!(
+            rn_chosen.requested_threads() >= 128,
+            "2048-col RMSNorm bwd must select register-resident >=128 threads, got {}",
+            rn_chosen.requested_threads()
+        );
         let (plan_r1, layout_r1) = validate_mixed_sources_layout(
             MixedSourcesSpec { threads_per_block: chosen_r1.requested_threads(), ..ms_fast_r1 },
             ms_fast_r1_opts,

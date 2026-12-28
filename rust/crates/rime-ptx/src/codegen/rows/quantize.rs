@@ -2779,19 +2779,22 @@ pub fn emit_gather_row_ptx_with_facts(
     body.push(format!("add.u32 %r_tbl_base, %r_smem_base, {tbl_off};"));
     body.push(format!("add.u32 %r_wgt_base, %r_smem_base, {wgt_off};"));
 
-    // Strided staging of all `routes` indices (+ optional weights) into SMEM for any thread count.
-    body.push(format!("mul.wide.u32 %rd_row_off, %r_t, {};", routes * 4));
-    body.push("mov.u32 %r_k, %r_tid;".into());
-    body.push(format!("L_tc_loop: setp.ge.u32 %p_inw, %r_k, {routes}; @%p_inw bra L_tc;"));
-    body.push("mul.wide.u32 %rd_ptr, %r_k, 4; add.u64 %rd_ptr, %rd_row_off, %rd_ptr;".into());
-    body.push("add.u64 %rd_tmp, %rd_tbl, %rd_ptr; ld.global.u32 %r_idx, [%rd_tmp];".into());
-    body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; st.shared.u32 [%r_saddr], %r_idx;".into());
-    if !is_dot && spec.has_weights {
-        body.push("add.u64 %rd_tmp, %rd_w, %rd_ptr; ld.global.f32 %f_w, [%rd_tmp];".into());
-        body.push("add.u32 %r_saddr, %r_wgt_base, %r_soff; st.shared.f32 [%r_saddr], %f_w;".into());
+    let direct_k1 = !is_dot && routes == 1 && !spec.has_weights;
+    if !direct_k1 {
+        // Strided staging of all `routes` indices (+ optional weights) into SMEM for any thread count.
+        body.push(format!("mul.wide.u32 %rd_row_off, %r_t, {};", routes * 4));
+        body.push("mov.u32 %r_k, %r_tid;".into());
+        body.push(format!("L_tc_loop: setp.ge.u32 %p_inw, %r_k, {routes}; @%p_inw bra L_tc;"));
+        body.push("mul.wide.u32 %rd_ptr, %r_k, 4; add.u64 %rd_ptr, %rd_row_off, %rd_ptr;".into());
+        body.push("add.u64 %rd_tmp, %rd_tbl, %rd_ptr; ld.global.u32 %r_idx, [%rd_tmp];".into());
+        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; st.shared.u32 [%r_saddr], %r_idx;".into());
+        if !is_dot && spec.has_weights {
+            body.push("add.u64 %rd_tmp, %rd_w, %rd_ptr; ld.global.f32 %f_w, [%rd_tmp];".into());
+            body.push("add.u32 %r_saddr, %r_wgt_base, %r_soff; st.shared.f32 [%r_saddr], %f_w;".into());
+        }
+        body.push(format!("add.u32 %r_k, %r_k, {stride}; bra L_tc_loop;"));
+        body.push("L_tc: bar.sync 0;".into());
     }
-    body.push(format!("add.u32 %r_k, %r_k, {stride}; bra L_tc_loop;"));
-    body.push("L_tc: bar.sync 0;".into());
     body.push(format!("mul.wide.u32 %rd_d_bytes, %r_cols, {elem_bytes};"));
     body.push("mul.wide.u32 %rd_row_off, %r_t, %r_cols;".into());
     body.push(format!("mul.lo.u64 %rd_row_off, %rd_row_off, {elem_bytes};"));
@@ -2828,7 +2831,11 @@ pub fn emit_gather_row_ptx_with_facts(
             }
             for k in 0..routes {
                 let k_off = k * 4;
-                body.push(format!("ld.shared.u32 %r_idx, [%r_tbl_base + {k_off}];"));
+                if direct_k1 {
+                    body.push("mul.wide.u32 %rd_ptr, %r_t, 4; add.u64 %rd_ptr, %rd_tbl, %rd_ptr; ld.global.u32 %r_idx, [%rd_ptr];".into());
+                } else {
+                    body.push(format!("ld.shared.u32 %r_idx, [%r_tbl_base + {k_off}];"));
+                }
                 body.push(format!(
                     "setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv{k}, %p_neg, %p_hi;"
                 ));
@@ -2961,22 +2968,30 @@ pub fn emit_gather_row_ptx_with_facts(
         } else {
             body.push("mov.f32 %f_acc, 0f00000000;".into());
         }
-        body.push("mov.u32 %r_k, 0;".into());
-        body.push(format!("L_gk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_gke;"));
-        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; ld.shared.u32 %r_idx, [%r_saddr];".into());
-        // Reject negative S32 padding (bit 31 set) and out-of-bounds indices before address formation.
-        body.push("setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv, %p_neg, %p_hi;".into());
-        body.push("@%p_inv bra L_gkn;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
-        body.push("add.u64 %rd_ptr, %rd_src, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-        if spec.has_weights {
-            body.push("add.u32 %r_saddr, %r_wgt_base, %r_soff; ld.shared.f32 %f_w, [%r_saddr];".into());
-            body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
-        } else {
+        if direct_k1 {
+            body.push("@%p_inv0 bra L_gke;".into());
+            body.push("add.u64 %rd_ptr, %rd_src0, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
             body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
+            body.push("L_gke:".into());
+        } else {
+            body.push("mov.u32 %r_k, 0;".into());
+            body.push(format!("L_gk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_gke;"));
+            body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; ld.shared.u32 %r_idx, [%r_saddr];".into());
+            // Reject negative S32 padding (bit 31 set) and out-of-bounds indices before address formation.
+            body.push("setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv, %p_neg, %p_hi;".into());
+            body.push("@%p_inv bra L_gkn;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+            body.push("add.u64 %rd_ptr, %rd_src, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            if spec.has_weights {
+                body.push("add.u32 %r_saddr, %r_wgt_base, %r_soff; ld.shared.f32 %f_w, [%r_saddr];".into());
+                body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
+            } else {
+                body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
+            }
+            body.push("L_gkn: add.u32 %r_k, %r_k, 1; bra L_gk; L_gke:".into());
         }
-        body.push("L_gkn: add.u32 %r_k, %r_k, 1; bra L_gk; L_gke:".into());
         body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
         body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_gc;"));

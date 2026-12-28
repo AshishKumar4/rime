@@ -317,6 +317,7 @@ pub enum Stage4RowsPlan {
         has_total: bool,
         emit_msq: bool,
         stat_is_inv: bool,
+        has_dy_add: bool,
         epilogue_hook: Option<Program>,
         cotangent: Option<Program>,
     },
@@ -497,6 +498,7 @@ impl Stage4RowsPlan {
             has_total,
             emit_msq,
             stat_is_inv,
+            has_dy_add,
             epilogue_hook,
             cotangent,
             ..
@@ -515,6 +517,7 @@ impl Stage4RowsPlan {
                 has_total: !*backward && *has_total,
                 emit_msq: !*backward && *emit_msq,
                 stat_is_inv: *backward && *stat_is_inv,
+                has_dy_add: *backward && *has_dy_add,
                 epilogue_hook: epilogue_hook.as_ref(),
                 cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
             },
@@ -1090,6 +1093,7 @@ impl Stage4RowsPlan {
                 has_total,
                 emit_msq,
                 stat_is_inv,
+                has_dy_add,
                 epilogue_hook,
                 cotangent,
             } => {
@@ -1121,6 +1125,7 @@ impl Stage4RowsPlan {
                     has_mixed,
                     *stat_is_inv,
                     *emit_msq,
+                    *has_dy_add,
                 ]);
                 write_wire(&mut out, &flags)?;
                 write_wire(&mut out, &spec.weight_period)?;
@@ -1231,6 +1236,7 @@ impl Stage4RowsPlan {
                 out.push(TAG_MIXED_SOURCES);
                 write_wire(&mut out, &spec.io_dtype)?;
                 write_wire(&mut out, &spec.kind)?;
+                let opts_ext = pack_flags_u8(&[opts.saved_stats, opts.skip_dstarts]);
                 let opts_byte = pack_flags_u8(&[
                     opts.backward,
                     opts.last_partial,
@@ -1239,6 +1245,7 @@ impl Stage4RowsPlan {
                     opts.want_dweights,
                     opts.fixed_scores_cols > 0,
                     opts.stream_f32,
+                    opts_ext != 0,
                 ]);
                 out.push(pack_flags_u8(&[
                     spec.scaled,
@@ -1260,6 +1267,9 @@ impl Stage4RowsPlan {
                     }
                     if opts.fixed_scores_cols > 0 {
                         write_wire(&mut out, &opts.fixed_scores_cols)?;
+                    }
+                    if opts_ext != 0 {
+                        out.push(opts_ext);
                     }
                 }
             }
@@ -1524,7 +1534,7 @@ impl Stage4RowsPlan {
                 let gate_form: GateForm = cur.read_wire()?;
                 let gate_activation: GateActivation = cur.read_wire()?;
                 let epilogue: RowNormEpilogue = cur.read_wire()?;
-                let flags = cur.read_flags_u16(15, "RowNorm")?;
+                let flags = cur.read_flags_u16(16, "RowNorm")?;
                 let weight_period = cur.read_u32()?;
                 let inject_group_size = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
@@ -1543,9 +1553,15 @@ impl Stage4RowsPlan {
                 let has_total = (flags & (1 << 10)) != 0;
                 let stat_is_inv = (flags & (1 << 13)) != 0;
                 let emit_msq = (flags & (1 << 14)) != 0;
+                let has_dy_add = (flags & (1 << 15)) != 0;
                 if stat_is_inv && !backward {
                     return Err(XlaError::Wire(
                         "RowNorm stat_is_inv flag set on forward plan".into(),
+                    ));
+                }
+                if has_dy_add && (!backward || matches!(epilogue, RowNormEpilogue::StatsOnly)) {
+                    return Err(XlaError::Wire(
+                        "RowNorm has_dy_add flag requires non-stats-only backward plan".into(),
                     ));
                 }
                 if emit_msq && backward {
@@ -1601,6 +1617,7 @@ impl Stage4RowsPlan {
                     has_total,
                     emit_msq,
                     stat_is_inv,
+                    has_dy_add,
                     epilogue_hook,
                     cotangent,
                 }
@@ -1780,7 +1797,7 @@ impl Stage4RowsPlan {
                 let row_width_hint = cur.read_u32()?;
                 let eps_bits = cur.read_u32()?;
                 let opts = if (flags & (1 << 6)) != 0 {
-                    let ob = cur.read_flags_u8(7, "MixedSources opts")?;
+                    let ob = cur.read_u8()?;
                     if ob == 0 {
                         return Err(XlaError::Wire(format!("invalid MixedSources opts {ob:#x}")));
                     }
@@ -1802,6 +1819,15 @@ impl Stage4RowsPlan {
                     } else {
                         0
                     };
+                    let opts_ext = if (ob & (1 << 7)) != 0 {
+                        let ext = cur.read_flags_u8(2, "MixedSources opts_ext")?;
+                        if ext == 0 {
+                            return Err(XlaError::Wire("MixedSources opts_ext flag set with 0".into()));
+                        }
+                        ext
+                    } else {
+                        0
+                    };
                     MixedSourcesOptions {
                         backward: (ob & 1) != 0,
                         last_partial: (ob & (1 << 1)) != 0,
@@ -1810,6 +1836,8 @@ impl Stage4RowsPlan {
                         want_dweights: (ob & (1 << 4)) != 0,
                         fixed_scores_cols,
                         stream_f32: (ob & (1 << 6)) != 0,
+                        saved_stats: (opts_ext & 1) != 0,
+                        skip_dstarts: (opts_ext & (1 << 1)) != 0,
                     }
                 } else {
                     MixedSourcesOptions::default()
@@ -2437,6 +2465,11 @@ fn build_rows_plan(
             } else {
                 false
             };
+            let has_dy_add = if backward {
+                attrs.take_bool("has_dy_add", false)?
+            } else {
+                false
+            };
             let epilogue_hook = if backward {
                 match attrs.take_str("epilogue_hook")? {
                     None => None,
@@ -2560,6 +2593,7 @@ fn build_rows_plan(
                 has_total,
                 emit_msq,
                 stat_is_inv,
+                has_dy_add,
                 epilogue_hook,
                 cotangent,
             }
@@ -2869,6 +2903,8 @@ fn build_rows_plan(
             let want_dweights = attrs.take_bool("want_dweights", false)?;
             let fixed_scores_cols = attrs.take_u32("fixed_scores_cols", 0)?;
             let stream_f32 = attrs.take_bool("stream_f32", false)?;
+            let saved_stats = attrs.take_bool("saved_stats", false)?;
+            let skip_dstarts = attrs.take_bool("skip_dstarts", false)?;
             let has_known = attrs.take_bool("has_known", false)?;
             let has_valid = attrs.take_bool("has_valid", false)?;
             let shifted = attrs.take_bool("shifted", false)?;
@@ -2930,6 +2966,8 @@ fn build_rows_plan(
                 want_dweights,
                 fixed_scores_cols,
                 stream_f32,
+                saved_stats,
+                skip_dstarts,
             };
             let eps = attrs.take_f32("eps", 1e-6)?;
             Stage4RowsPlan::MixedSources {
@@ -5127,6 +5165,7 @@ mod tests {
                 has_total: false,
                 emit_msq: false,
                 stat_is_inv: false,
+                has_dy_add: false,
                 epilogue_hook: None,
                 cotangent: None,
             },
@@ -5144,6 +5183,7 @@ mod tests {
                 has_total: false,
                 emit_msq: false,
                 stat_is_inv: true,
+                has_dy_add: true,
                 epilogue_hook: None,
                 cotangent: None,
             },
@@ -5301,6 +5341,8 @@ mod tests {
                     backward: true,
                     last_partial: true,
                     emit_stream: true,
+                    saved_stats: true,
+                    skip_dstarts: true,
                     ..Default::default()
                 },
                 eps_bits: 1e-6_f32.to_bits(),
@@ -6391,6 +6433,53 @@ mod tests {
                 ("last_partial", AttrValue::Bool(true)),
             ],
         );
+        // Saved forward stats (`shares`, `dots`, `inv`) + `skip_dstarts=true` backward compilation.
+        let ms_saved = plan_and_compile(
+            COMPOSITE_MIXED_SOURCES,
+            vec![
+                tensor(Dtype::Bf16, &[16, 5 * 256], false),
+                tensor(Dtype::F32, &[1, 1], false),
+                tensor(Dtype::F32, &[1, 256], false),
+                tensor(Dtype::F32, &[6], false),
+                tensor(Dtype::F32, &[1, 6 * 256], false),
+                tensor(Dtype::F32, &[1, 6], false),
+                tensor(Dtype::F32, &[6], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 6], false),
+                tensor(Dtype::F32, &[16, 2], false),
+                tensor(Dtype::F32, &[16, 2], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 5 * 256], false),
+                tensor(Dtype::F32, &[4, 1, 256], false),
+                tensor(Dtype::F32, &[4, 1, 6 * 256], false),
+                tensor(Dtype::F32, &[16, 6], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 4], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("anchored".into())),
+                ("sources", AttrValue::I64(6)),
+                ("scaled", AttrValue::Bool(true)),
+                ("backward", AttrValue::Bool(true)),
+                ("table_rows", AttrValue::I64(1)),
+                ("has_known", AttrValue::Bool(true)),
+                ("has_valid", AttrValue::Bool(true)),
+                ("shifted", AttrValue::Bool(true)),
+                ("last_partial", AttrValue::Bool(true)),
+                ("emit_stream", AttrValue::Bool(true)),
+                ("fixed_scores_cols", AttrValue::I64(4)),
+                ("stream_f32", AttrValue::Bool(true)),
+                ("saved_stats", AttrValue::Bool(true)),
+                ("skip_dstarts", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(ms_saved.entry_symbol.starts_with("rime_rows_mixed_sources_bf16_"));
+        assert_ne!(ms_saved.entry_symbol, ms_tbwd.entry_symbol);
     }
 
     #[test]

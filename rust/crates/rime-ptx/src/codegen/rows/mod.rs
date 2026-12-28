@@ -2587,19 +2587,19 @@ mod tests {
             assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch on row {ri}");
         }
 
-        // Multi-chunk vectorized 4-aligned (`V = 1540`, 4 `L_P4V` iterations at 128 threads,
-        // exercising both ping-pong banks and bank-0 reuse) with 0xff-seeded outputs so any missed
-        // write fails loudly, covering Pass-0 `%p_exact`, ties across the 3rd chunk, `act_quads`
-        // tail skip, `allowed < K` shortage, and narrow BF16 vectorized loads.
+        // Multi-chunk vectorized 4-aligned (`V = 1540`) with 0xff-seeded outputs so any missed
+        // write fails loudly, covering Pass-0 `%p_exact`, ties across warp boundaries, `act_quads`
+        // tail skip, `allowed < K` shortage, `+0.0` plateau, positive subnormals in bin 1024,
+        // exact `gt0 == K`, and all-masked rows on both F32 and BF16.
         let cols_v = 1540usize;
-        let rows_v = 4usize;
+        let rows_v = 6usize;
         let mut sc_v = vec![-5.0f32; rows_v * cols_v];
         let mut keep_v = vec![1u8; rows_v * cols_v];
         for c in 0..cols_v {
-            // Row 0: exactly `k_val` entries in distinct high exponent bins spread across all chunks.
+            // Row 0: exactly `k_val` strictly positive entries (`gt0 == k_val`) + negative scores.
             sc_v[c] = if c % 79 == 0 && c / 79 < k_val { 100.0 + (c as f32) } else { -10.0 };
             // Row 1: trailing tail masked out (`c >= 1472`), 9 strictly larger values plus 19
-            // cutoff ties spread across chunks 0, 1, and 2 (`c = 1024..1472` reuses bank 0).
+            // cutoff ties spread across warps.
             let r1 = cols_v + c;
             if c >= 1472 {
                 keep_v[r1] = 0;
@@ -2614,12 +2614,12 @@ mod tests {
             } else {
                 sc_v[r1] = ((c * 17) % 19) as f32 * 0.125 - 1.0;
             }
-            // Row 2: shortage (`allowed = 7 < k_val`), so `%r_prefix == 0`.
+            // Row 2: shortage (`allowed = 7 < k_val`, including negative values), so `%r_prefix == 0`.
             let r2 = 2 * cols_v + c;
             keep_v[r2] = u8::from(matches!(c, 1 | 5 | 513 | 1025 | 1030 | 1200 | 1539));
-            sc_v[r2] = (c as f32) * 0.25;
-            // Row 3: ReLU-shaped scores with 5 positive values and >50% exact `+0.0` (bin 1024 / bin 0
-            // warp aggregation + Pass-4 `+0.0` tie breaking across chunks).
+            sc_v[r2] = if c == 5 { -4.0 } else { (c as f32) * 0.25 };
+            // Row 3: ReLU-shaped scores with 5 positive values and >50% exact `+0.0` (bin 1024 /
+            // zero-plateau fast cutoff + 1-barrier per-warp tie breaking).
             let r3 = 3 * cols_v + c;
             if c >= 1400 {
                 keep_v[r3] = 0;
@@ -2631,6 +2631,20 @@ mod tests {
             } else {
                 sc_v[r3] = 0.0;
             }
+            // Row 4: positive subnormals (`0x0000_0007`, bin 1024 but `key > 0x8000_0000`) mixed
+            // with `-0.0` and `+0.0` so `p0_total` never collides with bin-1024 subnormals.
+            let r4 = 4 * cols_v + c;
+            sc_v[r4] = if c < 12 {
+                f32::from_bits(7)
+            } else if c % 2 == 0 {
+                -0.0
+            } else {
+                -1.0
+            };
+            // Row 5: all masked (`keep == 0`, `act_quads == 0`).
+            let r5 = 5 * cols_v + c;
+            keep_v[r5] = 0;
+            sc_v[r5] = 42.0;
         }
         assert!(
             radix_u8.ptx_text.contains("L_KC_ENTRY:"),
@@ -7221,6 +7235,8 @@ mod tests {
                 want_dweights: false,
                 fixed_scores_cols: pre as u32,
                 stream_f32: true,
+                saved_stats: false,
+                skip_dstarts: false,
             };
             let kern = emit_mixed_sources_ptx_with_options(spec, opts, facts).unwrap();
             if r_knots == 1 && cols % 4 == 0 {
@@ -7261,6 +7277,157 @@ mod tests {
             let dstr_f: Vec<f32> = (0..rows * cols)
                 .map(|i| (((i * 43 + 7) % 29) as f32 - 14.0) * 0.03)
                 .collect();
+
+            // Independent float64 reference + saved forward stats (`shares`, `dots`, `inv`).
+            let mut ref_dsrc = vec![0.0_f64; rows * exp_n * cols];
+            let mut ref_dq = vec![0.0_f64; r_knots * cols];
+            let mut ref_dbias = vec![0.0_f64; r_knots * n_src * cols];
+            let mut ref_dknown = vec![0.0_f64; rows * n_src];
+            let mut ref_dstate = vec![0.0_f64; rows * cols];
+            let mut ref_danch = vec![0.0_f64; rows * cols];
+            let mut ref_dfix = vec![0.0_f64; rows * pre];
+            let mut saved_shares_f = vec![0.0_f32; rows * n_src];
+            let mut saved_dots_f = vec![0.0_f32; rows * (n_src - pre)];
+            let mut saved_inv_f = vec![0.0_f32; rows * (n_src - pre)];
+            let fac = 1.0_f64 / (cols as f64).sqrt();
+            let q_mix: Vec<f64> = (0..cols)
+                .map(|c| (0..r_knots).map(|k| weights_f[k] as f64 * q_f[k * cols + c] as f64).sum())
+                .collect();
+            for row in 0..rows {
+                let mut vs = vec![vec![0.0_f64; cols]; n_src];
+                for s in 0..exp_n {
+                    for c in 0..cols {
+                        vs[s][c] = src_f[(row * exp_n + s) * cols + c] as f64;
+                    }
+                }
+                for c in 0..cols {
+                    let st = state_f[row * cols + c];
+                    let an = anch_f[row * cols + c];
+                    vs[n_src - 1][c] = bf16_round(st - an) as f64;
+                }
+                let mut scores = vec![0.0_f64; n_src];
+                let mut invs = vec![0.0_f64; n_src];
+                let mut dots = vec![0.0_f64; n_src];
+                for s in 0..n_src {
+                    if s < pre {
+                        scores[s] = fixed_f[row * pre + s] as f64;
+                    } else {
+                        let sq: f64 = vs[s].iter().map(|&x| x * x).sum();
+                        let dt: f64 = vs[s].iter().zip(&q_mix).map(|(&a, &b)| a * b).sum();
+                        invs[s] = 1.0 / (sq / cols as f64 + eps as f64).sqrt();
+                        dots[s] = dt;
+                        scores[s] = dt * invs[s] * fac;
+                        saved_dots_f[row * (n_src - pre) + (s - pre)] = dt as f32;
+                        saved_inv_f[row * (n_src - pre) + (s - pre)] = invs[s] as f32;
+                    }
+                    let kn: f64 = (0..r_knots).map(|k| weights_f[k] as f64 * known_f[k * n_src + s] as f64).sum();
+                    scores[s] += kn;
+                }
+                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|&x| (x - max_s).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                let shares: Vec<f64> = exps.iter().map(|&e| e * (n_src as f64) / sum_e).collect();
+                for s in 0..n_src {
+                    saved_shares_f[row * n_src + s] = shares[s] as f32;
+                }
+                let mut dsh = vec![0.0_f64; n_src];
+                for s in 0..n_src {
+                    let om = starts_f[s] as f64;
+                    let mut acc = 0.0_f64;
+                    for c in 0..cols {
+                        let bs: f64 = (0..r_knots)
+                            .map(|k| weights_f[k] as f64 * bias_f[(k * n_src + s) * cols + c] as f64)
+                            .sum();
+                        acc += (dout_f[row * cols + c] as f64) * vs[s][c] * (om + bs);
+                    }
+                    dsh[s] = acc;
+                }
+                let bar: f64 = shares.iter().zip(&dsh).map(|(&a, &b)| a * b).sum::<f64>() / n_src as f64;
+                for s in 0..n_src {
+                    let dsc = shares[s] * (dsh[s] - bar);
+                    ref_dknown[row * n_src + s] = dsc;
+                    if s < pre {
+                        ref_dfix[row * pre + s] = dsc;
+                    }
+                    let al = if s < pre { 0.0 } else { dsc * fac * invs[s] };
+                    let bt = if s < pre { 0.0 } else { -(al * dots[s] * invs[s] * invs[s]) / cols as f64 };
+                    let om = starts_f[s] as f64;
+                    for c in 0..cols {
+                        let do_v = dout_f[row * cols + c] as f64;
+                        let ds_v = dstr_f[row * cols + c] as f64;
+                        let bs: f64 = (0..r_knots)
+                            .map(|k| weights_f[k] as f64 * bias_f[(k * n_src + s) * cols + c] as f64)
+                            .sum();
+                        let coeff = shares[s] * (om + bs) - om;
+                        let dv = do_v * coeff + al * q_mix[c] + bt * vs[s][c] + ds_v * om;
+                        for k in 0..r_knots {
+                            ref_dbias[(k * n_src + s) * cols + c] +=
+                                weights_f[k] as f64 * do_v * shares[s] * vs[s][c];
+                            ref_dq[k * cols + c] += weights_f[k] as f64 * al * vs[s][c];
+                        }
+                        if s < exp_n {
+                            ref_dsrc[(row * exp_n + s) * cols + c] = dv;
+                        } else {
+                            ref_dstate[row * cols + c] = do_v + dv;
+                            ref_danch[row * cols + c] = -dv;
+                        }
+                    }
+                }
+            }
+
+            let from_f32_bytes = |bytes: &[u8]| -> Vec<f32> {
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            };
+            let check_outputs = |tag: &str,
+                                 dsrc_b: &[u8],
+                                 dq_b: &[u8],
+                                 db_b: &[u8],
+                                 dkn_b: &[u8],
+                                 dst_b: &[u8],
+                                 dan_b: &[u8],
+                                 dfx_b: &[u8]| {
+                let got_dsrc = from_bf16_bytes(dsrc_b);
+                let got_dq_g = from_f32_bytes(dq_b);
+                let got_db_g = from_f32_bytes(db_b);
+                let got_dkn = from_f32_bytes(dkn_b);
+                let got_dstate = from_bf16_bytes(dst_b);
+                let got_danch = from_bf16_bytes(dan_b);
+                let got_dfix = from_f32_bytes(dfx_b);
+                let mut got_dq = vec![0.0_f64; r_knots * cols];
+                let mut got_db = vec![0.0_f64; r_knots * n_src * cols];
+                for cta in 0..g {
+                    for i in 0..r_knots * cols {
+                        got_dq[i] += got_dq_g[cta * r_knots * cols + i] as f64;
+                    }
+                    for i in 0..r_knots * n_src * cols {
+                        got_db[i] += got_db_g[cta * r_knots * n_src * cols + i] as f64;
+                    }
+                }
+                for (got, want) in got_dfix.iter().zip(&ref_dfix) {
+                    assert!(((*got as f64) - want).abs() < 1e-4, "{tag} cols={cols} dfix got={got} want={want}");
+                }
+                for (got, want) in got_dkn.iter().zip(&ref_dknown) {
+                    assert!(((*got as f64) - want).abs() < 1e-4, "{tag} cols={cols} dknown got={got} want={want}");
+                }
+                for (got, want) in got_dq.iter().zip(&ref_dq) {
+                    assert!((got - want).abs() < 1e-4, "{tag} cols={cols} dq got={got} want={want}");
+                }
+                for (got, want) in got_db.iter().zip(&ref_dbias) {
+                    assert!((got - want).abs() < 1e-4, "{tag} cols={cols} dbias got={got} want={want}");
+                }
+                for (got, want) in got_dsrc.iter().zip(&ref_dsrc) {
+                    assert!(((*got as f64) - want).abs() < 5e-3, "{tag} cols={cols} dsrc got={got} want={want}");
+                }
+                for (got, want) in got_dstate.iter().zip(&ref_dstate) {
+                    assert!(((*got as f64) - want).abs() < 5e-3, "{tag} cols={cols} dstate got={got} want={want}");
+                }
+                for (got, want) in got_danch.iter().zip(&ref_danch) {
+                    assert!(((*got as f64) - want).abs() < 5e-3, "{tag} cols={cols} danch got={got} want={want}");
+                }
+            };
 
             let res = run_ptx_grid(
                 &kern.ptx_text,
@@ -7316,144 +7483,213 @@ mod tests {
                     vec![0u8; rows * pre * 4],
                 ],
             );
+            check_outputs(
+                "recompute",
+                &res.buffers[12],
+                &res.buffers[13],
+                &res.buffers[15],
+                &res.buffers[16],
+                &res.buffers[17],
+                &res.buffers[18],
+                &res.buffers[19],
+            );
 
-            // Independent float64 reference.
-            let mut ref_dsrc = vec![0.0_f64; rows * exp_n * cols];
-            let mut ref_dq = vec![0.0_f64; r_knots * cols];
-            let mut ref_dbias = vec![0.0_f64; r_knots * n_src * cols];
-            let mut ref_dstate = vec![0.0_f64; rows * cols];
-            let mut ref_danch = vec![0.0_f64; rows * cols];
-            let mut ref_dfix = vec![0.0_f64; rows * pre];
-            let fac = 1.0_f64 / (cols as f64).sqrt();
-            let q_mix: Vec<f64> = (0..cols)
-                .map(|c| (0..r_knots).map(|k| weights_f[k] as f64 * q_f[k * cols + c] as f64).sum())
-                .collect();
-            for row in 0..rows {
-                let mut vs = vec![vec![0.0_f64; cols]; n_src];
-                for s in 0..exp_n {
-                    for c in 0..cols {
-                        vs[s][c] = src_f[(row * exp_n + s) * cols + c] as f64;
-                    }
-                }
-                for c in 0..cols {
-                    let st = state_f[row * cols + c];
-                    let an = anch_f[row * cols + c];
-                    vs[n_src - 1][c] = bf16_round(st - an) as f64;
-                }
-                let mut scores = vec![0.0_f64; n_src];
-                let mut invs = vec![0.0_f64; n_src];
-                let mut dots = vec![0.0_f64; n_src];
-                for s in 0..n_src {
-                    if s < pre {
-                        scores[s] = fixed_f[row * pre + s] as f64;
-                    } else {
-                        let sq: f64 = vs[s].iter().map(|&x| x * x).sum();
-                        let dt: f64 = vs[s].iter().zip(&q_mix).map(|(&a, &b)| a * b).sum();
-                        invs[s] = 1.0 / (sq / cols as f64 + eps as f64).sqrt();
-                        dots[s] = dt;
-                        scores[s] = dt * invs[s] * fac;
-                    }
-                    let kn: f64 = (0..r_knots).map(|k| weights_f[k] as f64 * known_f[k * n_src + s] as f64).sum();
-                    scores[s] += kn;
-                }
-                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let exps: Vec<f64> = scores.iter().map(|&x| (x - max_s).exp()).collect();
-                let sum_e: f64 = exps.iter().sum();
-                let shares: Vec<f64> = exps.iter().map(|&e| e * (n_src as f64) / sum_e).collect();
-                let mut dsh = vec![0.0_f64; n_src];
-                for s in 0..n_src {
-                    let om = starts_f[s] as f64;
-                    let mut acc = 0.0_f64;
-                    for c in 0..cols {
-                        let bs: f64 = (0..r_knots)
-                            .map(|k| weights_f[k] as f64 * bias_f[(k * n_src + s) * cols + c] as f64)
-                            .sum();
-                        acc += (dout_f[row * cols + c] as f64) * vs[s][c] * (om + bs);
-                    }
-                    dsh[s] = acc;
-                }
-                let bar: f64 = shares.iter().zip(&dsh).map(|(&a, &b)| a * b).sum::<f64>() / n_src as f64;
-                for s in 0..n_src {
-                    let dsc = shares[s] * (dsh[s] - bar);
-                    if s < pre {
-                        ref_dfix[row * pre + s] = dsc;
-                    }
-                    let al = if s < pre { 0.0 } else { dsc * fac * invs[s] };
-                    let bt = if s < pre { 0.0 } else { -(al * dots[s] * invs[s] * invs[s]) / cols as f64 };
-                    let om = starts_f[s] as f64;
-                    for c in 0..cols {
-                        let do_v = dout_f[row * cols + c] as f64;
-                        let ds_v = dstr_f[row * cols + c] as f64;
-                        let bs: f64 = (0..r_knots)
-                            .map(|k| weights_f[k] as f64 * bias_f[(k * n_src + s) * cols + c] as f64)
-                            .sum();
-                        let coeff = shares[s] * (om + bs) - om;
-                        let dv = do_v * coeff + al * q_mix[c] + bt * vs[s][c] + ds_v * om;
-                        for k in 0..r_knots {
-                            ref_dbias[(k * n_src + s) * cols + c] +=
-                                weights_f[k] as f64 * do_v * shares[s] * vs[s][c];
-                            ref_dq[k * cols + c] += weights_f[k] as f64 * al * vs[s][c];
-                        }
-                        if s < exp_n {
-                            ref_dsrc[(row * exp_n + s) * cols + c] = dv;
-                        } else {
-                            ref_dstate[row * cols + c] = do_v + dv;
-                            ref_danch[row * cols + c] = -dv;
-                        }
-                    }
-                }
-            }
-
-            let from_f32_bytes = |bytes: &[u8]| -> Vec<f32> {
-                bytes
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect()
+            // Saved forward stats (`shares`, `dots`, `inv`) + `skip_dstarts=true` on both `fast_r1` and general path.
+            let saved_opts = MixedSourcesOptions {
+                saved_stats: true,
+                skip_dstarts: true,
+                ..opts
             };
-            let got_dsrc = from_bf16_bytes(&res.buffers[12]);
-            let got_dq_g = from_f32_bytes(&res.buffers[13]);
-            let got_db_g = from_f32_bytes(&res.buffers[15]);
-            let got_dstate = from_bf16_bytes(&res.buffers[17]);
-            let got_danch = from_bf16_bytes(&res.buffers[18]);
-            let got_dfix = from_f32_bytes(&res.buffers[19]);
+            let kern_saved = emit_mixed_sources_ptx_with_options(spec, saved_opts, facts).unwrap();
+            let res_saved = run_ptx_grid(
+                &kern_saved.ptx_text,
+                [g as u32, 1],
+                kern_saved.threads_per_block,
+                kern_saved.smem_bytes,
+                &[
+                    ("p_sources", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_query", ParamVal::Buf(2)),
+                    ("p_starts", ParamVal::Buf(3)),
+                    ("p_bias", ParamVal::Buf(4)),
+                    ("p_known", ParamVal::Buf(5)),
+                    ("p_valid", ParamVal::Buf(6)),
+                    ("p_state", ParamVal::Buf(7)),
+                    ("p_anchor", ParamVal::Buf(8)),
+                    ("p_shares", ParamVal::Buf(9)),
+                    ("p_dots", ParamVal::Buf(10)),
+                    ("p_inv", ParamVal::Buf(11)),
+                    ("p_dout", ParamVal::Buf(12)),
+                    ("p_dstream", ParamVal::Buf(13)),
+                    ("p_dsources", ParamVal::Buf(14)),
+                    ("p_dquery", ParamVal::Buf(15)),
+                    ("p_dbias", ParamVal::Buf(16)),
+                    ("p_dknown", ParamVal::Buf(17)),
+                    ("p_dstate", ParamVal::Buf(18)),
+                    ("p_danchor", ParamVal::Buf(19)),
+                    ("p_dfixed", ParamVal::Buf(20)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_weight_rows", ParamVal::U32(wrows as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![
+                    to_bf16_bytes(&src_f),
+                    f32_bytes(&weights_f),
+                    f32_bytes(&q_f),
+                    f32_bytes(&starts_f),
+                    f32_bytes(&bias_f),
+                    f32_bytes(&known_f),
+                    f32_bytes(&valid_f),
+                    to_bf16_bytes(&state_f),
+                    to_bf16_bytes(&anch_f),
+                    f32_bytes(&saved_shares_f),
+                    f32_bytes(&saved_dots_f),
+                    f32_bytes(&saved_inv_f),
+                    to_bf16_bytes(&dout_f),
+                    f32_bytes(&dstr_f),
+                    vec![0u8; rows * exp_n * cols * 2],
+                    vec![0u8; g * r_knots * cols * 4],
+                    vec![0u8; g * r_knots * n_src * cols * 4],
+                    vec![0u8; rows * n_src * 4],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * pre * 4],
+                ],
+            );
+            check_outputs(
+                "saved_stats",
+                &res_saved.buffers[14],
+                &res_saved.buffers[15],
+                &res_saved.buffers[16],
+                &res_saved.buffers[17],
+                &res_saved.buffers[18],
+                &res_saved.buffers[19],
+                &res_saved.buffers[20],
+            );
+        }
+    }
 
-            let mut got_dq = vec![0.0_f64; r_knots * cols];
-            let mut got_db = vec![0.0_f64; r_knots * n_src * cols];
-            for cta in 0..g {
-                for i in 0..r_knots * cols {
-                    got_dq[i] += got_dq_g[cta * r_knots * cols + i] as f64;
-                }
-                for i in 0..r_knots * n_src * cols {
-                    got_db[i] += got_db_g[cta * r_knots * n_src * cols + i] as f64;
-                }
+    #[test]
+    fn rmsnorm_bwd_two_chunk_reg_resident_and_dy_add_matches_f64() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let rows = 8usize;
+        let cols = 1024usize; // 2 chunks * 64 threads * 8 bf16/thread
+        let period = 4usize;
+        let ctas = 4usize;
+        let spec = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Injected,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: true,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: period as u32,
+            inject_group_size: 4,
+            has_stream_cotangent: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: cols as u32,
+        };
+        let ops = RowNormOperands {
+            weight_dtype: Some(ReductionIoDType::F32),
+            stat_is_inv: true,
+            has_dy_add: true,
+            ..Default::default()
+        };
+        let plan = super::norm::derive_row_norm_bwd_plan(spec, ops.price_opts(), facts).unwrap();
+        assert!(plan.two_chunk_reg_at_cols(spec, cols as u32));
+        assert!(!plan.partial_smem_at_cols(spec, cols as u32));
+        let kern = emit_row_norm_bwd_ptx_with_operands(spec, ops, facts).unwrap();
+        assert!(kern.ptx_text.contains("L_bwd_p1_two:"));
+        assert!(kern.ptx_text.contains("L_bwd_p2_two:"));
+
+        let bf16_r = |v: f32| bf16_to_f32(f32_to_bf16(v));
+        let x: Vec<f32> = (0..rows * cols).map(|i| bf16_r((((i * 31 + 7) % 29) as f32 - 14.0) * 0.05)).collect();
+        let dy1: Vec<f32> = (0..rows * cols).map(|i| bf16_r((((i * 17 + 3) % 23) as f32 - 11.0) * 0.04)).collect();
+        let dy2: Vec<f32> = (0..rows * cols).map(|i| bf16_r((((i * 13 + 5) % 19) as f32 - 9.0) * 0.03)).collect();
+        let ds: Vec<f32> = (0..rows * cols).map(|i| bf16_r((((i * 23 + 11) % 21) as f32 - 10.0) * 0.02)).collect();
+        let br: Vec<f32> = (0..(rows / 4) * cols).map(|i| bf16_r((((i * 19 + 1) % 17) as f32 - 8.0) * 0.05)).collect();
+        let w: Vec<f32> = (0..period * cols).map(|i| (((i * 29 + 13) % 25) as f32 - 12.0) * 0.03).collect();
+        let inv: Vec<f32> = (0..rows)
+            .map(|r| {
+                let msq: f64 = x[r * cols..(r + 1) * cols].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+                    / cols as f64
+                    + 1e-6;
+                (1.0 / msq.sqrt()) as f32
+            })
+            .collect();
+
+        let res = run_ptx_grid(
+            &kern.ptx_text,
+            [ctas as u32, 1],
+            kern.threads_per_block,
+            kern.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_dy", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_w", ParamVal::Buf(3)),
+                ("p_ds", ParamVal::Buf(4)),
+                ("p_branch", ParamVal::Buf(5)),
+                ("p_dy2", ParamVal::Buf(6)),
+                ("p_dx", ParamVal::Buf(7)),
+                ("p_dinject", ParamVal::Buf(8)),
+                ("p_dw", ParamVal::Buf(9)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&x),
+                bf16_bytes(&dy1),
+                f32_bytes(&inv),
+                f32_bytes(&w),
+                bf16_bytes(&ds),
+                bf16_bytes(&br),
+                bf16_bytes(&dy2),
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * 4],
+                vec![0u8; ctas * cols * 4],
+            ],
+        );
+
+        let got_dx = read_bf16s(&res.buffers[7]);
+        let got_dinj = read_f32s(&res.buffers[8]);
+        let got_dw = read_f32s(&res.buffers[9]);
+        let mut ref_dw = vec![0.0f64; period * cols];
+        for r in 0..rows {
+            let p = r % period;
+            let iv = inv[r] as f64;
+            let mut sum0 = 0.0f64;
+            for c in 0..cols {
+                let dy = bf16_r(dy1[r * cols + c] + dy2[r * cols + c]) as f64;
+                let wv = w[p * cols + c] as f64 + 1.0;
+                sum0 += dy * wv * (x[r * cols + c] as f64) * iv;
             }
-            for (got, want) in got_dfix.iter().zip(&ref_dfix) {
-                assert!(((*got as f64) - want).abs() < 1e-4, "cols={cols} dfix got={got} want={want}");
+            let corr = -0.5 * sum0 * iv * iv / cols as f64;
+            let mut dinj = 0.0f64;
+            for c in 0..cols {
+                let xv = x[r * cols + c] as f64;
+                let dy = bf16_r(dy1[r * cols + c] + dy2[r * cols + c]) as f64;
+                let wv = w[p * cols + c] as f64 + 1.0;
+                ref_dw[p * cols + c] += dy * xv * iv;
+                let dx = dy * wv * iv + 2.0 * xv * corr + ds[r * cols + c] as f64;
+                dinj += dx * (br[(r / 4) * cols + c] as f64);
+                let g = got_dx[r * cols + c] as f64;
+                assert!((g - dx).abs() <= 2e-2, "two-chunk dx[{r},{c}] got={g} ref={dx}");
             }
-            for (got, want) in got_dq.iter().zip(&ref_dq) {
-                assert!((got - want).abs() < 1e-4, "cols={cols} dq got={got} want={want}");
-            }
-            for (got, want) in got_db.iter().zip(&ref_dbias) {
-                assert!((got - want).abs() < 1e-4, "cols={cols} dbias got={got} want={want}");
-            }
-            for (got, want) in got_dsrc.iter().zip(&ref_dsrc) {
-                assert!(
-                    ((*got as f64) - want).abs() < 5e-3,
-                    "cols={cols} dsrc got={got} want={want}"
-                );
-            }
-            for (got, want) in got_dstate.iter().zip(&ref_dstate) {
-                assert!(
-                    ((*got as f64) - want).abs() < 5e-3,
-                    "cols={cols} dstate got={got} want={want}"
-                );
-            }
-            for (got, want) in got_danch.iter().zip(&ref_danch) {
-                assert!(
-                    ((*got as f64) - want).abs() < 5e-3,
-                    "cols={cols} danch got={got} want={want}"
-                );
-            }
+            assert!((got_dinj[r] as f64 - dinj).abs() <= 2e-2, "two-chunk dinj[{r}] got={} ref={dinj}", got_dinj[r]);
+        }
+        for i in 0..period * cols {
+            assert!((got_dw[i] as f64 - ref_dw[i]).abs() <= 1e-3, "two-chunk dw[{i}] got={} ref={}", got_dw[i], ref_dw[i]);
         }
     }
 }

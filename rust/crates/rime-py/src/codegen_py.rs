@@ -1261,6 +1261,7 @@ fn codegen_plan_row_launch<'py>(
     branch_dtype=None,
     has_total=false,
     stat_is_inv=false,
+    has_dy_add=false,
     epilogue_hook=None,
     hook=None,
     emit_msq=false,
@@ -1295,6 +1296,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     branch_dtype: Option<&str>,
     has_total: bool,
     stat_is_inv: bool,
+    has_dy_add: bool,
     epilogue_hook: Option<&str>,
     hook: Option<&str>,
     emit_msq: bool,
@@ -1370,6 +1372,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         has_total,
         emit_msq,
         stat_is_inv,
+        has_dy_add,
         epilogue_hook: if backward { ep_prog.as_ref() } else { ep_prog.as_ref().or(cot_prog.as_ref()) },
         cotangent_hook: if backward { cot_prog.as_ref() } else { None },
     };
@@ -1646,6 +1649,8 @@ fn codegen_emit_sinkhorn_ptx<'py>(
     want_dweights=false,
     fixed_scores_cols=0,
     stream_f32=false,
+    saved_stats=false,
+    skip_dstarts=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mixed_sources_ptx<'py>(
@@ -1669,6 +1674,8 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     want_dweights: bool,
     fixed_scores_cols: u32,
     stream_f32: bool,
+    saved_stats: bool,
+    skip_dstarts: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "anchored" => MixedSourcesKind::Anchored,
@@ -1699,6 +1706,8 @@ fn codegen_emit_mixed_sources_ptx<'py>(
         want_dweights,
         fixed_scores_cols,
         stream_f32,
+        saved_stats,
+        skip_dstarts,
     };
     let generated = emit_mixed_sources_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("mixed sources", err))?;

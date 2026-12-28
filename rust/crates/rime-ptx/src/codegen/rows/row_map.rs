@@ -474,14 +474,22 @@ pub fn emit_row_map_ptx_with_facts(
     // cleanly in thread registers (`<= 8` outputs = `<= 64` FP32 regs). Loads all vectorized
     // `Row`/`Parted` sides BEFORE writing any outputs, preserving exact in-place alias safety.
     let vec_entries = col_vector_entries(program, 8);
-    let vec_out_scalars: usize = outputs
-        .iter()
-        .map(|o| match *o {
-            RowMapOut::Row(_) => 1,
-            RowMapOut::Parted { parts, .. } => usize::from(parts),
-            RowMapOut::RowSums { .. } => 0,
-        })
-        .sum();
+    let mut narrow_out_slots = 0usize;
+    let mut f32_out_slots = 0usize;
+    for &o in outputs {
+        match o {
+            RowMapOut::Row(Dtype::Bf16 | Dtype::F16) => narrow_out_slots += 1,
+            RowMapOut::Row(Dtype::F32) => f32_out_slots += 1,
+            RowMapOut::Parted { parts, dtype: Dtype::Bf16 | Dtype::F16 } => {
+                narrow_out_slots += usize::from(parts);
+            }
+            RowMapOut::Parted { parts, dtype: Dtype::F32 } => {
+                f32_out_slots += usize::from(parts);
+            }
+            RowMapOut::Row(_) | RowMapOut::Parted { .. } | RowMapOut::RowSums { .. } => {}
+        }
+    }
+    let vec_out_scalars = narrow_out_slots + f32_out_slots;
     let can_vec8 = vec_out_scalars <= 8
         && (!vec_entries.is_empty() || vec_out_scalars > 0)
         && outputs.iter().all(|o| match *o {
@@ -573,18 +581,55 @@ pub fn emit_row_map_ptx_with_facts(
             };
             let mut k = 0usize;
             let mut rs_slot = 0usize;
-            let mut vo_slot = 0usize;
+            let mut n_slot = 0usize;
+            let mut f_slot = 0usize;
             for &out in outputs {
                 match out {
-                    RowMapOut::Row(_) => {
-                        body.push(format!("mov.f32 %f_rmo{}, {};", vo_slot * 8 + e as usize, out_regs[k]));
-                        vo_slot += 1;
+                    RowMapOut::Row(dt) => {
+                        match dt {
+                            Dtype::Bf16 | Dtype::F16 => {
+                                if e % 2 == 0 {
+                                    body.push(format!("mov.f32 %f_rme{n_slot}, {};", out_regs[k]));
+                                } else {
+                                    let pack = if dt == Dtype::Bf16 { "cvt.rn.bf16x2.f32" } else { "cvt.rn.f16x2.f32" };
+                                    body.push(format!(
+                                        "{pack} %b_rmo{}, {}, %f_rme{n_slot};",
+                                        n_slot * 4 + (e as usize / 2),
+                                        out_regs[k]
+                                    ));
+                                }
+                                n_slot += 1;
+                            }
+                            Dtype::F32 => {
+                                body.push(format!("mov.f32 %f_rmo{}, {};", f_slot * 8 + e as usize, out_regs[k]));
+                                f_slot += 1;
+                            }
+                            _ => unreachable!(),
+                        }
                         k += 1;
                     }
-                    RowMapOut::Parted { parts, .. } => {
+                    RowMapOut::Parted { parts, dtype } => {
                         for p in 0..usize::from(parts) {
-                            body.push(format!("mov.f32 %f_rmo{}, {};", vo_slot * 8 + e as usize, out_regs[k + p]));
-                            vo_slot += 1;
+                            match dtype {
+                                Dtype::Bf16 | Dtype::F16 => {
+                                    if e % 2 == 0 {
+                                        body.push(format!("mov.f32 %f_rme{n_slot}, {};", out_regs[k + p]));
+                                    } else {
+                                        let pack = if dtype == Dtype::Bf16 { "cvt.rn.bf16x2.f32" } else { "cvt.rn.f16x2.f32" };
+                                        body.push(format!(
+                                            "{pack} %b_rmo{}, {}, %f_rme{n_slot};",
+                                            n_slot * 4 + (e as usize / 2),
+                                            out_regs[k + p]
+                                        ));
+                                    }
+                                    n_slot += 1;
+                                }
+                                Dtype::F32 => {
+                                    body.push(format!("mov.f32 %f_rmo{}, {};", f_slot * 8 + e as usize, out_regs[k + p]));
+                                    f_slot += 1;
+                                }
+                                _ => unreachable!(),
+                            }
                         }
                         k += usize::from(parts);
                     }
@@ -599,21 +644,17 @@ pub fn emit_row_map_ptx_with_facts(
             }
         }
         // Emit coalesced 128-bit vector stores for every Row / Parted output.
-        let emit_store_vec8 = |body: &mut Vec<String>, dt: Dtype, base_slot: usize| {
+        let emit_store_vec8 = |body: &mut Vec<String>, dt: Dtype, slot: usize| {
             match dt {
                 Dtype::Bf16 | Dtype::F16 => {
-                    let pack = if dt == Dtype::Bf16 { "cvt.rn.bf16x2.f32" } else { "cvt.rn.f16x2.f32" };
-                    for p in 0..4usize {
-                        body.push(format!(
-                            "{pack} %b_rmp{p}, %f_rmo{}, %f_rmo{};",
-                            base_slot * 8 + 2 * p + 1,
-                            base_slot * 8 + 2 * p
-                        ));
-                    }
-                    body.push("st.global.v4.b32 [%rd_vptr], {%b_rmp0, %b_rmp1, %b_rmp2, %b_rmp3};".into());
+                    let s = slot * 4;
+                    body.push(format!(
+                        "st.global.v4.b32 [%rd_vptr], {{%b_rmo{}, %b_rmo{}, %b_rmo{}, %b_rmo{}}};",
+                        s, s + 1, s + 2, s + 3
+                    ));
                 }
                 Dtype::F32 => {
-                    let s = base_slot * 8;
+                    let s = slot * 8;
                     body.push(format!(
                         "st.global.v4.f32 [%rd_vptr], {{%f_rmo{}, %f_rmo{}, %f_rmo{}, %f_rmo{}}};",
                         s, s + 1, s + 2, s + 3
@@ -626,14 +667,20 @@ pub fn emit_row_map_ptx_with_facts(
                 _ => unreachable!(),
             }
         };
-        let mut vo_slot = 0usize;
+        let mut n_slot = 0usize;
+        let mut f_slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
             match out {
                 RowMapOut::Row(dt) => {
                     body.push("mul.wide.u32 %rd_vptr, %r_row, %r_cols; cvt.u64.u32 %rd_vtmp, %r_col; add.u64 %rd_vptr, %rd_vptr, %rd_vtmp;".into());
                     body.push(format!("mul.lo.u64 %rd_vptr, %rd_vptr, {}; add.u64 %rd_vptr, %hko{out_idx}, %rd_vptr;", dt.bytes()));
-                    emit_store_vec8(&mut body, dt, vo_slot);
-                    vo_slot += 1;
+                    if dt == Dtype::F32 {
+                        emit_store_vec8(&mut body, dt, f_slot);
+                        f_slot += 1;
+                    } else {
+                        emit_store_vec8(&mut body, dt, n_slot);
+                        n_slot += 1;
+                    }
                 }
                 RowMapOut::Parted { parts, dtype } => {
                     let eb = dtype.bytes();
@@ -646,8 +693,13 @@ pub fn emit_row_map_ptx_with_facts(
                         if p > 0 {
                             body.push("add.u64 %rd_vptr, %rd_vptr, %rd_vstep;".into());
                         }
-                        emit_store_vec8(&mut body, dtype, vo_slot);
-                        vo_slot += 1;
+                        if dtype == Dtype::F32 {
+                            emit_store_vec8(&mut body, dtype, f_slot);
+                            f_slot += 1;
+                        } else {
+                            emit_store_vec8(&mut body, dtype, n_slot);
+                            n_slot += 1;
+                        }
                     }
                 }
                 RowMapOut::RowSums { .. } => {}
@@ -767,12 +819,12 @@ pub fn emit_row_map_ptx_with_facts(
             PtxType::U64,
             &["%rd_vtmp", "%rd_vptr", "%rd_vstep"],
         ));
-        reg_decls.push(PtxRegDecl::named(
-            PtxType::B32,
-            &["%b_rmp0", "%b_rmp1", "%b_rmp2", "%b_rmp3"],
-        ));
-        if vec_out_scalars > 0 {
-            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rmo", (vec_out_scalars * 8) as u32));
+        if narrow_out_slots > 0 {
+            reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_rmo", (narrow_out_slots * 4) as u32));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rme", narrow_out_slots as u32));
+        }
+        if f32_out_slots > 0 {
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rmo", (f32_out_slots * 8) as u32));
         }
     }
     if total_rowsums > 0 {

@@ -961,6 +961,48 @@ mod tests {
         assert_eq!(bwd.results[1].value, Some(bwd_r[1]));
         assert_eq!(bwd.results[2].value, Some(dx_sum[0]));
         assert!(bwd.attrs.iter().any(|(k, _)| k == "hook"));
+
+        // 4. `add(dy0, dy1) -> reshape([131072, 2048]) -> rime.row_norm_bwd` absorbs into `has_dy_add=true`.
+        let mut g2 = Graph::default();
+        let (_, x2) = g2.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [131072, 2048])]);
+        let (_, dy_a) = g2.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 32768, 8192])]);
+        let (_, dy_b) = g2.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 32768, 8192])]);
+        let (_, stat2) = g2.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [131072])]);
+        let (_, w2) = g2.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [4, 2048])]);
+        let (_, dy_sum) = g2.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![dy_a[0], dy_b[0]],
+            vec![Shape::new(Dtype::Bf16, [1, 32768, 8192])],
+        );
+        let (_, dy_2d) = g2.push_node(
+            Op::Reshape,
+            vec![dy_sum[0]],
+            vec![Shape::new(Dtype::Bf16, [131072, 2048])],
+        );
+        let (_, bwd2) = g2.push_node(
+            Op::Composite {
+                name: "rime.row_norm_bwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("weight_period".into(), AttrVal::I64(4)),
+                ],
+            },
+            vec![x2[0], dy_2d[0], stat2[0], w2[0]],
+            vec![Shape::new(Dtype::Bf16, [131072, 2048]), Shape::new(Dtype::F32, [2368, 2048])],
+        );
+        g2.outputs = vec![bwd2[0], bwd2[1]];
+        let plan2 = rewrite_graph(&g2, sm103_facts(), &RewriteOptions::default());
+        assert_eq!(plan2.replacements.len(), 1);
+        let r2 = &plan2.replacements[0];
+        assert_eq!(r2.composite_name, "rime.row_norm_bwd");
+        assert!(r2.attrs.iter().any(|(k, v)| k == "has_dy_add" && *v == AttrVal::Bool(true)));
+        assert_eq!(r2.operands.len(), 5);
+        assert_eq!(r2.operands[1].value, Some(dy_a[0]));
+        assert_eq!(r2.operands[1].composite_dims, vec![131072, 2048]);
+        assert_eq!(r2.operands[4].value, Some(dy_b[0]));
+        assert_eq!(r2.operands[4].composite_dims, vec![131072, 2048]);
+        assert_eq!(r2.replaced_nodes.len(), 3);
     }
 
     #[test]
