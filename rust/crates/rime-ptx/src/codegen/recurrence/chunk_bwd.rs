@@ -505,10 +505,9 @@ pub(super) fn emit_pack_f32_to_16(body: &mut Vec<String>, src_f32: &str, dtype: 
 }
 
 /// A thread's two fragment rows' scales of their keys' writes into the chunk's leaving state, `%f_rs0` and
-/// `%f_rs1`: the head's decay from the row's token to the chunk's end, the linear rule's write gate (`gate`, a token's
-/// scalar in shared memory) and zero before the chunk's last document. Each is its row's, so it scales a product's
-/// rows (`emit_scale_rows`) in place of the keys.
-pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, gate: Option<&str>, ex2: &str) {
+/// `%f_rs1`: the head's decay from the row's token to the chunk's end, and zero before the chunk's last document.
+/// Each is its row's, so it scales a product's rows (`emit_scale_rows`) in place of the keys.
+pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, ex2: &str) {
     let decays = spec.req.decay != DecayKind::None;
     if decays {
         body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (CHUNK - 1) * 4));
@@ -522,11 +521,6 @@ pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
             body.push(format!("{ex2} {scale}, {scale};"));
         } else {
             body.push(format!("mov.f32 {scale}, 0f3F800000;"));
-        }
-        if let Some(gate) = gate {
-            body.push(format!("mad.lo.u32 %r_saddr, {row}, 4, {gate};"));
-            body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
-            body.push(format!("mul.f32 {scale}, {scale}, %f_gi;"));
         }
         if documents_within(spec) {
             emit_last_document(body, "%p_doc", row);
@@ -1878,7 +1872,7 @@ pub fn emit_scaled_query_adjoint(
         let keys_scaled = scaled && by_threads;
         let queries_scaled = scaled && !split_query;
         if scaled && !by_threads {
-            emit_write_scales(body, spec, None, ex2);
+            emit_write_scales(body, spec, ex2);
         }
         if keys_scaled || queries_scaled {
             emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
