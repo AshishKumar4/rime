@@ -268,7 +268,7 @@ pub enum Plain {
 
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
-type NarrowCache = Cache<(Vec<u8>, Vec<u8>), bool, Error>;
+type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -763,7 +763,8 @@ impl Kernel {
         let narrow_key = narrow_req
             .encode()
             .map_err(|why| Error::invalid(format!("{}: {why}", narrow_req.composite_name)))?;
-        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key), move || {
+        let target_copy = *target;
+        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key, deterministic), move || {
             let wide_admitted =
                 plan_region_with_output_dims(&wide_req).map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(wide_plan) = &wide_admitted.outcome else {
@@ -784,20 +785,52 @@ impl Kernel {
             {
                 return Ok(false);
             }
-            // Unequal split counts in either direction (or differing split-K `tile_k` partitions)
-            // change reduction order or serialize an auto-split wide kernel; keep wide + cast.
             let wide_splits = wide_admitted.splits.unwrap_or(1);
             let narrow_splits = narrow_admitted.splits.unwrap_or(1);
-            if narrow_splits != wide_splits {
+            let same_partition = narrow_splits == wide_splits
+                && (wide_splits <= 1
+                    || wide_admitted.gemm_launch.map(|l| l.tile_k)
+                        == narrow_admitted.gemm_launch.map(|l| l.tile_k));
+            if same_partition {
+                return Ok(true);
+            }
+            // Under deterministic runs or explicit `requested_splits > 1`, preserve the exact split
+            // partition. Under auto non-deterministic planning (e.g. single-group `rime.grouped_tgmm`
+            // where `f32` auto-splits atomically while `bf16` writes directly in 1 split), admit
+            // direct narrowing when CM02 proves the narrow launch beats `wide + standalone cast`.
+            let explicit_split = wide_req
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "requested_splits" && matches!(v, AttrValue::I64(n) if *n > 1));
+            if deterministic || explicit_split {
                 return Ok(false);
             }
-            if wide_splits > 1
-                && wide_admitted.gemm_launch.map(|l| l.tile_k)
-                    != narrow_admitted.gemm_launch.map(|l| l.tile_k)
-            {
+            let (Some(wide_s), Some(narrow_s)) = (
+                wide_admitted
+                    .gemm_seconds()
+                    .map_err(|why| Error::invalid(why.to_string()))?,
+                narrow_admitted
+                    .gemm_seconds()
+                    .map_err(|why| Error::invalid(why.to_string()))?,
+            ) else {
                 return Ok(false);
-            }
-            Ok(true)
+            };
+            let Some(sm) = target_copy.to_target_sm() else {
+                return Ok(false);
+            };
+            let Ok(facts) = rime_xla::device_facts(sm, target_copy.smem_per_block_optin, target_copy.sm_count) else {
+                return Ok(false);
+            };
+            let Some(out_elems) = narrow_req
+                .results
+                .first()
+                .and_then(|r| r.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)))
+            else {
+                return Ok(false);
+            };
+            let cast_bytes = out_elems.saturating_mul(6); // read f32 (4B) + write bf16/f16 (2B)
+            let cast_s = rime_fusion::saved_kernel_dram_seconds(facts, cast_bytes, 1);
+            Ok(narrow_s < wide_s + cast_s)
         })?;
         if !eligible {
             return Ok(None);

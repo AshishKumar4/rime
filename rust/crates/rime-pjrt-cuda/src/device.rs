@@ -24,11 +24,35 @@ use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, 
 use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Rendezvous, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
-/// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
+/// Maps a live CUDA 13+ driver version (`cuDriverGetVersion`: `major * 1000 + minor * 10`) to its
+/// maximum supported PTX ISA (`CUDA 13.0 -> 9.0`, `13.1 -> 9.1`, `13.2 -> 9.2`, `13.3 -> 9.3`,
+/// `13.4 -> 9.4`, and `14+ -> 10.0`).
+fn driver_ptx_for_cuda_version(version: i32) -> (u16, u16) {
+    let major = version / 1000;
+    let minor = ((version % 1000) / 10).max(0) as u16;
+    if major > 13 {
+        (10, 0)
+    } else if major == 13 {
+        (9, minor)
+    } else {
+        rime_pjrt::DEFAULT_DRIVER_PTX
+    }
+}
+
+fn unavailable_driver_error(why: DriverError, load_error: Option<&sys::DynLoadError>) -> Error {
+    if let Some(sys::DynLoadError::RuntimeTooOld { runtime_version, .. }) = load_error {
+        Error::unavailable(format!(
+            "rime_cuda needs NVIDIA driver 580 or later (CUDA 13.0); this one is {}.{}",
+            runtime_version / 1000,
+            (runtime_version % 1000) / 10
+        ))
+    } else {
+        Error::unavailable(RuntimeError::from(why).to_string())
+    }
+}
+
 pub(crate) const PLATFORM_NAME: &str = "rime_cuda";
 pub(crate) const PLATFORM_VERSION: &str = concat!("rime ", env!("CARGO_PKG_VERSION"), " on CUDA");
-
-const DRIVER_PTX: (u16, u16) = rime_pjrt::DEFAULT_DRIVER_PTX;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
@@ -204,6 +228,8 @@ impl Device {
     fn target(&self) -> Result<DeviceTarget, RuntimeError> {
         let context = self.gpu.context();
         let (major, minor) = context.compute_capability()?;
+        let (driver_ptx_major, driver_ptx_minor) =
+            driver_ptx_for_cuda_version(rime_runtime::driver_version()?);
         Ok(DeviceTarget {
             sm_major: major as u16,
             sm_minor: minor as u16,
@@ -214,15 +240,17 @@ impl Device {
             clock_mhz: 0,
             l2_bytes: self.gpu.l2_bytes()?,
             smem_per_block_optin: context.max_opt_in_shared_memory_per_block()?,
-            driver_ptx_major: DRIVER_PTX.0,
-            driver_ptx_minor: DRIVER_PTX.1,
+            driver_ptx_major,
+            driver_ptx_minor,
         })
     }
 }
 
 impl Cuda {
     pub(crate) fn open() -> Result<Self, Error> {
-        let count = Context::device_count().map_err(|why| failed(why.into()))? as usize;
+        let count = Context::device_count()
+            .map_err(|why| unavailable_driver_error(why, sys::cuda_driver_load_error()))?
+            as usize;
         let mut devices = Vec::with_capacity(count);
         let mut targets = Vec::with_capacity(count);
         for ordinal in 0..count {
@@ -2496,5 +2524,22 @@ mod tests {
         let (pool_now, pool_most) = held.pool.expect("pool stats");
         assert!(pool_now >= held.in_use && pool_most >= pool_now);
         drop((src, dst, graph));
+    }
+
+    #[test]
+    fn driver_version_maps_to_ptx_isa_and_typed_floor_refusal() {
+        assert_eq!(driver_ptx_for_cuda_version(13_000), (9, 0));
+        assert_eq!(driver_ptx_for_cuda_version(13_010), (9, 1));
+        assert_eq!(driver_ptx_for_cuda_version(13_020), (9, 2));
+        assert_eq!(driver_ptx_for_cuda_version(13_030), (9, 3));
+        assert_eq!(driver_ptx_for_cuda_version(13_040), (9, 4));
+        assert_eq!(driver_ptx_for_cuda_version(14_000), (10, 0));
+        let why = DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_INITIALIZED);
+        let old = sys::DynLoadError::RuntimeTooOld { compile_version: 13_000, runtime_version: 12_080 };
+        let floor_err = unavailable_driver_error(why, Some(&old));
+        let raw_err = unavailable_driver_error(why, None);
+        assert_eq!(floor_err.code, rime_pjrt::Code::Unavailable);
+        assert_eq!(raw_err.code, rime_pjrt::Code::Unavailable);
+        assert_ne!(floor_err.message, raw_err.message);
     }
 }
