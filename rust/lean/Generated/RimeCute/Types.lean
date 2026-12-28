@@ -300,6 +300,16 @@ structure storage.SmemStorage where
   «end» : Std.U32
   alignment : Std.U32
 
+/-- [rime_cute::subbyte::BlockScaleKind]
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive subbyte.BlockScaleKind where
+| MxFp8 : subbyte.BlockScaleKind
+| NvFp4 : subbyte.BlockScaleKind
+| MxFp4 : subbyte.BlockScaleKind
+| Ternary : Std.U32 → subbyte.BlockScaleKind
+
 /-- [rime_cute::subbyte::PackedLayout]
     Source: 'crates/rime-cute/src/subbyte.rs'
     Visibility: public -/
