@@ -291,6 +291,106 @@ impl StagedRows<'_> {
     /// Starts copying the rows to the raw slot of the stage at `stage`, `lane` of the fetching warp each its share.
     pub(crate) fn emit_fetch(&self, body: &mut Vec<String>, stage: &str, lane: &str) {
         let (tag, stride) = (self.tag, self.from.stride);
+        // Unified coalesced path for `Along::K` direct rows (both 16B-aligned and unaligned):
+        // `lanes_per_row` consecutive lanes copy contiguous 16B chunks across the same row (4x fewer
+        // L2/HBM cache lines than 32-way strided rows) and cover the full `raw_row_bytes` incl. tail.
+        if self.along == Along::K
+            && self.row_bytes >= 32
+            && let TileRowSource::Direct { base_row, row_lim } = self.from.rows
+        {
+            let raw_stride = raw_row_bytes(self.row_bytes);
+            let total_chunks = raw_stride / 16;
+            let lanes_per_row = if total_chunks >= 4 { 4u32 } else { 2u32 };
+            let rows_per_step = FETCH_LANES / lanes_per_row;
+            let lpr_shift = lanes_per_row.trailing_zeros();
+            let c_steps = total_chunks.div_ceil(lanes_per_row);
+            body.push(format!("and.b32 %r_sg_col, {lane}, {};", lanes_per_row - 1));
+            body.push(format!("shr.u32 %r_sg_row, {lane}, {lpr_shift};"));
+            for r_step in 0..self.rows.div_ceil(rows_per_step) {
+                if r_step > 0 {
+                    body.push(format!("add.u32 %r_sg_row, %r_sg_row, {rows_per_step};"));
+                }
+                if (r_step + 1) * rows_per_step > self.rows {
+                    body.push(format!("setp.ge.u32 %p_sg_end, %r_sg_row, {};", self.rows));
+                    body.push(format!("@%p_sg_end bra L_FETCHED_{tag};"));
+                }
+                body.push(format!("add.u32 %r_sg_src, {base_row}, %r_sg_row;"));
+                body.push(format!("setp.lt.u32 %p_sg_in, %r_sg_src, {row_lim};"));
+                body.push("selp.u32 %r_sg_src, %r_sg_src, 0, %p_sg_in;".into());
+                body.push(format!("setp.lt.u32 %p_sg_ok, {}, {stride};", self.from.first));
+                body.push("and.pred %p_sg_in, %p_sg_in, %p_sg_ok;".into());
+                body.push(format!("sub.u32 %r_sg_left, {stride}, {};", self.from.first));
+                body.push(format!("min.u32 %r_sg_left, %r_sg_left, {};", self.row_bytes));
+                body.push(format!("mul.wide.u32 %rd_sg_off, %r_sg_src, {stride};"));
+                body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
+                body.push(format!("cvt.u64.u32 %rd_sg_off, {};", self.from.first));
+                body.push("add.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
+                body.push("cvt.u32.u64 %r_sg_start, %rd_sg_at;".into());
+                body.push("and.b32 %r_sg_start, %r_sg_start, 15;".into());
+                body.push("cvt.u64.u32 %rd_sg_off, %r_sg_start;".into());
+                body.push("sub.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
+                body.push("add.u32 %r_sg_left, %r_sg_left, %r_sg_start;".into());
+                body.push("selp.u32 %r_sg_left, %r_sg_left, 0, %p_sg_in;".into());
+                body.push(format!("mad.lo.u32 %r_sg_slot, %r_sg_row, {raw_stride}, {stage};"));
+                for c_step in 0..c_steps {
+                    let c_base = c_step * lanes_per_row;
+                    let may_oob = c_base + lanes_per_row > total_chunks;
+                    if c_step == 0 {
+                        body.push("shl.b32 %r_sg_tmp, %r_sg_col, 4;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_sg_tmp, %r_sg_col, {c_base};"));
+                        if may_oob {
+                            body.push(format!("setp.ge.u32 %p_sg_ok, %r_sg_tmp, {total_chunks};"));
+                            body.push(format!("@%p_sg_ok bra L_FC_{tag}_{r_step}_{c_step};"));
+                        }
+                        body.push("shl.b32 %r_sg_tmp, %r_sg_tmp, 4;".into());
+                    }
+                    body.push("max.u32 %r_sg_n, %r_sg_left, %r_sg_tmp;".into());
+                    body.push("sub.u32 %r_sg_n, %r_sg_n, %r_sg_tmp;".into());
+                    body.push("min.u32 %r_sg_n, %r_sg_n, 16;".into());
+                    body.push("cvt.u64.u32 %rd_sg_off, %r_sg_tmp;".into());
+                    body.push("add.u64 %rd_sg_off, %rd_sg_at, %rd_sg_off;".into());
+                    body.push("add.u32 %r_sg_place, %r_sg_slot, %r_sg_tmp;".into());
+                    let copy = format!(
+                        "cp.async.cg.shared.global {}, [%rd_sg_off], 16, %r_sg_n;",
+                        at("%r_sg_place", self.raw)
+                    );
+                    if c_step == 0 {
+                        // Only lane 0 (`chunk == 0`) can underflow `row_base` when the allocation is unaligned.
+                        body.push(format!("setp.lt.u64 %p_sg_ok, %rd_sg_off, {};", self.row_base()));
+                        body.push(format!("@!%p_sg_ok {copy}"));
+                        body.push(format!("@!%p_sg_ok bra L_PIECE_{tag}_{r_step};"));
+                        for word in 0..4 {
+                            body.push(format!("st.shared.u32 {}, 0;", at("%r_sg_slot", self.raw + 4 * word)));
+                        }
+                        body.push("mov.u32 %r_sg_tmp, %r_sg_start;".into());
+                        body.push(format!("L_BYTE_{tag}_{r_step}:"));
+                        body.push("setp.ge.u32 %p_sg_ok, %r_sg_tmp, %r_sg_n;".into());
+                        body.push(format!("@%p_sg_ok bra L_PIECE_{tag}_{r_step};"));
+                        body.push("cvt.u64.u32 %rd_sg_off, %r_sg_tmp;".into());
+                        body.push("add.u64 %rd_sg_off, %rd_sg_at, %rd_sg_off;".into());
+                        body.push("ld.global.u8 %r_sg_bits, [%rd_sg_off];".into());
+                        body.push("add.u32 %r_sg_place, %r_sg_slot, %r_sg_tmp;".into());
+                        body.push(format!("st.shared.u8 {}, %r_sg_bits;", at("%r_sg_place", self.raw)));
+                        body.push("add.u32 %r_sg_tmp, %r_sg_tmp, 1;".into());
+                        body.push(format!("bra L_BYTE_{tag}_{r_step};"));
+                        body.push(format!("L_PIECE_{tag}_{r_step}:"));
+                    } else {
+                        body.push(copy);
+                        if may_oob {
+                            body.push(format!("L_FC_{tag}_{r_step}_{c_step}:"));
+                        }
+                    }
+                }
+                body.push("setp.eq.u32 %p_sg_ok, %r_sg_col, 0;".into());
+                body.push(format!("mad.lo.u32 %r_sg_tmp, %r_sg_row, 4, {stage};"));
+                body.push(format!("@%p_sg_ok st.shared.u32 {}, %r_sg_start;", at("%r_sg_tmp", self.notes())));
+            }
+            if !self.rows.is_multiple_of(rows_per_step) {
+                body.push(format!("L_FETCHED_{tag}:"));
+            }
+            return;
+        }
         self.emit_row_numbers(body, lane);
         body.push(format!("mov.u32 %r_sg_row, {lane};"));
         for i in 0..self.rows.div_ceil(FETCH_LANES) {
@@ -564,6 +664,13 @@ impl StagedRows<'_> {
                 }
             }
             self.emit_row_place(body, coords.step, k);
+            // Skip global side loads, rsqrt/hook ALU, and widening on out-of-bounds padded rows.
+            body.push(format!("@%p_sg_rin bra L_RDO_{tag};"));
+            for j in 0..4u32 {
+                body.push(format!("mov.b32 %r_sg_o{j}, 0;"));
+            }
+            body.push(format!("bra L_RST_{tag};"));
+            body.push(format!("L_RDO_{tag}:"));
             body.push(format!("mad.lo.u32 %r_sg_kw, %r_sg_pcol, {elements}, %r_sg_k0;"));
             body.push("min.u32 %r_sg_kc, %r_sg_kw, %r_sg_klast;".into());
             read.hooked.hold(body, &["%f_sg_e0"], element_row, read.accurate, &held);
@@ -596,6 +703,7 @@ impl StagedRows<'_> {
                 }
                 emit_narrow_word(body, placed, 0, &format!("%r_sg_o{j}"));
             }
+            body.push(format!("L_RST_{tag}:"));
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
             if self.at > 0 {
                 body.push(format!("add.u32 %r_sg_place, %r_sg_place, {};", self.at));

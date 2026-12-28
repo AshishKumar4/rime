@@ -2802,6 +2802,17 @@ pub fn emit_gather_row_ptx_with_facts(
         && plan.warps_per_block.saturating_mul(routes).saturating_mul(4)
             <= plan.reduce_scratch_bytes;
 
+    let hoisted_sum = !is_dot && routes <= 8;
+    let sum_vlen: u32 = if hoisted_sum {
+        if matches!(spec.io_dtype, ReductionIoDType::F32) || matches!(spec.out_dtype, ReductionIoDType::F32) {
+            4
+        } else {
+            8
+        }
+    } else {
+        1
+    };
+
     if !is_dot {
         body.push("mul.wide.u32 %rd_out_row_off, %r_t, %r_cols;".into());
         body.push(format!("mul.lo.u64 %rd_out_row_off, %rd_out_row_off, {out_elem_bytes};"));
@@ -2809,7 +2820,124 @@ pub fn emit_gather_row_ptx_with_facts(
         if spec.has_initial {
             body.push("add.u64 %rd_init_row, %rd_init, %rd_out_row_off;".into());
         }
-        body.push("mov.u32 %r_col, %r_tid;".into());
+        if hoisted_sum {
+            // Hoist all `routes <= 8` source row pointers, validity predicates, and optional weights
+            // once per CTA so the vectorized column loop has zero SMEM reloads and zero 64-bit muls.
+            body.push("cvt.u32.u64 %r_vchk, %rd_out_row;".into());
+            if spec.has_initial {
+                body.push("cvt.u32.u64 %r_vtmp, %rd_init_row; or.b32 %r_vchk, %r_vchk, %r_vtmp;".into());
+            }
+            for k in 0..routes {
+                let k_off = k * 4;
+                body.push(format!("ld.shared.u32 %r_idx, [%r_tbl_base + {k_off}];"));
+                body.push(format!(
+                    "setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv{k}, %p_neg, %p_hi;"
+                ));
+                body.push(format!("selp.u32 %r_idx, 0, %r_idx, %p_inv{k};"));
+                body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+                body.push(format!("add.u64 %rd_src{k}, %rd_src, %rd_tmp;"));
+                body.push(format!("cvt.u32.u64 %r_vtmp, %rd_src{k}; selp.u32 %r_vtmp, 0, %r_vtmp, %p_inv{k}; or.b32 %r_vchk, %r_vchk, %r_vtmp;"));
+                if spec.has_weights {
+                    body.push(format!("ld.shared.f32 %f_rw{k}, [%r_wgt_base + {k_off}];"));
+                }
+            }
+            let io_align_mask = (sum_vlen * elem_bytes).min(16) - 1;
+            let out_align_mask = (sum_vlen * out_elem_bytes).min(16) - 1;
+            let req_align_mask = io_align_mask.max(out_align_mask);
+            body.push(format!("and.b32 %r_vchk, %r_vchk, {req_align_mask};"));
+            body.push("setp.eq.u32 %p_done, %r_vchk, 0;".into());
+            body.push(format!("and.b32 %r_vcols, %r_cols, {};", !(sum_vlen - 1)));
+            body.push("selp.u32 %r_vcols, %r_vcols, 0, %p_done;".into());
+            let vshift = if sum_vlen == 8 { 3 } else { 2 };
+            body.push(format!("shl.b32 %r_col, %r_tid, {vshift};"));
+            body.push("L_gcv: setp.ge.u32 %p_done, %r_col, %r_vcols; @%p_done bra L_gcve;".into());
+            body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
+            body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
+            let emit_vec_load_to = |body: &mut Vec<String>, dt: ReductionIoDType, pfx: &str, count: u32| {
+                match (dt, count) {
+                    (ReductionIoDType::F32, 4) => {
+                        body.push(format!("ld.global.v4.f32 {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}}, [%rd_ptr];"));
+                    }
+                    (ReductionIoDType::Bf16, 4) => {
+                        body.push("ld.global.v2.b32 {%b_gv0, %b_gv1}, [%rd_ptr];".into());
+                        for p in 0..2u32 {
+                            body.push(format!("mov.b32 {{%h0, %h1}}, %b_gv{p}; cvt.f32.bf16 {pfx}{}, %h0; cvt.f32.bf16 {pfx}{}, %h1;", 2 * p, 2 * p + 1));
+                        }
+                    }
+                    (ReductionIoDType::F16, 4) => {
+                        body.push("ld.global.v2.b32 {%b_gv0, %b_gv1}, [%rd_ptr];".into());
+                        for p in 0..2u32 {
+                            body.push(format!("mov.b32 {{%h0, %h1}}, %b_gv{p}; cvt.f32.f16 {pfx}{}, %h0; cvt.f32.f16 {pfx}{}, %h1;", 2 * p, 2 * p + 1));
+                        }
+                    }
+                    (ReductionIoDType::Bf16, 8) => {
+                        body.push("ld.global.v4.b32 {%b_gv0, %b_gv1, %b_gv2, %b_gv3}, [%rd_ptr];".into());
+                        for p in 0..4u32 {
+                            body.push(format!("mov.b32 {{%h0, %h1}}, %b_gv{p}; cvt.f32.bf16 {pfx}{}, %h0; cvt.f32.bf16 {pfx}{}, %h1;", 2 * p, 2 * p + 1));
+                        }
+                    }
+                    (ReductionIoDType::F16, 8) => {
+                        body.push("ld.global.v4.b32 {%b_gv0, %b_gv1, %b_gv2, %b_gv3}, [%rd_ptr];".into());
+                        for p in 0..4u32 {
+                            body.push(format!("mov.b32 {{%h0, %h1}}, %b_gv{p}; cvt.f32.f16 {pfx}{}, %h0; cvt.f32.f16 {pfx}{}, %h1;", 2 * p, 2 * p + 1));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            if spec.has_initial {
+                body.push("add.u64 %rd_ptr, %rd_init_row, %rd_out_coff;".into());
+                emit_vec_load_to(&mut body, spec.out_dtype, "%f_ga", sum_vlen);
+            } else {
+                for e in 0..sum_vlen {
+                    body.push(format!("mov.f32 %f_ga{e}, 0f00000000;"));
+                }
+            }
+            for k in 0..routes {
+                body.push(format!("@%p_inv{k} bra L_gcv_sk_{k};"));
+                body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
+                emit_vec_load_to(&mut body, spec.io_dtype, "%f_gv", sum_vlen);
+                for e in 0..sum_vlen {
+                    if spec.has_weights {
+                        body.push(format!("fma.rn.f32 %f_ga{e}, %f_gv{e}, %f_rw{k}, %f_ga{e};"));
+                    } else {
+                        body.push(format!("add.f32 %f_ga{e}, %f_ga{e}, %f_gv{e};"));
+                    }
+                }
+                body.push(format!("L_gcv_sk_{k}:"));
+            }
+            body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
+            match (spec.out_dtype, sum_vlen) {
+                (ReductionIoDType::F32, 4) => {
+                    body.push("st.global.v4.f32 [%rd_ptr], {%f_ga0, %f_ga1, %f_ga2, %f_ga3};".into());
+                }
+                (ReductionIoDType::Bf16, 4) => {
+                    body.push("cvt.rn.bf16x2.f32 %b_gv0, %f_ga1, %f_ga0; cvt.rn.bf16x2.f32 %b_gv1, %f_ga3, %f_ga2;".into());
+                    body.push("st.global.v2.b32 [%rd_ptr], {%b_gv0, %b_gv1};".into());
+                }
+                (ReductionIoDType::F16, 4) => {
+                    body.push("cvt.rn.f16x2.f32 %b_gv0, %f_ga1, %f_ga0; cvt.rn.f16x2.f32 %b_gv1, %f_ga3, %f_ga2;".into());
+                    body.push("st.global.v2.b32 [%rd_ptr], {%b_gv0, %b_gv1};".into());
+                }
+                (ReductionIoDType::Bf16, 8) => {
+                    for p in 0..4u32 {
+                        body.push(format!("cvt.rn.bf16x2.f32 %b_gv{p}, %f_ga{}, %f_ga{};", 2 * p + 1, 2 * p));
+                    }
+                    body.push("st.global.v4.b32 [%rd_ptr], {%b_gv0, %b_gv1, %b_gv2, %b_gv3};".into());
+                }
+                (ReductionIoDType::F16, 8) => {
+                    for p in 0..4u32 {
+                        body.push(format!("cvt.rn.f16x2.f32 %b_gv{p}, %f_ga{}, %f_ga{};", 2 * p + 1, 2 * p));
+                    }
+                    body.push("st.global.v4.b32 [%rd_ptr], {%b_gv0, %b_gv1, %b_gv2, %b_gv3};".into());
+                }
+                _ => unreachable!(),
+            }
+            body.push(format!("add.u32 %r_col, %r_col, {}; bra L_gcv; L_gcve:", stride * sum_vlen));
+            body.push("add.u32 %r_col, %r_vcols, %r_tid;".into());
+        } else {
+            body.push("mov.u32 %r_col, %r_tid;".into());
+        }
         body.push("L_gc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
         body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
         body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
@@ -2950,10 +3078,21 @@ pub fn emit_gather_row_ptx_with_facts(
         PtxRegDecl::named(PtxType::U32, &["%r_src_rows", "%r_T", "%r_cols", "%r_t", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_tbl_base", "%r_wgt_base", "%r_off", "%r_soff", "%r_saddr", "%r_idx", "%r_col", "%r_k", "%r_cvt"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_src", "%rd_tbl", "%rd_ag", "%rd_w", "%rd_init", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_off", "%rd_out_row_off", "%rd_out_row", "%rd_init_row", "%rd_ag_row", "%rd_src_row", "%rd_coff", "%rd_out_coff", "%rd_tmp", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
-        PtxRegDecl::named(PtxType::B16, &["%h0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_kd", "%p_lane0", "%p_w0", "%p_inw", "%p_t0", "%p_neg", "%p_hi", "%p_inv"]),
     ];
+    if hoisted_sum {
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_vchk", "%r_vtmp", "%r_vcols"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_gv0", "%b_gv1", "%b_gv2", "%b_gv3"]));
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ga", sum_vlen));
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_gv", sum_vlen));
+        reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_src", routes));
+        reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_inv", routes));
+        if spec.has_weights {
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rw", routes));
+        }
+    }
     if fused_dot {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", routes));
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_src", routes));

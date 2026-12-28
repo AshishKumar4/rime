@@ -4125,7 +4125,7 @@ pub fn plan_grouped_gmm_called(
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
-        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        hooks,
         None,
         admit_plan,
     )?;
@@ -4171,7 +4171,7 @@ pub fn plan_grouped_gmm_called(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4184,6 +4184,7 @@ pub fn plan_grouped_gmm_called(
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
+        if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         hook_tag,
@@ -5184,12 +5185,21 @@ pub(crate) fn emit_tgmm_tile_header(
     blk_shift: u32,
 ) {
     body.push("div.u32 %r_g, %r_tile_idx, %r_tiles_per_sg;".into());
-    body.push("rem.u32 %r_rem0, %r_tile_idx, %r_tiles_per_sg;".into());
-    body.push("div.u32 %r_sp, %r_rem0, %r_tiles_per_g;".into());
-    body.push("rem.u32 %r_rem1, %r_rem0, %r_tiles_per_g;".into());
+    if splits <= 1 {
+        body.push("mul.lo.u32 %r_rem1, %r_g, %r_tiles_per_sg;".into());
+        body.push("sub.u32 %r_rem1, %r_tile_idx, %r_rem1;".into());
+        body.push("mov.u32 %r_sp, 0;".into());
+    } else {
+        body.push("mul.lo.u32 %r_rem0, %r_g, %r_tiles_per_sg;".into());
+        body.push("sub.u32 %r_rem0, %r_tile_idx, %r_rem0;".into());
+        body.push("div.u32 %r_sp, %r_rem0, %r_tiles_per_g;".into());
+        body.push("mul.lo.u32 %r_rem1, %r_sp, %r_tiles_per_g;".into());
+        body.push("sub.u32 %r_rem1, %r_rem0, %r_rem1;".into());
+    }
     // Band-1 column-major walk (`nt` outer, `mt` inner).
     body.push("div.u32 %r_nt, %r_rem1, %r_tm;".into());
-    body.push("rem.u32 %r_mt, %r_rem1, %r_tm;".into());
+    body.push("mul.lo.u32 %r_mt, %r_nt, %r_tm;".into());
+    body.push("sub.u32 %r_mt, %r_rem1, %r_mt;".into());
     body.push(format!("mul.lo.u32 %r_nbase, %r_mt, {tile_m};"));
     body.push(format!("mul.lo.u32 %r_kbase, %r_nt, {tile_n};"));
     body.push("mul.wide.u32 %rd_ep_off, %r_g, 4;".into());
@@ -6438,7 +6448,7 @@ fn plan_grouped_tgmm_internal(
         &facts,
         (false, 1),
         hooks.reads(),
-        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        hooks,
         None,
         admit_plan,
     )?;
@@ -6964,18 +6974,29 @@ fn plan_tgmm_pair<'a>(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'a>,
 ) -> Result<Option<(SplitPair<PlannedGemmKernel>, GroupedGemmSpec, Hooks<'a>)>, EmitError<GemmPlanError>> {
-    let Some(epilogue_prog) = hooks.epilogue else {
-        return Ok(None);
-    };
-    if spec.req.requested_splits == 1 {
+    check_gemm_grouped_caps(spec.req)?;
+    let splits_itself = spec.req.output_dtype == GemmOutputDType::F32
+        && !spec.req.accumulate
+        && !spec.epilogue_scales.any()
+        && hooks.epilogue.is_none();
+    if splits_itself
+        || spec.req.requested_splits == 1
+        || spec.req.scale_mode.is_per_step()
+    {
         return Ok(None);
     }
     let packed = [hooks.a, hooks.b]
         .into_iter()
         .flatten()
         .any(|read| matches!(read.stored, Stored::Packed(_)));
-    if packed || epilogue_prog.outputs().len() > 1 || epilogue_prog.sums_rows() {
-        return Err(GemmPlanError::ProgramUnfit.into());
+    let bad_ep = hooks
+        .epilogue
+        .is_some_and(|p| p.outputs().len() > 1 || p.sums_rows());
+    if packed || bad_ep {
+        if hooks.epilogue.is_some() {
+            return Err(GemmPlanError::ProgramUnfit.into());
+        }
+        return Ok(None);
     }
     hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     let is_block_scaled_in = matches!(
@@ -6999,13 +7020,37 @@ fn plan_tgmm_pair<'a>(
         ..spec
     };
     let sums_hooks = Hooks { epilogue: None, ..hooks };
-    let sums = plan_grouped_tgmm_internal(sums_spec, facts, sums_hooks, true)?;
+    let sums = match plan_grouped_tgmm_internal(sums_spec, facts, sums_hooks, true) {
+        Err(EmitError::Plan(_)) if hooks.epilogue.is_none() && spec.req.requested_splits == 0 => {
+            return Ok(None);
+        }
+        other => other?,
+    };
     let Some(sums_plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         if spec.req.requested_splits > 1 {
             return Err(GemmPlanError::TileUnsupportedOnFamily.into());
         }
         return Ok(None);
     };
+    if hooks.epilogue.is_none() && spec.req.requested_splits == 0 {
+        // For unhooked non-FP32 TGMM, only take the 2-launch split pair when CM02 confirms it beats
+        // the single-launch whole kernel (matching `persistent.rs::plan_pair`).
+        if let Ok(whole) = plan_grouped_tgmm_internal(spec, facts, hooks, false)
+            && let Some(whole_plan) = whole.launch_plan
+        {
+            let single = crate::codegen::cost::gemm_product_seconds(
+                &spec.req, &whole_plan, &facts, false, hooks, false,
+            )?;
+            let split = crate::codegen::cost::gemm_product_seconds(
+                &spec.req, &sums_plan, &facts, false, hooks, true,
+            )?;
+            if let (Some(single_s), Some(split_s)) = (single, split)
+                && split_s >= single_s
+            {
+                return Ok(None);
+            }
+        }
+    }
     let req = spec.req;
     let threads = finish_threads(req.k, facts);
     let isa_plan = legalize_gemm_aux_request(
@@ -7191,9 +7236,10 @@ fn plan_tgmm_pair<'a>(
 
     let sc_tag = if scales.any() { format!("_sc{:x}", scales.to_mask()) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_finish_{}_sp{}{}{}{}{}_{}",
+        "rime_tgmm_finish_{}_sp{}_t{}{}{}{}{}_{}",
         req.output_dtype.tag(),
         sums_plan.splits,
+        threads,
         sc_tag,
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_accurate" } else { "" },

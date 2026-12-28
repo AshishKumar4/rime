@@ -191,10 +191,63 @@ pub fn register(program: &Program, value: Value) -> String {
     self::value(program, value)
 }
 
+/// Contiguous column-aligned `Node::Side` or `Node::Entry` (`Axis::Parts`) operands of `program`
+/// eligible for 128-bit `v4` vector loads over a run of `length` columns, returned as
+/// `(side_index, entry_index, base_slot)`.
+pub fn col_vector_entries(program: &Program, length: u32) -> Vec<(u8, u16, u32)> {
+    let mut out = Vec::new();
+    let mut f32_slot = 0u32;
+    let mut pair_slot = 0u32;
+    for (idx, laid) in program.sides().iter().enumerate() {
+        let side = idx as u8;
+        if matches!(laid.index.row, Axis::Slots(_) | Axis::Parts(_))
+            || !matches!(laid.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
+            || !(length * laid.dtype.bytes()).is_multiple_of(16)
+        {
+            continue;
+        }
+        let entries: Vec<u16> = if laid.index.col == Axis::Block(1) {
+            if program.nodes().iter().any(|n| matches!(*n, Node::Side(s) if s == side)) {
+                vec![0]
+            } else {
+                Vec::new()
+            }
+        } else if matches!(laid.index.col, Axis::Parts(_)) {
+            let mut found = Vec::new();
+            for n in program.nodes() {
+                if let Node::Entry(s, at) = *n
+                    && s == side
+                    && !found.contains(&at)
+                {
+                    found.push(at);
+                }
+            }
+            found
+        } else {
+            Vec::new()
+        };
+        for entry in entries {
+            let base = match laid.dtype {
+                Dtype::Bf16 | Dtype::F16 => {
+                    let b = pair_slot;
+                    pair_slot += length / 2;
+                    b
+                }
+                Dtype::F32 => {
+                    let b = f32_slot;
+                    f32_slot += length;
+                    b
+                }
+                _ => unreachable!(),
+            };
+            out.push((side, entry, base));
+        }
+    }
+    out
+}
+
 /// Contiguous column-aligned `Node::Side` operands of `program` eligible for 128-bit `v4` vector loads
 /// over a run of `length` columns, returned as `(side_index, base_slot)`.
-/// Each side keeps exactly one 16-byte instruction's result live,
-/// reusing the same four registers when its next columns are needed.
 pub fn col_vector_sides(program: &Program, length: u32) -> Vec<(u8, u32)> {
     let mut out = Vec::new();
     let mut f32_slot = 0u32;
@@ -244,18 +297,33 @@ pub fn emit_load_col_side_vec(
     base_slot: u32,
     tag: &str,
 ) {
+    emit_load_col_entry_vec(body, program, site, (side, 0), length, base_slot, tag);
+}
+
+/// Loads `length` consecutive column elements of `(side, entry)` (`Node::Side` or `Node::Entry`)
+/// starting at `(site.row, site.col)` into `%hkv{base..}` / `%hkvp{base..}` via 128-bit `v4` loads.
+pub fn emit_load_col_entry_vec(
+    body: &mut Vec<String>,
+    program: &Program,
+    site: &Site<'_>,
+    (side, entry): (u8, u16),
+    length: u32,
+    base_slot: u32,
+    tag: &str,
+) {
     let laid = program.sides()[usize::from(side)];
+    let lbl = format!("{tag}_{side}_{entry}");
     // Fast-path eligibility: `col < cols && (cols - col) >= length && (addr & 15) == 0`.
     body.push(format!("setp.lt.u32 {SCRATCH_PREDICATE}1, {}, {};", site.col, site.cols));
     body.push(format!("sub.u32 {INDEX}4, {}, {};", site.cols, site.col));
     body.push(format!("setp.ge.u32 {SCRATCH_PREDICATE}2, {INDEX}4, {length};"));
     body.push(format!("and.pred {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}2;"));
-    emit_side_addr(body, program, site, (side, 0));
+    emit_side_addr(body, program, site, (side, entry));
     body.push(format!("cvt.u32.u64 {INDEX}4, {ADDRESS}0;"));
     body.push(format!("and.b32 {INDEX}4, {INDEX}4, 15;"));
     body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}2, {INDEX}4, 0;"));
     body.push(format!("and.pred {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}1, {SCRATCH_PREDICATE}2;"));
-    body.push(format!("@!{SCRATCH_PREDICATE}1 bra L_HKV_SC_{tag}_{side};"));
+    body.push(format!("@!{SCRATCH_PREDICATE}1 bra L_HKV_SC_{lbl};"));
     match laid.dtype {
         Dtype::F32 => {
             for v in 0..length / 4 {
@@ -281,8 +349,8 @@ pub fn emit_load_col_side_vec(
         }
         _ => unreachable!(),
     }
-    body.push(format!("bra L_HKV_END_{tag}_{side};"));
-    body.push(format!("L_HKV_SC_{tag}_{side}:"));
+    body.push(format!("bra L_HKV_END_{lbl};"));
+    body.push(format!("L_HKV_SC_{lbl}:"));
     body.push(format!("sub.u32 {INDEX}5, {}, 1;", site.cols));
     let scalar_site = Site { col: &format!("{INDEX}4"), ..*site };
     let emit_clamped_col = |body: &mut Vec<String>, e: u32| {
@@ -299,23 +367,23 @@ pub fn emit_load_col_side_vec(
         Dtype::F32 => {
             for e in 0..length {
                 emit_clamped_col(body, e);
-                emit_side(body, program, &scalar_site, (side, 0), &format!("{VECTOR_SIDE}{}", base_slot + e));
+                emit_side(body, program, &scalar_site, (side, entry), &format!("{VECTOR_SIDE}{}", base_slot + e));
             }
         }
         Dtype::Bf16 | Dtype::F16 => {
             for p in 0..length / 2 {
                 emit_clamped_col(body, p * 2);
-                emit_side_addr(body, program, &scalar_site, (side, 0));
+                emit_side_addr(body, program, &scalar_site, (side, entry));
                 body.push(format!("ld.global.b16 {HALF}0, [{ADDRESS}0];"));
                 emit_clamped_col(body, p * 2 + 1);
-                emit_side_addr(body, program, &scalar_site, (side, 0));
+                emit_side_addr(body, program, &scalar_site, (side, entry));
                 body.push(format!("ld.global.b16 {HALF}1, [{ADDRESS}0];"));
                 body.push(format!("mov.b32 {VECTOR_PAIR}{}, {{{HALF}0, {HALF}1}};", base_slot + p));
             }
         }
         _ => unreachable!(),
     }
-    body.push(format!("L_HKV_END_{tag}_{side}:"));
+    body.push(format!("L_HKV_END_{lbl}:"));
 }
 
 /// [`emit`] of the nodes `wanted` names alone, each into its own register, every output's register returned:
@@ -339,6 +407,22 @@ pub fn emit_where_preloaded(
     preloaded: &[(u8, u32)],
     elem_idx: u32,
 ) -> Result<Vec<String>, SiteError> {
+    let entries: Vec<(u8, u16, u32)> = preloaded.iter().map(|&(s, b)| (s, 0, b)).collect();
+    emit_where_preloaded_entries(body, program, site, wanted, &entries, elem_idx, true)
+}
+
+/// [`emit_where`] reading any `(side, entry)` (`Node::Side` or `Node::Entry`) in `preloaded`
+/// from `%hkv{base..}` / `%hkvp{base..}`. When `wrap_piece` is true (16B piece rolling window),
+/// wraps slot offsets modulo 4; when false (full `vlen` batch loaded upfront), indexes linearly.
+pub fn emit_where_preloaded_entries(
+    body: &mut Vec<String>,
+    program: &Program,
+    site: &Site<'_>,
+    wanted: impl Fn(usize) -> bool,
+    preloaded: &[(u8, u16, u32)],
+    elem_idx: u32,
+    wrap_piece: bool,
+) -> Result<Vec<String>, SiteError> {
     if site.lanes.len() < usize::from(program.lanes()) {
         return Err(SiteError::Lanes);
     }
@@ -348,6 +432,30 @@ pub fn emit_where_preloaded(
     if program.reads_group() && site.group.is_none() {
         return Err(SiteError::Group);
     }
+    let emit_preloaded = |body: &mut Vec<String>, side: u8, base: u32, dst: &str| {
+        match program.sides()[usize::from(side)].dtype {
+            Dtype::F32 => {
+                let off = if wrap_piece { elem_idx % 4 } else { elem_idx };
+                body.push(format!("mov.f32 {dst}, {VECTOR_SIDE}{};", base + off));
+            }
+            Dtype::Bf16 => {
+                let word = base + if wrap_piece { elem_idx / 2 % 4 } else { elem_idx / 2 };
+                if elem_idx.is_multiple_of(2) {
+                    body.push(format!("shl.b32 {INDEX}3, {VECTOR_PAIR}{word}, 16;"));
+                } else {
+                    body.push(format!("and.b32 {INDEX}3, {VECTOR_PAIR}{word}, 0xffff0000;"));
+                }
+                body.push(format!("mov.b32 {dst}, {INDEX}3;"));
+            }
+            Dtype::F16 => {
+                let word = base + if wrap_piece { elem_idx / 2 % 4 } else { elem_idx / 2 };
+                body.push(format!("mov.b32 {{{HALF}0, {HALF}1}}, {VECTOR_PAIR}{word};"));
+                let h = if elem_idx.is_multiple_of(2) { format!("{HALF}0") } else { format!("{HALF}1") };
+                body.push(format!("cvt.f32.f16 {dst}, {h};"));
+            }
+            _ => unreachable!(),
+        }
+    };
     for (at, node) in program.nodes().iter().enumerate() {
         if !wanted(at) {
             continue;
@@ -363,31 +471,19 @@ pub fn emit_where_preloaded(
                 });
             }
             Node::Side(side) => {
-                if let Some(&(_, base)) = preloaded.iter().find(|&&(s, _)| s == side) {
-                    match program.sides()[usize::from(side)].dtype {
-                        Dtype::F32 => body.push(format!("mov.f32 {dst}, {VECTOR_SIDE}{};", base + elem_idx % 4)),
-                        Dtype::Bf16 => {
-                            let word = base + elem_idx / 2 % 4;
-                            if elem_idx.is_multiple_of(2) {
-                                body.push(format!("shl.b32 {INDEX}3, {VECTOR_PAIR}{word}, 16;"));
-                            } else {
-                                body.push(format!("and.b32 {INDEX}3, {VECTOR_PAIR}{word}, 0xffff0000;"));
-                            }
-                            body.push(format!("mov.b32 {dst}, {INDEX}3;"));
-                        }
-                        Dtype::F16 => {
-                            let word = base + elem_idx / 2 % 4;
-                            body.push(format!("mov.b32 {{{HALF}0, {HALF}1}}, {VECTOR_PAIR}{word};"));
-                            let h = if elem_idx.is_multiple_of(2) { format!("{HALF}0") } else { format!("{HALF}1") };
-                            body.push(format!("cvt.f32.f16 {dst}, {h};"));
-                        }
-                        _ => unreachable!(),
-                    }
+                if let Some(&(_, _, base)) = preloaded.iter().find(|&&(s, e, _)| s == side && e == 0) {
+                    emit_preloaded(body, side, base, &dst);
                 } else {
                     emit_side(body, program, site, (side, 0), &dst);
                 }
             }
-            Node::Entry(side, at) => emit_side(body, program, site, (side, at), &dst),
+            Node::Entry(side, at) => {
+                if let Some(&(_, _, base)) = preloaded.iter().find(|&&(s, e, _)| s == side && e == at) {
+                    emit_preloaded(body, side, base, &dst);
+                } else {
+                    emit_side(body, program, site, (side, at), &dst);
+                }
+            }
             Node::Coordinate(coordinate) => {
                 let source = match coordinate {
                     Coordinate::Row => site.row,

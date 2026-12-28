@@ -174,6 +174,12 @@ impl TileGrid {
         Some(Self { rows, cols, row_dims })
     }
 
+    /// True if `shape` has the exact same total row-major element count `rows * cols` (e.g.
+    /// `[32768, 8192]` reshaped to `[1, 32768, 4, 2048]` for 4-stream mHC residual add).
+    pub fn matches_total_elements(&self, shape: &Shape) -> bool {
+        shape.num_elements() == self.rows.checked_mul(self.cols)
+    }
+
     /// True if `shape` has the exact same row-major `[rows, cols]` element grid under any
     /// leading row-axis factorization (e.g. `[2048, 2560]` or `[1, 2048, 2560]` or `[B, S, D]`).
     pub fn matches_element_grid(&self, shape: &Shape) -> bool {
@@ -511,7 +517,7 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
     if dims.is_empty() || dims.iter().all(|&d| d == 1) {
         return Some((Index::SCALAR, vec![1]));
     }
-    if grid.matches_element_grid(shape) {
+    if grid.matches_element_grid(shape) || grid.matches_total_elements(shape) {
         return Some((Index::ELEMENT, vec![grid.rows, grid.cols]));
     }
     // Check `[..., H]` where leading axes multiply to `rows` and `cols % H == 0` -> column-blocked
@@ -975,10 +981,10 @@ pub fn compile_hook_subgraph(
         }
         let res = node.results[0];
         let res_shape = graph.value_shape(res);
-        // Allow element-grid reshapes/broadcasts inside the region to pass through unchanged.
+        // Allow element-grid and row-major total-element reshapes/broadcasts inside the region.
         match &node.op {
             Op::Reshape => {
-                if !grid.matches_element_grid(res_shape) {
+                if !grid.matches_element_grid(res_shape) && !grid.matches_total_elements(res_shape) {
                     return None;
                 }
                 let a = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
@@ -999,7 +1005,7 @@ pub fn compile_hook_subgraph(
             _ => {}
         }
 
-        if !grid.matches_element_grid(res_shape) {
+        if !grid.matches_element_grid(res_shape) && !grid.matches_total_elements(res_shape) {
             return None;
         }
 

@@ -47,22 +47,40 @@ pub(super) fn emit_inverse_norm(body: &mut Vec<String>, total: &str, eps_bits: u
     }
 }
 
-/// Loads `dsts.len()` (1, 2, 4 or 8) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
-/// zero where it does not, in one transfer (or two 16-byte transfers for 8 fp32 elements).
-pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
-    for dst in dsts {
-        body.push(format!("mov.f32 {dst}, 0f00000000;"));
-    }
+/// Issues raw global transfer(s) of `dsts.len()` (1, 2, 4 or 8) adjacent `dtype` elements at `%rd_ptr`
+/// without widening: directly into `dsts` for F32, or into `raw[0..vec/2]` for 16-bit types so callers
+/// can overlap HBM latency with independent ALU before calling `emit_lanes_unpack_raw`.
+pub(super) fn emit_lanes_fetch_raw(
+    body: &mut Vec<String>,
+    raw: &[&str],
+    dsts: &[String],
+    dtype: ReductionIoDType,
+    pred: &str,
+) {
     match (dtype, dsts.len()) {
-        (ReductionIoDType::F32, 1) => body.push(format!("@{pred} ld.global.f32 {}, [%rd_ptr];", dsts[0])),
+        (ReductionIoDType::F32, 1) => {
+            body.push(format!("mov.f32 {}, 0f00000000;", dsts[0]));
+            body.push(format!("@{pred} ld.global.f32 {}, [%rd_ptr];", dsts[0]));
+        }
         (ReductionIoDType::F32, 2) => {
+            for dst in dsts {
+                body.push(format!("mov.f32 {dst}, 0f00000000;"));
+            }
             body.push(format!("@{pred} ld.global.v2.f32 {{{}, {}}}, [%rd_ptr];", dsts[0], dsts[1]));
         }
-        (ReductionIoDType::F32, 4) => body.push(format!(
-            "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr];",
-            dsts[0], dsts[1], dsts[2], dsts[3]
-        )),
+        (ReductionIoDType::F32, 4) => {
+            for dst in dsts {
+                body.push(format!("mov.f32 {dst}, 0f00000000;"));
+            }
+            body.push(format!(
+                "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr];",
+                dsts[0], dsts[1], dsts[2], dsts[3]
+            ));
+        }
         (ReductionIoDType::F32, _) => {
+            for dst in dsts {
+                body.push(format!("mov.f32 {dst}, 0f00000000;"));
+            }
             body.push(format!(
                 "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr];",
                 dsts[0], dsts[1], dsts[2], dsts[3]
@@ -73,32 +91,58 @@ pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: Re
             ));
         }
         (_, 1) => {
-            body.push("mov.b32 %b_v0, 0;".into());
+            body.push(format!("mov.b32 {}, 0;", raw[0]));
             body.push(format!("@{pred} ld.global.b16 %h0, [%rd_ptr];"));
-            body.push(format!("@{pred} mov.b32 %b_v0, {{%h0, %h0}};"));
-            emit_widened(body, "%b_v0", &dsts[0], None, dtype);
+            body.push(format!("@{pred} mov.b32 {}, {{%h0, %h0}};", raw[0]));
         }
         (_, 2) => {
-            body.push("mov.b32 %b_v0, 0;".into());
-            body.push(format!("@{pred} ld.global.b32 %b_v0, [%rd_ptr];"));
-            emit_widened(body, "%b_v0", &dsts[0], Some(&dsts[1]), dtype);
+            body.push(format!("mov.b32 {}, 0;", raw[0]));
+            body.push(format!("@{pred} ld.global.b32 {}, [%rd_ptr];", raw[0]));
         }
         (_, 4) => {
-            body.push("mov.b32 %b_v0, 0;".into());
-            body.push("mov.b32 %b_v1, 0;".into());
-            body.push(format!("@{pred} ld.global.v2.b32 {{%b_v0, %b_v1}}, [%rd_ptr];"));
-            emit_widened(body, "%b_v0", &dsts[0], Some(&dsts[1]), dtype);
-            emit_widened(body, "%b_v1", &dsts[2], Some(&dsts[3]), dtype);
+            body.push(format!("mov.b32 {}, 0; mov.b32 {}, 0;", raw[0], raw[1]));
+            body.push(format!("@{pred} ld.global.v2.b32 {{{}, {}}}, [%rd_ptr];", raw[0], raw[1]));
         }
         _ => {
-            body.push("mov.b32 %b_v0, 0; mov.b32 %b_v1, 0; mov.b32 %b_v2, 0; mov.b32 %b_v3, 0;".into());
-            body.push(format!("@{pred} ld.global.v4.b32 {{%b_v0, %b_v1, %b_v2, %b_v3}}, [%rd_ptr];"));
-            emit_widened(body, "%b_v0", &dsts[0], Some(&dsts[1]), dtype);
-            emit_widened(body, "%b_v1", &dsts[2], Some(&dsts[3]), dtype);
-            emit_widened(body, "%b_v2", &dsts[4], Some(&dsts[5]), dtype);
-            emit_widened(body, "%b_v3", &dsts[6], Some(&dsts[7]), dtype);
+            body.push(format!(
+                "mov.b32 {}, 0; mov.b32 {}, 0; mov.b32 {}, 0; mov.b32 {}, 0;",
+                raw[0], raw[1], raw[2], raw[3]
+            ));
+            body.push(format!(
+                "@{pred} ld.global.v4.b32 {{{}, {}, {}, {}}}, [%rd_ptr];",
+                raw[0], raw[1], raw[2], raw[3]
+            ));
         }
     }
+}
+
+/// Unpacks raw registers populated by `emit_lanes_fetch_raw` into fp32 `dsts` (no-op for F32).
+pub(super) fn emit_lanes_unpack_raw(body: &mut Vec<String>, raw: &[&str], dsts: &[String], dtype: ReductionIoDType) {
+    if dtype == ReductionIoDType::F32 {
+        return;
+    }
+    match dsts.len() {
+        1 => emit_widened(body, raw[0], &dsts[0], None, dtype),
+        2 => emit_widened(body, raw[0], &dsts[0], Some(&dsts[1]), dtype),
+        4 => {
+            emit_widened(body, raw[0], &dsts[0], Some(&dsts[1]), dtype);
+            emit_widened(body, raw[1], &dsts[2], Some(&dsts[3]), dtype);
+        }
+        _ => {
+            emit_widened(body, raw[0], &dsts[0], Some(&dsts[1]), dtype);
+            emit_widened(body, raw[1], &dsts[2], Some(&dsts[3]), dtype);
+            emit_widened(body, raw[2], &dsts[4], Some(&dsts[5]), dtype);
+            emit_widened(body, raw[3], &dsts[6], Some(&dsts[7]), dtype);
+        }
+    }
+}
+
+/// Loads `dsts.len()` (1, 2, 4 or 8) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
+/// zero where it does not, in one transfer (or two 16-byte transfers for 8 fp32 elements).
+pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
+    const RAW: [&str; 4] = ["%b_v0", "%b_v1", "%b_v2", "%b_v3"];
+    emit_lanes_fetch_raw(body, &RAW, dsts, dtype, pred);
+    emit_lanes_unpack_raw(body, &RAW, dsts, dtype);
 }
 
 /// The fp32 values of a word of two 16-bit `dtype` elements, the low into `low` and the high into `high`

@@ -1162,13 +1162,23 @@ pub(super) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSp
             }
         }
         AttentionLayout::Bshd => {
-            body.extend([
-                "mov.u32 %r_batch, %ctaid.y;".into(),
-                "mov.u32 %r_q_head, %ctaid.z;".into(),
-                format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
-            ]);
-            emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
-            body.push(format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"));
+            if spec.packed_heads > 1 {
+                body.extend([
+                    "mov.u32 %r_batch, %ctaid.y;".into(),
+                    "mov.u32 %r_kv_head, %ctaid.z;".into(),
+                    format!("mul.lo.u32 %r_q_head, %r_kv_head, {};", spec.gqa_ratio),
+                    format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
+                    format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
+                ]);
+            } else {
+                body.extend([
+                    "mov.u32 %r_batch, %ctaid.y;".into(),
+                    "mov.u32 %r_q_head, %ctaid.z;".into(),
+                    format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
+                ]);
+                emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
+                body.push(format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"));
+            }
         }
     }
 }
@@ -2304,9 +2314,10 @@ pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodege
 /// Adds a whole KV tile of `Bias::Band` (`block_kv` columns from `kv0` on, `block_kv` a multiple of 4)
 /// times `log2(e)` into `%f_s0..%f_s{block_kv-1}` for row slot `slot`:
 /// - skips the entire tile when out of band or out of `seq_q` (exact mod-2^32 interval test);
-/// - issues `block_kv / 4` vectorized 16-byte `ld.global.v4.f32` loads when the entire tile lies inside
-///   `[0, width)` at a 16-byte-aligned row address (the common case for aligned `band_origins`);
-/// - falls back to exact column-wise `emit_bias` on boundary or unaligned tiles.
+/// - vectorizes ALL four 4-byte pointer alignments (`%rd_sf_ptr & 15 ∈ {0, 4, 8, 12}`) on interior
+///   tiles (`%r_bias_c <= width - block_kv`) using aligned `ld.global.v4.f32` / `v2.f32` loads
+///   with zero out-of-bounds reads (4× fewer global transactions when decode `origins` step by 1);
+/// - falls back to exact column-wise `emit_bias` only on band-boundary partial tiles.
 pub(super) fn emit_band_bias_tile(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -2335,27 +2346,94 @@ pub(super) fn emit_band_bias_tile(
         }
     }
     if let Some(max_c0) = width.checked_sub(block_kv) {
+        let emit_v4_run = |body: &mut Vec<String>, start_col: u32, end_col: u32| {
+            let mut c = start_col;
+            while c + 4 <= end_col {
+                let off = c * 4;
+                if off == 0 {
+                    body.push("ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into());
+                } else {
+                    body.push(format!("ld.global.v4.f32 {{%f_bv0, %f_bv1, %f_bv2, %f_bv3}}, [%rd_sf_ptr + {off}];"));
+                }
+                for k in 0..4 {
+                    body.push(format!("fma.rn.f32 %f_s{}, %f_bv{k}, {LOG2E}, %f_s{};", c + k, c + k));
+                }
+                c += 4;
+            }
+        };
+        let emit_v2_at = |body: &mut Vec<String>, col: u32| {
+            let off = col * 4;
+            if off == 0 {
+                body.push("ld.global.v2.f32 {%f_bv0, %f_bv1}, [%rd_sf_ptr];".into());
+            } else {
+                body.push(format!("ld.global.v2.f32 {{%f_bv0, %f_bv1}}, [%rd_sf_ptr + {off}];"));
+            }
+            body.push(format!("fma.rn.f32 %f_s{col}, %f_bv0, {LOG2E}, %f_s{col};"));
+            body.push(format!("fma.rn.f32 %f_s{}, %f_bv1, {LOG2E}, %f_s{};", col + 1, col + 1));
+        };
+        let emit_f32_at = |body: &mut Vec<String>, col: u32| {
+            let off = col * 4;
+            if off == 0 {
+                body.push("ld.global.f32 %f_bv0, [%rd_sf_ptr];".into());
+            } else {
+                body.push(format!("ld.global.f32 %f_bv0, [%rd_sf_ptr + {off}];"));
+            }
+            body.push(format!("fma.rn.f32 %f_s{col}, %f_bv0, {LOG2E}, %f_s{col};"));
+        };
         body.extend([
             format!("setp.le.u32 %p_bias, %r_bias_c, {max_c0};"),
+            format!("@!%p_bias bra L_BAND_SCALAR_{slot};"),
             "mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(),
             format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
             "cvt.u32.u64 %r_b_al, %rd_sf_ptr;".into(),
             "and.b32 %r_b_al, %r_b_al, 15;".into(),
             "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
-            "and.pred %p_b_v4, %p_b_v4, %p_bias;".into(),
+            format!("@!%p_b_v4 bra L_BAND_AL8_{slot};"),
+        ]);
+        // Alignment 0: 16B-aligned across the entire tile.
+        emit_v4_run(body, 0, block_kv);
+        body.push(format!("bra L_BAND_DONE_{slot};"));
+
+        // Alignment 8: 8B lead + 16B-aligned interior v4s + 8B tail.
+        body.extend([
+            format!("L_BAND_AL8_{slot}:"),
+            "setp.eq.u32 %p_b_v4, %r_b_al, 8;".into(),
+            format!("@!%p_b_v4 bra L_BAND_AL12_{slot};"),
+        ]);
+        if block_kv >= 4 {
+            emit_v2_at(body, 0);
+            emit_v4_run(body, 2, block_kv - 2);
+            emit_v2_at(body, block_kv - 2);
+        } else {
+            emit_v2_at(body, 0);
+        }
+        body.push(format!("bra L_BAND_DONE_{slot};"));
+
+        // Alignment 12: 4B lead + 16B-aligned interior v4s + 8B + 4B tail.
+        body.extend([
+            format!("L_BAND_AL12_{slot}:"),
+            "setp.eq.u32 %p_b_v4, %r_b_al, 12;".into(),
+            format!("@!%p_b_v4 bra L_BAND_AL4_{slot};"),
+        ]);
+        emit_f32_at(body, 0);
+        if block_kv >= 4 {
+            emit_v4_run(body, 1, block_kv - 3);
+            emit_v2_at(body, block_kv - 3);
+            emit_f32_at(body, block_kv - 1);
+        }
+        body.push(format!("bra L_BAND_DONE_{slot};"));
+
+        // Alignment 4: 4B + 8B lead + 16B-aligned interior v4s + 4B tail.
+        body.extend([
+            format!("L_BAND_AL4_{slot}:"),
+            "setp.eq.u32 %p_b_v4, %r_b_al, 4;".into(),
             format!("@!%p_b_v4 bra L_BAND_SCALAR_{slot};"),
         ]);
-        for q in 0..(block_kv / 4) {
-            let off = q * 16;
-            let c0 = q * 4;
-            if off == 0 {
-                body.push("ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into());
-            } else {
-                body.push(format!("ld.global.v4.f32 {{%f_bv0, %f_bv1, %f_bv2, %f_bv3}}, [%rd_sf_ptr + {off}];"));
-            }
-            for k in 0..4 {
-                body.push(format!("fma.rn.f32 %f_s{}, %f_bv{k}, {LOG2E}, %f_s{};", c0 + k, c0 + k));
-            }
+        emit_f32_at(body, 0);
+        if block_kv >= 4 {
+            emit_v2_at(body, 1);
+            emit_v4_run(body, 3, block_kv - 1);
+            emit_f32_at(body, block_kv - 1);
         }
         body.extend([
             format!("bra L_BAND_DONE_{slot};"),
@@ -2841,7 +2919,7 @@ pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSp
         "@%p_sf mov.u32 %r_sf_lo, 0;".into(),
         "@%p_sf mov.u32 %r_sf_hi, 0;".into(),
     ]);
-    emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.block_q);
+    emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.tile_tokens());
     body.extend([
         "max.u32 %r_q, %r_q, %r_sf_lo;".into(),
         "min.u32 %r_q_end, %r_q_end, %r_sf_hi;".into(),

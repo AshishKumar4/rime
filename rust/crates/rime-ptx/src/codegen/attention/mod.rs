@@ -417,10 +417,14 @@ impl AttentionCodegenSpec {
         }
     }
 
-    /// Query heads walked sequentially by each CTA on a query-walking backward (`gqa_ratio / bwd_gqa_splits()`).
+    /// Query heads walked sequentially by each CTA on a query-walking backward (`1` when packed across the full GQA group).
     pub(super) const fn bwd_gqa_group(&self) -> u32 {
-        let splits = self.bwd_gqa_splits();
-        if splits > 1 { self.gqa_ratio / splits } else { self.gqa_ratio }
+        if self.packed_heads > 1 {
+            self.gqa_ratio / self.packed_heads
+        } else {
+            let splits = self.bwd_gqa_splits();
+            if splits > 1 { self.gqa_ratio / splits } else { self.gqa_ratio }
+        }
     }
 
     /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
@@ -482,7 +486,6 @@ impl AttentionCodegenSpec {
             stages: self.stages,
             cta_div,
             threads_per_block,
-            packed_heads: self.packed_heads.max(1),
             multi_tile,
             shares: self.values_share_keys_for(family, cta_div),
             gathers: self.gathers_keys(),
@@ -1055,6 +1058,22 @@ pub fn plan_attention_with_facts(
     // and splits belong to a forward, whose partials take no fill's tail.
     let packed = spec.packed_heads.max(1);
     let gqa_packs = spec.gqa_ratio.is_multiple_of(packed) && spec.block_q >= packed;
+    let bwd_packed_ok = !forward
+        && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && packed == spec.gqa_ratio
+        && spec.block_q.is_multiple_of(packed)
+        && bwd::two_passes(&surface)
+        && !surface.delta
+        && !surface.dq_only
+        && !surface.bias_grads
+        && surface.bias.is_none()
+        && surface.rope_pullback.is_none()
+        && !surface.deterministic
+        && surface.dropout.is_none()
+        && !surface.fill
+        && !surface.split_grads
+        && surface.gqa_splits <= 1
+        && !spec.varying_key_ids();
     if surface.spans.is_some_and(|spans| spans.runs == 0)
         || !surface::valid_key_id_heads(surface.spans, surface.key_id_heads, surface.heads)
         || surface.output_only && (forward || surface.delta || surface.fill)
@@ -1063,7 +1082,7 @@ pub fn plan_attention_with_facts(
             && (!gqa_packs
                 || surface.layout != AttentionLayout::Bshd
                 || spec.uses_cta_group_2
-                || !forward)
+                || (!forward && !bwd_packed_ok))
         || surface.cache.is_some() && (!forward || spec.uses_cta_group_2 || spec.cluster_ctas > 1)
         || surface.batch_on_x && (!forward || surface.cache.is_none())
         || surface.persistent_batch_ctas > 0
@@ -1816,11 +1835,12 @@ fn build_attention_formal_abi(
         }
     };
     let map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| map_of(spec.dtype, param, rows, inner, swizzle);
-    let packed_map = |param: u8, inner: u32, swizzle: SwizzleMode| {
-        let head_rows = derive_expected_head_tma_spec(param, spec.tile_tokens(), inner, spec.dtype, swizzle)?;
+    let packed_map_of = |dtype: MmaDType, param: u8, inner: u32, swizzle: SwizzleMode| {
+        let head_rows = derive_expected_head_tma_spec(param, spec.tile_tokens(), inner, dtype, swizzle)?;
         let [inner, _, rows, ..] = head_rows.box_dim;
         Ok::<_, String>(crate::codegen::abi::FormalTmaExpectation { box_dim: [inner, spec.packed_heads, rows, 1, 1], ..head_rows })
     };
+    let packed_map = |param: u8, inner: u32, swizzle: SwizzleMode| packed_map_of(spec.dtype, param, inner, swizzle);
     let key_map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| match pages {
         Some(Pages { head_major: true, .. }) => {
             let page_rows = derive_expected_tma_spec(param, 3, rows, inner, spec.dtype, swizzle)?;
@@ -1867,7 +1887,11 @@ fn build_attention_formal_abi(
         // The output gradient's box, of its own words (`grad_tile`).
         if !forward {
             let (grad, grad_swz) = grad_tile(spec);
-            tma_expectations.push(map_of(grad, 3, local_q, spec.value_cols(), grad_swz)?);
+            tma_expectations.push(if spec.packed_heads > 1 {
+                packed_map_of(grad, 3, spec.value_cols(), grad_swz)?
+            } else {
+                map_of(grad, 3, local_q, spec.value_cols(), grad_swz)?
+            });
         }
         // `dQ`'s box of fp32 words, a line of its swizzle wide, which the walk adds into (`bwd::dq_tile`).
         if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
@@ -1936,12 +1960,16 @@ fn build_attention_formal_abi(
             [spec.cluster_ctas.max(1), 1, 1],
         )
     } else if spec.walks_keys() {
-        // A walk of the keys: a forward's grid of no split or part, a CTA a tile of one head's queries.
+        // A walk of the keys: a forward's grid of no split or part, a CTA a tile of one head's queries (or a full
+        // packed GQA group's `tile_tokens` queries across `kv_heads`).
+        let packed = spec.packed_heads.max(1);
+        let q_div = if packed > 1 { spec.tile_tokens() } else { spec.block_q };
+        let z_heads = if packed > 1 { spec.kv_heads() } else { heads };
         (
             [
-                GridDimRule::CeilDivArgDim { arg: q, dim: 1, div: spec.block_q, mul: 1 },
+                GridDimRule::CeilDivArgDim { arg: q, dim: 1, div: q_div, mul: 1 },
                 GridDimRule::EqArgDim { arg: q, dim: 0 },
-                GridDimRule::Fixed(if tokens { heads } else { 1 }),
+                GridDimRule::Fixed(if tokens { z_heads } else { 1 }),
             ],
             [1, 1, 1],
         )
@@ -4558,7 +4586,6 @@ pub(crate) struct BlackwellFwdLayoutInput {
     pub stages: u32,
     pub cta_div: u32,
     pub threads_per_block: u32,
-    pub packed_heads: u32,
     pub multi_tile: bool,
     pub shares: bool,
     pub gathers: bool,
@@ -4619,7 +4646,6 @@ pub(crate) fn blackwell_fwd_choice(input: BlackwellFwdLayoutInput) -> Option<Bla
         && !input.gathers
         && input.block_q == 128
         && input.block_kv == 64
-        && input.packed_heads == 1
         && input.sparse_meta_surface;
     if want_split {
         if meta_eligible
@@ -4898,16 +4924,19 @@ fn emit_publish_fwd_sparse_meta(
     kv_reg: &str,
     smem: &BlackwellFwdSmem,
 ) {
+    let q_iters = spec.tile_tokens().div_ceil(32);
     body.extend([
         format!("shl.b32 %r_bt_t, {stage_reg}, 10;"),
         "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
         "shl.b32 %r_bt_v, %r_lane, 3;".into(),
         "add.u32 %r_bt_t, %r_bt_t, %r_bt_v;".into(),
-        format!("st.shared.v2.u32 [%r_bt_t + {}], {{%r_bt_s0_0, %r_bt_s0_1}};", smem.v_bits_off),
-        format!("st.shared.v2.u32 [%r_bt_t + {}], {{%r_bt_s1_0, %r_bt_s1_1}};", smem.v_bits_off + 256),
-        format!("st.shared.v2.u32 [%r_bt_t + {}], {{%r_bt_s2_0, %r_bt_s2_1}};", smem.v_bits_off + 512),
-        format!("st.shared.v2.u32 [%r_bt_t + {}], {{%r_bt_s3_0, %r_bt_s3_1}};", smem.v_bits_off + 768),
     ]);
+    for qi in 0..q_iters {
+        body.push(format!(
+            "st.shared.v2.u32 [%r_bt_t + {}], {{%r_bt_s{qi}_0, %r_bt_s{qi}_1}};",
+            smem.v_bits_off + qi * 256
+        ));
+    }
     if spec.surface.spans.is_some_and(|s| s.ids) {
         body.extend([
             format!("shl.b32 %r_bt_t, {stage_reg}, 8;"),
@@ -6668,7 +6697,19 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.extend([
             "shl.b32 %r_bt_t, %r_sm_stage, 10;".into(),
             "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-            "shl.b32 %r_bt_v, %r_local_q, 3;".into(),
+        ]);
+        if spec.packed_heads > 1 {
+            let p = spec.packed_heads;
+            if p.is_power_of_two() {
+                body.push(format!("shr.u32 %r_bt_v, %r_local_q, {};", p.trailing_zeros()));
+            } else {
+                body.push(format!("div.u32 %r_bt_v, %r_local_q, {p};"));
+            }
+            body.push("shl.b32 %r_bt_v, %r_bt_v, 3;".into());
+        } else {
+            body.push("shl.b32 %r_bt_v, %r_local_q, 3;".into());
+        }
+        body.extend([
             "add.u32 %r_bt_t, %r_bt_t, %r_bt_v;".into(),
             format!("ld.shared.v2.u32 {{%r_vm0, %r_vm1}}, [%r_bt_t + {}];", smem_cfg.v_bits_off),
         ]);

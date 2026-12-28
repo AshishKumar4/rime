@@ -11683,8 +11683,13 @@ mod tests {
             ..mreq
         };
         let prefill_plan = derive_gemm_plan(prefill_req, b300_facts).unwrap();
-        assert_eq!((prefill_plan.tile_m, prefill_plan.tile_n, prefill_plan.tile_k, prefill_plan.stages), (64, 128, 128, 2));
-        assert_eq!(prefill_plan.smem_bytes, 108_544);
+        assert_eq!((prefill_plan.tile_m, prefill_plan.tile_n, prefill_plan.tile_k, prefill_plan.stages), (64, 128, 64, 3));
+        assert_eq!(prefill_plan.smem_bytes, 110_592);
+        assert_eq!(
+            super::plan::weight_only_tcgen05_plan_ep_and_packed(prefill_req, prefill_plan, b300_facts),
+            (32, 4),
+            "64x128x64 s=3 keeps 4 async packed-W stages and expands ep_rows to 32 at 2 CTAs/SM"
+        );
         assert!(prefill_plan.active_ctas >= b300_facts.multiprocessors * 2);
         let pinned_s4 = derive_gemm_plan(
             GemmPlanRequest {
@@ -11697,7 +11702,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!((pinned_s4.tile_m, pinned_s4.tile_n, pinned_s4.tile_k, pinned_s4.stages), (128, 128, 64, 4));
-        assert_eq!(pinned_s4.smem_bytes, 198_656);
+        assert_eq!(pinned_s4.smem_bytes, 217_088);
         assert_eq!(
             super::plan::weight_only_tcgen05_plan_ep_and_packed(
                 GemmPlanRequest {
@@ -11709,8 +11714,8 @@ mod tests {
                 pinned_s4,
                 b300_facts,
             ),
-            (128, 0),
-            "1-CTA pinned 128x128x64 s=4 expands ep_rows to full 128 (single epilogue pass)"
+            (128, 4),
+            "1-CTA pinned 128x128x64 s=4 keeps 4 async packed-W stages and full ep_rows=128"
         );
         // MXFP8 keeps single-pass ep_rows=32 on M=4096,G=128 and picks M64 (reading weights once) on M=8192,G=128;
         // NVFP4 shrinks ep_rows to 16 on M=4096,G=128 only to fit the P=2 async packed-W ring at 2 CTAs/SM.
@@ -11732,11 +11737,88 @@ mod tests {
         assert_eq!((p_mx8k.tile_m, p_mx8k.tile_n, p_mx8k.tile_k, p_mx8k.stages), (64, 128, 128, 2));
         assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(mxfp8_m8k, p_mx8k, b300_facts), (32, 0));
         assert!(p_mx8k.active_ctas >= b300_facts.multiprocessors * 2);
+        // NVFP4 `M=2560,G=128` (`avg=20`) uses `M32×128×128` + P=2 async packed-W ring (`ep_rows=16`, 2 CTAs/SM);
+        // NVFP4 `M=4096,G=128` (`avg=32`, Zipf-skewed DSpark8) upgrades to `M64×128×64` s=3 + P=4 async packed-W
+        // ring (`ep_rows=32`, 2 CTAs/SM, 110.6 KiB) eliminating multi-tile weight re-reads while keeping async prefetch.
+        let nvfp4_m2560 = GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyNvFp4, m: 2_560, ..mxfp8_m4k };
+        let p_nv2560 = derive_gemm_plan(nvfp4_m2560, b300_facts).unwrap();
+        assert_eq!((p_nv2560.tile_m, p_nv2560.tile_n, p_nv2560.tile_k, p_nv2560.stages), (32, 128, 128, 2));
+        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(nvfp4_m2560, p_nv2560, b300_facts), (16, 2));
+        assert!(p_nv2560.active_ctas >= b300_facts.multiprocessors * 2);
         let nvfp4_m4k = GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyNvFp4, ..mxfp8_m4k };
         let p_nv4k = derive_gemm_plan(nvfp4_m4k, b300_facts).unwrap();
-        assert_eq!((p_nv4k.tile_m, p_nv4k.tile_n, p_nv4k.tile_k, p_nv4k.stages), (32, 128, 128, 2));
-        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(nvfp4_m4k, p_nv4k, b300_facts), (16, 2));
+        assert_eq!((p_nv4k.tile_m, p_nv4k.tile_n, p_nv4k.tile_k, p_nv4k.stages), (64, 128, 64, 3));
+        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(nvfp4_m4k, p_nv4k, b300_facts), (32, 4));
         assert!(p_nv4k.active_ctas >= b300_facts.multiprocessors * 2);
+
+        // Behavioral PTX-eval witness for the 1-pass 8-warp K=64 async packed-W ring (`64×128×64`, P=4)
+        // on gated SwiGLU with varied codes & scales across K-steps, columns, and experts.
+        let (k64_g, k64_m, k64_n, k64_k) = (2usize, 68usize, 128usize, 192usize);
+        let k64_off = [0i32, 35, 66];
+        let k64_a: Vec<f32> = (0..k64_m * k64_k)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)))
+            .collect();
+        let k64_w_codes: Vec<u8> = (0..k64_g * k64_n * (k64_k / 2))
+            .map(|i| (((i * 7 + (i / 32) * 3 + 1) % 16) as u8) | ((((i * 11 + (i / 16) * 5 + 3) % 16) as u8) << 4))
+            .collect();
+        let k64_w_scales: Vec<u8> = (0..k64_g * k64_n * (k64_k / 16))
+            .map(|i| [0x38u8, 0x3Cu8, 0x34u8, 0x40u8, 0x30u8, 0x44u8, 0x2Cu8][(i * 3 + (i >> 2) * 3) % 7])
+            .collect();
+        let k64_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::SwigluPacked,
+            scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+            gather_mode: GemmGatherMode::None,
+            m: k64_m as u32,
+            n: k64_n as u32,
+            k: k64_k as u32,
+            groups: k64_g as u32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            ..base_stage4_req()
+        };
+        let (k64_kern, k64_plan, k64_bufs) = run_wo_gmm(
+            TargetSm::Sm103a, facts, k64_req, true, (&k64_a, k64_w_codes.clone(), &k64_off, k64_w_scales.clone()), None,
+        );
+        assert_eq!((k64_plan.tile_m, k64_plan.tile_n, k64_plan.tile_k), (64, 128, 64));
+        assert!(k64_kern.ptx_text.contains("L_WP64_SKIP_0:"), "expected K=64 async packed-W ring");
+        let k64_got = read_bf16s(&k64_bufs[4]);
+        let k64_ldo = k64_n / 2;
+        for row in [0usize, 17, 34, 35, 50, 65, 66, 67] {
+            let grp = (0..k64_g).find(|&eg| (row as i32) >= k64_off[eg] && (row as i32) < k64_off[eg + 1]);
+            for col in [0usize, 15, 31, 47, 63] {
+                let want = match grp {
+                    None => 0.0f32,
+                    Some(eg) => {
+                        let dot_row = |w_r: usize| -> f32 {
+                            let mut acc = 0.0f32;
+                            for p in 0..k64_k {
+                                let byte = k64_w_codes[(eg * k64_n + w_r) * (k64_k / 2) + p / 2];
+                                let nib = if p % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                                let sc = e4m3fn_to_f32(k64_w_scales[(eg * k64_n + w_r) * (k64_k / 16) + p / 16]);
+                                acc += k64_a[row * k64_k + p] * bf16_to_f32(f32_to_bf16(e2m1(nib) * sc));
+                            }
+                            acc
+                        };
+                        let gv = bf16_to_f32(f32_to_bf16(dot_row(col)));
+                        let uv = bf16_to_f32(f32_to_bf16(dot_row(k64_ldo + col)));
+                        let silu_g = gv / (1.0 + (-gv).exp());
+                        bf16_to_f32(f32_to_bf16(silu_g * uv))
+                    }
+                };
+                let tol = 3e-2f32.max(want.abs() * 2e-2);
+                assert!(
+                    (k64_got[row * k64_ldo + col] - want).abs() <= tol,
+                    "tcgen05 nvfp4_w k64 async ring mismatch at ({row},{col}): got {} want {want}",
+                    k64_got[row * k64_ldo + col]
+                );
+            }
+        }
         assert_eq!(
             derive_gemm_plan(
                 GemmPlanRequest {
@@ -11967,8 +12049,9 @@ mod tests {
                     assert!(pkern.ptx_text.contains("cp.async.ca.shared.global"));
                     assert!(pkern.ptx_text.contains(if req_tm == 16 { "cp.async.wait_group 2;" } else { "cp.async.wait_group 1;" }));
                 } else {
-                    assert!(pkern.ptx_text.contains("L_W_NO_PREF:"));
-                    assert!(pkern.ptx_text.contains("ld.global.u16"));
+                    assert!(pkern.ptx_text.contains("cp.async.cg.shared.global"));
+                    assert!(pkern.ptx_text.contains("cp.async.ca.shared.global"));
+                    assert!(pkern.ptx_text.contains("L_WP64_SKIP_0:"));
                 }
                 assert!(pkern.ptx_text.contains("L_EPV_M_P0:"));
                 if req_tm == 32 {

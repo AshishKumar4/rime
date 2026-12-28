@@ -790,6 +790,20 @@ impl<'a> Hooked<'a> {
         outputs[0].clone()
     }
 
+    /// Whether this epilogue program performs pure register ALU (zero side memory loads) and
+    /// routes all extra outputs into kept registers (no inline global stores or row sums).
+    /// Such hooks need no per-element bounds branch because `store_kept` and the main store
+    /// guard all global memory writes.
+    pub fn is_pure_kept(&self) -> bool {
+        self.program.sides().is_empty()
+            && self
+                .program
+                .outputs()
+                .iter()
+                .skip(1)
+                .all(|o| o.summed.is_none() && row_stored(o.dtype).is_some())
+    }
+
     /// Each further output kept over a row of `width` columns (`element_kept`), stored by `stores`, the
     /// kernel's own row store, given the row's registers, the type it writes and the output's address.
     pub fn store_kept(

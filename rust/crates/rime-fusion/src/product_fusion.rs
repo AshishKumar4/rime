@@ -33,7 +33,7 @@ use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
 use crate::hook_build::{
-    CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
+    CompiledHook, TileGrid, collect_forward_elementwise_region_matching, compile_hook_subgraph,
 };
 use crate::ir::{
     AttrVal, BinaryOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
@@ -1330,13 +1330,13 @@ fn capture_epilogue(
     dot_out: ValueId,
     grid: &TileGrid,
 ) -> Option<EpilogueCapture> {
-    let region = collect_forward_elementwise_region(
+    let region = collect_forward_elementwise_region_matching(
         graph,
         index,
         claimed,
         dot_id,
         dot_out,
-        grid,
+        |sh| grid.matches_element_grid(sh) || grid.matches_total_elements(sh),
         is_fusible_epilogue_op,
         true,
     )?;

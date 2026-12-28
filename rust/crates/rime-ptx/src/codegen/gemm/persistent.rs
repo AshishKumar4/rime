@@ -3460,7 +3460,7 @@ fn plan_dense(
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
-        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        hooks,
         finish.map(|(req, _)| req),
         admit_plan,
     )?;
