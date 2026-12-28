@@ -414,6 +414,12 @@ pub fn step_kind(name: &str) -> Option<&'static str> {
     STEP_KINDS.iter().copied().find(|&kind| kind == name)
 }
 
+/// Whether steps of `kind` consume their `reads` as data by default (excluding scheduling-only
+/// `barrier` and `loop_start`/`loop_end` markers).
+pub fn step_reads_data(kind: &str) -> bool {
+    !matches!(kind, "barrier" | "loop_start" | "loop_end")
+}
+
 /// Resolves a tensor kind string against the canonical set emitted by [`Plan`].
 pub fn tensor_kind(name: &str) -> Option<&'static str> {
     TENSOR_KINDS.iter().copied().find(|&kind| kind == name)
@@ -504,14 +510,12 @@ pub fn format_source(origin: &Origin) -> Option<String> {
     origin.source.as_ref().map(|(file, line)| format!("{file}:{line}"))
 }
 
-/// Parses a `"file:line"` string rendered by [`format_source`].
+/// Parses a `"file:line"` string rendered by [`format_source`], preserving empty filenames
+/// (e.g. `":42"` emitted from MLIR `loc("":42:1)`).
 pub fn parse_source(source: &str) -> Result<(String, u64), Error> {
     let Some((file, line)) = source.rsplit_once(':') else {
         return Err(Error::invalid(format!("invalid source location {source:?}: expected 'file:line'")));
     };
-    if file.is_empty() {
-        return Err(Error::invalid(format!("invalid source location {source:?}: empty file name")));
-    }
     let line = line.parse::<u64>().map_err(|_| {
         Error::invalid(format!("invalid source location {source:?}: line number must be a non-negative integer"))
     })?;
@@ -1483,13 +1487,17 @@ mod tests {
         assert!(decode_report(&rime_xla::compile::encode_base64_standard(b"BAD!1234")).is_err());
 
         // `parse_source` / `step_kind` / `tensor_kind` / `validate_plan` format gate.
-        assert_eq!(parse_source("dir/file.py:42").unwrap(), ("dir/file.py".into(), 42));
-        assert_eq!(parse_source("C:\\a\\b.py:7").unwrap(), ("C:\\a\\b.py".into(), 7));
+        for (file, line) in [("dir/file.py", 42), ("C:\\a\\b.py", 7), ("", 42)] {
+            let origin = Origin { name: None, source: Some((file.into(), line)), names: Vec::new() };
+            let formatted = format_source(&origin).unwrap();
+            assert_eq!(parse_source(&formatted).unwrap(), (file.into(), line));
+        }
         assert!(parse_source("no_colon").is_err());
-        assert!(parse_source(":42").is_err());
         assert!(parse_source("file.py:abc").is_err());
         assert_eq!(step_kind("loop_start"), Some("loop_start"));
         assert_eq!(step_kind("unknown"), None);
+        assert!(!step_reads_data("barrier") && !step_reads_data("loop_start") && !step_reads_data("loop_end"));
+        assert!(step_reads_data("kernel"));
         assert_eq!(tensor_kind("temporary"), Some("temporary"));
         assert_eq!(tensor_kind("unknown"), None);
         assert!(validate_plan(&wrong_fmt).is_err());

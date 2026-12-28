@@ -568,8 +568,8 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
                 };
                 let data_reads = match get_opt(py, &map, "data_reads")? {
                     Some(dr) => extract_seq(py, &dr, &format!("{what}.data_reads"), extract_uint::<usize>)?,
-                    None if kind == "barrier" => Vec::new(),
-                    None => reads.clone(),
+                    None if rime_pjrt::plan::step_reads_data(kind) => reads.clone(),
+                    None => Vec::new(),
                 };
                 let fills = match get_opt(py, &map, "fills")? {
                     Some(f) => extract_seq(py, &f, &format!("{what}.fills"), extract_uint::<usize>)?,

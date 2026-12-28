@@ -471,10 +471,10 @@ def test_memory_plan_from_records_validates_and_matches_schema():
         "format": rime.MEMORY_PLAN_FORMAT,
         "temporary_bytes": 4096,
         "steps": [
-            {"kind": "loop_start", "reads": [0], "writes": [], "data_reads": [0], "fills": [], "name": None, "write_names": []},
+            {"kind": "loop_start", "reads": [0], "writes": [], "fills": [], "name": None, "write_names": []},
             {"kind": "kernel", "reads": [0], "writes": [1], "data_reads": [0], "fills": [], "name": "jit(step)/remat/dot", "write_names": ["jit(step)/remat/dot"]},
             {"kind": "transfer", "reads": [1], "writes": [2], "data_reads": [1], "fills": [], "name": None, "write_names": [None]},
-            {"kind": "loop_end", "reads": [], "writes": [2], "data_reads": [], "fills": [], "name": None, "write_names": [None]},
+            {"kind": "loop_end", "reads": [], "writes": [2], "fills": [], "name": None, "write_names": [None]},
         ],
         "tensors": [
             {
@@ -560,6 +560,8 @@ def test_memory_plan_from_records_validates_and_matches_schema():
     assert plan.format == rime.MEMORY_PLAN_FORMAT
     assert plan.temporary_bytes == 4096
     assert len(plan.steps) == 4
+    assert plan.steps[0].reads == (0,) and plan.steps[0].data_reads == ()
+    assert plan.steps[3].data_reads == ()
     assert plan.steps[1].kind == "kernel"
     assert plan.steps[1].name == "jit(step)/remat/dot"
     assert plan.steps[1].write_names == ("jit(step)/remat/dot",)
@@ -570,6 +572,12 @@ def test_memory_plan_from_records_validates_and_matches_schema():
     assert plan.loops[0].stacked == (2,)
     assert plan.loops[0].stack_lifetimes[0].complete is True
     assert plan.loops[0].stack_lifetimes[0].source == "scan.py:5"
+
+    # Empty filename source `":42"` (emitted from MLIR `loc("":42:1)`) round-trips intact.
+    empty_file = rime.MemoryPlan.from_records(
+        {"tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary", "source": ":42"}]}
+    )
+    assert empty_file.tensors[0].source == ":42"
 
     # Negative validation checks: bad format, unknown key, bool-as-int, str-as-seq, bad refs, bad loop endpoints.
     for bad in [

@@ -1012,7 +1012,7 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
             Ok(TopologyInfo {
                 name: "rime_cuda".into(),
                 version: "rime offline cuda".into(),
-                target: Target::offline_cuda(name, options)?,
+                target: Target::cuda_offline(name, options)?,
             })
         }
     }
@@ -1081,7 +1081,7 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
 
     // 1. Explicit `memory_bytes` option surfaces as int64 attribute and survives serialize/deserialize.
     let explicit_bytes: i64 = 192 * (1 << 30);
-    let topo = create_topo("h100_sxm", Some(explicit_bytes));
+    let topo = create_topo("h100:1", Some(explicit_bytes));
     let attrs = read_attrs(topo);
     assert_eq!(attrs.get("compute_capability").map(|v| v.2.as_str()), Some("9.0"));
     assert!(attrs.get("core_count").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
@@ -1108,13 +1108,13 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     destroy_topo(topo);
 
     // 2. Catalog default memory populates `memory_bytes` even without explicit option.
-    let catalog_topo = create_topo("h100_sxm", None);
+    let catalog_topo = create_topo("h100:1", None);
     let catalog_attrs = read_attrs(catalog_topo);
     assert!(catalog_attrs.get("memory_bytes").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
     destroy_topo(catalog_topo);
 
     // 3. Clearing memory (`memory_bytes = 0` -> `Target.memory = None`) omits `memory_bytes`.
-    let no_mem_topo = create_topo("h100_sxm", Some(0));
+    let no_mem_topo = create_topo("h100:1", Some(0));
     let no_mem_attrs = read_attrs(no_mem_topo);
     assert!(!no_mem_attrs.contains_key("memory_bytes"));
     destroy_topo(no_mem_topo);
