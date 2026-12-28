@@ -16,7 +16,7 @@ use rime_facts::TargetSm;
 #[cfg(not(miri))]
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::floor::{Choice, Evidence, Serial, certify_serial};
-use rime_ptx::codegen::gemm::GemmKernelKind;
+use rime_ptx::codegen::gemm::{GemmEpilogue, GemmKernelKind};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding};
 use rime_ptx::ptxas::assemble_ptx;
@@ -158,6 +158,9 @@ pub struct PlanDescription {
     /// Effective issue arithmetic for GEMM-family kernels: `"bf16"`, `"fp16"`, `"tf32"`, `"fp8"`,
     /// `"nvfp4"`, or `"f32"` (for vector Split-K GEMV); `None` for non-GEMM families.
     pub arithmetic: Option<&'static str>,
+    /// Whether a GEMM's launch computes more than its product (`Stage4GemmPlan::computes_more_than_its_product`): a
+    /// program whose launch was fused with what reads it and lost that shows here. `None` for non-GEMM families.
+    pub fused: Option<bool>,
 }
 
 const fn mma_dtype_arithmetic(dtype: MmaDType) -> &'static str {
@@ -176,6 +179,7 @@ fn describe_gemm_plan(plan: &Stage4GemmPlan) -> Option<PlanDescription> {
         GemmKernelKind::SplitKGemvMerge | GemmKernelKind::LinearCeMerge => Some(PlanDescription {
             family: "reduce",
             arithmetic: None,
+            fused: None,
         }),
         GemmKernelKind::SplitKGemv => {
             // Reuse the hooked planner (`plan_kernel`) so invalid/unadmitted plans propagate `None`
@@ -189,6 +193,7 @@ fn describe_gemm_plan(plan: &Stage4GemmPlan) -> Option<PlanDescription> {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some(arithmetic),
+                fused: Some(plan.computes_more_than_its_product()),
             })
         }
         GemmKernelKind::Dense
@@ -200,6 +205,7 @@ fn describe_gemm_plan(plan: &Stage4GemmPlan) -> Option<PlanDescription> {
             // (`Bf16`/`F16`) in `plan.req.dtype`, so `mma_dtype_arithmetic` reports the effective
             // tensor-core issue precision directly.
             arithmetic: Some(mma_dtype_arithmetic(plan.req.dtype)),
+            fused: Some(plan.computes_more_than_its_product()),
         }),
     }
 }
@@ -214,26 +220,29 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
         describe_gemm_plan(&plan)
     } else if inner.starts_with(MAGIC_STAGE4_GEMM_EXT_PLAN) {
         let plan = Stage4GemmExtPlan::decode(inner).ok()?;
-        let dtype = match plan.kind {
-            Stage4GemmExtKind::Syrk { dtype, .. }
-            | Stage4GemmExtKind::ChainedGemm { dtype, .. }
-            | Stage4GemmExtKind::BatchedGemm { dtype, .. } => dtype,
+        let (dtype, fused) = match plan.kind {
+            Stage4GemmExtKind::Syrk { dtype, accumulate, .. } => (dtype, accumulate),
+            Stage4GemmExtKind::ChainedGemm { dtype, has_bias, .. } => (dtype, has_bias),
+            Stage4GemmExtKind::BatchedGemm { dtype, epilogue, .. } => (dtype, epilogue != GemmEpilogue::Plain),
         };
         Some(PlanDescription {
             family: "gemm",
             arithmetic: Some(mma_dtype_arithmetic(dtype)),
+            fused: Some(fused),
         })
     } else if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         Stage4RowsPlan::decode(inner).ok()?;
         Some(PlanDescription {
             family: "rows",
             arithmetic: None,
+            fused: None,
         })
     } else if inner.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
         match Stage4FamilyPlan::decode(inner).ok()? {
             Stage4FamilyPlan::Reduction { .. } => Some(PlanDescription {
                 family: "rows",
                 arithmetic: None,
+                fused: None,
             }),
             Stage4FamilyPlan::Attention { dtype, surface, .. } => Some(PlanDescription {
                 family: "attention",
@@ -242,6 +251,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
                 } else {
                     "f32"
                 }),
+                fused: None,
             }),
         }
     } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
@@ -250,11 +260,13 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             Stage4AttentionKind::DecodeMerge => Some(PlanDescription {
                 family: "reduce",
                 arithmetic: None,
+                fused: None,
             }),
             Stage4AttentionKind::DecodeSplitKv | Stage4AttentionKind::DecodeDirect => {
                 Some(PlanDescription {
                     family: "attention",
                     arithmetic: Some("f32"),
+                    fused: None,
                 })
             }
         }
@@ -263,12 +275,14 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
         Some(PlanDescription {
             family: "attention",
             arithmetic: None,
+            fused: None,
         })
     } else if inner.starts_with(crate::stage4_indexer::MAGIC_STAGE4_INDEXER_PLAN) {
         let plan = IndexerPlan::decode(inner).ok()?;
         Some(PlanDescription {
             family: "attention",
             arithmetic: Some(mma_dtype_arithmetic(plan.spec.dtype)),
+            fused: None,
         })
     } else if inner.starts_with(crate::stage4_recurrence::MAGIC_STAGE4_RECURRENCE_PLAN) {
         let plan = Stage4RecurrencePlan::decode(inner).ok()?;
@@ -289,12 +303,14 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
         Some(PlanDescription {
             family: "recurrence",
             arithmetic: Some(arithmetic),
+            fused: None,
         })
     } else if inner.starts_with(crate::stage4_walk::MAGIC_STAGE4_WALK_PLAN) {
         WalkPlan::decode(inner).ok()?;
         Some(PlanDescription {
             family: "recurrence",
             arithmetic: Some("f32"),
+            fused: None,
         })
     } else {
         None
@@ -830,8 +846,9 @@ mod tests {
             }
         };
 
-        // 1. BF16 GEMM -> family "gemm", arithmetic "bf16" (via both plan_b64 and attributes dict).
-        let bf16_gemm = plan_for(RegionPlanRequest {
+        // 1. BF16 GEMM -> family "gemm", arithmetic "bf16" (via both plan_b64 and attributes dict), its launch the
+        //    product alone; the same product with an element program after it is fused.
+        let product = |attrs: Vec<(&str, &str)>| RegionPlanRequest {
             composite_name: crate::stage4_gemm::COMPOSITE_STAGE4_GEMM.into(),
             composite_version: 1,
             target: b300,
@@ -840,14 +857,24 @@ mod tests {
                 bf16_desc(vec![256, 256], vec![1, 0]),
             ],
             results: vec![bf16_desc(vec![256, 256], vec![1, 0])],
-            attrs: vec![("output_dtype".into(), AttrValue::Str("bf16".into()))],
+            attrs: attrs.into_iter().map(|(name, value)| (name.into(), AttrValue::Str(value.into()))).collect(),
             has_inplace_accumulator: false,
-        });
-        let b64 = b64_encode(&bf16_gemm);
+        };
+        let b64 = b64_encode(&plan_for(product(vec![("output_dtype", "bf16")])));
         let expected = Some(PlanDescription {
             family: "gemm",
             arithmetic: Some("bf16"),
+            fused: Some(false),
         });
+        let hook = "h1 l1;lane 0;round bf16 0;neg 1;o 2 bf16";
+        assert_eq!(
+            describe_plan_bytes(&plan_for(product(vec![("output_dtype", "bf16"), ("hook", hook)]))),
+            Some(PlanDescription {
+                family: "gemm",
+                arithmetic: Some("bf16"),
+                fused: Some(true),
+            })
+        );
         assert_eq!(describe_plan_b64(&b64), expected);
         assert_eq!(
             describe_custom_call_attributes(&format!("{{other = 1, plan_b64 = \"{b64}\"}}")),
@@ -874,6 +901,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("fp8"),
+                fused: Some(false),
             })
         );
 
@@ -900,6 +928,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("nvfp4"),
+                fused: Some(false),
             })
         );
 
@@ -928,6 +957,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("bf16"),
+                fused: Some(false),
             })
         );
 
@@ -961,6 +991,7 @@ mod tests {
             Some(PlanDescription {
                 family: "attention",
                 arithmetic: Some("bf16"),
+                fused: None,
             })
         );
         // Mutating decoded attention plan: `highest` keeps bf16 tensor arithmetic, while default
@@ -974,6 +1005,7 @@ mod tests {
             Some(PlanDescription {
                 family: "attention",
                 arithmetic: Some("bf16"),
+                fused: None,
             })
         );
         if let Stage4FamilyPlan::Attention {
@@ -993,6 +1025,7 @@ mod tests {
             Some(PlanDescription {
                 family: "attention",
                 arithmetic: Some("f32"),
+                fused: None,
             })
         );
 
@@ -1018,6 +1051,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("bf16"),
+                fused: Some(false),
             })
         );
         let vec_gemv = plan_for(RegionPlanRequest {
@@ -1038,6 +1072,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("f32"),
+                fused: Some(false),
             })
         );
         let mut bad_gemv = Stage4GemmPlan::decode(&vec_gemv).unwrap();
@@ -1062,6 +1097,7 @@ mod tests {
             Some(PlanDescription {
                 family: "rows",
                 arithmetic: None,
+                fused: None,
             })
         );
 
