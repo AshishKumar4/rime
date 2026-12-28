@@ -130,7 +130,7 @@ fn accumulate_steps(compiled: &Compiled, steps: &[Step], trips: f64, acc: &mut C
         match &step.action {
             Action::Launch(kernel) => {
                 let cost = kernel.cost;
-                if cost.unsized {
+                if cost.unknown_work {
                     acc.unsized_launches += trips;
                     acc.work_launches += trips;
                     continue;

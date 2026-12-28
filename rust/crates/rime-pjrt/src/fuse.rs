@@ -1934,7 +1934,7 @@ impl Pass<'_, '_> {
                         hardware_flops: flops,
                         model_flops,
                         bounded: false,
-                        unsized: false,
+                        unknown_work: false,
                         folded_provenance: Some(known),
                     };
                     self.groups[first_group].folded = self.groups[first_group].folded.merge_folded(cost);

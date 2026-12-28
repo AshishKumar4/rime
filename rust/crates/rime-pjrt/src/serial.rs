@@ -545,7 +545,7 @@ impl Serial for Arc<Kernel> {
     }
 }
 
-fields!(KernelCost { hardware_flops, model_flops, bounded, unsized, folded_provenance });
+fields!(KernelCost { hardware_flops, model_flops, bounded, unknown_work, folded_provenance });
 fields!(Kernel { name, launches, scratch, products, turns, cost, updates, fill_inputs });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });

@@ -49,7 +49,7 @@ pub struct KernelCost {
     /// offsets or packed/paged attention) rather than an exact count.
     pub bounded: bool,
     /// True when the kernel is an unrecognized composite whose work cannot be sized.
-    pub unsized: bool,
+    pub unknown_work: bool,
     /// When `Some(known)`, call-site remat provenance was already resolved per-op during loop
     /// fusion (`false` if any folded dot lacked location provenance). `None` defers remat check
     /// to the step's `definitions` / tensor origins (keeping cached Stage 4 kernels call-site free).
@@ -62,23 +62,23 @@ impl KernelCost {
             hardware_flops: flops,
             model_flops: flops,
             bounded: false,
-            unsized: false,
+            unknown_work: false,
             folded_provenance: None,
         }
     }
 
     pub(crate) fn merge_folded(self, other: Self) -> Self {
-        if self.hardware_flops == 0.0 && !self.unsized {
+        if self.hardware_flops == 0.0 && !self.unknown_work {
             return other;
         }
-        if other.hardware_flops == 0.0 && !other.unsized {
+        if other.hardware_flops == 0.0 && !other.unknown_work {
             return self;
         }
         Self {
             hardware_flops: self.hardware_flops + other.hardware_flops,
             model_flops: self.model_flops + other.model_flops,
             bounded: self.bounded || other.bounded,
-            unsized: self.unsized || other.unsized,
+            unknown_work: self.unknown_work || other.unknown_work,
             folded_provenance: Some(
                 self.folded_provenance.unwrap_or(false) && other.folded_provenance.unwrap_or(false),
             ),
@@ -882,7 +882,7 @@ fn work_of(
             let products = f64::from(req.m) * f64::from(req.n) * f64::from(req.k);
             let flops = 2.0 * products;
             let bounded = matches!(name, COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM);
-            (products, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unsized: false, folded_provenance: None })
+            (products, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unknown_work: false, folded_provenance: None })
         }
         _ if is_stage4_gemm_ext_composite(name) => {
             let products = match Stage4GemmExtPlan::decode(config)?.kind {
@@ -905,7 +905,7 @@ fn work_of(
                     let macs = b * h * q * n * (d + v);
                     let flops = 2.0 * macs;
                     let bounded = p.has_spans || p.page_size > 0;
-                    (macs, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unsized: false, folded_provenance: None })
+                    (macs, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unknown_work: false, folded_provenance: None })
                 }
                 // The merge receives [B·H, Sq, splits, Dv].
                 Attention::DecodeMerge => (b * q * v * f64::from(p.requested_splits), KernelCost::default()),
@@ -954,7 +954,7 @@ fn work_of(
             let products = rows * work;
             (products, KernelCost::exact(2.0 * products))
         }
-        _ => (0.0, KernelCost { hardware_flops: 0.0, model_flops: 0.0, bounded: false, unsized: true, folded_provenance: None }),
+        _ => (0.0, KernelCost { hardware_flops: 0.0, model_flops: 0.0, bounded: false, unknown_work: true, folded_provenance: None }),
     };
     Ok((products, 0.0, cost))
 }
@@ -1026,7 +1026,7 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64, Ke
                 hardware_flops: 2.0 * heads * hw_per_head,
                 model_flops: 2.0 * heads * model_per_head,
                 bounded,
-                unsized: false,
+                unknown_work: false,
                 folded_provenance: None,
             };
             (products, 0.0, cost)
@@ -1153,7 +1153,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     assert_eq!(work(&request), (bwd_dq_scores * 3.0 * 128.0, 0.0));
     assert_eq!(bwd_dq_cost.hardware_flops, 2.0 * bwd_dq_scores * 3.0 * 128.0);
     assert_eq!(bwd_dq_cost.model_flops, 2.0 * bwd_dq_scores * 2.0 * 128.0);
-    assert!(!bwd_dq_cost.bounded && !bwd_dq_cost.unsized);
+    assert!(!bwd_dq_cost.bounded && !bwd_dq_cost.unknown_work);
 
     // A decode with spans uses prefill kernels, despite the name of the
     // source composite. Its queries can reach the entire key cache.
@@ -1170,7 +1170,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     ];
     let (dec_prod, dec_turns, dec_cost) = work_full(&request);
     assert_eq!((dec_prod, dec_turns), (2.0 * 4.0 * 2.0 * 64.0 * (64.0 + 64.0), 0.0));
-    assert!(dec_cost.bounded && !dec_cost.unsized && dec_cost.hardware_flops == 2.0 * dec_prod);
+    assert!(dec_cost.bounded && !dec_cost.unknown_work && dec_cost.hardware_flops == 2.0 * dec_prod);
     request.composite_name = rime_xla::schema::COMPOSITE_ATTENTION_DECODE_MERGE.into();
     request.operands = vec![
         tensor(Dtype::F32, &[16, 4, 2, 64]),
