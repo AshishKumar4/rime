@@ -376,7 +376,8 @@ with jax.default_device(RIME[0]):
     offline_report = offline_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
     assert offline_report == live_report
 
-    direct_topo = topologies.get_topology_desc("", platform="rime_host", num_devices=1)
+    direct_topo = topologies.get_topology_desc("", platform="rime_host", num_devices=2)
+    assert len(direct_topo.devices) == 2
     assert direct_topo.devices[0].client.runtime_type == "compile_only_runtime"
     direct_abstract = jax.ShapeDtypeStruct(
         x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(direct_topo.devices[0])

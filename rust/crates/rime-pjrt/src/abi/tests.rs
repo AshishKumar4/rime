@@ -763,12 +763,11 @@ fn offline_topology_and_compile_roundtrip_through_c_api() {
     let topo_bytes = list(ser.serialized_bytes.cast::<u8>(), ser.serialized_bytes_size).to_vec();
     // SAFETY: returned by TopologyDescription_Serialize and destroyed once here.
     unsafe { ser.serialized_topology_deleter.expect("deleter")(ser.serialized_topology) };
-    let (proto_name, proto_ver, payload) =
-        crate::options::read_topology_proto(&topo_bytes).expect("PjRtTopologyDescriptionProto envelope");
-    assert_eq!(proto_name, Some("rime_host"));
-    assert!(proto_ver.is_some());
+    let env = crate::options::read_topology_proto(&topo_bytes).expect("PjRtTopologyDescriptionProto envelope");
+    assert_eq!(env.name, Some("rime_host"));
+    assert!(env.version.is_some());
     // Mismatched envelope header must be refused by TopologyDescription_Deserialize.
-    let tampered = crate::options::write_topology_proto("wrong_platform", proto_ver.unwrap(), payload);
+    let tampered = crate::options::write_topology_proto("wrong_platform", env.version.unwrap(), env.payload);
     assert!(ask!(TopologyDescription_Deserialize(PJRT_TopologyDescription_Deserialize_Args {
         serialized_topology: tampered.as_ptr().cast(),
         serialized_topology_size: tampered.len(),

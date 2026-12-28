@@ -123,9 +123,17 @@ pub(crate) fn write_topology_proto(name: &str, version: &str, payload: &[u8]) ->
     proto
 }
 
+/// Decoded `xla::PjRtTopologyDescriptionProto` envelope around Rime's serialized topology bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TopologyEnvelope<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) version: Option<&'a str>,
+    pub(crate) payload: &'a [u8],
+}
+
 /// Extracts Rime's serialized topology bytes and optional envelope `(platform_name, platform_version)`
 /// from an `xla::PjRtTopologyDescriptionProto`.
-pub(crate) fn read_topology_proto(message: &[u8]) -> Result<(Option<&str>, Option<&str>, &[u8]), Error> {
+pub(crate) fn read_topology_proto(message: &[u8]) -> Result<TopologyEnvelope<'_>, Error> {
     let mut name: Option<&str> = None;
     let mut version: Option<&str> = None;
     let mut any_bytes: Option<&[u8]> = None;
@@ -167,7 +175,7 @@ pub(crate) fn read_topology_proto(message: &[u8]) -> Result<(Option<&str>, Optio
     }
     let payload =
         value.ok_or_else(|| Error::invalid("topology proto platform_specific_topology is missing value"))?;
-    Ok((name, version, payload))
+    Ok(TopologyEnvelope { name, version, payload })
 }
 
 /// XLA's `PjRtExecutable::CommonMetadata::Serialize` writes one delimited
@@ -347,11 +355,16 @@ mod tests {
     fn topology_proto_roundtrips_and_rejects_bad_envelopes() {
         let payload = b"rime-topology-payload";
         let proto = write_topology_proto("rime_host", "rime 0.1", payload);
-        assert_eq!(read_topology_proto(&proto), Ok((Some("rime_host"), Some("rime 0.1"), &payload[..])));
+        let want = TopologyEnvelope { name: Some("rime_host"), version: Some("rime 0.1"), payload };
+        assert_eq!(read_topology_proto(&proto), Ok(want));
         // Extra platform_id (field 1) is ignored; subslice flag (field 4 = true) is rejected.
         let mut with_id = vec![0x08, 42];
         with_id.extend_from_slice(&proto);
-        assert_eq!(read_topology_proto(&with_id), Ok((Some("rime_host"), Some("rime 0.1"), &payload[..])));
+        assert_eq!(read_topology_proto(&with_id), Ok(TopologyEnvelope {
+            name: Some("rime_host"),
+            version: Some("rime 0.1"),
+            payload,
+        }));
         let mut subslice = proto.clone();
         subslice.extend_from_slice(&[0x20, 1]);
         assert!(read_topology_proto(&subslice).is_err());

@@ -1313,9 +1313,9 @@ functions! {
 
     fn topology_deserialize(args: PJRT_TopologyDescription_Deserialize_Args) {
         let bytes = elements((*args).serialized_topology.cast::<u8>(), (*args).serialized_topology_size)?;
-        let (proto_name, proto_version, payload) = crate::options::read_topology_proto(bytes)?;
-        let (name, version, target) = crate::serial::read_topology(payload)?;
-        if proto_name.is_some_and(|n| n != name) || proto_version.is_some_and(|v| v != version) {
+        let env = crate::options::read_topology_proto(bytes)?;
+        let (name, version, target) = crate::serial::read_topology(env.payload)?;
+        if env.name.is_some_and(|n| n != name) || env.version.is_some_and(|v| v != version) {
             return Err(Error::invalid("topology proto header disagrees with Rime topology payload"));
         }
         let handle = TopologyHandle::standalone(name, version, target)?;
