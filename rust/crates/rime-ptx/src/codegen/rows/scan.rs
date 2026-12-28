@@ -12,8 +12,9 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    ChunkedPrefixScanSpec, PrefixScanOp, RowCacheTier, RowLaunchPlan, RowSpecError, TopKMaskSpec,
-    derive_row_warps, validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
+    ChunkedPrefixScanSpec, PrefixScanOp, RowCacheTier, RowLaunchPlan, RowSpecError,
+    TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_row_warps, validate_chunked_prefix_scan_spec,
+    validate_top_k_mask_spec,
 };
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
@@ -36,21 +37,43 @@ pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitEr
     emit_top_k_mask_ptx_with_facts(spec, facts)
 }
 
-const RADIX_KEY_CACHE_ELEMS: u32 = 8192;
+pub const RADIX_KEY_CACHE_ELEMS: u32 = 8192;
 
-fn plan_top_k_mask_inner(
+/// Single source of truth for `TopKMask` launch SMEM and residency across planning, pricing,
+/// and PTX emission. Reserves the 32 KiB SMEM row-key cache only for mask-only radix launches
+/// whose known row width is eligible (`0` = unknown runtime width, or `<= 8192 && % 4 == 0`).
+pub(crate) fn derive_top_k_mask_layout(
     spec: TopKMaskSpec,
+    row_width_hint: u32,
     facts: NvidiaTargetFacts,
-) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
+) -> Result<(RowLaunchPlan, bool), RowSpecError> {
     let mut plan = validate_top_k_mask_spec(spec, facts)?;
-    if !spec.emit_indices && !spec.emit_values && spec.mask_output {
+    let width_eligible = row_width_hint == 0
+        || (row_width_hint <= RADIX_KEY_CACHE_ELEMS && row_width_hint.is_multiple_of(4));
+    let mut has_key_cache = false;
+    if !spec.emit_indices && !spec.emit_values && spec.mask_output && width_eligible {
         let cand_off = plan.reduce_scratch_bytes + 8352;
         let with_cache = align_up(cand_off + RADIX_KEY_CACHE_ELEMS * 4, 128);
         if with_cache <= facts.max_smem_bytes {
             plan.total_smem_bytes = with_cache;
             plan.stage_smem_bytes = with_cache - plan.reduce_scratch_bytes;
+            let fits_two = with_cache <= facts.max_smem_bytes / 2
+                && plan.threads_per_block <= 512
+                && plan.threads_per_block * 2 <= facts.resident_threads
+                && TOPK_RADIX_REGISTERS <= facts.block_registers / (plan.threads_per_block * 2);
+            plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
+            has_key_cache = true;
         }
     }
+    Ok((plan, has_key_cache))
+}
+
+fn plan_top_k_mask_inner(
+    spec: TopKMaskSpec,
+    row_width_hint: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<(RowLaunchPlan, bool, PlannedRowKernel), RowSpecError> {
+    let (plan, has_key_cache) = derive_top_k_mask_layout(spec, row_width_hint, facts)?;
     let threads = plan.threads_per_block;
     let top_k = spec.top_k;
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -123,7 +146,16 @@ fn plan_top_k_mask_inner(
         params,
         formal_abi,
     )?;
-    Ok((plan, planned))
+    Ok((plan, has_key_cache, planned))
+}
+
+/// Plans a Stage 4 Top-K logit/mask kernel with an optional known row width (`0` = dynamic).
+pub fn plan_top_k_mask_with_width(
+    spec: TopKMaskSpec,
+    row_width_hint: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_top_k_mask_inner(spec, row_width_hint, facts).map(|(_, _, planned)| planned)
 }
 
 /// Plans a Stage 4 Top-K logit/mask kernel without emitting PTX or auditing.
@@ -131,7 +163,7 @@ pub fn plan_top_k_mask_with_facts(
     spec: TopKMaskSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_top_k_mask_inner(spec, facts).map(|(_, planned)| planned)
+    plan_top_k_mask_with_width(spec, 0, facts)
 }
 
 /// Emits high-occupancy Top-K logit/mask kernel using caller-supplied hardware facts.
@@ -139,9 +171,18 @@ pub fn emit_top_k_mask_ptx_with_facts(
     spec: TopKMaskSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_top_k_mask_inner(spec, facts)?;
+    emit_top_k_mask_ptx_with_width(spec, 0, facts)
+}
+
+/// Emits high-occupancy Top-K logit/mask kernel with an optional known row width (`0` = dynamic).
+pub fn emit_top_k_mask_ptx_with_width(
+    spec: TopKMaskSpec,
+    row_width_hint: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, has_key_cache, planned) = plan_top_k_mask_inner(spec, row_width_hint, facts)?;
     if !spec.emit_indices && !spec.emit_values {
-        return emit_top_k_mask_radix_ptx(spec, facts, plan, planned);
+        return emit_top_k_mask_radix_ptx(spec, facts, plan, has_key_cache, planned);
     }
     let arch = spec.target_sm;
     let eb = spec.io_dtype.element_bytes();
@@ -507,6 +548,7 @@ fn emit_top_k_mask_radix_ptx(
     spec: TopKMaskSpec,
     facts: NvidiaTargetFacts,
     plan: RowLaunchPlan,
+    has_key_cache: bool,
     planned: PlannedRowKernel,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let arch = spec.target_sm;
@@ -522,8 +564,6 @@ fn emit_top_k_mask_radix_ptx(
     // indexed via `tid * slots_per_thread + slot`, statically race-free for every legal CTA width.
     let slots_per_thread = (2048 / threads).max(1);
 
-    let has_key_cache =
-        spec.mask_output && plan.total_smem_bytes >= cand_off + RADIX_KEY_CACHE_ELEMS * 4;
     let spec_key = format!(
         "rime_rows_topk_radix_k{top_k}_{}{}{}{}{}_{}",
         spec.io_dtype.tag(),

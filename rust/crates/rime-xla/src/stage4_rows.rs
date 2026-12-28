@@ -37,12 +37,12 @@ use rime_ptx::codegen::rows::{
     emit_row_chain_ptx_with_facts,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
-    emit_top_k_mask_ptx_with_facts, parse_row_chain_ops, plan_block_quantize_with_options,
+    emit_top_k_mask_ptx_with_width, parse_row_chain_ops, plan_block_quantize_with_options,
     plan_chunked_prefix_scan_with_facts, plan_gated_read_with_facts, plan_gather_row_with_facts,
     plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_options,
     plan_mixed_sources_with_options, plan_router_with_options, plan_row_chain_with_facts,
     plan_row_map_with_facts, plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands,
-    plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_facts,
+    plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_width,
     validate_row_chain_ops, validate_row_chain_spec,
 };
 
@@ -368,6 +368,7 @@ pub enum Stage4RowsPlan {
     },
     TopKMask {
         spec: TopKMaskSpec,
+        row_width_hint: u32,
     },
     ChunkedPrefixScan {
         spec: ChunkedPrefixScanSpec,
@@ -397,7 +398,7 @@ enum RowsDispatch<'a> {
     BlockQuantize(BlockQuantizeSpec, BlockQuantizeOptions<'a>),
     Router(RouterSpec, RouterOptions),
     GatherRow(GatherRowSpec),
-    TopKMask(TopKMaskSpec),
+    TopKMask(TopKMaskSpec, u32),
     ChannelScan(ChunkedPrefixScanSpec, ScanTerms),
     ChunkedPrefixScan(ChunkedPrefixScanSpec),
     RowChain(RowChainSpec, &'a [RowChainOp], &'a [RowChainOp]),
@@ -437,7 +438,7 @@ impl Stage4RowsPlan {
             Self::BlockQuantize { spec, .. } => spec.target_sm,
             Self::Router { spec, .. } => spec.target_sm,
             Self::GatherRow { spec } => spec.target_sm,
-            Self::TopKMask { spec } => spec.target_sm,
+            Self::TopKMask { spec, .. } => spec.target_sm,
             Self::ChunkedPrefixScan { spec, .. } => spec.target_sm,
             Self::RowChain { spec, .. } => spec.target_sm,
             Self::RowMap { spec, .. } => spec.target_sm,
@@ -456,7 +457,7 @@ impl Stage4RowsPlan {
             Self::BlockQuantize { spec, .. } => spec.uses_pdl,
             Self::Router { spec, .. } => spec.uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
-            Self::TopKMask { spec } => spec.uses_pdl,
+            Self::TopKMask { spec, .. } => spec.uses_pdl,
             Self::ChunkedPrefixScan { spec, .. } => spec.uses_pdl,
             Self::RowChain { spec, .. } => spec.uses_pdl,
             Self::RowMap { spec, .. } => spec.uses_pdl,
@@ -667,7 +668,7 @@ impl Stage4RowsPlan {
                 Self::GatherRow { spec } if spec.threads_per_block == 0 => {
                     Some((RowPriceSpec::GatherRow(*spec), dim_u32(op1, 0)?, dim_u32(op0, 1)?))
                 }
-                Self::TopKMask { spec } if spec.threads_per_block == 0 => {
+                Self::TopKMask { spec, .. } if spec.threads_per_block == 0 => {
                     Some((RowPriceSpec::TopKMask(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
                 }
                 Self::RowChain { spec, .. } if spec.threads_per_block == 0 => {
@@ -752,7 +753,7 @@ impl Stage4RowsPlan {
             Self::BlockQuantize { spec, .. } => spec.threads_per_block = threads,
             Self::Router { spec, .. } => spec.threads_per_block = threads,
             Self::GatherRow { spec } => spec.threads_per_block = threads,
-            Self::TopKMask { spec } => spec.threads_per_block = threads,
+            Self::TopKMask { spec, .. } => spec.threads_per_block = threads,
             Self::ChunkedPrefixScan { spec, .. } => spec.threads_per_block = threads,
             Self::RowChain { spec, .. } => spec.threads_per_block = threads,
             Self::RowMap { spec, .. } => spec.threads_per_block = threads,
@@ -783,7 +784,9 @@ impl Stage4RowsPlan {
             }
             RowsDispatch::Router(spec, opts) => plan_router_with_options(spec, opts, facts),
             RowsDispatch::GatherRow(spec) => plan_gather_row_with_facts(spec, facts),
-            RowsDispatch::TopKMask(spec) => plan_top_k_mask_with_facts(spec, facts),
+            RowsDispatch::TopKMask(spec, row_width_hint) => {
+                plan_top_k_mask_with_width(spec, row_width_hint, facts)
+            }
             RowsDispatch::ChannelScan(spec, terms) => plan_channel_scan_with_terms(spec, facts, terms),
             RowsDispatch::ChunkedPrefixScan(spec) => plan_chunked_prefix_scan_with_facts(spec, facts),
             RowsDispatch::RowChain(spec, pre, post) => plan_row_chain_with_facts(spec, pre, post, facts),
@@ -815,7 +818,9 @@ impl Stage4RowsPlan {
             }
             RowsDispatch::Router(spec, opts) => emit_router_ptx_with_options(spec, opts, facts),
             RowsDispatch::GatherRow(spec) => emit_gather_row_ptx_with_facts(spec, facts),
-            RowsDispatch::TopKMask(spec) => emit_top_k_mask_ptx_with_facts(spec, facts),
+            RowsDispatch::TopKMask(spec, row_width_hint) => {
+                emit_top_k_mask_ptx_with_width(spec, row_width_hint, facts)
+            }
             RowsDispatch::ChannelScan(spec, terms) => emit_channel_scan_with_terms(spec, facts, terms),
             RowsDispatch::ChunkedPrefixScan(spec) => emit_chunked_prefix_scan_ptx_with_facts(spec, facts),
             RowsDispatch::RowChain(spec, pre, post) => emit_row_chain_ptx_with_facts(spec, pre, post, facts),
@@ -879,7 +884,7 @@ impl Stage4RowsPlan {
             ),
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
             Self::GatherRow { spec } => RowsDispatch::GatherRow(*spec),
-            Self::TopKMask { spec } => RowsDispatch::TopKMask(*spec),
+            Self::TopKMask { spec, row_width_hint } => RowsDispatch::TopKMask(*spec, *row_width_hint),
             Self::ChunkedPrefixScan { spec, channels } => match *channels {
                 Some(terms) => RowsDispatch::ChannelScan(*spec, terms),
                 None => RowsDispatch::ChunkedPrefixScan(*spec),
@@ -1015,7 +1020,7 @@ impl Stage4RowsPlan {
                     return Err("Router excluded_group_score must not be NaN".into());
                 }
             }
-            Self::TopKMask { spec } => {
+            Self::TopKMask { spec, .. } => {
                 if spec.top_k == 0 {
                     return Err("TopKMask top_k must be positive".into());
                 }
@@ -1409,7 +1414,7 @@ impl Stage4RowsPlan {
                     }
                 }
             }
-            Self::TopKMask { spec } => {
+            Self::TopKMask { spec, row_width_hint } => {
                 out.push(TAG_TOP_K_MASK);
                 write_wire(&mut out, &spec.io_dtype)?;
                 out.push(pack_flags_u8(&[
@@ -1418,9 +1423,13 @@ impl Stage4RowsPlan {
                     spec.uses_pdl,
                     spec.has_keep,
                     spec.mask_output,
+                    *row_width_hint > 0,
                 ]));
                 write_wire(&mut out, &spec.top_k)?;
                 write_wire(&mut out, &spec.threads_per_block)?;
+                if *row_width_hint > 0 {
+                    write_wire(&mut out, row_width_hint)?;
+                }
             }
             Self::ChunkedPrefixScan { spec, channels } => {
                 let terms = channels.unwrap_or_default();
@@ -2014,9 +2023,18 @@ impl Stage4RowsPlan {
             }
             TAG_TOP_K_MASK => {
                 let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let flags = cur.read_flags_u8(5, "TopKMask")?;
+                let flags = cur.read_flags_u8(6, "TopKMask")?;
                 let top_k = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
+                let row_width_hint = if (flags & (1 << 5)) != 0 {
+                    let w = cur.read_u32()?;
+                    if w == 0 {
+                        return Err(XlaError::Wire("non-canonical zero TopKMask row_width_hint".into()));
+                    }
+                    w
+                } else {
+                    0
+                };
                 Self::TopKMask {
                     spec: TopKMaskSpec {
                         target_sm,
@@ -2029,6 +2047,7 @@ impl Stage4RowsPlan {
                         uses_pdl: (flags & (1 << 2)) != 0,
                         threads_per_block,
                     },
+                    row_width_hint,
                 }
             }
             TAG_CHUNKED_PREFIX_SCAN => {
@@ -3276,6 +3295,7 @@ fn build_rows_plan(
                     uses_pdl,
                     threads_per_block: threads,
                 },
+                row_width_hint: width_hint_from(&req.operands, 1, 0),
             }
         }
         COMPOSITE_CHUNKED_PREFIX_SCAN => {
@@ -4660,6 +4680,7 @@ mod tests {
                 uses_pdl: false,
                 threads_per_block: 0,
             },
+            row_width_hint: 0,
         };
         assert!(zero_topk_wire.encode(232_448, 148).is_err());
 
@@ -4729,6 +4750,7 @@ mod tests {
                 uses_pdl: false,
                 threads_per_block: 0,
             },
+            row_width_hint: 0,
         }
         .encode(232_448, 148)
         .unwrap();
@@ -5407,6 +5429,7 @@ mod tests {
                     uses_pdl: false,
                     threads_per_block: 0,
                 },
+                row_width_hint: 8192,
             },
             Stage4RowsPlan::TopKMask {
                 spec: TopKMaskSpec {
@@ -5420,6 +5443,7 @@ mod tests {
                     uses_pdl: false,
                     threads_per_block: 0,
                 },
+                row_width_hint: 0,
             },
             Stage4RowsPlan::ChunkedPrefixScan {
                 channels: Some(ScanTerms::new(0.5, true, true).unwrap()),

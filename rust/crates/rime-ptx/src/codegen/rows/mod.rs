@@ -83,8 +83,8 @@ pub use row_map::{
 };
 pub use scan::{
     SCAN_ITEMS_PER_THREAD, emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts,
-    emit_top_k_mask_ptx, emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
-    plan_top_k_mask_with_facts,
+    emit_top_k_mask_ptx, emit_top_k_mask_ptx_with_facts, emit_top_k_mask_ptx_with_width,
+    plan_chunked_prefix_scan_with_facts, plan_top_k_mask_with_facts, plan_top_k_mask_with_width,
 };
 
 #[cfg(test)]

@@ -59,7 +59,7 @@ use crate::codegen::rows::plan::{
     validate_gather_row_spec,
     validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
     validate_row_chain_spec, validate_sinkhorn_spec,
-    validate_swiglu_spec, validate_top_k_mask_spec,
+    validate_swiglu_spec,
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
@@ -4627,7 +4627,7 @@ fn row_launch_work(
                     + if spec.has_known { tr * s * 4.0 } else { 0.0 }
                     + if spec.has_valid { s * 4.0 } else { 0.0 }
             };
-            let (device_bytes, l2_reread, passes, ops, smem_tables, narrow_elems) = if !opts.backward {
+            let (device_bytes, l2_reread, sync_passes, shuf_passes, ops, smem_tables, narrow_elems) = if !opts.backward {
                 let writes = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
                 let db = base_reads + writes;
                 let table_l2 = if table_folded {
@@ -4646,9 +4646,10 @@ fn row_launch_work(
                 } else {
                     0.0
                 };
-                (db, reread, 2.0 * s, elems * (4.0 * s + 2.0) + extra_ops, r * (s * 16.0 + tr * 8.0), conv)
+                (db, reread, 2.0 * s, 2.0 * s, elems * (4.0 * s + 2.0) + extra_ops, r * (s * 16.0 + tr * 8.0), conv)
             } else {
-                let cot_reads = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
+                let dstr_elem = if opts.stream_f32 || !spec.shifted { 4.0 } else { elem };
+                let cot_reads = elems * (out_elem + if opts.emit_stream { dstr_elem } else { 0.0 });
                 let writes = if !table_folded {
                     elems * elem * src_io_tensors
                         + elems * 4.0 // d_query
@@ -4678,10 +4679,28 @@ fn row_launch_work(
                 } else {
                     elems * elem * src_io_tensors + table_l2 + cot_reads * s
                 };
+                let scored_s = f64::from(spec.sources.saturating_sub(opts.fixed_scores_cols));
                 let red_per_s = 3.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream));
-                let red_passes = if fast_r1 { 2.0 } else { red_per_s * s };
+                let (sync_passes, shuf_passes) = if fast_r1 {
+                    (
+                        2.0,
+                        2.0 * scored_s + s * (1.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream))),
+                    )
+                } else {
+                    (red_per_s * s, red_per_s * s)
+                };
+                let cache_smem = if fast_r1 {
+                    elems * 4.0 * (scored_s + 1.0) // q_stage reads
+                        + elems * 4.0 * 2.0 * (1.0 + if layout.has_db_acc { s } else { 0.0 }) // dq/db SMEM RMW
+                        + if layout.has_cot_cache { cot_reads * (s + 2.0) } else { 0.0 } // cot stage write + P1/P2 reads
+                        + if layout.has_v_cache { elems * elem * s * 2.0 } else { 0.0 } // v_cache P1 write + P2 read
+                } else {
+                    0.0
+                };
                 let conv = if elem < 4.0 {
-                    elems * (2.0 * src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
+                    let cot_narrow = f64::from(u8::from(spec.shifted))
+                        + f64::from(u8::from(opts.emit_stream && !opts.stream_f32 && spec.shifted));
+                    elems * (2.0 * src_io_tensors + cot_narrow)
                 } else {
                     0.0
                 };
@@ -4690,17 +4709,25 @@ fn row_launch_work(
                 } else {
                     0.0
                 };
-                (db, reread, red_passes, elems * (9.0 * s + 4.0) + extra_ops, r * (s * 64.0 + tr * 16.0), conv)
+                (
+                    db,
+                    reread,
+                    sync_passes,
+                    shuf_passes,
+                    elems * (9.0 * s + 4.0) + extra_ops,
+                    r * (s * 64.0 + tr * 16.0) + cache_smem,
+                    conv,
+                )
             };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes + l2_reread,
-                shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + smem_tables,
+                shared_bytes: warp_reduce_smem(r, plan.warps_per_block, sync_passes) + smem_tables,
                 operations: ops,
                 exponentials: r * s,
                 conversions: narrow_elems,
-                shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
-                whole_reductions: r * passes,
+                shuffles: warp_reduce_shuffles(r, plan.threads_per_block, shuf_passes),
+                whole_reductions: r * sync_passes,
                 kernels: 1.0,
                 ..Work::default()
             };
@@ -4992,7 +5019,8 @@ fn row_launch_work(
             Ok((work, i64::from(rows), plan.threads_per_block, smem, 40))
         }
         RowPriceSpec::TopKMask(spec) => {
-            let plan = validate_top_k_mask_spec(spec, *facts)?;
+            let (plan, has_key_cache) =
+                crate::codegen::rows::scan::derive_top_k_mask_layout(spec, cols, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let out_elem = if spec.mask_output { 1.0 } else { elem };
             let k = f64::from(spec.top_k);
@@ -5000,10 +5028,17 @@ fn row_launch_work(
             let passes = if radix { 4.0 } else { k + 1.0 };
             let device_bytes = elems * (elem + out_elem + if spec.has_keep { 1.0 } else { 0.0 })
                 + r * k * (if spec.emit_indices { 4.0 } else { 0.0 } + if spec.emit_values { 4.0 } else { 0.0 });
+            let l2_extra = if radix {
+                if has_key_cache { 0.0 } else { 3.0 * elems * elem }
+            } else {
+                elems * elem * k.min(4.0)
+            };
+            let cache_smem = if has_key_cache { elems * 4.0 * 4.0 } else { 0.0 };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes + if radix { 3.0 * elems * elem } else { elems * elem * k.min(4.0) },
+                l2_bytes: device_bytes + l2_extra,
                 shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes)
+                    + cache_smem
                     + if radix {
                         r * f64::from(crate::codegen::rows::plan::TOPK_RADIX_WORKSPACE_BYTES) * 2.5
                     } else {
@@ -6483,6 +6518,27 @@ mod tests {
             plan_r1.min_cta_per_sm,
             plan_r1.total_smem_bytes,
         );
+        // TopKMask pricing and emission share `derive_top_k_mask_layout`: widths <= 8192 reserve
+        // the 32 KiB SMEM key cache (0 global logit rereads), while widths > 8192 retain the
+        // smaller streaming workspace so occupancy is not penalized.
+        let tk_spec = TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 2048,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        let (w_tk_8k, _, _, smem_8k, _) =
+            row_launch_work(RowPriceSpec::TopKMask(tk_spec), 32768, 8192, &sm103).unwrap();
+        let (w_tk_16k, _, _, smem_16k, _) =
+            row_launch_work(RowPriceSpec::TopKMask(tk_spec), 32768, 16384, &sm103).unwrap();
+        assert!(smem_8k > 32_768 && smem_16k < 24_576, "smem_8k={smem_8k} smem_16k={smem_16k}");
+        assert_eq!(w_tk_8k.l2_bytes, w_tk_8k.device_bytes);
+        assert!(w_tk_16k.l2_bytes > w_tk_16k.device_bytes);
         let bq_g4 = cheapest_row_spec(
             RowPriceSpec::BlockQuantize {
                 spec: BlockQuantizeSpec {
