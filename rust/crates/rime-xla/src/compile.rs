@@ -294,7 +294,30 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
     }
 }
 
-fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+pub fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
@@ -783,26 +806,7 @@ mod tests {
     }
 
     fn b64_encode(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0];
-            let b1 = chunk.get(1).copied().unwrap_or(0);
-            let b2 = chunk.get(2).copied().unwrap_or(0);
-            out.push(TABLE[(b0 >> 2) as usize] as char);
-            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-            } else {
-                out.push('=');
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[(b2 & 0x3f) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-        out
+        encode_base64_standard(bytes)
     }
 
     #[test]
@@ -1163,37 +1167,18 @@ mod tests {
         use rime_fusion::RewriteOptions;
         use rime_fusion::ir::{AttrVal, Dtype as FusionDtype, Graph, Op as FusionOp, Shape as FusionShape};
         use rime_ptx::codegen::cost::{RowPriceSpec, row_plan_seconds};
-        use rime_ptx::codegen::rows::RowNormPriceOpts;
         let (rows, cols, out_n) = (16384u32, 1024u32, 128u32);
         let facts = crate::device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
-        let row_norm_s = |backend_config: &[u8]| match Stage4RowsPlan::decode(backend_config).unwrap().0 {
-            Stage4RowsPlan::RowNorm {
-                spec,
-                backward,
-                out_dtype,
-                weight_dtype,
-                gate_dtype,
-                branch_dtype,
-                ..
-            } => row_plan_seconds(
-                RowPriceSpec::RowNorm {
-                    spec,
-                    backward,
-                    fixed_ctas: None,
-                    opts: RowNormPriceOpts {
-                        out_dtype,
-                        weight_dtype,
-                        gate_dtype,
-                        branch_dtype,
-                        ..Default::default()
-                    },
-                },
+        let row_norm_s = |backend_config: &[u8]| {
+            let plan = Stage4RowsPlan::decode(backend_config).unwrap().0;
+            let (spec, backward, opts) = plan.row_norm_price_opts().expect("expected RowNorm plan");
+            row_plan_seconds(
+                RowPriceSpec::RowNorm { spec, backward, fixed_ctas: None, opts },
                 rows,
                 cols,
                 &facts,
             )
-            .unwrap(),
-            other => panic!("expected RowNorm plan, got {other:?}"),
+            .unwrap()
         };
 
         let x_d = desc(Dtype::Bf16, vec![rows.into(), cols.into()]);

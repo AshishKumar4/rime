@@ -460,8 +460,14 @@ int rime_run_client(const PJRT_Api* api, const char* program, size_t size) {
     CHECK(failed(api, api->PJRT_Executable_Serialize(&missing), PJRT_Error_Code_INVALID_ARGUMENT));
     ARGS(PJRT_Buffer_UnsafePointer, unsafe_pointer);
     CHECK(failed(api, api->PJRT_Buffer_UnsafePointer(&unsafe_pointer), PJRT_Error_Code_INVALID_ARGUMENT));
+    ARGS(PJRT_Client_DmaMap, dma_map);
+    CHECK(failed(api, api->PJRT_Client_DmaMap(&dma_map), PJRT_Error_Code_UNIMPLEMENTED));
     ARGS(PJRT_TopologyDescription_Create, topology);
-    CHECK(failed(api, api->PJRT_TopologyDescription_Create(&topology), PJRT_Error_Code_UNIMPLEMENTED));
+    CALL(PJRT_TopologyDescription_Create, topology);
+    CHECK(topology.topology != NULL);
+    ARGS(PJRT_TopologyDescription_Destroy, topology_destroy);
+    topology_destroy.topology = topology.topology;
+    CALL(PJRT_TopologyDescription_Destroy, topology_destroy);
   }
 
   create.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;

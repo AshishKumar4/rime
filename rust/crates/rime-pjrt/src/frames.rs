@@ -140,9 +140,10 @@ pub(crate) fn frames(
     let Local { program, inputs, shared, local_inputs, .. } = local;
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
+    let narrowed_casts = if target.device.is_some() { narrowed_cast_targets(program) } else { HashMap::new() };
     let (device, kernels) = (target.device.as_ref(), &target.kernels);
     if let Some(device) = device {
-        prewarm_kernels(program, main, (device, deterministic), kernels);
+        prewarm_kernels(program, main, (device, deterministic), kernels, &narrowed_casts);
     }
     let mut writer = Writer {
         program: &mut *program,
@@ -156,10 +157,97 @@ pub(crate) fn frames(
         same: HashMap::new(),
         fixed,
         shared,
+        narrowed_casts,
     };
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, local_inputs, refused);
     Ok(frame)
+}
+
+/// Narrowing target for a single-use `f32` GEMM/GMM/TGMM/Dot result consumed by a same-body
+/// `Op::Convert` to `bf16`/`f16` (directly or through single-use byte-preserving `Reshape`
+/// or unit-dim `Broadcast`, such as `[1, M, N] -> [M, N]` emitted by `for_kernels`).
+#[derive(Clone)]
+struct NarrowTarget {
+    /// Value with the product's shape and narrowed element type passed to `Kernel::for_narrowed_output`.
+    narrow_out: Value,
+    /// The original `Op::Convert` result value.
+    convert_dst: Value,
+    /// Single-use intermediate values (`Reshape` / unit-`Broadcast`) skipped when narrowing succeeds.
+    mids: Vec<Value>,
+}
+
+/// Maps each `f32` GEMM/GMM/TGMM/Dot result whose sole program-wide consumer chain is a same-body
+/// sequence of single-use `Reshape` / unit-dim `Broadcast` ending in `Op::Convert` to `bf16`/`f16`
+/// to its [`NarrowTarget`]. Shared by `prewarm_kernels` and `Writer::frame` so neither compiles an
+/// unused wide kernel.
+fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> {
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for node in &body.nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *uses.entry(v).or_insert(0) += 1;
+            }
+        }
+        for &v in &body.results {
+            *uses.entry(v).or_insert(0) += 1;
+        }
+    }
+    let mut pending: Vec<(Value, Value, Vec<Value>)> = Vec::new();
+    for body in &program.bodies {
+        let mut sole_convert: HashMap<Value, Value> = HashMap::new();
+        let mut sole_pass: HashMap<Value, Value> = HashMap::new();
+        for node in &body.nodes {
+            if let (Op::Convert, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && uses.get(&src) == Some(&1)
+                && program.values[src].element == Element::F32
+                && matches!(program.values[dst].element, Element::Bf16 | Element::F16)
+            {
+                sole_convert.insert(src, dst);
+            } else if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
+                && uses.get(&src) == Some(&1)
+                && program.values[src].element == Element::F32
+                && crate::simplify::is_same_bytes(&node.op, &program.values[src], &program.values[dst])
+            {
+                sole_pass.insert(src, dst);
+            }
+        }
+        for node in &body.nodes {
+            let &[out] = &node.results[..] else { continue };
+            let mut cur = out;
+            let mut mids = Vec::new();
+            let convert_dst = loop {
+                if let Some(&dst) = sole_convert.get(&cur) {
+                    break Some(dst);
+                }
+                if let Some(&next) = sole_pass.get(&cur) {
+                    mids.push(next);
+                    cur = next;
+                } else {
+                    break None;
+                }
+            };
+            if let Some(convert_dst) = convert_dst
+                && crate::kernel::narrowed_composite_node(program, node, convert_dst).is_some()
+            {
+                pending.push((out, convert_dst, mids));
+            }
+        }
+    }
+    let mut targets = HashMap::with_capacity(pending.len());
+    for (out, convert_dst, mids) in pending {
+        let needs_reshape = program.values[out].dims != program.values[convert_dst].dims;
+        let narrow_out = if needs_reshape {
+            let dims = program.values[out].dims.clone();
+            let element = program.values[convert_dst].element;
+            program.values.push(Shape { element, dims });
+            program.values.len() - 1
+        } else {
+            convert_dst
+        };
+        targets.insert(out, NarrowTarget { narrow_out, convert_dst, mids });
+    }
+    targets
 }
 
 /// Pre-warms `kernels` across all reachable composite and product nodes in parallel so `Writer::frame`
@@ -169,6 +257,7 @@ fn prewarm_kernels(
     main: usize,
     (device, deterministic): (&rime_xla::wire::DeviceTarget, bool),
     kernels: &Kernels,
+    narrowed_casts: &HashMap<Value, NarrowTarget>,
 ) {
     let mut bodies = vec![main];
     let mut seen = HashSet::from([main]);
@@ -233,6 +322,21 @@ fn prewarm_kernels(
                     let Some(&node) = nodes.get(idx) else {
                         break;
                     };
+                    if let &[out] = &node.results[..]
+                        && let Some(target) = narrowed_casts.get(&out)
+                        && matches!(
+                            Kernel::for_narrowed_output(
+                                program,
+                                node,
+                                target.narrow_out,
+                                (device, deterministic),
+                                kernels,
+                            ),
+                            Ok(Some(_))
+                        )
+                    {
+                        continue;
+                    }
                     let _ = Kernel::for_node(program, node, (device, deterministic), kernels);
                 }
             });
@@ -303,6 +407,8 @@ struct Writer<'p> {
     fixed: HashMap<Value, i128>,
     /// Loops and branches whose condition the program says is the same on all devices.
     shared: &'p BTreeSet<usize>,
+    /// Single-use `f32` composite/product outputs eligible for direct epilogue narrowing into their sole `Convert`.
+    narrowed_casts: HashMap<Value, NarrowTarget>,
 }
 
 impl Writer<'_> {
@@ -332,10 +438,59 @@ impl Writer<'_> {
         let Body { args, nodes, results } = self.program.bodies[of].clone();
         let mut left: Vec<Node> = nodes.into_iter().rev().collect();
         let mut work = Vec::new();
+        let mut skipped_converts: HashSet<Value> = HashSet::new();
+        let mut skipped_mids: HashSet<Value> = HashSet::new();
+        let mut reshaped_converts: HashMap<Value, Value> = HashMap::new();
         while let Some(mut node) = left.pop() {
+            if let &[res] = &node.results[..] {
+                if skipped_mids.remove(&res) {
+                    continue;
+                }
+                if matches!(node.op, Op::Convert) {
+                    if skipped_converts.remove(&res) {
+                        continue;
+                    }
+                    if let Some(narrow_out) = reshaped_converts.remove(&res) {
+                        work.push(Work {
+                            reads: vec![narrow_out],
+                            writes: vec![res],
+                            doing: Doing::Node(Node {
+                                op: Op::Reshape,
+                                operands: vec![narrow_out],
+                                results: vec![res],
+                                captures: Vec::new(),
+                            }),
+                        });
+                        continue;
+                    }
+                }
+            }
             let captured = self.named(&node.captures);
             node.operands = self.named(&node.operands);
             if let Some(device) = self.device {
+                if let &[out] = &node.results[..]
+                    && let Some(target) = self.narrowed_casts.get(&out).cloned()
+                    && let Some(kernel) = Kernel::for_narrowed_output(
+                        self.program,
+                        &node,
+                        target.narrow_out,
+                        (device, self.deterministic),
+                        self.kernels,
+                    )?
+                {
+                    skipped_mids.extend(&target.mids);
+                    if target.narrow_out != target.convert_dst {
+                        reshaped_converts.insert(target.convert_dst, target.narrow_out);
+                    } else {
+                        skipped_converts.insert(target.convert_dst);
+                    }
+                    work.push(Work {
+                        reads: node.operands,
+                        writes: vec![target.narrow_out],
+                        doing: Doing::Kernel(kernel),
+                    });
+                    continue;
+                }
                 match Kernel::for_node(self.program, &node, (device, self.deterministic), self.kernels)? {
                     Found::Kernel(kernel) => {
                         let Node { operands: reads, results: writes, .. } = node;

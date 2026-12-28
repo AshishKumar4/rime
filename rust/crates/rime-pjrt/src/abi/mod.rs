@@ -25,7 +25,7 @@ use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, null, null_mut};
 use std::slice;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use types::*;
 
@@ -481,6 +481,14 @@ impl Shardings {
     }
 }
 
+/// Owned array of PJRT cost-analysis properties pointing at `ExecutableHandle::plan_report`.
+struct CostProperties([PJRT_NamedValue; 1]);
+
+// SAFETY: `CostProperties` holds immutable pointers to a `'static` key and to the immutable buffer
+// owned by `ExecutableHandle::plan_report` (which drops after `cost_properties`).
+unsafe impl Send for CostProperties {}
+unsafe impl Sync for CostProperties {}
+
 struct ExecutableHandle {
     executable: Arc<Executable>,
     code_bytes: usize,
@@ -495,6 +503,9 @@ struct ExecutableHandle {
     output_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
     input_shardings: Shardings,
     output_shardings: Shardings,
+    /// Declared before `plan_report` so it drops before the buffer it points into.
+    cost_properties: OnceLock<CostProperties>,
+    plan_report: OnceLock<String>,
 }
 
 impl Drop for ExecutableHandle {
@@ -826,8 +837,28 @@ impl ExecutableHandle {
             output_layouts: outputs.iter().map(layout).collect(),
             input_shardings: Shardings::new(&compiled.splits.0),
             output_shardings: Shardings::of_results(&compiled.splits.1),
+            cost_properties: OnceLock::new(),
+            plan_report: OnceLock::new(),
             executable,
         }
+    }
+
+    fn cost_analysis(&self) -> &[PJRT_NamedValue] {
+        let properties = self.cost_properties.get_or_init(|| {
+            let report = self.plan_report.get_or_init(|| {
+                crate::plan::encode_report(&crate::plan::of(self.executable.compiled()))
+            });
+            CostProperties([PJRT_NamedValue {
+                struct_size: size_of::<PJRT_NamedValue>(),
+                extension_start: null_mut(),
+                name: crate::plan::COST_ANALYSIS_KEY.as_ptr().cast(),
+                name_size: crate::plan::COST_ANALYSIS_KEY.len(),
+                type_: PJRT_NamedValue_kString,
+                value: PJRT_NamedValue_Value { string_value: report.as_ptr().cast() },
+                value_size: report.len(),
+            }])
+        });
+        &properties.0
     }
 }
 
@@ -1264,11 +1295,16 @@ functions! {
             unsafe { drop_handle::<_, Vec<u8>>(serialized) };
         }
         let topology: &TopologyHandle = behind((*args).topology)?;
-        let serialized = Box::new(crate::serial::write_topology(
+        let payload = crate::serial::write_topology(
             &topology.name,
             &topology.version,
             &topology.target,
-        )?);
+        )?;
+        let serialized = Box::new(crate::options::write_topology_proto(
+            &topology.name,
+            &topology.version,
+            &payload,
+        ));
         ((*args).serialized_bytes, (*args).serialized_bytes_size) =
             (serialized.as_ptr().cast(), serialized.len());
         (*args).serialized_topology = Box::into_raw(serialized).cast();
@@ -1277,7 +1313,11 @@ functions! {
 
     fn topology_deserialize(args: PJRT_TopologyDescription_Deserialize_Args) {
         let bytes = elements((*args).serialized_topology.cast::<u8>(), (*args).serialized_topology_size)?;
-        let (name, version, target) = crate::serial::read_topology(bytes)?;
+        let env = crate::options::read_topology_proto(bytes)?;
+        let (name, version, target) = crate::serial::read_topology(env.payload)?;
+        if env.name.is_some_and(|n| n != name) || env.version.is_some_and(|v| v != version) {
+            return Err(Error::invalid("topology proto header disagrees with Rime topology payload"));
+        }
         let handle = TopologyHandle::standalone(name, version, target)?;
         (*args).topology = Box::into_raw(Box::new(handle)).cast();
     }
@@ -1658,7 +1698,9 @@ functions! {
     }
 
     fn executable_cost(args: PJRT_Executable_GetCostAnalysis_Args) {
-        ((*args).num_properties, (*args).properties) = (0, null());
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        let properties = executable.cost_analysis();
+        ((*args).num_properties, (*args).properties) = (properties.len(), properties.as_ptr());
     }
 
     fn executable_output_types(args: PJRT_Executable_OutputElementTypes_Args) {
@@ -1979,34 +2021,24 @@ fn copy(
     Ok(BufferHandle::give(from.buffer.copy_to(device, space)?, place))
 }
 
-/// Adds `value` to a protocol buffer message, seven bits in each byte.
-fn varint(message: &mut Vec<u8>, value: u64) {
-    let mut left = value;
-    while left >= 0x80 {
-        message.push(left as u8 | 0x80);
-        left >>= 7;
-    }
-    message.push(left as u8);
-}
-
 /// Adds field `number` to a protocol buffer message: the integers in `values`, one after the other.
 fn packed(message: &mut Vec<u8>, number: u8, values: impl IntoIterator<Item = u64>) {
     let mut all = Vec::new();
-    values.into_iter().for_each(|value| varint(&mut all, value));
+    values.into_iter().for_each(|value| crate::options::write_varint(&mut all, value));
     message.push(number << 3 | 2);
-    varint(message, all.len() as u64);
+    crate::options::write_varint(message, all.len() as u64);
     message.append(&mut all);
 }
 
 /// XLA's `DeviceAssignmentProto` for one replica of a partition on each of `devices`.
 fn assignment(devices: &[i64]) -> Vec<u8> {
     let mut message = vec![0x08, 1, 0x10];
-    varint(&mut message, devices.len() as u64);
+    crate::options::write_varint(&mut message, devices.len() as u64);
     for device in devices {
         let mut one = Vec::new();
         packed(&mut one, 1, [*device as u64]);
         message.push(0x1a);
-        varint(&mut message, one.len() as u64);
+        crate::options::write_varint(&mut message, one.len() as u64);
         message.append(&mut one);
     }
     message
