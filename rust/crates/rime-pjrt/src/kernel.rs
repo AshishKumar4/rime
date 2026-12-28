@@ -25,7 +25,7 @@ use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_
 use rime_xla::stage4_gemm_ext::{
     COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
-use rime_xla::stage4_indexer::{COMPOSITE_INDEXER_SCORES, IndexerPlan};
+use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
 use rime_xla::stage4_rows::MAGIC_STAGE4_ROWS_PLAN;
 use rime_xla::wire::{
@@ -71,6 +71,10 @@ impl KernelCost {
             unknown_work: false,
             folded_provenance: None,
         }
+    }
+
+    const fn unknown() -> Self {
+        Self { unknown_work: true, ..Self::exact(0.0) }
     }
 
     pub(crate) fn merge_folded(self, other: Self) -> Self {
@@ -912,36 +916,14 @@ fn work_of(
         return Ok((0.0, turns, KernelCost::default()));
     }
     let Some(family) = schema_for(name).map(|s| s.family) else {
-        return Ok((
-            0.0,
-            0.0,
-            KernelCost {
-                hardware_flops: 0.0,
-                model_flops: 0.0,
-                bounded: false,
-                exact_group: None,
-                unknown_work: true,
-                folded_provenance: None,
-            },
-        ));
+        return Ok((0.0, 0.0, KernelCost::unknown()));
     };
     let (products, cost) = match family {
         CompositeFamily::Rows | CompositeFamily::Reduction | CompositeFamily::ChannelWalk | CompositeFamily::BitPacking => {
             return Ok((0.0, 0.0, KernelCost::default()));
         }
         CompositeFamily::AttentionPrefill => {
-            return Ok((
-                0.0,
-                0.0,
-                KernelCost {
-                    hardware_flops: 0.0,
-                    model_flops: 0.0,
-                    bounded: false,
-                    exact_group: None,
-                    unknown_work: true,
-                    folded_provenance: None,
-                },
-            ));
+            return Ok((0.0, 0.0, KernelCost::unknown()));
         }
         // The plan restores packed depths and pre-gate widths. In both
         // grouped directions its rows already count every group's tokens.
@@ -1343,7 +1325,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     // Lightning indexer scores (`rime.indexer_scores`): exact when dense without runtime bounds,
     // clamping padded `chunk > total_keys` to `total_keys`; bounded when `has_live`, `has_offset`,
     // or `paged` (which can mask `-1` / out-of-pool page IDs at runtime) is set.
-    request.composite_name = COMPOSITE_INDEXER_SCORES.into();
+    request.composite_name = rime_xla::stage4_indexer::COMPOSITE_INDEXER_SCORES.into();
     request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, 128, 64])];
     request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
     request.attrs = vec![("scale".into(), AttrValue::F64(0.125))];
