@@ -1017,6 +1017,7 @@ pub enum PtxInst<R = Reg> {
         bar: Addr<R>,
         peers: Option<Operand<R>>,
         cta_group_2: bool,
+        gather4: bool,
     },
     /// Tiled TMA store of the copy box at `coords` (innermost first) from shared memory at `src`
     /// into the global tensor of `map`, tracked by the bulk async-group (`.bulk_group`).
@@ -1247,13 +1248,14 @@ impl<R> PtxInst<R> {
             }
             Self::ClusterArrive => PtxInst::ClusterArrive,
             Self::ClusterWait => PtxInst::ClusterWait,
-            Self::TmaLoad { dst, map, coords, bar, peers, cta_group_2 } => PtxInst::TmaLoad {
+            Self::TmaLoad { dst, map, coords, bar, peers, cta_group_2, gather4 } => PtxInst::TmaLoad {
                 dst: dst.map(f),
                 map: f(Use, map),
                 coords: map_operands(coords, f),
                 bar: bar.map(f),
                 peers: peers.as_ref().map(|p| p.map(f)),
                 cta_group_2: *cta_group_2,
+                gather4: *gather4,
             },
             Self::TmaStore { map, coords, src } => PtxInst::TmaStore {
                 map: f(Use, map),
@@ -1594,22 +1596,30 @@ impl<R> PtxInst<R> {
             Self::MapaCluster { bits64: false, .. } => "mapa.shared::cluster.u32".into(),
             Self::ClusterArrive => "barrier.cluster.arrive.release.aligned".into(),
             Self::ClusterWait => "barrier.cluster.wait.acquire.aligned".into(),
-            Self::TmaLoad { coords, peers: None, cta_group_2: false, .. } => format!(
-                "cp.async.bulk.tensor.{}d.shared::cta.global.tile.mbarrier::complete_tx::bytes",
-                coords.len()
-            ),
-            Self::TmaLoad { coords, peers: Some(_), cta_group_2: false, .. } => format!(
-                "cp.async.bulk.tensor.{}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
-                coords.len()
-            ),
-            Self::TmaLoad { coords, peers: None, cta_group_2: true, .. } => format!(
-                "cp.async.bulk.tensor.{}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes",
-                coords.len()
-            ),
-            Self::TmaLoad { coords, peers: Some(_), cta_group_2: true, .. } => format!(
-                "cp.async.bulk.tensor.{}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster",
-                coords.len()
-            ),
+            Self::TmaLoad { coords, peers, cta_group_2, gather4, .. } => {
+                let dim = if *gather4 { 2 } else { coords.len() };
+                let mcast = if peers.is_some() { ".multicast::cluster" } else { "" };
+                match (*cta_group_2, *gather4, peers.is_some()) {
+                    (false, false, false) => format!(
+                        "cp.async.bulk.tensor.{dim}d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
+                    ),
+                    (false, false, true) => format!(
+                        "cp.async.bulk.tensor.{dim}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster"
+                    ),
+                    (false, true, false) => format!(
+                        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes"
+                    ),
+                    (false, true, true) => format!(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.multicast::cluster"
+                    ),
+                    (true, false, _) => format!(
+                        "cp.async.bulk.tensor.{dim}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes{mcast}"
+                    ),
+                    (true, true, _) => format!(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes{mcast}.cta_group::2"
+                    ),
+                }
+            }
             Self::TmaStore { coords, .. } => format!(
                 "cp.async.bulk.tensor.{}d.global.shared::cta.bulk_group",
                 coords.len()
@@ -2386,7 +2396,8 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             let bar = args.addr()?;
             let peers = if opcode.contains(".multicast::cluster") { Some(args.operand()?) } else { None };
             let cta_group_2 = opcode.contains(".cta_group::2");
-            Some(PtxInst::TmaLoad { dst, map, coords, bar, peers, cta_group_2 })
+            let gather4 = opcode.contains(".tile::gather4");
+            Some(PtxInst::TmaLoad { dst, map, coords, bar, peers, cta_group_2, gather4 })
         }
         (_, "griddepcontrol.wait") => Some(PtxInst::DependencyWait),
         (_, "griddepcontrol.launch_dependents") => Some(PtxInst::LaunchDependents),

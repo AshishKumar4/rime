@@ -187,7 +187,8 @@ fn blackwell_tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: G
     if !req.kind.is_tgmm() { return false; }
     let TgmmLoads::MnMajor { a, b } = TgmmLoads::planned(*req, *plan, reads) else { return false };
     let asynchronous = |columns| crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, columns) >= 4;
-    a.tma || b.tma || reads.a.is_some() || reads.b.is_some() || !asynchronous(req.n) || !asynchronous(req.k)
+    (a.tma && !a.gather4) || (b.tma && !b.gather4) || reads.a.is_some() || reads.b.is_some()
+        || (!a.tma && !asynchronous(req.n)) || (!b.tma && !asynchronous(req.k))
 }
 
 /// Expected M-row tile count across `req.groups` ragged expert groups (shared by `gemm_tiles`
@@ -450,7 +451,8 @@ fn gemm_chains(
     let mut producers = Vec::new();
     let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
     let stage_settle = |a_rows_cta: u32, b_rows_cta: u32| -> Option<(f64, bool)> {
-        let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows);
+        let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
+            && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(*req, *plan);
         let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
         let mut fenced = 0.0;
         let mut settles = false;

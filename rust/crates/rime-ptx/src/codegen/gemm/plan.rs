@@ -881,9 +881,31 @@ pub const fn tgmm_mn_rows(req: GemmPlanRequest) -> bool {
 /// threads copy any other operand as it lies into the same atoms.
 pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered: bool, columns: u32) -> bool {
     if gathered {
-        return false;
+        if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+            return false;
+        }
+        return tgmm_mn_rows(req)
+            && matches!(
+                gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128),
+                Some(SwizzleMode::B32 | SwizzleMode::B64 | SwizzleMode::B128)
+            );
     }
     tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
+}
+
+/// Whether Blackwell `GroupedGmm` (`GatheredRows`) loads A via hardware `TMA gather4`
+/// (`box_dim = [atom_elems, 1]`, eliminating Warp 6/7 `cp.async` staging and unlocking
+/// `.cta_group::2` direct TMA arrival).
+pub fn blackwell_gmm_a_gather4(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
+    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let local_m = plan.tile_m / cta_div;
+    matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && req.kind == GemmKernelKind::GroupedGmm
+        && matches!(req.gather_mode, GemmGatherMode::GatheredRows)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && local_m.is_multiple_of(4)
+        && crate::codegen::tma::tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k) >= 32
 }
 
 /// Whether a kernel gradient's rows lie MN-major in its stages on Blackwell (`tgmm_mn_rows`, of a type `tcgen05` reads so,
@@ -2586,12 +2608,27 @@ fn gemm_loaded_rows(
     // back to scalar `Transposed` staging with zero TMA descriptors.
     if tgmm_mn_rows(req) {
         let reads = GemmReads { a: Some(rows.a_raw), b: Some(rows.b_raw) };
-        let ok = tgmm_mn_reads_supported(reads)
-            && tgmm_mn_atom_swizzles(exec_family, req.dtype, tgmm_a_cols, local_n).is_some();
-        return if ok {
-            rows
+        let atom_swz = if tgmm_mn_reads_supported(reads) {
+            tgmm_mn_atom_swizzles(exec_family, req.dtype, tgmm_a_cols, local_n)
         } else {
-            GemmRows { a_tma: false, b_tma: false, ..rows }
+            None
+        };
+        return match atom_swz {
+            Some((a_swz, b_swz)) => {
+                let [g_a, g_b] = tgmm_gathers(req.gather_mode);
+                let g4_ok = |swz: SwizzleMode| {
+                    matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                        && !matches!(swz, SwizzleMode::None)
+                        && tile_k.is_multiple_of(4)
+                        && tile_k <= 128
+                };
+                GemmRows {
+                    a_tma: rows.a_tma && (!g_a || g4_ok(a_swz)),
+                    b_tma: rows.b_tma && (!g_b || g4_ok(b_swz)),
+                    ..rows
+                }
+            }
+            None => GemmRows { a_tma: false, b_tma: false, ..rows },
         };
     }
     let box_fits = gemm_tma_swizzle_legal(exec_family, req.dtype, tile_k, swizzle);

@@ -5013,20 +5013,20 @@ impl<'a> Machine<'a> {
         let pipelines = &mut coverage.pipelines;
         let issued_by = |done: Completion| issued.get(&done).map_or(0, |(pc, _)| *pc);
         let mut longest = 0;
-        let mut note = |stages: &Stages, waits: &OwnWaits| {
-            let trip = pipelines.note_batches(&program.loops, queues, &stages.batches, waits, issued_by);
+        let mut note = |issuer: Option<usize>, stages: &Stages, waits: &OwnWaits| {
+            let trip = pipelines.note_batches(issuer, &program.loops, queues, &stages.batches, waits, issued_by);
             longest = longest.max(trip);
         };
         for (c, cta) in ctas.iter().enumerate() {
-            note(&cta.loads, &own);
+            note(None, &cta.loads, &own);
             let first = copy_comps + (c * cta.warps.len()) as u32;
             let copies = OwnWaits::Copies(first..first + cta.warps.len() as u32);
             for (w, warp) in cta.warps.iter().enumerate() {
-                note(&warp.copies_of_lane_0, &copies);
+                note(Some(w), &warp.copies_of_lane_0, &copies);
                 warp.fills
                     .iter()
                     .filter(|(pc, _)| fed.contains(&(c, w, **pc)))
-                    .for_each(|(_, fills)| note(&fills.stages, &own));
+                    .for_each(|(_, fills)| note(Some(w), &fills.stages, &own));
             }
         }
         for cta in ctas.iter() {
@@ -5510,9 +5510,16 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::TmaLoad { dst, map, coords, bar, peers, cta_group_2 } => {
+            PtxInst::TmaLoad { dst, map, coords, bar, peers, cta_group_2, gather4 } => {
                 for lane in lanes(mask) {
-                    self.tma_load((c, w, lane), pc, (dst, *map, coords, bar), peers.as_ref(), *cta_group_2)?;
+                    self.tma_load(
+                        (c, w, lane),
+                        pc,
+                        (dst, *map, coords, bar),
+                        peers.as_ref(),
+                        *cta_group_2,
+                        *gather4,
+                    )?;
                 }
                 Ok(Next::Advance)
             }
@@ -6904,6 +6911,7 @@ impl<'a> Machine<'a> {
         (dst, map, coords, bar): (&Addr<u32>, u32, &[Operand<u32>], &Addr<u32>),
         peers: Option<&Operand<u32>>,
         cta_group_2: bool,
+        gather4: bool,
     ) -> Step<()> {
         let (c, w, lane) = place;
         let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
@@ -6915,26 +6923,52 @@ impl<'a> Machine<'a> {
         if shape.is_output {
             return Err("TMA load reads from an output tensor map".into());
         }
-        if coords.len() != usize::from(shape.rank) {
+        if gather4 {
+            if shape.rank != 2 || shape.rows != 1 || coords.len() != 5 {
+                return Err(format!(
+                    "TMA gather4 requires rank-2 box_rows=1 and 5 coordinates, got rank={}, rows={}, coords={}",
+                    shape.rank,
+                    shape.rows,
+                    coords.len()
+                ));
+            }
+        } else if coords.len() != usize::from(shape.rank) {
             return Err(format!(
                 "TMA load has {} coordinates for a rank-{} tensor map",
                 coords.len(),
                 shape.rank
             ));
         }
-        let mut at_coords = Vec::with_capacity(coords.len());
-        for coord in coords {
-            // Coordinates are signed: a box may start before a dimension's first element.
-            at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
-        }
         let targets = self.cta_mask(place, peers)?;
-        if let Some(tally) = self.tally.as_deref_mut() {
-            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Copy)?;
+        let eff_shape = if gather4 { BoxShape { rows: 4, ..shape } } else { shape };
+        if self.tally.is_some() {
+            let mut at_coords = Vec::with_capacity(coords.len());
+            for coord in coords {
+                // Coordinates are signed: a box may start before a dimension's first element.
+                at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
+            }
+            if let Some(tally) = self.tally.as_deref_mut() {
+                if gather4 {
+                    for &y in &at_coords[1..5] {
+                        tally.tensor_copy(index as usize, &[at_coords[0], y], shape.bytes().into(), Global::Copy)?;
+                    }
+                } else {
+                    tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Copy)?;
+                }
+            }
+        } else if !gather4 {
+            for coord in coords {
+                self.known_operand(place, coord, "a tile coordinate")?;
+            }
+        } else {
+            // `tile::gather4` column coordinate is tile/K-derived; dynamic row indices from global
+            // gather tables remain symbolic when running without concrete buffers.
+            self.known_operand(place, &coords[0], "a tile coordinate")?;
         }
         let at = self.shared_addr(place, dst)?;
         self.check_aligned(at, 128)?;
         let by = self.agent(c, w, lane, Proxy::Async);
-        let pieces = shape.pieces(at);
+        let pieces = eff_shape.pieces(at);
         // PTX §9.7.10.28.5.3: `.cta_group::2.shared::cluster` writes into each destination CTA's
         // local shared memory while delivering `complete_tx` onto the `mapa`-selected partner rank
         // (non-multicast: `bar_cta`; multicast: `(target / 2) * 2 + (bar_cta % 2)`). Standard TMA
@@ -6964,7 +6998,7 @@ impl<'a> Machine<'a> {
                 self.ctas[c].warps[w].touch_cluster(1 << lane);
             }
             let index = self.visible_barrier(sig_cta, by, bar_off)?;
-            self.note_load(place, pc, index, &pieces, (shape.bytes(), targets))?;
+            self.note_load(place, pc, index, &pieces, (eff_shape.bytes(), targets))?;
         }
         for target in (0..self.ctas.len()).filter(|t| (targets >> t) & 1 == 1) {
             let sig_cta = sig_for(target);
@@ -6976,7 +7010,7 @@ impl<'a> Machine<'a> {
             for &piece in &pieces {
                 self.shared_write(target, by, piece, access, None, Val::unknown(pc))?;
             }
-            self.deliver(sig_cta, by, bar_off, shape.bytes())?;
+            self.deliver(sig_cta, by, bar_off, eff_shape.bytes())?;
         }
         Ok(())
     }

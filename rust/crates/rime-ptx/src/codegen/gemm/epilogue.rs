@@ -879,6 +879,146 @@ impl<'a> TmaLoadCluster<'a> {
             ),
         }
     }
+
+    pub fn gather4_scope(self) -> &'static str {
+        match self {
+            Self::Paired2Cta => {
+                "shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
+            }
+            _ => "shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes",
+        }
+    }
+}
+
+/// Scratch registers used by `emit_gather4_load_indices` and `emit_tma_gather4_atoms`.
+pub(crate) fn gather4_registers() -> [PtxRegDecl; 3] {
+    [
+        PtxRegDecl::named(PtxType::Pred, &["%p_g4"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_g4_buf", "%r_g4_ptr", "%r_g4_dst", "%r_g4_q", "%r_g4_col",
+                "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3",
+                "%r_g4_r", "%r_g4_v", "%r_g4_t",
+            ],
+        ),
+        PtxRegDecl::named(PtxType::U64, &["%rd_g4_p"]),
+    ]
+}
+
+/// Cooperatively loads `rows` (`rows % 4 == 0`) gather indices across all 32 lanes of one warp
+/// from `gather_ptr[base_row .. row_lim]` into 16B-aligned SMEM `gbuf_reg[0..4*rows]`, clamping
+/// rows `>= row_lim` and indices `< 0` or `>= m_src` to `-1` (`0xffffffff`, hardware zero-fill),
+/// followed by `bar.warp.sync 0xffffffff`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_gather4_load_indices(
+    body: &mut Vec<String>,
+    rows: u32,
+    (base_row, row_lim): (&str, &str),
+    (gather_ptr, m_src): (&str, &str),
+    gbuf_reg: &str,
+    tag: &str,
+) {
+    debug_assert!(rows > 0 && rows.is_multiple_of(4));
+    body.push("shl.b32 %r_g4_ptr, %r_lane, 2;".into());
+    body.push(format!("add.u32 %r_g4_ptr, {gbuf_reg}, %r_g4_ptr;"));
+    let rounds = rows.div_ceil(32);
+    for round in 0..rounds {
+        let base_off = round * 32;
+        if round == 0 {
+            body.push("mov.u32 %r_g4_r, %r_lane;".into());
+        } else {
+            body.push(format!("add.u32 %r_g4_r, %r_lane, {base_off};"));
+        }
+        let partial = (round + 1) * 32 > rows;
+        if partial {
+            body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {rows};"));
+            body.push(format!("@!%p_g4 bra L_G4I_SKIP_{tag}_{round};"));
+        }
+        body.push(format!("add.u32 %r_g4_r, {base_row}, %r_g4_r;"));
+        body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {row_lim};"));
+        body.push("mov.u32 %r_g4_v, 0xffffffff;".into());
+        body.push(format!("@!%p_g4 bra L_G4I_ST_{tag}_{round};"));
+        body.push("mul.wide.u32 %rd_g4_p, %r_g4_r, 4;".into());
+        body.push(format!("add.u64 %rd_g4_p, {gather_ptr}, %rd_g4_p;"));
+        body.push("ld.global.u32 %r_g4_t, [%rd_g4_p];".into());
+        body.push(format!("setp.lt.u32 %p_g4, %r_g4_t, {m_src};"));
+        body.push("@%p_g4 mov.u32 %r_g4_v, %r_g4_t;".into());
+        body.push(format!("L_G4I_ST_{tag}_{round}:"));
+        let smem_off = round * 128;
+        if smem_off == 0 {
+            body.push("st.shared.u32 [%r_g4_ptr], %r_g4_v;".into());
+        } else {
+            body.push(format!("st.shared.u32 [%r_g4_ptr + {smem_off}], %r_g4_v;"));
+        }
+        if partial {
+            body.push(format!("L_G4I_SKIP_{tag}_{round}:"));
+        }
+    }
+    body.push("bar.warp.sync 0xffffffff;".into());
+}
+
+/// Emits Blackwell `cp.async.bulk.tensor.2d...tile::gather4` loads (lane 0) for `rows` gathered
+/// rows × `inner_cols` columns from 2D tensor map `map_reg` (`box_dim = [atom_elems, 1]`) into
+/// swizzled SMEM atoms at `dst_base_reg`, reading 4 row indices per iteration via 16B-aligned
+/// `ld.shared.v4.u32` from `gbuf_reg`. Preserves `col_reg`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_tma_gather4_atoms(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    swizzle: SwizzleMode,
+    inner_cols: u32,
+    rows: u32,
+    map_reg: &str,
+    dst_base_reg: &str,
+    col_reg: &str,
+    bar_reg: &str,
+    gbuf_reg: &str,
+    cluster: TmaLoadCluster<'_>,
+    tag: &str,
+) {
+    let inner_bytes = dtype.checked_tile_bytes(inner_cols).unwrap_or(0);
+    let atom_bytes = tma_atom_bytes(dtype, swizzle, inner_cols);
+    debug_assert!(atom_bytes >= 32 && rows > 0 && rows.is_multiple_of(4));
+    let num_atoms = inner_bytes.checked_div(atom_bytes).unwrap_or(1).max(1);
+    let inner_tma_elems = if dtype.is_block_scaled_fp4() {
+        inner_cols / 2
+    } else {
+        inner_cols
+    };
+    let atom_elems = inner_tma_elems / num_atoms;
+    let atom_plane_bytes = rows * atom_bytes;
+    let quartet_bytes = 4 * atom_bytes;
+    let num_quartets = rows / 4;
+    let scope = cluster.gather4_scope();
+
+    body.push(format!("mov.u32 %r_g4_ptr, {gbuf_reg};"));
+    body.push(format!("mov.u32 %r_g4_dst, {dst_base_reg};"));
+    body.push("mov.u32 %r_g4_q, 0;".into());
+    body.push(format!("L_G4_Q_{tag}:"));
+    body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
+    for atom in 0..num_atoms {
+        let col_use = if atom == 0 {
+            col_reg
+        } else {
+            body.push(format!("add.u32 %r_g4_col, {col_reg}, {};", atom * atom_elems));
+            "%r_g4_col"
+        };
+        let atom_off = atom * atom_plane_bytes;
+        let dst = if atom_off == 0 {
+            "[%r_g4_dst]".to_string()
+        } else {
+            format!("[%r_g4_dst + {atom_off}]")
+        };
+        body.push(format!(
+            "cp.async.bulk.tensor.2d.{scope} {dst}, [{map_reg}, {{{col_use}, %r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}}], [{bar_reg}];"
+        ));
+    }
+    body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
+    body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
+    body.push("add.u32 %r_g4_q, %r_g4_q, 1;".into());
+    body.push(format!("setp.lt.u32 %p_g4, %r_g4_q, {num_quartets};"));
+    body.push(format!("@%p_g4 bra L_G4_Q_{tag};"));
 }
 
 /// Whether Hopper `2×1` cluster B-multicast can symmetrically peer-slice B across both CTAs

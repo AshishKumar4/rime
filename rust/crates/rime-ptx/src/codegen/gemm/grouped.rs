@@ -338,7 +338,8 @@ fn build_gmm_abi_and_params(
     let w_n_dim: u8 = if spec.b_kn { 2 } else { 1 };
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
-    let a_uses_tma = plan.uses_tma && !has_gather;
+    let a_gather4 = super::plan::blackwell_gmm_a_gather4(req, plan);
+    let a_uses_tma = plan.uses_tma && (!has_gather || a_gather4);
     let w_uses_tma = plan.b_uses_tma;
     // W's second part where it lies in two (`b_parts == 2`, a gated pair's values apart): the next argument,
     // its offsets past it.
@@ -411,8 +412,9 @@ fn build_gmm_abi_and_params(
     if a_uses_tma {
         params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
         param_roles.push(FormalParamRole::TmaInput(0));
+        let a_outer = if a_gather4 { 1 } else { tma_box_m };
         tma_expectations.push(
-            derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
+            derive_expected_tma_spec(0, 2, a_outer, plan.tile_k, req.dtype, plan.swizzle)
                 .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
     } else {
@@ -4620,6 +4622,7 @@ pub(crate) enum TgmmLoads {
 pub(crate) struct MnRows {
     pub(crate) swizzle: SwizzleMode,
     pub(crate) tma: bool,
+    pub(crate) gather4: bool,
 }
 
 impl TgmmLoads {
@@ -4640,6 +4643,7 @@ impl TgmmLoads {
             return if plan.uses_tma { Self::KMajor } else { Self::Transposed };
         }
         let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let gathers = tgmm_gathers(req.gather_mode);
         let reads_ok = super::plan::tgmm_mn_reads_supported(reads);
         match super::plan::tgmm_mn_atom_swizzles(
             plan.family,
@@ -4648,8 +4652,8 @@ impl TgmmLoads {
             plan.tile_n / cta_group,
         ) {
             Some((a, b)) if reads_ok => Self::MnMajor {
-                a: MnRows { swizzle: a, tma: plan.uses_tma },
-                b: MnRows { swizzle: b, tma: plan.b_uses_tma },
+                a: MnRows { swizzle: a, tma: plan.uses_tma, gather4: plan.uses_tma && gathers[0] },
+                b: MnRows { swizzle: b, tma: plan.b_uses_tma, gather4: plan.b_uses_tma && gathers[1] },
             },
             _ => Self::Transposed,
         }
@@ -6342,8 +6346,8 @@ fn tgmm_operand_tma_boxes(
     match loads {
         TgmmLoads::KMajor => [Some((box_a, plan.tile_k, plan.swizzle)), Some((box_b, plan.tile_k, plan.swizzle))],
         TgmmLoads::MnMajor { a, b } => [
-            a.tma.then_some((plan.tile_k, box_a, a.swizzle)),
-            b.tma.then_some((plan.tile_k, box_b, b.swizzle)),
+            a.tma.then_some((if a.gather4 { 1 } else { plan.tile_k }, box_a, a.swizzle)),
+            b.tma.then_some((if b.gather4 { 1 } else { plan.tile_k }, box_b, b.swizzle)),
         ],
         TgmmLoads::Transposed => [None, None],
     }

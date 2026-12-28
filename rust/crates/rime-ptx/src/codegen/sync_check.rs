@@ -220,11 +220,15 @@ fn transaction_bytes(
             )
         });
     stmts[start..=end].iter().try_fold(0u64, |moved, stmt| {
-        let PtxStmt::Op { inst: PtxInst::TmaLoad { map, coords, peers, .. }, .. } = stmt else {
+        let PtxStmt::Op { inst: PtxInst::TmaLoad { map, coords, peers, gather4, .. }, .. } = stmt else {
             return Ok(moved);
         };
         let param = map_parameter(stmts, start, map.as_str())?;
-        let mut bytes = box_bytes(&param, coords.len())?;
+        let dim = if *gather4 { 2 } else { coords.len() };
+        let mut bytes = box_bytes(&param, dim)?;
+        if *gather4 {
+            bytes = bytes.checked_mul(4).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
+        }
         if cluster_mcast && !has_leader_branch && peers.is_some() {
             bytes = bytes.checked_mul(2).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
         }
