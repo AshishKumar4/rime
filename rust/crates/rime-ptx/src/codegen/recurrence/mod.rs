@@ -171,12 +171,13 @@ pub fn select_recurrence_tile(
     let facts = if backward { chunk_facts(facts)? } else { facts };
     if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
         let stripe = |width| {
+            let striped = width < req.key_dim;
             if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
-                && let Ok(full) = derive_recurrence_plan(wy_tile(req, width, req.value_dim), facts)
+                && let Ok(full) = plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.value_dim), facts, striped)
             {
                 return Ok(full);
             }
-            derive_recurrence_plan(wy_tile(req, width, req.requested_value_block), facts)
+            plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.requested_value_block), facts, striped)
         };
         match stripe(req.key_dim) {
             Err(RecurrencePlanError::SmemBudgetExceeded) => {}
@@ -2674,24 +2675,26 @@ mod tests {
         assert!(emit_recurrence_step_ptx_with_facts(step_spec, tight_step_sm80).is_err());
     }
 
-    /// A WY/key launch reserves tiles for its queries, keys and output adjoint only where it copies them ahead
-    /// (`plan::wy_copies_ahead`): on warp tensor cores over one value block. A Hopper launch (its warpgroup's
-    /// accumulators) and a launch streaming its values in blocks keep the compact layout, its stages taking
-    /// those inputs in turn, so the reservation never costs a CTA a share of the SM it would not use.
+    /// A WY/key launch over one value block of its keys whole lays its state over its retired scores, its inputs
+    /// staged as it needs them; in key stripes it keeps its scores and, on warp tensor cores, reserves tiles for
+    /// its queries, keys and output adjoint, which it copies ahead (`plan::wy_copies_ahead`). A Hopper launch
+    /// (its warpgroup's accumulators) and a launch streaming its values in blocks keep the compact layout, its
+    /// stages taking those inputs in turn, so the reservation never costs a CTA a share of the SM it would not
+    /// use.
     #[test]
     fn a_wy_key_launch_reserves_its_copies_tiles_only_where_it_copies_ahead() {
         use crate::codegen::reduction::ReductionIoDType;
 
-        let launch = |sm: TargetSm, value_dim: u32, value_block: u32| {
+        let launch = |sm: TargetSm, decay: DecayKind, key_dim: u32, value_dim: u32, value_block: u32| {
             let req = RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 dtype: MmaDType::Bf16,
-                decay: DecayKind::PerHead,
+                decay,
                 delta_rule: true,
                 batch: 1,
                 seq_len: 128,
                 num_heads: 2,
-                key_dim: 64,
+                key_dim,
                 value_dim,
                 conv_width: 0,
                 has_skip: false,
@@ -2720,16 +2723,28 @@ mod tests {
                 req,
             };
             let facts = chunk_facts(NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
-            let (c, vq) = (64, value_block);
-            let layout = plan::resident_backward_tiles(wy_tile(req, 64, vq), facts, true, c, vq).unwrap();
+            // The stripe and value block its launch plans (`plan_chunk_bwd_wy_key_internal`'s).
+            let planned = select_recurrence_tile(req, facts).unwrap();
+            let (c, stripe, vq) = (64, planned.key_dim, planned.value_block);
+            let striped = stripe < key_dim;
+            let layout =
+                plan::resident_backward_tiles_mode(wy_tile(req, stripe, vq), facts, true, c, vq, striped).unwrap();
             let emitted = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
-            assert_eq!(emitted.smem_bytes, layout.total_bytes, "{sm:?} Dv {value_dim} vb {value_block}");
-            (layout.k_off > layout.q_off, emitted.ptx_text.contains("cp.async.cg"))
+            assert_eq!(emitted.smem_bytes, layout.total_bytes, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
+            // Striped, its state over its scores (the scores' tile after the state's), its inputs' own tiles,
+            // and its copies ahead.
+            (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off,
+             emitted.ptx_text.contains("cp.async.cg"))
         };
-        // A B300's single value block copies ahead into tiles of its own.
-        assert_eq!(launch(TargetSm::Sm103a, 128, 128), (true, true));
+        let head = DecayKind::PerHead;
+        // A B300's single value block of its keys whole lays its state over its scores and copies nothing ahead.
+        assert_eq!(launch(TargetSm::Sm103a, head, 64, 128, 128), (false, true, false, false));
+        // Keys in stripes keep their scores and copy ahead into tiles of their own: a B300's of a keywise decay,
+        // whose whole keys' layout exceeds its shared memory, and an A100's.
+        assert_eq!(launch(TargetSm::Sm103a, DecayKind::PerKeyDim, 256, 128, 128), (true, false, true, true));
+        assert_eq!(launch(TargetSm::Sm80, head, 256, 64, 64), (true, false, true, true));
         // A Hopper launch and a B300 launch streaming two value blocks reserve none and copy nothing ahead.
-        assert_eq!(launch(TargetSm::Sm90a, 128, 128), (false, false));
-        assert_eq!(launch(TargetSm::Sm103a, 256, 128), (false, false));
+        assert_eq!(launch(TargetSm::Sm90a, head, 64, 128, 128), (false, true, false, false));
+        assert_eq!(launch(TargetSm::Sm103a, head, 64, 256, 128), (false, false, false, false));
     }
 }
