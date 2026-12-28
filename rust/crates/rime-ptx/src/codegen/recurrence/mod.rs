@@ -135,6 +135,16 @@ pub fn select_recurrence_tile(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
+    // A chunked launch's plan is its emitter's, on the facts every chunked launch takes (`chunk_facts`).
+    let chunked = matches!(
+        req.kind,
+        RecurrenceKernelKind::ChunkIntra
+            | RecurrenceKernelKind::ChunkState
+            | RecurrenceKernelKind::ChunkOutput
+            | RecurrenceKernelKind::ChunkBwdDqDh
+            | RecurrenceKernelKind::ChunkBwdWyKey
+    );
+    let facts = if chunked { chunk_facts(facts)? } else { facts };
     if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
         let stripe = |width| {
             if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
