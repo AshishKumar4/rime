@@ -750,18 +750,31 @@ impl IntTuple {
         }
     }
 
+    fn size_slice(items: &[Self], idx: usize, acc: u64) -> Result<u64, LayoutError> {
+        if idx >= items.len() {
+            return Ok(acc);
+        }
+        let sub = items[idx].size()?;
+        let next = acc.checked_mul(sub).ok_or(LayoutError::Overflow)?;
+        Self::size_slice(items, idx + 1, next)
+    }
+
     /// Product of all leaf values.
     pub fn size(&self) -> Result<u64, LayoutError> {
         match self {
             Self::Leaf(v) => Ok(*v),
-            Self::Tuple(v) => {
-                let mut acc: u64 = 1;
-                for item in v {
-                    acc = acc.checked_mul(item.size()?).ok_or(LayoutError::Overflow)?;
-                }
-                Ok(acc)
-            }
+            Self::Tuple(v) => Self::size_slice(v, 0, 1),
         }
+    }
+
+    fn is_congruent_slices(a: &[Self], b: &[Self], idx: usize) -> bool {
+        if idx >= a.len() {
+            return true;
+        }
+        if !a[idx].is_congruent(&b[idx]) {
+            return false;
+        }
+        Self::is_congruent_slices(a, b, idx + 1)
     }
 
     /// Whether two `IntTuple` trees have identical nesting structure.
@@ -769,21 +782,25 @@ impl IntTuple {
         match (self, other) {
             (Self::Leaf(_), Self::Leaf(_)) => true,
             (Self::Tuple(a), Self::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.is_congruent(y))
+                a.len() == b.len() && Self::is_congruent_slices(a, b, 0)
             }
             _ => false,
         }
+    }
+
+    fn flatten_slice(items: &[Self], idx: usize, out: &mut Vec<u64>) {
+        if idx >= items.len() {
+            return;
+        }
+        items[idx].flatten(out);
+        Self::flatten_slice(items, idx + 1, out);
     }
 
     /// Flattens leaves in colexicographical left-to-right order.
     pub fn flatten(&self, out: &mut Vec<u64>) {
         match self {
             Self::Leaf(v) => out.push(*v),
-            Self::Tuple(items) => {
-                for item in items {
-                    item.flatten(out);
-                }
-            }
+            Self::Tuple(items) => Self::flatten_slice(items, 0, out),
         }
     }
 }
@@ -803,7 +820,15 @@ impl Layout {
         }
         let mut s_flat = Vec::new();
         shape.flatten(&mut s_flat);
-        if s_flat.contains(&0) {
+        let mut has_zero = false;
+        let mut i = 0usize;
+        while !has_zero && i < s_flat.len() {
+            if s_flat[i] == 0 {
+                has_zero = true;
+            }
+            i += 1;
+        }
+        if has_zero {
             return Err(LayoutError::ZeroExtent);
         }
         Ok(Self { shape, stride })
@@ -842,11 +867,12 @@ impl Layout {
         if s.len() != d.len() {
             return Err(LayoutError::CongruenceMismatch);
         }
-        let modes = s
-            .into_iter()
-            .zip(d)
-            .map(|(shape, stride)| Mode { shape, stride })
-            .collect();
+        let mut modes = Vec::with_capacity(s.len());
+        let mut i = 0usize;
+        while i < s.len() {
+            modes.push(Mode { shape: s[i], stride: d[i] });
+            i += 1;
+        }
         FlatLayout::new(modes)
     }
 

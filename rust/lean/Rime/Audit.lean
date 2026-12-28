@@ -29,6 +29,7 @@ import Rime.Cute.Compose
 import Rime.Cute.Injective
 import Rime.Cute.Swizzle
 import Rime.Cute.Mma
+import Rime.Cute.Copy
 import Rime.Ptx.Ir
 import Rime.Ptx.Storage
 import Rime.Ptx.Descriptors
@@ -640,6 +641,12 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.mma.MmaAtom.mma_sync,
     proof := `Rime.Cute.mma_atom_mma_sync_spec
     domain := "every MmaOperandType: MmaSync atom with m = 16, n = 8, and k * elemBits = 256" },
+  { entry := `rime_cute.mma.MmaAtom.wgmma,
+    proof := `Rime.Cute.mma_atom_wgmma_spec
+    domain := "every MmaOperandType, n, k: Wgmma atom with m = 64 and exact operand_type, n, k" },
+  { entry := `rime_cute.mma.MmaAtom.tcgen05,
+    proof := `Rime.Cute.mma_atom_tcgen05_spec
+    domain := "every MmaOperandType, cta_group, m, n, k, block_scaled: Tcgen05 atom preserving exact hardware shape and scaling metadata" },
   { entry := `rime_cute.mma.MmaAtom.threads,
     proof := `Rime.Cute.mma_atom_threads_spec
     domain := "every MmaAtom: exact participating thread count (32 for MmaSync, 128 for Wgmma/Tcgen05)" },
@@ -746,6 +753,67 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.layout.AxisProjection.project,
     proof := `Rime.Cute.axis_projection_project_spec
     domain := "every valid AxisProjectionOk and rank: panic-free exact projected rank strictly below codomain_size" },
+  { entry := `rime_cute.copy.CopyAtom.spaces,
+    proof := `Rime.Cute.copy_atom_spaces_spec
+    domain := "every CopyAtom variant: exact (source, destination) CopySpace pair" },
+  { entry := `rime_cute.copy.CopyAtom.scope,
+    proof := `Rime.Cute.copy_atom_scope_spec
+    domain := "every CopyAtom variant: exact execution CopyScope (AsyncLeader, Thread, or Warp)" },
+  { entry := `rime_cute.copy.CopyAtom.atom_threads,
+    proof := `Rime.Cute.copy_atom_atom_threads_spec
+    domain := "every CopyAtom variant: exact participating thread count (32 for Warp, 1 for Thread/AsyncLeader)" },
+  { entry := `rime_cute.copy.CopyAtom.bytes_per_thread,
+    proof := `Rime.Cute.copy_atom_bytes_per_thread_spec
+    domain := "every CopyAtom variant: none for descriptor-sized TMA, exact overflow-free per-thread bytes otherwise (bytes, matrices*4, cols_per_warp*4)" },
+  { entry := `rime_cute.layout.IntTuple.size,
+    proof := `Rime.Cute.int_tuple_size_spec
+    domain := "every IntTuple: exact leaf product on Ok, Overflow iff product > u64::MAX whenever all leaves are positive" },
+  { entry := `rime_cute.layout.IntTuple.is_congruent,
+    proof := `Rime.Cute.int_tuple_is_congruent_spec
+    domain := "every pair of IntTuples: exact structural tree congruence decision" },
+  { entry := `rime_cute.layout.IntTuple.flatten,
+    proof := `Rime.Cute.int_tuple_flatten_spec
+    domain := "every IntTuple and buffer with capacity for its leaves: appends leaves in exact left-to-right colexicographical order" },
+  { entry := `rime_cute.layout.Layout.new,
+    proof := `Rime.Cute.layout_new_spec
+    domain := "every (shape, stride) with leaf count <= Usize.max: mutually exclusive CongruenceMismatch, ZeroExtent, and Ok LayoutOk characterization" },
+  { entry := `rime_cute.layout.Layout.flatten,
+    proof := `Rime.Cute.layout_flatten_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Ok FlatLayoutOk lowering preserving layoutFlatModes and exact size" },
+  { entry := `rime_cute.layout.Layout.size,
+    proof := `Rime.Cute.layout_size_spec
+    domain := "every hierarchical Layout: exact product of shape leaves with Overflow iff product > u64::MAX on positive shapes" },
+  { entry := `rime_cute.layout.Layout.cosize,
+    proof := `Rime.Cute.layout_cosize_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: exact flattened cosize on Ok" },
+  { entry := `rime_cute.layout.Layout.crd2idx,
+    proof := `Rime.Cute.layout_crd2idx_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max and flat index: exact flattened colexicographical offset strictly below cosize for all idx < size" },
+  { entry := `rime_cute.copy.TiledCopy.new,
+    proof := `Rime.Cute.tiled_copy_new_spec
+    domain := "every CopyAtom, thr_layout, val_layout: accepts iff both sizes fit u64 (exact on positive shapes)" },
+  { entry := `rime_cute.copy.TiledCopy.num_threads,
+    proof := `Rime.Cute.tiled_copy_num_threads_spec
+    domain := "every TiledCopy: exact thread count (product of thr_layout shape leaves)" },
+  { entry := `rime_cute.copy.TiledCopy.vals_per_thread,
+    proof := `Rime.Cute.tiled_copy_vals_per_thread_spec
+    domain := "every TiledCopy: exact values per thread (product of val_layout shape leaves)" },
+  { entry := `rime_cute.copy.TiledCopy.tile_elements,
+    proof := `Rime.Cute.tiled_copy_tile_elements_spec
+    domain := "every TiledCopy: exact num_threads * vals_per_thread product or Overflow" },
+  { entry := `rime_cute.copy.TiledCopy.tv_to_tile_offset,
+    proof := `Rime.Cute.tiled_copy_tv_to_tile_offset_spec
+    domain := "every TiledCopy with leaf counts <= Usize.max and (thr_idx, val_idx): exact sum crd2idx(thr_layout, thr_idx) + crd2idx(val_layout, val_idx) inside [0, num_threads) x [0, vals_per_thread)" },
+  { entry := `rime_cute.copy.TiledCopy.is_collision_free,
+    proof := `Rime.Cute.tiled_copy_is_collision_free_spec
+    domain := "every TiledCopy with leaf and combined mode counts <= Usize.max: Ok b proves positive shapes and b = true iff distinct (thr_idx, val_idx) pairs in [0, num_threads) x [0, vals_per_thread) map to strictly distinct tile offsets"
+    trusts := [`core.num.U64.abs_diff] },
+  { entry := `rime_cute.subbyte.PackedLayout.byte_and_bit_offset,
+    proof := `Rime.Cute.packed_layout_byte_and_bit_offset_spec
+    domain := "every PackedLayout with leaf counts <= Usize.max and flat index: exact (byte, bit) with bit < 8, byte*8 + bit = crd2idx*elemBits, and byte < storage_bytes for every idx < size" },
+  { entry := `rime_cute.subbyte.PackedLayout.storage_bytes,
+    proof := `Rime.Cute.packed_layout_storage_bytes_spec
+    domain := "every PackedLayout with leaf counts <= Usize.max: exact ceil(cosize * elemBits / 8) byte footprint" },
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
   { entry := `rime_cute.swizzle.Swizzle.apply_u64,
     proof := `Rime.Ptx.swizzle_addresses

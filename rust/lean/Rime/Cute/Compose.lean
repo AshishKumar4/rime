@@ -320,7 +320,7 @@ private theorem flat_layout_clone_spec (self : layout.FlatLayout) :
   step with clone_modes_spec as ⟨v, hv⟩
   cases self; dsimp only at hv ⊢; rw [hv]
 
-private theorem flat_layout_beside_spec (self other : layout.FlatLayout)
+theorem flat_layout_beside_spec (self other : layout.FlatLayout)
     (h : self.modes.length + other.modes.length ≤ Usize.max) :
     layout.FlatLayout.beside self other ⦃ r =>
       r.modes.val = self.modes.val ++ other.modes.val ⦄ := by
