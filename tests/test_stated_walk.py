@@ -383,10 +383,10 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     e2 = w.digest(Color.BLUE, "v", ROOT)[0]
     assert e1 != e2 and asked_enums == []
 
-    # Unnamed `enum.IntFlag` members (`name is None`): `StatedWalk(..., jax_values=True)` emits
-    # the exact checkpoint saved form (`NodeKind::Native` `T3:\0S4:enum\0S{n}:{mod.qual}\0N` / `S{m}:{name}`,
-    # character-counted) without consulting `ask`, while `plain_key` (`KeyMode::Param`) retains
-    # `EnumValue` + `.value` distinction across distinct unnamed flags.
+    # `StatedWalk(..., jax_values=True)` emits the exact checkpoint saved form (`NodeKind::Native`
+    # matching `_keys.parameter_key` precedence: `str`/`int`/`float`/`complex` enum subclasses before
+    # plain `enum.Enum` `T3:\0S4:enum\0S{n}:{mod.qual}\0S{m}:{name}` / `N`) without consulting `ask`,
+    # while `plain_key` (`KeyMode::Param`) retains `EnumValue` + `.value` distinction across flags.
     class Flags(enum.IntFlag):
         A = 1
         B = 2
@@ -394,17 +394,49 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     class OtherFlags(enum.IntFlag):
         A = 1
 
+    class PlainFlag(enum.Flag):
+        A = 1
+
+    class CodeInt(enum.IntEnum):
+        ONE = 1
+
+    class CodeStr(enum.StrEnum):
+        HI = "hi"
+
+    class CodeFloat(float, enum.Enum):
+        HALF = 0.5
+
+    class CodeComplex(complex, enum.Enum):
+        UNIT = 1.0 + 2.0j
+
     f0, f1, f2, fab = Flags(0), Flags.A, Flags(4), Flags.A | Flags.B
     of0 = OtherFlags(0)
-    assert f0.name is None and f2.name is None and fab.name == "A|B"
-    for member in (Color.RED, f0, f1, fab, of0):
+    pf0 = PlainFlag(0)
+    assert f0.name is None and f2.name is None and fab.name == "A|B" and pf0.name is None
+
+    def expected_enum_payload(member) -> bytes:
+        if isinstance(member, str):
+            kn, sv = type(member).__name__, str(member)
+            return f"T2:\0S{len(kn)}:{kn}\0S{len(sv)}:{sv}".encode()
+        if isinstance(member, int):
+            return f"T2:\0S3:int\0I{int(member)}".encode()
+        if isinstance(member, float):
+            h = float(member).hex()
+            return f"T2:\0S5:float\0S{len(h)}:{h}".encode()
+        if isinstance(member, complex):
+            rh, ih = member.real.hex(), member.imag.hex()
+            return f"T3:\0S7:complex\0S{len(rh)}:{rh}\0S{len(ih)}:{ih}".encode()
         kind = type(member)
         dotted = f"{kind.__module__}.{kind.__qualname__}"
         tail = "N" if member.name is None else f"S{len(member.name)}:{member.name}"
-        expected_payload = f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}".encode()
+        return f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}".encode()
+
+    for member in (Color.RED, f0, f1, f2, fab, of0, pf0, CodeInt.ONE, CodeStr.HI, CodeFloat.HALF, CodeComplex.UNIT):
         s = rime.CanonSession()
-        root = s.alloc_node(K.NATIVE, expected_payload)
-        assert w.digest(member, "v", ROOT)[0] == s.finalize(root)[0]
+        root = s.alloc_node(K.NATIVE, expected_enum_payload(member))
+        assert w.digest(member, "v", ROOT)[0] == s.finalize(root)[0], f"enum payload mismatch for {member!r}"
+    # Distinct unnamed IntFlag values stay distinct in both `StatedWalk` (`I0` vs `I4`) and `plain_key`.
+    assert len({w.digest(x, "v", ROOT)[0] for x in (f0, f1, f2, fab, 0, 4)}) == 6
     assert asked_enums == []
     assert len({rime.plain_key(x, domain=dom) for x in (f0, f1, f2, of0, 0, 4)}) == 6
     assert all(rime.plain_key(x, domain=dom) is not None for x in (f0, f1, f2, of0))
@@ -584,12 +616,31 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         X = 1
         Y = 2
 
+    class SavedStrEnum(enum.StrEnum):
+        MODE = "fast"
+
+    class SavedIntEnum(enum.IntEnum):
+        TWO = 2
+
     def ask_saved_form(value, at, entry, *, placed: bool, here: bool):
         if isinstance(value, enum.Enum):
-            kind = type(value)
-            dotted = f"{kind.__module__}.{kind.__qualname__}"
-            tail = "N" if value.name is None else f"S{len(value.name)}:{value.name}"
-            return rime.StatedLeaf(K.NATIVE, f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}".encode())
+            if isinstance(value, str):
+                kn, sv = type(value).__name__, str(value)
+                payload = f"T2:\0S{len(kn)}:{kn}\0S{len(sv)}:{sv}"
+            elif isinstance(value, int):
+                payload = f"T2:\0S3:int\0I{int(value)}"
+            elif isinstance(value, float):
+                h = float(value).hex()
+                payload = f"T2:\0S5:float\0S{len(h)}:{h}"
+            elif isinstance(value, complex):
+                rh, ih = value.real.hex(), value.imag.hex()
+                payload = f"T3:\0S7:complex\0S{len(rh)}:{rh}\0S{len(ih)}:{ih}"
+            else:
+                kind = type(value)
+                dotted = f"{kind.__module__}.{kind.__qualname__}"
+                tail = "N" if value.name is None else f"S{len(value.name)}:{value.name}"
+                payload = f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}"
+            return rime.StatedLeaf(K.NATIVE, payload.encode())
         if isinstance(value, jax.Array):
             weak = b"\x01" if jax.typeof(value).weak_type else b"\x00"
             if jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
@@ -614,6 +665,9 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         SavedEnum.ALPHA,
         SavedFlags.X | SavedFlags.Y,
         SavedFlags(0),
+        SavedFlags(4),
+        SavedStrEnum.MODE,
+        SavedIntEnum.TWO,
         jax.lax.Precision.HIGHEST,
         jnp.arange(4.0),
         jnp.asarray(2.0) * 1.0,
@@ -627,7 +681,8 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         ask_cb = functools.partial(ask_saved_form, placed=placed, here=here)
         w_native = rime.StatedWalk(ask_cb, records, {}, Refused, jax_values=True, own=True, placed=placed, here=here)
         w_legacy = rime.StatedWalk(ask_cb, records, {}, Refused, jax_values=False, own=True, placed=placed, here=here)
-        for sample in saved_cases:
+        cases = [*saved_cases, sh_a] if not placed else saved_cases
+        for sample in cases:
             assert w_native.digest(sample, "v", ROOT)[0] == w_legacy.digest(sample, "v", ROOT)[0], (
                 f"saved-form parity mismatch for {sample!r} (placed={placed}, here={here})"
             )

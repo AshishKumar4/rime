@@ -1474,18 +1474,52 @@ impl<'py> Walk<'py> {
             && value.is_instance(enum_cls)?
         {
             if matches!(self.mode, KeyMode::Ask { .. }) {
-                let kind = value.get_type();
-                let module: String = kind.getattr("__module__")?.extract()?;
-                let qual: String = kind.getattr("__qualname__")?.extract()?;
-                let dotted = format!("{module}.{qual}");
-                let n = dotted.chars().count();
-                let name_obj = value.getattr("name")?;
-                let payload = if name_obj.is_none() {
-                    format!("T3:\0S4:enum\0S{n}:{dotted}\0N")
+                let payload = if value.is_instance_of::<PyString>() {
+                    let kname: String = value.get_type().getattr("__name__")?.extract()?;
+                    let sval: String = value.extract()?;
+                    format!(
+                        "T2:\0S{}:{kname}\0S{}:{sval}",
+                        kname.chars().count(),
+                        sval.chars().count()
+                    )
+                } else if value.is_instance_of::<PyInt>() {
+                    let ival: String = self
+                        .py
+                        .get_type::<PyInt>()
+                        .call1((value,))?
+                        .str()?
+                        .extract()?;
+                    format!("T2:\0S3:int\0I{ival}")
+                } else if value.is_instance_of::<PyFloat>() {
+                    let hex: String = self
+                        .py
+                        .get_type::<PyFloat>()
+                        .call1((value,))?
+                        .call_method0("hex")?
+                        .extract()?;
+                    format!("T2:\0S5:float\0S{}:{hex}", hex.chars().count())
+                } else if value.is_instance_of::<PyComplex>() {
+                    let re: String = value.getattr("real")?.call_method0("hex")?.extract()?;
+                    let im: String = value.getattr("imag")?.call_method0("hex")?.extract()?;
+                    format!(
+                        "T3:\0S7:complex\0S{}:{re}\0S{}:{im}",
+                        re.chars().count(),
+                        im.chars().count()
+                    )
                 } else {
-                    let name: String = name_obj.extract()?;
-                    let m = name.chars().count();
-                    format!("T3:\0S4:enum\0S{n}:{dotted}\0S{m}:{name}")
+                    let kind = value.get_type();
+                    let module: String = kind.getattr("__module__")?.extract()?;
+                    let qual: String = kind.getattr("__qualname__")?.extract()?;
+                    let dotted = format!("{module}.{qual}");
+                    let n = dotted.chars().count();
+                    let name_obj = value.getattr("name")?;
+                    if name_obj.is_none() {
+                        format!("T3:\0S4:enum\0S{n}:{dotted}\0N")
+                    } else {
+                        let name: String = name_obj.extract()?;
+                        let m = name.chars().count();
+                        format!("T3:\0S4:enum\0S{n}:{dotted}\0S{m}:{name}")
+                    }
                 };
                 return self.alloc(NodeKind::Native, payload.as_bytes()).map(Some);
             }
