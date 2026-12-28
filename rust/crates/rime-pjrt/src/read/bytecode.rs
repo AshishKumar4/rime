@@ -4,7 +4,7 @@
 
 use super::cursor::Cursor;
 use super::text::Parser;
-use super::{Attr, Block, BlockId, Malformed, Module, Op, Type, TypeId, ValueId, element_bits, vhlo};
+use super::{Attr, Block, BlockId, Malformed, Module, Op, Type, TypeId, ValueId, element_bits, scalar_integer, vhlo};
 
 /// The floats of fewer bits than 16 that MLIR's builtin dialect writes as its types 21 to 32, in order
 /// (`BuiltinDialectTypes` in its `BuiltinDialectBytecode.td`), as Shardy's operations have them where VHLO's have its own.
@@ -439,11 +439,7 @@ impl<'a> Reader<'a> {
             8 => {
                 let ty = self.type_id(data)?;
                 let value = self.number(ty, data)?;
-                if self.element(ty).ok() == Some("i1") {
-                    Attr::Bool(value != 0)
-                } else {
-                    Attr::Integer { ty, value }
-                }
+                scalar_integer(self.element(ty)?, ty, value)?
             }
             9 => {
                 let ty = self.type_id(data)?;
@@ -823,9 +819,11 @@ mod tests {
         assert_eq!(reader.builtin_attr(0, 8, &mut data_true).unwrap(), Some(Attr::Bool(true)));
         let mut data_false = Cursor::new(&[0x01u8, 0u8]);
         assert_eq!(reader.builtin_attr(1, 8, &mut data_false).unwrap(), Some(Attr::Bool(false)));
+        let mut data_invalid_i1 = Cursor::new(&[0x01u8, 2u8]);
+        assert!(reader.builtin_attr(2, 8, &mut data_invalid_i1).is_err());
         let mut data_i32 = Cursor::new(&[0x03u8, 0x1du8]);
         assert_eq!(
-            reader.builtin_attr(2, 8, &mut data_i32).unwrap(),
+            reader.builtin_attr(3, 8, &mut data_i32).unwrap(),
             Some(Attr::Integer { ty: 1, value: 7 })
         );
     }

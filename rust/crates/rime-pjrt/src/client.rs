@@ -78,6 +78,8 @@ pub struct Held {
     /// What is held apart from `in_use` for programs' workspaces, now and at most, where the
     /// device maps workspace outside the tensor pool.
     pub reserved: Option<(u64, u64)>,
+    /// Simultaneous high-water mark of `in_use + reserved` (`PJRT_Device_MemoryStats::peak_allocated_bytes`).
+    pub peak_allocated: Option<u64>,
 }
 
 /// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this

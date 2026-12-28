@@ -296,11 +296,15 @@ impl Backend for Cuda {
         let limit = self.target.memory.unwrap_or(device.limit);
         let pool = Some((held.reserved, held.reserved_most));
         let ws = device.gpu.workspace_memory();
-        let reserved = ws.map(|m| (m.mapped, m.peak_mapped));
-        let peak = ws.map_or(held.used_most, |m| {
-            held.used_most.max(m.peak_total).max(held.used.saturating_add(m.mapped))
-        });
-        Ok(Some(Held { in_use: held.used, peak: Some(peak), limit, pool, reserved }))
+        let reserved = device.gpu.has_shared_workspace().then_some((ws.mapped, ws.peak_mapped));
+        Ok(Some(Held {
+            in_use: held.used,
+            peak: Some(ws.peak_pool),
+            limit,
+            pool,
+            reserved,
+            peak_allocated: Some(ws.peak_total),
+        }))
     }
 
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
@@ -2426,5 +2430,52 @@ mod tests {
         assert!(first.outcome().is_none());
         let_go.send(()).expect("the thread waits for this");
         assert_eq!(told.recv(), Ok((Ok(()), Ok(()), Err(Error::internal("lost")))));
+    }
+
+    /// `Cuda::memory` must keep `peak` (tensors) and `reserved.1` (workspace) paired with their
+    /// current fields and expose their simultaneous high-water mark in `peak_allocated`, surviving
+    /// allocate-while-mapped followed by `trim_workspace` without an intermediate query.
+    #[test]
+    #[ignore = "needs a CUDA device or the stand-in driver"]
+    fn memory_stats_report_pool_workspace_and_combined_peaks_across_trim() {
+        let cuda = Cuda::open().expect("open cuda backend");
+        let dev = cuda.device(0).expect("device 0");
+        let count = 1u64 << 18; // 1 MiB f32 tensor
+        let tensor_bytes = count * 4;
+        let mut step = Step::new();
+        let a = step.argument(BufferDType::F32, &[count]).unwrap();
+        let b = step.argument(BufferDType::F32, &[count]).unwrap();
+        let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
+        step.copy(a, tmp).unwrap();
+        step.copy(tmp, b).unwrap();
+        let (src, dst, mut graph) = {
+            let mut stream = lock(&dev.work);
+            let src = dev.gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+            let dst = dev.gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+            let mut graph = dev.gpu.compile(&mut stream, step).unwrap();
+            stream.replay_with(&mut graph, &[&src, &dst], None).unwrap();
+            stream.synchronize().unwrap();
+            (src, dst, graph)
+        };
+        let ws_bytes = dev.gpu.workspace_bytes().expect("shared workspace");
+        assert!(ws_bytes >= tensor_bytes);
+
+        // Allocate an extra 8 MiB while workspace remains mapped, with no intermediate `memory()`
+        // query, then trim the workspace back to 0 and release the extra tensor into `Kept`.
+        let extra_count = 2u64 << 20; // 8 MiB
+        let extra_bytes = extra_count * 4;
+        let extra = dev
+            .gpu
+            .zeros(&mut lock(&dev.work), BufferDType::F32, &[extra_count])
+            .unwrap();
+        assert!(dev.gpu.trim_workspace().unwrap());
+        drop(extra);
+
+        let held = cuda.memory(0).expect("memory stats").expect("held stats");
+        assert_eq!(held.in_use, 2 * tensor_bytes);
+        assert_eq!(held.peak, Some(2 * tensor_bytes + extra_bytes));
+        assert_eq!(held.reserved, Some((0, ws_bytes)));
+        assert_eq!(held.peak_allocated, Some(2 * tensor_bytes + extra_bytes + ws_bytes));
+        drop((src, dst, graph));
     }
 }
