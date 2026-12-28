@@ -3359,6 +3359,139 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             );
         }
     }
+
+    // Persistent Blackwell `tcgen05` decode (`persistent_batch_ctas = 2`, `B = 7` -> 3..4 items/CTA) with
+    // mixed empty and multi-tile `kv_lens = [0, 37, 0, 195, 64, 260, 13]` and NaN-prefilled `O`/`LSE`.
+    if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+        use rime_ptx::codegen::attention::{KeyCache, Pages};
+        let (b, sq, hq, hkv, d, pg, max_pg, pool) = (7usize, 1usize, 8usize, 2usize, 128usize, 64usize, 5usize, 16usize);
+        let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.06).collect();
+        let k_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 23 + 11) % 15) as f32 - 7.0) * 0.05).collect();
+        let v_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 29 + 5) % 13) as f32 - 6.0) * 0.05).collect();
+        let lens_h = [0i32, 37, 0, 195, 64, 260, 13];
+        let pt_h: Vec<i32> = (0..b * max_pg).map(|i| ((i * 5 + 3) % pool) as i32).collect();
+        let spec = make_fwd(
+            "rime_test_bw_persistent_decode_num",
+            [64, 64, d as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
+            AttentionMask::Full,
+            SwizzleMode::B128,
+            AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: hq as u32,
+                cache: Some(KeyCache {
+                    pages: Some(Pages { size: pg as u32, head_major: true }),
+                    sources: false,
+                    partials: false,
+                    codes: None,
+                }),
+                persistent_batch_ctas: 2,
+                ..AttentionSurface::default()
+            },
+        );
+        let emitted = emit_attention_ptx(&spec).expect("persistent decode emit");
+        let kernel = load(&gpu, &emitted);
+        let q = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_h);
+        let k = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_h);
+        let v = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_h);
+        let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &lens_h).unwrap();
+        let pt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, max_pg]), &pt_h).unwrap();
+        let nan_o: Vec<f32> = vec![f32::NAN; b * sq * hq * d];
+        let nan_lse: Vec<f32> = vec![f32::NAN; b * hq * sq];
+        let out = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &nan_o);
+        let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq]), &nan_lse).unwrap();
+        let scale_nat = scale_of(d);
+        let scale = Scalar::F32((scale_nat * std::f64::consts::LOG2_E) as f32);
+        stream.run(kernel.launch(&[&q, &k, &v, &lens, &pt], &[&out, &lse], &[scale]).unwrap()).unwrap();
+        let got_o = values(&mut stream, &out);
+        let got_lse = values(&mut stream, &lse);
+        let mut want_o = vec![0.0f64; b * sq * hq * d];
+        for (bi, &klen) in lens_h.iter().enumerate() {
+            for h in 0..hq {
+                let kh = h / (hq / hkv);
+                if klen == 0 {
+                    assert!(got_lse[bi * hq + h].is_infinite() && got_lse[bi * hq + h].is_sign_negative(), "empty item {bi} h={h} must have -inf LSE");
+                    continue;
+                }
+                let mut m = f64::NEG_INFINITY;
+                let mut logits = Vec::with_capacity(klen as usize);
+                for ki in 0..klen as usize {
+                    let phys = pt_h[bi * max_pg + ki / pg] as usize;
+                    let poff = ki % pg;
+                    let mut dot = 0.0f64;
+                    for c in 0..d {
+                        dot += bf16(f64::from(q_h[(bi * hq + h) * d + c]))
+                            * bf16(f64::from(k_h[((kh * pool + phys) * pg + poff) * d + c]));
+                    }
+                    let sc = dot * scale_nat;
+                    m = m.max(sc);
+                    logits.push((phys, poff, sc));
+                }
+                let mut denom = 0.0f64;
+                let mut acc = vec![0.0f64; d];
+                for &(phys, poff, sc) in &logits {
+                    let w = (sc - m).exp();
+                    denom += w;
+                    for c in 0..d {
+                        acc[c] += w * bf16(f64::from(v_h[((kh * pool + phys) * pg + poff) * d + c]));
+                    }
+                }
+                let want_l = (m + denom.ln()) * std::f64::consts::LOG2_E;
+                assert!((f64::from(got_lse[bi * hq + h]) - want_l).abs() < 2e-2, "persistent decode bi={bi} h={h} lse mismatch");
+                for c in 0..d {
+                    want_o[(bi * hq + h) * d + c] = acc[c] / denom;
+                }
+            }
+        }
+        assert_near("persistent Blackwell decode mixed empty+multi-tile out", &got_o, &want_o, 2e-2);
+
+        // Mixed empty + nonempty `window_size = 1`, `Hq=64, Hkv=1, packed=64` persistent decode (`most_tiles = 1`,
+        // ring stages preserved across batch items): `kv_lens = [0, 17, 0, 5, 64, 1]` over `persistent_batch_ctas = 2`.
+        let (bw, hqw, hkvw, skvw) = (6usize, 64usize, 1usize, 64usize);
+        let qw_h: Vec<f32> = (0..bw * hqw * d).map(|i| (((i * 29 + 5) % 17) as f32 - 8.0) * 0.05).collect();
+        let kw_h: Vec<f32> = (0..bw * skvw * hkvw * d).map(|i| (((i * 19 + 3) % 15) as f32 - 7.0) * 0.05).collect();
+        let vw_h: Vec<f32> = (0..bw * skvw * hkvw * d).map(|i| (((i * 13 + 7) % 13) as f32 - 6.0) * 0.05).collect();
+        let klw_h = [0i32, 17, 0, 5, 64, 1];
+        let spec_w1 = AttentionCodegenSpec {
+            symbol: "rime_bw_persistent_decode_win1_pack64".into(),
+            target_sm, direction: AttentionDirection::Forward, dtype: MmaDType::Bf16,
+            block_q: 64, block_kv: 64, head_dim: d as u32, value_dim: d as u32, stages: 3,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::SlidingWindow { window_size: 1 }, softcap: false, gqa_ratio: 64,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: hqw as u32,
+                cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: None }),
+                persistent_batch_ctas: 2, ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 64,
+        };
+        let em_w1 = emit_attention_ptx(&spec_w1).unwrap();
+        let qw_buf = upload_as(&gpu, &mut stream, &sizes(&[bw, 1, hqw, d]), &qw_h, MmaDType::Bf16);
+        let kw_buf = upload_as(&gpu, &mut stream, &sizes(&[bw, skvw, hkvw, d]), &kw_h, MmaDType::Bf16);
+        let vw_buf = upload_as(&gpu, &mut stream, &sizes(&[bw, skvw, hkvw, d]), &vw_h, MmaDType::Bf16);
+        let klw_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[bw]), &klw_h).unwrap();
+        let ow_buf = upload_as(&gpu, &mut stream, &sizes(&[bw, 1, hqw, d]), &vec![f32::NAN; bw * hqw * d], MmaDType::Bf16);
+        let lw_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[bw, hqw, 1]), &vec![f32::NAN; bw * hqw]).unwrap();
+        let sc_w1 = Scalar::F32(((1.0 / (d as f64).sqrt()) * std::f64::consts::LOG2_E) as f32);
+        stream.run(load(&gpu, &em_w1).launch(&[&qw_buf, &kw_buf, &vw_buf, &klw_buf], &[&ow_buf, &lw_buf], &[sc_w1]).unwrap()).unwrap();
+        let got_ow = values(&mut stream, &ow_buf);
+        let got_lw = values(&mut stream, &lw_buf);
+        for (bi, &klen) in klw_h.iter().enumerate() {
+            for h in 0..hqw {
+                let ob = (bi * hqw + h) * d;
+                if klen == 0 {
+                    assert!(got_lw[bi * hqw + h].is_infinite() && got_lw[bi * hqw + h].is_sign_negative());
+                    assert!(got_ow[ob..ob + d].iter().all(|&x| x == 0.0));
+                } else {
+                    let ki = (klen - 1) as usize;
+                    for c in 0..d {
+                        let want = bf16(f64::from(vw_h[(bi * skvw + ki) * d + c]));
+                        assert!((f64::from(got_ow[ob + c]) - want).abs() < 2e-2, "win1 bi={bi} h={h} c={c}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// P0-1 + P0-2 behavioral witnesses across Ampere, Hopper, and Blackwell (both one-pass and two-pass):
@@ -4169,6 +4302,322 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
             assert_near(&format!("P1-8 {tag} dQ"), &values(&mut stream, &dq_buf), &want_dq, 0.05);
             assert_near(&format!("P1-8 {tag} dK"), &values(&mut stream, &dk_buf), &want_dk, 0.05);
             assert_near(&format!("P1-8 {tag} dV"), &values(&mut stream, &dv_buf), &want_dv, 0.05);
+        }
+    }
+}
+
+/// Emulated Blackwell `cta_group::2` Layout B (`M=128`) 128×128 single-pass backward (`D=256` Causal BHSD
+/// and `D=128` GQA=4 SlidingWindow + softcap BSHD, non-multiple sequence lengths exercising OOB tails and
+/// multi-tile iteration) matches FP64 reference across `dQ`, `dK`, and `dV`.
+#[test]
+fn blackwell_pair_128x128_single_pass_backward_matches_fp64() {
+    let (gpu, mut stream, target_sm) = device();
+    if !matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+        return;
+    }
+    for (tag, hd, dv, layout, hq, hkv, sq, skv, mask, cap_opt) in [
+        ("d256_causal_bhsd", 256usize, 256usize, AttentionLayout::Bhsd, 2usize, 2usize, 193usize, 193usize, AttentionMask::Causal, None),
+        ("d128_gqa4_sw96_cap_bshd", 128, 128, AttentionLayout::Bshd, 4, 1, 193, 193, AttentionMask::SlidingWindow { window_size: 96 }, Some(15.0f64)),
+    ] {
+        let b = 1usize;
+        let call = Call { layout, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: hd, value_width: dv };
+        let q_h = filled(b * sq * hq * hd, 31);
+        let k_h = filled(b * skv * hkv * hd, 37);
+        let v_h = filled(b * skv * hkv * dv, 41);
+        let do_h = filled(b * sq * hq * dv, 43);
+        let q_w = wide(&q_h);
+        let k_w = wide(&k_h);
+        let v_w = wide(&v_h);
+        let do_w = wide(&do_h);
+        let sees = move |_bi: usize, qi: usize, ki: usize| match mask {
+            AttentionMask::Full => true,
+            AttentionMask::Causal => ki <= qi,
+            AttentionMask::SlidingWindow { window_size } => ki <= qi && qi < ki + (window_size as usize),
+        };
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &|_, _, _| None,
+            values: &v_w,
+            value_heads_width: dv,
+            bias: &|_, _, _, _| 0.0,
+            fill: None,
+            cap: cap_opt,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (probs, want_out, want_lse) = reference.forward(&q_w, &k_w);
+        let (along, [want_dq, want_dk, want_dv], _) = reference.backward([&q_w, &k_w], (&probs, &want_out), &do_w);
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_pair_bwd_{tag}"),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 128,
+            head_dim: hd as u32,
+            value_dim: dv as u32,
+            stages: if hd == 128 { 2 } else { 1 },
+            cluster_ctas: 2,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: true,
+            uses_pdl: false,
+            mask,
+            softcap: cap_opt.is_some(),
+            gqa_ratio: (hq / hkv) as u32,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface { layout, heads: hq as u32, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let emitted = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("pair bwd {tag}: {e}"));
+        let q_buf = upload(&gpu, &mut stream, &call.dims(hq, sq, hd), &q_h);
+        let k_buf = upload(&gpu, &mut stream, &call.dims(hkv, skv, hd), &k_h);
+        let v_buf = upload(&gpu, &mut stream, &call.dims(hkv, skv, dv), &v_h);
+        let do_buf = upload(&gpu, &mut stream, &call.dims(hq, sq, dv), &do_h);
+        let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &want_lse.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
+        let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &tail_of(&want_lse)).unwrap();
+        let drow_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &along.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
+        let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hq, sq, hd)).unwrap();
+        let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, hd)).unwrap();
+        let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, dv)).unwrap();
+        let mut scalars = vec![Scalar::F32((scale_of(hd) * std::f64::consts::LOG2_E) as f32)];
+        if let Some(c) = cap_opt {
+            scalars.push(Scalar::F32(c as f32));
+        }
+        stream
+            .run(
+                load(&gpu, &emitted)
+                    .launch(&[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &drow_buf, &dq_buf], &[&dq_buf, &dk_buf, &dv_buf], &scalars)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_near(&format!("pair bwd {tag} dQ"), &values(&mut stream, &dq_buf), &want_dq, 0.05);
+        assert_near(&format!("pair bwd {tag} dK"), &values(&mut stream, &dk_buf), &want_dk, 0.05);
+        assert_near(&format!("pair bwd {tag} dV"), &values(&mut stream, &dv_buf), &want_dv, 0.05);
+    }
+
+    // Non-zero `lse_tail` witness: uniform large logits `s = 2^24` across 2 identical keys yield
+    // `lse = 2^24` (rounded f32) and `lse_tail = 1.0`, so `p = 2^((s - lse) - lse_tail) = 0.5`;
+    // omitting `ptr_lse_tail` would double `dV` from `0.5 * sq` to `1.0 * sq`.
+    {
+        let (hd, sq, skv) = (128usize, 128usize, 2usize);
+        let q_val = 256.0f32;
+        let k_val = (1u32 << 24) as f32 / (hd as f32 * q_val);
+        let q_buf = upload(&gpu, &mut stream, &sizes(&[1, sq, hd]), &vec![q_val; sq * hd]);
+        let k_buf = upload(&gpu, &mut stream, &sizes(&[1, skv, hd]), &vec![k_val; skv * hd]);
+        let v_buf = upload(&gpu, &mut stream, &sizes(&[1, skv, hd]), &vec![1.0; skv * hd]);
+        let do_buf = upload(&gpu, &mut stream, &sizes(&[1, sq, hd]), &vec![1.0; sq * hd]);
+        let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[1, sq]), &vec![(1u32 << 24) as f32; sq]).unwrap();
+        let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[1, sq]), &vec![1.0f32; sq]).unwrap();
+        let drow_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, sq])).unwrap();
+        let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, sq, hd])).unwrap();
+        let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, skv, hd])).unwrap();
+        let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, skv, hd])).unwrap();
+        let spec = AttentionCodegenSpec {
+            symbol: "rime_pair_bwd_lse_tail".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 128,
+            head_dim: hd as u32,
+            value_dim: hd as u32,
+            stages: 2,
+            cluster_ctas: 2,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: true,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let em = emit_attention_ptx(&spec).unwrap();
+        let sc = Scalar::F32(1.0f32);
+        stream
+            .run(load(&gpu, &em).launch(&[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &drow_buf, &dq_buf], &[&dq_buf, &dk_buf, &dv_buf], &[sc]).unwrap())
+            .unwrap();
+        let want_dv = vec![0.5 * sq as f64; skv * hd];
+        assert_near("pair bwd lse_tail dV", &values(&mut stream, &dv_buf), &want_dv, 1e-2);
+
+        // `output_only` singleton exact-zero witness: even with perturbed rounded `D = 99.0`,
+        // `Causal` row 0 and `SlidingWindow(1)` must produce exact `0.0` `dQ`/`dK`.
+        let bad_drow = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[1, sq]), &vec![99.0f32; sq]).unwrap();
+        for (otag, omask) in [("causal_row0", AttentionMask::Causal), ("window1", AttentionMask::SlidingWindow { window_size: 1 })] {
+            let dq_z = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, sq, hd])).unwrap();
+            let dk_z = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, skv, hd])).unwrap();
+            let dv_z = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, skv, hd])).unwrap();
+            let ospec = AttentionCodegenSpec {
+                symbol: format!("rime_pair_bwd_outonly_{otag}"),
+                mask: omask,
+                surface: AttentionSurface { output_only: true, ..AttentionSurface::default() },
+                ..spec.clone()
+            };
+            let oem = emit_attention_ptx(&ospec).unwrap();
+            stream
+                .run(load(&gpu, &oem).launch(&[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &bad_drow, &dq_z], &[&dq_z, &dk_z, &dv_z], &[sc]).unwrap())
+                .unwrap();
+            let got_dq = values(&mut stream, &dq_z);
+            assert!(got_dq[..hd].iter().all(|&x| x == 0.0), "pair bwd output_only {otag}: row 0 dQ must be exact 0");
+            if omask == (AttentionMask::SlidingWindow { window_size: 1 }) {
+                assert!(got_dq.iter().all(|&x| x == 0.0), "pair bwd output_only window=1: all dQ must be exact 0");
+                assert!(values(&mut stream, &dk_z).iter().all(|&x| x == 0.0), "pair bwd output_only window=1: all dK must be exact 0");
+            }
+        }
+    }
+}
+
+/// Emulated Blackwell `split_kv_d256` (`3xK + 2xV`, `lookahead=2`) and `fwd_sparse_meta` (SMEM `v_bits`/`v_kids`/
+/// `v_uni` + unified 64-bit visibility mask) match FP64 truth across dense multi-wrap tiles, sparse skipped tiles,
+/// uniform-doc tiles, mixed-doc boundary tiles, all-masked rows, sinks, causal, and sliding window masks.
+#[test]
+fn blackwell_split_kv_d256_and_fwd_sparse_meta_match_fp64() {
+    let (gpu, mut stream, target_sm) = device();
+    if !matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+        return;
+    }
+    let (b, hq, hkv, sq, skv) = (1usize, 4usize, 1usize, 325usize, 325usize);
+    let words = skv.div_ceil(32);
+    // Construct rich sparse geometry: tile 0 (0..64) uniform doc 0, tile 1 (64..128) completely skipped by bits,
+    // tile 2 (128..192) mixed doc boundary (0 -> 1 at key 160), tile 3 (192..256) uniform doc 1,
+    // tile 4 (256..320) uniform doc 1 (triggers 3xK + 2xV ring wraps on bid_q=2!), tile 5 (320..325) OOB tail.
+    let mut starts_h = vec![0i32; sq];
+    let mut ends_h = vec![skv as i32; sq];
+    let mut qids_h = vec![0i32; sq];
+    let mut kids_h = vec![0i32; skv];
+    let mut bits_h = vec![0i32; words * sq];
+    for (ki, slot) in kids_h.iter_mut().enumerate() {
+        *slot = if ki < 160 { 0 } else { 1 };
+    }
+    for qi in 0..sq {
+        qids_h[qi] = if qi < 70 { 0 } else { 1 };
+        // Row 5 is all-masked via empty span; row 130 has a narrow span cutting inside tiles.
+        if qi == 5 {
+            starts_h[qi] = 200;
+            ends_h[qi] = 200;
+        } else if qi == 130 {
+            starts_h[qi] = 135;
+            ends_h[qi] = 310;
+        } else {
+            starts_h[qi] = 3;
+            ends_h[qi] = skv as i32;
+        }
+        for ki in 0..skv {
+            // Skip entire tile 1 (64..128) for all queries, and pattern-mask individual keys elsewhere.
+            if (64..128).contains(&ki) {
+                continue;
+            }
+            if ((qi * 7 + ki * 13) % 5) != 0 {
+                bits_h[(ki / 32) * sq + qi] |= 1i32 << (ki % 32);
+            }
+        }
+    }
+
+    for (tag, hd, stages, mask, with_spans, with_sinks) in [
+        ("d256_dense_causal", 256usize, 2u32, AttentionMask::Causal, false, false),
+        ("d256_sparse_causal_sinks", 256, 2, AttentionMask::Causal, true, true),
+        ("d128_sparse_sw192", 128, 3, AttentionMask::SlidingWindow { window_size: 192 }, true, false),
+    ] {
+        let layout = if with_spans { AttentionLayout::Bshd } else { AttentionLayout::Bhsd };
+        let call = Call { layout, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: hd, value_width: hd };
+        let q_h = filled(b * sq * hq * hd, 53);
+        let k_h = filled(b * skv * hkv * hd, 59);
+        let v_h = filled(b * skv * hkv * hd, 61);
+        let sinks_h: Vec<f32> = (0..hq).map(|h| -0.5 + 0.3 * (h as f32)).collect();
+        let q_w = wide(&q_h);
+        let k_w = wide(&k_h);
+        let v_w = wide(&v_h);
+        let (starts_c, ends_c, qids_c, kids_c, bits_c) =
+            (starts_h.clone(), ends_h.clone(), qids_h.clone(), kids_h.clone(), bits_h.clone());
+        let sees = move |_: usize, qi: usize, ki: usize| {
+            let m_ok = match mask {
+                AttentionMask::Full => true,
+                AttentionMask::Causal => ki <= qi,
+                AttentionMask::SlidingWindow { window_size } => ki <= qi && qi < ki + (window_size as usize),
+            };
+            if !m_ok {
+                return false;
+            }
+            if !with_spans {
+                return true;
+            }
+            let in_run = (ki as i32) >= starts_c[qi] && (ki as i32) < ends_c[qi];
+            let id_ok = kids_c[ki] == qids_c[qi];
+            let bit_ok = ((bits_c[(ki / 32) * sq + qi] as u32) >> (ki % 32)) & 1 != 0;
+            in_run && id_ok && bit_ok
+        };
+        let sinks_c = sinks_h.clone();
+        let initial = move |_: usize, hi: usize, _: usize| -> Start {
+            with_sinks.then(|| (f64::from(sinks_c[hi]), 1.0, vec![0.0; hd]))
+        };
+        let reference = Reference {
+            call, sees: &sees, initial: &initial, values: &v_w, value_heads_width: hd,
+            bias: &|_, _, _, _| 0.0, fill: None, cap: None, drop: &|_, _, _, _| 1.0, scales: &|_, _, _, _| 1.0, rounds: None,
+        };
+        let (_, want_out, want_lse) = reference.forward(&q_w, &k_w);
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_qsa_fwd_{tag}"),
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 64,
+            head_dim: hd as u32,
+            value_dim: hd as u32,
+            stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask,
+            softcap: false,
+            gqa_ratio: (hq / hkv) as u32,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout,
+                heads: hq as u32,
+                spans: with_spans.then_some(KeySpans { runs: 1, ids: true, bits: true }),
+                sinks: with_sinks.then_some(Sinks::Head),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let emitted = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("qsa fwd {tag}: {e}"));
+        let q_buf = upload(&gpu, &mut stream, &call.dims(hq, sq, hd), &q_h);
+        let k_buf = upload(&gpu, &mut stream, &call.dims(hkv, skv, hd), &k_h);
+        let v_buf = upload(&gpu, &mut stream, &call.dims(hkv, skv, hd), &v_h);
+        let sinks_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[hq]), &sinks_h).unwrap();
+        let starts_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &starts_h).unwrap();
+        let ends_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &ends_h).unwrap();
+        let qids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &qids_h).unwrap();
+        let kids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, skv]), &kids_h).unwrap();
+        let bits_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, words, sq]), &bits_h).unwrap();
+        let out_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.dims(hq, sq, hd), &vec![f32::NAN; b * sq * hq * hd]).unwrap();
+        let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &vec![f32::NAN; b * hq * sq]).unwrap();
+        let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &vec![f32::NAN; b * hq * sq]).unwrap();
+        let mut args: Vec<&Tensor> = vec![&q_buf, &k_buf, &v_buf];
+        if with_spans {
+            args.extend([&starts_buf, &ends_buf, &qids_buf, &kids_buf, &bits_buf]);
+        }
+        if with_sinks {
+            args.push(&sinks_buf);
+        }
+        let sc = Scalar::F32((scale_of(hd) * std::f64::consts::LOG2_E) as f32);
+        stream.run(load(&gpu, &emitted).launch(&args, &[&out_buf, &lse_buf, &tail_buf], &[sc]).unwrap()).unwrap();
+        assert_near(&format!("qsa fwd {tag} O"), &values(&mut stream, &out_buf), &laid(call, &want_out, hd), 0.03);
+        let got_lse = values(&mut stream, &lse_buf);
+        for (i, (&g, &w)) in got_lse.iter().zip(want_lse.iter()).enumerate() {
+            if w.is_infinite() && w.is_sign_negative() {
+                assert!(g.is_infinite() && g.is_sign_negative(), "qsa fwd {tag} LSE[{i}] expected -inf got {g}");
+            } else {
+                assert!((f64::from(g) - w).abs() < 2e-2 * w.abs().max(1.0), "qsa fwd {tag} LSE[{i}] got={g} want={w}");
+            }
         }
     }
 }

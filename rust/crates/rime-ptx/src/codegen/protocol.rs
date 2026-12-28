@@ -1525,6 +1525,11 @@ impl Audit<'_> {
             && (self.missed().is_some() || !self.coverage.pipelines.turned_over())
         {
             let mut long = vec![Extent::Whole(1); dims];
+            for &(arg, dim, elements) in turns {
+                if let Some(i) = self.free.iter().position(|d| d.at == arg_dim(arg, dim)) {
+                    long[i] = Extent::Elements(elements);
+                }
+            }
             for (arg, size) in std::iter::once((walk.arg, walk.elements))
                 .chain(walk.bits.map(|arg| (arg, u64::from(walk.keys.div_ceil(32)))))
             {
@@ -2558,7 +2563,7 @@ mod tests {
     const IS_INIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::MbarInit { .. });
     const IS_TMA: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::TmaLoad { .. });
     const IS_POLL: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::MbarTryWait { .. });
-    const IS_PROXY_FENCE: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ProxyFence);
+    const IS_PROXY_FENCE: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ProxyFence { .. });
     const IS_BAR: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BarSync { .. });
     const IS_FLIP: fn(&PtxInst) -> bool =
         |i| matches!(i, PtxInst::Scalar { op: ScalarOp::XorB32, .. });
