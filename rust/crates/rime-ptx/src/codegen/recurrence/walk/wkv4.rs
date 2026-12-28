@@ -48,6 +48,16 @@ fn weights(body: &mut Vec<String>, left: &str, right: &str) {
     body.push(format!("selp.f32 %f_now, {ONE}, %f_diff, %p_key;"));
 }
 
+/// Age the frame from `%f_top`, its key: each later frame one rounding of it
+/// (`fma` of the age and the decay), however many tokens and turns it ages
+/// over. Adding the decay a token or a turn at a time rounds the frame at
+/// each, and a frame the keys leave standing (a slow decay's) drifts by their
+/// sum, the carried state a frame off.
+fn emit_frame_origin(body: &mut Vec<String>) {
+    body.push("mov.f32 %f_origin, %f_top;".into());
+    body.push(format!("mov.f32 %f_age, {ZERO};"));
+}
+
 /// Read the entering state and the current token with the bonus. Keep the
 /// reciprocal for the readout's derivative.
 fn read(body: &mut Vec<String>, i: u32) {
@@ -152,10 +162,11 @@ impl WalkBody<'_> {
         let spec = self.spec;
         self.components(body, Part::Entering, &STATE, !self.backward);
         self.wkv_inputs(body);
-        // Age the winning key once from its position. Repeatedly adding the
-        // same small decay to a large frame biases all later relative weights.
-        body.push("mov.f32 %f_origin, %f_top;".into());
-        body.push(format!("mov.f32 %f_age, {ZERO};"));
+        // The reverse replays a turn from its entering frame, as its
+        // checkpoint holds it; the forward ages its frame on across turns.
+        if self.backward {
+            emit_frame_origin(body);
+        }
         for i in 0..self.layout.turn {
             self.emit_token(body, i);
             if spec.has_starts {
@@ -232,6 +243,7 @@ impl WalkBody<'_> {
             }
         } else {
             self.components(body, Part::State, &STATE, false);
+            emit_frame_origin(body);
             self.emit_turns(body, "WEIGHTS", self.layout.turns, |body| self.wkv_turn(body));
             self.components(body, Part::Row, &STATE, true);
         }
@@ -289,6 +301,46 @@ mod tests {
         let (bars, _) = run_channel_walk(&spec, facts, true, operands, vec![4, 4, 4, 4, 12]);
         let found: Vec<_> = bars.iter().flat_map(|values| read_f32s(values)).collect();
         assert_eq!(found, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_frame_no_later_key_wins_is_one_rounding_of_its_key_however_many_turns_it_ages() {
+        // Each channel's first key wins, no later one does, and its frame ages over every later token at its
+        // own slow decay: the walk's last frame is its key plus its age times its decay, rounded once.
+        let (len, channels) = (4096usize, 32usize);
+        let spec = ChannelWalkSpec {
+            target_sm: TargetSm::Sm80,
+            kind: WalkKind::Wkv4,
+            io_dtype: ReductionIoDType::F32,
+            gate_dtype: ReductionIoDType::F32,
+            gate_group: 1,
+            batch: 1,
+            seq_len: len as u32,
+            channels: channels as u32,
+            has_starts: false,
+            uses_pdl: false,
+            span_tokens: 0,
+        };
+        let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
+        let turns = layout(&spec, facts).unwrap().turns as usize;
+        assert!(turns > 1, "the walk ages its frames over several turns");
+        let first: Vec<f32> = (0..channels).map(|c| 2.0 + 0.0625 * c as f32).collect();
+        let decay: Vec<f32> = (0..channels).map(|c| -(0.0123 + 0.00071 * c as f32)).collect();
+        let (mut key, mut value) = (vec![-1.0e4; len * channels], vec![0.0; len * channels]);
+        key[..channels].copy_from_slice(&first);
+        value[..channels].fill(1.0);
+        let mut state = vec![0.0; 3 * channels];
+        state[2 * channels..].fill(f32::NEG_INFINITY);
+        let operands = vec![
+            f32_bytes(&key), f32_bytes(&value), f32_bytes(&decay), f32_bytes(&vec![0.0; channels]), f32_bytes(&state),
+        ];
+        let (out, _) =
+            run_channel_walk(&spec, facts, false, operands, vec![4 * len * channels, 12 * channels, 12 * channels * turns]);
+        let ended = read_f32s(&out[1]);
+        for c in 0..channels {
+            let frame = (f64::from(first[c]) + (len - 1) as f64 * f64::from(decay[c])) as f32;
+            assert_eq!(ended[2 * channels + c], frame, "channel {c} at decay {}", decay[c]);
+        }
     }
 
     #[test]
