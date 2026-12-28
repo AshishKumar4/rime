@@ -1326,32 +1326,23 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     // clamping padded `chunk > total_keys` to `total_keys`; bounded when `has_live`, `has_offset`,
     // or `paged` (which can mask `-1` / out-of-pool page IDs at runtime) is set.
     request.composite_name = rime_xla::stage4_indexer::COMPOSITE_INDEXER_SCORES.into();
-    request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, 128, 64])];
     request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
-    request.attrs = vec![("scale".into(), AttrValue::F64(0.125))];
-    let (idx_prod, idx_turns, idx_cost) = work_full(&request);
-    let want_idx_prod = 2.0 * 16.0 * 4.0 * 128.0 * 64.0;
-    assert_eq!((idx_prod, idx_turns), (want_idx_prod, 0.0));
-    assert_eq!(idx_cost.hardware_flops, 2.0 * want_idx_prod);
-    assert_eq!(idx_cost.model_flops, 2.0 * want_idx_prod);
-    assert!(!idx_cost.bounded && !idx_cost.unknown_work);
-
-    // Padded dense (`chunk = 128 > total_keys = 96`): logical products use `min(chunk, total_keys)`.
-    request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, 96, 64])];
-    request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
-    request.attrs = vec![("scale".into(), AttrValue::F64(0.125))];
-    let (pad_prod, pad_turns, pad_cost) = work_full(&request);
-    let want_pad_prod = 2.0 * 16.0 * 4.0 * 96.0 * 64.0;
-    assert_eq!((pad_prod, pad_turns), (want_pad_prod, 0.0));
-    assert_eq!(pad_cost.hardware_flops, 2.0 * want_pad_prod);
-    assert_eq!(pad_cost.model_flops, 2.0 * want_pad_prod);
-    assert!(!pad_cost.bounded && !pad_cost.unknown_work);
+    let idx_products = |keys: u64| 2.0 * 16.0 * 4.0 * (keys as f64) * 64.0;
+    for keys in [128u64, 96] {
+        request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, keys, 64])];
+        request.attrs = vec![("scale".into(), AttrValue::F64(0.125))];
+        let (prod, turns, cost) = work_full(&request);
+        let want = idx_products(keys);
+        assert_eq!((prod, turns), (want, 0.0));
+        assert_eq!((cost.hardware_flops, cost.model_flops), (2.0 * want, 2.0 * want));
+        assert!(!cost.bounded && !cost.unknown_work);
+    }
 
     // Runtime `has_live`: bounded.
     request.operands.push(tensor(Dtype::S32, &[2]));
     request.attrs.push(("has_live".into(), AttrValue::Bool(true)));
     let (_, _, idx_live_cost) = work_full(&request);
-    assert!(idx_live_cost.bounded && !idx_live_cost.unknown_work && idx_live_cost.hardware_flops == 2.0 * want_pad_prod);
+    assert!(idx_live_cost.bounded && !idx_live_cost.unknown_work && idx_live_cost.hardware_flops == 2.0 * idx_products(96));
 
     // Paged-only (no `has_live` or `has_offset`): bounded because page table IDs can be masked.
     request.operands = vec![
@@ -1359,13 +1350,13 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         tensor(Dtype::Bf16, &[8, 32, 64]),
         tensor(Dtype::S32, &[2, 4]),
     ];
-    request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
     request.attrs = vec![
         ("scale".into(), AttrValue::F64(0.125)),
         ("paged".into(), AttrValue::Bool(true)),
         ("per".into(), AttrValue::I64(1)),
         ("size".into(), AttrValue::I64(32)),
     ];
+    let want_idx_prod = idx_products(128);
     let (pg_prod, pg_turns, pg_cost) = work_full(&request);
     assert_eq!((pg_prod, pg_turns), (want_idx_prod, 0.0));
     assert!(pg_cost.bounded && !pg_cost.unknown_work && pg_cost.hardware_flops == 2.0 * want_idx_prod);
