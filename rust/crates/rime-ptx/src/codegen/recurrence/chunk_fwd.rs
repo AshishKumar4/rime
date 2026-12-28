@@ -941,9 +941,9 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     publish_tiles(&mut body, core_matrix);
 
     // 5. `W = T (beta K 2^g)` and `U = T (beta V)` stored as each product finishes.
-    for (dst, src, base, width, padded, tag) in [
-        ("%rd_w", "%rd_wc", rows_addr, dk, dk_pad, "W"),
-        ("%rd_u", "%rd_uc", "%r_v_addr", dv, dv, "U"),
+    for (dst, src, base, width, padded) in [
+        ("%rd_w", "%rd_wc", rows_addr, dk, dk_pad),
+        ("%rd_u", "%rd_uc", "%r_v_addr", dv, dv),
     ] {
         body.push(format!("mul.lo.u64 {src}, %rd_row, {};", token_stride(hv, width) * 2));
         body.push(format!("add.u64 %rd_dst, {src}, {dst};"));
@@ -951,7 +951,6 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         while off < padded {
             let n = product_columns(family, padded - off);
             let slice = slice_byte_offset(off, padded * 2, true, core_matrix);
-            let at = format!("{tag}{off}");
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_t_addr", 0, c * 2, false, base, slice, padded * 2, true, false, false);
             emit_store_product(&mut body, dtype, n, off, width, token_stride(hv, width), ProductOutput::Narrow);
             body.push("bar.sync 0;".into());
@@ -1500,7 +1499,6 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             let mut off = 0;
             while off < bv {
                 let n = (bv - off).min(64);
-                let at = format!("VN{off}");
                 let slice = slice_byte_offset(off, bv * 2, true, core_matrix);
                 emit_rec_bwd_tc_mma_ss(body, family, SLICE, dtype, n, dk_pad, "%r_w_addr", 0, dk_pad * 2, false, "%r_h16_addr", slice, bv * 2, true, false, false);
                 for g in 0..(n / 8) {
@@ -2002,7 +2000,6 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     while off < bv {
         let n = product_columns(family, bv - off);
         let values = slice_byte_offset(off, bv * 2, true, core_matrix);
-        let at = format!("O{off}");
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, dk_pad, "%r_q_addr", 0, dk_pad * 2, false, "%r_h16_addr", values, bv * 2, true, false, true);
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_s_addr", 0, c * 2, false, "%r_vn_addr", values, bv * 2, true, true, false);
         emit_store_product(&mut body, dtype, n, off, dv, token_stride(hv, dv), if spec.wide { ProductOutput::Wide } else { ProductOutput::Narrow });
@@ -2537,7 +2534,6 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         while off < dv {
             let n = product_columns(family, dv - off);
             let values = slice_byte_offset(off, dv * 2, true, core_matrix);
-            let at = format!("DV{off}");
             emit_rec_bwd_tc_mma_ss(body, family, SLICE, dtype, n, c, tile, 0, c * 2, true, "%r_du_addr", values, dv * 2, true, false, false);
             emit_store_product(body, dtype, n, off, dv, token_stride(hv, dv), ProductOutput::Narrow);
             body.push("bar.sync 0;".into());
@@ -2665,7 +2661,6 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     while off < dk_pad {
         let n = if by_key { (dk_pad - off).min(c) } else { product_columns(family, dk_pad - off) };
         let keys = slice_byte_offset(off, dk_pad * 2, true, core_matrix);
-        let at = format!("DK{off}");
         if by_key {
             // `F1 = (T diag(beta))^T dW` over the slice's keys, `[C, n]`, from zero.
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_ts_addr", 0, c * 2, true, "%r_dw_addr", keys, dk_pad * 2, true, false, false);

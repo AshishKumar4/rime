@@ -1094,7 +1094,6 @@ impl Carry {
         let matrix = self.family == NvidiaIsaFamily::HopperWgmmaTma;
         for col in (0..self.values).step_by(64) {
             let n = (self.values - col).min(64);
-            let tag = format!("{name}_{row}_{col}");
             let tile = slice_byte_offset(col, self.values * 2, true, matrix);
             let into = if self.direct() {
                 Accumulators::Carry(self.offset(row, col))
@@ -1896,7 +1895,6 @@ pub fn emit_scaled_query_adjoint(
         //    tensor cores and write directly to `p_dv_new[bh, c*C.., v_off..]`. The delta rule needs it again, so each
         //    slice also replaces that of `dO_c`, which nothing reads any more.
         let mut bv_off = 0u32;
-        let mut bv_idx = 0u32;
         while bv_off < bv {
             let nt = (bv - bv_off).min(64);
             let do_sl = slice_byte_offset(bv_off, bv * 2, true, core_matrix);
@@ -1932,7 +1930,6 @@ pub fn emit_scaled_query_adjoint(
             }
             body.push("bar.sync 0;".into());
             bv_off += nt;
-            bv_idx += 1;
         }
 
         // 7. Delta-rule (`V_new = U - W @ H_c`): `dH_c[dk_pad, bv] -= W_c^T @ dV_new` on tensor cores!
@@ -2832,7 +2829,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         let span = product_columns(family, resident);
         for offset in (0..columns).step_by(span as usize) {
             let n = (columns - offset).min(span);
-            let tag = format!("{op}_{offset}");
             let slice = slice_byte_offset(offset, vq * 2, false, core_matrix);
             let (a, b, start) = if !adjoint {
                 ("%r_sa_addr", "%r_sb_addr", slice)
@@ -2982,7 +2978,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         // Tensor-core `dQ[64, dk] += dS[64, 64] @ K_c[64, dk]` (`b_mn = true`!)
         // and `dK[64, dk] += dS^T[64, 64] @ Q_c[64, dk]` (`a_mn = true, b_mn = true`!).
         let mut d_o = 0u32;
-        let mut d_i = 0u32;
         while d_o < dk {
             let nt = product_columns(family, dk - d_o);
             let kq_sl = slice_byte_offset(d_o, dk * 2, true, core_matrix);
@@ -2993,7 +2988,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             emit_drain_tc_to_smem_f32(&mut body, nt, "%r_dk_addr", 0, d_o, dk, Some(SmemAccumMode::Add));
             body.push("bar.sync 0;".into());
             d_o += nt;
-            d_i += 1;
         }
     }
 
