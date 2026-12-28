@@ -18,11 +18,14 @@ import ast
 import hashlib
 import json
 import re
+import sys
 import tomllib
 from functools import cache
 from pathlib import Path
 
-_READS_VERSION = "CARGO_PKG_VERSION"
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools"))
+
+from rust_inputs import READS_VERSION, versionless  # noqa: E402
 
 
 def _base_name(base: ast.expr) -> str | None:
@@ -87,13 +90,7 @@ class _Sources:
     def _text(self, path: Path) -> bytes:
         """A file's bytes, but where a release's bump writes the workspace's version, in a manifest's or a lock's
         workspace crates' version field, a placeholder."""
-        data = path.read_bytes()
-        quoted = re.escape(self.version)
-        if path.name == "Cargo.toml":
-            data = re.sub(rf'(\bversion\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data)
-        elif path.name == "Cargo.lock":
-            members = "|".join(re.escape(member) for member in sorted(self.members))
-            data = re.sub(rf'(name = "(?:{members})"\r?\nversion = )"{quoted}"'.encode(), rb'\1"@version@"', data)
+        data = versionless(path.name, path.read_bytes(), self.version, self.members)
         return f"{path.relative_to(self.repo).as_posix()}\0".encode() + data + b"\0"
 
     @staticmethod
@@ -117,7 +114,7 @@ class _Sources:
         directory = self.crates[crate]
         files = sorted(path for path in directory.rglob("*") if path.is_file() and "target" not in path.relative_to(directory).parts)
         data = b"".join(self._text(path) for path in files)
-        if any(_READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
+        if any(READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
             data += f"{crate} reads its version {self.version}\0".encode()
         return data
 
@@ -162,7 +159,7 @@ class _Sources:
                 digest.update(self._text(py / "build.rs"))
             for path in sorted(reached):
                 digest.update(f"{path}\0{self.files[path]}\0".encode())
-            if own and _READS_VERSION in self.files[own]:
+            if own and READS_VERSION in self.files[own]:
                 digest.update(f"rime-py reads its version {self.version}\0".encode())
         # External crates, as far as they reach, but not through workspace crates the name does not use.
         apart, seen, left, entries = others - used, set(), list(used | ({"rime-py"} if reached else set())), []

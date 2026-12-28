@@ -63,11 +63,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
       - name: Check for new Rust copies and test CI tooling
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         run: |
           python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py tests/test_rime_fs_trace.py
+          # The one left out packs a wheel of a built extension.
+          uvx --python 3.12 --with packaging pytest -q tests/test_highs_archive.py tests/test_rime_packaging.py \
+            --deselect tests/test_rime_packaging.py::test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without_dew
           python3 tools/duplicates.py --base "$BASE"
 
   # Derive which cells must run from event inputs and completed successful job evidence (skipping already-passed cells

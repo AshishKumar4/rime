@@ -6,7 +6,8 @@ Provides the single source of truth for:
 - `sync-except`: top-level subdirectories under `rust/` excluded when syncing sources into the
   build cache via `tools/sync_tree.py`.
 - `crate-digest`: SHA-256 digest over every file of one crate's own build and the settings Cargo builds it
-  under here, which its Lean extraction (`tools/aeneas_lean.sh`) is kept by.
+  under here, which its Lean extraction (`tools/aeneas_lean.sh`) and its passes under Kani and Miri are kept by. A
+  release's bump of the workspace's version moves it only where a file of the build reads that version.
 - `auditor-digest`: the same of what audits a PTX kernel, which the audits a run passed are kept by.
 """
 
@@ -18,7 +19,7 @@ import re
 import stat
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 RUST_ROOT = "rust"
@@ -127,6 +128,21 @@ def cargo_settings(directory: Path) -> Iterator[tuple[str, bytes]]:
                 yield name, (held / name).read_bytes()
 
 
+READS_VERSION = "CARGO_PKG_VERSION"
+
+
+def versionless(name: str, data: bytes, version: str, members: Iterable[str]) -> bytes:
+    """The bytes of the file called `name`, but where a release's bump writes the workspace's `version`, in a manifest's
+    version fields or a lock's of the workspace's `members`, a placeholder."""
+    quoted = re.escape(version)
+    if name == "Cargo.toml":
+        return re.sub(rf'(\bversion\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data)
+    if name == "Cargo.lock":
+        named = "|".join(re.escape(member) for member in sorted(members))
+        return re.sub(rf'(name = "(?:{named})"\r?\nversion = )"{quoted}"'.encode(), rb'\1"@version@"', data)
+    return data
+
+
 def digest_of(root: Path, paths: tuple[str, ...]) -> bytes:
     """Stream-hash every file of `paths` under `root`."""
     digest = hashlib.sha256()
@@ -145,8 +161,18 @@ def extension_digest(root: Path = Path(".")) -> bytes:
 
 
 def built_digest(paths: tuple[str, ...], crate: str) -> str:
-    """The digest of `paths` and of the settings Cargo builds `crate` under."""
-    built = hashlib.sha256(digest_of(Path("."), paths))
+    """The digest of `paths`, of the workspace's version where one of them reads it, and of the settings Cargo builds
+    `crate` under."""
+    built, root = hashlib.sha256(), Path(".")
+    version = tomllib.loads((root / RUST_ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    members = {tomllib.loads(path.read_text())["package"]["name"] for path in (root / RUST_ROOT / "crates").glob("*/Cargo.toml")}
+    reads = False
+    for path in iter_files(root, paths):
+        data = versionless(path.name, path.read_bytes(), version, members)
+        reads |= path.suffix == ".rs" and READS_VERSION.encode() in data
+        built.update(f"{path.as_posix()}\0{len(data)}\0".encode() + data)
+    if reads:
+        built.update(f"version\0{version}\0".encode())
     for setting, value in cargo_settings(Path(RUST_ROOT, "crates", crate).resolve()):
         built.update(f"{setting}\0{len(value)}\0".encode() + value)
     return built.hexdigest()

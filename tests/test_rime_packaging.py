@@ -592,6 +592,7 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
              "rust/crates/top/tests/named.rs": True, "rust/crates/apart/src/lib.rs": False, "rust/crates/top/tests/t.rs": False}
     for name in moved:
         written(name, "first")
+    written("rust/Cargo.toml", '[workspace.package]\nversion = "1.0.0"\n')
     written("rust/crates/top/src/taken.rs", '#[path = "../../other/src/shared.rs"]\nmod shared;\n'
             'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/named.rs"));\n')
     for name, moves in moved.items():
@@ -600,6 +601,15 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
         assert (digest() != before) == moves, name
     assert len({digest(), digest(RUSTFLAGS="-Copt-level=1"), digest(MIRIFLAGS="-Zmiri-tree-borrows")}) == 3
     assert digest() == digest(CARGO_TERM_COLOR="never")
+    # A release's bump, until a file of the build reads the version.
+    for reads in (False, True):
+        written("rust/crates/base/src/lib.rs", 'env!("CARGO_PKG_VERSION")' if reads else "")
+        bumped = []
+        for version in ("1.0.0", "1.0.1"):
+            written("rust/Cargo.toml", f'[workspace.package]\nversion = "{version}"\n')
+            written("rust/Cargo.lock", f'[[package]]\nname = "top"\nversion = "{version}"\n')
+            bumped.append(digest())
+        assert (bumped[0] != bumped[1]) == reads
 
 
 def test_the_auditors_digest_moves_with_an_audit_and_not_with_an_emitter(tmp_path: Path) -> None:
@@ -608,7 +618,8 @@ def test_the_auditors_digest_moves_with_an_audit_and_not_with_an_emitter(tmp_pat
     codegen = "rust/crates/rime-ptx/src/codegen"
     moved = {f"{codegen}/protocol.rs": True, f"{codegen}/machine/mod.rs": True, "rust/crates/facts/src/lib.rs": True,
              f"{codegen}/rows/norm.rs": False, f"{codegen}/certify.rs": False}
-    written = {**dict.fromkeys(moved, "first"), "rust/Cargo.lock": "", "rust/crates/facts/Cargo.toml": '[package]\nname = "facts"\n',
+    written = {**dict.fromkeys(moved, "first"), "rust/Cargo.lock": "", "rust/Cargo.toml": '[workspace.package]\nversion = "1.0.0"\n',
+               "rust/crates/facts/Cargo.toml": '[package]\nname = "facts"\n',
                "rust/crates/rime-ptx/Cargo.toml": '[package]\nname = "rime-ptx"\n[dependencies]\nfacts = { path = "../facts" }\n',
                f"{codegen}/mod.rs": "mod machine;\npub mod protocol;\n#[cfg(not(rime_auditor))]\npub mod rows;\n"
                                     "#[cfg(not(any(miri, rime_auditor)))]\nmod certify;\n"}
