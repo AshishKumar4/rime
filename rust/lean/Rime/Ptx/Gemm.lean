@@ -5515,7 +5515,7 @@ private theorem raw_is_elements_spec (raw : Option codegen.gemm.plan.RawOperand)
 private theorem tgmm_mn_reads_supported_spec (reads : codegen.gemm.plan.GemmReads) :
     codegen.gemm.plan.tgmm_mn_reads_supported reads ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.tgmm_mn_reads_supported
-  step as ⟨b, _⟩
+  step as ⟨b⟩
   cases b
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   · simp only [↓reduceIte]; step
@@ -5537,18 +5537,18 @@ private theorem tgmm_mn_atom_swizzles_spec
     (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (a_cols b_cols : Std.U32) :
     codegen.gemm.plan.tgmm_mn_atom_swizzles f dtype a_cols b_cols ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.tgmm_mn_atom_swizzles
-  step as ⟨oa, _⟩
+  step as ⟨oa⟩
   cases oa with
   | none => simp only [WP.spec_ok]
   | some _ =>
-    step as ⟨ob, _⟩
+    step as ⟨ob⟩
     cases ob <;> simp only [WP.spec_ok]
 
 @[step]
 private theorem tgmm_gathers_spec (mode : codegen.gemm.plan.GemmGatherMode) :
     codegen.gemm.plan.tgmm_gathers mode ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.tgmm_gathers
-  step; step; simp only [WP.spec_ok]
+  step; step
 
 @[step]
 private theorem tgmm_gather4_ok_spec
@@ -5594,18 +5594,18 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   swap
   · simp only [↓reduceIte]
     have hmn_t : MnTgmm req := hmn.mp rfl
-    step as ⟨b1, _⟩
+    step as ⟨b1⟩
     apply WP.spec_bind (Pₘ := fun (p : codegen.gemm.plan.GemmPlanRequest × Option (rime_ptx.rime_cute.swizzle.SwizzleMode × rime_ptx.rime_cute.swizzle.SwizzleMode)) => True)
     · cases b1
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte]; step; simp only [WP.spec_ok]
+      · simp only [↓reduceIte]; step
     rintro ⟨req1, atom_swz⟩ _
     cases atom_swz with
     | none =>
-      exact (WP.spec_ok _).mpr ⟨fun h => by cases h, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
+      exact (WP.spec_ok _).mpr ⟨(fun h => by cases h), fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
     | some p =>
       obtain ⟨a_swz, b_swz⟩ := p
-      step as ⟨gathers, _⟩
+      step as ⟨gathers⟩
       step as ⟨g_a, _⟩
       step as ⟨g_b, _⟩
       apply WP.spec_bind (Pₘ := fun (b2 : Bool) => b2 = true → rows.a_tma = true)
