@@ -72,7 +72,7 @@ jobs:
         run: |
           python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py tests/test_rime_fs_trace.py
           # The one left out packs a wheel of a built extension.
-          uvx --python 3.12 --with packaging pytest -q tests/test_highs_archive.py tests/test_rime_packaging.py \
+          uvx --python 3.12 --with packaging pytest -q tests/test_highs_archive.py tests/test_kept_ptxas.py tests/test_rime_packaging.py \
             --deselect tests/test_rime_packaging.py::test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without_dew
           python3 tools/duplicates.py --base "$BASE"
 
@@ -134,9 +134,9 @@ jobs:
     timeout-minutes: 90
     env: &branch-build
       CARGO_PROFILE_RELEASE_LTO: "false"
-      # An edit compiles again what it reaches and not its whole crate: 42 s for one of rime-ptx, where that took 270.
+      # An edit compiles again what it reaches and not its whole crate: 59 s for one of rime-ptx, where that took 270.
       CARGO_INCREMENTAL: "1"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -341,10 +341,23 @@ jobs:
           key: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-
 
+      - name: Restore what ptxas made of this shard's kernels
+        id: assembled
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/assembled
+          key: rime-assembled-${{ matrix.share }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rime-assembled-${{ matrix.share }}-
+
       - name: Rust workspace tests
         env:
           RIME_AUDIT: "1"
         run: |
+          export KEPT_PTXAS="$DEW_PTXAS" DEW_PTXAS="$PWD/tools/ci/kept_ptxas.sh"
+          PTXAS_KEPT="$HOME/.cache/dew/assembled/$(sha256sum "$KEPT_PTXAS" | cut -c1-16)"
+          export PTXAS_KEPT
+          mkdir -p "$PTXAS_KEPT"
+          touch "$RUNNER_TEMP/began"
           export RIME_AUDITED="$HOME/.cache/dew/audited"
           mkdir -p "$RIME_AUDITED"
           echo "AUDITS=$(ls "$RIME_AUDITED" | wc -l)" >> "$GITHUB_ENV"
@@ -354,10 +367,15 @@ jobs:
             --share "${{ matrix.share }}" \
             -- --nocapture
 
-      - name: Count the audits it added
+      # A module that no run of a week asked for is assembled again if one does.
+      - name: Count the audits and CUBINs it added
         id: added
         if: ${{ !cancelled() }}
-        run: echo "audits=$(($(ls ~/.cache/dew/audited | wc -l) - AUDITS))" | tee -a "$GITHUB_OUTPUT"
+        run: |
+          echo "audits=$(($(ls ~/.cache/dew/audited | wc -l) - AUDITS))" | tee -a "$GITHUB_OUTPUT"
+          echo "cubins=$(find ~/.cache/dew/assembled -name cubin -newer "$RUNNER_TEMP/began" | wc -l)" | tee -a "$GITHUB_OUTPUT"
+          find ~/.cache/dew/assembled -mindepth 2 -maxdepth 2 -mtime +7 -exec rm -r {} +
+          du -sh ~/.cache/dew/assembled
 
       - name: Keep its audits
         if: ${{ !cancelled() && steps.added.outputs.audits > 0 }}
@@ -365,6 +383,13 @@ jobs:
         with:
           path: ~/.cache/dew/audited
           key: ${{ steps.audits.outputs.cache-primary-key }}
+
+      - name: Keep its CUBINs
+        if: ${{ !cancelled() && steps.added.outputs.cubins > 0 }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/assembled
+          key: ${{ steps.assembled.outputs.cache-primary-key }}
 
   # Native manylinux wheels: linux-x86_64 on branch/main when missing, and both linux-x86_64 + linux-aarch64 on release.
   packages:
