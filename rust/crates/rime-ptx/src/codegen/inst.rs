@@ -1606,12 +1606,14 @@ impl<R> PtxInst<R> {
                     (false, false, true) => format!(
                         "cp.async.bulk.tensor.{dim}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster"
                     ),
-                    (false, true, false) => format!(
+                    (false, true, false) => {
                         "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes"
-                    ),
-                    (false, true, true) => format!(
+                            .to_string()
+                    }
+                    (false, true, true) => {
                         "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.multicast::cluster"
-                    ),
+                            .to_string()
+                    }
                     (true, false, _) => format!(
                         "cp.async.bulk.tensor.{dim}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes{mcast}"
                     ),

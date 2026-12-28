@@ -2443,13 +2443,6 @@ fn rank_dense_gemm_tiles_pass(
     let underfilled_bw_2cta = req.requested_tile_m == 0
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
         && crate::codegen::gemm::plan::hopper_tile_rows(req) <= 128;
-    let out_n = if req.kind.is_tgmm() { req.k } else { req.n };
-    let n_fit_align = if req.epilogue.is_gated_packed() { 16 } else { 8 };
-    let n_fit_cap = if req.requested_tile_n == 0 && !req.output_dtype.is_block_quant() && out_n > 0 {
-        out_n.next_multiple_of(n_fit_align).max(n_fit_align)
-    } else {
-        u32::MAX
-    };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         if !hopper_or_blackwell {
             return false;

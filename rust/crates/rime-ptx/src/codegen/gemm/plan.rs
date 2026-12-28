@@ -2424,6 +2424,7 @@ fn tgmm_mn_atom_swizzle(
 
 /// Shared single source of truth for whether a non-block-scaled TGMM tile admits MN-major swizzled
 /// atoms on `(a_cols, b_cols) = (tile_m / cta_group, tile_n / cta_group)`.
+#[allow(clippy::manual_map)]
 pub(crate) fn tgmm_mn_atom_swizzles(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
@@ -3596,6 +3597,7 @@ const fn weight_only_cta_smem_cap(facts: NvidiaTargetFacts, c: u32) -> u32 {
 
 /// Whether Blackwell `tcgen05` weight-only `(tile_m, tile_n, tile_k)` fits within `cap` bytes
 /// and `max_tmem_columns` for `requested_stages` (when `> 0`) or at least `min_s` automatic stages.
+#[allow(clippy::too_many_arguments)]
 fn weight_only_tcgen05_k_fits(
     tile_m: u32,
     tile_n: u32,
@@ -3629,6 +3631,7 @@ fn weight_only_tcgen05_k_fits(
 /// Widest fitting `tile_k` (`128`/`64`/`32`, or pinned `req.requested_tile_k`) for one Blackwell
 /// `tcgen05` weight-only `(tile_m, tile_n)`, favoring reservation-aware 2-CTA occupancy and
 /// honoring any explicit `requested_stages` pin, returning `0` when no legal `tile_k` fits.
+#[allow(clippy::too_many_arguments)]
 fn weight_only_tcgen05_pick_k_in_cap(
     tile_m: u32,
     tile_n: u32,
@@ -3758,8 +3761,6 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     let tcgen05 = weight_only_uses_tcgen05(facts.family, pref_n);
     let pref_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
-    } else if tcgen05 && req.m > req.groups.saturating_mul(96) && facts.max_smem_bytes >= 196_608 {
-        128
     } else if req.m > req.groups.saturating_mul(48) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
         64
     } else if req.m > req.groups.saturating_mul(16) {
@@ -3907,6 +3908,7 @@ const fn weight_only_tcgen05_fit_in_cap(
 /// Chooses Blackwell `tcgen05` weight-only pipeline stages (`1..=4` auto, any SMEM-fitting
 /// `requested_stages` explicitly) using exact `weight_only_tcgen05_trailer_layout` sizing and
 /// reservation-aware SMEM occupancy ceilings (`smem_per_sm / c - reserved_smem_per_cta`).
+#[allow(clippy::collapsible_if)]
 const fn weight_only_tcgen05_stages(
     tile_m: u32,
     tile_n: u32,

@@ -8592,20 +8592,7 @@ private theorem weight_only_tile_spec
     · by_cases hrm : req.requested_tile_m > 0#u32
       · simp only [hrm, ↓reduceIte, WP.spec_ok]; intro _; trivial
       · simp only [hrm, ↓reduceIte]
-        refine WP.spec_mono (?_ : _ ⦃ _ => True ⦄) (fun _ _ h => h.elim)
-        cases tcgen05
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          simpa only [Bool.false_eq_true, ↓reduceIte] using htm_mid
-        · simp only [↓reduceIte]
-          step as ⟨i1, _⟩
-          by_cases h96 : req.m > i1
-          · simp only [h96, ↓reduceIte]
-            by_cases hsm196 : facts.max_smem_bytes ≥ 196608#u32
-            · simp only [hsm196, ↓reduceIte, WP.spec_ok]
-            · simp only [hsm196, ↓reduceIte]
-              simpa only [↓reduceIte] using htm_mid
-          · simp only [h96, ↓reduceIte]
-            simpa only [↓reduceIte] using htm_mid
+        exact WP.spec_mono htm_mid (fun _ _ h => h.elim)
     intro pref_m hpm_eq
     step as ⟨bm_ok, hbm_ok⟩
     cases bm_ok

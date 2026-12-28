@@ -193,8 +193,9 @@ fn emit_wo_stage_wait_empty(body: &mut Vec<String>, role: &str, stage_stride: u3
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
 }
 
-/// Advances `%r_stage`/`%r_par`/`%r_kidx` and jumps back to `loop_lbl` (arriving on `full_bars` when `arrive_full`).
-fn emit_wo_stage_advance(body: &mut Vec<String>, stages: u32, loop_lbl: &str, arrive_full: bool) {
+/// Advances `%r_stage`/`%r_par`/`%r_kidx` (arriving on `full_bars` when `arrive_full`) and jumps
+/// to `loop_lbl` when `Some`.
+fn emit_wo_stage_advance(body: &mut Vec<String>, stages: u32, loop_lbl: Option<&str>, arrive_full: bool) {
     if arrive_full {
         body.push("fence.proxy.async.shared::cta;".into());
         body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
@@ -205,7 +206,54 @@ fn emit_wo_stage_advance(body: &mut Vec<String>, stages: u32, loop_lbl: &str, ar
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
     body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
     body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push(format!("bra {loop_lbl};"));
+    if let Some(lbl) = loop_lbl {
+        body.push(format!("bra {lbl};"));
+    }
+}
+
+/// Resolves W-loader row index (`%r_wrow`), bounds predicate (`%p_r_in`), and block-scale pointer
+/// (`%rd_ep_ptr`) for one local row offset `lrow_off` into `lr_reg`.
+#[allow(clippy::too_many_arguments)]
+fn emit_wo_w_row_and_sf_ptr(
+    body: &mut Vec<String>,
+    lr_reg: &str,
+    lrow_off: u32,
+    tile_n: u32,
+    is_gated: bool,
+    parted: bool,
+    second_half: bool,
+    sf_base: &str,
+) {
+    if lrow_off == 0 {
+        body.push(format!("mov.u32 {lr_reg}, %r_wr0;"));
+    } else {
+        body.push(format!("add.u32 {lr_reg}, %r_wr0, {lrow_off};"));
+    }
+    if is_gated {
+        if !second_half {
+            body.push(format!("add.u32 %r_wrow, %r_bcol, {lr_reg};"));
+            body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_ldo;".into());
+        } else {
+            let rel = tile_n / 2;
+            body.push(format!("sub.u32 %r_tmp, {lr_reg}, {rel};"));
+            body.push("add.u32 %r_tmp, %r_bcol, %r_tmp;".into());
+            body.push("setp.lt.u32 %p_r_in, %r_tmp, %r_ldo;".into());
+            if parted {
+                body.push("mov.u32 %r_wrow, %r_tmp;".into());
+            } else {
+                body.push("add.u32 %r_wrow, %r_tmp, %r_ldo;".into());
+            }
+        }
+    } else {
+        body.push(format!("add.u32 %r_wrow, %r_bcol, {lr_reg};"));
+        body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_N;".into());
+    }
+    body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+    body.push("selp.u32 %r_wrow, %r_wrow, 0, %p_r_in;".into());
+    body.push("mul.wide.u32 %rd_ep_off, %r_wrow, %r_kblks;".into());
+    body.push("cvt.u64.u32 %rd_ep_ptr, %r_kblk;".into());
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    body.push(format!("add.u64 %rd_ep_ptr, {sf_base}, %rd_ep_off;"));
 }
 
 /// Applies epilogue scales, gated/plain hook, and global store for one element at `[%r_dst]` (`%r_grow`, `%r_gcol`, `srow`).
@@ -678,7 +726,7 @@ pub(crate) fn build_tcgen05_weight_only(
         }
     }
 
-    emit_wo_stage_advance(&mut body, stages, "L_X_K", true);
+    emit_wo_stage_advance(&mut body, stages, Some("L_X_K"), true);
     body.push("L_X_K_END:".into());
     emit_role_tile_exit(&mut body, "X", plan.active_ctas);
 
@@ -712,7 +760,7 @@ pub(crate) fn build_tcgen05_weight_only(
     let rows_per_pass = w_warps * 8; // 32 for 4 W warps
     let row_passes = tile_n / rows_per_pass; // 2 for tile_n=64, 4 for tile_n=128
     let fast_nvfp4_k128 = is_nvfp4 && tile_k == 128 && req.k.is_multiple_of(32)
-        && row_passes >= 2 && row_passes <= 4 && row_passes.is_multiple_of(2);
+        && (2..=4).contains(&row_passes) && row_passes.is_multiple_of(2);
     let fast_nvfp4_k64 = is_nvfp4 && tile_k == 64 && req.k.is_multiple_of(32)
         && tile_n == 128 && w_warps == 4;
     let fast_nvfp4 = fast_nvfp4_k128 || fast_nvfp4_k64;
@@ -783,39 +831,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 let lrow_off = (pass_base + b) * fast_rows_per_pass;
                 let lr_reg = format!("%r_xdst{}", reg_off + b);
                 let wb_reg = format!("%r_wb{}", reg_off + b);
-                if lrow_off == 0 {
-                    body.push(format!("mov.u32 {lr_reg}, %r_wr0;"));
-                } else {
-                    body.push(format!("add.u32 {lr_reg}, %r_wr0, {lrow_off};"));
-                }
-                if is_gated {
-                    if slot == 0 {
-                        body.push(format!("add.u32 %r_wrow, %r_bcol, {lr_reg};"));
-                        body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_ldo;".into());
-                    } else {
-                        let rel = tile_n / 2;
-                        body.push(format!("sub.u32 %r_tmp, {lr_reg}, {rel};"));
-                        body.push("add.u32 %r_tmp, %r_bcol, %r_tmp;".into());
-                        body.push("setp.lt.u32 %p_r_in, %r_tmp, %r_ldo;".into());
-                        if parted {
-                            body.push("mov.u32 %r_wrow, %r_tmp;".into());
-                        } else {
-                            body.push("add.u32 %r_wrow, %r_tmp, %r_ldo;".into());
-                        }
-                    }
-                } else {
-                    body.push(format!("add.u32 %r_wrow, %r_bcol, {lr_reg};"));
-                    body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_N;".into());
-                }
-                body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-                body.push("selp.u32 %r_wrow, %r_wrow, 0, %p_r_in;".into());
-
-                // 16-bit coalesced dual-scale load (2 consecutive E4M3FN scales = 32 NVFP4 elements;
-                // guaranteed 2B-aligned since `K % 32 == 0` -> `kblks` even and `kblk` even).
-                body.push("mul.wide.u32 %rd_ep_off, %r_wrow, %r_kblks;".into());
-                body.push("cvt.u64.u32 %rd_ep_ptr, %r_kblk;".into());
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                body.push(format!("add.u64 %rd_ep_ptr, {sf_base}, %rd_ep_off;"));
+                emit_wo_w_row_and_sf_ptr(body, &lr_reg, lrow_off, tile_n, is_gated, parted, slot != 0, sf_base);
                 body.push(format!("mov.u32 {wb_reg}, 0;"));
                 body.push(format!("@%p_r_in ld.global.u16 {wb_reg}, [%rd_ep_ptr];"));
 
@@ -940,14 +956,7 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("L_W_NO_PREF:".into());
         emit_decode_slot(&mut body, 1);
 
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        emit_wo_stage_advance(&mut body, stages, None, true);
         body.push(format!("add.u32 %r_kbase, %r_kbase, {tile_k};"));
         body.push("setp.lt.u32 %p_kdone, %r_kidx, %r_kt;".into());
         body.push("@%p_kdone bra L_W_K;".into());
@@ -994,39 +1003,8 @@ pub(crate) fn build_tcgen05_weight_only(
                 for b in 0..cur_batch {
                     let lrow_off = base_lrow + (p + b) * rows_per_pass;
                     let lr_reg = format!("%r_xdst{b}");
-                    if lrow_off == 0 {
-                        body.push(format!("mov.u32 {lr_reg}, %r_wr0;"));
-                    } else {
-                        body.push(format!("add.u32 {lr_reg}, %r_wr0, {lrow_off};"));
-                    }
-                    if is_gated {
-                        if half == 0 {
-                            body.push(format!("add.u32 %r_wrow, %r_bcol, {lr_reg};"));
-                            body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_ldo;".into());
-                        } else {
-                            let rel = tile_n / 2;
-                            body.push(format!("sub.u32 %r_tmp, {lr_reg}, {rel};"));
-                            body.push("add.u32 %r_tmp, %r_bcol, %r_tmp;".into());
-                            body.push("setp.lt.u32 %p_r_in, %r_tmp, %r_ldo;".into());
-                            if parted {
-                                body.push("mov.u32 %r_wrow, %r_tmp;".into());
-                            } else {
-                                body.push("add.u32 %r_wrow, %r_tmp, %r_ldo;".into());
-                            }
-                        }
-                    } else {
-                        body.push(format!("add.u32 %r_wrow, %r_bcol, {lr_reg};"));
-                        body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_N;".into());
-                    }
-                    body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-                    body.push("selp.u32 %r_wrow, %r_wrow, 0, %p_r_in;".into());
-
-                    // Scale byte load into `%r_wb{b}`.
                     let wb_reg = format!("%r_wb{b}");
-                    body.push("mul.wide.u32 %rd_ep_off, %r_wrow, %r_kblks;".into());
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_kblk;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push(format!("add.u64 %rd_ep_ptr, {sf_base}, %rd_ep_off;"));
+                    emit_wo_w_row_and_sf_ptr(&mut body, &lr_reg, lrow_off, tile_n, is_gated, parted, half != 0, sf_base);
                     body.push(format!("mov.u32 {wb_reg}, {default_sc};"));
                     body.push(format!("@%p_r_in ld.global.u8 {wb_reg}, [%rd_ep_ptr];"));
 
@@ -1141,7 +1119,7 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("bra L_W_ATOM;".into());
         body.push("L_W_ATOM_END:".into());
 
-        emit_wo_stage_advance(&mut body, stages, "L_W_K", true);
+        emit_wo_stage_advance(&mut body, stages, Some("L_W_K"), true);
         body.push("L_W_K_END:".into());
     }
     emit_role_tile_exit(&mut body, "W", plan.active_ctas);
@@ -1222,7 +1200,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];".into());
 
     body.push("L_MMA_K_NEXT:".into());
-    emit_wo_stage_advance(&mut body, stages, "L_MMA_K", false);
+    emit_wo_stage_advance(&mut body, stages, Some("L_MMA_K"), false);
 
     body.push("L_MMA_TILE_END:".into());
     body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());

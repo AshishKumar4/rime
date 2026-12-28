@@ -689,9 +689,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
         }
     };
-    if let TmaLoadCluster::PeerSlicedMulticast { mask, rank } = cluster
-        && load_b
-    {
+    let emit_mcast_a = |body: &mut Vec<String>| -> &str {
         let b_k_reg = if load_a && num_atoms > 1 {
             body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
             "%r_kcoord_b"
@@ -706,6 +704,12 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                 emit_a_atom(body, k_reg, atom);
             }
         }
+        b_k_reg
+    };
+    if let TmaLoadCluster::PeerSlicedMulticast { mask, rank } = cluster
+        && load_b
+    {
+        let b_k_reg = emit_mcast_a(body);
         let mc = TmaLoadCluster::PeerSlicedMulticast { mask, rank };
         if let Some(b_swz) = b_kn_swz {
             emit_tma_kn_b_atoms(
@@ -731,9 +735,6 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             }
             body.push("bra L_MCAST_B_DONE;".into());
             body.push("L_MCAST_B_UP:".into());
-            if num_atoms > 1 && load_a {
-                // Recompute starting K coord if A advanced `k_reg` (when `b_k_reg` held original K, reset not needed for Rank 1!).
-            }
             body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
             for atom in 0..num_atoms {
                 if atom > 0 {
@@ -764,20 +765,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     if let TmaLoadCluster::Multicast(mask) = cluster
         && load_b
     {
-        let b_k_reg = if load_a && num_atoms > 1 {
-            body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
-            "%r_kcoord_b"
-        } else {
-            k_reg
-        };
-        if load_a {
-            for atom in 0..num_atoms {
-                if atom > 0 {
-                    body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
-                }
-                emit_a_atom(body, k_reg, atom);
-            }
-        }
+        let b_k_reg = emit_mcast_a(body);
         body.push("@!%p_leader bra L_MCAST_B_DONE;".into());
         let mc = TmaLoadCluster::Multicast(mask);
         emit_b_setup(body, b_k_reg, mc);

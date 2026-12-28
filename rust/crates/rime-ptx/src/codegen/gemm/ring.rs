@@ -1150,34 +1150,32 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
         plan.uses_tma,
         plan.b_uses_tma,
         plan.splits,
-    ) {
-        if let Some(slack) = plan
-            .stage_stride_bytes
-            .checked_mul(plan.stages)
-            .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
-            .and_then(|base| plan.smem_bytes.checked_sub(base))
-        {
-            let (max_row_bytes, _, _) = super::plan::blackwell_epilogue_smem_box(
-                req,
-                plan.exec_family(),
-                plan.tile_m,
-                plan.tile_n,
-                cta_group,
-                plan.splits,
-                slack,
-                true,
-            );
-            if max_row_bytes > 0 && base_chunk.saturating_mul(out_elem) > max_row_bytes {
-                let cap_cols = max_row_bytes / out_elem;
-                let seg = if req.epilogue.is_gated_packed() {
-                    (plan.tile_n / cta_group) / 2
-                } else {
-                    plan.tile_n
-                };
-                let capped = derive_drain_chunk_cols_capped(seg, cap_cols);
-                if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
-                    return capped;
-                }
+    ) && let Some(slack) = plan
+        .stage_stride_bytes
+        .checked_mul(plan.stages)
+        .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
+        .and_then(|base| plan.smem_bytes.checked_sub(base))
+    {
+        let (max_row_bytes, _, _) = super::plan::blackwell_epilogue_smem_box(
+            req,
+            plan.exec_family(),
+            plan.tile_m,
+            plan.tile_n,
+            cta_group,
+            plan.splits,
+            slack,
+            true,
+        );
+        if max_row_bytes > 0 && base_chunk.saturating_mul(out_elem) > max_row_bytes {
+            let cap_cols = max_row_bytes / out_elem;
+            let seg = if req.epilogue.is_gated_packed() {
+                (plan.tile_n / cta_group) / 2
+            } else {
+                plan.tile_n
+            };
+            let capped = derive_drain_chunk_cols_capped(seg, cap_cols);
+            if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
+                return capped;
             }
         }
     }
@@ -2316,11 +2314,7 @@ fn emit_stage_block_scale_slots(
     debug_assert_eq!(sf_slots, full_slots + u32::from(rem_bytes > 0));
     let panels_per_slot = 1 + sfb_chunks;
 
-    if full_slots > 0 {
-        if full_slots > 1 {
-            body.push("mov.u32 %r_sf_slot, 0;".into());
-            body.push(format!("{loop_lbl}:"));
-        }
+    let mut emit_slot = |bytes: u32, slot_tag: &str| {
         emit_stage_block_scales_to_smem(
             body,
             dtype,
@@ -2339,10 +2333,17 @@ fn emit_stage_block_scale_slots(
             "%r_kblk",
             "%r_kblks",
             kblk_bounds,
-            4,
+            bytes,
             fast_u32_scales,
-            tag,
+            slot_tag,
         );
+    };
+    if full_slots > 0 {
+        if full_slots > 1 {
+            body.push("mov.u32 %r_sf_slot, 0;".into());
+            body.push(format!("{loop_lbl}:"));
+        }
+        emit_slot(4, tag);
         if full_slots > 1 || rem_bytes > 0 {
             body.push("add.u32 %r_kblk, %r_kblk, 4;".into());
             body.push(format!("add.u32 %r_sf_base, %r_sf_base, {};", panels_per_slot * 512));
@@ -2355,28 +2356,7 @@ fn emit_stage_block_scale_slots(
     }
     if rem_bytes > 0 {
         let ptag = format!("{tag}p");
-        emit_stage_block_scales_to_smem(
-            body,
-            dtype,
-            input_tiled_scales,
-            tile_n,
-            local_n,
-            is_swiglu,
-            "%r_sf_base",
-            "%rd_sfa",
-            "%rd_sfb",
-            a_base_row_reg,
-            a_lim_row_reg,
-            gather_a,
-            b_base_col_reg,
-            b_lim_reg,
-            "%r_kblk",
-            "%r_kblks",
-            kblk_bounds,
-            rem_bytes,
-            fast_u32_scales,
-            &ptag,
-        );
+        emit_slot(rem_bytes, &ptag);
     }
 }
 
@@ -3521,17 +3501,7 @@ fn build_ws_tcgen05_kernel(
                 body.push("@!%p_role bra L_TMA_ISSUED;".into());
             }
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-            if direct_2cta_tma {
-                body.push(format!(
-                    "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {};",
-                    tx_bytes * 2
-                ));
-                body.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_lrank;".into());
-            } else {
-                body.push(format!(
-                    "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
-                ));
-            }
+            emit_tma_expect_tx_or_pair_map(&mut body, direct_2cta_tma, tx_bytes);
             body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
         }
         let tma_cluster = if direct_2cta_tma {
@@ -4336,12 +4306,36 @@ fn build_ws_tcgen05_kernel(
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
         reg_decls.push(step_scale_registers());
     }
-    if a_gather4 {
+    finish_ws_tcgen05_kernel(kernel_name, params, plan, reg_decls, body, a_gather4)
+}
+
+fn emit_tma_expect_tx_or_pair_map(body: &mut Vec<String>, direct_2cta_tma: bool, tx_bytes: u32) {
+    if direct_2cta_tma {
+        body.push(format!(
+            "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {};",
+            tx_bytes * 2
+        ));
+        body.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_lrank;".into());
+    } else {
+        body.push(format!(
+            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
+        ));
+    }
+}
+
+fn finish_ws_tcgen05_kernel(
+    name: String,
+    params: Vec<PtxParam>,
+    plan: GemmLaunchPlan,
+    mut reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+    has_gather4: bool,
+) -> PtxKernel {
+    if has_gather4 {
         reg_decls.extend(gather4_registers());
     }
-
     PtxKernel {
-        name: kernel_name,
+        name,
         params,
         directives: KernelDirectives {
             reqntid: Some([plan.threads_per_block, 1, 1]),
@@ -4781,17 +4775,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         if has_g4 {
             body.push("@!%p_l0 bra L_TMA_TX_DONE;".into());
         }
-        if direct_2cta_tma {
-            body.push(format!(
-                "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {};",
-                tx_bytes * 2
-            ));
-            body.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_lrank;".into());
-        } else {
-            body.push(format!(
-                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
-            ));
-        }
+        emit_tma_expect_tx_or_pair_map(&mut body, direct_2cta_tma, tx_bytes);
         if has_g4 {
             body.push("L_TMA_TX_DONE:".into());
         }
@@ -5723,21 +5707,5 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             PtxRegDecl::bank(PtxType::F32, "%f_acc", tile_n),
         ]);
     }
-    if has_g4 {
-        reg_decls.extend(gather4_registers());
-    }
-
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    finish_ws_tcgen05_kernel(kernel_name, params, plan, reg_decls, body, has_g4)
 }
