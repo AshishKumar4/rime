@@ -234,6 +234,14 @@ pub(super) fn analyze(program: &Program) -> Stacks {
             let mut tail = *first_out;
             chained.insert(tail);
             while let Some(Use::One(next)) = outside.get(&tail) {
+                if matches!(next.op, Op::Barrier) {
+                    let Some(pos) = next.operands.iter().position(|&v| v == tail) else { break };
+                    if next.operands[pos + 1..].contains(&tail) { break; }
+                    let Some(&out) = next.results.get(pos) else { break };
+                    tail = out;
+                    chained.insert(tail);
+                    continue;
+                }
                 let Some((at, rows, out)) = store(program, next, tail, &known) else { break };
                 let Some(start) = at.fixed() else { break };
                 spans.push((start, start + rows));
