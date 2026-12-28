@@ -1591,3 +1591,16 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         rime.row_chain_ops("add_const:1.0")
 
     assert rime.block_scale_layout() == (128, 4, 32, (0, 3, 2, 1, 4))
+
+    # Single Packing codec round-trips NVFP4, ternary, and window descriptors and rejects overlap.
+    for group, words, planes, text in [
+        (16, 2, [(4, 1, 0)], "g16 w2 p4.1.0"),
+        (256, 16, [(2, 16, 0)], "g256 w16 p2.16.0"),
+        (128, 52, [(8, 8, 0), (4, 8, 32)], "g128 w52 p8.8.0 p4.8.32"),
+    ]:
+        assert rime.packing_format(group, words, planes) == text
+        assert rime.packing_parse(text) == (group, words, planes)
+    with pytest.raises(ValueError):
+        rime.packing_format(16, 2, [(4, 1, 0), (4, 1, 1)])
+    with pytest.raises(ValueError):
+        rime.packing_parse("g16 w2 p3.1.0")

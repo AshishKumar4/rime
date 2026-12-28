@@ -237,36 +237,14 @@ pub struct PlanHooks {
     pub b: Option<(Stored, Program)>,
 }
 
-/// A packed operand's `Packing` from its composite's text: `g{group} w{words}` and each stream's
-/// `p{bits}.{words}.{offset}`, space apart (`gemm::Packing`, `gemm::Plane`).
 /// How an operand read through a program lies, of wire type `dtype`: packed in 32-bit words as `packing` says,
 /// or as its own type's elements.
 fn stored_as(packing: Option<&str>, dtype: Dtype) -> Option<Stored> {
     match (packing, dtype) {
-        (Some(text), Dtype::U32) => packing_of(text).map(Stored::Packed),
+        (Some(text), Dtype::U32) => Packing::parse(text).map(Stored::Packed),
         (None, dtype) => wire_dtype_to_mma_dtype(dtype).map(Stored::Elements),
         (Some(_), _) => None,
     }
-}
-
-fn packing_of(text: &str) -> Option<Packing> {
-    let mut fields = text.split(' ');
-    let group = fields.next()?.strip_prefix('g')?.parse().ok()?;
-    let words = fields.next()?.strip_prefix('w')?.parse().ok()?;
-    let mut planes = [None, None];
-    for (at, field) in fields.enumerate() {
-        let mut parts = field.strip_prefix('p')?.split('.');
-        let plane = Plane {
-            bits: parts.next()?.parse().ok()?,
-            words: parts.next()?.parse().ok()?,
-            offset: parts.next()?.parse().ok()?,
-        };
-        *planes.get_mut(at)? = Some(plane);
-        if parts.next().is_some() {
-            return None;
-        }
-    }
-    Some(Packing { group, words, planes })
 }
 
 /// A read operand's `Stored` on the wire: its tag, then its element type's, or its packing's counts.

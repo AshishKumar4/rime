@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use rime_ptx::codegen::block_scales;
+use rime_ptx::codegen::gemm::{Packing, Plane};
 use rime_ptx::codegen::hooks::{
     Axis, Binary, Bits, Builder, Compare, Convert, Coordinate, Dtype, HookError, Index, Kind,
     Logic, Node, Program, Unary, Value,
@@ -344,11 +345,40 @@ fn block_scale_layout() -> (u32, u32, u32, (u32, u32, u32, u32, u32)) {
     )
 }
 
+/// Validates and formats a packed GEMM operand descriptor (`rime_ptx::codegen::gemm::Packing`)
+/// into canonical wire text (`g{group} w{words} p{bits}.{words}.{offset}...`).
+#[pyfunction]
+fn packing_format(group: u32, words: u32, planes: Vec<(u8, u16, u16)>) -> PyResult<String> {
+    let typed: Vec<Plane> = planes
+        .into_iter()
+        .map(|(bits, words, offset)| Plane { bits, words, offset })
+        .collect();
+    let packing = Packing::from_planes(group, words, &typed)
+        .ok_or_else(|| val_err(format!("invalid GEMM packing: group={group}, words={words}, planes={typed:?}")))?;
+    Ok(packing.format())
+}
+
+/// Parses and validates canonical wire text into `(group, words, [(bits, words, offset), ...])`
+/// via the single `rime_ptx::codegen::gemm::Packing` parser.
+#[pyfunction]
+fn packing_parse(text: &str) -> PyResult<(u32, u32, Vec<(u8, u16, u16)>)> {
+    let packing = Packing::parse(text)
+        .filter(Packing::is_valid)
+        .ok_or_else(|| val_err(format!("invalid GEMM packing text: {text:?}")))?;
+    let planes = packing
+        .planes()
+        .map(|p| (p.bits, p.words, p.offset))
+        .collect();
+    Ok((packing.group, packing.words, planes))
+}
+
 pub(crate) fn register_hooks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HookRefused", m.py().get_type::<HookRefused>())?;
     m.add_class::<HookBuilder>()?;
     m.add_function(wrap_pyfunction!(hook_program_info, m)?)?;
     m.add_function(wrap_pyfunction!(row_chain_ops, m)?)?;
     m.add_function(wrap_pyfunction!(block_scale_layout, m)?)?;
+    m.add_function(wrap_pyfunction!(packing_format, m)?)?;
+    m.add_function(wrap_pyfunction!(packing_parse, m)?)?;
     Ok(())
 }
