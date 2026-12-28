@@ -2634,6 +2634,7 @@ mod tests {
     /// Stage 4's `plan_tgmm_pair` does not replan an auto-split FP32 sums pair + scratch buffer
     /// on a bare BF16 TGMM (e.g. Sm80 `M=1024, N=K=128, G=2`), while explicit `requested_splits > 1`
     /// is declined.
+    #[cfg(not(miri))]
     #[test]
     fn grouped_tgmm_epilogue_pins_single_split_across_stage4_planning() {
         let sm80 = DeviceTarget {
@@ -2695,18 +2696,29 @@ mod tests {
                 "deterministic={deterministic}: fused TGMM must pin requested_splits=1, got {:?}",
                 rep.attrs
             );
-            let stage4 = plan_replacement(sm80, rep)
-                .expect("stage4 plan")
-                .expect("admitted replacement must plan");
-            assert_eq!(
-                stage4.launches.len(),
-                1,
-                "deterministic={deterministic}: pinned single-split TGMM must emit 1 launch (no split pair)"
-            );
+            let plan_req = replacement_request(sm80, rep).expect("replacement_request");
+            let PlanOutcome::Accepted(stage4) = plan_region(&plan_req).expect("stage4 plan") else {
+                panic!("deterministic={deterministic}: admitted replacement must plan");
+            };
             assert!(
                 stage4.scratch_buffers.is_empty(),
                 "deterministic={deterministic}: single-split TGMM must allocate zero scratch, got {:?}",
                 stage4.scratch_buffers
+            );
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target: sm80,
+                backend_config: stage4.backend_config,
+                operands: plan_req.operands,
+                results: plan_req.results,
+                output_aliases: stage4.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("compile pinned single-split TGMM");
+            assert_eq!(
+                compiled.launches.len(),
+                1,
+                "deterministic={deterministic}: pinned single-split TGMM must emit 1 launch (no split pair)"
             );
         }
 

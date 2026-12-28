@@ -11,7 +11,7 @@
 //! - Checks real target legality via `plan_stage4_gemm_hooked` and prices fused vs unfused via
 //!   `rime_ptx::codegen::cost::gemm_product_seconds` (CM02) + eliminated intermediate DRAM traffic.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::gemm_product_seconds;
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
@@ -1029,8 +1029,7 @@ fn try_fuse_matmul_inner(
             let mut severed_bytes = 0u64;
             let mut net_eliminated_kernels: f64 = 0.0;
             let mut seen_severed: HashSet<ValueId> = HashSet::new();
-            let mut only_region_memo: std::collections::HashMap<ValueId, bool> =
-                std::collections::HashMap::new();
+            let mut only_region_memo: HashMap<ValueId, bool> = HashMap::new();
             if let Some(e) = ce
                 && ce_materialized
             {
