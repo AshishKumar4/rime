@@ -2314,7 +2314,7 @@ fn emit_stage_block_scale_slots(
     debug_assert_eq!(sf_slots, full_slots + u32::from(rem_bytes > 0));
     let panels_per_slot = 1 + sfb_chunks;
 
-    let mut emit_slot = |bytes: u32, slot_tag: &str| {
+    let emit_slot = |body: &mut Vec<String>, bytes: u32, slot_tag: &str| {
         emit_stage_block_scales_to_smem(
             body,
             dtype,
@@ -2343,7 +2343,7 @@ fn emit_stage_block_scale_slots(
             body.push("mov.u32 %r_sf_slot, 0;".into());
             body.push(format!("{loop_lbl}:"));
         }
-        emit_slot(4, tag);
+        emit_slot(body, 4, tag);
         if full_slots > 1 || rem_bytes > 0 {
             body.push("add.u32 %r_kblk, %r_kblk, 4;".into());
             body.push(format!("add.u32 %r_sf_base, %r_sf_base, {};", panels_per_slot * 512));
@@ -2356,7 +2356,7 @@ fn emit_stage_block_scale_slots(
     }
     if rem_bytes > 0 {
         let ptag = format!("{tag}p");
-        emit_slot(rem_bytes, &ptag);
+        emit_slot(body, rem_bytes, &ptag);
     }
 }
 
