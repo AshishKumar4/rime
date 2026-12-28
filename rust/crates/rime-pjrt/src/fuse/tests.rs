@@ -4474,23 +4474,26 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
 
     // A copied non-zero seed behind `Op::Barrier` (`barrier(x, y) -> (x', y')` followed by
     // full-coverage DUS on `x'`) must preserve the barrier ordering edge from `y`'s producer to
-    // the DUS launch in `compiled.schedule` (`Placement.local.waits`).
+    // the DUS launch in `compiled.schedule` (`Placement.local.waits`). Use `COLS = 16384` so the
+    // two DUS launches exceed `BLOCK` and stay distinct (`dus_ops.len() == 2`), ensuring
+    // `Assembly::begin(d0)` / `finish(d1)` actually runs and would fail if `Action::Copy` were elided.
+    const BARRIER_COLS: u64 = 16_384;
     let mut bmaker = Maker::new(207342);
-    let x = bmaker.param(Element::F32, &[2, 16]);
-    let a = bmaker.param(Element::F32, &[16]);
-    let row0 = bmaker.param(Element::F32, &[1, 16]);
-    let row1 = bmaker.param(Element::F32, &[1, 16]);
-    let y = bmaker.op(0, Op::Unary(Unary::Exp), &[a], (Element::F32, &[16]));
-    let x_b = bmaker.value(Element::F32, &[2, 16]);
-    let y_b = bmaker.value(Element::F32, &[16]);
+    let x = bmaker.param(Element::F32, &[2, BARRIER_COLS]);
+    let a = bmaker.param(Element::F32, &[BARRIER_COLS]);
+    let row0 = bmaker.param(Element::F32, &[1, BARRIER_COLS]);
+    let row1 = bmaker.param(Element::F32, &[1, BARRIER_COLS]);
+    let y = bmaker.op(0, Op::Unary(Unary::Exp), &[a], (Element::F32, &[BARRIER_COLS]));
+    let x_b = bmaker.value(Element::F32, &[2, BARRIER_COLS]);
+    let y_b = bmaker.value(Element::F32, &[BARRIER_COLS]);
     bmaker.node(0, Op::Barrier, &[x, y], vec![x_b, y_b]);
     let i0 = bmaker.splat(0, Element::S32, &[], 0);
     let i1 = bmaker.splat(0, Element::S32, &[], 1);
-    let d0 = bmaker.op(0, Op::DynamicUpdateSlice, &[x_b, row0, i0, i0], (Element::F32, &[2, 16]));
-    let d1 = bmaker.op(0, Op::DynamicUpdateSlice, &[d0, row1, i1, i0], (Element::F32, &[2, 16]));
+    let d0 = bmaker.op(0, Op::DynamicUpdateSlice, &[x_b, row0, i0, i0], (Element::F32, &[2, BARRIER_COLS]));
+    let d1 = bmaker.op(0, Op::DynamicUpdateSlice, &[d0, row1, i1, i0], (Element::F32, &[2, BARRIER_COLS]));
     let b_prog = bmaker.returns(&[d1, y_b]);
-    let (b_compiled, b_found, b_want) = both_on(&b_prog, &mut bmaker.random, B200);
-    assert_eq!(b_found, b_want, "barriered DUS chain diverged from reference");
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let b_compiled = compile(b_prog, &Options::default(), &target).expect("compile barriered DUS");
     let root_plan = &b_compiled.schedule.for_rank(0).expect("rank 0 placement").last().expect("outer frame").local;
     let y_tensor = b_compiled.outputs[1];
     let bank_tensor = b_compiled.outputs[0];
@@ -4513,8 +4516,13 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
         }
         op_idx += count;
     }
+    assert_eq!(dus_ops.len(), 2, "two >BLOCK DUS launches must remain distinct to exercise Assembly::begin/finish");
+    assert!(
+        b_compiled.steps.iter().all(|s| s.assembling.is_empty()),
+        "copied barriered seed must not be elided into assembling"
+    );
     let y_op = y_op.expect("y producer launch");
-    let first_dus_op = *dus_ops.first().expect("DUS launch");
+    let first_dus_op = dus_ops[0];
     let mut seen = HashSet::new();
     let mut stack = vec![first_dus_op];
     while let Some(cur) = stack.pop() {
@@ -4529,4 +4537,24 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
         "DUS launch (op {first_dus_op}) must transitively wait on barriered y producer (op {y_op}); waits={:?}",
         root_plan.waits
     );
+
+    // Small `[2, 16]` zero-seeded full-coverage DUS chain fused by `phase_after` must carry its
+    // `fresh` start key (`d0 -> d1`) and still elide the private zero fill cleanly.
+    let mut small = Maker::new(207343);
+    let sr0 = small.param(Element::F32, &[1, 16]);
+    let sr1 = small.param(Element::F32, &[1, 16]);
+    let sz = small.splat(0, Element::F32, &[2, 16], 0);
+    let si0 = small.splat(0, Element::S32, &[], 0);
+    let si1 = small.splat(0, Element::S32, &[], 1);
+    let sd0 = small.op(0, Op::DynamicUpdateSlice, &[sz, sr0, si0, si0], (Element::F32, &[2, 16]));
+    let sd1 = small.op(0, Op::DynamicUpdateSlice, &[sd0, sr1, si1, si0], (Element::F32, &[2, 16]));
+    let s_prog = small.returns(&[sd1]);
+    let (s_compiled, s_found, s_want) = both_on(&s_prog, &mut small.random, B200);
+    assert_eq!(s_found, s_want, "small phase-fused DUS chain diverged from reference");
+    assert!(
+        s_compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy | Action::Zero)),
+        "small phase-fused full-coverage DUS chain must elide its zero seed: {:?}",
+        s_compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+    );
+    assert_eq!(s_compiled.steps.iter().map(|s| s.assembling.len()).sum::<usize>(), 1);
 }

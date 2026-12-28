@@ -53,7 +53,7 @@ pub(crate) struct Fuser<'p> {
     /// Values in the host's memory (`spaces`).
     pub(crate) hosted: &'p HashSet<Value>,
     /// Scan results whose stores replace every row before the first read.
-    pub(crate) fresh: &'p HashMap<Value, Value>,
+    pub(crate) fresh: &'p mut HashMap<Value, Value>,
 }
 
 /// An element of a value, by its index.
@@ -700,7 +700,7 @@ impl Fuser<'_> {
                 None => work,
             };
             let before = chained.pop().expect("the work that the next joins");
-            chained.push(phase_after(as_phase(before, before_alone), as_phase(next, next_alone)));
+            chained.push(phase_after(as_phase(before, before_alone), as_phase(next, next_alone), self.fresh));
         }
         self.views = views;
         chained
@@ -1435,7 +1435,7 @@ fn beside(
 /// The phases of `before`, its loops or phases, then the loops of `next` as one more: each input of those that `before`
 /// writes is bound to the phase and output that last stored it. What `next` updates in place of that, it stores in that
 /// memory, which then holds what `next` makes of it.
-fn phase_after(before: Work, next: Work) -> Work {
+fn phase_after(before: Work, next: Work, fresh: &mut HashMap<Value, Value>) -> Work {
     let (mut phases, mut reads) = match before.doing {
         Doing::Loops(loops) => {
             let bound = vec![None; loops.inputs.len()];
@@ -1461,7 +1461,12 @@ fn phase_after(before: Work, next: Work) -> Work {
     for (output, value) in next.writes.iter().enumerate() {
         let over = loops.in_place.iter().find(|(own, _)| *own == output).and_then(|(_, input)| bound[*input]);
         match over.and_then(|(phase, stored)| last.iter().position(|place| *place == (phase, stored))) {
-            Some(slot) => writes[slot] = *value,
+            Some(slot) => {
+                if let Some(end) = fresh.remove(&writes[slot]) {
+                    fresh.insert(*value, end);
+                }
+                writes[slot] = *value;
+            }
             None => own.push(*value),
         }
     }

@@ -593,7 +593,7 @@ pub(crate) fn finish(
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
-    let stacks = stacks::analyze(&local.program);
+    let mut stacks = stacks::analyze(&local.program);
     let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
@@ -636,7 +636,7 @@ pub(crate) fn finish(
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
         let mut fuser = Fuser {
-            program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &stacks.fresh,
+            program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &mut stacks.fresh,
         };
         main = fuser.frame(main, &main_aliases);
         if !fuser.refused.is_empty() {
