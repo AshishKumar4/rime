@@ -328,11 +328,12 @@ impl Stage4GemmPlan {
     }
 
     /// Whether the launch computes more than its product: an epilogue, an element program of its own, a sum onto an
-    /// accumulator or a head's loss, which a product launched alone leaves to other kernels.
+    /// accumulator, its result's block scales or a head's loss, which a product launched alone leaves to other kernels.
     pub(crate) fn computes_more_than_its_product(&self) -> bool {
         !matches!(self.req.epilogue, GemmEpilogue::Plain)
             || !self.hooks.is_empty()
             || self.req.accumulate
+            || self.req.output_dtype.is_block_quant()
             || self.epilogue_scales.any()
             || matches!(self.req.kind, GemmKernelKind::LinearCe)
     }

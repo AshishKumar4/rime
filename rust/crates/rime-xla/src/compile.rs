@@ -16,7 +16,7 @@ use rime_facts::TargetSm;
 #[cfg(not(miri))]
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::floor::{Choice, Evidence, Serial, certify_serial};
-use rime_ptx::codegen::gemm::{GemmEpilogue, GemmKernelKind};
+use rime_ptx::codegen::gemm::GemmKernelKind;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding};
 use rime_ptx::ptxas::assemble_ptx;
@@ -220,15 +220,15 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
         describe_gemm_plan(&plan)
     } else if inner.starts_with(MAGIC_STAGE4_GEMM_EXT_PLAN) {
         let plan = Stage4GemmExtPlan::decode(inner).ok()?;
-        let (dtype, fused) = match plan.kind {
-            Stage4GemmExtKind::Syrk { dtype, accumulate, .. } => (dtype, accumulate),
-            Stage4GemmExtKind::ChainedGemm { dtype, has_bias, .. } => (dtype, has_bias),
-            Stage4GemmExtKind::BatchedGemm { dtype, epilogue, .. } => (dtype, epilogue != GemmEpilogue::Plain),
+        let dtype = match plan.kind {
+            Stage4GemmExtKind::Syrk { dtype, .. }
+            | Stage4GemmExtKind::ChainedGemm { dtype, .. }
+            | Stage4GemmExtKind::BatchedGemm { dtype, .. } => dtype,
         };
         Some(PlanDescription {
             family: "gemm",
             arithmetic: Some(mma_dtype_arithmetic(dtype)),
-            fused: Some(fused),
+            fused: Some(plan.kind.computes_more_than_its_product()),
         })
     } else if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         Stage4RowsPlan::decode(inner).ok()?;
@@ -760,6 +760,7 @@ mod tests {
     use super::*;
     use crate::plan::{PlanOutcome, plan_region};
     use crate::stage4_rows::COMPOSITE_SWIGLU;
+    use rime_ptx::codegen::gemm::{GemmEpilogue, GemmOutputDType};
     use crate::wire::{
         ArchSuffix, AttrValue, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc,
     };
@@ -880,6 +881,35 @@ mod tests {
             describe_custom_call_attributes(&format!("{{other = 1, plan_b64 = \"{b64}\"}}")),
             expected
         );
+
+        // 1b. A sum onto an accumulator and a result in blocks, whose scales the launch computes, are more than the
+        //     product with no epilogue of its own; quantized operands are not (3).
+        let fused = |bytes: &[u8]| describe_plan_bytes(bytes).and_then(|described| described.fused);
+        let u8_desc = |dims: Vec<u64>| TensorDesc { dtype: Dtype::U8, dims, minor_to_major: vec![1, 0] };
+        let mut quantized = product(vec![("output_dtype", "nvfp4")]);
+        quantized.results = vec![u8_desc(vec![256, 128]), u8_desc(vec![256, 16])];
+        quantized.attrs.push(("out_tensor_scale".into(), AttrValue::F64(1.5)));
+        assert_eq!(fused(&plan_for(quantized)), Some(true));
+        for accumulate in [false, true] {
+            let batched = Stage4GemmExtPlan {
+                target_sm: TargetSm::Sm103a,
+                max_smem_bytes: 232_448,
+                sm_count: 160,
+                uses_pdl: false,
+                kind: Stage4GemmExtKind::BatchedGemm {
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    batch: 4,
+                    m: 256,
+                    n: 256,
+                    k: 256,
+                    accumulate,
+                    accurate: false,
+                },
+            };
+            assert_eq!(fused(&batched.encode().unwrap()), Some(accumulate));
+        }
 
         // 2. FP8 GEMM -> family "gemm", arithmetic "fp8".
         let fp8_desc = |dims: Vec<u64>| TensorDesc {
