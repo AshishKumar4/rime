@@ -586,7 +586,7 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
                               check=True, stdout=subprocess.PIPE, text=True, env={**os.environ, **flags}).stdout
 
     for name, needs in (("top", 'base = { path = "../base" }\nserde = "1"'), ("base", ""), ("other", ""), ("apart", "")):
-        written(f"rust/crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n[dependencies]\n{needs}\n')
+        written(f"rust/crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\nversion.workspace = true\n[dependencies]\n{needs}\n')
     moved = {"rust/crates/top/src/lib.rs": True, "rust/crates/base/src/lib.rs": True, "rust/Cargo.lock": True, "args": True,
              "rust/crates/other/src/shared.rs": True, "rust/crates/other/src/lib.rs": True, "rust/.cargo/config.toml": True,
              "rust/crates/top/tests/named.rs": True, "rust/crates/apart/src/lib.rs": False, "rust/crates/top/tests/t.rs": False}
@@ -610,21 +610,31 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
             written("rust/Cargo.lock", f'[[package]]\nname = "top"\nversion = "{version}"\n')
             bumped.append(digest())
         assert (bumped[0] != bumped[1]) == reads
+    # A dependency's version is another's, and by chance the workspace's.
+    pinned = []
+    for version in ("1.0.1", "1.0.2"):
+        written("rust/Cargo.toml", f'[workspace.package]\nversion = "1.0.1"\n\n[workspace.dependencies]\nserde = {{ version = "{version}" }}\n')
+        pinned.append(digest())
+    assert pinned[0] != pinned[1]
 
 
 def test_a_locks_digest_moves_with_the_crates_it_downloads_and_not_with_a_release(tmp_path: Path) -> None:
-    """The digest CI's toolchains are kept by (`tools/rust_inputs.py lock-digest`)."""
-    (tmp_path / "rust/crates/own").mkdir(parents=True)
-    (tmp_path / "rust/crates/own/Cargo.toml").write_text('[package]\nname = "own"\n')
+    """The digest CI's toolchains are kept by (`tools/rust_inputs.py lock-digest`). A crate the workspace downloads, or
+    holds with a version of its own, may have the workspace's by chance."""
+    for name, version in (("own", ".workspace = true"), ("apart", ' = "1.0.0"')):
+        (tmp_path / "rust/crates" / name).mkdir(parents=True)
+        (tmp_path / "rust/crates" / name / "Cargo.toml").write_text(f'[package]\nname = "{name}"\nversion{version}\n')
 
-    def digest(version: str, downloaded: str) -> str:
-        (tmp_path / "rust/Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n')
-        lock = tmp_path / "rust/Cargo.lock"
-        lock.write_text(f'[[package]]\nname = "own"\nversion = "{version}"\n\n[[package]]\nname = "serde"\nversion = "{downloaded}"\n')
+    def digest(own: str, apart: str = "1.0.0", serde: str = "1.0.0") -> str:
+        (tmp_path / "rust/Cargo.toml").write_text(f'[workspace.package]\nedition = "2024"\nversion = "{own}"\n')
+        entries = [("apart", apart, ""), ("own", own, ""), ("own", serde, 'source = "registry"\n'), ("serde", serde, 'source = "registry"\n')]
+        (tmp_path / "rust/Cargo.lock").write_text(
+            "\n".join(f'[[package]]\nname = "{name}"\nversion = "{version}"\n{source}' for name, version, source in entries))
         return subprocess.run([sys.executable, str(ROOT / "tools/rust_inputs.py"), "lock-digest", "rust/Cargo.lock"], cwd=tmp_path,
                               check=True, stdout=subprocess.PIPE, text=True).stdout
 
-    assert digest("1.0.0", "1.0.1") == digest("1.0.1", "1.0.1") != digest("1.0.1", "1.0.2")
+    assert digest("1.0.0") == digest("1.0.1")
+    assert len({digest("1.0.0"), digest("1.0.0", apart="1.0.1"), digest("1.0.0", serde="1.0.1")}) == 3
 
 
 def test_the_auditors_digest_moves_with_an_audit_and_not_with_an_emitter(tmp_path: Path) -> None:

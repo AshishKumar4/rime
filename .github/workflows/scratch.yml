@@ -59,6 +59,9 @@ jobs:
           key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
           restore-keys: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
 
+      - name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
+
       - name: Restore Charon, Aeneas, Lean 4 and Mathlib
         if: ${{ hashFiles('.scratch/lean') != '' }}
         uses: actions/cache/restore@v4
@@ -84,14 +87,13 @@ jobs:
           restore-keys: |
             rime-lean-built-
 
-      # A lane's own last build, which only its branch can read, over main's: the Rust it built, the crates Charon
-      # extracted and the proofs Lake built, so a run rebuilds what the lane changed since its last. No toolchain, which
-      # the scripts install in half a minute: every lane's entries share the repository's 10 GB with main's.
+      # A lane's own last extractions and proofs, which only its branch can read, over main's, so a run makes again what the
+      # lane changed since its last. No Rust, of which main's target leaves a lane its edits to build, and no toolchain,
+      # which the scripts install in half a minute: every lane's entries share the repository's 10 GB with main's.
       - name: Restore the lane's builds
         uses: actions/cache/restore@v4
         with:
           path: &kept |
-            ~/.cache/dew/rust/target
             ~/.cache/dew/verify/extracted
             ~/.cache/dew/verify/charon-target
             rust/lean/.lake/build

@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tools"))
 
-from rust_inputs import READS_VERSION, versionless  # noqa: E402
+from rust_inputs import READS_VERSION, versionless, workspace  # noqa: E402
 
 
 def _base_name(base: ast.expr) -> str | None:
@@ -68,8 +68,7 @@ class _Sources:
     def __init__(self, repo: Path):
         self.repo = repo
         rust = repo / "rust"
-        manifest = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
-        self.version = manifest["workspace"]["package"]["version"]
+        self.version, self.members = workspace(repo)
         self.crates: dict[str, Path] = {}
         self.manifests: dict[str, dict] = {}
         for path in sorted((rust / "crates").glob("*/Cargo.toml")):
@@ -79,7 +78,6 @@ class _Sources:
                 self.manifests[crate["package"]["name"]] = crate
         py_dir = self.crates["rime-py"] / "src"
         self.files = {path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8") for path in sorted(py_dir.rglob("*.rs"))}
-        self.members = set(self.crates)
         self.root = next(path for path in self.files if path.endswith("src/lib.rs"))
         self.modules = {Path(path).parent.name if Path(path).name == "mod.rs" else Path(path).stem: path for path in self.files}
         self.lock = self._lock((rust / "Cargo.lock").read_text(encoding="utf-8"))

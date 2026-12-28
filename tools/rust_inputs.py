@@ -134,14 +134,14 @@ READS_VERSION = "CARGO_PKG_VERSION"
 
 
 def versionless(name: str, data: bytes, version: str, members: Iterable[str]) -> bytes:
-    """The bytes of the file called `name`, but where a release's bump writes the workspace's `version`, in a manifest's
-    version fields or a lock's of the workspace's `members`, a placeholder."""
+    """The bytes of the file called `name`, but where a release's bump writes the workspace's `version` a placeholder: in
+    `[workspace.package]` of its manifest, and in a lock's entries of the workspace's `members`, which have no source."""
     quoted = re.escape(version)
     if name == "Cargo.toml":
-        return re.sub(rf'(\bversion\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data)
+        return re.sub(rf'(^\[workspace\.package\]\n(?:[^\[\n].*\n|\n)*?version\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data, flags=re.M)
     if name == "Cargo.lock":
         named = "|".join(re.escape(member) for member in sorted(members))
-        return re.sub(rf'(name = "(?:{named})"\r?\nversion = )"{quoted}"'.encode(), rb'\1"@version@"', data)
+        return re.sub(rf'^(name = "(?:{named})"\nversion = )"{quoted}"$(?!\nsource)'.encode(), rb'\1"@version@"', data, flags=re.M)
     return data
 
 
@@ -163,10 +163,10 @@ def extension_digest(root: Path = Path(".")) -> bytes:
 
 
 def workspace(root: Path) -> tuple[str, set[str]]:
-    """The workspace's version, and the names of its crates and of those beside them."""
+    """The workspace's version, and the names of the crates that have it."""
     manifest = tomllib.loads((root / RUST_ROOT / "Cargo.toml").read_text())
-    crates = (root / RUST_ROOT / "crates").glob("*/Cargo.toml")
-    return manifest["workspace"]["package"]["version"], {tomllib.loads(path.read_text())["package"]["name"] for path in crates}
+    crates = [tomllib.loads(path.read_text())["package"] for path in (root / RUST_ROOT / "crates").glob("*/Cargo.toml")]
+    return manifest["workspace"]["package"]["version"], {crate["name"] for crate in crates if crate.get("version") == {"workspace": True}}
 
 
 def built_digest(paths: tuple[str, ...], crate: str) -> str:
