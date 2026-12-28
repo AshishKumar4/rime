@@ -2338,6 +2338,13 @@ fn rank_dense_gemm_tiles_pass(
     let underfilled_bw_2cta = req.requested_tile_m == 0
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
         && crate::codegen::gemm::plan::hopper_tile_rows(req) <= 128;
+    let out_n = if req.kind.is_tgmm() { req.k } else { req.n };
+    let n_fit_align = if req.epilogue.is_gated_packed() { 16 } else { 8 };
+    let n_fit_cap = if req.requested_tile_n == 0 && !req.output_dtype.is_block_quant() && out_n > 0 {
+        out_n.next_multiple_of(n_fit_align).max(n_fit_align)
+    } else {
+        u32::MAX
+    };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         hopper_or_blackwell
             && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
@@ -2347,7 +2354,8 @@ fn rank_dense_gemm_tiles_pass(
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes())
                 || (req.requested_tile_m == 0
                     && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
-                || (underfilled_bw_2cta && plan.uses_cta_group_2))
+                || (underfilled_bw_2cta && plan.uses_cta_group_2)
+                || plan.tile_n > n_fit_cap)
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
@@ -2487,13 +2495,6 @@ fn rank_dense_gemm_tiles_pass(
     } else {
         step_k
     };
-    let out_n = if req.kind.is_tgmm() { req.k } else { req.n };
-    let n_align = if req.epilogue.is_gated_packed() { n_step.max(16) } else { n_step };
-    let req_n_cap = if req.requested_tile_n == 0 && !req.output_dtype.is_block_quant() && out_n > 0 {
-        u64::from(out_n.next_multiple_of(n_align).max(n_align))
-    } else {
-        u64::MAX
-    };
     for tile_m in m_sides {
         let eff_m = if tile_m == 0 { 64 } else { tile_m };
         let local_m = if matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
@@ -2501,7 +2502,7 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             eff_m
         };
-        let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1))).min(req_n_cap);
+        let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1)));
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
@@ -8527,17 +8528,36 @@ mod tests {
         let s_db4 = tma_ring_service(&db_4tiles, &p_db4, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
         assert!(s_db4 < s_db2, "4-tile double-buffered TMEM ({s_db4}) must expose less per-tile drain than 2-tile ({s_db2})");
 
-        // (d) Narrow LoRA N=8 caps search width to `N.next_multiple_of(n_step)` (zero-waste N=8
-        //     B128 TMA box), and 3-stage epilogue reserve retains `TmaStore` on 4096^3 CLC B300.
+        // (d) Narrow LoRA N=8 prefers fitting `tile_n <= N.next_multiple_of(n_align)` in Pass 1
+        //     (zero-waste N=8 B128 TMA box) while retaining wider padded `tile_n` in the deferred
+        //     pass when admission requires it, and 3-stage epilogue reserve retains `TmaStore` on
+        //     4096^3 CLC B300.
         let lora_gmm_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm, groups: 128, output_dtype: GemmOutputDType::Bf16,
-            persistent: false, uses_pdl: false, ..request(512, 8, 2048)
+            persistent: true, uses_pdl: false, ..request(512, 8, 2048)
         };
         let (_, lora_sel, _) = cheapest_gemm_request_for_layout(
             lora_gmm_req, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
         ).unwrap();
         assert_eq!(lora_sel.tile_n, 8, "r=8 LoRA GMM must pick zero-waste N=8 tile: {lora_sel:?}");
         assert!(lora_sel.uses_tma && lora_sel.b_uses_tma);
+        let (_, lora_wide, _) = cheapest_gemm_request_for_layout(
+            lora_gmm_req,
+            &b300,
+            (false, 1),
+            GemmReads::NONE,
+            |p, _| if p.tile_n == 64 { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
+        ).expect("deferred pass must keep wider padded tile_n admissible when admit requires it");
+        assert_eq!(lora_wide.tile_n, 64);
+        let pinned_2cta_n8 = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16, persistent: true, uses_pdl: false,
+            requested_tile_m: 256, requested_tile_k: 128, requested_stages: 6, requested_splits: 1,
+            ..request(4096, 8, 4096)
+        };
+        let (_, p_2cta_n8, _) = cheapest_gemm_request_for_layout(
+            pinned_2cta_n8, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+        ).expect("deferred padded-N tier must admit 2-CTA TN=16 when TM=256 forbids TN=8 and TN=64 overflows SMEM");
+        assert_eq!((p_2cta_n8.tile_m, p_2cta_n8.tile_n, p_2cta_n8.uses_cta_group_2), (256, 16, true));
 
         let clc_4096_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::Bf16, persistent: true, uses_clc: true, uses_pdl: false,
