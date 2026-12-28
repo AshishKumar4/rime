@@ -42,7 +42,7 @@ use crate::{RewriteOptions, deterministic_splits};
 
 /// Schedule and execution controls carried identically through `plan_stage4_gemm_hooked`,
 /// CM02 costing, and emitted `rime.gemm` composite attributes (matching `stage4_gemm.rs` defaults).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GemmControls {
     pub(crate) persistent: bool,
     pub(crate) uses_pdl: bool,
