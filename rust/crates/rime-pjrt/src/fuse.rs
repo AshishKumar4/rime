@@ -318,11 +318,10 @@ const fn is_free(op: &Op) -> bool {
 /// names the others, and on a GPU `GpuInstructionFusion::IsExpensive` takes out a divide, a root, a reciprocal root and
 /// an exponential of floats of 32 or 16 bits, which its special function units compute).
 const fn is_cheap(op: &Op, element: Element) -> bool {
-    let fast = matches!(element, Element::F32 | Element::F16 | Element::Bf16);
+    let fast = matches!(element, Element::F32 | Element::F16);
     match op {
         Op::Binary(Binary::Divide) => fast,
         Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp) => fast,
-        Op::Unary(Unary::Tanh) => matches!(element, Element::Bf16),
         Op::Binary(op) => !matches!(op, Binary::Remainder | Binary::Power | Binary::Atan2),
         Op::Unary(op) => matches!(
             op,
@@ -1858,12 +1857,22 @@ impl Pass<'_, '_> {
             let again = all <= FOLD && self.light(&node.operands);
             return few && (once_each || again);
         }
-        // Short SFU activations (`Logistic`, `Exp2`, `Tanh` in f32/f16/bf16) fuse across sibling
-        // elementwise outputs (e.g. SwiGLU backward `d_gate`/`d_up`, where `Part::together` CSEs
-        // them to one evaluation) strictly on matching 1:1 non-folding linear grids — never into
-        // broadcasts or folds that would multiply evaluations per element.
-        if matches!(node.op, Op::Unary(Unary::Exp2 | Unary::Logistic | Unary::Tanh))
-            && matches!(of.element, Element::F32 | Element::F16 | Element::Bf16)
+        // Short SFU activations (`Logistic`, `Exp2`, `Tanh` in f32/f16/bf16) and bf16 SFU ops
+        // (`Divide`, `Sqrt`, `Rsqrt`, `Exp`) fuse across sibling elementwise outputs (e.g. SwiGLU
+        // backward `d_gate`/`d_up`, where `Part::together` CSEs them to one evaluation) strictly
+        // on matching 1:1 non-folding linear grids — never into broadcasts or folds that would
+        // multiply evaluations per element.
+        let bounded_sfu = matches!(
+            (&node.op, of.element),
+            (
+                Op::Unary(Unary::Exp2 | Unary::Logistic | Unary::Tanh),
+                Element::F32 | Element::F16 | Element::Bf16,
+            ) | (
+                Op::Binary(Binary::Divide) | Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp),
+                Element::Bf16,
+            )
+        );
+        if bounded_sfu
             && few
             && once_each
             && asked

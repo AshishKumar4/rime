@@ -7219,23 +7219,28 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
         assert_eq!(keep_vec.parts.len(), 2, "[1024,12] F32+BF16 with broadcast bias must stay separate to keep F32 vectorization");
     }
 
-    // 1b. Broadcast gate (`Logistic([128, 32])` expanded to `[128, 32, 64]`) must NOT recompute
-    //     `Logistic` 64x per element: keeps the `[128, 32]` gate materialized while still merging
-    //     the two `[128, 32, 64]` consumer outputs into one shared-grid launch.
-    {
-        let mut m = Maker::new(207412);
-        let x = m.param(Element::F32, &[128, 32]);
-        let a = m.param(Element::F32, &[128, 32, 64]);
-        let b = m.param(Element::F32, &[128, 32, 64]);
-        let g = m.op(0, Op::Unary(Unary::Logistic), &[x], (Element::F32, &[128, 32]));
-        let gb = m.op(0, Op::Broadcast { dims: vec![0, 1] }, &[g], (Element::F32, &[128, 32, 64]));
-        let y0 = m.op(0, Op::Binary(Binary::Multiply), &[a, gb], (Element::F32, &[128, 32, 64]));
-        let y1 = m.op(0, Op::Binary(Binary::Multiply), &[b, gb], (Element::F32, &[128, 32, 64]));
+    // 1b. Broadcast SFU gates (`F32 Logistic` and `Bf16 Exp` on `[128, 32]` expanded to
+    //     `[128, 32, 64]`) must NOT amplify 64x into consumer loops: keep `[128, 32]`
+    //     materialized while still merging the two `[128, 32, 64]` outputs into one grid.
+    //     Conversely, a matching 1:1 `[128, 256]` `Bf16 Exp` pair fuses into one launch with
+    //     zero workspace.
+    for (seed, elem, op, gate_blocks, consumer_blocks, elem_bytes) in [
+        (207412u64, Element::F32, Unary::Logistic, 4u32, 256u32, 4u64),
+        (207413u64, Element::Bf16, Unary::Exp, 2u32, 128u32, 2u64),
+    ] {
+        let mut m = Maker::new(seed);
+        let x = m.param(elem, &[128, 32]);
+        let a = m.param(elem, &[128, 32, 64]);
+        let b = m.param(elem, &[128, 32, 64]);
+        let g = m.op(0, Op::Unary(op), &[x], (elem, &[128, 32]));
+        let gb = m.op(0, Op::Broadcast { dims: vec![0, 1] }, &[g], (elem, &[128, 32, 64]));
+        let y0 = m.op(0, Op::Binary(Binary::Multiply), &[a, gb], (elem, &[128, 32, 64]));
+        let y1 = m.op(0, Op::Binary(Binary::Multiply), &[b, gb], (elem, &[128, 32, 64]));
         let prog = m.returns(&[y0, y1]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host bcast gate");
         let dev = compile(prog, &Options::default(), &b200).expect("dev bcast gate");
-        assert_eq!(launch_names(&dev).len(), 2, "broadcast Logistic must not amplify 64x into consumer loop: {:?}", launch_names(&dev));
-        assert!(dev.workspace >= 128 * 32 * 4, "broadcast Logistic must stay materialized, got workspace {}", dev.workspace);
+        assert_eq!(launch_names(&dev).len(), 2, "{elem:?} {op:?}: broadcast must not amplify 64x: {:?}", launch_names(&dev));
+        assert!(dev.workspace >= 128 * 32 * elem_bytes, "{elem:?} {op:?}: broadcast must stay materialized, got {}", dev.workspace);
         let grids: Vec<_> = dev
             .steps
             .iter()
@@ -7247,11 +7252,40 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
         assert_eq!(
             grids,
             vec![
-                rime_ptx::codegen::abi::GridDimRule::Fixed(4),
-                rime_ptx::codegen::abi::GridDimRule::Fixed(256),
+                rime_ptx::codegen::abi::GridDimRule::Fixed(gate_blocks),
+                rime_ptx::codegen::abi::GridDimRule::Fixed(consumer_blocks),
             ],
-            "expected 4-block Logistic gate + 1 merged 256-block [128,32,64] consumer grid, got {grids:?}"
+            "{elem:?} {op:?}: expected [{gate_blocks}, {consumer_blocks}] grids, got {grids:?}"
         );
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+    {
+        let mut m = Maker::new(207414);
+        let x = m.param(Element::Bf16, &[128, 256]);
+        let a = m.param(Element::Bf16, &[128, 256]);
+        let b = m.param(Element::Bf16, &[128, 256]);
+        let g = m.op(0, Op::Unary(Unary::Exp), &[x], (Element::Bf16, &[128, 256]));
+        let y0 = m.op(0, Op::Binary(Binary::Multiply), &[a, g], (Element::Bf16, &[128, 256]));
+        let y1 = m.op(0, Op::Binary(Binary::Multiply), &[b, g], (Element::Bf16, &[128, 256]));
+        let prog = m.returns(&[y0, y1]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host 1:1 bf16 exp");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev 1:1 bf16 exp");
+        assert_eq!(launch_names(&dev).len(), 1, "1:1 BF16 Exp pair must fuse into 1 launch, got {:?}", launch_names(&dev));
+        assert_eq!(dev.workspace, 0, "1:1 BF16 Exp pair must allocate zero workspace, got {}", dev.workspace);
+        let grid = dev
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Launch(k) => Some(k.launches[0].code.abi.grid_rules[0]),
+                _ => None,
+            })
+            .expect("1:1 BF16 Exp launch");
+        assert_eq!(grid, rime_ptx::codegen::abi::GridDimRule::Fixed(16), "expected 16-block merged grid, got {grid:?}");
         let inputs: Held = vec![vec![
             m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
             m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
