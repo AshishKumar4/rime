@@ -112,17 +112,18 @@ fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrenceP
     }
 }
 
-/// The facts a sequential state walk (`ChunkState`'s and `ChunkBwdDqDh`'s) plans its products on. Each chunk's first
-/// product reads the state the chunk before accumulated (`W H`; `K dH`) as its `B` operand, which `tcgen05.mma`
-/// takes from shared memory alone while it accumulates in tensor memory (PTX ISA, `tcgen05.mma`): on a `tcgen05`
-/// part every chunk carries the state from tensor memory through registers into shared memory before its first
-/// product, on the walk's serial path. Warp tensor cores (`mma.sync`, its tiles still loaded by TMA: the consumer
-/// family's, which every Blackwell part runs, `family_runs_on`) multiply the state where they accumulate it, in
-/// registers: a B300's walks of 32768 tokens took a third and nearly half less. The transposed walk, its state
-/// `tcgen05`'s `A` operand read from tensor memory, would keep it there; the planner prices neither yet, as the
-/// catalog pins no B200 or B300 product, MMA or tensor-memory clocks (row 20742), which the walk's family takes
-/// once it has them (row 20743).
-pub(super) fn walk_facts(facts: NvidiaTargetFacts) -> Result<NvidiaTargetFacts, RecurrencePlanError> {
+/// The facts a chunked launch plans its products on. Its products are a chunk's 64-row tiles, each on the launch's
+/// serial path: on a `tcgen05` part one thread issues each, it completes through a commit and an mbarrier wait, and
+/// its result reaches the next step through tensor memory, registers and shared memory; a walk's first product reads
+/// the state the chunk before accumulated as its `B` operand, which `tcgen05.mma` takes from shared memory alone
+/// (PTX ISA, `tcgen05.mma`). Warp tensor cores (`mma.sync`, its tiles still loaded by TMA: the consumer family's,
+/// which every Blackwell part runs, `family_runs_on`) accumulate in the registers the next step reads. A B300's
+/// gated delta net of 32768 tokens (row 20729): the walks took a third and nearly half less, the WY-key backward
+/// 3.33 ms against 2.82, the WY form 0.80 against 0.57, its backward 1.40 against 1.06 and the output 0.64 against
+/// 0.65, its tensor cores 2% of the WY-key backward's cycles on an emulated B300. The planner prices neither family
+/// yet, as the catalog pins no B200 or B300 product, MMA or tensor-memory clocks (row 20742), which the launches'
+/// family takes once it has them (row 20743).
+pub(super) fn chunk_facts(facts: NvidiaTargetFacts) -> Result<NvidiaTargetFacts, RecurrencePlanError> {
     match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             facts.running(NvidiaIsaFamily::BlackwellConsumerMmaTma).map_err(RecurrencePlanError::Legalize)
@@ -5451,11 +5452,7 @@ mod tests {
                 }
                 ref_dg_w[i] = std::f64::consts::LN_2 * s;
             }
-            let tight_tmem = NvidiaTargetFacts {
-                max_tmem_columns: 64,
-                ..NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap()
-            };
-            let kw = emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
+            let kw = emit_recurrence_chunk_bwd_wy_key_ptx(
                 ChunkRecurrenceBwdSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
@@ -5491,10 +5488,10 @@ mod tests {
                         requested_value_block: dv_w as u32,
                     },
                 },
-                tight_tmem,
             )
             .unwrap();
-            assert_eq!(kw.tmem_columns, 64, "dk=256 WY-key slices fit 64 TMEM columns");
+            // A tcgen05 part's chunked launches take warp tensor cores (`chunk_facts`), no tensor memory.
+            assert_eq!(kw.tmem_columns, 0);
             let rw = run_ptx_grid(
                 &kw.ptx_text,
                 [nc_w as u32, 1],
