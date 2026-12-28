@@ -5620,11 +5620,11 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       intro b2 hb2
       cases rows.b_tma
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
+        exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
       · simp only [↓reduceIte]
         cases g_b
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
+          exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
         · simp only [↓reduceIte]
           apply WP.spec_bind (tgmm_gather4_ok_spec f b_swz tile_k)
           intro _ _
@@ -8424,7 +8424,7 @@ private theorem weight_only_tcgen05_pick_k_spec
           step as ⟨k3⟩
           by_cases hk3 : k3 > 0#u32
           · simp only [hk3, ↓reduceIte, WP.spec_ok]
-          · simp only [hk3, ↓reduceIte]; rw [← hrs0]; exact hlast
+          · simp only [hk3, ↓reduceIte]; simpa [hrs0] using hlast
         · simp only [hrs0, ↓reduceIte]; exact hlast
 
 /-- Widest fitting `(tile_m, tile_k)` search at fixed `tile_n` for Blackwell `tcgen05` weight-only. -/
