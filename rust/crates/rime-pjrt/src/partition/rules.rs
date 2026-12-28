@@ -133,6 +133,7 @@ impl Floats {
             }
             Op::Scatter(Scatter { by: Some(Binary::Add), .. }) => starts(0),
             Op::Dot(dot) => !dot.contract.is_empty(),
+            Op::Grouped(_) => true,
             Op::Binary(Binary::Add) => of(0) && of(1),
             Op::Convert => of(0),
             op => op.is_move() && of(0) || self.scaled(node).any(of),
@@ -243,7 +244,7 @@ pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], floats: &Flo
         Op::Scatter(Scatter { by: Some(Binary::Add), .. }) if adds => vec![vec![0, 2]],
         Op::Unary(Unary::Negate) if to.is_integer() => vec![vec![0]],
         Op::Binary(Binary::Subtract) if to.is_integer() => vec![vec![0, 1]],
-        Op::Binary(Binary::Multiply) | Op::Dot(_) if to.is_integer() => vec![vec![0], vec![1]],
+        Op::Binary(Binary::Multiply) | Op::Dot(_) | Op::Grouped(_) if to.is_integer() => vec![vec![0], vec![1]],
         Op::Fma if to.is_integer() => vec![vec![0, 2], vec![1, 2]],
         _ => floats.scaled(node).map(|nth| vec![nth]).collect(),
     }
@@ -371,8 +372,10 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
         }
         Op::Grouped(kind) => {
             use crate::program::Grouped;
-            // Partition free feature dimensions. Rows and their offsets
-            // stay together because a group may straddle any row split.
+            // Partition free feature dimensions (`Role::Each`) and contracting feature
+            // dimensions (`Role::Fold`, e.g. TP-sharded `w_down` forward and `w_gate`/`w_up`
+            // backward). Token rows and their group offsets stay together because a group may
+            // straddle any row split.
             let axes = match kind {
                 Grouped::Forward => &[(1, 2, 1)][..],
                 Grouped::Input => &[(1, 1, 1)][..],
@@ -385,6 +388,19 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                     rule.operands[input][dim].push(factor);
                     rule.results[0][output].push(factor);
                 }
+            }
+            let contract = match kind {
+                Grouped::Forward => Some((1, 1)),
+                Grouped::Input => Some((1, 2)),
+                Grouped::Weight => None,
+            };
+            if let Some((a_dim, b_dim)) = contract
+                && reduced_as(outs[0].element, Binary::Add).is_some()
+                && splits(ins[0].dims[a_dim])
+            {
+                let factor = rule.factor(ins[0].dims[a_dim], Role::Fold);
+                rule.operands[0][a_dim].push(factor);
+                rule.operands[1][b_dim].push(factor);
             }
         }
         Op::Dot(dot) => {

@@ -35,7 +35,7 @@ use rime_xla::wire::{
 
 use crate::Error;
 use crate::number::Element;
-use crate::program::{Composite, Dot, Grouped, Node, Op, Program, Setting, Shape, Value};
+use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape, Value};
 
 /// Static per-launch FLOP accounting derived from the compiled Stage 4 plan (or folded dot group).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -442,13 +442,8 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     let (operands, results) = (|| shapes(&node.operands), || shapes(&node.results));
     match &node.op {
         Op::Grouped(kind) => {
-            let (name, attrs) = match kind {
-                Grouped::Weight => (COMPOSITE_GROUPED_TGMM, Vec::new()),
-                Grouped::Forward | Grouped::Input => {
-                    let layout = if *kind == Grouped::Forward { "kn" } else { "nk" };
-                    (COMPOSITE_GROUPED_GMM, vec![("b_layout".into(), AttrValue::Str(layout.into()))])
-                }
-            };
+            let (name, layout) = kind.composite();
+            let attrs = layout.map(|l| ("b_layout".into(), AttrValue::Str(l.into()))).into_iter().collect();
             Some(Wanted { name: name.into(), version: COMPOSITE_VERSION, attrs, operands: operands(), results: results() })
         }
         Op::Composite(Composite { name, version, attrs, .. }) => {

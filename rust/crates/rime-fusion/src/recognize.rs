@@ -31,6 +31,75 @@ use crate::ir::{
     SlotShape, UnaryOp, ValueId,
 };
 
+/// Which recognition stage to run in `rewrite_graph_with_admission`: attention and norms must
+/// claim their reductions before product fusion, whereas standalone `rime.swiglu` runs after so
+/// product boundary fusion gets first chance to absorb raw SwiGLU directly into GEMM/GMM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecognizeStage {
+    AttentionAndNorms,
+    Swiglu,
+    All,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recognize_stage(
+    stage: RecognizeStage, graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
+    options: &RewriteOptions, admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
+) -> Vec<Replacement> {
+    let mut out = Vec::new();
+    let run_attn_norms = matches!(stage, RecognizeStage::AttentionAndNorms | RecognizeStage::All);
+    let run_swiglu = matches!(stage, RecognizeStage::Swiglu | RecognizeStage::All);
+    if run_attn_norms {
+        // 0. Scaled Dot-Product Attention anchored on the PV `Dot` (before generic product fusion).
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
+            }
+            if matches!(node.op, Op::Dot(_))
+                && let Some(rep) = try_recognize_attention(graph, index, target, options, claimed, node.id)
+                && admit(&rep)
+            {
+                claimed.extend(rep.replaced_nodes.iter().copied());
+                out.push(rep);
+            }
+        }
+        // 1. RMSNorm / LayerNorm anchored on `Rsqrt`.
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
+            }
+            if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
+                let matched = try_recognize_layernorm(graph, index, target, options, claimed, node.id)
+                    .filter(|rep| admit(rep))
+                    .or_else(|| {
+                        try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
+                            .filter(|rep| admit(rep))
+                    });
+                if let Some(rep) = matched {
+                    claimed.extend(rep.replaced_nodes.iter().copied());
+                    out.push(rep);
+                }
+            }
+        }
+    }
+    if run_swiglu {
+        // 2. Standalone SwiGLU anchored on `Mul`.
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
+            }
+            if matches!(node.op, Op::Binary(BinaryOp::Mul))
+                && let Some(rep) = try_recognize_swiglu(graph, index, target, options, claimed, node.id)
+                && admit(&rep)
+            {
+                claimed.extend(rep.replaced_nodes.iter().copied());
+                out.push(rep);
+            }
+        }
+    }
+    out
+}
+
 /// Recognizes plain HLO patterns in `graph` into verified `rime.*` composites.
 pub fn recognize_all(
     graph: &Graph,
@@ -40,58 +109,132 @@ pub fn recognize_all(
     admit: &dyn Fn(&Replacement) -> bool,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
-    let mut out = Vec::new();
-    // 0. Scaled Dot-Product Attention anchored on the PV `Dot` (before generic product fusion).
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        if matches!(node.op, Op::Dot(_))
-            && let Some(rep) = try_recognize_attention(graph, index, target, options, claimed, node.id)
-            && admit(&rep)
-        {
-            for &nid in &rep.replaced_nodes {
-                claimed.insert(nid);
-            }
-            out.push(rep);
-        }
+    recognize_stage(RecognizeStage::All, graph, index, target, options, admit, claimed)
+}
+
+/// Structural match of raw `silu(gate) * up` (`UnaryOp::Silu`, `g * sigmoid(g)`, or
+/// `g / (1 + exp(-g))`, in either operand order), with optional lossless `bf16/f16 -> f32`
+/// input upcasts and optional `f32 -> bf16/f16` narrowing downcast.
+pub(crate) struct RawSwiglu {
+    pub anchor: NodeId,
+    pub out_val: ValueId,
+    pub gate_val: ValueId,
+    pub up_val: ValueId,
+    /// True when the raw expression matches `rime.swiglu`'s exact rounding contract
+    /// (`rows/pointwise.rs:115-117`): pure F32 `silu(gate)` rounded once to `out_val`'s dtype
+    /// before multiplying by `up` (or all-F32 with no narrow rounding).
+    pub matches_standalone_swiglu: bool,
+    pub nodes: Vec<NodeId>,
+}
+
+fn unwrap_f32_to_io_downcast(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    v: ValueId,
+    io_dtype: Dtype,
+) -> (ValueId, Option<NodeId>) {
+    if !matches!(io_dtype, Dtype::Bf16 | Dtype::F16) || graph.value_shape(v).dtype != io_dtype {
+        return (v, None);
     }
-    // 1. RMSNorm / LayerNorm anchored on `Rsqrt`.
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
-            let matched = try_recognize_layernorm(graph, index, target, options, claimed, node.id)
-                .filter(|rep| admit(rep))
-                .or_else(|| {
-                    try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
-                        .filter(|rep| admit(rep))
-                });
-            if let Some(rep) = matched {
-                for &nid in &rep.replaced_nodes {
-                    claimed.insert(nid);
-                }
-                out.push(rep);
-            }
-        }
+    if let Some((cid, _)) = index.producer_of(v)
+        && !claimed.contains(&cid)
+        && matches!(graph.node(cid).op, Op::Convert)
+        && let Some(&src) = graph.node(cid).operands.first()
+        && graph.value_shape(src).dtype == Dtype::F32
+    {
+        return (src, Some(cid));
     }
-    // 2. SwiGLU anchored on `Mul`.
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        if matches!(node.op, Op::Binary(BinaryOp::Mul))
-            && let Some(rep) = try_recognize_swiglu(graph, index, target, options, claimed, node.id)
-            && admit(&rep)
-        {
-            for &nid in &rep.replaced_nodes {
-                claimed.insert(nid);
-            }
-            out.push(rep);
-        }
+    (v, None)
+}
+
+fn match_silu_branch(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    operand: ValueId,
+    out_dtype: Dtype,
+) -> Option<(ValueId, Vec<NodeId>, bool)> {
+    let (after_downcast, silu_upcast) = unwrap_f32_upcast(graph, index, claimed, operand, out_dtype);
+    let (silu_expr, silu_downcast) =
+        unwrap_f32_to_io_downcast(graph, index, claimed, after_downcast, out_dtype);
+    let (gate_raw, mut silu_nodes) = match_silu_operand(graph, index, claimed, silu_expr)?;
+    let all_silu_f32 = silu_nodes
+        .iter()
+        .all(|&nid| graph.value_shape(graph.node(nid).results[0]).dtype == Dtype::F32);
+    let single_narrow_silu = silu_nodes.len() == 1
+        && matches!(graph.node(silu_nodes[0]).op, Op::Unary(UnaryOp::Silu))
+        && graph.value_shape(graph.node(silu_nodes[0]).results[0]).dtype == out_dtype;
+    let silu_exact = if out_dtype == Dtype::F32 {
+        all_silu_f32 && silu_upcast.is_none() && silu_downcast.is_none()
+    } else {
+        (all_silu_f32 && silu_downcast.is_some()) || single_narrow_silu
+    };
+    if let Some(n) = silu_downcast {
+        silu_nodes.push(n);
     }
-    out
+    if let Some(n) = silu_upcast {
+        silu_nodes.push(n);
+    }
+    Some((gate_raw, silu_nodes, silu_exact))
+}
+
+/// Matches raw `silu(gate) * up` anchored on the outer `Mul`, shared between standalone
+/// `rime.swiglu` recognition and `boundary_fusion`'s fused GEMM/GMM `epilogue="swiglu"` pass.
+pub(crate) fn match_raw_swiglu(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    mul_id: NodeId,
+) -> Option<RawSwiglu> {
+    let mul = graph.node(mul_id);
+    if !matches!(mul.op, Op::Binary(BinaryOp::Mul))
+        || mul.operands.len() != 2
+        || mul.results.len() != 1
+    {
+        return None;
+    }
+    let mul_res = mul.results[0];
+    let mul_dt = graph.value_shape(mul_res).dtype;
+
+    // Allow optional final narrowing cast from f32 to bf16/f16 when mul ran in f32.
+    let (out_val, anchor, mut nodes) = unwrap_optional_downcast(graph, index, claimed, mul_id, mul_res);
+    let out_shape = graph.value_shape(out_val);
+    let _ = out_shape.dtype.to_row_io_dtype()?;
+
+    // Check either operand order: silu(gate) * up OR up * silu(gate).
+    let (gate_raw, up_raw, silu_nodes, silu_exact) =
+        match_silu_branch(graph, index, claimed, mul.operands[0], out_shape.dtype)
+            .map(|(g, ns, ex)| (g, mul.operands[1], ns, ex))
+            .or_else(|| {
+                match_silu_branch(graph, index, claimed, mul.operands[1], out_shape.dtype)
+                    .map(|(g, ns, ex)| (g, mul.operands[0], ns, ex))
+            })?;
+
+    // Unwrap optional lossless widening upcasts (bf16/f16 -> f32) matching the output dtype.
+    let (up_val, up_cast_node) = unwrap_f32_upcast(graph, index, claimed, up_raw, out_shape.dtype);
+    let (gate_val, gate_cast_node) = unwrap_f32_upcast(graph, index, claimed, gate_raw, out_shape.dtype);
+
+    if graph.value_shape(up_val).dims != out_shape.dims
+        || graph.value_shape(gate_val).dims != out_shape.dims
+    {
+        return None;
+    }
+
+    nodes.extend(silu_nodes);
+    if let Some(n) = up_cast_node {
+        nodes.push(n);
+    }
+    if let Some(n) = gate_cast_node {
+        nodes.push(n);
+    }
+
+    let matches_standalone_swiglu = silu_exact
+        && (out_shape.dtype == Dtype::F32
+            || mul_dt == out_shape.dtype
+            || mul_dt == Dtype::F32);
+
+    Some(RawSwiglu { anchor, out_val, gate_val, up_val, matches_standalone_swiglu, nodes })
 }
 
 /// Matches `silu(g) * u` (either `UnaryOp::Silu`, `g * sigmoid(g)`, or `g / (1 + exp(-g))`),
@@ -104,46 +247,24 @@ fn try_recognize_swiglu(
     claimed: &HashSet<NodeId>,
     mul_id: NodeId,
 ) -> Option<Replacement> {
-    let mul = graph.node(mul_id);
-    if mul.operands.len() != 2 || mul.results.len() != 1 {
+    let raw = match_raw_swiglu(graph, index, claimed, mul_id)?;
+    if !raw.matches_standalone_swiglu {
         return None;
     }
-    let mul_res = mul.results[0];
-
-    // Allow optional final cast from f32 back to bf16/f16 if mul ran in f32.
-    let (out_val, out_node, mut region) = unwrap_optional_downcast(graph, index, claimed, mul_id, mul_res);
+    let out_val = raw.out_val;
+    let out_node = raw.anchor;
+    let region = raw.nodes;
     let out_shape = graph.value_shape(out_val);
     let io_dtype = out_shape.dtype.to_row_io_dtype()?;
     let grid = TileGrid::from_shape(out_shape)?;
 
-    // Check either operand order: silu(gate) * up OR up * silu(gate).
-    let (gate_val, up_val, silu_nodes) = match_silu_operand(graph, index, claimed, mul.operands[0])
-        .map(|(g, ns)| (g, mul.operands[1], ns))
-        .or_else(|| {
-            match_silu_operand(graph, index, claimed, mul.operands[1])
-                .map(|(g, ns)| (g, mul.operands[0], ns))
-        })?;
-
-    // Unwrap optional upcast on `up_val` (e.g. bf16 -> f32) to match `gate_val`'s IO dtype.
-    let (up_io, up_cast_node) = unwrap_f32_upcast(graph, index, claimed, up_val, out_shape.dtype);
-    let (gate_io, gate_cast_node) = unwrap_f32_upcast(graph, index, claimed, gate_val, out_shape.dtype);
-
+    let gate_io = raw.gate_val;
+    let up_io = raw.up_val;
     let up_shape = graph.value_shape(up_io);
     let gate_shape = graph.value_shape(gate_io);
-    if up_shape.dims != out_shape.dims || gate_shape.dims != out_shape.dims {
-        return None;
-    }
     let up_dtype = up_shape.dtype.to_row_io_dtype()?;
     if gate_shape.dtype != out_shape.dtype {
         return None;
-    }
-
-    region.extend(silu_nodes);
-    if let Some(n) = up_cast_node {
-        region.push(n);
-    }
-    if let Some(n) = gate_cast_node {
-        region.push(n);
     }
 
     // Check if `gate_io` and `up_io` are exact left/right contiguous half-slices of one packed tensor.
@@ -924,10 +1045,17 @@ fn unwrap_optional_downcast(
     mul_res: ValueId,
 ) -> (ValueId, NodeId, Vec<NodeId>) {
     let users = index.users_of(mul_res);
-    if users.len() == 1 && !index.is_graph_output(mul_res) {
+    if graph.value_shape(mul_res).dtype == Dtype::F32
+        && users.len() == 1
+        && !index.is_graph_output(mul_res)
+    {
         let u = users[0];
-        if !claimed.contains(&u) && matches!(graph.node(u).op, Op::Convert) {
-            return (graph.node(u).results[0], u, vec![mul_id, u]);
+        if !claimed.contains(&u)
+            && matches!(graph.node(u).op, Op::Convert)
+            && let Some(&dst) = graph.node(u).results.first()
+            && matches!(graph.value_shape(dst).dtype, Dtype::Bf16 | Dtype::F16)
+        {
+            return (dst, u, vec![mul_id, u]);
         }
     }
     (mul_res, mul_id, vec![mul_id])
@@ -974,7 +1102,7 @@ fn match_silu_operand(
     }
 }
 
-fn match_sigmoid(
+pub(crate) fn match_sigmoid(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
@@ -985,24 +1113,22 @@ fn match_sigmoid(
         return None;
     }
     let node = graph.node(nid);
-    match &node.op {
-        Op::Unary(UnaryOp::Sigmoid) => Some((node.operands[0], vec![nid])),
-        Op::Unary(UnaryOp::Recip) => {
-            let (x, mut ns) = match_one_plus_exp(graph, index, claimed, node.operands[0], ExpSign::Negated)?;
-            ns.push(nid);
-            Some((x, ns))
-        }
-        Op::Binary(BinaryOp::Div) => {
-            let one = index.scalar_const(graph, node.operands[0])?.as_f64()?;
-            if (one - 1.0).abs() > 1e-6 {
-                return None;
-            }
-            let (x, mut ns) = match_one_plus_exp(graph, index, claimed, node.operands[1], ExpSign::Negated)?;
-            ns.push(nid);
-            Some((x, ns))
-        }
-        _ => None,
+    if matches!(node.op, Op::Unary(UnaryOp::Sigmoid)) {
+        return Some((node.operands[0], vec![nid]));
     }
+    // `1 / (1 + exp(-x))` with exact numerator `1.0` (rejecting NaN or non-unit scales).
+    let denom = if matches!(node.op, Op::Unary(UnaryOp::Recip)) {
+        node.operands[0]
+    } else if matches!(node.op, Op::Binary(BinaryOp::Div))
+        && index.scalar_const(graph, node.operands[0]).and_then(|c| c.as_f64()) == Some(1.0)
+    {
+        node.operands[1]
+    } else {
+        return None;
+    };
+    let (x, mut ns) = match_one_plus_exp(graph, index, claimed, denom, ExpSign::Negated)?;
+    ns.push(nid);
+    Some((x, ns))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1075,7 +1201,7 @@ fn unwrap_f32_upcast(
     (v, None)
 }
 
-fn match_packed_halves(
+pub(crate) fn match_packed_halves(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,

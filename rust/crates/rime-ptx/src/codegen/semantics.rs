@@ -751,20 +751,25 @@ pub enum Overrun {
     Bytes,
 }
 
-/// The barrier after so many more `arrivals`, and with so many more `bytes` to come, or fewer: as soon as nothing is left
-/// of either, the next phase starts.
+/// The barrier after `bytes` (positive for expect-tx, negative for complete-tx) and `arrivals`
+/// arrive-on counts: tx range is checked before arrival overflow, and phase completion triggers on
+/// arrive-on or complete-tx, never on standalone expect-tx (`arrivals == 0 && bytes > 0`).
 pub const fn arrive(of: Barrier, arrivals: u32, bytes: i64) -> Result<Barrier, Overrun> {
+    let next_bytes = of.bytes + bytes;
+    if next_bytes > BARRIER_MOST as i64 || next_bytes < -(BARRIER_MOST as i64) {
+        return Err(Overrun::Bytes);
+    }
     if arrivals > of.left {
         return Err(Overrun::Arrivals);
     }
-    let (left, bytes) = (of.left - arrivals, of.bytes + bytes);
-    if bytes > BARRIER_MOST as i64 || bytes < -(BARRIER_MOST as i64) {
-        return Err(Overrun::Bytes);
+    let left = of.left - arrivals;
+    if left == 0 && next_bytes == 0 {
+        if arrivals == 0 && bytes > 0 {
+            return Ok(Barrier { left, bytes: next_bytes, ..of });
+        }
+        return Ok(Barrier { phases: of.phases + 1, left: of.count, bytes: next_bytes, ..of });
     }
-    if left == 0 && bytes == 0 {
-        return Ok(Barrier { phases: of.phases + 1, left: of.count, bytes, ..of });
-    }
-    Ok(Barrier { left, bytes, ..of })
+    Ok(Barrier { left, bytes: next_bytes, ..of })
 }
 
 /// Whether a wait for `parity` is through: the last phase that ended had it.
@@ -789,14 +794,13 @@ pub const fn shuffle_source(shuffle: Shuffle, lane: u32, by: u32, limit: u32) ->
     let (by, end, segment) = (by % 32, limit % 32, limit / 256 % 32);
     let least = lane & segment;
     let most = least | end & (31 - segment);
-    let (from, is_inside) = match shuffle {
-        Shuffle::Up if lane < by => (0, false),
-        Shuffle::Up => (lane - by, lane - by >= most),
-        Shuffle::Down => (lane + by, lane + by <= most),
-        Shuffle::Butterfly => (lane ^ by, lane ^ by <= most),
-        Shuffle::Index => (least | by & (31 - segment), least | by & (31 - segment) <= most),
-    };
-    if is_inside { (from, true) } else { (lane, false) }
+    match shuffle {
+        Shuffle::Up if lane >= by && lane - by >= most => (lane - by, true),
+        Shuffle::Down if lane + by <= most => (lane + by, true),
+        Shuffle::Butterfly if (lane ^ by) <= most => (lane ^ by, true),
+        Shuffle::Index if (least | by & (31 - segment)) <= most => (least | by & (31 - segment), true),
+        _ => (lane, false),
+    }
 }
 
 #[cfg(test)]
@@ -1047,6 +1051,14 @@ mod tests {
         let most = i64::from(BARRIER_MOST);
         assert_eq!(arrive(start, 0, most).map(|of| of.bytes), Ok(most));
         assert_eq!([most + 1, -most - 1].map(|bytes| arrive(start, 0, bytes)), [Err(Overrun::Bytes); 2]);
+        // `arrive.expect_tx` checks tx range before arrival overflow, and reports over-arrival when tx fits.
+        assert_eq!(arrive(Barrier { left: 0, bytes: most, ..start }, 1, 1), Err(Overrun::Bytes));
+        assert_eq!(arrive(Barrier { left: 0, ..start }, 1, 1), Err(Overrun::Arrivals));
+        // Standalone `expect_tx` (`arrivals == 0 && bytes > 0`) never completes a phase.
+        assert_eq!(
+            arrive(Barrier { left: 0, bytes: -64, ..start }, 0, 64),
+            Ok(Barrier { phases: 0, left: 0, bytes: 0, ..start })
+        );
     }
 
     #[test]

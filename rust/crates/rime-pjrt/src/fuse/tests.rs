@@ -6483,3 +6483,386 @@ fn compact_zero_scatter_add_is_bit_exact_and_cuts_workspace() {
         assert!(dev.workspace < 1024, "unique float scatter-add must use minimal workspace, got {}", dev.workspace);
     }
 }
+
+/// Verifies that `fusion.rs` exposes `Op::Grouped(Grouped::Forward | Grouped::Input)` as
+/// `rime.grouped_gmm` (unlocking split MoE `gate+up+SwiGLU`, in-place `dX_gate + dX_up`, and
+/// `chlo.ragged_dot` padding-mask + narrow-cast epilogue fusion) and that `program.rs::composed()`
+/// propagates remat provenance onto synthesized work ops (`chlo.ragged_dot`, `stablehlo.convolution`).
+#[test]
+fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let offsets_bytes: Vec<u8> = [0i32, 64, 128].into_iter().flat_map(i32::to_le_bytes).collect();
+    // Fast `ex2.approx.ftz` + `rcp.approx.ftz` can cross a BF16 rounding midpoint on a handful
+    // of elements out of 16,384; verify every output is finite and within 1 BF16 ULP of Host.
+    let assert_bf16_1ulp = |found: &[u8], want: &[u8], tag: &str| {
+        let mut ulp1_diffs = 0usize;
+        for (&fb, &wb) in found.as_chunks::<2>().0.iter().zip(want.as_chunks::<2>().0) {
+            let (f, w) = (u16::from_le_bytes(fb), u16::from_le_bytes(wb));
+            if f != w {
+                let (fv, wv) = (Number::read(Element::Bf16, &fb).float(), Number::read(Element::Bf16, &wb).float());
+                assert!(
+                    fv.is_finite()
+                        && wv.is_finite()
+                        && ((fv == 0.0 && wv == 0.0) || ((f & 0x8000) == (w & 0x8000) && f.abs_diff(w) <= 1)),
+                    "{tag}: BF16 mismatch > 1 ULP: found={fv} ({f:#06x}) want={wv} ({w:#06x})"
+                );
+                ulp1_diffs += 1;
+            }
+        }
+        assert!(ulp1_diffs <= 16, "{tag}: too many 1-ULP BF16 midpoint diffs: {ulp1_diffs}");
+    };
+
+    // 1. MoE `Op::Grouped(Grouped::Forward)` (`b_layout="kn"`) split `gate + up + SwiGLU` ->
+    //    ONE fused `b_parts=2, epilogue="swiglu"` `rime.grouped_gmm` launch with zero loops,
+    //    preserving remat provenance (`model_flops == Some(0.0)`).
+    {
+        let mut m = Maker::new(207390);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let w_gate = m.param(Element::Bf16, &[2, 128, 128]);
+        let w_up = m.param(Element::Bf16, &[2, 128, 128]);
+        let offs = m.param(Element::S32, &[3]);
+        let gate = m.op(0, Op::Grouped(crate::program::Grouped::Forward), &[x, w_gate, offs], (Element::F32, &[128, 128]));
+        let up = m.op(0, Op::Grouped(crate::program::Grouped::Forward), &[x, w_up, offs], (Element::F32, &[128, 128]));
+        for v in [gate, up] {
+            m.program.origins.insert(v, crate::program::Origin {
+                name: Some("jit(step)/rematted_computation/moe_wi".into()),
+                ..Default::default()
+            });
+        }
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[gate], (Element::F32, &[128, 128]));
+        let silu = m.op(0, Op::Binary(Binary::Multiply), &[gate, sig], (Element::F32, &[128, 128]));
+        let swiglu = m.op(0, Op::Binary(Binary::Multiply), &[silu, up], (Element::F32, &[128, 128]));
+        let out = m.op(0, Op::Convert, &[swiglu], (Element::Bf16, &[128, 128]));
+
+        let prog = m.returns(&[out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host moe swiglu");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev moe swiglu");
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            offsets_bytes.clone(),
+        ]];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_bf16_1ulp(&found[0][0], &want[0][0], "split MoE SwiGLU");
+        assert_eq!(
+            launch_names(&dev),
+            vec!["rime.grouped_gmm"],
+            "split MoE gate+up+SwiGLU must fuse into one rime.grouped_gmm launch, got {:?}",
+            launch_names(&dev)
+        );
+        assert_eq!(dev.workspace, 0, "fused MoE SwiGLU must allocate zero intermediate workspace");
+        let cost = crate::plan::cost_analysis(&dev);
+        assert_eq!(cost.hardware_flops, 2.0 * 2.0 * 128.0 * 128.0 * 128.0);
+        assert_eq!(cost.model_flops, Some(0.0));
+    }
+
+    let widened_swiglu = |m: &mut Maker, gate: Value, up: Value| {
+        let gf = m.op(0, Op::Convert, &[gate], (Element::F32, &[128, 128]));
+        let uf = m.op(0, Op::Convert, &[up], (Element::F32, &[128, 128]));
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[gf], (Element::F32, &[128, 128]));
+        let silu = m.op(0, Op::Binary(Binary::Multiply), &[gf, sig], (Element::F32, &[128, 128]));
+        let sw = m.op(0, Op::Binary(Binary::Multiply), &[silu, uf], (Element::F32, &[128, 128]));
+        m.op(0, Op::Convert, &[sw], (Element::Bf16, &[128, 128]))
+    };
+
+    // 1b. Exact rounding witness for widened BF16 raw SwiGLU (`gate=1.0`, `up=129/128`):
+    //     F32 `silu(1.0) * (129/128)` rounds once to BF16 `189/256` (`0x3f3d`), whereas
+    //     `round_pre_act=true` would round `silu(1.0)` first and produce `188/256` (`0x3f3c`).
+    //     Both split (`b_parts=2`) and packed (`Slice` halves) raw SwiGLU must fuse into one
+    //     hooked 2-lane `rime.gemm` launch and match Host bit-for-bit at `0x3f3d`.
+    for packed in [false, true] {
+        let mut m = Maker::new(207394);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+        let (gate, up, weights) = if packed {
+            let wp = m.param(Element::Bf16, &[128, 256]);
+            let dp = m.op(0, Op::Dot(dot), &[x, wp], (Element::Bf16, &[128, 256]));
+            let g = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[dp], (Element::Bf16, &[128, 128]));
+            let u = m.op(0, Op::Slice { start: vec![0, 128], stride: vec![1, 1] }, &[dp], (Element::Bf16, &[128, 128]));
+            let mut w_bytes = vec![0u8; 128 * 256 * 2];
+            for c in 0..128 {
+                w_bytes[c * 2..c * 2 + 2].copy_from_slice(&0x3f80u16.to_le_bytes()); // 1.0
+                w_bytes[(128 + c) * 2..(128 + c) * 2 + 2].copy_from_slice(&0x3f81u16.to_le_bytes()); // 129/128
+            }
+            (g, u, vec![w_bytes])
+        } else {
+            let wg = m.param(Element::Bf16, &[128, 128]);
+            let wu = m.param(Element::Bf16, &[128, 128]);
+            let g = m.op(0, Op::Dot(dot.clone()), &[x, wg], (Element::Bf16, &[128, 128]));
+            let u = m.op(0, Op::Dot(dot), &[x, wu], (Element::Bf16, &[128, 128]));
+            let mut wg_bytes = vec![0u8; 128 * 128 * 2];
+            let mut wu_bytes = vec![0u8; 128 * 128 * 2];
+            for c in 0..128 {
+                wg_bytes[c * 2..c * 2 + 2].copy_from_slice(&0x3f80u16.to_le_bytes());
+                wu_bytes[c * 2..c * 2 + 2].copy_from_slice(&0x3f81u16.to_le_bytes());
+            }
+            (g, u, vec![wg_bytes, wu_bytes])
+        };
+        let out = widened_swiglu(&mut m, gate, up);
+
+        let prog = m.returns(&[out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host bf16 raw swiglu");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev bf16 raw swiglu");
+        let mut x_bytes = vec![0u8; 128 * 128 * 2];
+        for r in 0..128 {
+            x_bytes[r * 128 * 2..r * 128 * 2 + 2].copy_from_slice(&0x3f80u16.to_le_bytes());
+        }
+        let mut args = vec![x_bytes];
+        args.extend(weights);
+        let inputs: Held = vec![args];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_eq!(found, want, "packed={packed}: widened BF16 raw SwiGLU must match Host bit-for-bit");
+        assert!(
+            found[0][0].as_chunks::<2>().0.iter().all(|&b| u16::from_le_bytes(b) == 0x3f3d),
+            "packed={packed}: expected exact BF16 189/256 (0x3f3d), not 188/256 (0x3f3c)"
+        );
+        assert_eq!(launch_names(&dev), vec!["rime.gemm"], "packed={packed}: expected 1 hooked rime.gemm launch");
+        assert_eq!(dev.workspace, 0, "packed={packed}: expected zero intermediate workspace");
+    }
+
+    // 1c. Standalone (no matmuls) BF16 raw SwiGLU rounding witnesses:
+    //     - Widened F32 `silu(1.0) * (129/128) -> Bf16` must stay raw and round once to `0x3f3d` (`189/256`).
+    //     - Native BF16 `(-1.25) * logistic(-1.25) * 1.0` rounds logistic to `228/1024`, tying `-285/1024`
+    //       to `-142/512` (`0xbe8e`, not `-143/512` = `0xbe8f`), so it must also stay raw.
+    for (native_bf16, g_bits, u_bits, want_bits) in [
+        (false, 0x3f80u16, 0x3f81u16, 0x3f3du16),
+        (true, 0xbfa0u16, 0x3f80u16, 0xbe8eu16),
+    ] {
+        let mut m = Maker::new(207395);
+        let gate = m.param(Element::Bf16, &[128, 128]);
+        let up = m.param(Element::Bf16, &[128, 128]);
+        let out = if native_bf16 {
+            let sig = m.op(0, Op::Unary(Unary::Logistic), &[gate], (Element::Bf16, &[128, 128]));
+            let silu = m.op(0, Op::Binary(Binary::Multiply), &[gate, sig], (Element::Bf16, &[128, 128]));
+            m.op(0, Op::Binary(Binary::Multiply), &[silu, up], (Element::Bf16, &[128, 128]))
+        } else {
+            widened_swiglu(&mut m, gate, up)
+        };
+        let prog = m.returns(&[out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host standalone swiglu");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev standalone swiglu");
+        assert!(
+            !launch_names(&dev).contains(&"rime.swiglu"),
+            "native_bf16={native_bf16}: standalone raw SwiGLU must not rewrite to rime.swiglu"
+        );
+        let fill = |bits: u16| -> Vec<u8> {
+            (0..128 * 128).flat_map(|_| bits.to_le_bytes()).collect()
+        };
+        let inputs: Held = vec![vec![fill(g_bits), fill(u_bits)]];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_eq!(found, want, "native_bf16={native_bf16}: standalone raw SwiGLU must match Host bit-for-bit");
+        assert!(
+            found[0][0].as_chunks::<2>().0.iter().all(|&b| u16::from_le_bytes(b) == want_bits),
+            "native_bf16={native_bf16}: expected exact BF16 {want_bits:#06x}"
+        );
+    }
+
+    // 2. MoE `Op::Grouped(Grouped::Input)` (`b_layout="nk"`) `dX_gate + dX_up` -> native in-place
+    //    `accumulate=true` with zero loops and zero intermediate workspace.
+    {
+        let mut m = Maker::new(207391);
+        let dh_g = m.param(Element::Bf16, &[128, 128]);
+        let dh_u = m.param(Element::Bf16, &[128, 128]);
+        let w_g = m.param(Element::Bf16, &[2, 128, 128]);
+        let w_u = m.param(Element::Bf16, &[2, 128, 128]);
+        let offs = m.param(Element::S32, &[3]);
+        let dx_g = m.op(0, Op::Grouped(crate::program::Grouped::Input), &[dh_g, w_g, offs], (Element::F32, &[128, 128]));
+        let dx_u = m.op(0, Op::Grouped(crate::program::Grouped::Input), &[dh_u, w_u, offs], (Element::F32, &[128, 128]));
+        let dx = m.op(0, Op::Binary(Binary::Add), &[dx_g, dx_u], (Element::F32, &[128, 128]));
+
+        let prog = m.returns(&[dx]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host moe dx");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev moe dx");
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+            offsets_bytes,
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+        assert_eq!(
+            launch_names(&dev),
+            vec!["rime.grouped_gmm", "rime.grouped_gmm"],
+            "MoE dX_gate + dX_up must fuse into in-place accumulate with zero loops, got {:?}",
+            launch_names(&dev)
+        );
+        assert_eq!(dev.workspace, 0, "in-place MoE dX accumulation must use zero workspace");
+    }
+
+    // 3. Parsed StableHLO `chlo.ragged_dot` with partial dynamic `group_sizes = [48, 32]`:
+    //    - single `chlo.ragged_dot` + `Convert(f32 -> bf16)` + `rematted_computation` + `checkpoint_name`:
+    //      native tail zero-fill fuses `Convert` into `rime.grouped_gmm` with zero `[128,128]` workspace,
+    //      zeroes rows 80..128, preserves `model_flops == Some(0.0)` and `moe_out` label;
+    //    - split `chlo.ragged_dot` `gate + up + SwiGLU -> Convert(bf16)` fuses into ONE
+    //      `b_parts=2, epilogue="swiglu"` `rime.grouped_gmm` launch with `< 256 B` workspace;
+    //    - split `chlo.ragged_dot` backward `dX_gate + dX_up` fuses into in-place `accumulate=true`.
+    {
+        let ragged_op = |res: &str, a: &str, b: &str, rc: u8, suffix: &str| {
+            format!(
+                "{res} = \"stablehlo.composite\"({a}, {b}, %sizes) <{{\
+                  composite_attributes = {{\
+                    precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>],\
+                    ragged_dot_dimension_numbers = [[], [], [1], [{rc}], [0], [0]]\
+                  }},\
+                  decomposition = @ragged_fallback, name = \"chlo.ragged_dot\", version = 1 : i32\
+                }}>{suffix}"
+            )
+        };
+        let ragged_module = |sig: &str, args: &str, body: &str| {
+            format!(
+                "\"builtin.module\"() ({{\
+                  \"func.func\"() <{{sym_name = \"main\", function_type = {sig}}}> ({{\
+                  ^bb0({args}):\n{body}\n}}) : () -> ()\n\
+                  \"func.func\"() <{{sym_name = \"ragged_fallback\", sym_visibility = \"private\",\
+                    function_type = (tensor<128x128xbf16>, tensor<2x128x128xbf16>, tensor<2xi32>) -> (tensor<128x128xf32>)}}> ({{\
+                  ^bb0(%x: tensor<128x128xbf16>, %w: tensor<2x128x128xbf16>, %sizes: tensor<2xi32>):\n\
+                    %z = \"stablehlo.constant\"() <{{value = dense<0.0> : tensor<128x128xf32>}}> : () -> tensor<128x128xf32>\n\
+                    \"func.return\"(%z) : (tensor<128x128xf32>) -> ()\n\
+                  }}) : () -> ()\n\
+                }}) : () -> ()"
+            )
+        };
+        let sizes_bytes: Vec<u8> = [48i32, 32].into_iter().flat_map(i32::to_le_bytes).collect();
+        let mut rng = Random(207392);
+
+        // 3a. Single `chlo.ragged_dot` + `Convert(f32 -> bf16)` + remat origin + `checkpoint_name`.
+        let single_mlir = ragged_module(
+            "(tensor<128x128xbf16>, tensor<2x128x128xbf16>, tensor<2xi32>) -> (tensor<128x128xbf16>)",
+            "%x: tensor<128x128xbf16>, %w: tensor<2x128x128xbf16>, %sizes: tensor<2xi32>",
+            &format!(
+                "{}\n%out = \"stablehlo.convert\"(%y) : (tensor<128x128xf32>) -> tensor<128x128xbf16>\n\"func.return\"(%out) : (tensor<128x128xbf16>) -> ()",
+                ragged_op(
+                    "%y", "%x", "%w", 1,
+                    " {mhlo.frontend_attributes = {checkpoint_name.0.moe_out = \"1\"}} : (tensor<128x128xbf16>, tensor<2x128x128xbf16>, tensor<2xi32>) -> tensor<128x128xf32> loc(\"jit(step)/rematted_computation/moe_proj\")"
+                ),
+            ),
+        );
+        let prog = Program::read(single_mlir.as_bytes()).expect("read chlo.ragged_dot");
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host ragged_dot");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev ragged_dot");
+        let inputs: Held = vec![vec![
+            rng.tensor(&dev.tensors[dev.inputs[0]].shape),
+            rng.tensor(&dev.tensors[dev.inputs[1]].shape),
+            sizes_bytes.clone(),
+        ]];
+        let found = run(&dev, &inputs);
+        near(&found, &run(&host, &inputs), &dev);
+        assert!(found[0][0][80 * 128 * 2..].iter().all(|&b| b == 0), "padded rows 80..128 must be exact zero");
+        assert!(dev.workspace <= 256, "chlo.ragged_dot + Convert must fuse into rime.grouped_gmm without [128,128] workspace, got {}", dev.workspace);
+        assert_eq!(launch_names(&dev).into_iter().filter(|&n| n == "rime.grouped_gmm").count(), 1);
+        for (tag, c) in [("host", &host), ("dev", &dev)] {
+            let cost = crate::plan::cost_analysis(c);
+            assert_eq!(cost.hardware_flops, 2.0 * 128.0 * 128.0 * 128.0, "{tag}: ragged_dot hardware_flops");
+            assert_eq!(cost.model_flops, Some(0.0), "{tag}: ragged_dot must propagate remat provenance");
+        }
+        let gmm_step = dev
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.grouped_gmm"))
+            .expect("fused rime.grouped_gmm launch");
+        let out_val = gmm_step.definitions.iter().find_map(|&(pos, v)| (pos == 0).then_some(v)).expect("gmm output definition");
+        assert!(
+            dev.program.origins.get(&out_val).is_some_and(|o| o.names.iter().any(|n| n == "moe_out")),
+            "checkpoint_name moe_out must survive on fused chlo.ragged_dot output"
+        );
+
+        // 3b. Split `chlo.ragged_dot` `gate + up + SwiGLU -> Convert(bf16)`.
+        let plain_sig = " : (tensor<128x128xbf16>, tensor<2x128x128xbf16>, tensor<2xi32>) -> tensor<128x128xf32>";
+        let fwd_mlir = ragged_module(
+            "(tensor<128x128xbf16>, tensor<2x128x128xbf16>, tensor<2x128x128xbf16>, tensor<2xi32>) -> (tensor<128x128xbf16>)",
+            "%x: tensor<128x128xbf16>, %wg: tensor<2x128x128xbf16>, %wu: tensor<2x128x128xbf16>, %sizes: tensor<2xi32>",
+            &format!(
+                "{}\n{}\n\
+                %sig = \"stablehlo.logistic\"(%g) : (tensor<128x128xf32>) -> tensor<128x128xf32>\n\
+                %silu = \"stablehlo.multiply\"(%g, %sig) : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>\n\
+                %sw = \"stablehlo.multiply\"(%silu, %u) : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>\n\
+                %out = \"stablehlo.convert\"(%sw) : (tensor<128x128xf32>) -> tensor<128x128xbf16>\n\
+                \"func.return\"(%out) : (tensor<128x128xbf16>) -> ()",
+                ragged_op("%g", "%x", "%wg", 1, plain_sig),
+                ragged_op("%u", "%x", "%wu", 1, plain_sig),
+            ),
+        );
+        let prog_fwd = Program::read(fwd_mlir.as_bytes()).expect("read split chlo.ragged_dot swiglu");
+        let host_fwd = compile(prog_fwd.clone(), &Options::default(), &Target::default()).expect("host split ragged");
+        let dev_fwd = compile(prog_fwd, &Options::default(), &b200).expect("dev split ragged");
+        assert_eq!(launch_names(&dev_fwd).into_iter().filter(|&n| n == "rime.grouped_gmm").count(), 1);
+        assert!(dev_fwd.workspace <= 256, "fused split chlo.ragged_dot SwiGLU workspace {}", dev_fwd.workspace);
+        let fwd_inputs: Held = vec![vec![
+            rng.tensor(&dev_fwd.tensors[dev_fwd.inputs[0]].shape),
+            rng.tensor(&dev_fwd.tensors[dev_fwd.inputs[1]].shape),
+            rng.tensor(&dev_fwd.tensors[dev_fwd.inputs[2]].shape),
+            sizes_bytes.clone(),
+        ]];
+        let found_fwd = run(&dev_fwd, &fwd_inputs);
+        assert!(found_fwd[0][0][80 * 128 * 2..].iter().all(|&b| b == 0), "split ragged SwiGLU padded rows 80..128 must be exact zero");
+        assert_bf16_1ulp(&found_fwd[0][0], &run(&host_fwd, &fwd_inputs)[0][0], "split ragged SwiGLU");
+
+        // 3c. Split `chlo.ragged_dot` backward `dX_gate + dX_up` -> in-place `accumulate=true`.
+        let bwd_mlir = ragged_module(
+            "(tensor<128x128xbf16>, tensor<128x128xbf16>, tensor<2x128x128xbf16>, tensor<2x128x128xbf16>, tensor<2xi32>) -> (tensor<128x128xf32>)",
+            "%dg: tensor<128x128xbf16>, %du: tensor<128x128xbf16>, %wg: tensor<2x128x128xbf16>, %wu: tensor<2x128x128xbf16>, %sizes: tensor<2xi32>",
+            &format!(
+                "{}\n{}\n\
+                %dx = \"stablehlo.add\"(%dxg, %dxu) : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>\n\
+                \"func.return\"(%dx) : (tensor<128x128xf32>) -> ()",
+                ragged_op("%dxg", "%dg", "%wg", 2, plain_sig),
+                ragged_op("%dxu", "%du", "%wu", 2, plain_sig),
+            ),
+        );
+        let prog_bwd = Program::read(bwd_mlir.as_bytes()).expect("read split chlo.ragged_dot bwd");
+        let host_bwd = compile(prog_bwd.clone(), &Options::default(), &Target::default()).expect("host ragged bwd");
+        let dev_bwd = compile(prog_bwd, &Options::default(), &b200).expect("dev ragged bwd");
+        assert!(dev_bwd.workspace <= 256, "in-place chlo.ragged_dot dX_gate + dX_up workspace {}", dev_bwd.workspace);
+        assert_eq!(launch_names(&dev_bwd).into_iter().filter(|&n| n == "rime.grouped_gmm").count(), 2);
+        let bwd_inputs: Held = vec![vec![
+            rng.tensor(&dev_bwd.tensors[dev_bwd.inputs[0]].shape),
+            rng.tensor(&dev_bwd.tensors[dev_bwd.inputs[1]].shape),
+            rng.tensor(&dev_bwd.tensors[dev_bwd.inputs[2]].shape),
+            rng.tensor(&dev_bwd.tensors[dev_bwd.inputs[3]].shape),
+            sizes_bytes,
+        ]];
+        let found_bwd = run(&dev_bwd, &bwd_inputs);
+        near(&found_bwd, &run(&host_bwd, &bwd_inputs), &dev_bwd);
+        assert!(found_bwd[0][0][80 * 128 * 4..].iter().all(|&b| b == 0), "ragged bwd padded rows 80..128 must be exact zero");
+    }
+
+    // 4. Parsed StableHLO `stablehlo.convolution` lowered to `Op::Dot` in `program.rs::composed()`
+    //    retains `rematted_computation` provenance on both Host and Device.
+    {
+        let conv_mlir = r#"
+        "builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<1x16x64xbf16>, tensor<3x64x64xbf16>) -> (tensor<1x14x64xbf16>)}> ({
+          ^bb0(%x: tensor<1x16x64xbf16>, %k: tensor<3x64x64xbf16>):
+            %y = "stablehlo.convolution"(%x, %k) <{
+              batch_group_count = 1 : i64,
+              feature_group_count = 1 : i64,
+              input_batch_dimension = 0 : i64,
+              input_feature_dimension = 2 : i64,
+              input_spatial_dimensions = array<i64: 1>,
+              kernel_input_feature_dimension = 1 : i64,
+              kernel_output_feature_dimension = 2 : i64,
+              kernel_spatial_dimensions = array<i64: 0>,
+              output_batch_dimension = 0 : i64,
+              output_feature_dimension = 2 : i64,
+              output_spatial_dimensions = array<i64: 1>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>],
+              window_strides = array<i64: 1>
+            }> : (tensor<1x16x64xbf16>, tensor<3x64x64xbf16>) -> tensor<1x14x64xbf16> loc("jit(step)/rematted_computation/conv1d")
+            "func.return"(%y) : (tensor<1x14x64xbf16>) -> ()
+          }) : () -> ()
+        }) : () -> ()
+        "#;
+        let prog = Program::read(conv_mlir.as_bytes()).expect("read stablehlo.convolution");
+        for (tag, target) in [("host", Target::default()), ("dev", b200)] {
+            let compiled = compile(prog.clone(), &Options::default(), &target).expect("compile conv1d");
+            let cost = crate::plan::cost_analysis(&compiled);
+            assert!(cost.hardware_flops > 0.0, "{tag}: conv1d must report positive hardware_flops");
+            assert_eq!(cost.model_flops, Some(0.0), "{tag}: conv1d must propagate remat provenance");
+        }
+    }
+}
