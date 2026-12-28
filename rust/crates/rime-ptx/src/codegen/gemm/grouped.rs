@@ -378,8 +378,12 @@ fn build_gmm_abi_and_params(
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
     // A packed operand's K is the planned one (`Hooks::packed_depth`).
+    let wo_packed_stages = super::plan::weight_only_tcgen05_plan_packed_stages(req, plan);
     let k_rule = match (hooks.packed_depth(req), req.scale_mode) {
         (Some(planned), _) => planned,
+        (None, GemmScaleMode::WeightOnlyNvFp4) if wo_packed_stages >= 2 => {
+            DimConstraint::LogicalMultipleOf(64)
+        }
         (
             None,
             GemmScaleMode::BlockScaledMxFp8
@@ -4148,12 +4152,17 @@ pub fn plan_grouped_gmm_called(
         if call.scatter { "_sct" } else { "" }
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
+    let wo_packed_stages = super::plan::weight_only_tcgen05_plan_packed_stages(req, plan);
     let fast_wo_k32 = is_tcgen05_wo
         && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
         && (plan.tile_k == 128 || (plan.tile_k == 64 && plan.tile_n == 128))
         && req.k.is_multiple_of(32);
     let grp_tag = if is_tcgen05_wo {
-        format!("_g{}{}", req.groups, if fast_wo_k32 { "_k32" } else { "" })
+        if wo_packed_stages >= 2 {
+            format!("_g{}_ap{}", req.groups, wo_packed_stages)
+        } else {
+            format!("_g{}{}", req.groups, if fast_wo_k32 { "_k32" } else { "" })
+        }
     } else {
         String::new()
     };

@@ -156,7 +156,7 @@ fn blackwell_tma_epilogue(
     hooks: Hooks<'_>,
     launch: Launch,
 ) -> Option<BlackwellTmaEpilogue> {
-    if launch != Launch::Whole {
+    if launch != Launch::Whole || hooks.epilogue.is_some_and(|program| program.sums_rows()) {
         return None;
     }
     blackwell_tma_epilogue_inner(spec.req, spec.epilogue_scales, hooks.epilogue().is_some(), plan, exec_family)
@@ -3473,8 +3473,10 @@ fn plan_dense(
     };
     let hook_tag = hooks.tag();
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let tile_tag = format!("_{}x{}x{}s{}", plan.tile_m, plan.tile_n, plan.tile_k, plan.stages);
+    let sp_tag = if plan.splits > 1 { format!("_sp{}", plan.splits) } else { String::new() };
     let spec_key = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -3492,6 +3494,8 @@ fn plan_dense(
             "grid"
         },
         cl_tag,
+        tile_tag,
+        sp_tag,
         if spec.b_kn { "_kn" } else { "" },
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.input_tiled_scales { "_its" } else { "" },

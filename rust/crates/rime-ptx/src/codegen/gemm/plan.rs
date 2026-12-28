@@ -1819,8 +1819,35 @@ pub const fn blackwell_a_mcast_peers(
     }
 }
 
+/// Maximum simultaneously resident clusters on an SM array for `cluster_ctas`:
+/// `cl <= 2` packs every TPC (`sms / cl`), while `cl >= 4` cannot span GPC boundaries.
+/// On harvested 148-SM Blackwell dies (8 GPCs of odd TPC counts), `cuOccupancyMaxActiveClusters`
+/// admits 33 `cl=4` clusters (132 CTAs) and 15 `cl=8` clusters (120 CTAs).
+pub const fn blackwell_max_active_clusters(sms: u32, cluster_ctas: u32) -> u32 {
+    if cluster_ctas == 0 || sms < cluster_ctas {
+        return 0;
+    }
+    if cluster_ctas <= 2 {
+        return sms / cluster_ctas;
+    }
+    if sms == 148 {
+        return match cluster_ctas {
+            4 => 33,
+            8 => 15,
+            _ => sms / cluster_ctas,
+        };
+    }
+    let raw = sms / cluster_ctas;
+    if sms.is_multiple_of(8 * cluster_ctas) {
+        raw
+    } else {
+        let lost = if cluster_ctas >= 8 { 3 } else { 4 };
+        if raw > lost { raw - lost } else { raw }
+    }
+}
+
 /// Whether a `cta_group * peers` cluster fits hardware limits, covers enough N-tiles, and keeps
-/// `>= 90%` SM fill on `sms` multiprocessors.
+/// `>= 90%` active SM fill on `sms` multiprocessors under GPC-aligned cluster residency.
 fn mcast_cluster_fits(max_cluster: u32, sms: u32, tiles_n: u32, peers: u32, cta_group: u32) -> bool {
     let cl = cta_group * peers;
     if cl > max_cluster || cl > sms || tiles_n < peers {
@@ -1829,7 +1856,11 @@ fn mcast_cluster_fits(max_cluster: u32, sms: u32, tiles_n: u32, peers: u32, cta_
     if !tiles_n.is_multiple_of(peers) && tiles_n < peers * 4 {
         return false;
     }
-    (((sms / cl) * cl) as u64) * 10 >= (sms as u64) * 9
+    let active_clusters = blackwell_max_active_clusters(sms, cl);
+    if active_clusters == 0 {
+        return false;
+    }
+    (((active_clusters * cl) as u64) * 10) >= (sms as u64) * 9
 }
 
 /// Selects the portable cluster size (`cta_group * n_peers` with `n_peers ∈ {1, 2, 4}`) for
@@ -1898,7 +1929,11 @@ fn derive_gemm_active_ctas(
         multiprocessors
     };
     if effective_persistent {
-        let aligned = (base_sms / cluster_ctas) * cluster_ctas;
+        let aligned = if cluster_ctas >= 4 {
+            blackwell_max_active_clusters(base_sms, cluster_ctas).saturating_mul(cluster_ctas)
+        } else {
+            (base_sms / cluster_ctas) * cluster_ctas
+        };
         if aligned == 0 { cluster_ctas } else { aligned }
     } else {
         let total_u64 = (tiles_m as u64) * (tiles_n as u64) * (cluster_ctas as u64);
@@ -3554,6 +3589,91 @@ pub const fn weight_only_tcgen05_stage_layout(
     Ok((w_off, x_off, stage_stride, atom_bytes))
 }
 
+/// Row count staged per pass in Blackwell `tcgen05` weight-only epilogue SMEM (`ep_smem`):
+/// capped at 16 rows (`16 × tile_n × 4 B <= 8 KiB`) so `tile_m >= 32` drains in `tile_m / 16`
+/// clean passes, freeing 8–24 KiB of SMEM for the asynchronous `cp.async` packed-W ring while
+/// staying at 2 CTAs/SM.
+pub const fn weight_only_tcgen05_ep_rows(tile_m: u32) -> u32 {
+    if tile_m > 16 { 16 } else { tile_m }
+}
+
+/// Asynchronous multi-stage `cp.async` packed-W + scale SMEM ring sizing for Blackwell `tcgen05`
+/// NVFP4 weight-only GEMMs (`tile_n == 128`, `tile_k == 128`, `K % 64 == 0`):
+/// returns `(packed_stages, packed_slot_bytes, packed_ring_bytes)` fitting inside the same
+/// resident-CTA SMEM tier as `base_smem` (`3` stages = `27 KiB` for `16×128×128`, `2` stages =
+/// `18 KiB` for `32×128×128`, keeping 2 CTAs/SM and `36–54 KiB/SM` continuously in flight).
+pub const fn weight_only_tcgen05_packed_ring(
+    scale_mode: GemmScaleMode,
+    req_k: u32,
+    tile_n: u32,
+    tile_k: u32,
+    base_smem: u32,
+    facts: NvidiaTargetFacts,
+) -> (u32, u32, u32) {
+    if !matches!(scale_mode, GemmScaleMode::WeightOnlyNvFp4)
+        || tile_n != 128
+        || tile_k != 128
+        || !req_k.is_multiple_of(64)
+    {
+        return (0, 0, 0);
+    }
+    // 128 rows × 64 B codes (8,192 B) + 128 rows × 8 B E4M3FN scales (1,024 B) = 9,216 B/slot.
+    let slot_bytes: u32 = 9_216;
+    let cap2 = weight_only_cta_smem_cap(facts, 2);
+    let tier_cap = if cap2 > 0 && base_smem <= cap2 { cap2 } else { facts.max_smem_bytes };
+    let mut p_stages: u32 = 3;
+    while p_stages >= 2 {
+        let Some(raw) = slot_bytes.checked_mul(p_stages) else {
+            p_stages -= 1;
+            continue;
+        };
+        let Some(aligned) = checked_align_up(raw, 1024) else {
+            p_stages -= 1;
+            continue;
+        };
+        if let Some(total) = base_smem.checked_add(aligned)
+            && total <= tier_cap
+        {
+            return (p_stages, slot_bytes, aligned);
+        }
+        p_stages -= 1;
+    }
+    (0, 0, 0)
+}
+
+/// Recovers the planned async packed-W ring stage count (`0`, `2`, or `3`) directly from
+/// `plan.smem_bytes` (single source of truth for `grouped.rs` ABI/symbol and `weight_only.rs`).
+pub const fn weight_only_tcgen05_plan_packed_stages(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+) -> u32 {
+    if !is_weight_only_tcgen05(req, plan)
+        || !matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
+        || plan.tile_n != 128
+        || plan.tile_k != 128
+        || !req.k.is_multiple_of(64)
+    {
+        return 0;
+    }
+    let Ok((_, _, _, _, trailer_bytes)) =
+        weight_only_tcgen05_trailer_layout(plan.tile_m, plan.tile_n, plan.stages, req.groups)
+    else {
+        return 0;
+    };
+    let Some(ring) = plan.stage_stride_bytes.checked_mul(plan.stages) else {
+        return 0;
+    };
+    let Some(base_smem) = ring.checked_add(trailer_bytes) else {
+        return 0;
+    };
+    if plan.smem_bytes <= base_smem {
+        return 0;
+    }
+    let extra = plan.smem_bytes - base_smem;
+    let stages = extra / 9_216;
+    if stages >= 2 { stages } else { 0 }
+}
+
 /// Derives exact `rime-cute` `SmemStorage` trailer byte geometry shared by both the planner and
 /// `weight_only::WeightOnlyCuteLayout`: `(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)`.
 pub const fn weight_only_tcgen05_trailer_layout(
@@ -3583,7 +3703,8 @@ pub const fn weight_only_tcgen05_trailer_layout(
     let Ok(mut tail) = rime_cute::SmemStorage::new(128) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
-    let Ok(ep_rel) = tail.tile(tile_m, tile_n, 4) else {
+    let ep_rows = weight_only_tcgen05_ep_rows(tile_m);
+    let Ok(ep_rel) = tail.tile(ep_rows, tile_n, 4) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     let Ok(mbar_rel) = tail.tile(1, mbar_bytes, 1) else {
@@ -3664,7 +3785,7 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     let tcgen05 = weight_only_uses_tcgen05(facts.family, tile_n);
     let tile_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
-    } else if req.m > req.groups.saturating_mul(48) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
+    } else if req.m > req.groups.saturating_mul(96) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
         64
     } else if req.m > req.groups.saturating_mul(16) {
         32
@@ -3866,7 +3987,7 @@ fn plan_weight_only_gmm(
     let (stages, stage_stride_bytes, smem_bytes, tmem_columns, tmem_turns, swizzle) = if use_tcgen05 {
         let (_, _, stage_stride, _) =
             weight_only_tcgen05_stage_layout(tile_m, tile_n, tile_k)?;
-        let (stages, smem_bytes) = weight_only_tcgen05_stages(
+        let (stages, base_smem) = weight_only_tcgen05_stages(
             tile_m,
             tile_n,
             stage_stride,
@@ -3875,6 +3996,15 @@ fn plan_weight_only_gmm(
             threads_per_block,
             req.requested_stages,
         )?;
+        let (_, _, packed_ring_bytes) = weight_only_tcgen05_packed_ring(
+            req.scale_mode,
+            req.k,
+            tile_n,
+            tile_k,
+            base_smem,
+            facts,
+        );
+        let smem_bytes = base_smem.saturating_add(packed_ring_bytes);
         let tmem_cols = next_tmem_pow2(tile_m * WEIGHT_ONLY_TMEM_TURNS)?;
         if tmem_cols > facts.max_tmem_columns {
             return Err(GemmPlanError::TmemBudgetExceeded);

@@ -251,7 +251,19 @@ fn gemm_chains_for(
 ) -> Option<Vec<Chain>> {
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
-    let columns = steps * f64::from(plan.tile_n);
+    // On Blackwell `tcgen05` tensor pipes, full MMA N-width is 256 cols for `cta_group::2`
+    // and 128 cols for `cta_group::1`; narrow tiles (`256×64`, `256×80`, `256×128`) occupy the
+    // full tensor-pipe slot width per K-step (confirmed on B300 silicon across dense/GMM/TGMM).
+    let eff_chain_cols = if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && !req.scale_mode.is_weight_only()
+        && plan.tile_m >= 128
+    {
+        let full_n = if plan.uses_cta_group_2 { 256u32 } else { 128u32 };
+        plan.tile_n.max(full_n)
+    } else {
+        plan.tile_n
+    };
+    let columns = steps * f64::from(eff_chain_cols);
     // A CTA stages its part of the tile's rows (a cluster pair's half of A; a Hopper or
     // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
@@ -415,8 +427,11 @@ fn gemm_chains_for(
                     ..Chain::default()
                 });
             }
+            let n_peers = crate::codegen::gemm::plan::blackwell_a_mcast_peers(family, cta_div, plan.cluster_ctas);
             let peer_barriers = if plan.uses_cta_group_2 && matches!(req.kind, GemmKernelKind::GroupedGmm) {
                 steps
+            } else if n_peers >= 4 {
+                steps * f64::from(n_peers - 1)
             } else {
                 0.0
             };
@@ -7951,9 +7966,12 @@ mod tests {
             .unwrap();
         assert_eq!((pin_plan.tile_m, pin_plan.tile_n, pin_plan.tile_k, pin_plan.stages), (128, 144, 32, 4));
 
-        // 5. Blackwell A-multicast tail padding: `N=2176, tile_n=128` with 4 peers launches 5 clusters
-        //    (20 tile products), charging padded MMA flops while keeping 5 A cluster reads, 17 valid B
-        //    tiles (padded TMA B tiles zero-fill without L2 reads), and valid output bytes.
+        // 5. Blackwell A-multicast tail padding: on a full-GPC 128-SM die (`8×16` SMs where `cl=8`
+        //    achieves 100% SM fill), `N=2176, tile_n=128` with 4 peers launches 5 clusters (20 tile
+        //    products), charging padded MMA flops while keeping 5 A cluster reads, 17 valid B tiles,
+        //    and valid output bytes; on harvested 148-SM B300 (`15×8=120/148` < 90% fill), `cl=2` wins.
+        let mut bw128 = b300;
+        bw128.multiprocessors = 128;
         let tail_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::Bf16,
             m: 256,
@@ -7966,15 +7984,17 @@ mod tests {
             requested_tile_k: 128,
             ..request(256, 2176, 1024)
         };
-        let tail_plan = crate::codegen::gemm::plan::derive_gemm_plan(tail_req, b300).unwrap();
+        let tail_plan = crate::codegen::gemm::plan::derive_gemm_plan(tail_req, bw128).unwrap();
         assert_eq!((tail_plan.uses_cta_group_2, tail_plan.cluster_ctas), (true, 8));
         let (tail_work, _) = gemm_launch_geometry_with_hooks(
-            &tail_req, &tail_plan, &b300, GemmReads::NONE, OperandReadHooks::NONE, false,
+            &tail_req, &tail_plan, &bw128, GemmReads::NONE, OperandReadHooks::NONE, false,
         ).unwrap();
         assert_eq!(tail_work.flops, 2.0 * 256.0 * (20.0 * 128.0) * 1024.0);
         assert_eq!(
             tail_work.l2_bytes,
             (5.0 * 256.0 * 1024.0 + 2176.0 * 1024.0 + 256.0 * 2176.0) * 2.0,
         );
+        let b300_plan = crate::codegen::gemm::plan::derive_gemm_plan(tail_req, b300).unwrap();
+        assert_eq!((b300_plan.uses_cta_group_2, b300_plan.cluster_ctas, b300_plan.active_ctas), (true, 2, 148));
     }
 }

@@ -1065,8 +1065,8 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
             || has_hook;
         derive_drain_chunk_cols_capped(plan.tile_n, if needs_elem_ops { 16 } else { 32 })
     };
-    // Cap the drain chunk to the planned TMA epilogue atom width when a 2/3-stage tile's slack
-    // fits a 32 B or 64 B TMA atom (`128×160×128` F32 with 10 KiB slack -> 64 B atom, 16-col chunk).
+    // Cap the drain chunk to the planned TMA epilogue atom width when TMA epilogue is active
+    // (`tma_ep` is `None` for `sums_rows` hooks whose inline stores cannot cross TMA's `bar.sync`).
     let out_elem = req.output_dtype.element_bytes();
     if super::plan::blackwell_dense_tma_epilogue_allowed(
         req,
@@ -1856,6 +1856,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             || hooked.is_some();
         let chunk = if coalesced_acc {
             derive_drain_chunk_cols_capped(plan.tile_n, 32)
+        } else if hooked.is_some_and(|h| h.program.sums_rows()) {
+            derive_drain_chunk_cols_capped(plan.tile_n, 16)
         } else {
             blackwell_tcgen05_drain_chunk(req, epilogue_scales, hooked.is_some(), plan, cta_group)
         };
@@ -2608,7 +2610,7 @@ fn build_ws_tcgen05_kernel(
     let sf_tmem_off = turns * plan.tile_n;
     let splits = if cfg.dense_split_k { plan.splits.max(1) } else { 1u32 };
     let cluster_div = if has_a_mcast { plan.cluster_ctas } else { cta_group };
-    let tile_stride = (plan.active_ctas / cluster_div).max(1);
+    let cluster_shift = cluster_div.trailing_zeros();
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
     let b_peer_stride = if is_swiglu { local_n / 2 } else { local_n };
 
@@ -2899,7 +2901,17 @@ fn build_ws_tcgen05_kernel(
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
+    body.push("mov.u32 %r_tstride, %nctaid.x;".into());
+    if cluster_shift > 0 {
+        body.push(format!("shr.u32 %r_tstride, %r_tstride, {cluster_shift};"));
+    }
+    body.push("max.u32 %r_tstride, %r_tstride, 1;".into());
     body.push("mov.u32 %r_cy, %ctaid.y;".into());
+    body.push("mov.u32 %r_tstride, %nctaid.x;".into());
+    if cluster_shift > 0 {
+        body.push(format!("shr.u32 %r_tstride, %r_tstride, {cluster_shift};"));
+    }
+    body.push("max.u32 %r_tstride, %r_tstride, 1;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
@@ -3318,7 +3330,7 @@ fn build_ws_tcgen05_kernel(
     let emit_role_end = |body: &mut Vec<String>, role: &str, done_lbl: &str| {
         body.push(format!("L_{role}_NEXT:"));
         if is_gmm {
-            body.push(format!("add.u32 %r_my_tile, %r_my_tile, {tile_stride};"));
+            body.push("add.u32 %r_my_tile, %r_my_tile, %r_tstride;".into());
             if prefix_off.is_some() {
                 body.push(format!("bra L_{role}_PTILE;"));
             } else {
@@ -3407,9 +3419,9 @@ fn build_ws_tcgen05_kernel(
             body.push(format!("bra L_{role}_TILE;"));
         } else if plan.persistent {
             if cfg.dense_split_k {
-                body.push(format!("add.u32 %r_work_idx, %r_work_idx, {tile_stride};"));
+                body.push("add.u32 %r_work_idx, %r_work_idx, %r_tstride;".into());
             } else {
-                body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+                body.push("add.u32 %r_tile_idx, %r_tile_idx, %r_tstride;".into());
             }
             body.push(format!("bra L_{role}_TILE;"));
         } else {
@@ -3745,6 +3757,9 @@ fn build_ws_tcgen05_kernel(
             desc_sf_template,
         );
     }
+    if !(is_block_scaled_tc && !is_const_fp4) {
+        body.push(format!("mov.u32 %r_idesc, {idesc};"));
+    }
     body.push("L_MMA_K:".into());
     body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kend;".into());
     body.push("@%p_kdone bra L_MMA_TILE_END;".into());
@@ -3786,13 +3801,11 @@ fn build_ws_tcgen05_kernel(
 
     let sub_sf_cols = 4 + 4 * sfb_chunks;
     for ks in 0..k_subtiles {
-        let ks_idesc = if is_block_scaled_tc && !is_const_fp4 {
+        if is_block_scaled_tc && !is_const_fp4 {
             let sf_id = ((ks % subtiles_per_slot) * scale_vec) & 0x3;
-            idesc | (sf_id << 29) | (sf_id << 4)
-        } else {
-            idesc
-        };
-        body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
+            let ks_idesc = idesc | (sf_id << 29) | (sf_id << 4);
+            body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
+        }
         let a_off = if a_copied {
             ks * (k_sub_stride_bytes / 16) * 128
         } else {
@@ -4247,7 +4260,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_cy", "%r_rank", "%r_peer", "%r_lrank", "%r_mask", "%r_smem", "%r_full_bars",
                 "%r_empty_bars", "%r_pfull_bars", "%r_tfull_bars", "%r_tempty_bars", "%r_taddr",
                 "%r_clc_full", "%r_clc_empty", "%r_clc_arm", "%r_clc_buf", "%r_cpar", "%r_ccnt",
-                "%r_tmem_base", "%r_tile_idx", "%r_gstep", "%r_stage", "%r_astage",
+                "%r_tmem_base", "%r_tile_idx", "%r_tstride", "%r_gstep", "%r_stage", "%r_astage",
                 "%r_par", "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt", "%r_di", "%r_mt", "%r_nt",
                 "%r_arow", "%r_dcol", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_koff", "%r_off",
                 "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row", "%r_sbase", "%r_bbase",
@@ -4442,7 +4455,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let turns = plan.tmem_turns.max(1);
     let turn_stride = tile_n;
     let sf_tmem_off = turns * tile_n;
-    let tile_stride = (plan.active_ctas / cta_group).max(1);
+    let cluster_shift = cta_group.trailing_zeros();
     let elem_bytes = match req.dtype {
         MmaDType::Tf32 => 4u32,
         MmaDType::Bf16 | MmaDType::F16 => 2u32,
@@ -4570,6 +4583,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
+    body.push("mov.u32 %r_tstride, %nctaid.x;".into());
+    if cluster_shift > 0 {
+        body.push(format!("shr.u32 %r_tstride, %r_tstride, {cluster_shift};"));
+    }
+    body.push("max.u32 %r_tstride, %r_tstride, 1;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
@@ -4802,7 +4820,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("bra L_TMA_K;".into());
 
         body.push("L_TMA_NEXT:".into());
-        body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+        body.push("add.u32 %r_tile_idx, %r_tile_idx, %r_tstride;".into());
         body.push("bra L_TMA_TILE;".into());
     }
 
@@ -4832,7 +4850,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
             body.push(format!("bra L_{tag}_K;"));
             body.push(format!("L_{tag}_NEXT:"));
-            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+            body.push("add.u32 %r_tile_idx, %r_tile_idx, %r_tstride;".into());
             body.push(format!("bra L_{tag}_TILE;"));
         };
         let emit_copier = |body: &mut Vec<String>, copy: MnCopy<'_>, tag: &str| {
@@ -5017,7 +5035,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("bra L_AUX_K;".into());
 
         body.push("L_AUX_NEXT:".into());
-        body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+        body.push("add.u32 %r_tile_idx, %r_tile_idx, %r_tstride;".into());
         body.push("bra L_AUX_TILE;".into());
     }
 
@@ -5064,6 +5082,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         emit_turn_wait(&mut body);
     }
     body.push("mov.u32 %r_t, %r_sstart;".into());
+    if !(is_block_scaled_tc && !is_const_fp4) {
+        body.push(format!("mov.u32 %r_idesc, {idesc};"));
+    }
     body.push("L_MMA_K:".into());
     body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
     body.push("@%p_kdone bra L_MMA_TILE_END;".into());
@@ -5211,7 +5232,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     }
 
     body.push("L_MMA_NEXT:".into());
-    body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+    body.push("add.u32 %r_tile_idx, %r_tile_idx, %r_tstride;".into());
     body.push("bra L_MMA_TILE;".into());
 
     body.push("L_MMA_DRAIN:".into());
@@ -5611,7 +5632,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         emit_next_turn(&mut body, turns);
     }
     body.push("L_EP_NEXT:".into());
-    body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+    body.push("add.u32 %r_tile_idx, %r_tile_idx, %r_tstride;".into());
     body.push("bra L_EP_TILE;".into());
 
     // ============================================================================================
@@ -5654,7 +5675,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_tiles_per_g", "%r_tiles_per_sg", "%r_total_tiles", "%r_tid", "%r_t16",
                 "%r_warp", "%r_lane", "%r_cx", "%r_rank", "%r_peer", "%r_lrank", "%r_mask",
                 "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_pfull_bars", "%r_tmad_bars",
-                "%r_tfull_bars", "%r_tempty_bars", "%r_taddr", "%r_tmem_base", "%r_tile_idx",
+                "%r_tfull_bars", "%r_tempty_bars", "%r_taddr", "%r_tmem_base", "%r_tile_idx", "%r_tstride",
                 "%r_gstep", "%r_tstep", "%r_stage", "%r_astage", "%r_asbase", "%r_at", "%r_rem",
                 "%r_par", "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt",
                 "%r_di", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",

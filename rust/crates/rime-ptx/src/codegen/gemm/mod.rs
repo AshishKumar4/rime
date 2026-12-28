@@ -722,15 +722,15 @@ mod tests {
             requested_splits: 0,
         };
         let p_dense = derive_gemm_plan(dense_req, b300).unwrap();
-        assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 4);
+        assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 2);
         assert_eq!(p_dense.tile_m, 256);
         assert_eq!(p_dense.tile_n, 256);
         assert_eq!(p_dense.tmem_turns, 2);
         assert_eq!(p_dense.tmem_columns, 512);
         assert!(p_dense.grid_block_n >= 1);
-        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (4x4=16 tiles, 4 clusters <= 18 -> 1 turn, 128 cols).
+        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (4x8=32 tiles <= 74 clusters -> 1 turn, 128 cols).
         let p_dense_med = derive_gemm_plan(GemmPlanRequest { m: 1024, n: 1024, ..dense_req }, b300).unwrap();
-        assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 8);
+        assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 2);
         assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 1, 128));
 
         // Blackwell block-scaled NVFP4 with N=256 falls back cleanly to 1 TMEM turn (512 cols).
@@ -7116,7 +7116,7 @@ mod tests {
             };
             let plan = derive_gemm_plan(req, b300).unwrap();
             assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (256, 256, 64));
-            assert!(plan.uses_cta_group_2 && plan.cluster_ctas == if clc { 2 } else { 8 });
+            assert!(plan.uses_cta_group_2 && plan.cluster_ctas == 2);
             assert_eq!(plan.tmem_turns, 2);
             assert_eq!(plan.tmem_columns, 512);
             assert_eq!(plan.uses_clc, clc);
@@ -11038,7 +11038,7 @@ mod tests {
                 ),
                 ("p_sfa", ParamVal::Buf(2)),
                 ("p_sfb", ParamVal::Buf(3)),
-                ("p_out", ParamVal::Buf(4)),
+                out_bound(&mx_k, 4, mx_m as u32, mx_n as u32, 4),
                 ("p_m", ParamVal::U32(mx_m as u32)),
                 ("p_n", ParamVal::U32(mx_n as u32)),
                 ("p_k", ParamVal::U32(mx_kk as u32)),
@@ -11649,8 +11649,9 @@ mod tests {
         .unwrap();
         assert_ne!(mkern.symbol, m512.kernel_name, "tcgen05 weight_only symbol must key on req.groups");
 
-        // Joint (K, stages) selection on real B300 facts: wide prefill picks 64x128x64 x 3 stages
-        // for 2 CTAs/SM, explicit requested_stages narrows auto K to fit, and explicit tile_k stays pinned.
+        // Joint (K, stages) selection on real B300 facts: 16-row epilogue SMEM lets wide prefill fit
+        // 64x128x128 x 2 stages at 2 CTAs/SM, explicit requested_stages=4 narrows auto K to 64 to
+        // fit, and explicit tile_k=128 stays pinned (rejecting stages=4 on SMEM overflow).
         let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let prefill_req = GemmPlanRequest {
             scale_mode: GemmScaleMode::WeightOnlyNvFp4,
@@ -11662,28 +11663,28 @@ mod tests {
             ..mreq
         };
         let prefill_plan = derive_gemm_plan(prefill_req, b300_facts).unwrap();
-        assert_eq!((prefill_plan.tile_m, prefill_plan.tile_n, prefill_plan.tile_k, prefill_plan.stages), (64, 128, 64, 3));
+        assert_eq!((prefill_plan.tile_m, prefill_plan.tile_n, prefill_plan.tile_k, prefill_plan.stages), (64, 128, 128, 2));
         assert_eq!(prefill_plan.smem_bytes, 108_544);
         assert!(prefill_plan.active_ctas >= b300_facts.multiprocessors * 2);
-        let pinned_s3 = derive_gemm_plan(
+        let pinned_s4 = derive_gemm_plan(
             GemmPlanRequest {
                 requested_tile_m: 128,
                 requested_tile_n: 128,
-                requested_stages: 3,
+                requested_stages: 4,
                 ..prefill_req
             },
             b300_facts,
         )
         .unwrap();
-        assert_eq!((pinned_s3.tile_m, pinned_s3.tile_n, pinned_s3.tile_k, pinned_s3.stages), (128, 128, 64, 3));
-        assert_eq!(pinned_s3.smem_bytes, 165_888);
+        assert_eq!((pinned_s4.tile_m, pinned_s4.tile_n, pinned_s4.tile_k, pinned_s4.stages), (128, 128, 64, 4));
+        assert_eq!(pinned_s4.smem_bytes, 141_312);
         assert_eq!(
             derive_gemm_plan(
                 GemmPlanRequest {
                     requested_tile_m: 128,
                     requested_tile_n: 128,
                     requested_tile_k: 128,
-                    requested_stages: 3,
+                    requested_stages: 4,
                     ..prefill_req
                 },
                 b300_facts,
@@ -11819,8 +11820,8 @@ mod tests {
             hb.output(out_v, Dtype::Bf16).unwrap();
             let hook_prog = hb.finish().unwrap();
 
-            let (pg, pm, pn_half, pk) = (2usize, 20usize, 64usize, 256usize);
-            let poff = [0i32, 9, 18];
+            let (pg, pm, pn_half, pk) = (2usize, 36usize, 64usize, 384usize);
+            let poff = [0i32, 19, 34];
             let pa: Vec<f32> = (0..pm * pk)
                 .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.0625)))
                 .collect();
@@ -11859,12 +11860,14 @@ mod tests {
                 .collect();
             assert_ne!(&ps0[0..4], &ps0[4..8]);
             assert_ne!(&ps0[0..8], &ps0[8..16]);
+            assert_ne!(&ps0[8..16], &ps0[16..24]);
             assert_ne!(&ps1[0..4], &ps1[4..8]);
             assert_ne!(&ps1[0..8], &ps1[8..16]);
+            assert_ne!(&ps1[8..16], &ps1[16..24]);
             let g_fac = [0.75f32, 1.25f32];
             let u_fac = [1.5f32, 0.5f32];
 
-            for req_tk in [128u32, 64u32] {
+            for (req_tm, req_tk) in [(16u32, 128u32), (32u32, 128u32), (16u32, 64u32)] {
                 let preq = GemmPlanRequest {
                     kind: GemmKernelKind::GroupedGmm,
                     dtype: MmaDType::Bf16,
@@ -11878,6 +11881,7 @@ mod tests {
                     groups: pg as u32,
                     persistent: true,
                     uses_pdl: false,
+                    requested_tile_m: req_tm,
                     requested_tile_n: 128,
                     requested_tile_k: req_tk,
                     ..base_stage4_req()
@@ -11897,11 +11901,20 @@ mod tests {
                     scatter: false,
                 };
                 let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
-                assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, req_tk));
+                assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (req_tm, 128, req_tk));
                 let pkern = emit_grouped_gmm_ptx_called(pspec, facts, pcall).unwrap();
-                assert!(pkern.ptx_text.contains("L_W_NO_PREF:"));
-                assert!(pkern.ptx_text.contains("L_EPV_M:"));
-                assert!(pkern.ptx_text.contains("ld.global.u16"));
+                if req_tk == 128 {
+                    assert!(pkern.ptx_text.contains("cp.async.cg.shared.global"));
+                    assert!(pkern.ptx_text.contains("cp.async.ca.shared.global"));
+                    assert!(pkern.ptx_text.contains(if req_tm == 16 { "cp.async.wait_group 2;" } else { "cp.async.wait_group 1;" }));
+                } else {
+                    assert!(pkern.ptx_text.contains("L_W_NO_PREF:"));
+                    assert!(pkern.ptx_text.contains("ld.global.u16"));
+                }
+                assert!(pkern.ptx_text.contains("L_EPV_M_P0:"));
+                if req_tm == 32 {
+                    assert!(pkern.ptx_text.contains("L_EPV_M_P1:"));
+                }
                 let pbufs = run_ptx_grid(
                     &pkern.ptx_text,
                     [pplan.active_ctas, 1],
@@ -12377,7 +12390,11 @@ mod tests {
             );
         }
 
-        // 2. B300 CM02 selects A-multicast clusters on decode (`down_256`, `out_256`, `gate_up_256`, `head_256`).
+        // 2. Clean 128-SM Blackwell (`8×16` GPCs, 100% SM fill at `cl=8`) selects A-multicast clusters
+        //    on decode shapes, while harvested 148-SM B300 keeps full-SM `cl=2` (`148/148` CTAs) with
+        //    wide `tile_n >= 192` instead of wave-quantizing `cl=8` (`120/148` active CTAs).
+        let mut bw128 = b300_full;
+        bw128.multiprocessors = 128;
         for (m, k, n) in [(256u32, 12288u32, 4096u32), (256, 4096, 4096), (256, 4096, 24576), (256, 4096, 151936)] {
             let req = GemmPlanRequest {
                 output_dtype: GemmOutputDType::Bf16,
@@ -12386,7 +12403,21 @@ mod tests {
                 uses_pdl: false,
                 ..base_stage4_req()
             };
-            let (_, plan, _) = crate::codegen::cost::cheapest_gemm_request_for_layout(
+            let (_, plan128, _) = crate::codegen::cost::cheapest_gemm_request_for_layout(
+                req,
+                &bw128,
+                (true, 1),
+                GemmReads::NONE,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            let cg128 = if plan128.uses_cta_group_2 { 2u32 } else { 1u32 };
+            let peers128 = super::plan::blackwell_a_mcast_peers(plan128.family, cg128, plan128.cluster_ctas);
+            assert!(
+                peers128 >= 2,
+                "128-SM Blackwell CM02 must select Blackwell A-multicast on {m}x{k}x{n}: got {plan128:?}"
+            );
+            let (_, plan148, _) = crate::codegen::cost::cheapest_gemm_request_for_layout(
                 req,
                 &b300_full,
                 (true, 1),
@@ -12394,11 +12425,10 @@ mod tests {
                 |_, _| Ok(()),
             )
             .unwrap();
-            let cg = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-            let peers = super::plan::blackwell_a_mcast_peers(plan.family, cg, plan.cluster_ctas);
-            assert!(
-                peers >= 2,
-                "B300 CM02 must select Blackwell A-multicast on {m}x{k}x{n}: got {plan:?}"
+            assert_eq!(
+                (plan148.cluster_ctas, plan148.active_ctas),
+                (2, 148),
+                "148-SM B300 must keep full-SM cl=2 on {m}x{k}x{n}: got {plan148:?}"
             );
         }
     }
