@@ -25,9 +25,11 @@
 //! backward the given states' gradient in `dstate`'s place and the held ones' last.
 //!
 //! `rime.wkv4` reads keys and values in their own dtypes, a decay and bonus
-//! per channel, and a normalized fp32 state [B, 3, C]. It checkpoints this
-//! state every turn beside its frame's key and age ([B, turns, 4, C],
-//! `ChannelWalkSpec::checkpoint_cells`). The reverse returns parameter gradients per row.
+//! per channel, and a normalized fp32 state `[B, 4, C]` (`[num, den, origin, age]`
+//! with `age` an fp32 token count). It returns the same `[B, 4, C]` final carry and
+//! checkpoints it every turn (`[B, turns, 4, C]`, `ChannelWalkSpec::checkpoint_cells`).
+//! The reverse takes `[B, 4, C]` `dfinal` and returns parameter gradients per row and
+//! `[B, 4, C]` `dstate` (zero in cell 3).
 
 #![forbid(unsafe_code)]
 
@@ -376,7 +378,7 @@ mod tests {
         let v = tensor(Dtype::F32, &[rows, length, channels]);
         let param = tensor(Dtype::F32, &[channels]);
         let row = tensor(Dtype::F32, &[rows, channels]);
-        let state = tensor(Dtype::F32, &[rows, 3, channels]);
+        let state = tensor(Dtype::F32, &[rows, u64::from(spec.width()), channels]);
         let entering =
             tensor(Dtype::F32, &[rows, u64::from(layout.turns), u64::from(spec.checkpoint_cells()), channels]);
         let starts = tensor(Dtype::S32, &[rows, length]);
