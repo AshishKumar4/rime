@@ -904,15 +904,15 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.semantics.tmem_column, proof := `Rime.Ptx.Semantics.tmem_column_refines
     domain := "every 32-bit TMEM address: NV.Async.Tcgen05.colOf" },
   { entry := `rime_ptx.codegen.semantics.row_scale, proof := `Rime.Ptx.Semantics.row_scale_refines
-    domain := "every TMEM scale base and row < 128: NV.Async.Tcgen05.sfaByte" },
+    domain := "every TMEM scale base (lane < 128, col < 512) and row < 128: exact (lane, col) coordinates and NV.Async.Tcgen05.sfaByte" },
   { entry := `rime_ptx.codegen.semantics.column_scale, proof := `Rime.Ptx.Semantics.column_scale_refines
-    domain := "every TMEM scale base, row < 128 and column < 512: NV.Async.Tcgen05.sfbByte" },
+    domain := "every TMEM scale base (lane < 128, col < 512), row < 128 and column < 512: exact (lane, col) coordinates and NV.Async.Tcgen05.sfbByte" },
   { entry := `rime_ptx.codegen.semantics.operand_address, proof := `Rime.Ptx.Semantics.operand_address_refines
-    domain := "every standard descriptor (abs_lbo=false), 1/2/4-byte InType, swizzle and orientation: NV.Async.Wgmma.Desc.addrOf" },
+    domain := "every standard descriptor (abs_lbo=false, start/leading/stride < 2^20), 1/2/4-byte InType, swizzle, orientation and coordinates row, k < 1024: NV.Async.Wgmma.Desc.addrOf" },
   { entry := `rime_ptx.codegen.semantics.has_ended, proof := `Rime.Ptx.Semantics.has_ended_refines
     domain := "every phase count and 1-bit parity: NV.PTX.MBarrier.parityDone" },
   { entry := `rime_ptx.codegen.semantics.arrive, proof := `Rime.Ptx.Semantics.arrive_refines
-    domain := "every mbarrier arrival, expect-tx and complete-tx: NV.PTX.MBarrier" },
+    domain := "every observed-phase mbarrier (phases < u32::MAX, |of.bytes| <= 2^20 - 1, of.bytes + bytes in i64) arrive-on (bytes = 0), complete-tx (arrivals = 0, bytes <= 0), standalone expect-tx (arrivals = 0, bytes > 0, never settling) and arrive.expect_tx (arrivals = 1, bytes >= 0, including over-arrival and tx-range precedence): NV.PTX.MBarrier" },
   { entry := `rime_ptx.codegen.semantics.shuffle_source, proof := `Rime.Ptx.Semantics.shuffle_source_refines
     domain := "every shuffle mode, lane < 32 and 32-bit offset/limit: NV.Collective.shflSource" },
   { entry := `rime_ptx.codegen.semantics.flushed, proof := `Rime.Ptx.Floats.flushed_refines

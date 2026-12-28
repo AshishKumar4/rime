@@ -1758,11 +1758,13 @@ theorem tmem_column_refines (at_ : Std.U32) :
   intro r hr
   rw [hr, hi]
 
-/-- `row_scale` gives the lane and column of nvgpu-lean's `NV.Async.Tcgen05.sfaByte`. -/
+/-- `row_scale` gives the exact `(lane, col)` coordinates and `NV.Async.Tcgen05.sfaByte`. -/
 theorem row_scale_refines (first row : Std.U32)
     (hfirst : NV.Async.Tcgen05.laneOf first.val < 128 ∧ NV.Async.Tcgen05.colOf first.val < 512)
     (hrow : row.val < 128) :
     codegen.semantics.row_scale first row ⦃ p =>
+      p.1.val = NV.Async.Tcgen05.laneOf first.val + row.val ∧
+      p.2.val = NV.Async.Tcgen05.colOf first.val + row.val / 32 ∧
       NV.Async.Tcgen05.byteAt p.1.val p.2.val = NV.Async.Tcgen05.sfaByte first.val row.val ⦄ := by
   unfold codegen.semantics.row_scale NV.Async.Tcgen05.sfaByte
   apply WP.spec_bind (tmem_lane_refines first)
@@ -1777,12 +1779,15 @@ theorem row_scale_refines (first row : Std.U32)
   apply WP.spec_bind (UScalar.add_spec (x := c) (y := q) (by rw [hc, hq, h32]; simp only [UScalar.max, UScalarTy.numBits]; omega))
   intro c1 hc1
   rw [WP.spec_ok, hl1, hl, hc1, hc, hq, h32]
+  exact ⟨rfl, rfl, rfl⟩
 
-/-- `column_scale` gives the lane and column of nvgpu-lean's `NV.Async.Tcgen05.sfbByte`. -/
+/-- `column_scale` gives the exact `(lane, col)` coordinates and `NV.Async.Tcgen05.sfbByte`. -/
 theorem column_scale_refines (first row column : Std.U32)
     (hfirst : NV.Async.Tcgen05.laneOf first.val < 128 ∧ NV.Async.Tcgen05.colOf first.val < 512)
     (hrow : row.val < 128) (hcol : column.val < 512) :
     codegen.semantics.column_scale first row column ⦃ p =>
+      p.1.val = NV.Async.Tcgen05.laneOf first.val + 32 * (row.val / 32) + column.val % 32 ∧
+      p.2.val = NV.Async.Tcgen05.colOf first.val + column.val / 32 ∧
       NV.Async.Tcgen05.byteAt p.1.val p.2.val = NV.Async.Tcgen05.sfbByte first.val row.val column.val ⦄ := by
   unfold codegen.semantics.column_scale NV.Async.Tcgen05.sfbByte
   apply WP.spec_bind (tmem_lane_refines first)
@@ -1805,6 +1810,7 @@ theorem column_scale_refines (first row column : Std.U32)
   apply WP.spec_bind (UScalar.add_spec (x := c) (y := qc) (by rw [hc, hqc, h32]; simp only [UScalar.max, UScalarTy.numBits]; omega))
   intro cout hcout
   rw [WP.spec_ok, hlout, hlm, hl, hm, hqr, hcr, hcout, hc, hqc, h32]
+  exact ⟨rfl, rfl, rfl⟩
 
 /-- `rime_ptx`'s extracted `SwizzleMode` as nvgpu-lean's `NV.Async.Swizzle`. -/
 def nvSwizzlePtx : rime_ptx.rime_cute.swizzle.SwizzleMode → NV.Async.Swizzle
@@ -2145,8 +2151,9 @@ private theorem barrier_most_spec :
   intro m hm
   rw [hm.1, hi']; rfl
 
-/-- `arrive` refines nvgpu-lean's `NV.PTX.MBarrier` (`arrive`, `arriveExpectTx`, `completeTx`): arrival overflow,
-transaction-count bounds `±(2²⁰ - 1)`, and phase completion when both `left = 0` and `tx = 0`. -/
+/-- `arrive` refines nvgpu-lean's `NV.PTX.MBarrier` across all four event shapes (`arrive`, `completeTx`,
+standalone `expectTx` which never settles, and `arriveExpectTx` including over-arrival and `txRange` precedence)
+for every observed-phase barrier within representable `phases` and `i64` tx-sum bounds. -/
 theorem arrive_refines (of : codegen.semantics.Barrier) (arrivals : Std.U32) (bytes : Std.I64)
     (hph : of.phases.val < UScalar.max .U32)
     (htx : -(NV.PTX.MBarrier.countMax : Int) ≤ of.bytes.val ∧ of.bytes.val ≤ NV.PTX.MBarrier.countMax)
@@ -2162,67 +2169,107 @@ theorem arrive_refines (of : codegen.semantics.Barrier) (arrivals : Std.U32) (by
         | .Ok b', .ok nb =>
             b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
         | _, _ => False) ∧
-      (arrivals.val = 1 ∧ 0 ≤ bytes.val ∧ arrivals.val ≤ of.left.val →
-        match r, (nvBarrier of).arriveExpectTx bytes.val.toNat with
+      (arrivals.val = 0 ∧ 0 < bytes.val → match r, (nvBarrier of).expectTx bytes.val.toNat with
         | .Err .Bytes, .error .txRange => True
+        | .Ok b', .ok nb =>
+            b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+        | _, _ => False) ∧
+      (arrivals.val = 1 ∧ 0 ≤ bytes.val → match r, (nvBarrier of).arriveExpectTx bytes.val.toNat with
+        | .Err .Bytes, .error .txRange => True
+        | .Err .Arrivals, .error .overArrival => True
         | .Ok b', .ok nb =>
             b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
         | _, _ => False) ⦄ := by
   unfold codegen.semantics.arrive
-  by_cases hov : of.left.val < arrivals.val
-  · rw [ite_is (show arrivals > of.left from (UScalar.lt_equiv _ _).mpr hov), WP.spec_ok]
-    refine ⟨?_, ?_, ?_⟩
-    · intro _; simp [NV.PTX.MBarrier.arrive, nvBarrier, show ¬ arrivals.val ≤ of.left.val by omega]
-    · intro ⟨ha0, _⟩; omega
-    · intro ⟨_, _, hle⟩; omega
-  · have hle : arrivals.val ≤ of.left.val := by omega
-    rw [ite_not (show ¬ arrivals > of.left from fun h => hov ((UScalar.lt_equiv _ _).mp h))]
-    apply WP.spec_bind (UScalar.sub_spec (x := of.left) (y := arrivals) hle)
-    intro left hleft
-    apply WP.spec_bind (IScalar.add_spec (x := of.bytes) (y := bytes) hsum.1 hsum.2)
-    intro bytes1 hbytes1
-    apply WP.spec_bind barrier_most_spec
-    intro m hm
-    simp only [lift, bind_ok]
-    have hm64 : (UScalar.hcast .I64 m).val = (NV.PTX.MBarrier.countMax : Int) := by
-      rw [UScalar.hcast_val_eq, hm, NV.PTX.MBarrier.countMax, Int.bmod_def]
-      simp only [IScalarTy.numBits, Nat.cast_pow, Nat.cast_ofNat]; norm_num
-    by_cases hgt : (NV.PTX.MBarrier.countMax : Int) < bytes1.val
-    · rw [ite_is (show bytes1 > UScalar.hcast .I64 m from (IScalar.lt_equiv _ _).mpr (by rw [hm64]; exact hgt)),
-        WP.spec_ok]
+  apply WP.spec_bind (IScalar.add_spec (x := of.bytes) (y := bytes) hsum.1 hsum.2)
+  intro bytes1 hbytes1
+  apply WP.spec_bind barrier_most_spec
+  intro m hm
+  simp only [lift, bind_ok]
+  have hm64 : (UScalar.hcast .I64 m).val = (NV.PTX.MBarrier.countMax : Int) := by
+    rw [UScalar.hcast_val_eq, hm, NV.PTX.MBarrier.countMax, Int.bmod_def]
+    simp only [IScalarTy.numBits, Nat.cast_pow, Nat.cast_ofNat]; norm_num
+  by_cases hgt : (NV.PTX.MBarrier.countMax : Int) < bytes1.val
+  · rw [ite_is (show bytes1 > UScalar.hcast .I64 m from (IScalar.lt_equiv _ _).mpr (by rw [hm64]; exact hgt)),
+      WP.spec_ok]
+    have hbad : NV.PTX.MBarrier.txOk bytes1.val = false := by
+      rw [NV.PTX.MBarrier.txOk]; simp; omega
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro h0; exfalso; omega
+    · intro ⟨_, hneg⟩; exfalso; omega
+    · intro ⟨_, hpos⟩
+      have heq : (nvBarrier of).tx + (bytes.val.toNat : Int) = bytes1.val := by dsimp [nvBarrier]; omega
+      unfold NV.PTX.MBarrier.expectTx
+      rw [heq, hbad]; simp
+    · intro ⟨_, hpos⟩
+      have heq : (nvBarrier of).tx + (bytes.val.toNat : Int) = bytes1.val := by dsimp [nvBarrier]; omega
+      unfold NV.PTX.MBarrier.arriveExpectTx NV.PTX.MBarrier.expectTx
+      rw [heq, hbad]; simp [Bind.bind, Except.bind]
+  · rw [ite_not (show ¬ bytes1 > UScalar.hcast .I64 m from fun h => hgt (by have := (IScalar.lt_equiv _ _).mp h; rwa [hm64] at this))]
+    apply WP.spec_bind (IScalar.neg_step (UScalar.hcast .I64 m) (by rw [hm64, NV.PTX.MBarrier.countMax]; simp only [IScalar.min, IScalarTy.numBits]; norm_num))
+    intro negm hnegm
+    have hnegm' : negm.val = -(NV.PTX.MBarrier.countMax : Int) := by rw [hnegm, hm64]
+    by_cases hlt : bytes1.val < -(NV.PTX.MBarrier.countMax : Int)
+    · rw [ite_is (show bytes1 < negm from (IScalar.lt_equiv _ _).mpr (by rw [hnegm']; exact hlt)), WP.spec_ok]
       have hbad : NV.PTX.MBarrier.txOk bytes1.val = false := by
         rw [NV.PTX.MBarrier.txOk]; simp; omega
-      refine ⟨?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_⟩
       · intro h0; exfalso; omega
-      · intro ⟨_, hneg⟩; exfalso; omega
-      · intro ⟨_, hpos, _⟩
-        have heq : (nvBarrier of).tx + (bytes.val.toNat : Int) = bytes1.val := by dsimp [nvBarrier]; omega
-        unfold NV.PTX.MBarrier.arriveExpectTx NV.PTX.MBarrier.expectTx
-        rw [heq, hbad]; simp [Bind.bind, Except.bind]
-    · rw [ite_not (show ¬ bytes1 > UScalar.hcast .I64 m from fun h => hgt (by have := (IScalar.lt_equiv _ _).mp h; rwa [hm64] at this))]
-      apply WP.spec_bind (IScalar.neg_step (UScalar.hcast .I64 m) (by rw [hm64, NV.PTX.MBarrier.countMax]; simp only [IScalar.min, IScalarTy.numBits]; norm_num))
-      intro negm hnegm
-      have hnegm' : negm.val = -(NV.PTX.MBarrier.countMax : Int) := by rw [hnegm, hm64]
-      by_cases hlt : bytes1.val < -(NV.PTX.MBarrier.countMax : Int)
-      · rw [ite_is (show bytes1 < negm from (IScalar.lt_equiv _ _).mpr (by rw [hnegm']; exact hlt)), WP.spec_ok]
-        have hbad : NV.PTX.MBarrier.txOk bytes1.val = false := by
-          rw [NV.PTX.MBarrier.txOk]; simp; omega
-        refine ⟨?_, ?_, ?_⟩
-        · intro h0; exfalso; omega
-        · intro ⟨_, hneg⟩
-          have heq : (nvBarrier of).tx - ((-bytes.val).toNat : Int) = bytes1.val := by dsimp [nvBarrier]; omega
-          unfold NV.PTX.MBarrier.completeTx
-          rw [heq, hbad]; simp
-        · intro ⟨_, hpos, _⟩; exfalso; omega
-      · rw [ite_not (show ¬ bytes1 < negm from fun h => hlt (by have := (IScalar.lt_equiv _ _).mp h; rwa [hnegm'] at this))]
-        have hok : NV.PTX.MBarrier.txOk bytes1.val = true := by
-          rw [NV.PTX.MBarrier.txOk_iff]; omega
-        by_cases hdone : left.val = 0 ∧ bytes1.val = 0
-        · rw [ite_is (show left = 0#u32 by scalar_tac), ite_is (show bytes1 = 0#i64 by scalar_tac)]
+      · intro ⟨_, hneg⟩
+        have heq : (nvBarrier of).tx - ((-bytes.val).toNat : Int) = bytes1.val := by dsimp [nvBarrier]; omega
+        unfold NV.PTX.MBarrier.completeTx
+        rw [heq, hbad]; simp
+      · intro ⟨_, hpos⟩; exfalso; omega
+      · intro ⟨_, hpos⟩; exfalso; omega
+    · rw [ite_not (show ¬ bytes1 < negm from fun h => hlt (by have := (IScalar.lt_equiv _ _).mp h; rwa [hnegm'] at this))]
+      by_cases hov : of.left.val < arrivals.val
+      · rw [ite_is (show arrivals > of.left from (UScalar.lt_equiv _ _).mpr hov), WP.spec_ok]
+        refine ⟨?_, ?_, ?_, ?_⟩
+        · intro _; simp [NV.PTX.MBarrier.arrive, nvBarrier, show ¬ arrivals.val ≤ of.left.val by omega]
+        · intro ⟨ha0, _⟩; omega
+        · intro ⟨ha0, _⟩; omega
+        · intro ⟨ha1, hpos⟩
+          have htx_e : NV.PTX.MBarrier.txOk ((nvBarrier of).tx + (bytes.val.toNat : Int)) = true := by
+            rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
+          unfold NV.PTX.MBarrier.arriveExpectTx
+          rw [NV.PTX.MBarrier.expectTx_eq htx_e]
+          dsimp only [Bind.bind, Except.bind]
+          simp [NV.PTX.MBarrier.arrive, nvBarrier, show ¬ (1 : Nat) ≤ of.left.val by omega]
+      · have hle : arrivals.val ≤ of.left.val := by omega
+        rw [ite_not (show ¬ arrivals > of.left from fun h => hov ((UScalar.lt_equiv _ _).mp h))]
+        apply WP.spec_bind (UScalar.sub_spec (x := of.left) (y := arrivals) hle)
+        intro left hleft
+        have hphase_adv : ((do
+            let i4 ← of.phases + 1#u32
+            ok (core.result.Result.Ok { of with phases := i4, left := of.count, bytes := bytes1 })) :
+              Result (core.result.Result codegen.semantics.Barrier codegen.semantics.Overrun)) ⦃ r =>
+            (left.val = 0 ∧ bytes1.val = 0 ∧ ¬ (arrivals.val = 0 ∧ 0 < bytes.val)) →
+            (bytes.val = 0 → match r, (nvBarrier of).arrive arrivals.val with
+              | .Err .Arrivals, .error .overArrival => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ∧
+            (arrivals.val = 0 ∧ bytes.val ≤ 0 → match r, (nvBarrier of).completeTx (-bytes.val).toNat with
+              | .Err .Bytes, .error .txRange => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ∧
+            (arrivals.val = 0 ∧ 0 < bytes.val → match r, (nvBarrier of).expectTx bytes.val.toNat with
+              | .Err .Bytes, .error .txRange => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ∧
+            (arrivals.val = 1 ∧ 0 ≤ bytes.val → match r, (nvBarrier of).arriveExpectTx bytes.val.toNat with
+              | .Err .Bytes, .error .txRange => True
+              | .Err .Arrivals, .error .overArrival => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ⦄ := by
           apply WP.spec_bind (UScalar.add_spec (x := of.phases) (y := 1#u32) (by change of.phases.val + 1 ≤ _; omega))
           intro ph1 hph1
           rw [WP.spec_ok]
-          refine ⟨?_, ?_, ?_⟩
+          rintro ⟨hl0, hb0, hns⟩
+          refine ⟨?_, ?_, ?_, ?_⟩
           · intro h0
             rw [NV.PTX.MBarrier.arrive_eq rfl hle, NV.PTX.MBarrier.settle_of_done (by dsimp [nvBarrier]; omega) (by dsimp [nvBarrier]; omega)]
             exact ⟨by simpa [nvBarrier] using hph1, rfl, rfl, by dsimp [nvBarrier]; omega⟩
@@ -2231,7 +2278,8 @@ theorem arrive_refines (of : codegen.semantics.Barrier) (arrivals : Std.U32) (by
               rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
             rw [NV.PTX.MBarrier.completeTx_eq htx_c, NV.PTX.MBarrier.settle_of_done (by dsimp [nvBarrier]; omega) (by dsimp [nvBarrier]; omega)]
             exact ⟨by simpa [nvBarrier] using hph1, rfl, rfl, by dsimp [nvBarrier]; omega⟩
-          · intro ⟨ha1, hpos, _⟩
+          · intro hexp; exact absurd hexp hns
+          · intro ⟨ha1, hpos⟩
             have htx_e : NV.PTX.MBarrier.txOk ((nvBarrier of).tx + (bytes.val.toNat : Int)) = true := by
               rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
             unfold NV.PTX.MBarrier.arriveExpectTx
@@ -2240,27 +2288,50 @@ theorem arrive_refines (of : codegen.semantics.Barrier) (arrivals : Std.U32) (by
             rw [NV.PTX.MBarrier.arrive_eq rfl (by dsimp [nvBarrier]; omega),
               NV.PTX.MBarrier.settle_of_done (by dsimp [nvBarrier]; omega) (by dsimp [nvBarrier]; omega)]
             exact ⟨by simpa [nvBarrier] using hph1, rfl, rfl, by dsimp [nvBarrier]; omega⟩
-        · have hstep_ok : (if left = 0#u32 then if bytes1 = 0#i64 then
-              (do let i4 ← of.phases + 1#u32; ok (core.result.Result.Ok { of with phases := i4, left := of.count, bytes := bytes1 }))
-              else ok (core.result.Result.Ok { of with left := left, bytes := bytes1 })
-            else ok (core.result.Result.Ok { of with left := left, bytes := bytes1 })) =
-              (ok (core.result.Result.Ok { of with left := left, bytes := bytes1 }) :
-                Result (core.result.Result codegen.semantics.Barrier codegen.semantics.Overrun)) := by
-            by_cases hl0 : left = 0#u32
-            · have hb0 : bytes1 ≠ 0#i64 := by intro hb; apply hdone; exact ⟨by rw [hl0]; rfl, by rw [hb]; rfl⟩
-              simp [hl0, hb0]
-            · simp [hl0]
-          rw [hstep_ok, WP.spec_ok]
-          refine ⟨?_, ?_, ?_⟩
+        have hphase_stay : (ok (core.result.Result.Ok { of with left := left, bytes := bytes1 }) :
+              Result (core.result.Result codegen.semantics.Barrier codegen.semantics.Overrun)) ⦃ r =>
+            (¬ (left.val = 0 ∧ bytes1.val = 0) ∨ (arrivals.val = 0 ∧ 0 < bytes.val)) →
+            (bytes.val = 0 → match r, (nvBarrier of).arrive arrivals.val with
+              | .Err .Arrivals, .error .overArrival => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ∧
+            (arrivals.val = 0 ∧ bytes.val ≤ 0 → match r, (nvBarrier of).completeTx (-bytes.val).toNat with
+              | .Err .Bytes, .error .txRange => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ∧
+            (arrivals.val = 0 ∧ 0 < bytes.val → match r, (nvBarrier of).expectTx bytes.val.toNat with
+              | .Err .Bytes, .error .txRange => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ∧
+            (arrivals.val = 1 ∧ 0 ≤ bytes.val → match r, (nvBarrier of).arriveExpectTx bytes.val.toNat with
+              | .Err .Bytes, .error .txRange => True
+              | .Err .Arrivals, .error .overArrival => True
+              | .Ok b', .ok nb =>
+                  b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+              | _, _ => False) ⦄ := by
+          rw [WP.spec_ok]
+          intro hstay
+          refine ⟨?_, ?_, ?_, ?_⟩
           · intro h0
+            have hnd : ¬ (left.val = 0 ∧ bytes1.val = 0) := by rcases hstay with h | ⟨_, hp⟩; exact h; omega
             rw [NV.PTX.MBarrier.arrive_eq rfl hle, NV.PTX.MBarrier.settle_of_not (by dsimp [nvBarrier]; omega)]
             exact ⟨rfl, by dsimp [nvBarrier]; omega, rfl, by dsimp [nvBarrier]; omega⟩
           · intro ⟨ha0, hneg⟩
+            have hnd : ¬ (left.val = 0 ∧ bytes1.val = 0) := by rcases hstay with h | ⟨_, hp⟩; exact h; omega
             have htx_c : NV.PTX.MBarrier.txOk ((nvBarrier of).tx - ((-bytes.val).toNat : Int)) = true := by
               rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
             rw [NV.PTX.MBarrier.completeTx_eq htx_c, NV.PTX.MBarrier.settle_of_not (by dsimp [nvBarrier]; omega)]
             exact ⟨rfl, by dsimp [nvBarrier]; omega, rfl, by dsimp [nvBarrier]; omega⟩
-          · intro ⟨ha1, hpos, _⟩
+          · intro ⟨ha0, hpos⟩
+            have htx_e : NV.PTX.MBarrier.txOk ((nvBarrier of).tx + (bytes.val.toNat : Int)) = true := by
+              rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
+            rw [NV.PTX.MBarrier.expectTx_eq htx_e]
+            exact ⟨rfl, by dsimp [nvBarrier]; omega, rfl, by dsimp [nvBarrier]; omega⟩
+          · intro ⟨ha1, hpos⟩
+            have hnd : ¬ (left.val = 0 ∧ bytes1.val = 0) := by rcases hstay with h | ⟨ha0, _⟩; exact h; omega
             have htx_e : NV.PTX.MBarrier.txOk ((nvBarrier of).tx + (bytes.val.toNat : Int)) = true := by
               rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
             unfold NV.PTX.MBarrier.arriveExpectTx
@@ -2269,6 +2340,29 @@ theorem arrive_refines (of : codegen.semantics.Barrier) (arrivals : Std.U32) (by
             rw [NV.PTX.MBarrier.arrive_eq rfl (by dsimp [nvBarrier]; omega),
               NV.PTX.MBarrier.settle_of_not (by dsimp [nvBarrier]; omega)]
             exact ⟨rfl, by dsimp [nvBarrier]; omega, rfl, by dsimp [nvBarrier]; omega⟩
+        by_cases hl0 : left = 0#u32
+        · rw [ite_is hl0]
+          have hl0_v : left.val = 0 := by rw [hl0]; rfl
+          by_cases hb0 : bytes1 = 0#i64
+          · rw [ite_is hb0]
+            have hb0_v : bytes1.val = 0 := by rw [hb0]; rfl
+            by_cases ha0 : arrivals = 0#u32
+            · rw [ite_is ha0]
+              have ha0_v : arrivals.val = 0 := by rw [ha0]; rfl
+              by_cases hbp : 0 < bytes.val
+              · rw [ite_is (show bytes > 0#i64 from (IScalar.lt_equiv _ _).mpr (by simpa using hbp))]
+                exact WP.spec_mono hphase_stay (fun _ h => h (Or.inr ⟨ha0_v, hbp⟩))
+              · rw [ite_not (show ¬ bytes > 0#i64 from fun h => hbp (by simpa using (IScalar.lt_equiv _ _).mp h))]
+                exact WP.spec_mono hphase_adv (fun _ h => h ⟨hl0_v, hb0_v, fun ⟨_, hp⟩ => hbp hp⟩)
+            · rw [ite_not ha0]
+              have ha_nz : arrivals.val ≠ 0 := fun h => ha0 (by scalar_tac)
+              exact WP.spec_mono hphase_adv (fun _ h => h ⟨hl0_v, hb0_v, fun ⟨h0, _⟩ => ha_nz h0⟩)
+          · rw [ite_not hb0]
+            have hb_nz : bytes1.val ≠ 0 := fun h => hb0 (by scalar_tac)
+            exact WP.spec_mono hphase_stay (fun _ h => h (Or.inl fun ⟨_, h0⟩ => hb_nz h0))
+        · rw [ite_not hl0]
+          have hl_nz : left.val ≠ 0 := fun h => hl0 (by scalar_tac)
+          exact WP.spec_mono hphase_stay (fun _ h => h (Or.inl fun ⟨h0, _⟩ => hl_nz h0))
 
 /-- Rime's `Shuffle` as nvgpu-lean's `NV.ShflMode`. -/
 def nvShuffle : codegen.semantics.Shuffle → NV.ShflMode

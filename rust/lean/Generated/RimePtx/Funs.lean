@@ -41048,30 +41048,42 @@ def codegen.semantics.arrive
   Result (core.result.Result codegen.semantics.Barrier
     codegen.semantics.Overrun)
   := do
-  if arrivals > of.left
-  then ok (core.result.Result.Err codegen.semantics.Overrun.Arrivals)
+  let next_bytes ← of.bytes + bytes
+  let i ← codegen.semantics.BARRIER_MOST
+  let i1 ← lift (UScalar.hcast .I64 i)
+  if next_bytes > i1
+  then ok (core.result.Result.Err codegen.semantics.Overrun.Bytes)
   else
-    let left ← of.left - arrivals
-    let bytes1 ← of.bytes + bytes
-    let i ← codegen.semantics.BARRIER_MOST
-    let i1 ← lift (UScalar.hcast .I64 i)
-    if bytes1 > i1
+    let i2 ← lift (UScalar.hcast .I64 i)
+    let i3 ← -. i2
+    if next_bytes < i3
     then ok (core.result.Result.Err codegen.semantics.Overrun.Bytes)
     else
-      let i2 ← lift (UScalar.hcast .I64 i)
-      let i3 ← -. i2
-      if bytes1 < i3
-      then ok (core.result.Result.Err codegen.semantics.Overrun.Bytes)
+      if arrivals > of.left
+      then ok (core.result.Result.Err codegen.semantics.Overrun.Arrivals)
       else
+        let left ← of.left - arrivals
         if left = 0#u32
         then
-          if bytes1 = 0#i64
+          if next_bytes = 0#i64
           then
-            let i4 ← of.phases + 1#u32
-            ok (core.result.Result.Ok
-              { of with phases := i4, left := of.count, bytes := bytes1 })
-          else ok (core.result.Result.Ok { of with left, bytes := bytes1 })
-        else ok (core.result.Result.Ok { of with left, bytes := bytes1 })
+            if arrivals = 0#u32
+            then
+              if bytes > 0#i64
+              then
+                ok (core.result.Result.Ok
+                  { of with left, bytes := next_bytes })
+              else
+                let i4 ← of.phases + 1#u32
+                ok (core.result.Result.Ok
+                  { of with phases := i4, left := of.count, bytes := next_bytes
+                  })
+            else
+              let i4 ← of.phases + 1#u32
+              ok (core.result.Result.Ok
+                { of with phases := i4, left := of.count, bytes := next_bytes })
+          else ok (core.result.Result.Ok { of with left, bytes := next_bytes })
+        else ok (core.result.Result.Ok { of with left, bytes := next_bytes })
 
 /-- [rime_ptx::codegen::semantics::has_ended]:
     Source: 'crates/rime-ptx/src/codegen/semantics.rs'
