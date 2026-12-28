@@ -1974,7 +1974,7 @@ mod tests {
                     g1,
                     k1.threads_per_block,
                     k1.smem_bytes,
-                    &params,
+                    &crate::codegen::machine::launch::bind_head_tma_params(&k1, &params),
                     buffers,
                 );
                 if forked {
@@ -2015,27 +2015,28 @@ mod tests {
                     },
                 })
                 .unwrap();
+                let k2_params = tabled(vec![
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v_new", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_h_chunks", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dv_new", ParamVal::Buf(6)),
+                    ("p_g", ParamVal::Buf(7)),
+                    ("p_dq", ParamVal::Buf(8)),
+                    ("p_dk", ParamVal::Buf(9)),
+                    ("p_dw", ParamVal::Buf(10)),
+                    ("p_dg", ParamVal::Buf(11)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(t_sz as u32)),
+                ], 12);
                 let r2 = run_ptx_grid(
                     &k2.ptx_text,
                     [nc as u32, hv_n as u32],
                     k2.threads_per_block,
                     k2.smem_bytes,
-                    &tabled(vec![
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_v_new", ParamVal::Buf(2)),
-                        ("p_do", ParamVal::Buf(3)),
-                        ("p_h_chunks", ParamVal::Buf(4)),
-                        ("p_dh_chunks", ParamVal::Buf(5)),
-                        ("p_dv_new", ParamVal::Buf(6)),
-                        ("p_g", ParamVal::Buf(7)),
-                        ("p_dq", ParamVal::Buf(8)),
-                        ("p_dk", ParamVal::Buf(9)),
-                        ("p_dw", ParamVal::Buf(10)),
-                        ("p_dg", ParamVal::Buf(11)),
-                        ("p_batch", ParamVal::U32(1)),
-                        ("p_seq", ParamVal::U32(t_sz as u32)),
-                    ], 12),
+                    &crate::codegen::machine::launch::bind_head_tma_params(&k2, &k2_params),
                     vec![
                         bf16_bytes(&cq),
                         bf16_bytes(&ck),
@@ -2219,25 +2220,26 @@ mod tests {
             .unwrap();
             // A tcgen05 part's chunked launches take warp tensor cores (`chunk_facts`), no tensor memory.
             assert_eq!(kw.tmem_columns, 0);
+            let kw_params = [
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v_new", ParamVal::Buf(2)),
+                ("p_do", ParamVal::Buf(3)),
+                ("p_h_chunks", ParamVal::Buf(4)),
+                ("p_dh_chunks", ParamVal::Buf(5)),
+                ("p_g", ParamVal::Buf(6)),
+                ("p_dq", ParamVal::Buf(7)),
+                ("p_dk", ParamVal::Buf(8)),
+                ("p_dg", ParamVal::Buf(9)),
+                ("p_batch", ParamVal::U32(1)),
+                ("p_seq", ParamVal::U32(t_w as u32)),
+            ];
             let rw = run_ptx_grid(
                 &kw.ptx_text,
                 [nc_w as u32, 1],
                 kw.threads_per_block,
                 kw.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v_new", ParamVal::Buf(2)),
-                    ("p_do", ParamVal::Buf(3)),
-                    ("p_h_chunks", ParamVal::Buf(4)),
-                    ("p_dh_chunks", ParamVal::Buf(5)),
-                    ("p_g", ParamVal::Buf(6)),
-                    ("p_dq", ParamVal::Buf(7)),
-                    ("p_dk", ParamVal::Buf(8)),
-                    ("p_dg", ParamVal::Buf(9)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq", ParamVal::U32(t_w as u32)),
-                ],
+                &crate::codegen::machine::launch::bind_head_tma_params(&kw, &kw_params),
                 vec![
                     bf16_bytes(&q_w),
                     bf16_bytes(&k_w),
@@ -2326,24 +2328,25 @@ mod tests {
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
+                let first_params = [
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_do", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_dh_final", ParamVal::Buf(5)),
+                    ("p_dh_chunks", ParamVal::Buf(6)),
+                    ("p_dh0", ParamVal::Buf(7)),
+                    ("p_dv_new", ParamVal::Buf(8)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(n as u32)),
+                ];
                 let carried = run_ptx_grid(
                     &first.ptx_text,
                     [1, 1],
                     first.threads_per_block,
                     first.smem_bytes,
-                    &[
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_do", ParamVal::Buf(2)),
-                        ("p_w", ParamVal::Buf(3)),
-                        ("p_g", ParamVal::Buf(4)),
-                        ("p_dh_final", ParamVal::Buf(5)),
-                        ("p_dh_chunks", ParamVal::Buf(6)),
-                        ("p_dh0", ParamVal::Buf(7)),
-                        ("p_dv_new", ParamVal::Buf(8)),
-                        ("p_batch", ParamVal::U32(1)),
-                        ("p_seq", ParamVal::U32(n as u32)),
-                    ],
+                    &crate::codegen::machine::launch::bind_head_tma_params(&first, &first_params),
                     vec![
                         bf16_bytes(&q),
                         bf16_bytes(&k),
@@ -2357,27 +2360,28 @@ mod tests {
                     ],
                 );
                 let second = emit_recurrence_chunk_bwd_wy_key_ptx(spec(RecurrenceKernelKind::ChunkBwdWyKey)).unwrap();
+                let second_params = [
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v_new", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_h_chunks", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dv_new", ParamVal::Buf(6)),
+                    ("p_g", ParamVal::Buf(7)),
+                    ("p_dq", ParamVal::Buf(8)),
+                    ("p_dk", ParamVal::Buf(9)),
+                    ("p_dw", ParamVal::Buf(10)),
+                    ("p_dg", ParamVal::Buf(11)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(n as u32)),
+                ];
                 let pulled = run_ptx_grid(
                     &second.ptx_text,
                     [chunks as u32, 1],
                     second.threads_per_block,
                     second.smem_bytes,
-                    &[
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_v_new", ParamVal::Buf(2)),
-                        ("p_do", ParamVal::Buf(3)),
-                        ("p_h_chunks", ParamVal::Buf(4)),
-                        ("p_dh_chunks", ParamVal::Buf(5)),
-                        ("p_dv_new", ParamVal::Buf(6)),
-                        ("p_g", ParamVal::Buf(7)),
-                        ("p_dq", ParamVal::Buf(8)),
-                        ("p_dk", ParamVal::Buf(9)),
-                        ("p_dw", ParamVal::Buf(10)),
-                        ("p_dg", ParamVal::Buf(11)),
-                        ("p_batch", ParamVal::U32(1)),
-                        ("p_seq", ParamVal::U32(n as u32)),
-                    ],
+                    &crate::codegen::machine::launch::bind_head_tma_params(&second, &second_params),
                     vec![
                         bf16_bytes(&q),
                         bf16_bytes(&k),
@@ -2742,10 +2746,20 @@ mod tests {
                 0
             };
             assert_eq!(emitted.smem_bytes, layout.total_bytes + hopper_pad, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
+            let has_cp_async_16 = crate::codegen::machine::launch::parse_ptx_kernel_body(&emitted.ptx_text)
+                .expect("parsed emitted PTX")
+                .stmts
+                .iter()
+                .any(|stmt| matches!(
+                    stmt,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::CpAsync { bytes: 16, .. },
+                        ..
+                    }
+                ));
             // Striped, its state over its scores (the scores' tile after the state's), its inputs' own tiles,
             // and its copies ahead.
-            (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off,
-             emitted.ptx_text.contains("cp.async.cg"))
+            (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off, has_cp_async_16)
         };
         let head = DecayKind::PerHead;
         // A B300's single value block of its keys whole lays its state over its scores and copies nothing ahead.

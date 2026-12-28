@@ -3230,5 +3230,106 @@ mod tests {
         assert!(own_symbol.starts_with("rime_rec_cfwd_o_bf16_"), "{own_symbol}");
         assert_ne!(own_symbol, readout_syms[0]);
         assert!(!matches!(plan_region(&owned("after")), Ok(PlanOutcome::Accepted(_))), "after the update");
+
+        // Hopper (`sm_90a`): all six dense chunk launches emit rank-4 TMA descriptors with
+        // `BFloat16` on data operands and exact `Float32` (never `TFloat32`) on `PerKeyDim` `G`.
+        let h100 = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            clock_mhz: 1980,
+            smem_per_block_optin: 232_448,
+            l2_bytes: 52_428_800,
+            ..DeviceTarget::B300
+        };
+        let bf16_tma = rime_ptx::codegen::tma::TmaDataType::BFloat16 as u8;
+        let f32_tma = rime_ptx::codegen::tma::TmaDataType::Float32 as u8;
+        for (decay, g_shape, g_expect) in [
+            ("per_head", &[b, t, hv][..], None),
+            ("per_key_dim", &[b, t, hv, d][..], Some(f32_tma)),
+        ] {
+            let g_desc = || tensor(Dtype::F32, g_shape);
+            let h100_req = |name: &str, operands: Vec<TensorDesc>, results: Vec<TensorDesc>, delta: bool, states: bool| {
+                RegionPlanRequest {
+                    composite_name: name.into(),
+                    composite_version: 1,
+                    target: h100,
+                    operands,
+                    results,
+                    attrs: [
+                        Some(("decay".into(), AttrValue::Str(decay.into()))),
+                        delta.then(|| ("delta_rule".into(), AttrValue::Bool(true))),
+                        states.then(|| ("has_state_in".into(), AttrValue::Bool(true))),
+                        states.then(|| ("has_state_out".into(), AttrValue::Bool(true))),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                    has_inplace_accumulator: false,
+                }
+            };
+            let h100_cases: [(&str, RegionPlanRequest, Vec<(u32, u8)>); 6] = [
+                (
+                    "cfwd_wu",
+                    h100_req(COMPOSITE_RECURRENCE_CHUNK_WU, vec![keys(), tokens(d), gates(), g_desc()],
+                             vec![tokens(d), tokens(d), tokens(64)], false, false),
+                    [Some((0, bf16_tma)), Some((1, bf16_tma)), g_expect.map(|dt| (3, dt))]
+                        .into_iter().flatten().collect(),
+                ),
+                (
+                    "cfwd_h",
+                    h100_req(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), g_desc(), state()],
+                             vec![chunks(), tokens(d), state()], true, true),
+                    [Some((0, bf16_tma)), Some((1, bf16_tma)), Some((2, bf16_tma)), g_expect.map(|dt| (3, dt))]
+                        .into_iter().flatten().collect(),
+                ),
+                (
+                    "cfwd_o",
+                    h100_req(COMPOSITE_RECURRENCE_CHUNK_O, vec![keys(), keys(), tokens(d), chunks(), g_desc()],
+                             vec![tokens(d)], false, false),
+                    [Some((0, bf16_tma)), Some((1, bf16_tma)), Some((2, bf16_tma)), g_expect.map(|dt| (4, dt))]
+                        .into_iter().flatten().collect(),
+                ),
+                (
+                    "cwu_bwd",
+                    h100_req(COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
+                             vec![keys(), tokens(d), gates(), g_desc(), tokens(64), tokens(d), tokens(d)],
+                             vec![tokens(d), tokens(d), gates(), g_desc()], false, false),
+                    [Some((0, bf16_tma)), Some((1, bf16_tma)), g_expect.map(|dt| (3, dt)), Some((4, bf16_tma)), Some((5, bf16_tma)), Some((6, bf16_tma))]
+                        .into_iter().flatten().collect(),
+                ),
+                (
+                    "cbwd_dqdh",
+                    h100_req(COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+                             vec![keys(), keys(), tokens(d), tokens(d), g_desc()],
+                             vec![chunks(), state(), tokens(d)], true, false),
+                    [Some((0, bf16_tma)), Some((1, bf16_tma)), Some((2, bf16_tma)), Some((3, bf16_tma)), g_expect.map(|dt| (4, dt))]
+                        .into_iter().flatten().collect(),
+                ),
+                (
+                    "cbwd_wykey",
+                    h100_req(COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+                             vec![keys(), keys(), tokens(d), tokens(d), chunks(), chunks(), tokens(d), g_desc()],
+                             vec![tokens(d), tokens(d), tokens(d), g_desc()], true, false),
+                    Vec::new(),
+                ),
+            ];
+            for (tag, req, expected_tma) in h100_cases {
+                let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                    panic!("Hopper {decay} {tag} must be accepted");
+                };
+                let compiled = compile_planned(&req, &plan);
+                let actual: Vec<(u32, u8)> = compiled
+                    .tma_descriptors
+                    .iter()
+                    .map(|d| {
+                        assert!(!d.is_result, "Hopper {decay} {tag} unexpected result TMA");
+                        assert_eq!(d.rank, 4, "Hopper {decay} {tag} arg {} must be 4D TMA", d.buffer_index);
+                        (d.buffer_index, d.data_type)
+                    })
+                    .collect();
+                assert_eq!(actual, expected_tma, "Hopper {decay} {tag} TMA descriptors mismatch");
+            }
+        }
     }
 }

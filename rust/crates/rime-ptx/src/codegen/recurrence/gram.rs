@@ -68,7 +68,7 @@ fn reduce(body: &mut Vec<String>) {
 /// Each tile reads contiguous groups of eight keys. The four rows never cross a core matrix,
 /// so one address per side suffices for all four loads.
 fn load_side(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, pitch: u32,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tma_g: bool, pitch: u32,
     (tile, origin, values, logs): (&str, &str, &str, &str), exponent: ChunkReadout,
 ) {
     let req = spec.req;
@@ -96,7 +96,7 @@ fn load_side(
     }
     for i in 0..SIDE {
         body.push(format!("add.u32 %r_lr, {origin}, {i};"));
-        emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim)),
+        emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim, tma_g)),
                             &[&format!("{logs}{i}")], "%r_saddr");
     }
 }
@@ -131,7 +131,7 @@ pub(super) fn pack_instruction(dtype: MmaDType) -> &'static str {
 /// its first query. Both exponents in `exp2(g_i - g_j) = exp2(g_i - anchor) exp2(anchor - g_j)` are
 /// nonpositive within a document. Only the document crossing that boundary contributes.
 fn off_diagonal(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, pitch: u32, core: bool, threads: u32,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, pitch: u32, core: bool, tma_g: bool, threads: u32,
     product: Product, (rows, readout, exponent): (&str, ChunkReadout, ChunkReadout),
 ) {
     let req = spec.req;
@@ -177,7 +177,7 @@ fn off_diagonal(
         body.push("L_OUTER_DIM:".into());
     }
     let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
-        emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim)),
+        emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim, tma_g)),
                             &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
     };
     let load_and_scale = |body: &mut Vec<String>, tile: &str, key: bool, doc_pred: &str, slot: u32| {
@@ -252,7 +252,7 @@ fn off_diagonal(
 }
 
 pub(super) fn emit(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, dk_pad: u32, core: bool, threads: u32, product: Product,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, dk_pad: u32, core: bool, tma_g: bool, threads: u32, product: Product,
 ) {
     let req = spec.req;
     let (rows, mask_kind, exponent) = match product {
@@ -261,7 +261,7 @@ pub(super) fn emit(
             if spec.reads { "%r_r_addr" } else { "%r_k_addr" }, ChunkReadout::Before, ChunkReadout::After,
         ),
     };
-    off_diagonal(body, spec, dk_pad * 2, core, threads, product, (rows, mask_kind, exponent));
+    off_diagonal(body, spec, dk_pad * 2, core, tma_g, threads, product, (rows, mask_kind, exponent));
     // Four 8 by 8 quadrants for each 16 by 16 block on the diagonal.
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     body.push("shr.u32 %r_tile, %r_tid, 5;".into());
@@ -296,8 +296,8 @@ pub(super) fn emit(
     body.push("mov.u32 %r_d, %r_part;".into());
     body.push("L_GRAM_DIM:".into());
     body.push("shl.b32 %r_dcb, %r_d, 1;".into());
-    load_side(body, spec, core, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent);
-    load_side(body, spec, core, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After);
+    load_side(body, spec, core, tma_g, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent);
+    load_side(body, spec, core, tma_g, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After);
     for i in 0..SIDE {
         for j in 0..SIDE {
             let p = i * SIDE + j;
@@ -409,8 +409,8 @@ pub(super) fn load_quad(body: &mut Vec<String>, values: Quad, dtype: MmaDType) {
     }
 }
 
-fn exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad, readout: ChunkReadout) {
-    emit_query_exponent(body, readout, row, Some(("%r_d", width)), &dest, "%r_saddr");
+fn exponents(body: &mut Vec<String>, row: &str, width: u32, tma_g: bool, dest: Quad, readout: ChunkReadout) {
+    emit_query_exponent(body, readout, row, Some(("%r_d", width, tma_g)), &dest, "%r_saddr");
 }
 
 /// A warp owns 16 tokens by eight keys. For the reads' gradient it
@@ -421,6 +421,7 @@ struct GradientTile<'a> {
     gradient: Gradient,
     spec: ChunkRecurrenceBwdSpec,
     core: bool,
+    tma_g: bool,
     width: u32,
     pitch: u32,
     before: bool,
@@ -489,8 +490,9 @@ impl GradientTile<'_> {
         }
         body.push(format!("@%p_in bra L_{tag}_ZERO;"));
         body.push("add.u32 %r_dc, %r_tile_x, %r_quad_y;".into());
+        let tma_g = self.tma_g;
         let log = |body: &mut Vec<String>, row, dst| {
-            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width)), &[dst], "%r_saddr");
+            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width, tma_g)), &[dst], "%r_saddr");
         };
         log(body, "%r_anchor", "%f_rg0");
         if docs && !column {
@@ -617,7 +619,7 @@ impl GradientTile<'_> {
                 body.push("setp.le.u32 %p_doc, %r_dfirst, %r_anchor;".into());
             }
         }
-        exponents(body, "%r_anchor", self.width, OTHER, ChunkReadout::After);
+        exponents(body, "%r_anchor", self.width, tma_g, OTHER, ChunkReadout::After);
         let (hi, lo) = if column { (OTHER, G) } else { (if self.before { GQ } else { G }, OTHER) };
         for ((sum, a), b) in sums.into_iter().zip(hi).zip(lo) {
             body.push(format!("sub.f32 %f_dg, {a}, {b};"));
@@ -641,7 +643,7 @@ impl GradientTile<'_> {
 /// side sums earlier writes, and the keys' side sums later reads. For the solve the
 /// diagonal is empty but both operands use their own token's exponent.
 pub(super) fn pull(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, threads: u32, gradient: Gradient,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tma_g: bool, threads: u32, gradient: Gradient,
 ) {
     let req = spec.req;
     let (tag, stripe, width, pitch, offset, left, right, readout) = match gradient {
@@ -660,7 +662,7 @@ pub(super) fn pull(
         emit_tile_addr(body, core, base, row, "%r_lcb", CHUNK, pitch * 2);
         load_quad(body, dest, req.dtype);
     };
-    let block = GradientTile { tag: &tag, gradient, spec, core, width, pitch, before, readout };
+    let block = GradientTile { tag: &tag, gradient, spec, core, tma_g, width, pitch, before, readout };
     body.push("shr.u32 %r_tile, %r_tid, 5;".into());
     body.push("and.b32 %r_bit, %r_tid, 1;".into());
     body.push("and.b32 %r_part, %r_tid, 3;".into());
@@ -677,9 +679,9 @@ pub(super) fn pull(
         body.push(format!("@%p_in bra L_{tag}_NEXT;"));
     }
     block.coordinates(body);
-    exponents(body, "%r_lr", width, G, ChunkReadout::After);
+    exponents(body, "%r_lr", width, tma_g, G, ChunkReadout::After);
     if before {
-        exponents(body, "%r_lr", width, GQ, ChunkReadout::Before);
+        exponents(body, "%r_lr", width, tma_g, GQ, ChunkReadout::Before);
     }
     block.product(body, false, right);
     block.product(body, true, left);
@@ -720,7 +722,7 @@ pub(super) fn pull(
         body.push("mov.u32 %r_dc, %r_j;".into());
         body.push("@!%p_pair0 sub.u32 %r_dc, %r_j, 1;".into());
     }
-    exponents(body, if before { "%r_dc" } else { "%r_j" }, width, OTHER, ChunkReadout::After);
+    exponents(body, if before { "%r_dc" } else { "%r_j" }, width, tma_g, OTHER, ChunkReadout::After);
     let source = if left == right {
         left
     } else {
