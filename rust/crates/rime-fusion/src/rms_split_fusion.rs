@@ -19,12 +19,13 @@ use rime_ptx::codegen::cost::{
     gemm_product_seconds, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
-use rime_ptx::codegen::gemm::hooked::{Hooks, Packing, Read, Stored};
+use rime_ptx::codegen::gemm::hooked::{
+    Hooks, Packing, Read, Stored, infer_output_dtype as infer_gemm_output_dtype, multiplied_as,
+};
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
 };
 use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Program as HookProgram, Unary};
-use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
     BlockQuantizeOptions, BlockQuantizeSpec, CollapsedHookOut, GateActivation, GateForm,
@@ -45,7 +46,7 @@ use crate::ir::{
 use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
     match_plain_gemm_composite, parse_b_layout_str, plan_gemm_launch,
-    try_fuse_matmul_with_synthetic_a, wire_to_gemm_out_dtype,
+    try_fuse_matmul_with_synthetic_a,
 };
 
 struct SplittableRowNorm {
@@ -1164,17 +1165,6 @@ fn price_norm_swiglu_fusion(
     Some((fusion.replacement, delta_s))
 }
 
-fn hook_output_mma_dtype(program: &HookProgram) -> Option<MmaDType> {
-    match program.outputs().first()?.dtype {
-        HookDtype::Bf16 => Some(MmaDType::Bf16),
-        HookDtype::F16 => Some(MmaDType::F16),
-        HookDtype::F32 => Some(MmaDType::Tf32),
-        HookDtype::F8E4M3 => Some(MmaDType::F8E4M3),
-        HookDtype::F8E5M2 => Some(MmaDType::F8E5M2),
-        _ => None,
-    }
-}
-
 fn match_existing_product(
     graph: &Graph,
     node_id: NodeId,
@@ -1381,7 +1371,7 @@ fn match_existing_product(
             (None, Some(_)) => return None,
             (None, None) => None,
             (Some(prog), packing) => {
-                if hook_output_mma_dtype(&prog)? != consumed_mma {
+                if multiplied_as(&prog)? != consumed_mma {
                     return None;
                 }
                 let b_dt = graph.value_shape(node.operands[1]).dtype;
@@ -1397,7 +1387,7 @@ fn match_existing_product(
         match prologue_a {
             None => None,
             Some(prog) => {
-                if hook_output_mma_dtype(&prog)? != consumed_mma {
+                if multiplied_as(&prog)? != consumed_mma {
                     return None;
                 }
                 let a_dt = graph.value_shape(node.operands[0]).dtype;
@@ -1483,15 +1473,10 @@ fn match_existing_product(
     let own_len = node.results.len().checked_sub(further).filter(|&len| len > 0)?;
     let output_dtype = match explicit_output_dtype {
         Some(dt) => dt,
-        None if own_len == 1 => wire_to_gemm_out_dtype(graph.value_shape(node.results[0]).dtype)?,
-        None if own_len == 2 => {
-            match (graph.value_shape(node.results[0]).dtype, graph.value_shape(node.results[1]).dtype) {
-                (Dtype::F8E4M3Fn, Dtype::F8E8M0Fnu) => GemmOutputDType::MxFp8,
-                (Dtype::U8, Dtype::F8E4M3Fn) => GemmOutputDType::NvFp4,
-                _ => return None,
-            }
+        None => {
+            let r0 = graph.value_shape(node.results[0]);
+            infer_gemm_output_dtype(r0.dtype.to_buffer_dtype()?, &r0.dims, own_len, n, epilogue)?
         }
-        None => return None,
     };
     if tiled_scales && !output_dtype.is_block_quant() {
         return None;

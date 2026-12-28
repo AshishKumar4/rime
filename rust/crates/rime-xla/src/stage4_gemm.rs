@@ -18,8 +18,11 @@ use rime_ptx::codegen::gemm::{
     plan_linear_ce_fwd_with_facts, plan_linear_ce_merge_with_facts, plan_splitk_gemv_hooked,
     plan_splitk_gemv_merge_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair, validate_gemm_round_pre_act,
 };
+use rime_ptx::codegen::gemm::hooked::{
+    infer_output_dtype as infer_gemm_output_dtype, multiplied_as,
+};
 use rime_ptx::codegen::gemm::{Hooks, Packing, Plane, Read, Stored};
-use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
+use rime_ptx::codegen::hooks::Program;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -31,8 +34,8 @@ use crate::stage4_bridge::{
     AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, WireCodec, check_compile_target,
     check_plan_target, device_facts, emission_failure, emit_reason, finalize_stage4_compile,
     finalize_stage4_compile_launches, finalize_stage4_plan_abi, finalize_stage4_plan_launches,
-    pack_flags_u8, positive_u32_dim, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype, wire_enum,
-    write_wire,
+    pack_flags_u8, positive_u32_dim, wire_dtype_to_buffer_dtype, wire_dtype_to_io_dtype,
+    wire_dtype_to_mma_dtype, wire_enum, write_wire,
 };
 use crate::wire::{
     CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest, ScratchBufferSpec, ScratchZeroRegion,
@@ -102,32 +105,8 @@ fn infer_output_dtype(
     epilogue: GemmEpilogue,
 ) -> Option<GemmOutputDType> {
     let first = results.first()?;
-    match (first.dtype, results.len()) {
-        (Dtype::F32, 1) => Some(GemmOutputDType::F32),
-        (Dtype::Bf16, 1) => Some(GemmOutputDType::Bf16),
-        (Dtype::F16, 1) => Some(GemmOutputDType::F16),
-        (Dtype::F8E4M3Fn, 1) => Some(GemmOutputDType::F8E4M3),
-        (Dtype::F8E4M3Fn, 2) => Some(GemmOutputDType::MxFp8),
-        (Dtype::U8, 2) if first.dims.len() == 2 => {
-            let post_n = if epilogue.is_gated_packed() {
-                if !logical_n.is_multiple_of(2) {
-                    return None;
-                }
-                u64::from(logical_n / 2)
-            } else {
-                u64::from(logical_n)
-            };
-            let code_cols = first.dims[1];
-            if code_cols == post_n {
-                Some(GemmOutputDType::MxFp8)
-            } else if code_cols.checked_mul(2) == Some(post_n) {
-                Some(GemmOutputDType::NvFp4)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    let primary = wire_dtype_to_buffer_dtype(first.dtype).ok()?;
+    infer_gemm_output_dtype(primary, &first.dims, results.len(), logical_n, epilogue)
 }
 
 fn io_dtype_to_output_dtype(dt: ReductionIoDType) -> GemmOutputDType {
@@ -300,18 +279,6 @@ impl PlanHooks {
 
     pub fn is_empty(&self) -> bool {
         self.epilogue.is_none() && self.a.is_none() && self.b.is_none()
-    }
-}
-
-/// The product type a program's one output is, which an operand read through it is multiplied as.
-fn multiplied_as(program: &Program) -> Option<MmaDType> {
-    match program.outputs().first().map(|output| output.dtype) {
-        Some(HookDtype::Bf16) => Some(MmaDType::Bf16),
-        Some(HookDtype::F16) => Some(MmaDType::F16),
-        Some(HookDtype::F32) => Some(MmaDType::Tf32),
-        Some(HookDtype::F8E4M3) => Some(MmaDType::F8E4M3),
-        Some(HookDtype::F8E5M2) => Some(MmaDType::F8E5M2),
-        Some(HookDtype::F8E8M0 | HookDtype::Pred | HookDtype::U8 | HookDtype::U32) | None => None,
     }
 }
 

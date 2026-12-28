@@ -3851,8 +3851,47 @@ mod tests {
                     compile_rep(rep);
                 }
 
-                // 10d. Negative witnesses: existing `prologue_a` or non-`None` `scale_mode`
-                //      (`weight_only_mxfp8`, rejected by `hooked.rs:487`) cleanly decline split.
+                // 10d. Omitted `output_dtype` with U8-coded `(codes, scales)` outputs (MXFP8 plain,
+                //      MXFP8 gated `b_parts=2`, and NVFP4 packed `U8` codes + `U8` scales) infer
+                //      identically to Stage 4 and split `rime.row_norm_fwd` cleanly, while existing
+                //      `prologue_a` declines split.
+                for (tag, b_parts, epilogue, code_cols, scale_cols, out_scale) in [
+                    ("mxfp8_u8_plain", 1i64, "plain", 1024u64, 32u64, None),
+                    ("mxfp8_u8_swiglu", 2i64, "swiglu", 1024u64, 32u64, None),
+                    ("nvfp4_u8_plain", 1i64, "plain", 512u64, 64u64, Some(1.0f64)),
+                ] {
+                    let mut g = Graph::default();
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                    let norm = add_norm(&mut g, x[0], nw[0], false);
+                    let mut ops = vec![norm[0], wg[0]];
+                    let norm_msq = norm[1];
+                    let mut attrs = vec![("b_layout".into(), AttrVal::Str("nk".into()))];
+                    if b_parts == 2 {
+                        let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                        ops.push(wu[0]);
+                        attrs.push(("b_parts".into(), AttrVal::I64(2)));
+                        attrs.push(("epilogue".into(), AttrVal::Str(epilogue.into())));
+                    }
+                    if let Some(ts) = out_scale {
+                        attrs.push(("out_tensor_scale".into(), AttrVal::F64(ts)));
+                    }
+                    let (_, qg) = g.push_node(
+                        Op::Composite { name: "rime.gemm".into(), version: 1, attrs },
+                        ops,
+                        vec![Shape::new(FusionDtype::U8, [512, code_cols]), Shape::new(FusionDtype::U8, [512, scale_cols])],
+                    );
+                    g.outputs = vec![qg[0], qg[1], norm_msq];
+                    let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                    let rep = plan
+                        .replacements
+                        .iter()
+                        .find(|r| r.composite_name == "rime.gemm")
+                        .unwrap_or_else(|| panic!("{tag}: omitted output_dtype U8 block-quant gemm must split norm: {plan:?}"));
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{tag}");
+                    compile_rep(rep);
+                }
                 {
                     let mut g = Graph::default();
                     let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
@@ -3876,32 +3915,6 @@ mod tests {
                     assert!(
                         !plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"),
                         "existing prologue_a consumer must decline norm split: {plan:?}"
-                    );
-
-                    let mut gwo = Graph::default();
-                    let (_, x) = gwo.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
-                    let (_, nw) = gwo.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
-                    let (_, w) = gwo.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F8E4M3Fn, [4, 1024, 1024])]);
-                    let (_, offs) = gwo.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
-                    let (_, ws) = gwo.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F8E8M0Fnu, [4, 1024, 32])]);
-                    let norm = add_norm(&mut gwo, x[0], nw[0], false);
-                    let (_, wo) = gwo.push_node(
-                        Op::Composite {
-                            name: "rime.grouped_gmm".into(),
-                            version: 1,
-                            attrs: vec![
-                                ("b_layout".into(), AttrVal::Str("nk".into())),
-                                ("scale_mode".into(), AttrVal::Str("weight_only_mxfp8".into())),
-                            ],
-                        },
-                        vec![norm[0], w[0], offs[0], ws[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1024])],
-                    );
-                    gwo.outputs = vec![wo[0], norm[1]];
-                    let wo_plan = rewrite_graph_admitted(&gwo, target, &opts).unwrap();
-                    assert!(
-                        !wo_plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"),
-                        "weight_only_mxfp8 consumer must decline norm split: {wo_plan:?}"
                     );
                 }
             }

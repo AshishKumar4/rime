@@ -22,6 +22,56 @@ use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
 
+/// The product MMA type a read program's one output is, which an operand read through it is multiplied as.
+pub fn multiplied_as(program: &Program) -> Option<MmaDType> {
+    match program.outputs().first().map(|output| output.dtype) {
+        Some(Dtype::Bf16) => Some(MmaDType::Bf16),
+        Some(Dtype::F16) => Some(MmaDType::F16),
+        Some(Dtype::F32) => Some(MmaDType::Tf32),
+        Some(Dtype::F8E4M3) => Some(MmaDType::F8E4M3),
+        Some(Dtype::F8E5M2) => Some(MmaDType::F8E5M2),
+        Some(Dtype::F8E8M0 | Dtype::Pred | Dtype::U8 | Dtype::U32) | None => None,
+    }
+}
+
+/// Infers [`GemmOutputDType`] when `output_dtype` is omitted, matching Stage 4's own result
+/// contract for scalar (`own_results == 1`) and block-quantized `(codes, scales)` (`own_results == 2`)
+/// outputs, including U8-coded MXFP8 and packed NVFP4 with gated width halving.
+pub fn infer_output_dtype(
+    primary: BufferDType,
+    primary_dims: &[u64],
+    own_results: usize,
+    logical_n: u32,
+    epilogue: GemmEpilogue,
+) -> Option<GemmOutputDType> {
+    match (primary, own_results) {
+        (BufferDType::F32, 1) => Some(GemmOutputDType::F32),
+        (BufferDType::Bf16, 1) => Some(GemmOutputDType::Bf16),
+        (BufferDType::F16, 1) => Some(GemmOutputDType::F16),
+        (BufferDType::F8E4M3Fn, 1) => Some(GemmOutputDType::F8E4M3),
+        (BufferDType::F8E4M3Fn, 2) => Some(GemmOutputDType::MxFp8),
+        (BufferDType::U8, 2) if primary_dims.len() == 2 => {
+            let post_n = if epilogue.is_gated_packed() {
+                if !logical_n.is_multiple_of(2) {
+                    return None;
+                }
+                u64::from(logical_n / 2)
+            } else {
+                u64::from(logical_n)
+            };
+            let code_cols = primary_dims[1];
+            if code_cols == post_n {
+                Some(GemmOutputDType::MxFp8)
+            } else if code_cols.checked_mul(2) == Some(post_n) {
+                Some(GemmOutputDType::NvFp4)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
 pub struct Declared<'a> {
     pub params: &'a mut Vec<PtxParam>,
