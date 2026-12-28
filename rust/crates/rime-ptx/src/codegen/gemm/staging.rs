@@ -859,6 +859,51 @@ impl StagedRows<'_> {
         self.emit_row_done(body);
     }
 
+    /// Plans Belady farthest-next-use `%r_sg_pw*` slot fills for column `col_idx`, returning the
+    /// `(slot, word)` loads to emit and each element's `(slot, shift)` across streams.
+    fn plan_fixed_word_loads(
+        step_places: &[Vec<Vec<(u32, u32)>>],
+        col_idx: usize,
+        slots: &mut [Option<u32>; PACKING_WORD_REGS as usize],
+    ) -> (Vec<(usize, u32)>, Vec<Vec<(usize, u32)>>) {
+        let mut needed: Vec<u32> = step_places[col_idx].iter().flatten().map(|&(w, _)| w).collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let next_use = |word: u32| -> usize {
+            (col_idx..step_places.len())
+                .find(|&ci| step_places[ci].iter().flatten().any(|&(w, _)| w == word))
+                .unwrap_or(usize::MAX)
+        };
+        let mut loads = Vec::new();
+        for word in needed {
+            if slots.contains(&Some(word)) {
+                continue;
+            }
+            let slot = slots.iter().position(Option::is_none).unwrap_or_else(|| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, w)| w.map_or(usize::MAX, next_use))
+                    .map_or(0, |(idx, _)| idx)
+            });
+            slots[slot] = Some(word);
+            loads.push((slot, word));
+        }
+        let mapped = step_places[col_idx]
+            .iter()
+            .map(|streams| {
+                streams
+                    .iter()
+                    .map(|&(word, shift)| {
+                        let slot = slots.iter().position(|&w| w == Some(word)).expect("word loaded into cache");
+                        (slot, shift)
+                    })
+                    .collect()
+            })
+            .collect();
+        (loads, mapped)
+    }
+
     /// Ensures every packed word referenced by column `col_idx` is loaded in `%r_sg_pw*`, reusing
     /// live words across columns and evicting the dead or farthest-next-use word when all slots fill.
     fn emit_cached_fixed_words(
@@ -868,38 +913,13 @@ impl StagedRows<'_> {
         col_idx: usize,
         slots: &mut [Option<u32>; PACKING_WORD_REGS as usize],
     ) -> Vec<Vec<(String, u32)>> {
-        let mut needed: Vec<u32> = step_places[col_idx].iter().flatten().map(|&(w, _)| w).collect();
-        needed.sort_unstable();
-        needed.dedup();
-        let next_use = |word: u32| -> usize {
-            (col_idx..step_places.len())
-                .find(|&ci| step_places[ci].iter().flatten().any(|&(w, _)| w == word))
-                .unwrap_or(usize::MAX)
-        };
-        for word in needed {
-            if slots.contains(&Some(word)) {
-                continue;
-            }
-            let slot = slots
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or_else(|| {
-                    slots
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|&(_, w)| w.map_or(usize::MAX, next_use))
-                        .map_or(0, |(idx, _)| idx)
-                });
+        let (loads, mapped) = Self::plan_fixed_word_loads(step_places, col_idx, slots);
+        for (slot, word) in loads {
             body.push(format!("ld.shared.b32 %r_sg_pw{slot}, {};", at("%r_sg_slot", self.raw + 4 * word)));
-            slots[slot] = Some(word);
         }
-        let register = |word: u32| {
-            let slot = slots.iter().position(|&w| w == Some(word)).expect("word loaded into cache");
-            format!("%r_sg_pw{slot}")
-        };
-        step_places[col_idx]
-            .iter()
-            .map(|streams| streams.iter().map(|&(word, shift)| (register(word), shift)).collect())
+        mapped
+            .into_iter()
+            .map(|streams| streams.into_iter().map(|(slot, shift)| (format!("%r_sg_pw{slot}"), shift)).collect())
             .collect()
     }
 
@@ -2424,9 +2444,18 @@ mod tests {
                 };
                 staging.add_k_minor("%rd_op", direct, rows, at, swizzle, "B", Some(read));
                 if packing == window && tile_k == 128 && rows == 64 && step == 0 {
-                    let mut ptx = Vec::new();
-                    staging.emit_moves(&mut ptx, "%r_sbase", "%r_tid", Some(Coords { step: "%r_step", base: "%r_first" }));
-                    let pw_loads = ptx.iter().filter(|l| l.starts_with("ld.shared.b32 %r_sg_pw")).count();
+                    let step_places: Vec<Vec<Vec<(u32, u32)>>> = (0..16usize)
+                        .map(|ci| {
+                            let base = (ci as u32) * 8;
+                            (base..base + 8)
+                                .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
+                                .collect()
+                        })
+                        .collect();
+                    let mut slots = [None; PACKING_WORD_REGS as usize];
+                    let pw_loads: usize = (0..16usize)
+                        .map(|ci| StagedRows::plan_fixed_word_loads(&step_places, ci, &mut slots).0.len())
+                        .sum();
                     assert_eq!(pw_loads, 48, "48-word window must load each unique word once, got {pw_loads}");
                 }
                 let got = stage_at(&staging, (step, 0), size, &bytes, &[0; M as usize], (DEPTH, 16));
@@ -2465,32 +2494,33 @@ mod tests {
         ];
         for scale_val in [1.0f32, 256.0f32] {
             let prog = {
+                use crate::codegen::hooks::{Bits, Compare};
                 let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
                 let c = b.lane(0).unwrap();
-                let seven = b.constant_u32(7).unwrap();
-                let mag = b.binary(Binary::BitAnd, c, seven).unwrap();
-                let one = b.constant_u32(1).unwrap();
-                let exp = b.binary(Binary::Shr, mag, one).unwrap();
-                let bias = b.constant_u32(126).unwrap();
-                let e_biased = b.binary(Binary::Add, exp, bias).unwrap();
-                let sh23 = b.constant_u32(23).unwrap();
-                let hi = b.binary(Binary::Shl, e_biased, sh23).unwrap();
-                let mant = b.binary(Binary::BitAnd, mag, one).unwrap();
-                let sh22 = b.constant_u32(22).unwrap();
-                let lo = b.binary(Binary::Shl, mant, sh22).unwrap();
-                let norm = b.binary(Binary::BitOr, hi, lo).unwrap();
-                let zero = b.constant_u32(0).unwrap();
-                let half_bits = b.constant_u32(0x3F00_0000).unwrap();
-                let is_zero = b.compare(crate::codegen::hooks::Compare::Eq, mag, zero).unwrap();
-                let is_sub = b.compare(crate::codegen::hooks::Compare::Le, mag, one).unwrap();
+                let seven = b.integer(7).unwrap();
+                let mag = b.bits(Bits::And, c, seven).unwrap();
+                let one = b.integer(1).unwrap();
+                let exp = b.bits(Bits::Shr, mag, one).unwrap();
+                let bias = b.integer(126).unwrap();
+                let e_biased = b.bits(Bits::Add, exp, bias).unwrap();
+                let sh23 = b.integer(23).unwrap();
+                let hi = b.bits(Bits::Shl, e_biased, sh23).unwrap();
+                let mant = b.bits(Bits::And, mag, one).unwrap();
+                let sh22 = b.integer(22).unwrap();
+                let lo = b.bits(Bits::Shl, mant, sh22).unwrap();
+                let norm = b.bits(Bits::Or, hi, lo).unwrap();
+                let zero = b.integer(0).unwrap();
+                let half_bits = b.integer(0x3F00_0000).unwrap();
+                let is_zero = b.compare(Compare::Eq, mag, zero).unwrap();
+                let is_sub = b.compare(Compare::Le, mag, one).unwrap();
                 let sub = b.select(is_zero, zero, half_bits).unwrap();
                 let uns = b.select(is_sub, sub, norm).unwrap();
-                let eight = b.constant_u32(8).unwrap();
-                let sbit = b.binary(Binary::BitAnd, c, eight).unwrap();
-                let sh28 = b.constant_u32(28).unwrap();
-                let sgn = b.binary(Binary::Shl, sbit, sh28).unwrap();
-                let bits = b.binary(Binary::BitOr, uns, sgn).unwrap();
-                let val = b.convert(Convert::BitcastF32, bits).unwrap();
+                let eight = b.integer(8).unwrap();
+                let sbit = b.bits(Bits::And, c, eight).unwrap();
+                let sh28 = b.integer(28).unwrap();
+                let sgn = b.bits(Bits::Shl, sbit, sh28).unwrap();
+                let bits = b.bits(Bits::Or, uns, sgn).unwrap();
+                let val = b.convert(Convert::FromBits, bits).unwrap();
                 let sc = b.constant(scale_val).unwrap();
                 let out = b.binary(Binary::Mul, val, sc).unwrap();
                 b.output(out, Dtype::Bf16).unwrap();
@@ -2501,7 +2531,7 @@ mod tests {
             let rows = 64u32;
             let at = 1024u32;
             let size = at + rows * tile_k * 2;
-            let mut staging = Staging::new(MmaDType::Bf16, tile_k, "%r_K", None, 1, true, size);
+            let mut staging = Staging::new(MmaDType::Bf16, tile_k, "%r_K", None, 1, false, size).with_hw_e2m1(true);
             let read = StagedRead {
                 stored: Stored::Packed(interleaved),
                 hooked: Hooked::of(&prog, Role::B),
@@ -2509,6 +2539,9 @@ mod tests {
                 group: None,
                 accurate: false,
             };
+            let held = read.hooked.held(Run { along: Coordinate::Col, length: 8 });
+            let scaled = scaled_e2m1(&prog, interleaved, &held, true).expect("interleaved scaled e2m1");
+            assert!(!scaled.hw, "interleaved words=2 must disable hw e2m1 lift and unpack together");
             staging.add_k_minor("%rd_op", direct, rows, at, SwizzleMode::B128, "B", Some(read));
             let got = stage_at(&staging, (0, 0), size, &bytes, &[0; M as usize], (DEPTH, 16));
             let atom_bytes = stage_atom_bytes(MmaDType::Bf16, SwizzleMode::B128, tile_k);
