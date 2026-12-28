@@ -1646,6 +1646,37 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             }
         };
 
+        let emit_mhc_epilogue_deriv = |body: &mut Vec<String>, i: usize, xr: &str, dyr: &str, wr: &str| {
+            if let Some(ep) = hooks.epilogue {
+                if i > 0 {
+                    body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
+                }
+                emit_mhc_preact_f32(
+                    body,
+                    "%f_ypre",
+                    xr,
+                    spec.has_weight.then_some(wr),
+                    opts,
+                    spec,
+                    true,
+                );
+                let outs = emit_program_at(
+                    body,
+                    ep,
+                    RowHookRole::Epilogue,
+                    &["%f_ypre"],
+                    "%r_row",
+                    "%r_hcol",
+                    "%r_rows",
+                    "%r_cols",
+                    spec.accurate,
+                );
+                if let Some(slope_reg) = outs.first() {
+                    body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
+                }
+            }
+        };
+
         // Pass 1: collapse & reduce sum(dy * w * read * inv) (or rounded dy * w * read for inverse_rounded).
         body.push("mov.f32 %f_acc0, 0f00000000;".into());
         if vec_bwd_fast {
@@ -1677,34 +1708,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 let xr = x_vec[i];
                 let dyr = dy_vec[i];
                 let wr = w_vec[i];
-                if let Some(ep) = hooks.epilogue {
-                    if i > 0 {
-                        body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
-                    }
-                    emit_mhc_preact_f32(
-                        &mut body,
-                        "%f_ypre",
-                        xr,
-                        spec.has_weight.then_some(wr),
-                        opts,
-                        spec,
-                        true,
-                    );
-                    let outs = emit_program_at(
-                        &mut body,
-                        ep,
-                        RowHookRole::Epilogue,
-                        &["%f_ypre"],
-                        "%r_row",
-                        "%r_hcol",
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
-                    );
-                    if let Some(slope_reg) = outs.first() {
-                        body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
-                    }
-                }
+                emit_mhc_epilogue_deriv(&mut body, i, xr, dyr, wr);
                 if spec.has_weight {
                     body.push(format!("mul.f32 %f_m, {dyr}, {wr};"));
                 } else {
@@ -1916,34 +1920,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 if spec.after_cast {
                     emit_round_to_io_f32(&mut body, "%f_xhat", out_dtype);
                 }
-                if let Some(ep) = hooks.epilogue {
-                    if i > 0 {
-                        body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
-                    }
-                    emit_mhc_preact_f32(
-                        &mut body,
-                        "%f_ypre",
-                        xr,
-                        spec.has_weight.then_some(wr),
-                        opts,
-                        spec,
-                        true,
-                    );
-                    let outs = emit_program_at(
-                        &mut body,
-                        ep,
-                        RowHookRole::Epilogue,
-                        &["%f_ypre"],
-                        "%r_row",
-                        "%r_hcol",
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
-                    );
-                    if let Some(slope_reg) = outs.first() {
-                        body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
-                    }
-                }
+                emit_mhc_epilogue_deriv(&mut body, i, xr, dyr, wr);
                 if spec.has_weight {
                     body.push(format!("mul.f32 %f_m, {dyr}, {wr};"));
                     body.push(format!("mul.f32 {}, {dyr}, %f_xhat;", dw_vec[i]));

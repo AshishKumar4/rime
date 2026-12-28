@@ -122,6 +122,31 @@ mod tests {
         }
     }
 
+    fn base_rms_spec(target_sm: TargetSm, io_dtype: ReductionIoDType) -> RowNormSpec {
+        RowNormSpec {
+            target_sm,
+            kind: RowNormKind::RmsNorm,
+            io_dtype,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 0,
+        }
+    }
+
     fn buf1(dtype: BufferDType, d0: u64) -> BufferContract {
         BufferContract {
             dtype,
@@ -297,26 +322,12 @@ mod tests {
                 TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
             );
             let spec = RowNormSpec {
-                target_sm: sm,
-                kind: RowNormKind::RmsNorm,
-                io_dtype: ReductionIoDType::Bf16,
                 residual: ResidualMode::Add,
-                gate_form: GateForm::None,
-                gate_activation: GateActivation::Silu,
-                epilogue: RowNormEpilogue::Plain,
-                has_weight: true,
-                has_bias: false,
                 weight_offset: true,
-                after_cast: false,
-                inverse_rounded: false,
-                weight_first: false,
-                weight_period: 1,
-                inject_group_size: 1,
                 has_stream_cotangent: true,
-                accurate: false,
                 uses_pdl: pdl,
-                threads_per_block: 0,
                 row_width_hint: 2560,
+                ..base_rms_spec(sm, ReductionIoDType::Bf16)
             };
             let fwd = emit_row_norm_fwd_ptx(spec).expect("stream rmsnorm fwd emits");
             audit_kernel_ir(&fwd.module.kernels[0]).unwrap();
@@ -646,26 +657,13 @@ mod tests {
             (128u32, RowNormEpilogue::RowQuantizeFp8E4M3, ModeExpect::StagedFp32Smem),
         ] {
             let make_spec = |hint: u32| RowNormSpec {
-                target_sm: TargetSm::Sm100a,
-                kind: RowNormKind::RmsNorm,
-                io_dtype: ReductionIoDType::Bf16,
-                residual: ResidualMode::None,
                 gate_form: GateForm::GateFirst,
                 gate_activation: GateActivation::Sigmoid,
                 epilogue,
-                has_weight: true,
-                has_bias: false,
-                weight_offset: false,
-                after_cast: false,
-                inverse_rounded: false,
-                weight_first: false,
-                weight_period: 1,
-                inject_group_size: 1,
-                has_stream_cotangent: false,
                 accurate: true,
-                uses_pdl: false,
                 threads_per_block: 64,
                 row_width_hint: hint,
+                ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
             };
             let staged = emit_row_norm_fwd_ptx(make_spec(cols)).unwrap();
             // For Plain epilogue, attach an identity Formed epilogue hook on `hint=0` so the
@@ -753,26 +751,13 @@ mod tests {
 
         // 1. Single-warp aligned BF16 accurate LayerNorm (v4 store -> scalar cvar cross-lane read).
         let ln = emit_row_norm_fwd_ptx(RowNormSpec {
-            target_sm: TargetSm::Sm100a,
             kind: RowNormKind::LayerNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
             gate_activation: GateActivation::Sigmoid,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
             has_bias: true,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: 512,
+            ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
         let ln_res = run_ptx_grid(
@@ -808,26 +793,10 @@ mod tests {
         //     and runtime wider fallback (cols=192 on row_width_hint=128).
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let wpr_spec = RowNormSpec {
-            target_sm: TargetSm::Sm90a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
             gate_form: GateForm::GateAfter,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
-            accurate: false,
-            uses_pdl: false,
             threads_per_block: 128,
             row_width_hint: 128,
+            ..base_rms_spec(TargetSm::Sm90a, ReductionIoDType::Bf16)
         };
         let wpr_ops = RowNormOperands {
             weight_dtype: Some(ReductionIoDType::F32),
@@ -911,26 +880,13 @@ mod tests {
 
         // 2. Single-warp aligned BF16 FP8 row norm (v4 store -> scalar FP8 absmax/out cross-lane read).
         let fp8 = emit_row_norm_fwd_ptx(RowNormSpec {
-            target_sm: TargetSm::Sm100a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
             gate_activation: GateActivation::Sigmoid,
             epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
             has_weight: false,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: 512,
+            ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
         let fp8_res = run_ptx_grid(
@@ -1012,26 +968,12 @@ mod tests {
     fn behavioral_witness_accurate_sigmoid_slope_and_layernorm_after_cast_jacobian() {
         // 1. Gate-after accurate sigmoid at gate = 17.0 (`dgate ≈ 4.1399e-8`, NOT 0).
         let ga_bwd = emit_row_norm_bwd_ptx(RowNormSpec {
-            target_sm: TargetSm::Sm100a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::F32,
-            residual: ResidualMode::None,
             gate_form: GateForm::GateAfter,
             gate_activation: GateActivation::Sigmoid,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: 32,
+            ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::F32)
         })
         .unwrap();
         let d = 32usize;
@@ -1073,26 +1015,13 @@ mod tests {
         // 2. LayerNorm BF16 `after_cast=true`, alternating +-1 x=dy, w=1, eps=0.001:
         // `dx ≈ +-0.0009985` (NOT 0.0!) and `dw` uses rounded `bf16(xhat) = +-1.0` -> `dw = 1.0`.
         let ln_bwd = emit_row_norm_bwd_ptx(RowNormSpec {
-            target_sm: TargetSm::Sm100a,
             kind: RowNormKind::LayerNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
             gate_activation: GateActivation::Sigmoid,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            weight_offset: false,
             after_cast: true,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: 32,
+            ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
         let alt: Vec<f32> = (0..d).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
@@ -1141,26 +1070,14 @@ mod tests {
         // w=1, msq=1.001: forward rounds inv to q=1.0, cast pullback gives
         // `dx ≈ +-(1 - 1.001^(-3/2)) ≈ +-0.001498` (NOT 0.0!) and `dw = 1.0`.
         let ln_ir_bwd = emit_row_norm_bwd_ptx(RowNormSpec {
-            target_sm: TargetSm::Sm100a,
             kind: RowNormKind::LayerNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
             gate_activation: GateActivation::Sigmoid,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            weight_offset: false,
             after_cast: true,
             inverse_rounded: true,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: 32,
+            ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
         let ln_ir_res = run_ptx_grid(
@@ -2856,26 +2773,8 @@ mod tests {
         let mut narrowed_sm103 = sm103_facts;
         narrowed_sm103.max_smem_bytes = 32 * 1024;
         let norm_sm103 = RowNormSpec {
-            target_sm: TargetSm::Sm103a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 0,
             row_width_hint: 2048,
+            ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
         };
         let planned = plan_row_norm_fwd_with_facts(norm_sm103, narrowed_sm103).unwrap();
         let emitted = emit_row_norm_fwd_ptx_with_facts(norm_sm103, narrowed_sm103).unwrap();
@@ -3699,26 +3598,12 @@ mod tests {
         let corr_rn = red_rn * (-0.5 * (inv_rn / msq_rn)) / (d_rn as f32);
 
         let rn_bwd = emit_row_norm_bwd_ptx(RowNormSpec {
-            target_sm: TargetSm::Sm100a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
             has_weight: false,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
             inverse_rounded: true,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: d_rn as u32,
+            ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
         let rn_res = run_ptx_grid(
@@ -3769,26 +3654,12 @@ mod tests {
         let group = 4u32;
         let eps = 1e-6f32;
         let base = RowNormSpec {
-            target_sm: TargetSm::Sm103a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
             epilogue: RowNormEpilogue::StatsOnly,
             has_weight: false,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: cols as u32,
+            ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
         };
 
         // 1. Injected residual seam (GatedResidual hc_norm shape): (x, branch, inject) -> (stream, inv_rms).
@@ -4214,26 +4085,12 @@ mod tests {
         let gr_x: Vec<f32> = (0..gr_ways).flat_map(|_| [1.0f32, 1.0, 3.0, 5.0]).collect();
         let gr_sc = vec![0.0f32; gr_wcols];
         let mat_norm_spec = RowNormSpec {
-            target_sm: TargetSm::Sm103a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
             weight_offset: true,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
             weight_period: gr_ways as u32,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 64,
             row_width_hint: gr_cols as u32,
+            ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
         };
         let mat_norm = emit_row_norm_fwd_ptx_with_operands(
             mat_norm_spec,
@@ -6093,26 +5950,10 @@ mod tests {
             let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 29) as f32 - 14.0) * 0.13).collect();
             let w: Vec<f32> = (0..cols).map(|i| 0.7 + ((i % 11) as f32) * 0.05).collect();
             let spec = RowNormSpec {
-                target_sm: TargetSm::Sm100a,
-                kind: RowNormKind::RmsNorm,
-                io_dtype: ReductionIoDType::F32,
-                residual: ResidualMode::None,
-                gate_form: GateForm::None,
-                gate_activation: GateActivation::Silu,
-                epilogue: RowNormEpilogue::Plain,
-                has_weight: true,
-                has_bias: false,
-                weight_offset: false,
-                after_cast: false,
-                inverse_rounded: false,
-                weight_first: false,
-                weight_period: 1,
-                inject_group_size: 1,
-                has_stream_cotangent: false,
                 accurate: true,
-                uses_pdl: false,
                 threads_per_block: 64,
                 row_width_hint: 512,
+                ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::F32)
             };
             let ops = RowNormOperands {
                 out_dtype: Some(ReductionIoDType::Bf16),
@@ -6157,26 +5998,11 @@ mod tests {
             let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 23) as f32 - 11.0) * 0.17).collect();
             let w: Vec<f32> = (0..cols).map(|i| 0.8 + ((i % 7) as f32) * 0.05).collect();
             let spec = RowNormSpec {
-                target_sm: TargetSm::Sm100a,
-                kind: RowNormKind::RmsNorm,
-                io_dtype: ReductionIoDType::Bf16,
-                residual: ResidualMode::None,
-                gate_form: GateForm::None,
-                gate_activation: GateActivation::Silu,
                 epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
-                has_weight: true,
-                has_bias: false,
-                weight_offset: false,
-                after_cast: false,
-                inverse_rounded: false,
-                weight_first: false,
-                weight_period: 1,
-                inject_group_size: 1,
-                has_stream_cotangent: false,
                 accurate: true,
-                uses_pdl: false,
                 threads_per_block: 64,
                 row_width_hint: cols as u32,
+                ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
             };
             let k = emit_row_norm_fwd_ptx_with_facts(spec, b200).unwrap();
             let res = run_ptx_grid(
@@ -6233,26 +6059,10 @@ mod tests {
                 })
                 .collect();
             let spec = RowNormSpec {
-                target_sm: TargetSm::Sm100a,
-                kind: RowNormKind::RmsNorm,
-                io_dtype: ReductionIoDType::Bf16,
-                residual: ResidualMode::None,
-                gate_form: GateForm::None,
-                gate_activation: GateActivation::Silu,
-                epilogue: RowNormEpilogue::Plain,
-                has_weight: true,
-                has_bias: false,
-                weight_offset: false,
-                after_cast: false,
-                inverse_rounded: false,
-                weight_first: false,
-                weight_period: 1,
-                inject_group_size: 1,
-                has_stream_cotangent: false,
                 accurate: true,
-                uses_pdl: false,
                 threads_per_block: threads,
                 row_width_hint: cols as u32,
+                ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
             };
             let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
             let ctas = 2u32;
@@ -6467,26 +6277,9 @@ mod tests {
                 })
                 .collect();
             let spec = RowNormSpec {
-                target_sm: TargetSm::Sm100a,
-                kind: RowNormKind::RmsNorm,
-                io_dtype: ReductionIoDType::F32,
-                residual: ResidualMode::None,
-                gate_form: GateForm::None,
-                gate_activation: GateActivation::Silu,
-                epilogue: RowNormEpilogue::Plain,
-                has_weight: true,
-                has_bias: false,
-                weight_offset: false,
-                after_cast: false,
-                inverse_rounded: false,
-                weight_first: false,
-                weight_period: 1,
-                inject_group_size: 1,
-                has_stream_cotangent: false,
                 accurate: true,
-                uses_pdl: false,
                 threads_per_block: 32,
-                row_width_hint: 0,
+                ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::F32)
             };
             let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
             let res = run_ptx_grid(
@@ -6644,26 +6437,10 @@ mod tests {
         let ctas_g = 2u32;
         let eps = 1e-6f64;
         let spec_g = RowNormSpec {
-            target_sm: TargetSm::Sm90a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
             gate_form: GateForm::GateAfter,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
-            accurate: false,
-            uses_pdl: false,
             threads_per_block: 128,
             row_width_hint: c_g as u32,
+            ..base_rms_spec(TargetSm::Sm90a, ReductionIoDType::Bf16)
         };
         let ops_g = RowNormOperands { weight_dtype: Some(ReductionIoDType::F32), ..Default::default() };
         let kb_wpr4 = emit_row_norm_bwd_ptx_with_operands(spec_g, ops_g, sm90).unwrap();
@@ -6777,26 +6554,13 @@ mod tests {
         let c_l = 64usize;
         let ctas_l = 2u32;
         let spec_l = RowNormSpec {
-            target_sm: TargetSm::Sm103a,
             kind: RowNormKind::LayerNorm,
-            io_dtype: ReductionIoDType::F32,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
             has_bias: true,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
             weight_period: 2,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
             accurate: true,
-            uses_pdl: false,
             threads_per_block: 128,
             row_width_hint: c_l as u32,
+            ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::F32)
         };
         let kl = emit_row_norm_bwd_ptx_with_facts(spec_l, sm103).unwrap();
         let xl: Vec<f32> = (0..r_l * c_l).map(|i| ((i as f32) * 0.17).sin() * 1.4).collect();
@@ -6884,26 +6648,10 @@ mod tests {
         // 3. Unweighted single-warp C=256 F32 preserves the 1-warp 8-elem/lane WPR register path
         //    (only multi-warp WPR requires partial_rows > 0).
         let spec_unw = RowNormSpec {
-            target_sm: TargetSm::Sm90a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::F32,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
             has_weight: false,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 1,
-            has_stream_cotangent: false,
-            accurate: false,
-            uses_pdl: false,
             threads_per_block: 32,
             row_width_hint: 256,
+            ..base_rms_spec(TargetSm::Sm90a, ReductionIoDType::F32)
         };
         let unw_plan =
             super::norm::derive_row_norm_bwd_plan(spec_unw, RowNormPriceOpts::default(), sm90).unwrap();
@@ -7025,26 +6773,13 @@ mod tests {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         // 384 BF16 cols = 768 B (> 512 B warp-per-row cap), <= 64 * 8 = 512 cols, 8-aligned.
         let base_spec = RowNormSpec {
-            target_sm: TargetSm::Sm103a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
             residual: ResidualMode::Injected,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
             weight_period: 4,
             inject_group_size: 4,
             weight_offset: true,
-            after_cast: false,
-            inverse_rounded: false,
-            weight_first: false,
-            has_stream_cotangent: false,
-            accurate: false,
-            uses_pdl: false,
             threads_per_block: 64,
             row_width_hint: 384,
+            ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
         };
         let fwd_plan = derive_row_norm_fwd_plan(base_spec, RowNormPriceOpts::default(), facts).unwrap();
         assert!(!fwd_plan.warp_per_row);
