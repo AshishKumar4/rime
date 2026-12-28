@@ -5613,10 +5613,10 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
         · simp only [↓reduceIte]
           cases g_a
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro _; rfl
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro _; trivial
           · simp only [↓reduceIte]
             apply WP.spec_mono (tgmm_gather4_ok_spec f a_swz tile_k)
-            intro _ _ _; rfl
+            intro _ _ _; trivial
       intro b2 hb2
       cases rows.b_tma
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
