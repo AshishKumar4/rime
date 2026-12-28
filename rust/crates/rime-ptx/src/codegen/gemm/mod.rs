@@ -11847,7 +11847,7 @@ mod tests {
                 .map(|i| {
                     let row = i / (pk / 16);
                     let ks = i % (pk / 16);
-                    sc_tbl[(ks * 3 + row * 5 + (ks >> 2) * 2) % sc_tbl.len()]
+                    sc_tbl[(ks * 3 + row * 5 + (ks >> 2) * 3) % sc_tbl.len()]
                 })
                 .collect();
             let ps1: Vec<u8> = (0..pg * pn_half * (pk / 16))
@@ -11857,6 +11857,10 @@ mod tests {
                     sc_tbl[(ks * 5 + row * 3 + (ks >> 2) * 4 + 1) % sc_tbl.len()]
                 })
                 .collect();
+            assert_ne!(&ps0[0..4], &ps0[4..8]);
+            assert_ne!(&ps0[0..8], &ps0[8..16]);
+            assert_ne!(&ps1[0..4], &ps1[4..8]);
+            assert_ne!(&ps1[0..8], &ps1[8..16]);
             let g_fac = [0.75f32, 1.25f32];
             let u_fac = [1.5f32, 0.5f32];
 
