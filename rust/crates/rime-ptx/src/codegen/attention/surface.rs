@@ -348,6 +348,9 @@ pub struct AttentionSurface {
     /// Forward Blackwell `tcgen05` cache decode (`0` = disabled; `> 0` = clamp batch grid axis to this many CTAs
     /// and stride `%r_batch += %nctaid.y` persistently across all `batch_total` items without CTA teardown).
     pub persistent_batch_ctas: u32,
+    /// Backward (`output_only`, sparse spans): read per-row `at_most_one` support flags (`u32`, `0` or `1`)
+    /// from the precomputed scratch buffer (`ptr_row_support`) in `O(1)` instead of rescanning spans per KV tile.
+    pub precomputed_support: bool,
 }
 
 impl Default for AttentionSurface {
@@ -384,11 +387,31 @@ impl Default for AttentionSurface {
             gqa_splits: 0,
             narrow_output: false,
             persistent_batch_ctas: 0,
+            precomputed_support: false,
         }
     }
 }
 
 impl AttentionSurface {
+    /// Whether an `output_only` backward has sparse spans (`runs > 1 || bits || ids`) whose per-row
+    /// `at_most_one` support flag is precomputed once per row instead of rescanned inside every KV tile.
+    pub const fn needs_precomputed_support(&self, mask: super::AttentionMask) -> bool {
+        self.output_only
+            && !self.delta
+            && !matches!(mask, super::AttentionMask::SlidingWindow { window_size: 1 })
+            && match self.spans {
+                Some(spans) => spans.runs > 1 || spans.bits || spans.ids,
+                None => false,
+            }
+    }
+
+    /// Number of head planes in `ptr_row_support` (`heads` when per-head `key_ids` `[B, Hq, K]` are used, else `1`).
+    pub const fn support_heads(&self) -> u32 {
+        match self.key_id_heads {
+            Some(n) if n > 1 => self.heads,
+            _ => 1,
+        }
+    }
     /// Whether a carried sum of values is in the output before the first key.
     pub fn starts_with_values(&self) -> bool {
         matches!(self.carried, Some(Carried { values: true }))
@@ -611,6 +634,9 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
             params.extend([pointer("ptr_key_cos"), pointer("ptr_key_sin")]);
         }
     }
+    if spec.surface.precomputed_support {
+        params.push(pointer("ptr_row_support"));
+    }
     params
 }
 
@@ -628,9 +654,14 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     let mut f32s: Vec<String> = Vec::new();
     if spec.surface.output_only {
         preds.extend(slots.iter().map(|s| format!("%p_single{s}")));
-        u32s.extend(["%r_support_begin", "%r_support_end", "%r_support_q"].map(String::from));
-        if spec.surface.spans.is_some_and(|s| s.runs > 1 || s.bits || s.ids) {
-            u32s.extend(["%r_support_seen", "%r_support_at", "%r_support_limit"].map(String::from));
+        if spec.surface.precomputed_support {
+            // Dedicated scratch pointer/offset registers so affine scratch taint stays isolated from span pointers.
+            u64s.extend(["%rd_sup_ptr", "%rd_sup_off", "%rd_sup_q"].map(String::from));
+        } else {
+            u32s.extend(["%r_support_begin", "%r_support_end", "%r_support_q"].map(String::from));
+            if spec.surface.spans.is_some_and(|s| s.runs > 1 || s.bits || s.ids) {
+                u32s.extend(["%r_support_seen", "%r_support_at", "%r_support_limit"].map(String::from));
+            }
         }
     }
     if let Some(spans) = spec.surface.spans {

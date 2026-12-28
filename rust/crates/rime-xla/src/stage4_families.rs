@@ -12,7 +12,7 @@ use rime_ptx::codegen::attention::{
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_prefill_resources,
-    emit_attention_ptx_with_facts, emit_gathered_bias_sum, output_delta_resources, output_over_scores, passes_take, plan_attention_with_facts,
+    emit_attention_ptx_with_facts, emit_attention_row_support_ptx, emit_gathered_bias_sum, output_delta_resources, output_over_scores, passes_take, plan_attention_with_facts,
     products_facts, products_family, caller_two_passes, supports_persistent_blackwell_decode_surface, two_passes,
     validate_prefill_tiles,
 };
@@ -329,6 +329,7 @@ fn key_id_heads(spans: Option<KeySpans>, operands: &[TensorDesc], end: usize, he
 struct AttentionOperands {
     grads_at: usize,
     delta_o_at: usize,
+    spans_at: usize,
     bias_at: usize,
     count: usize,
 }
@@ -427,6 +428,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     if let Some(cache) = surface.cache {
         count += 1 + usize::from(cache.pages.is_some() || cache.sources) + 2 * usize::from(cache.codes.is_some());
     }
+    let spans_at = count;
     if let Some(spans) = surface.spans {
         count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
     }
@@ -441,7 +443,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     if surface.bias_grads {
         count += terms;
     }
-    AttentionOperands { grads_at, delta_o_at, bias_at, count }
+    AttentionOperands { grads_at, delta_o_at, spans_at, bias_at, count }
 }
 
 /// The operands of a query prologue (its norm's weight and its tables) or of a backward's pullback of its rotations (the
@@ -514,6 +516,75 @@ impl GatheredBias {
             })
             .collect()
     }
+}
+
+/// Precomputed per-row `at_most_one` support scratch launch for sparse `output_only` backward,
+/// avoiding per-KV-tile whole-row serial scans (`emit_attention_row_support_ptx`).
+struct RowSupport {
+    bytes: u64,
+    scan: GeneratedKernel,
+    operands: Vec<u32>,
+    free_scalars: Vec<KernelParamBinding>,
+}
+
+impl RowSupport {
+    fn scratch(&self) -> ScratchBufferSpec {
+        ScratchBufferSpec { size_bytes: self.bytes, align_bytes: 16 }
+    }
+
+    fn zeroed(&self, scratch_index: u32) -> ScratchZeroRegion {
+        ScratchZeroRegion { scratch_index, offset_bytes: 0, size_bytes: self.bytes }
+    }
+}
+
+fn row_support(spec: &AttentionCodegenSpec, operands: &[TensorDesc]) -> Result<Option<RowSupport>, EmitError<String>> {
+    if spec.direction == AttentionDirection::Forward || !spec.surface.needs_precomputed_support(spec.mask) {
+        return Ok(None);
+    }
+    let Some(spans) = spec.surface.spans else {
+        return Ok(None);
+    };
+    let spans_at = operand_layout(&spec.surface, AttentionDirection::BackwardDkvDq, (0, false)).spans_at;
+    let n_span_ops = 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
+    let op_end = spans_at + n_span_ops;
+    if op_end > operands.len() {
+        return Err(EmitError::Internal(format!(
+            "rime.attention row_support span operands [{spans_at}..{op_end}) exceed {}",
+            operands.len()
+        )));
+    }
+    let starts_dims = &operands[spans_at].dims;
+    let (batch, seq_q) = match (starts_dims.first().copied(), starts_dims.get(1).copied()) {
+        (Some(b), Some(q)) => (b, q),
+        _ => return Err(EmitError::Internal("rime.attention span starts missing [B, Sq] dims".into())),
+    };
+    let seq_kv_u64 = operands
+        .get(1)
+        .and_then(|t| t.dims.get(1).copied())
+        .ok_or_else(|| EmitError::Internal("rime.attention K operand missing seq_kv axis".into()))?;
+    let seq_kv = u32::try_from(seq_kv_u64)
+        .map_err(|_| EmitError::Plan(format!("rime.attention seq_kv {seq_kv_u64} past u32")))?;
+    let h_eff = spec.surface.support_heads();
+    let bytes = 4u64
+        .checked_mul(u64::from(h_eff))
+        .and_then(|v| v.checked_mul(batch))
+        .and_then(|v| v.checked_mul(seq_q))
+        .ok_or_else(|| EmitError::Plan("rime.attention row_support scratch size overflow".into()))?;
+    let scan = emit_attention_row_support_ptx(
+        spec.mask,
+        spans,
+        spec.surface.key_id_heads,
+        spec.surface.heads,
+        spec.target_sm,
+    )
+    .map_err(emit_reason)?;
+    let op_indices: Vec<u32> = (spans_at as u32..op_end as u32).collect();
+    let free_scalars = if spans.ids {
+        Vec::new()
+    } else {
+        vec![KernelParamBinding::ScalarU32(seq_kv)]
+    };
+    Ok(Some(RowSupport { bytes, scan, operands: op_indices, free_scalars }))
 }
 
 /// What gathers the bias's gradient of a backward pass of `spec` over the call's `operands`: nothing unless it does.
@@ -1176,25 +1247,35 @@ impl Stage4FamilyPlan {
         }
     }
 
-    /// Whether the plan is a backward of two passes (`two_passes`), whose kernels `attention_passes` makes.
-    fn takes_two_passes(&self) -> bool {
-        matches!(self, Self::Attention { direction: AttentionDirection::BackwardDkvDq, surface, .. } if two_passes(surface))
+    /// Whether the plan lowers through multi-launch `attention_launches` (two-pass backward, gathered bias,
+    /// or precomputed per-row sparse `output_only` support).
+    fn uses_attention_launches(&self) -> bool {
+        matches!(
+            self,
+            Self::Attention { direction: AttentionDirection::BackwardDkvDq, surface, mask, .. }
+                if two_passes(surface) || surface.needs_precomputed_support(*mask)
+        )
     }
 
-    /// The kernels of a backward of two passes, each with the call's results it makes (its operands are every one of the
-    /// call's): its pass of the queries' gradient (`AttentionDirection::BackwardDq`), of `dQ` and the bias's gradients,
-    /// at the most of the planned stages that its own resources hold; and unless the call makes the queries' gradient
-    /// alone, its walk of the queries, of `dK`, `dV` and the bias's gradients.
+    /// The backward pass kernels, each with the call's results it writes.
     fn attention_passes(&self, encoded_plan: &[u8], facts: NvidiaTargetFacts) -> Result<Passes, EmitError<String>> {
         let spec = self
             .attention_spec(encoded_plan)
             .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))?;
+        let bias = bias_results(&spec);
+        if !two_passes(&spec.surface) {
+            let results = if spec.surface.dq_only {
+                std::iter::once(0).chain(bias).collect()
+            } else {
+                [0, 1, 2].into_iter().chain(bias).collect()
+            };
+            return Ok(vec![(spec, results)]);
+        }
         let dq_tile = match *self {
             Self::Attention { dq_tile, .. } => dq_tile,
             _ => None,
         };
         let keys = !spec.surface.dq_only || spec.surface.bias_grads;
-        let bias = bias_results(&spec);
         // Pass 0 (`BackwardDq`) never writes gathered bias gradients (only Pass 1 `BackwardDkvDq` writes scratch),
         // so clear `bias_grads` on `dq_surface` whenever gathered to avoid sizing scratch off `dq_tile.block_kv`.
         let dq_gathers = spec.surface.gathers_bias_grads();
@@ -1277,27 +1358,32 @@ impl Stage4FamilyPlan {
         Ok(passes)
     }
 
-    /// The launches of a backward of two passes (`attention_passes`) over `operands`: the passes, each of every operand
-    /// and of its own results, and where the call gathers its bias's gradient (`GatheredBias`), the sum after them.
+    /// The launches of a multi-launch backward over `operands`: optional precomputed `RowSupport` prep scan,
+    /// backward pass(es), and optional `GatheredBias` reduction sum after them.
     fn attention_launches(
         &self,
         encoded_plan: &[u8],
         facts: NvidiaTargetFacts,
         operands: &[TensorDesc],
-    ) -> Result<(Passes, Option<GatheredBias>), EmitError<String>> {
-        let passes = self.attention_passes(encoded_plan, facts)?;
+    ) -> Result<(Passes, Option<GatheredBias>, Option<RowSupport>), EmitError<String>> {
+        let mut passes = self.attention_passes(encoded_plan, facts)?;
         let Some((spec, _)) = passes.last() else {
             return Err(EmitError::Internal("a backward of two passes of no pass".into()));
         };
-        let Some(gathered) = gathered_bias(spec, operands)? else {
-            return Ok((passes, None));
-        };
-        // Its passes add into the scratch, not into the gradient's storage, which the sum alone takes.
-        let passes = passes
-            .into_iter()
-            .map(|(spec, results)| (spec, results.into_iter().filter(|result| *result != gathered.result).collect()))
-            .collect();
-        Ok((passes, Some(gathered)))
+        let support = row_support(spec, operands)?;
+        let gathered = gathered_bias(spec, operands)?;
+        if support.is_some() {
+            for (pass_spec, _) in &mut passes {
+                pass_spec.surface.precomputed_support = true;
+            }
+        }
+        if let Some(gathered) = &gathered {
+            // Its passes add into the scratch, not into the gradient's storage, which the sum alone takes.
+            for (_, results) in &mut passes {
+                results.retain(|result| *result != gathered.result);
+            }
+        }
+        Ok((passes, gathered, support))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -2875,20 +2961,26 @@ fn plan_stage4_family_composite_inner(
     };
     let backend_config = plan.encode();
     let scalar_f32_bits = plan.scalar_f32_bits();
-    // A backward of two passes: its pass of the queries' gradient, then its walk of the queries, both of every operand.
-    if plan.takes_two_passes() {
+    // Multi-launch backward: optional `RowSupport` pre-scan, pass(es), and optional `GatheredBias` sum.
+    if plan.uses_attention_launches() {
         let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
             Ok(facts) => facts,
             Err(reason) => return Ok(PlanResult::declined(reason)),
         };
-        let planned = plan.attention_launches(&backend_config, facts, &req.operands).and_then(|(passes, gathered)| {
-            let passes = passes
-                .into_iter()
-                .map(|(spec, results)| plan_attention_with_facts(&spec, facts).map(|planned| (planned, results)).map_err(emit_reason))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((passes, gathered))
-        });
-        let (planned, gathered) = match planned {
+        let planned = plan.attention_launches(&backend_config, facts, &req.operands).and_then(
+            |(passes, gathered, support)| {
+                let passes = passes
+                    .into_iter()
+                    .map(|(spec, results)| {
+                        plan_attention_with_facts(&spec, facts)
+                            .map(|planned| (spec, planned, results))
+                            .map_err(emit_reason)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((passes, gathered, support))
+            },
+        );
+        let (planned, gathered, support) = match planned {
             Ok(planned) => planned,
             Err(EmitError::Plan(reason)) => {
                 return Ok(PlanResult::declined(format!("Stage 4 {} kernel rejected: {reason}", plan.composite_name())));
@@ -2901,9 +2993,8 @@ fn plan_stage4_family_composite_inner(
             .map_err(|err| emission_failure(plan.composite_name(), err))?;
         let operands = GatheredBias::pass_operand_indices(&spec, req.operands.len(), gathered.as_ref());
         let free_scalars: Vec<KernelParamBinding> = scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect();
-        // Each pass's required aliases (the bias's gradients' zeros), remapped to the composite's operand & result indices.
         let mut aliases: Vec<OutputAlias> = Vec::new();
-        for (kernel, results) in &planned {
+        for (_, kernel, results) in &planned {
             for alias in required_output_aliases(&kernel.formal_abi) {
                 let alias = OutputAlias {
                     result_index: results[alias.result_index as usize],
@@ -2914,24 +3005,46 @@ fn plan_stage4_family_composite_inner(
                 }
             }
         }
-        // A gathered gradient's bias-writing pass adds into the scratch from its zeros, which the sum then reads.
+        let support_scratch_idx = u32::from(gathered.is_some());
         let zeroed: Vec<ScratchZeroRegion> = gathered.iter().map(GatheredBias::zeroed).collect();
-        let scratch_bindings: &[(u32, u64)] = if gathered.is_some() { &[(0, 0)] } else { &[] };
-        let mut launch_plans: Vec<Stage4LaunchPlan<'_>> = planned
-            .iter()
-            .map(|(kernel, results)| {
-                let uses_scratch = !kernel.formal_abi.scratch_specs.is_empty();
-                Stage4LaunchPlan {
-                    formal_abi: &kernel.formal_abi,
-                    ptx_version: kernel.isa_plan.ptx_version,
-                    operand_indices: &operands,
-                    result_indices: results,
-                    scratch_bindings: if uses_scratch { scratch_bindings } else { &[] },
-                    free_scalars: &free_scalars,
-                    zeroed_scratch_regions: if uses_scratch { &zeroed } else { &[] },
-                }
-            })
-            .collect();
+        let gathered_bind: [(u32, u64); 1] = [(0, 0)];
+        let support_bind: [(u32, u64); 1] = [(support_scratch_idx, 0)];
+        let both_bind: [(u32, u64); 2] = [(0, 0), (support_scratch_idx, 0)];
+        let mut launch_plans: Vec<Stage4LaunchPlan<'_>> = Vec::with_capacity(
+            usize::from(support.is_some()) + planned.len() + usize::from(gathered.is_some()),
+        );
+        let support_zeroed: Vec<ScratchZeroRegion> =
+            support.iter().map(|s| s.zeroed(support_scratch_idx)).collect();
+        if let Some(support) = &support {
+            launch_plans.push(Stage4LaunchPlan {
+                formal_abi: &support.scan.formal_abi,
+                ptx_version: support.scan.plan.ptx_version,
+                operand_indices: &support.operands,
+                result_indices: &[],
+                scratch_bindings: &support_bind,
+                free_scalars: &support.free_scalars,
+                zeroed_scratch_regions: &support_zeroed,
+            });
+        }
+        for (pass_spec, kernel, results) in &planned {
+            let uses_gathered = pass_spec.surface.gathers_bias_grads();
+            let uses_support = pass_spec.surface.precomputed_support;
+            let pass_binds: &[(u32, u64)] = match (uses_gathered, uses_support) {
+                (true, true) => &both_bind,
+                (true, false) => &gathered_bind,
+                (false, true) => &support_bind,
+                (false, false) => &[],
+            };
+            launch_plans.push(Stage4LaunchPlan {
+                formal_abi: &kernel.formal_abi,
+                ptx_version: kernel.isa_plan.ptx_version,
+                operand_indices: &operands,
+                result_indices: results,
+                scratch_bindings: pass_binds,
+                free_scalars: &free_scalars,
+                zeroed_scratch_regions: if uses_gathered { &zeroed } else { &[] },
+            });
+        }
         if let Some(gathered) = &gathered {
             aliases.extend(gathered.aliases());
             launch_plans.push(Stage4LaunchPlan {
@@ -2939,16 +3052,20 @@ fn plan_stage4_family_composite_inner(
                 ptx_version: gathered.sum.plan.ptx_version,
                 operand_indices: std::slice::from_ref(&gathered.operand),
                 result_indices: std::slice::from_ref(&gathered.result),
-                scratch_bindings,
+                scratch_bindings: &gathered_bind,
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],
             });
+        }
+        let mut scratch_buffers: Vec<ScratchBufferSpec> = gathered.iter().flat_map(GatheredBias::scratch).collect();
+        if let Some(support) = &support {
+            scratch_buffers.push(support.scratch());
         }
         return finalize_stage4_plan_launches(
             req,
             target_sm,
             aliases,
-            gathered.iter().flat_map(GatheredBias::scratch).collect(),
+            scratch_buffers,
             &launch_plans,
             backend_config,
             b"rime.xla.plan.stage4_families.v1",
@@ -2988,11 +3105,11 @@ pub fn compile_stage4_family_kernel(
     let plan = Stage4FamilyPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
     let scalar_f32_bits = plan.scalar_f32_bits();
-    // A backward of two passes: its pass of the queries' gradient, then its walk of the queries, both of every operand.
-    if plan.takes_two_passes() {
+    // Multi-launch backward: optional `RowSupport` pre-scan, pass(es), and optional `GatheredBias` sum.
+    if plan.uses_attention_launches() {
         let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
             .map_err(|reason| emission_failure(plan.composite_name(), EmitError::Plan(reason)))?;
-        let (passes, gathered) = plan
+        let (passes, gathered, support) = plan
             .attention_launches(&req.backend_config, facts, &req.operands)
             .map_err(|err| emission_failure(plan.composite_name(), err))?;
         let spec = plan
@@ -3000,35 +3117,55 @@ pub fn compile_stage4_family_kernel(
             .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))
             .map_err(|err| emission_failure(plan.composite_name(), err))?;
         let operands = GatheredBias::pass_operand_indices(&spec, req.operands.len(), gathered.as_ref());
-        let scratch_bindings: Vec<(u32, u64)> = gathered.iter().map(|_| (0, 0)).collect();
-        let mut launches = passes
-            .into_iter()
-            .map(|(spec, results)| {
-                let emitted = emit_attention_ptx_with_facts(&spec, facts)
-                    .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
-                let uses_scratch = !emitted.formal_abi.scratch_specs.is_empty();
-                Ok(Stage4LaunchInput {
-                    emitted,
-                    operand_indices: operands.clone(),
-                    result_indices: results,
-                    scratch_bindings: if uses_scratch { scratch_bindings.clone() } else { Vec::new() },
-                    free_scalars: scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect(),
-                    zeroed_scratch_regions: if uses_scratch {
-                        gathered.iter().map(GatheredBias::zeroed).collect()
-                    } else {
-                        Vec::new()
-                    },
-                    use_pdl: plan.uses_pdl(),
-                })
-            })
-            .collect::<Result<Vec<_>, XlaError>>()?;
-        let scratch = gathered.iter().flat_map(GatheredBias::scratch).collect();
+        let support_scratch_idx = u32::from(gathered.is_some());
+        let mut scratch: Vec<ScratchBufferSpec> = gathered.iter().flat_map(GatheredBias::scratch).collect();
+        let mut launches = Vec::with_capacity(
+            usize::from(support.is_some()) + passes.len() + usize::from(gathered.is_some()),
+        );
+        if let Some(support) = support {
+            let sup_zero = vec![support.zeroed(support_scratch_idx)];
+            scratch.push(support.scratch());
+            launches.push(Stage4LaunchInput {
+                emitted: support.scan,
+                operand_indices: support.operands,
+                result_indices: Vec::new(),
+                scratch_bindings: vec![(support_scratch_idx, 0)],
+                free_scalars: support.free_scalars,
+                zeroed_scratch_regions: sup_zero,
+                use_pdl: false,
+            });
+        }
+        for (pass_spec, results) in passes {
+            let emitted = emit_attention_ptx_with_facts(&pass_spec, facts)
+                .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
+            let uses_gathered = pass_spec.surface.gathers_bias_grads();
+            let mut pass_binds = Vec::new();
+            if uses_gathered {
+                pass_binds.push((0u32, 0u64));
+            }
+            if pass_spec.surface.precomputed_support {
+                pass_binds.push((support_scratch_idx, 0u64));
+            }
+            launches.push(Stage4LaunchInput {
+                emitted,
+                operand_indices: operands.clone(),
+                result_indices: results,
+                scratch_bindings: pass_binds,
+                free_scalars: scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect(),
+                zeroed_scratch_regions: if uses_gathered {
+                    gathered.iter().map(GatheredBias::zeroed).collect()
+                } else {
+                    Vec::new()
+                },
+                use_pdl: plan.uses_pdl(),
+            });
+        }
         if let Some(gathered) = gathered {
             launches.push(Stage4LaunchInput {
                 emitted: gathered.sum,
                 operand_indices: vec![gathered.operand],
                 result_indices: vec![gathered.result],
-                scratch_bindings,
+                scratch_bindings: vec![(0, 0)],
                 free_scalars: Vec::new(),
                 zeroed_scratch_regions: Vec::new(),
                 use_pdl: false,
@@ -4485,9 +4622,10 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("short d256 rope compile");
-            assert_eq!(short_compiled.launches.len(), 1, "P1-8 causal S=512 D=256 RoPE wins as 1-pass");
+            let bwd_idx = usize::from(short_compiled.launches[0].entry_symbol.starts_with("rime_attn_row_support_"));
+            assert_eq!(short_compiled.launches.len(), 1 + bwd_idx, "P1-8 causal S=512 D=256 RoPE wins as 1-pass");
             let want_zeroed = if short_surf.gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
-            assert_eq!(short_compiled.launches[0].zeroed_output_indices, want_zeroed);
+            assert_eq!(short_compiled.launches[bwd_idx].zeroed_output_indices, want_zeroed);
 
             // Deterministic mode keeps two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
             let mut det_req = req;
@@ -4505,7 +4643,8 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 det compile");
-            assert_eq!(det_compiled.launches.len(), 2, "deterministic RoPE backward emits dQ + dKV launches");
+            let det_bwd_idx = usize::from(det_compiled.launches[0].entry_symbol.starts_with("rime_attn_row_support_"));
+            assert_eq!(det_compiled.launches.len(), 2 + det_bwd_idx, "deterministic RoPE backward emits dQ + dKV launches");
 
             // Per-head `[B, Hq, K]` and broadcast `[B, 1, K]` key_ids roundtrip through XLA plan/compile,
             // while mismatched head counts `[B, 3, K]` decline cleanly.
@@ -4947,6 +5086,72 @@ mod tests {
             let compiled = compile_b200(plan, make_ops(true), make_rets(true));
             assert_eq!(compiled.launches[0].shared_memory_bytes, 227 * 1024);
         }
+
+        // Sparse `output_only=true` backward prepends warp-parallel `row_support` scratch launch and reads
+        // `ptr_row_support` in `O(1)` inside every backward pass (zero `L_SUPPORT_FIND_` per-KV-tile scan).
+        for (kid_heads, want_h_eff) in [(None, 1u64), (Some(8i64), 8u64)] {
+            let make_ops = |laid: bool| {
+                let mut ops = vec![
+                    tensor(Dtype::Bf16, &[2, 256, 8, 64], laid),
+                    tensor(Dtype::Bf16, &[2, 256, 2, 64], laid),
+                    tensor(Dtype::Bf16, &[2, 256, 2, 64], laid),
+                    tensor(Dtype::Bf16, &[2, 256, 8, 64], laid),
+                    tensor(Dtype::F32, &[2, 8, 256], laid),
+                    tensor(Dtype::F32, &[2, 8, 256], laid),
+                    tensor(Dtype::F32, &[2, 8, 256], laid),
+                    tensor(Dtype::F32, &[2, 256, 8, 64], laid),
+                    tensor(Dtype::S32, &[2, 256], laid),
+                    tensor(Dtype::S32, &[2, 256], laid),
+                    tensor(Dtype::S32, &[2, 256], laid),
+                ];
+                if let Some(h) = kid_heads {
+                    ops.push(tensor(Dtype::S32, &[2, h as u64, 256], laid));
+                } else {
+                    ops.push(tensor(Dtype::S32, &[2, 256], laid));
+                }
+                ops.push(tensor(Dtype::S32, &[2, 8, 256], laid));
+                ops
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[2, 256, 8, 64], laid),
+                    tensor(Dtype::F32, &[2, 256, 2, 64], laid),
+                    tensor(Dtype::F32, &[2, 256, 2, 64], laid),
+                ]
+            };
+            let attrs = vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(8)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("output_only".into(), AttrValue::Bool(true)),
+                ("spans".into(), AttrValue::Bool(true)),
+                ("runs".into(), AttrValue::I64(1)),
+                ("ids".into(), AttrValue::Bool(true)),
+                ("bits".into(), AttrValue::Bool(true)),
+            ];
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(), composite_version: 1, target: b200,
+                operands: make_ops(false), results: make_rets(false), attrs, has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("b200 output_only sparse bwd plan") else {
+                panic!("B200 sparse output_only backward must be accepted");
+            };
+            assert_eq!(plan.scratch_buffers.len(), 1);
+            assert_eq!(plan.scratch_buffers[0].size_bytes, 4 * want_h_eff * 2 * 256);
+            let compiled = compile_b200(plan, make_ops(true), make_rets(true));
+            assert!(compiled.launches.len() >= 2, "must prepend row_support launch before bwd pass(es)");
+            assert!(compiled.launches[0].entry_symbol.starts_with("rime_attn_row_support_"));
+            for bwd_launch in &compiled.launches[1..] {
+                let ptx = match &bwd_launch.payload {
+                    CompiledKernelPayload::Ptx(text) => text,
+                    CompiledKernelPayload::Cubin(_) => panic!("expected PTX payload"),
+                };
+                assert!(ptx.contains("ptr_row_support"), "bwd pass must read precomputed ptr_row_support");
+                assert!(!ptx.contains("L_SUPPORT_FIND_"), "bwd pass must not emit per-KV-tile serial scan");
+            }
+        }
     }
 
     /// R10: CM02 compares the actual admitted one-pass atomic backward against the admitted stationary-`dQ`
@@ -5361,7 +5566,7 @@ mod tests {
         };
         let mb_facts = device_facts(TargetSm::Sm90a, h100.smem_per_block_optin, h100.sm_count).unwrap();
         let mb_cfg = mismatched_band.encode();
-        let (mb_passes, mb_gathered) = mismatched_band.attention_launches(&mb_cfg, mb_facts, &band_ops(true)).unwrap();
+        let (mb_passes, mb_gathered, _) = mismatched_band.attention_launches(&mb_cfg, mb_facts, &band_ops(true)).unwrap();
         assert_eq!(mb_passes.len(), 2);
         let mb_dq_abi = plan_attention_with_facts(&mb_passes[0].0, mb_facts).unwrap().formal_abi;
         let mb_dkv_abi = plan_attention_with_facts(&mb_passes[1].0, mb_facts).unwrap().formal_abi;

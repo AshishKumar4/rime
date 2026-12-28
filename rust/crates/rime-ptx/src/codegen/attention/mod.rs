@@ -1021,6 +1021,7 @@ pub fn plan_attention_with_facts(
         || surface.key_id_heads.is_some_and(|n|
             !surface.spans.is_some_and(|s| s.ids) || n != 1 && n != surface.heads)
         || surface.output_only && (forward || surface.delta || surface.fill)
+        || surface.precomputed_support && (forward || !surface.needs_precomputed_support(spec.walk_mask()))
         || packed > 1
             && (!gqa_packs
                 || surface.layout != AttentionLayout::Bshd
@@ -1721,6 +1722,11 @@ fn build_attention_formal_abi(
         roles.push(Role::DeviceArg(args.len() as u8));
         args.push(operand);
     }
+    if surface.precomputed_support {
+        let idx = scratch_specs.len() as u8;
+        roles.push(Role::Scratch(idx));
+        scratch_specs.push(row_support_scratch(surface.support_heads(), bounds, true));
+    }
     if surface.bias_grads && !gathers {
         let first = rets.len() - bias_terms.len();
         for (i, terms) in bias_terms.iter().enumerate() {
@@ -2028,6 +2034,548 @@ pub fn gathered_bias_grads(spec: &AttentionCodegenSpec, bias_at: u8) -> crate::c
     FormalScratchSpec { min_align: 16, size_factors, needs_initialized: true, writes_output: true }
 }
 
+fn scalar_helper_isa_request(target_sm: TargetSm, threads_per_block: u32) -> IsaRequest {
+    IsaRequest {
+        target_sm, mma_dtype: MmaDType::Bf16, tile_m: 16, tile_n: 8, tile_k: 16, stages: 1,
+        smem_bytes: 0, tmem_columns: 0, threads_per_block, cluster_ctas: 1,
+        allow_nonportable_cluster: false, uses_tma: false, uses_mma: false,
+        uses_cta_group_2: false, uses_clc: false, uses_pdl: false,
+    }
+}
+
+/// Scratch buffer specification for precomputed per-row `at_most_one` support flags (`u32 [B, H_eff, Sq]`),
+/// shared by `emit_attention_row_support_ptx` (producer) and `build_attention_formal_abi` (consumer).
+pub fn row_support_scratch(
+    support_heads: u32,
+    starts_arg: u8,
+    consumer: bool,
+) -> crate::codegen::abi::FormalScratchSpec {
+    use crate::codegen::abi::{FormalScratchSpec, ScratchFactor};
+    FormalScratchSpec {
+        min_align: 16,
+        size_factors: [
+            ScratchFactor::Fixed(4 * u64::from(support_heads.max(1))),
+            ScratchFactor::ArgDim { arg: starts_arg, dim: 0 },
+            ScratchFactor::ArgDim { arg: starts_arg, dim: 1 },
+            ScratchFactor::One,
+        ],
+        needs_initialized: true,
+        writes_output: !consumer,
+    }
+}
+
+/// Emits the telescoping 64-bit byte address `%rd_sup_ptr` into `ptr_row_support` for row
+/// `(batch=%r_batch, head=head_reg, q=query_reg)` (`((batch * h_eff + head) * seq_q + q) * 4`).
+/// Shared by `emit_attention_row_support_ptx` (producer) and `bwd::emit_gradient_row` (consumer)
+/// so both index the exact same scratch layout and prove ABI-wide bounds identically.
+pub(super) fn emit_row_support_ptr(body: &mut Vec<String>, h_eff: u32, head_reg: &str, query_reg: &str) {
+    if h_eff == 1 {
+        body.push("mul.wide.u32 %rd_sup_off, %r_batch, %r_seq_q;".into());
+    } else {
+        body.extend([
+            "mul.wide.u32 %rd_sup_off, %r_batch, %r_seq_q;".into(),
+            format!("mul.lo.u64 %rd_sup_off, %rd_sup_off, {h_eff};"),
+            format!("mul.wide.u32 %rd_sup_q, {head_reg}, %r_seq_q;"),
+            "add.u64 %rd_sup_off, %rd_sup_off, %rd_sup_q;".into(),
+        ]);
+    }
+    body.extend([
+        format!("cvt.u64.u32 %rd_sup_q, {query_reg};"),
+        "add.u64 %rd_sup_off, %rd_sup_off, %rd_sup_q;".into(),
+        "shl.b64 %rd_sup_off, %rd_sup_off, 2;".into(),
+        "ld.param.u64 %rd_sup_ptr, [ptr_row_support];".into(),
+        "cvta.to.global.u64 %rd_sup_ptr, %rd_sup_ptr;".into(),
+        "add.u64 %rd_sup_ptr, %rd_sup_ptr, %rd_sup_off;".into(),
+    ]);
+}
+
+/// Emits a certified warp-parallel kernel that computes the exact per-row `at_most_one` visible-key flag
+/// (`u32`, `1` iff at most one distinct key is visible to row `(b, h, q)`, else `0`) once into `ptr_row_support`
+/// so every backward KV tile reads it in `O(1)` instead of rescanning sparse spans.
+pub fn emit_attention_row_support_ptx(
+    mask: AttentionMask,
+    spans: KeySpans,
+    key_id_heads: Option<u32>,
+    heads: u32,
+    target_sm: TargetSm,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    use crate::codegen::abi::{
+        DimConstraint as Dim, FormalBufferSpec, FormalKernelAbi, FormalParamRole as Role, GridDimRule,
+        ScalarParamRule, dtype_bit,
+    };
+    use crate::codegen::tma::BufferDType;
+
+    if spans.runs == 0 || !(spans.runs > 1 || spans.bits || spans.ids) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+    }
+    if matches!(mask, AttentionMask::SlidingWindow { window_size: 0 | 1 }) {
+        return Err(AttentionPlanError::InvalidWindowSize.into());
+    }
+    let h_eff = match key_id_heads {
+        Some(n) if n > 1 => heads,
+        _ => 1,
+    };
+    if h_eff == 0 || h_eff > u32::from(u16::MAX) {
+        return Err(AttentionPlanError::InvalidGqaRatio.into());
+    }
+    let threads = 128u32;
+    let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+    let scalar_u32 = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) };
+    let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
+    let buffer = |dims: &[Dim]| FormalBufferSpec {
+        dtype_mask: i32_mask,
+        rank: Some(dims.len() as u8),
+        dims: std::array::from_fn(|i| dims.get(i).copied().unwrap_or(Dim::AnyPos)),
+        same_dtype_as_arg: None,
+    };
+    let batch = Dim::EqArgDim { arg: 0, dim: 0 };
+    let seq_q = Dim::EqArgDim { arg: 0, dim: 1 };
+    let bound = if spans.runs == 1 {
+        buffer(&[Dim::AnyPos, Dim::AnyPos])
+    } else {
+        buffer(&[Dim::AnyPos, Dim::AnyPos, Dim::Fixed(u64::from(spans.runs))])
+    };
+    let bound_eq = if spans.runs == 1 {
+        buffer(&[batch, seq_q])
+    } else {
+        buffer(&[batch, seq_q, Dim::Fixed(u64::from(spans.runs))])
+    };
+
+    let mut params = vec![pointer("ptr_span_start"), pointer("ptr_span_end")];
+    let mut arg_specs = vec![bound, bound_eq];
+    let mut param_roles = vec![Role::DeviceArg(0), Role::DeviceArg(1)];
+    if spans.ids {
+        params.extend([pointer("ptr_query_ids"), pointer("ptr_key_ids")]);
+        param_roles.extend([Role::DeviceArg(arg_specs.len() as u8), Role::DeviceArg((arg_specs.len() + 1) as u8)]);
+        arg_specs.push(buffer(&[batch, seq_q]));
+        arg_specs.push(match key_id_heads {
+            Some(n) => buffer(&[batch, Dim::Fixed(u64::from(n)), Dim::AnyPos]),
+            None => buffer(&[batch, Dim::AnyPos]),
+        });
+    }
+    let bits_arg = arg_specs.len() as u8;
+    if spans.bits {
+        params.push(pointer("ptr_key_bits"));
+        param_roles.push(Role::DeviceArg(bits_arg));
+        arg_specs.push(buffer(&[batch, Dim::AnyPos, seq_q]));
+    }
+    params.push(pointer("ptr_row_support"));
+    param_roles.push(Role::Scratch(0));
+    let mut scalar_rules = vec![ScalarParamRule::Any; param_roles.len()];
+    params.extend([scalar_u32("seq_q"), scalar_u32("seq_kv")]);
+    param_roles.extend([Role::ScalarU32, Role::ScalarU32]);
+    scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+    scalar_rules.push(if spans.ids {
+        ScalarParamRule::EqArgDim { arg: 3, dim: if key_id_heads.is_some() { 2 } else { 1 } }
+    } else {
+        ScalarParamRule::Any
+    });
+    if spans.bits {
+        params.push(scalar_u32("key_words"));
+        param_roles.push(Role::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: bits_arg, dim: 1 });
+    }
+
+    let mut body: Vec<String> = vec![
+        "mov.u32 %r_tid, %tid.x;".into(),
+        "shr.u32 %r_warp, %r_tid, 5;".into(),
+        "and.b32 %r_lane, %r_tid, 31;".into(),
+        "mov.u32 %r_bx, %ctaid.x;".into(),
+        "mov.u32 %r_batch, %ctaid.y;".into(),
+        "mov.u32 %r_head, %ctaid.z;".into(),
+        "mad.lo.u32 %r_q, %r_bx, 4, %r_warp;".into(),
+        "ld.param.u32 %r_seq_q, [seq_q];".into(),
+        "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
+        "setp.ge.u32 %p_oob, %r_q, %r_seq_q;".into(),
+        "@%p_oob bra L_EXIT;".into(),
+        format!("mad.lo.u32 %r_bh, %r_batch, {h_eff}, %r_head;"),
+        "mov.u32 %r_begin, 0;".into(),
+        "mov.u32 %r_end, %r_seq_kv;".into(),
+    ];
+    if mask != AttentionMask::Full {
+        body.extend([
+            "add.u32 %r_q1, %r_q, 1;".into(),
+            "min.u32 %r_end, %r_end, %r_q1;".into(),
+        ]);
+        if let AttentionMask::SlidingWindow { window_size } = mask {
+            body.extend([
+                format!("max.u32 %r_q1, %r_q1, {window_size};"),
+                format!("sub.u32 %r_q1, %r_q1, {window_size};"),
+                "max.u32 %r_begin, %r_begin, %r_q1;".into(),
+            ]);
+        }
+    }
+    body.extend([
+        "mul.wide.u32 %rd_bq, %r_batch, %r_seq_q;".into(),
+        "cvt.u64.u32 %rd_off, %r_q;".into(),
+        "add.u64 %rd_bq, %rd_bq, %rd_off;".into(),
+        format!("mul.lo.u64 %rd_off, %rd_bq, {};", 4 * spans.runs),
+        "ld.param.u64 %rd_start, [ptr_span_start];".into(),
+        "cvta.to.global.u64 %rd_start, %rd_start;".into(),
+        "add.u64 %rd_start, %rd_start, %rd_off;".into(),
+        "ld.param.u64 %rd_end, [ptr_span_end];".into(),
+        "cvta.to.global.u64 %rd_end, %rd_end;".into(),
+        "add.u64 %rd_end, %rd_end, %rd_off;".into(),
+    ]);
+    if spans.ids {
+        body.extend([
+            "shl.b64 %rd_off, %rd_bq, 2;".into(),
+            "ld.param.u64 %rd_ptr, [ptr_query_ids];".into(),
+            "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into(),
+            "add.u64 %rd_ptr, %rd_ptr, %rd_off;".into(),
+            "ld.global.u32 %r_qid, [%rd_ptr];".into(),
+            "mul.wide.u32 %rd_off, %r_bh, %r_seq_kv;".into(),
+            "shl.b64 %rd_off, %rd_off, 2;".into(),
+            "ld.param.u64 %rd_kids, [ptr_key_ids];".into(),
+            "cvta.to.global.u64 %rd_kids, %rd_kids;".into(),
+            "add.u64 %rd_kids, %rd_kids, %rd_off;".into(),
+        ]);
+    }
+    if spans.bits {
+        body.extend([
+            "ld.param.u32 %r_words, [key_words];".into(),
+            "mul.wide.u32 %rd_off, %r_batch, %r_words;".into(),
+            "cvt.u64.u32 %rd_ptr, %r_seq_q;".into(),
+            "mul.lo.u64 %rd_off, %rd_off, %rd_ptr;".into(),
+            "cvt.u64.u32 %rd_ptr, %r_q;".into(),
+            "add.u64 %rd_off, %rd_off, %rd_ptr;".into(),
+            "shl.b64 %rd_off, %rd_off, 2;".into(),
+            "ld.param.u64 %rd_bits, [ptr_key_bits];".into(),
+            "cvta.to.global.u64 %rd_bits, %rd_bits;".into(),
+            "add.u64 %rd_bits, %rd_bits, %rd_off;".into(),
+        ]);
+    }
+    body.extend(["mov.u32 %r_seen, 0;".into(), "mov.u32 %r_first, 0;".into()]);
+
+    let needs_bits_loop =
+        !matches!(mask, AttentionMask::SlidingWindow { window_size } if window_size <= 993);
+    for r in 0..spans.runs {
+        body.extend([
+            format!("ld.global.u32 %r_lo, [%rd_start + {}];", 4 * r),
+            "max.s32 %r_lo, %r_lo, 0;".into(),
+            format!("ld.global.u32 %r_hi, [%rd_end + {}];", 4 * r),
+            "max.s32 %r_hi, %r_hi, 0;".into(),
+            "max.u32 %r_lo, %r_lo, %r_begin;".into(),
+            "min.u32 %r_hi, %r_hi, %r_end;".into(),
+            "setp.ge.u32 %p_skip, %r_lo, %r_hi;".into(),
+            format!("@%p_skip bra L_RUN_NEXT_{r};"),
+        ]);
+        if !spans.bits && !spans.ids {
+            body.extend([
+                "sub.u32 %r_len, %r_hi, %r_lo;".into(),
+                "setp.ge.u32 %p_two, %r_len, 2;".into(),
+                "@%p_two bra L_TWO;".into(),
+            ]);
+            if r == 0 {
+                body.extend(["mov.u32 %r_first, %r_lo;".into(), "mov.u32 %r_seen, 1;".into()]);
+            } else {
+                body.extend([
+                    "setp.eq.u32 %p_t, %r_seen, 0;".into(),
+                    format!("@%p_t bra L_RUN_FIRST_{r};"),
+                    "setp.ne.u32 %p_two, %r_lo, %r_first;".into(),
+                    "@%p_two bra L_TWO;".into(),
+                    format!("bra L_RUN_NEXT_{r};"),
+                    format!("L_RUN_FIRST_{r}:"),
+                    "mov.u32 %r_first, %r_lo;".into(),
+                    "mov.u32 %r_seen, 1;".into(),
+                ]);
+            }
+        } else if spans.bits && !spans.ids {
+            body.extend([
+                "setp.eq.u32 %p_skip, %r_words, 0;".into(),
+                format!("@%p_skip bra L_RUN_NEXT_{r};"),
+                "sub.u32 %r_hi_m1, %r_hi, 1;".into(),
+                "shr.u32 %r_w_start, %r_lo, 5;".into(),
+                "shr.u32 %r_w_end_run, %r_hi_m1, 5;".into(),
+                "sub.u32 %r_words_m1, %r_words, 1;".into(),
+                "min.u32 %r_w_end, %r_w_end_run, %r_words_m1;".into(),
+                "setp.gt.u32 %p_skip, %r_w_start, %r_w_end;".into(),
+                format!("@%p_skip bra L_RUN_NEXT_{r};"),
+                "and.b32 %r_lo_bit, %r_lo, 31;".into(),
+                "and.b32 %r_hi_bit, %r_hi_m1, 31;".into(),
+                "sub.u32 %r_hi_sh, 31, %r_hi_bit;".into(),
+                "mov.u32 %r_w_base, %r_w_start;".into(),
+                format!("L_BITS_LOOP_{r}:"),
+                "add.u32 %r_w, %r_w_base, %r_lane;".into(),
+                "setp.le.u32 %p_in, %r_w, %r_w_end;".into(),
+                "setp.ge.u32 %p_t, %r_w, %r_w_base;".into(),
+                "and.pred %p_in, %p_in, %p_t;".into(),
+                "mov.u32 %r_word, 0;".into(),
+                format!("@!%p_in bra L_BITS_MASK_{r};"),
+                "mul.wide.u32 %rd_off, %r_w, %r_seq_q;".into(),
+                "shl.b64 %rd_off, %rd_off, 2;".into(),
+                "add.u64 %rd_ptr, %rd_bits, %rd_off;".into(),
+                "ld.global.u32 %r_word, [%rd_ptr];".into(),
+                "setp.eq.u32 %p_t, %r_w, %r_w_start;".into(),
+                "mov.u32 %r_m, 0xffffffff;".into(),
+                "shl.b32 %r_m, %r_m, %r_lo_bit;".into(),
+                "@%p_t and.b32 %r_word, %r_word, %r_m;".into(),
+                "setp.eq.u32 %p_t, %r_w, %r_w_end_run;".into(),
+                "mov.u32 %r_m, 0xffffffff;".into(),
+                "shr.u32 %r_m, %r_m, %r_hi_sh;".into(),
+                "@%p_t and.b32 %r_word, %r_word, %r_m;".into(),
+                format!("L_BITS_MASK_{r}:"),
+                "popc.b32 %r_c, %r_word;".into(),
+            ]);
+            if spans.runs == 1 {
+                for delta in [16u32, 8, 4, 2, 1] {
+                    body.extend([
+                        format!("shfl.sync.bfly.b32 %r_m, %r_c, {delta}, 31, 0xffffffff;"),
+                        "add.u32 %r_c, %r_c, %r_m;".into(),
+                    ]);
+                }
+                body.extend([
+                    "add.u32 %r_seen, %r_seen, %r_c;".into(),
+                    "setp.ge.u32 %p_two, %r_seen, 2;".into(),
+                    "@%p_two bra L_TWO;".into(),
+                ]);
+            } else {
+                body.extend([
+                    "setp.ge.u32 %p_t, %r_c, 2;".into(),
+                    "vote.sync.ballot.b32 %r_m, %p_t, 0xffffffff;".into(),
+                    "setp.ne.u32 %p_two, %r_m, 0;".into(),
+                    "@%p_two bra L_TWO;".into(),
+                    "setp.ne.u32 %p_t, %r_c, 0;".into(),
+                    "vote.sync.ballot.b32 %r_m, %p_t, 0xffffffff;".into(),
+                    "popc.b32 %r_k, %r_m;".into(),
+                    "setp.ge.u32 %p_two, %r_k, 2;".into(),
+                    "@%p_two bra L_TWO;".into(),
+                    "setp.eq.u32 %p_t, %r_k, 0;".into(),
+                    format!("@%p_t bra L_BITS_STEP_{r};"),
+                    "sub.u32 %r_src, %r_m, 1;".into(),
+                    "xor.b32 %r_src, %r_src, %r_m;".into(),
+                    "popc.b32 %r_src, %r_src;".into(),
+                    "sub.u32 %r_src, %r_src, 1;".into(),
+                    "sub.u32 %r_key, %r_word, 1;".into(),
+                    "xor.b32 %r_key, %r_key, %r_word;".into(),
+                    "popc.b32 %r_key, %r_key;".into(),
+                    "sub.u32 %r_key, %r_key, 1;".into(),
+                    "shl.b32 %r_base, %r_w, 5;".into(),
+                    "add.u32 %r_key, %r_base, %r_key;".into(),
+                    "shfl.sync.idx.b32 %r_key, %r_key, %r_src, 31, 0xffffffff;".into(),
+                    "setp.eq.u32 %p_t, %r_seen, 0;".into(),
+                    format!("@%p_t bra L_BITS_FIRST_{r};"),
+                    "setp.ne.u32 %p_two, %r_key, %r_first;".into(),
+                    "@%p_two bra L_TWO;".into(),
+                    format!("bra L_BITS_STEP_{r};"),
+                    format!("L_BITS_FIRST_{r}:"),
+                    "mov.u32 %r_first, %r_key;".into(),
+                    "mov.u32 %r_seen, 1;".into(),
+                ]);
+            }
+            body.push(format!("L_BITS_STEP_{r}:"));
+            if needs_bits_loop {
+                body.extend([
+                    "sub.u32 %r_rem, %r_w_end, %r_w_base;".into(),
+                    "setp.lt.u32 %p_skip, %r_rem, 32;".into(),
+                    format!("@%p_skip bra L_RUN_NEXT_{r};"),
+                    "add.u32 %r_w_base, %r_w_base, 32;".into(),
+                    format!("bra L_BITS_LOOP_{r};"),
+                ]);
+            }
+        } else {
+            if spans.bits {
+                body.extend([
+                    "setp.eq.u32 %p_skip, %r_words, 0;".into(),
+                    format!("@%p_skip bra L_RUN_NEXT_{r};"),
+                ]);
+            }
+            body.extend([
+                "sub.u32 %r_hi_m1, %r_hi, 1;".into(),
+                "shr.u32 %r_w, %r_lo, 5;".into(),
+                "shr.u32 %r_w_end, %r_hi_m1, 5;".into(),
+            ]);
+            if spans.bits {
+                body.extend([
+                    "sub.u32 %r_words_m1, %r_words, 1;".into(),
+                    "min.u32 %r_w_end, %r_w_end, %r_words_m1;".into(),
+                    "setp.gt.u32 %p_skip, %r_w, %r_w_end;".into(),
+                    format!("@%p_skip bra L_RUN_NEXT_{r};"),
+                ]);
+            }
+            body.push(format!("L_IDS_LOOP_{r}:"));
+            if spans.bits {
+                body.extend([
+                    "mul.wide.u32 %rd_off, %r_w, %r_seq_q;".into(),
+                    "shl.b64 %rd_off, %rd_off, 2;".into(),
+                    "add.u64 %rd_ptr, %rd_bits, %rd_off;".into(),
+                    "ld.global.u32 %r_word, [%rd_ptr];".into(),
+                    "setp.eq.u32 %p_t, %r_word, 0;".into(),
+                    format!("@%p_t bra L_IDS_STEP_{r};"),
+                ]);
+            }
+            body.extend([
+                "shl.b32 %r_base, %r_w, 5;".into(),
+                "add.u32 %r_k, %r_base, %r_lane;".into(),
+                "setp.ge.u32 %p_in, %r_k, %r_lo;".into(),
+                "setp.lt.u32 %p_t, %r_k, %r_hi;".into(),
+                "and.pred %p_in, %p_in, %p_t;".into(),
+            ]);
+            if spans.bits {
+                body.extend([
+                    "shr.u32 %r_c, %r_word, %r_lane;".into(),
+                    "and.b32 %r_c, %r_c, 1;".into(),
+                    "setp.ne.u32 %p_t, %r_c, 0;".into(),
+                    "and.pred %p_in, %p_in, %p_t;".into(),
+                ]);
+            }
+            body.extend([
+                "mov.u32 %r_kid, 0;".into(),
+                format!("@!%p_in bra L_IDS_CMP_{r};"),
+                "mul.wide.u32 %rd_off, %r_k, 4;".into(),
+                "add.u64 %rd_ptr, %rd_kids, %rd_off;".into(),
+                "ld.global.u32 %r_kid, [%rd_ptr];".into(),
+                format!("L_IDS_CMP_{r}:"),
+                "setp.eq.u32 %p_t, %r_kid, %r_qid;".into(),
+                "and.pred %p_in, %p_in, %p_t;".into(),
+                "vote.sync.ballot.b32 %r_m, %p_in, 0xffffffff;".into(),
+            ]);
+            if spans.runs > 1 {
+                body.extend([
+                    "setp.eq.u32 %p_t, %r_seen, 1;".into(),
+                    "shr.u32 %r_src, %r_first, 5;".into(),
+                    "setp.eq.u32 %p_in, %r_src, %r_w;".into(),
+                    "and.pred %p_t, %p_t, %p_in;".into(),
+                    "and.b32 %r_src, %r_first, 31;".into(),
+                    "mov.u32 %r_key, 1;".into(),
+                    "shl.b32 %r_key, %r_key, %r_src;".into(),
+                    "not.b32 %r_key, %r_key;".into(),
+                    "@%p_t and.b32 %r_m, %r_m, %r_key;".into(),
+                ]);
+            }
+            body.extend([
+                "setp.eq.u32 %p_t, %r_m, 0;".into(),
+                format!("@%p_t bra L_IDS_STEP_{r};"),
+                "popc.b32 %r_c, %r_m;".into(),
+                "add.u32 %r_seen, %r_seen, %r_c;".into(),
+                "setp.ge.u32 %p_two, %r_seen, 2;".into(),
+                "@%p_two bra L_TWO;".into(),
+            ]);
+            if spans.runs > 1 {
+                body.extend([
+                    "sub.u32 %r_key, %r_m, 1;".into(),
+                    "xor.b32 %r_key, %r_key, %r_m;".into(),
+                    "popc.b32 %r_key, %r_key;".into(),
+                    "sub.u32 %r_key, %r_key, 1;".into(),
+                    "add.u32 %r_first, %r_base, %r_key;".into(),
+                ]);
+            }
+            body.extend([
+                format!("L_IDS_STEP_{r}:"),
+                "setp.eq.u32 %p_skip, %r_w, %r_w_end;".into(),
+                format!("@%p_skip bra L_RUN_NEXT_{r};"),
+                "add.u32 %r_w, %r_w, 1;".into(),
+                format!("bra L_IDS_LOOP_{r};"),
+            ]);
+        }
+        body.push(format!("L_RUN_NEXT_{r}:"));
+    }
+
+    body.extend([
+        "bra L_EXIT;".into(),
+        "L_TWO:".into(),
+        "setp.ne.u32 %p_t, %r_lane, 0;".into(),
+        "@%p_t bra L_EXIT;".into(),
+    ]);
+    emit_row_support_ptr(&mut body, h_eff, "%r_head", "%r_q");
+    body.extend([
+        "red.global.or.b32 [%rd_sup_ptr], 1;".into(),
+        "L_EXIT:".into(),
+        "ret;".into(),
+    ]);
+
+    let mask_tag = match mask {
+        AttentionMask::Full => "full".into(),
+        AttentionMask::Causal => "causal".into(),
+        AttentionMask::SlidingWindow { window_size } => format!("sw{window_size}"),
+    };
+    let mut b32_regs: Vec<&str> = vec![
+        "%r_tid", "%r_warp", "%r_lane", "%r_bx", "%r_batch", "%r_head", "%r_bh", "%r_q", "%r_seq_q", "%r_seq_kv",
+        "%r_begin", "%r_end", "%r_q1", "%r_seen", "%r_first", "%r_lo", "%r_hi", "%r_len", "%r_out",
+    ];
+    if spans.bits || spans.ids {
+        b32_regs.extend([
+            "%r_hi_m1", "%r_w", "%r_w_start", "%r_w_end", "%r_w_end_run", "%r_w_base", "%r_words", "%r_words_m1",
+            "%r_lo_bit", "%r_hi_bit", "%r_hi_sh", "%r_word", "%r_m", "%r_c", "%r_k", "%r_base", "%r_src", "%r_key",
+            "%r_rem", "%r_qid", "%r_kid",
+        ]);
+    }
+    let mut kernel = PtxKernel {
+        name: format!(
+            "rime_attn_row_support_{mask_tag}_r{}_i{}_b{}_h{h_eff}",
+            spans.runs,
+            u8::from(spans.ids),
+            u8::from(spans.bits),
+        ),
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: None,
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls: vec![
+            PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_skip", "%p_two", "%p_t", "%p_in", "%p_single"]),
+            PtxRegDecl::named(PtxType::B32, &b32_regs),
+            PtxRegDecl::named(
+                PtxType::U64,
+                &["%rd_bq", "%rd_off", "%rd_ptr", "%rd_start", "%rd_end", "%rd_kids", "%rd_bits", "%rd_sup_ptr", "%rd_sup_off", "%rd_sup_q"],
+            ),
+        ],
+        body: body.into(),
+    };
+    if spans.bits && !spans.ids && needs_bits_loop {
+        if mask != AttentionMask::Full {
+            kernel.body.samples.turns.push((0, 1, 1025));
+        }
+        kernel.body.samples.walk = Some(crate::codegen::inst::WalkExtent {
+            arg: bits_arg,
+            elements: 33,
+            lengths: 1,
+            keys: 1056,
+            spans: Some(0),
+            bits: None,
+        });
+    } else if spans.ids {
+        let kv_dim = if key_id_heads.is_some() { 2 } else { 1 };
+        kernel.body.samples.turns.push((3, kv_dim, 64));
+        kernel.body.samples.walk = Some(crate::codegen::inst::WalkExtent {
+            arg: 0,
+            elements: 33,
+            lengths: 2,
+            keys: 64,
+            spans: Some(0),
+            bits: spans.bits.then_some(bits_arg),
+        });
+    }
+    let abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        tma_expectations: Vec::new(),
+        arg_specs,
+        ret_specs: Vec::new(),
+        scratch_specs: vec![row_support_scratch(h_eff, 0, false)],
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1; 3],
+        grid_rules: [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: 4, mul: 1 },
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(h_eff),
+        ],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        starts: Default::default(),
+        ptx_blake3: [0; 32],
+    };
+    let request = scalar_helper_isa_request(target_sm, threads);
+    let facts = NvidiaTargetFacts::for_sm(target_sm).map_err(AttentionPlanError::Legalize)?;
+    let plan = legalize_nvidia_request_with_facts(request, facts).map_err(AttentionPlanError::Legalize)?;
+    certify_kernel(Emitter::AttentionBackward, facts, plan, 0, kernel, abi)
+}
+
 /// The launch after a backward that gathers its bias's gradient (`AttentionSurface::gathers_bias_grads`): each term of the
 /// gradient, from its storage's zeros (`ptr_init`, whose memory the result `ptr_out` is), plus that term of each batch
 /// row and query head that shares it, in their order, from the backward's scratch (`ptr_gathered`, the launch's:
@@ -2183,25 +2731,7 @@ pub fn emit_gathered_bias_sum(
         starts: Default::default(),
         ptx_blake3: [0; 32],
     };
-    let request = IsaRequest {
-        target_sm,
-        // It multiplies nothing.
-        mma_dtype: MmaDType::Bf16,
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: 0,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: false,
-    };
+    let request = scalar_helper_isa_request(target_sm, threads);
     let plan = legalize_nvidia_request_with_facts(request, facts).map_err(AttentionPlanError::Legalize)?;
     certify_kernel(Emitter::AttentionBackward, facts, plan, 0, kernel, abi)
 }
@@ -13127,6 +13657,60 @@ pub(crate) mod tests {
                 assert!(emitted.ptx_text.contains("L_WAIT_SM_META:"), "{tag}: expected SMEM sparse metadata barrier");
                 assert!(emitted.ptx_text.contains("L_SM_MIXED_DOC:"), "{tag}: expected uniform/mixed doc fast path");
             }
+        }
+
+        // Precomputed per-row `at_most_one` support kernel (`emit_attention_row_support_ptx`) + `O(1)` consumer
+        // backward across Ampere, Hopper, and Blackwell (`runs>1`, `bits`, `ids`, `[B, Hq, K]`, `SlidingWindow`).
+        for (mask, spans, kid_heads) in [
+            (AttentionMask::Causal, KeySpans { runs: 2, ids: false, bits: false }, None),
+            (AttentionMask::Full, KeySpans { runs: 1, ids: false, bits: true }, None),
+            (AttentionMask::Causal, KeySpans { runs: 2, ids: false, bits: true }, None),
+            (AttentionMask::SlidingWindow { window_size: 64 }, KeySpans { runs: 1, ids: false, bits: true }, None),
+            (AttentionMask::Causal, KeySpans { runs: 1, ids: true, bits: false }, None),
+            (AttentionMask::SlidingWindow { window_size: 64 }, KeySpans { runs: 1, ids: true, bits: true }, Some(1)),
+            (AttentionMask::Causal, KeySpans { runs: 2, ids: true, bits: true }, Some(4)),
+        ] {
+            let scan = emit_attention_row_support_ptx(mask, spans, kid_heads, 4, TargetSm::Sm100a)
+                .unwrap_or_else(|e| panic!("row_support {mask:?} {spans:?} {kid_heads:?}: {e}"));
+            assert_eq!(scan.formal_abi.scratch_specs.len(), 1);
+            assert!(scan.formal_abi.scratch_specs[0].needs_initialized);
+            assert!(scan.formal_abi.scratch_specs[0].writes_output);
+        }
+        for (sm, dir, layout, kid_heads, bq, bkv) in [
+            (TargetSm::Sm80, AttentionDirection::BackwardDkvDq, AttentionLayout::Bshd, Some(4), 64u32, 64u32),
+            (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, AttentionLayout::Bshd, Some(4), 64, 64),
+            (TargetSm::Sm100a, AttentionDirection::BackwardDkvDq, AttentionLayout::Bshd, Some(4), 64, 64),
+            (TargetSm::Sm100a, AttentionDirection::BackwardDq, AttentionLayout::Bshd, Some(4), 64, 64),
+            (TargetSm::Sm100a, AttentionDirection::BackwardDkvDq, AttentionLayout::Bhsd, None, 64, 64),
+            (TargetSm::Sm100a, AttentionDirection::BackwardDkvDq, AttentionLayout::Bhsd, Some(4), 64, 64),
+        ] {
+            let bwd_sup = AttentionCodegenSpec {
+                symbol: format!("rime_test_row_support_{sm:?}_{dir:?}_{layout:?}_{}", kid_heads.unwrap_or(1)),
+                target_sm: sm,
+                direction: dir,
+                block_q: bq,
+                block_kv: bkv,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                gqa_ratio: 2,
+                surface: AttentionSurface {
+                    layout,
+                    heads: 4,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                    key_id_heads: kid_heads,
+                    output_only: true,
+                    precomputed_support: true,
+                    ..AttentionSurface::default()
+                },
+                ..bshd_fwd("".into(), sm, bq, AttentionMask::Causal, AttentionSurface::default())
+            };
+            let emitted = emit_attention_ptx(&bwd_sup).unwrap_or_else(|e| panic!("bwd precomputed_support {sm:?} {dir:?}: {e}"));
+            assert!(emitted.ptx_text.contains("ptr_row_support"));
+            assert!(!emitted.ptx_text.contains("L_SUPPORT_FIND_"), "precomputed_support must not emit per-tile serial scan");
+            assert_eq!(emitted.formal_abi.scratch_specs.len(), 1);
+            assert!(emitted.formal_abi.scratch_specs[0].needs_initialized);
+            assert!(!emitted.formal_abi.scratch_specs[0].writes_output);
         }
     }
 }
