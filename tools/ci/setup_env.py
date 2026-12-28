@@ -18,13 +18,14 @@ PACKAGING_PKGS = (
     "ziglang==0.17.1",
     "cargo-zigbuild==0.25.0",
 )
-# Build-time CUDA 13.4 headers + libclang for `bindgen` in `rime-pjrt-cuda` (`cuda-bindings`);
-# never bundled in the wheel (`libcuda.so.1` and `libnccl.so.2` are loaded via `dlopen` at runtime).
+# Build-time CUDA 13.0 headers + libclang for `bindgen` in `rime-pjrt-cuda` (`cuda-bindings`);
+# building against 13.0 (driver 580+) covers CUDA 13.0..13.4 hosts without requiring 13.4 drivers
+# (`libcuda.so.1` and `libnccl.so.2` are loaded via `dlopen` at runtime, zero NVIDIA files bundled).
 CUDA_HEADER_PKGS = (
-    "nvidia-cuda-runtime==13.4.92",
-    "nvidia-cuda-crt==13.4.92",
+    "nvidia-cuda-runtime==13.0.88",
+    "nvidia-cuda-crt==13.0.88",
     "nvidia-curand==10.4.4.72",
-    "nvidia-cuda-nvcc==13.4.92",
+    "nvidia-cuda-nvcc==13.0.88",
     "libclang==18.1.1",
 )
 PTXAS_PKGS = ("nvidia-cuda-nvcc==13.4.92",)

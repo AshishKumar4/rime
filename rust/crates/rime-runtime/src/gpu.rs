@@ -18,6 +18,43 @@ pub use crate::workspace::WorkspaceMemory;
 use crate::workspace::{MemoryTracker, Workspace};
 use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
 
+/// Minimum CUDA driver version `rime_cuda` supports (CUDA 13.0 / NVIDIA driver 580+).
+pub const MIN_CUDA_DRIVER_VERSION: i32 = 13_000;
+
+/// CUDA driver version that introduced `CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE` (CUDA 12.9).
+pub const CHILD_GRAPH_MOVE_CUDA_VERSION: i32 = 12_090;
+
+/// Returns the live CUDA driver version (`major * 1000 + minor * 10`, e.g. `12080` for CUDA 12.8).
+pub fn driver_version() -> Result<i32, DriverError> {
+    let mut version: c_int = 0;
+    // SAFETY: `version` is a valid out-pointer for `cuDriverGetVersion`.
+    unsafe { sys::cuDriverGetVersion(&mut version) }.result()?;
+    Ok(version)
+}
+
+/// Probes `libcuda.so.1`'s `cuDriverGetVersion` directly without triggering `cuda-bindings`'s
+/// build-time driver floor check, returning `None` when no CUDA driver library is present.
+pub fn probe_driver_version() -> Option<i32> {
+    type CuDriverGetVersion = unsafe extern "C" fn(*mut c_int) -> c_int;
+    // SAFETY: `libcuda.so.1` exposes the standard C symbol `cuDriverGetVersion(int*) -> CUresult`.
+    let lib = unsafe { libloading::Library::new("libcuda.so.1") }.ok()?;
+    // SAFETY: symbol signature matches CUDA Driver API `cuDriverGetVersion`.
+    let sym: libloading::Symbol<'_, CuDriverGetVersion> = unsafe { lib.get(b"cuDriverGetVersion\0") }.ok()?;
+    let mut version: c_int = 0;
+    // SAFETY: `version` is a valid aligned out-pointer.
+    let rc = unsafe { sym(&mut version) };
+    (rc == 0 && version > 0).then_some(version)
+}
+
+/// Formats the user-facing refusal message when a host's CUDA driver is older than CUDA 13.0.
+pub fn driver_too_old_message(version: i32) -> String {
+    format!(
+        "rime_cuda needs NVIDIA driver 580 or later (CUDA 13.0); this one is {}.{}",
+        version / 1000,
+        (version % 1000) / 10
+    )
+}
+
 /// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
 /// what was dropped before the device was done with it.
 ///

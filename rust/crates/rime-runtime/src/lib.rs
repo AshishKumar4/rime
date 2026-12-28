@@ -61,7 +61,10 @@ pub use rime_graph::{Kind as Collective, Reduction};
 
 pub use communicator::Communicator;
 pub use error::RuntimeError;
-pub use gpu::{Gpu, PoolHeld, Staging, WorkspaceMemory};
+pub use gpu::{
+    CHILD_GRAPH_MOVE_CUDA_VERSION, Gpu, MIN_CUDA_DRIVER_VERSION, PoolHeld, Staging,
+    WorkspaceMemory, driver_too_old_message, driver_version, probe_driver_version,
+};
 pub use graph::{Cancellation, Graph, Host, Rendezvous, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;

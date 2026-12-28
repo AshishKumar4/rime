@@ -24,11 +24,19 @@ use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, 
 use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Rendezvous, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
-/// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
+/// Maps the live CUDA driver version (`cuDriverGetVersion`) to its maximum supported PTX ISA.
+fn driver_ptx_for_cuda_version(version: i32) -> (u16, u16) {
+    match version {
+        ..12_080 => (8, 0),
+        12_080..12_090 => (8, 7),
+        12_090..13_000 => (8, 8),
+        13_000..13_010 => (9, 0),
+        _ => (9, 1),
+    }
+}
+
 pub(crate) const PLATFORM_NAME: &str = "rime_cuda";
 pub(crate) const PLATFORM_VERSION: &str = concat!("rime ", env!("CARGO_PKG_VERSION"), " on CUDA");
-
-const DRIVER_PTX: (u16, u16) = rime_pjrt::DEFAULT_DRIVER_PTX;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
@@ -204,6 +212,8 @@ impl Device {
     fn target(&self) -> Result<DeviceTarget, RuntimeError> {
         let context = self.gpu.context();
         let (major, minor) = context.compute_capability()?;
+        let (driver_ptx_major, driver_ptx_minor) =
+            driver_ptx_for_cuda_version(rime_runtime::driver_version()?);
         Ok(DeviceTarget {
             sm_major: major as u16,
             sm_minor: minor as u16,
@@ -214,17 +224,23 @@ impl Device {
             clock_mhz: 0,
             l2_bytes: self.gpu.l2_bytes()?,
             smem_per_block_optin: context.max_opt_in_shared_memory_per_block()?,
-            driver_ptx_major: DRIVER_PTX.0,
-            driver_ptx_minor: DRIVER_PTX.1,
+            driver_ptx_major,
+            driver_ptx_minor,
         })
     }
 }
 
 impl Cuda {
     pub(crate) fn open() -> Result<Self, Error> {
-        let count = Context::device_count()
-            .map_err(|why| Error::unavailable(RuntimeError::from(why).to_string()))?
-            as usize;
+        let count = Context::device_count().map_err(|why| {
+            if let Some(version) = rime_runtime::probe_driver_version()
+                && version < rime_runtime::MIN_CUDA_DRIVER_VERSION
+            {
+                Error::unavailable(rime_runtime::driver_too_old_message(version))
+            } else {
+                Error::unavailable(RuntimeError::from(why).to_string())
+            }
+        })? as usize;
         let mut devices = Vec::with_capacity(count);
         let mut targets = Vec::with_capacity(count);
         for ordinal in 0..count {
@@ -2495,5 +2511,17 @@ mod tests {
         let (pool_now, pool_most) = held.pool.expect("pool stats");
         assert!(pool_now >= held.in_use && pool_most >= pool_now);
         drop((src, dst, graph));
+    }
+
+    #[test]
+    fn driver_version_maps_to_ptx_isa_and_clear_floor_refusal() {
+        assert_eq!(driver_ptx_for_cuda_version(12_080), (8, 7));
+        assert_eq!(driver_ptx_for_cuda_version(12_090), (8, 8));
+        assert_eq!(driver_ptx_for_cuda_version(13_000), (9, 0));
+        assert_eq!(driver_ptx_for_cuda_version(13_040), (9, 1));
+        assert_eq!(
+            rime_runtime::driver_too_old_message(12_080),
+            "rime_cuda needs NVIDIA driver 580 or later (CUDA 13.0); this one is 12.8"
+        );
     }
 }
