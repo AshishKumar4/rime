@@ -1317,11 +1317,12 @@ fn build_gemm_plan(
                     );
                     let is_w_only = scale_mode.is_weight_only();
                     // The gather table after the offsets and the scales the mode reads: blockwise FP8's rows' and
-                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two.
+                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two; parted
+                    // weight-only (`b_parts == 2`) carries `sfb1` immediately after `sfb`.
                     let gather_op_idx = past + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                         5usize
                     } else if is_w_only {
-                        4usize
+                        4usize + past
                     } else {
                         3usize
                     };

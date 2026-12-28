@@ -1124,7 +1124,7 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
     plan: GemmLaunchPlan,
     cta_group: u32,
 ) -> u32 {
-    if req.epilogue.is_gated_packed() {
+    let base_chunk = if req.epilogue.is_gated_packed() {
         let local_n = plan.tile_n / cta_group;
         let seg = local_n / 2;
         let max_pair_chunk = (derive_drain_chunk_cols(plan.tile_n) / 2).min(seg);
@@ -1140,7 +1140,48 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
             || !matches!(req.epilogue, GemmEpilogue::Plain)
             || req.accumulate;
         derive_drain_chunk_cols_capped(plan.tile_n, if needs_elem_ops { 16 } else { 32 })
+    };
+    // Cap the drain chunk to the planned TMA epilogue atom width when a 2/3-stage tile's slack
+    // fits a 32 B or 64 B TMA atom (`128×160×128` F32 with 10 KiB slack -> 64 B atom, 16-col chunk).
+    let out_elem = req.output_dtype.element_bytes();
+    if super::plan::blackwell_dense_tma_epilogue_allowed(
+        req,
+        plan.exec_family(),
+        plan.uses_tma,
+        plan.b_uses_tma,
+        plan.splits,
+    ) {
+        if let Some(slack) = plan
+            .stage_stride_bytes
+            .checked_mul(plan.stages)
+            .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
+            .and_then(|base| plan.smem_bytes.checked_sub(base))
+        {
+            let (max_row_bytes, _, _) = super::plan::blackwell_epilogue_smem_box(
+                req,
+                plan.exec_family(),
+                plan.tile_m,
+                plan.tile_n,
+                cta_group,
+                plan.splits,
+                slack,
+                true,
+            );
+            if max_row_bytes > 0 && base_chunk.saturating_mul(out_elem) > max_row_bytes {
+                let cap_cols = max_row_bytes / out_elem;
+                let seg = if req.epilogue.is_gated_packed() {
+                    (plan.tile_n / cta_group) / 2
+                } else {
+                    plan.tile_n
+                };
+                let capped = derive_drain_chunk_cols_capped(seg, cap_cols);
+                if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
+                    return capped;
+                }
+            }
+        }
     }
+    base_chunk
 }
 
 /// Single owner for the Blackwell `tcgen05` non-TMA epilogue drain chunk width and coalesced

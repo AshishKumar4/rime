@@ -509,14 +509,13 @@ fn gemm_chains(
             } else {
                 0.0
             };
-            // On pipelined multi-stage TMA `tcgen05` rings (`!is_per_step && stages > 1`),
-            // `tma_ring_service` prices steady-state per-K-step MMA issue and L2/TMA service +
-            // ring-fill bounds; the dependent wait chain then pays only the exposed tile-end sync
-            // drain (`1 / tiles_per_cta` when double-buffered TMEM overlaps turns, `1.0` otherwise).
+            // On pipelined multi-stage TMA and weight-only `tcgen05` rings (`!is_per_step && stages > 1`),
+            // all K-steps accumulate into the same TMEM turn before one tile-end sync drain
+            // (`1 / tiles_per_cta` when double-buffered TMEM overlaps turns, `1.0` otherwise).
+            let tcgen05_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
             let products = if req.scale_mode.is_per_step()
                 || plan.stages <= 1
-                || !(a_tma || b_tma)
-                || req.scale_mode.is_weight_only()
+                || (!(a_tma || b_tma) && !tcgen05_wo)
             {
                 mma_steps
             } else if plan.tmem_turns > 1 {
@@ -8724,5 +8723,18 @@ mod tests {
             |p, _| if p.tile_k == 64 { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
         ).expect("deferred pass must keep wider padded tile_k admissible when admit requires it");
         assert_eq!(tgmm_wide_k.tile_k, 64);
+
+        // (e) Multi-stage pipelined Blackwell `tcgen05` weight-only drains TMEM once per tile
+        //     (amortized across double-buffered turns), not once per K64 MMA substep.
+        let wo_mx_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm, groups: 4, scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+            output_dtype: GemmOutputDType::F32, persistent: true, uses_pdl: false,
+            ..request(512, 128, 512)
+        };
+        let wo_mx_plan = crate::codegen::gemm::plan::derive_gemm_plan(wo_mx_req, b300).unwrap();
+        assert!(crate::codegen::gemm::plan::is_weight_only_tcgen05(wo_mx_req, wo_mx_plan) && wo_mx_plan.stages > 1);
+        let wo_chains = gemm_chains(&wo_mx_req, &wo_mx_plan, b300.family, GemmReads::NONE, DrainMode::default(), false).unwrap();
+        let wo_prod = wo_chains.iter().find(|c| c.products > 0.0).unwrap();
+        assert!(wo_prod.products <= 1.0, "pipelined tcgen05 weight_only must drain once per tile, got products={}", wo_prod.products);
     }
 }
