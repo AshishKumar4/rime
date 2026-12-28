@@ -7896,7 +7896,9 @@ def codegen.attention.plan.blackwell_rows_hold
   then ok true
   else
     if uses_cta_group_2
-    then ok false
+    then if is_bwd
+         then ok (rows = 64#u32)
+         else ok false
     else
       if rows = 64#u32
       then ok true
@@ -8594,6 +8596,740 @@ def codegen.attention.plan.prefill_ring_stages
     | some step =>
       let i4 ← codegen.legalize.ring_stages step
       codegen.attention.plan.at_most i4 refilled
+
+/-- [rime_ptx::codegen::attention::plan::bwd_pair_tmem_columns]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.bwd_pair_tmem_columns
+  (block_kv : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
+  (adds_query_grads : Bool) :
+  Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
+  := do
+  let dk ← head_dim / 2#u32
+  let dv ← value_dim / 2#u32
+  let dq ← if adds_query_grads
+             then ok dk
+             else ok 0#u32
+  let o ← lift (U32.checked_add dk dv)
+  match o with
+  | none =>
+    ok (core.result.Result.Err
+      codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+  | some v =>
+    let o1 ← lift (U32.checked_add v block_kv)
+    match o1 with
+    | none =>
+      ok (core.result.Result.Err
+        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+    | some v2 =>
+      let o2 ← lift (U32.checked_add v2 dq)
+      match o2 with
+      | none =>
+        ok (core.result.Result.Err
+          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+      | some v3 =>
+        if 0#u32 <= v3
+        then
+          if v3 <= 32#u32
+          then ok (core.result.Result.Ok 32#u32)
+          else
+            if 33#u32 <= v3
+            then
+              if v3 <= 64#u32
+              then ok (core.result.Result.Ok 64#u32)
+              else
+                if 65#u32 <= v3
+                then
+                  if v3 <= 128#u32
+                  then ok (core.result.Result.Ok 128#u32)
+                  else
+                    if 129#u32 <= v3
+                    then
+                      if v3 <= 256#u32
+                      then ok (core.result.Result.Ok 256#u32)
+                      else
+                        if 257#u32 <= v3
+                        then
+                          if v3 <= 512#u32
+                          then ok (core.result.Result.Ok 512#u32)
+                          else
+                            ok (core.result.Result.Err
+                              codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                    else
+                      if 257#u32 <= v3
+                      then
+                        if v3 <= 512#u32
+                        then ok (core.result.Result.Ok 512#u32)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                else
+                  if 129#u32 <= v3
+                  then
+                    if v3 <= 256#u32
+                    then ok (core.result.Result.Ok 256#u32)
+                    else
+                      if 257#u32 <= v3
+                      then
+                        if v3 <= 512#u32
+                        then ok (core.result.Result.Ok 512#u32)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                  else
+                    if 257#u32 <= v3
+                    then
+                      if v3 <= 512#u32
+                      then ok (core.result.Result.Ok 512#u32)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+            else
+              if 65#u32 <= v3
+              then
+                if v3 <= 128#u32
+                then ok (core.result.Result.Ok 128#u32)
+                else
+                  if 129#u32 <= v3
+                  then
+                    if v3 <= 256#u32
+                    then ok (core.result.Result.Ok 256#u32)
+                    else
+                      if 257#u32 <= v3
+                      then
+                        if v3 <= 512#u32
+                        then ok (core.result.Result.Ok 512#u32)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                  else
+                    if 257#u32 <= v3
+                    then
+                      if v3 <= 512#u32
+                      then ok (core.result.Result.Ok 512#u32)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+              else
+                if 129#u32 <= v3
+                then
+                  if v3 <= 256#u32
+                  then ok (core.result.Result.Ok 256#u32)
+                  else
+                    if 257#u32 <= v3
+                    then
+                      if v3 <= 512#u32
+                      then ok (core.result.Result.Ok 512#u32)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                else
+                  if 257#u32 <= v3
+                  then
+                    if v3 <= 512#u32
+                    then ok (core.result.Result.Ok 512#u32)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+        else
+          if 33#u32 <= v3
+          then
+            if v3 <= 64#u32
+            then ok (core.result.Result.Ok 64#u32)
+            else
+              if 65#u32 <= v3
+              then
+                if v3 <= 128#u32
+                then ok (core.result.Result.Ok 128#u32)
+                else
+                  if 129#u32 <= v3
+                  then
+                    if v3 <= 256#u32
+                    then ok (core.result.Result.Ok 256#u32)
+                    else
+                      if 257#u32 <= v3
+                      then
+                        if v3 <= 512#u32
+                        then ok (core.result.Result.Ok 512#u32)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                  else
+                    if 257#u32 <= v3
+                    then
+                      if v3 <= 512#u32
+                      then ok (core.result.Result.Ok 512#u32)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+              else
+                if 129#u32 <= v3
+                then
+                  if v3 <= 256#u32
+                  then ok (core.result.Result.Ok 256#u32)
+                  else
+                    if 257#u32 <= v3
+                    then
+                      if v3 <= 512#u32
+                      then ok (core.result.Result.Ok 512#u32)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                else
+                  if 257#u32 <= v3
+                  then
+                    if v3 <= 512#u32
+                    then ok (core.result.Result.Ok 512#u32)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+          else
+            if 65#u32 <= v3
+            then
+              if v3 <= 128#u32
+              then ok (core.result.Result.Ok 128#u32)
+              else
+                if 129#u32 <= v3
+                then
+                  if v3 <= 256#u32
+                  then ok (core.result.Result.Ok 256#u32)
+                  else
+                    if 257#u32 <= v3
+                    then
+                      if v3 <= 512#u32
+                      then ok (core.result.Result.Ok 512#u32)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                else
+                  if 257#u32 <= v3
+                  then
+                    if v3 <= 512#u32
+                    then ok (core.result.Result.Ok 512#u32)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+            else
+              if 129#u32 <= v3
+              then
+                if v3 <= 256#u32
+                then ok (core.result.Result.Ok 256#u32)
+                else
+                  if 257#u32 <= v3
+                  then
+                    if v3 <= 512#u32
+                    then ok (core.result.Result.Ok 512#u32)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+              else
+                if 257#u32 <= v3
+                then
+                  if v3 <= 512#u32
+                  then ok (core.result.Result.Ok 512#u32)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                else
+                  ok (core.result.Result.Err
+                    codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+
+/-- [rime_ptx::codegen::attention::plan::bwd_pair_smem_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.bwd_pair_smem_bytes
+  (cfg : codegen.attention.plan.PrefillTileConfig) (local_q : Std.U32)
+  (local_kv : Std.U32) :
+  Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
+  := do
+  let o ← lift (U32.checked_mul local_kv cfg.head_dim)
+  match o with
+  | none =>
+    ok (core.result.Result.Err
+      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+  | some v =>
+    let r ← codegen.attention.plan.checked_aligned_tile_bytes cfg.dtype v
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let i ← cfg.head_dim / 2#u32
+      let o1 ← lift (U32.checked_mul cfg.block_kv i)
+      match o1 with
+      | none =>
+        ok (core.result.Result.Err
+          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+      | some v1 =>
+        let r1 ←
+          codegen.attention.plan.checked_aligned_tile_bytes cfg.dtype v1
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let o2 ← lift (U32.checked_mul local_kv cfg.value_dim)
+          match o2 with
+          | none =>
+            ok (core.result.Result.Err
+              codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+          | some v2 =>
+            let r2 ←
+              codegen.attention.plan.checked_aligned_tile_bytes cfg.dtype v2
+            let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let o3 ← lift (U32.checked_mul local_q cfg.head_dim)
+              match o3 with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+              | some v3 =>
+                let r3 ←
+                  codegen.attention.plan.checked_aligned_tile_bytes cfg.dtype
+                    v3
+                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let o4 ← lift (U32.checked_mul local_q cfg.value_dim)
+                  match o4 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                  | some v4 =>
+                    let r4 ←
+                      codegen.attention.plan.checked_aligned_tile_bytes
+                        cfg.dtype v4
+                    let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                    match cf4 with
+                    | core.ops.control_flow.ControlFlow.Continue val4 =>
+                      let o5 ← lift (U32.checked_mul cfg.block_q local_kv)
+                      match o5 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                      | some v5 =>
+                        let r5 ←
+                          codegen.attention.plan.checked_aligned_tile_bytes
+                            cfg.dtype v5
+                        let cf5 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r5
+                        match cf5 with
+                        | core.ops.control_flow.ControlFlow.Continue val5 =>
+                          let o6 ←
+                            lift (U32.checked_mul local_q cfg.block_kv)
+                          match o6 with
+                          | none =>
+                            ok (core.result.Result.Err
+                              codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                          | some v6 =>
+                            let r6 ←
+                              codegen.attention.plan.checked_aligned_tile_bytes
+                                cfg.dtype v6
+                            let cf6 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r6
+                            match cf6 with
+                            | core.ops.control_flow.ControlFlow.Continue val6
+                              =>
+                              let o7 ← lift (U32.checked_add val3 val4)
+                              match o7 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                              | some v7 =>
+                                if cfg.stages >= 2#u32
+                                then
+                                  let o8 ← lift (U32.checked_mul v7 2#u32)
+                                  match o8 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                                  | some v8 =>
+                                    let r7 ←
+                                      codegen.attention.plan.smem_cursor_1024
+                                    let cf7 ←
+                                      core.result.Result.Insts.CoreOpsTry.branch
+                                        r7
+                                    match cf7 with
+                                    |
+                                      core.ops.control_flow.ControlFlow.Continue
+                                      val7 =>
+                                      let r8 ←
+                                        codegen.attention.plan.smem_reserve
+                                          val7 1#u32 1024#u32
+                                      let cf8 ←
+                                        core.result.Result.Insts.CoreOpsTry.branch
+                                          r8
+                                      match cf8 with
+                                      |
+                                        core.ops.control_flow.ControlFlow.Continue
+                                        val8 =>
+                                        let r9 ←
+                                          codegen.attention.plan.smem_reserve
+                                            val8 1#u32 val
+                                        let cf9 ←
+                                          core.result.Result.Insts.CoreOpsTry.branch
+                                            r9
+                                        match cf9 with
+                                        |
+                                          core.ops.control_flow.ControlFlow.Continue
+                                          val9 =>
+                                          let r10 ←
+                                            codegen.attention.plan.smem_reserve
+                                              val9 1#u32 val1
+                                          let cf10 ←
+                                            core.result.Result.Insts.CoreOpsTry.branch
+                                              r10
+                                          match cf10 with
+                                          |
+                                            core.ops.control_flow.ControlFlow.Continue
+                                            val10 =>
+                                            let r11 ←
+                                              codegen.attention.plan.smem_reserve
+                                                val10 1#u32 val2
+                                            let cf11 ←
+                                              core.result.Result.Insts.CoreOpsTry.branch
+                                                r11
+                                            match cf11 with
+                                            |
+                                              core.ops.control_flow.ControlFlow.Continue
+                                              val11 =>
+                                              let r12 ←
+                                                codegen.attention.plan.smem_reserve
+                                                  val11 cfg.stages v8
+                                              let cf12 ←
+                                                core.result.Result.Insts.CoreOpsTry.branch
+                                                  r12
+                                              match cf12 with
+                                              |
+                                                core.ops.control_flow.ControlFlow.Continue
+                                                val12 =>
+                                                let r13 ←
+                                                  codegen.attention.plan.smem_reserve
+                                                    val12 1#u32 val5
+                                                let cf13 ←
+                                                  core.result.Result.Insts.CoreOpsTry.branch
+                                                    r13
+                                                match cf13 with
+                                                |
+                                                  core.ops.control_flow.ControlFlow.Continue
+                                                  val13 =>
+                                                  let r14 ←
+                                                    codegen.attention.plan.smem_reserve
+                                                      val13 1#u32 val6
+                                                  let cf14 ←
+                                                    core.result.Result.Insts.CoreOpsTry.branch
+                                                      r14
+                                                  match cf14 with
+                                                  |
+                                                    core.ops.control_flow.ControlFlow.Continue
+                                                    val14 =>
+                                                    let r15 ←
+                                                      codegen.attention.plan.smem_reserve
+                                                        val14 1#u32 val5
+                                                    let cf15 ←
+                                                      core.result.Result.Insts.CoreOpsTry.branch
+                                                        r15
+                                                    match cf15 with
+                                                    |
+                                                      core.ops.control_flow.ControlFlow.Continue
+                                                      val15 =>
+                                                      let i1 ←
+                                                        rime_cute.storage.SmemStorage.bytes
+                                                          val15
+                                                      ok (core.result.Result.Ok
+                                                        i1)
+                                                    |
+                                                      core.ops.control_flow.ControlFlow.Break
+                                                      residual =>
+                                                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                        Std.U32
+                                                        (core.convert.FromSame
+                                                        codegen.attention.plan.AttentionPlanError)
+                                                        residual
+                                                  |
+                                                    core.ops.control_flow.ControlFlow.Break
+                                                    residual =>
+                                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                      Std.U32
+                                                      (core.convert.FromSame
+                                                      codegen.attention.plan.AttentionPlanError)
+                                                      residual
+                                                |
+                                                  core.ops.control_flow.ControlFlow.Break
+                                                  residual =>
+                                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                    Std.U32
+                                                    (core.convert.FromSame
+                                                    codegen.attention.plan.AttentionPlanError)
+                                                    residual
+                                              |
+                                                core.ops.control_flow.ControlFlow.Break
+                                                residual =>
+                                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                  Std.U32
+                                                  (core.convert.FromSame
+                                                  codegen.attention.plan.AttentionPlanError)
+                                                  residual
+                                            |
+                                              core.ops.control_flow.ControlFlow.Break
+                                              residual =>
+                                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                Std.U32 (core.convert.FromSame
+                                                codegen.attention.plan.AttentionPlanError)
+                                                residual
+                                          |
+                                            core.ops.control_flow.ControlFlow.Break
+                                            residual =>
+                                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                              Std.U32 (core.convert.FromSame
+                                              codegen.attention.plan.AttentionPlanError)
+                                              residual
+                                        |
+                                          core.ops.control_flow.ControlFlow.Break
+                                          residual =>
+                                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                            Std.U32 (core.convert.FromSame
+                                            codegen.attention.plan.AttentionPlanError)
+                                            residual
+                                      | core.ops.control_flow.ControlFlow.Break
+                                        residual =>
+                                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                          Std.U32 (core.convert.FromSame
+                                          codegen.attention.plan.AttentionPlanError)
+                                          residual
+                                    | core.ops.control_flow.ControlFlow.Break
+                                      residual =>
+                                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                        Std.U32 (core.convert.FromSame
+                                        codegen.attention.plan.AttentionPlanError)
+                                        residual
+                                else
+                                  let r7 ←
+                                    codegen.attention.plan.smem_cursor_1024
+                                  let cf7 ←
+                                    core.result.Result.Insts.CoreOpsTry.branch
+                                      r7
+                                  match cf7 with
+                                  | core.ops.control_flow.ControlFlow.Continue
+                                    val7 =>
+                                    let r8 ←
+                                      codegen.attention.plan.smem_reserve val7
+                                        1#u32 1024#u32
+                                    let cf8 ←
+                                      core.result.Result.Insts.CoreOpsTry.branch
+                                        r8
+                                    match cf8 with
+                                    |
+                                      core.ops.control_flow.ControlFlow.Continue
+                                      val8 =>
+                                      let r9 ←
+                                        codegen.attention.plan.smem_reserve
+                                          val8 1#u32 val
+                                      let cf9 ←
+                                        core.result.Result.Insts.CoreOpsTry.branch
+                                          r9
+                                      match cf9 with
+                                      |
+                                        core.ops.control_flow.ControlFlow.Continue
+                                        val9 =>
+                                        let r10 ←
+                                          codegen.attention.plan.smem_reserve
+                                            val9 1#u32 val1
+                                        let cf10 ←
+                                          core.result.Result.Insts.CoreOpsTry.branch
+                                            r10
+                                        match cf10 with
+                                        |
+                                          core.ops.control_flow.ControlFlow.Continue
+                                          val10 =>
+                                          let r11 ←
+                                            codegen.attention.plan.smem_reserve
+                                              val10 1#u32 val2
+                                          let cf11 ←
+                                            core.result.Result.Insts.CoreOpsTry.branch
+                                              r11
+                                          match cf11 with
+                                          |
+                                            core.ops.control_flow.ControlFlow.Continue
+                                            val11 =>
+                                            let r12 ←
+                                              codegen.attention.plan.smem_reserve
+                                                val11 cfg.stages v7
+                                            let cf12 ←
+                                              core.result.Result.Insts.CoreOpsTry.branch
+                                                r12
+                                            match cf12 with
+                                            |
+                                              core.ops.control_flow.ControlFlow.Continue
+                                              val12 =>
+                                              let r13 ←
+                                                codegen.attention.plan.smem_reserve
+                                                  val12 1#u32 val5
+                                              let cf13 ←
+                                                core.result.Result.Insts.CoreOpsTry.branch
+                                                  r13
+                                              match cf13 with
+                                              |
+                                                core.ops.control_flow.ControlFlow.Continue
+                                                val13 =>
+                                                let r14 ←
+                                                  codegen.attention.plan.smem_reserve
+                                                    val13 1#u32 val6
+                                                let cf14 ←
+                                                  core.result.Result.Insts.CoreOpsTry.branch
+                                                    r14
+                                                match cf14 with
+                                                |
+                                                  core.ops.control_flow.ControlFlow.Continue
+                                                  val14 =>
+                                                  let r15 ←
+                                                    codegen.attention.plan.smem_reserve
+                                                      val14 1#u32 val5
+                                                  let cf15 ←
+                                                    core.result.Result.Insts.CoreOpsTry.branch
+                                                      r15
+                                                  match cf15 with
+                                                  |
+                                                    core.ops.control_flow.ControlFlow.Continue
+                                                    val15 =>
+                                                    let i1 ←
+                                                      rime_cute.storage.SmemStorage.bytes
+                                                        val15
+                                                    ok (core.result.Result.Ok
+                                                      i1)
+                                                  |
+                                                    core.ops.control_flow.ControlFlow.Break
+                                                    residual =>
+                                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                      Std.U32
+                                                      (core.convert.FromSame
+                                                      codegen.attention.plan.AttentionPlanError)
+                                                      residual
+                                                |
+                                                  core.ops.control_flow.ControlFlow.Break
+                                                  residual =>
+                                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                    Std.U32
+                                                    (core.convert.FromSame
+                                                    codegen.attention.plan.AttentionPlanError)
+                                                    residual
+                                              |
+                                                core.ops.control_flow.ControlFlow.Break
+                                                residual =>
+                                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                  Std.U32
+                                                  (core.convert.FromSame
+                                                  codegen.attention.plan.AttentionPlanError)
+                                                  residual
+                                            |
+                                              core.ops.control_flow.ControlFlow.Break
+                                              residual =>
+                                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                                Std.U32 (core.convert.FromSame
+                                                codegen.attention.plan.AttentionPlanError)
+                                                residual
+                                          |
+                                            core.ops.control_flow.ControlFlow.Break
+                                            residual =>
+                                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                              Std.U32 (core.convert.FromSame
+                                              codegen.attention.plan.AttentionPlanError)
+                                              residual
+                                        |
+                                          core.ops.control_flow.ControlFlow.Break
+                                          residual =>
+                                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                            Std.U32 (core.convert.FromSame
+                                            codegen.attention.plan.AttentionPlanError)
+                                            residual
+                                      | core.ops.control_flow.ControlFlow.Break
+                                        residual =>
+                                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                          Std.U32 (core.convert.FromSame
+                                          codegen.attention.plan.AttentionPlanError)
+                                          residual
+                                    | core.ops.control_flow.ControlFlow.Break
+                                      residual =>
+                                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                        Std.U32 (core.convert.FromSame
+                                        codegen.attention.plan.AttentionPlanError)
+                                        residual
+                                  | core.ops.control_flow.ControlFlow.Break
+                                    residual =>
+                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                      Std.U32 (core.convert.FromSame
+                                      codegen.attention.plan.AttentionPlanError)
+                                      residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                Std.U32 (core.convert.FromSame
+                                codegen.attention.plan.AttentionPlanError)
+                                residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            Std.U32 (core.convert.FromSame
+                            codegen.attention.plan.AttentionPlanError) residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        Std.U32 (core.convert.FromSame
+                        codegen.attention.plan.AttentionPlanError) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    Std.U32 (core.convert.FromSame
+                    codegen.attention.plan.AttentionPlanError) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                Std.U32 (core.convert.FromSame
+                codegen.attention.plan.AttentionPlanError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Std.U32 (core.convert.FromSame
+            codegen.attention.plan.AttentionPlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.U32 (core.convert.FromSame
+        codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::split_bf16_128_bwd]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
@@ -9570,6 +10306,843 @@ def codegen.attention.plan.derive_prefill_resources
             then
               let local_q ← cfg.block_q / cfg.cta_div
               let local_kv ← cfg.block_kv / cfg.cta_div
+              if cfg.cta_div = 2#u32
+              then
+                if cfg.is_bwd
+                then
+                  let r ←
+                    codegen.attention.plan.bwd_pair_smem_bytes cfg local_q
+                      local_kv
+                  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                  match cf with
+                  | core.ops.control_flow.ControlFlow.Continue val =>
+                    let r1 ←
+                      codegen.attention.plan.bwd_pair_tmem_columns cfg.block_kv
+                        cfg.head_dim cfg.value_dim cfg.adds_query_grads
+                    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+                    match cf1 with
+                    | core.ops.control_flow.ControlFlow.Continue val1 =>
+                      ok (core.result.Result.Ok
+                        {
+                          smem_bytes := val,
+                          tmem_columns := val1,
+                          threads_per_block := 128#u32,
+                          pv_k := cfg.block_kv
+                        })
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.attention.plan.PrefillResources
+                        (core.convert.FromSame
+                        codegen.attention.plan.AttentionPlanError) residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.attention.plan.PrefillResources
+                      (core.convert.FromSame
+                      codegen.attention.plan.AttentionPlanError) residual
+                else
+                  let i ←
+                    codegen.attention.plan.value_part cfg.is_bwd cfg.value_dim
+                  let o ←
+                    codegen.attention.plan.pair_value_cols cfg.dtype i
+                      (cfg.cta_div > 1#u32)
+                  match o with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                  | some v =>
+                    let (nif, is_blackwell_dc) ←
+                      match cfg.family with
+                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                        ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync,
+                          false)
+                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                        ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma,
+                          false)
+                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                        =>
+                        ok
+                          (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
+                          true)
+                      |
+                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                        =>
+                        ok
+                          (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
+                          false)
+                    let is_hopper ←
+                      match nif with
+                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                        ok false
+                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                        ok true
+                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                        =>
+                        ok false
+                      |
+                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                        =>
+                        ok false
+                    let r ←
+                      codegen.attention.plan.prefill_pv_k is_blackwell_dc
+                        cfg.is_bwd cfg.dtype cfg.block_kv
+                    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let o1 ←
+                        codegen.ir.MmaDType.checked_tile_bytes cfg.dtype v
+                      match o1 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                      | some v1 =>
+                        let o2 ←
+                          codegen.ir.MmaDType.checked_tile_bytes cfg.dtype
+                            cfg.value_dim
+                        match o2 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                        | some v2 =>
+                          let shares ←
+                            codegen.attention.plan.values_share_keys 
+                              cfg.is_bwd cfg.values_in_key cfg.staged_key_bytes
+                              cfg.cta_div cfg.block_kv val v1 v2
+                          let local_dv ←
+                            if shares
+                            then ok 0#u32
+                            else v / cfg.cta_div
+                          let r1 ←
+                            codegen.attention.plan.compute_prefill_smem_for_cfg
+                              { cfg with family := nif } local_q local_kv
+                              local_dv val
+                          let cf1 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r1
+                          match cf1 with
+                          | core.ops.control_flow.ControlFlow.Continue val1 =>
+                            let b4 ←
+                              if is_hopper
+                              then ok (¬ cfg.is_bwd)
+                              else ok false
+                            let value_warpgroups ←
+                              codegen.attention.plan.hopper_value_warpgroups b4
+                                shares cfg.dtype local_q cfg.block_kv
+                                cfg.value_dim
+                            let r2 ←
+                              codegen.attention.plan.with_probability_slots
+                                val1 value_warpgroups cfg.dtype local_q
+                                cfg.block_kv
+                            let cf2 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r2
+                            match cf2 with
+                            | core.ops.control_flow.ControlFlow.Continue val2
+                              =>
+                              let i1 ←
+                                codegen.ir.MmaDType.element_bits cfg.dtype
+                              let o3 ← lift (U32.checked_mul val i1)
+                              match o3 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                              | some v3 =>
+                                let p_cols ← v3 / 32#u32
+                                let r3 ←
+                                  codegen.attention.plan.derive_prefill_tmem
+                                    nif cfg.is_bwd cfg.walks_keys cfg.one_tile
+                                    local_q cfg.block_kv cfg.head_dim v
+                                    cfg.key_grads cfg.query_grads
+                                    cfg.adds_query_grads p_cols cfg.stages
+                                    512#u32
+                                let cf3 ←
+                                  core.result.Result.Insts.CoreOpsTry.branch r3
+                                match cf3 with
+                                | core.ops.control_flow.ControlFlow.Continue
+                                  val3 =>
+                                  let wide ←
+                                    codegen.attention.plan.wide_heads 
+                                      cfg.dtype cfg.head_dim cfg.value_dim
+                                  if cfg.is_bwd
+                                  then
+                                    if is_hopper
+                                    then
+                                      let i2 ←
+                                        codegen.attention.plan.hopper_bwd_consumers
+                                          cfg.walks_keys wide cfg.block_kv
+                                      let i3 ← 1#u32 + i2
+                                      let threads_per_block ← 128#u32 * i3
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block,
+                                          pv_k := val
+                                        })
+                                    else
+                                      if is_blackwell_dc
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 128#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        if wide
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 128#u32,
+                                              pv_k := val
+                                            })
+                                  else
+                                    if is_hopper
+                                    then
+                                      match value_warpgroups with
+                                      | none =>
+                                        if local_q = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 384#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
+                                      | some warpgroups =>
+                                        let i2 ← 1#u32 + warpgroups
+                                        let threads_per_block ← 128#u32 * i2
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block,
+                                            pv_k := val
+                                          })
+                                    else
+                                      if is_blackwell_dc
+                                      then
+                                        let i2 ←
+                                          codegen.attention.plan.blackwell_prefill_consumers
+                                            local_q
+                                        if i2 = 2#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 384#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 192#u32,
+                                              pv_k := val
+                                            })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 128#u32,
+                                            pv_k := val
+                                          })
+                                | core.ops.control_flow.ControlFlow.Break
+                                  residual =>
+                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                    codegen.attention.plan.PrefillResources
+                                    (core.convert.FromSame
+                                    codegen.attention.plan.AttentionPlanError)
+                                    residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                codegen.attention.plan.PrefillResources
+                                (core.convert.FromSame
+                                codegen.attention.plan.AttentionPlanError)
+                                residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.attention.plan.PrefillResources
+                              (core.convert.FromSame
+                              codegen.attention.plan.AttentionPlanError)
+                              residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.attention.plan.PrefillResources
+                        (core.convert.FromSame
+                        codegen.attention.plan.AttentionPlanError) residual
+              else
+                let i ←
+                  codegen.attention.plan.value_part cfg.is_bwd cfg.value_dim
+                let o ←
+                  codegen.attention.plan.pair_value_cols cfg.dtype i
+                    (cfg.cta_div > 1#u32)
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                | some v =>
+                  let (nif, is_blackwell_dc) ←
+                    match cfg.family with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync,
+                        false)
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma,
+                        false)
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok
+                        (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
+                        true)
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok
+                        (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
+                        false)
+                  let is_hopper ←
+                    match nif with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok true
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok false
+                  let r ←
+                    codegen.attention.plan.prefill_pv_k is_blackwell_dc
+                      cfg.is_bwd cfg.dtype cfg.block_kv
+                  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                  match cf with
+                  | core.ops.control_flow.ControlFlow.Continue val =>
+                    let o1 ←
+                      codegen.ir.MmaDType.checked_tile_bytes cfg.dtype v
+                    match o1 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                    | some v1 =>
+                      let o2 ←
+                        codegen.ir.MmaDType.checked_tile_bytes cfg.dtype
+                          cfg.value_dim
+                      match o2 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                      | some v2 =>
+                        let shares ←
+                          codegen.attention.plan.values_share_keys cfg.is_bwd
+                            cfg.values_in_key cfg.staged_key_bytes cfg.cta_div
+                            cfg.block_kv val v1 v2
+                        let local_dv ←
+                          if shares
+                          then ok 0#u32
+                          else v / cfg.cta_div
+                        let r1 ←
+                          codegen.attention.plan.compute_prefill_smem_for_cfg
+                            { cfg with family := nif } local_q local_kv
+                            local_dv val
+                        let cf1 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r1
+                        match cf1 with
+                        | core.ops.control_flow.ControlFlow.Continue val1 =>
+                          let b4 ←
+                            if is_hopper
+                            then ok (¬ cfg.is_bwd)
+                            else ok false
+                          let value_warpgroups ←
+                            codegen.attention.plan.hopper_value_warpgroups b4
+                              shares cfg.dtype local_q cfg.block_kv
+                              cfg.value_dim
+                          let r2 ←
+                            codegen.attention.plan.with_probability_slots val1
+                              value_warpgroups cfg.dtype local_q cfg.block_kv
+                          let cf2 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r2
+                          match cf2 with
+                          | core.ops.control_flow.ControlFlow.Continue val2 =>
+                            let i1 ←
+                              codegen.ir.MmaDType.element_bits cfg.dtype
+                            let o3 ← lift (U32.checked_mul val i1)
+                            match o3 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                            | some v3 =>
+                              let p_cols ← v3 / 32#u32
+                              let r3 ←
+                                codegen.attention.plan.derive_prefill_tmem nif
+                                  cfg.is_bwd cfg.walks_keys cfg.one_tile
+                                  local_q cfg.block_kv cfg.head_dim v
+                                  cfg.key_grads cfg.query_grads
+                                  cfg.adds_query_grads p_cols cfg.stages
+                                  512#u32
+                              let cf3 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r3
+                              match cf3 with
+                              | core.ops.control_flow.ControlFlow.Continue val3
+                                =>
+                                let wide ←
+                                  codegen.attention.plan.wide_heads cfg.dtype
+                                    cfg.head_dim cfg.value_dim
+                                if cfg.is_bwd
+                                then
+                                  if is_hopper
+                                  then
+                                    let i2 ←
+                                      codegen.attention.plan.hopper_bwd_consumers
+                                        cfg.walks_keys wide cfg.block_kv
+                                    let i3 ← 1#u32 + i2
+                                    let threads_per_block ← 128#u32 * i3
+                                    ok (core.result.Result.Ok
+                                      {
+                                        smem_bytes := val2,
+                                        tmem_columns := val3,
+                                        threads_per_block,
+                                        pv_k := val
+                                      })
+                                  else
+                                    if is_blackwell_dc
+                                    then
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block := 128#u32,
+                                          pv_k := val
+                                        })
+                                    else
+                                      if wide
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 128#u32,
+                                            pv_k := val
+                                          })
+                                else
+                                  if is_hopper
+                                  then
+                                    match value_warpgroups with
+                                    | none =>
+                                      if local_q = 128#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 384#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
+                                    | some warpgroups =>
+                                      let i2 ← 1#u32 + warpgroups
+                                      let threads_per_block ← 128#u32 * i2
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block,
+                                          pv_k := val
+                                        })
+                                  else
+                                    if is_blackwell_dc
+                                    then
+                                      let i2 ←
+                                        codegen.attention.plan.blackwell_prefill_consumers
+                                          local_q
+                                      if i2 = 2#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 384#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 192#u32,
+                                            pv_k := val
+                                          })
+                                    else
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block := 128#u32,
+                                          pv_k := val
+                                        })
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  codegen.attention.plan.PrefillResources
+                                  (core.convert.FromSame
+                                  codegen.attention.plan.AttentionPlanError)
+                                  residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.attention.plan.PrefillResources
+                              (core.convert.FromSame
+                              codegen.attention.plan.AttentionPlanError)
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.attention.plan.PrefillResources
+                            (core.convert.FromSame
+                            codegen.attention.plan.AttentionPlanError) residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.attention.plan.PrefillResources
+                      (core.convert.FromSame
+                      codegen.attention.plan.AttentionPlanError) residual
+            else
+              ok (core.result.Result.Err
+                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+          else
+            ok (core.result.Result.Err
+              codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+        else
+          ok (core.result.Result.Err
+            codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+      else
+        ok (core.result.Result.Err
+          codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+  else
+    let b ← core.num.U32.is_multiple_of cfg.block_q cfg.cta_div
+    if b
+    then
+      let b1 ← core.num.U32.is_multiple_of cfg.block_kv cfg.cta_div
+      if b1
+      then
+        let b2 ← core.num.U32.is_multiple_of cfg.head_dim cfg.cta_div
+        if b2
+        then
+          let b3 ← core.num.U32.is_multiple_of cfg.value_dim cfg.cta_div
+          if b3
+          then
+            let local_q ← cfg.block_q / cfg.cta_div
+            let local_kv ← cfg.block_kv / cfg.cta_div
+            if cfg.cta_div = 2#u32
+            then
+              if cfg.is_bwd
+              then
+                let r ←
+                  codegen.attention.plan.bwd_pair_smem_bytes cfg local_q
+                    local_kv
+                let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  let r1 ←
+                    codegen.attention.plan.bwd_pair_tmem_columns cfg.block_kv
+                      cfg.head_dim cfg.value_dim cfg.adds_query_grads
+                  let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+                  match cf1 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    ok (core.result.Result.Ok
+                      {
+                        smem_bytes := val,
+                        tmem_columns := val1,
+                        threads_per_block := 128#u32,
+                        pv_k := cfg.block_kv
+                      })
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.attention.plan.PrefillResources
+                      (core.convert.FromSame
+                      codegen.attention.plan.AttentionPlanError) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    codegen.attention.plan.PrefillResources
+                    (core.convert.FromSame
+                    codegen.attention.plan.AttentionPlanError) residual
+              else
+                let i ←
+                  codegen.attention.plan.value_part cfg.is_bwd cfg.value_dim
+                let o ←
+                  codegen.attention.plan.pair_value_cols cfg.dtype i
+                    (cfg.cta_div > 1#u32)
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                | some v =>
+                  let (nif, is_blackwell_dc) ←
+                    match cfg.family with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync,
+                        false)
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma,
+                        false)
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok
+                        (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
+                        true)
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok
+                        (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
+                        false)
+                  let is_hopper ←
+                    match nif with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok true
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok false
+                  let r ←
+                    codegen.attention.plan.prefill_pv_k is_blackwell_dc
+                      cfg.is_bwd cfg.dtype cfg.block_kv
+                  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                  match cf with
+                  | core.ops.control_flow.ControlFlow.Continue val =>
+                    let o1 ←
+                      codegen.ir.MmaDType.checked_tile_bytes cfg.dtype v
+                    match o1 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                    | some v1 =>
+                      let o2 ←
+                        codegen.ir.MmaDType.checked_tile_bytes cfg.dtype
+                          cfg.value_dim
+                      match o2 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                      | some v2 =>
+                        let shares ←
+                          codegen.attention.plan.values_share_keys cfg.is_bwd
+                            cfg.values_in_key cfg.staged_key_bytes cfg.cta_div
+                            cfg.block_kv val v1 v2
+                        let local_dv ←
+                          if shares
+                          then ok 0#u32
+                          else v / cfg.cta_div
+                        let r1 ←
+                          codegen.attention.plan.compute_prefill_smem_for_cfg
+                            { cfg with family := nif } local_q local_kv
+                            local_dv val
+                        let cf1 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r1
+                        match cf1 with
+                        | core.ops.control_flow.ControlFlow.Continue val1 =>
+                          let b4 ←
+                            if is_hopper
+                            then ok (¬ cfg.is_bwd)
+                            else ok false
+                          let value_warpgroups ←
+                            codegen.attention.plan.hopper_value_warpgroups b4
+                              shares cfg.dtype local_q cfg.block_kv
+                              cfg.value_dim
+                          let r2 ←
+                            codegen.attention.plan.with_probability_slots val1
+                              value_warpgroups cfg.dtype local_q cfg.block_kv
+                          let cf2 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r2
+                          match cf2 with
+                          | core.ops.control_flow.ControlFlow.Continue val2 =>
+                            let i1 ←
+                              codegen.ir.MmaDType.element_bits cfg.dtype
+                            let o3 ← lift (U32.checked_mul val i1)
+                            match o3 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
+                            | some v3 =>
+                              let p_cols ← v3 / 32#u32
+                              let r3 ←
+                                codegen.attention.plan.derive_prefill_tmem nif
+                                  cfg.is_bwd cfg.walks_keys cfg.one_tile
+                                  local_q cfg.block_kv cfg.head_dim v
+                                  cfg.key_grads cfg.query_grads
+                                  cfg.adds_query_grads p_cols cfg.stages
+                                  512#u32
+                              let cf3 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r3
+                              match cf3 with
+                              | core.ops.control_flow.ControlFlow.Continue val3
+                                =>
+                                let wide ←
+                                  codegen.attention.plan.wide_heads cfg.dtype
+                                    cfg.head_dim cfg.value_dim
+                                if cfg.is_bwd
+                                then
+                                  if is_hopper
+                                  then
+                                    let i2 ←
+                                      codegen.attention.plan.hopper_bwd_consumers
+                                        cfg.walks_keys wide cfg.block_kv
+                                    let i3 ← 1#u32 + i2
+                                    let threads_per_block ← 128#u32 * i3
+                                    ok (core.result.Result.Ok
+                                      {
+                                        smem_bytes := val2,
+                                        tmem_columns := val3,
+                                        threads_per_block,
+                                        pv_k := val
+                                      })
+                                  else
+                                    if is_blackwell_dc
+                                    then
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block := 128#u32,
+                                          pv_k := val
+                                        })
+                                    else
+                                      if wide
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 128#u32,
+                                            pv_k := val
+                                          })
+                                else
+                                  if is_hopper
+                                  then
+                                    match value_warpgroups with
+                                    | none =>
+                                      if local_q = 128#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 384#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
+                                    | some warpgroups =>
+                                      let i2 ← 1#u32 + warpgroups
+                                      let threads_per_block ← 128#u32 * i2
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block,
+                                          pv_k := val
+                                        })
+                                  else
+                                    if is_blackwell_dc
+                                    then
+                                      let i2 ←
+                                        codegen.attention.plan.blackwell_prefill_consumers
+                                          local_q
+                                      if i2 = 2#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 384#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 192#u32,
+                                            pv_k := val
+                                          })
+                                    else
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block := 128#u32,
+                                          pv_k := val
+                                        })
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  codegen.attention.plan.PrefillResources
+                                  (core.convert.FromSame
+                                  codegen.attention.plan.AttentionPlanError)
+                                  residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.attention.plan.PrefillResources
+                              (core.convert.FromSame
+                              codegen.attention.plan.AttentionPlanError)
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.attention.plan.PrefillResources
+                            (core.convert.FromSame
+                            codegen.attention.plan.AttentionPlanError) residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.attention.plan.PrefillResources
+                      (core.convert.FromSame
+                      codegen.attention.plan.AttentionPlanError) residual
+            else
               let i ←
                 codegen.attention.plan.value_part cfg.is_bwd cfg.value_dim
               let o ←
@@ -9803,260 +11376,6 @@ def codegen.attention.plan.derive_prefill_resources
                     codegen.attention.plan.PrefillResources
                     (core.convert.FromSame
                     codegen.attention.plan.AttentionPlanError) residual
-            else
-              ok (core.result.Result.Err
-                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-          else
-            ok (core.result.Result.Err
-              codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-        else
-          ok (core.result.Result.Err
-            codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-      else
-        ok (core.result.Result.Err
-          codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-  else
-    let b ← core.num.U32.is_multiple_of cfg.block_q cfg.cta_div
-    if b
-    then
-      let b1 ← core.num.U32.is_multiple_of cfg.block_kv cfg.cta_div
-      if b1
-      then
-        let b2 ← core.num.U32.is_multiple_of cfg.head_dim cfg.cta_div
-        if b2
-        then
-          let b3 ← core.num.U32.is_multiple_of cfg.value_dim cfg.cta_div
-          if b3
-          then
-            let local_q ← cfg.block_q / cfg.cta_div
-            let local_kv ← cfg.block_kv / cfg.cta_div
-            let i ←
-              codegen.attention.plan.value_part cfg.is_bwd cfg.value_dim
-            let o ←
-              codegen.attention.plan.pair_value_cols cfg.dtype i (cfg.cta_div >
-                1#u32)
-            match o with
-            | none =>
-              ok (core.result.Result.Err
-                codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-            | some v =>
-              let (nif, is_blackwell_dc) ←
-                match cfg.family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                  ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                  ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
-                    true)
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                    false)
-              let is_hopper ←
-                match nif with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok false
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok false
-              let r ←
-                codegen.attention.plan.prefill_pv_k is_blackwell_dc cfg.is_bwd
-                  cfg.dtype cfg.block_kv
-              let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-              match cf with
-              | core.ops.control_flow.ControlFlow.Continue val =>
-                let o1 ← codegen.ir.MmaDType.checked_tile_bytes cfg.dtype v
-                match o1 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                | some v1 =>
-                  let o2 ←
-                    codegen.ir.MmaDType.checked_tile_bytes cfg.dtype
-                      cfg.value_dim
-                  match o2 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  | some v2 =>
-                    let shares ←
-                      codegen.attention.plan.values_share_keys cfg.is_bwd
-                        cfg.values_in_key cfg.staged_key_bytes cfg.cta_div
-                        cfg.block_kv val v1 v2
-                    let local_dv ←
-                      if shares
-                      then ok 0#u32
-                      else v / cfg.cta_div
-                    let r1 ←
-                      codegen.attention.plan.compute_prefill_smem_for_cfg
-                        { cfg with family := nif } local_q local_kv local_dv
-                        val
-                    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-                    match cf1 with
-                    | core.ops.control_flow.ControlFlow.Continue val1 =>
-                      let b4 ←
-                        if is_hopper
-                        then ok (¬ cfg.is_bwd)
-                        else ok false
-                      let value_warpgroups ←
-                        codegen.attention.plan.hopper_value_warpgroups b4
-                          shares cfg.dtype local_q cfg.block_kv cfg.value_dim
-                      let r2 ←
-                        codegen.attention.plan.with_probability_slots val1
-                          value_warpgroups cfg.dtype local_q cfg.block_kv
-                      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-                      match cf2 with
-                      | core.ops.control_flow.ControlFlow.Continue val2 =>
-                        let i1 ← codegen.ir.MmaDType.element_bits cfg.dtype
-                        let o3 ← lift (U32.checked_mul val i1)
-                        match o3 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
-                        | some v3 =>
-                          let p_cols ← v3 / 32#u32
-                          let r3 ←
-                            codegen.attention.plan.derive_prefill_tmem nif
-                              cfg.is_bwd cfg.walks_keys cfg.one_tile local_q
-                              cfg.block_kv cfg.head_dim v cfg.key_grads
-                              cfg.query_grads cfg.adds_query_grads p_cols
-                              cfg.stages 512#u32
-                          let cf3 ←
-                            core.result.Result.Insts.CoreOpsTry.branch r3
-                          match cf3 with
-                          | core.ops.control_flow.ControlFlow.Continue val3 =>
-                            let wide ←
-                              codegen.attention.plan.wide_heads cfg.dtype
-                                cfg.head_dim cfg.value_dim
-                            if cfg.is_bwd
-                            then
-                              if is_hopper
-                              then
-                                let i2 ←
-                                  codegen.attention.plan.hopper_bwd_consumers
-                                    cfg.walks_keys wide cfg.block_kv
-                                let i3 ← 1#u32 + i2
-                                let threads_per_block ← 128#u32 * i3
-                                ok (core.result.Result.Ok
-                                  {
-                                    smem_bytes := val2,
-                                    tmem_columns := val3,
-                                    threads_per_block,
-                                    pv_k := val
-                                  })
-                              else
-                                if is_blackwell_dc
-                                then
-                                  ok (core.result.Result.Ok
-                                    {
-                                      smem_bytes := val2,
-                                      tmem_columns := val3,
-                                      threads_per_block := 128#u32,
-                                      pv_k := val
-                                    })
-                                else
-                                  if wide
-                                  then
-                                    ok (core.result.Result.Ok
-                                      {
-                                        smem_bytes := val2,
-                                        tmem_columns := val3,
-                                        threads_per_block := 256#u32,
-                                        pv_k := val
-                                      })
-                                  else
-                                    ok (core.result.Result.Ok
-                                      {
-                                        smem_bytes := val2,
-                                        tmem_columns := val3,
-                                        threads_per_block := 128#u32,
-                                        pv_k := val
-                                      })
-                            else
-                              if is_hopper
-                              then
-                                match value_warpgroups with
-                                | none =>
-                                  if local_q = 128#u32
-                                  then
-                                    ok (core.result.Result.Ok
-                                      {
-                                        smem_bytes := val2,
-                                        tmem_columns := val3,
-                                        threads_per_block := 384#u32,
-                                        pv_k := val
-                                      })
-                                  else
-                                    ok (core.result.Result.Ok
-                                      {
-                                        smem_bytes := val2,
-                                        tmem_columns := val3,
-                                        threads_per_block := 256#u32,
-                                        pv_k := val
-                                      })
-                                | some warpgroups =>
-                                  let i2 ← 1#u32 + warpgroups
-                                  let threads_per_block ← 128#u32 * i2
-                                  ok (core.result.Result.Ok
-                                    {
-                                      smem_bytes := val2,
-                                      tmem_columns := val3,
-                                      threads_per_block,
-                                      pv_k := val
-                                    })
-                              else
-                                if is_blackwell_dc
-                                then
-                                  let i2 ←
-                                    codegen.attention.plan.blackwell_prefill_consumers
-                                      local_q
-                                  if i2 = 2#u32
-                                  then
-                                    ok (core.result.Result.Ok
-                                      {
-                                        smem_bytes := val2,
-                                        tmem_columns := val3,
-                                        threads_per_block := 384#u32,
-                                        pv_k := val
-                                      })
-                                  else
-                                    ok (core.result.Result.Ok
-                                      {
-                                        smem_bytes := val2,
-                                        tmem_columns := val3,
-                                        threads_per_block := 192#u32,
-                                        pv_k := val
-                                      })
-                                else
-                                  ok (core.result.Result.Ok
-                                    {
-                                      smem_bytes := val2,
-                                      tmem_columns := val3,
-                                      threads_per_block := 128#u32,
-                                      pv_k := val
-                                    })
-                          | core.ops.control_flow.ControlFlow.Break residual =>
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                              codegen.attention.plan.PrefillResources
-                              (core.convert.FromSame
-                              codegen.attention.plan.AttentionPlanError)
-                              residual
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                          codegen.attention.plan.PrefillResources
-                          (core.convert.FromSame
-                          codegen.attention.plan.AttentionPlanError) residual
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        codegen.attention.plan.PrefillResources
-                        (core.convert.FromSame
-                        codegen.attention.plan.AttentionPlanError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.attention.plan.PrefillResources
-                  (core.convert.FromSame
-                  codegen.attention.plan.AttentionPlanError) residual
           else
             ok (core.result.Result.Err
               codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)

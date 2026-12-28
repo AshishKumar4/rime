@@ -1597,13 +1597,14 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
     }
 }
 
-/// Whether a Blackwell CTA holds `rows` rows of queries: a warpgroup holds 64 or 128 of them, a pair of CTAs 128 each, and
-/// a forward CTA of its own has one or two warpgroups of 128 share keys and values.
+/// Whether a Blackwell CTA holds `rows` rows of queries: a warpgroup holds 64 or 128 of them, a pair of CTAs 128 each
+/// on forward (Layout A, M=256) or 64 each on backward (Layout B, M=128), and a forward CTA of its own has one or two
+/// warpgroups of 128 share keys and values.
 const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) -> bool {
     if rows == 128 {
         true
     } else if uses_cta_group_2 {
-        false
+        is_bwd && rows == 64
     } else if rows == 64 {
         true
     } else {
@@ -1982,6 +1983,120 @@ fn compute_prefill_smem_for_cfg(
     bwd_tail_smem(smem, base, cfg, local_q, p_bytes)
 }
 
+/// Shared memory bytes per CTA for Blackwell `cta_group::2` Layout B (`M=128`) single-pass backward
+/// via `rime_cute::SmemStorage`: `hdr(1K) + K_s + K_dq + V + stages*(Q + dO) + P_t + dS_q + dS_t`.
+fn bwd_pair_smem_bytes(
+    cfg: PrefillTileConfig,
+    local_q: u32,
+    local_kv: u32,
+) -> Result<u32, AttentionPlanError> {
+    let k_s = checked_aligned_tile_bytes(
+        cfg.dtype,
+        match local_kv.checked_mul(cfg.head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+    )?;
+    let k_dq = checked_aligned_tile_bytes(
+        cfg.dtype,
+        match cfg.block_kv.checked_mul(cfg.head_dim / 2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+    )?;
+    let v_loc = checked_aligned_tile_bytes(
+        cfg.dtype,
+        match local_kv.checked_mul(cfg.value_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+    )?;
+    let q_loc = checked_aligned_tile_bytes(
+        cfg.dtype,
+        match local_q.checked_mul(cfg.head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+    )?;
+    let do_loc = checked_aligned_tile_bytes(
+        cfg.dtype,
+        match local_q.checked_mul(cfg.value_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+    )?;
+    let p_t = checked_aligned_tile_bytes(
+        cfg.dtype,
+        match cfg.block_q.checked_mul(local_kv) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+    )?;
+    let ds_q = checked_aligned_tile_bytes(
+        cfg.dtype,
+        match local_q.checked_mul(cfg.block_kv) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+    )?;
+    let q_base = match q_loc.checked_add(do_loc) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    // Double-buffered (`stages >= 2`) pair backward stages `Q_col`/`dO_col` alongside `Q_row`/`dO_row` in each ring
+    // slot (`225 KiB` at `D=128 st=2`), eliminating mid-iteration TMA reloads while `stages == 1` (`D=256`, `209 KiB`)
+    // reuses `Q_row`/`dO_row` in place.
+    let q_stage = if cfg.stages >= 2 {
+        match q_base.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        }
+    } else {
+        q_base
+    };
+    let s = smem_cursor_1024()?;
+    let s = smem_reserve(s, 1, 1024)?;
+    let s = smem_reserve(s, 1, k_s)?;
+    let s = smem_reserve(s, 1, k_dq)?;
+    let s = smem_reserve(s, 1, v_loc)?;
+    let s = smem_reserve(s, cfg.stages, q_stage)?;
+    let s = smem_reserve(s, 1, p_t)?;
+    let s = smem_reserve(s, 1, ds_q)?;
+    let s = smem_reserve(s, 1, p_t)?;
+    Ok(s.bytes())
+}
+
+/// Tensor-memory columns per CTA for Blackwell `cta_group::2` Layout B (`M=128`) single-pass backward:
+/// each `M=128 x N` output folds into `N / 2` TMEM columns (`dK + dV + S + dP + optional dQ`).
+fn bwd_pair_tmem_columns(
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    adds_query_grads: bool,
+) -> Result<u32, AttentionPlanError> {
+    let dk = head_dim / 2;
+    let dv = value_dim / 2;
+    let dq = if adds_query_grads { head_dim / 2 } else { 0 };
+    let needed = match dk.checked_add(dv) {
+        Some(v) => match v.checked_add(block_kv) {
+            Some(v2) => match v2.checked_add(dq) {
+                Some(v3) => v3,
+                None => return Err(AttentionPlanError::TmemBudgetExceeded),
+            },
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        },
+        None => return Err(AttentionPlanError::TmemBudgetExceeded),
+    };
+    match needed {
+        0..=32 => Ok(32),
+        33..=64 => Ok(64),
+        65..=128 => Ok(128),
+        129..=256 => Ok(256),
+        257..=512 => Ok(512),
+        _ => Err(AttentionPlanError::TmemBudgetExceeded),
+    }
+}
+
 /// Single source of truth for FlashAttention prefill SMEM, TMEM, thread count, and PV-K padding,
 /// called by both `plan.rs` and `AttentionCodegenSpec::to_isa_request` in `attention/mod.rs`.
 pub fn derive_prefill_resources(
@@ -1999,6 +2114,11 @@ pub fn derive_prefill_resources(
     }
     let local_q = cfg.block_q / cfg.cta_div;
     let local_kv = cfg.block_kv / cfg.cta_div;
+    if cfg.cta_div == 2 && cfg.is_bwd {
+        let smem_bytes = bwd_pair_smem_bytes(cfg, local_q, local_kv)?;
+        let tmem_columns = bwd_pair_tmem_columns(cfg.block_kv, cfg.head_dim, cfg.value_dim, cfg.adds_query_grads)?;
+        return Ok(PrefillResources { smem_bytes, tmem_columns, threads_per_block: 128, pv_k: cfg.block_kv });
+    }
     // A forward's CTA multiplies by one part of the values (`value_parts`), whose tile it reads from the keys' where they
     // hold it (`values_share_keys`); a pair's, each CTA's share whole swizzle atoms (`pair_value_cols`).
     let part = match pair_value_cols(cfg.dtype, value_part(cfg.is_bwd, cfg.value_dim), cfg.cta_div > 1) {

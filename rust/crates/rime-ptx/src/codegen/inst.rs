@@ -808,6 +808,7 @@ spelled! {
     Space {
         Global = "global",
         Shared = "shared",
+        SharedCluster = "shared::cluster",
         Param = "param",
     }
 }
@@ -997,8 +998,8 @@ pub enum PtxInst<R = Reg> {
     /// `mbarrier.arrive`, crediting `expect_tx` more transaction bytes where given.
     MbarArrive { scope: Scope, addr: Addr<R>, expect_tx: Option<Operand<R>> },
     MbarTryWait { scope: Scope, pred: R, addr: Addr<R>, parity: Operand<R> },
-    /// `fence.proxy.async.shared::cta`: generic shared writes become visible to the async proxy.
-    ProxyFence,
+    /// `fence.proxy.async.shared::{cta,cluster}`: generic shared writes become visible to the async proxy.
+    ProxyFence { cluster: bool },
     /// `fence.mbarrier_init.release.cluster`: initialized barriers become visible to peer CTAs.
     MbarInitFence,
     /// `mapa`: this CTA's shared address as seen in cluster peer `cta`.
@@ -1231,7 +1232,7 @@ impl<R> PtxInst<R> {
                 let (addr, parity) = (addr.map(f), parity.map(f));
                 PtxInst::MbarTryWait { scope: *scope, pred: f(Def, pred), addr, parity }
             }
-            Self::ProxyFence => PtxInst::ProxyFence,
+            Self::ProxyFence { cluster } => PtxInst::ProxyFence { cluster: *cluster },
             Self::MbarInitFence => PtxInst::MbarInitFence,
             Self::MapaCluster { dst, addr, cta } => {
                 let (addr, cta) = (addr.map(f), cta.map(f));
@@ -1411,7 +1412,7 @@ impl<R> PtxInst<R> {
             Self::Unpack { .. }
             | Self::Pack { .. }
             | Self::BarSync { .. }
-            | Self::ProxyFence
+            | Self::ProxyFence { .. }
             | Self::MbarInitFence
             | Self::ClusterArrive
             | Self::ClusterWait
@@ -1464,7 +1465,7 @@ impl<R> PtxInst<R> {
                 | Self::MbarInit { .. }
                 | Self::MbarArrive { .. }
                 | Self::MbarTryWait { .. }
-                | Self::ProxyFence
+                | Self::ProxyFence { .. }
                 | Self::MbarInitFence
                 | Self::TmaLoad { .. }
                 | Self::TmaStore { .. }
@@ -1578,7 +1579,8 @@ impl<R> PtxInst<R> {
             Self::MbarTryWait { scope, .. } => {
                 format!("mbarrier.try_wait.parity.acquire.{}.shared::cta.b64", scope.text())
             }
-            Self::ProxyFence => "fence.proxy.async.shared::cta".into(),
+            Self::ProxyFence { cluster: false } => "fence.proxy.async.shared::cta".into(),
+            Self::ProxyFence { cluster: true } => "fence.proxy.async.shared::cluster".into(),
             Self::MbarInitFence => "fence.mbarrier_init.release.cluster".into(),
             Self::MapaCluster { .. } => "mapa.shared::cluster.u64".into(),
             Self::ClusterArrive => "barrier.cluster.arrive.release.aligned".into(),
@@ -1779,7 +1781,7 @@ impl<R: Display> Display for PtxInst<R> {
             Self::ClcIsCanceled { pred, query } => write!(f, " {pred}, {query}"),
             Self::ClcFirstCtaid { dst, query, .. } => write!(f, " {dst}, {query}"),
             Self::Bra { target } => write!(f, " {target}"),
-            Self::ProxyFence
+            Self::ProxyFence { .. }
             | Self::MbarInitFence
             | Self::ClusterArrive
             | Self::ClusterWait
@@ -2301,7 +2303,8 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             id: args.count()?,
             threads: if args.is_empty() { None } else { Some(args.count()?) },
         }),
-        (_, "fence.proxy.async.shared::cta") => Some(PtxInst::ProxyFence),
+        (_, "fence.proxy.async.shared::cta") => Some(PtxInst::ProxyFence { cluster: false }),
+        (_, "fence.proxy.async.shared::cluster") => Some(PtxInst::ProxyFence { cluster: true }),
         (_, "fence.mbarrier_init.release.cluster") => Some(PtxInst::MbarInitFence),
         (_, "mapa.shared::cluster.u64") => Some(PtxInst::MapaCluster {
             dst: args.reg()?,

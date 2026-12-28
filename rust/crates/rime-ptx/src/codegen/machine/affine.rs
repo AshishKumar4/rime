@@ -717,8 +717,9 @@ pub(super) fn compute_may_point_to_scratch(
                 PtxInst::Load { space: Space::Param, addr, .. } => {
                     may_scratch[reg_of(&addr.base) as usize]
                 }
-                PtxInst::Load { space: Space::Shared | Space::Global, .. } | PtxInst::LoadAcquireU32 { .. } => mem_tainted,
-                PtxInst::Store { space: Space::Shared | Space::Global, src, .. } => {
+                PtxInst::Load { space: Space::Shared | Space::SharedCluster | Space::Global, .. }
+                | PtxInst::LoadAcquireU32 { .. } => mem_tainted,
+                PtxInst::Store { space: Space::Shared | Space::SharedCluster | Space::Global, src, .. } => {
                     if !mem_tainted && src.iter().any(|s| may_scratch[reg_of(s) as usize]) {
                         mem_tainted = true;
                         grew = true;

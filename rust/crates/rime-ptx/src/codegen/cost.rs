@@ -93,10 +93,10 @@ fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarge
 
 type LaunchGeometry = (i64, i64, u32, u32);
 
-fn score_launches<F, E>(
+fn score_launches_with_features<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
-    entries: &[(Work, LaunchGeometry, u32)],
+    entries: &[(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>)],
     scorer: F,
 ) -> Result<f64, IsaLegalityError>
 where
@@ -106,10 +106,10 @@ where
     let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
     let mut analytic = 0.0;
     let mut launches = Vec::with_capacity(entries.len());
-    for (work, (programs, resident, threads, shared), live_regs) in entries {
+    for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial) in entries {
         let warps = f64::from(*threads) / 32.0;
-        analytic += launch_seconds(work, *programs, &target, *resident, warps, None);
-        let (programs, resident) = (programs.unsigned_abs(), resident.unsigned_abs());
+        analytic += launch_seconds(work, *programs, &target, *resident, warps, *serial);
+        let (programs, resident) = (feature_programs.unsigned_abs(), resident.unsigned_abs());
         launches.push(LaunchFeatureInput {
             work: work.clone(),
             programs,
@@ -120,6 +120,22 @@ where
         });
     }
     scorer(sku, family, &launches, analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+}
+
+fn score_launches<F, E>(
+    facts: &NvidiaTargetFacts,
+    family: &str,
+    entries: &[(Work, LaunchGeometry, u32)],
+    scorer: F,
+) -> Result<f64, IsaLegalityError>
+where
+    F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+{
+    let expanded: Vec<_> = entries
+        .iter()
+        .map(|(w, g, regs)| (w.clone(), *g, *regs, g.0, None))
+        .collect();
+    score_launches_with_features(facts, family, &expanded, scorer)
 }
 
 fn score_launch<F, E>(
@@ -1968,6 +1984,67 @@ pub struct AttentionCostSurface {
     pub gqa_splits: u32,
     /// Forward writes `O` in `req.dtype` (`bf16`/`f16`) instead of `f32` (`AttentionSurface::narrow_output`).
     pub narrow_output: bool,
+    /// Direct decode surface permits Blackwell persistent batch-strided execution when tile geometry fits.
+    pub persistent_decode: bool,
+}
+
+/// Resident CTAs per SM for an attention launch bounded by threads, shared memory (including hardware reservation),
+/// and Blackwell tensor memory columns.
+pub fn attention_cta_resident(
+    threads_per_block: u32,
+    smem_bytes: u32,
+    tmem_columns: u32,
+    facts: &NvidiaTargetFacts,
+) -> u32 {
+    let by_threads = facts.resident_threads / threads_per_block.max(1);
+    let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
+    let by_memory = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
+    let by_tmem = facts.max_tmem_columns.checked_div(tmem_columns).unwrap_or(u32::MAX);
+    by_threads.min(by_memory).min(by_tmem).max(1)
+}
+
+/// Persistent Blackwell decode batch-CTA cap (`0` if ineligible or `req.batch` already fits in one wave).
+/// Shared between CM02 decode ranking (`cost.rs`) and Stage 4 XLA decode lowering (`stage4_families.rs`).
+pub fn persistent_decode_batch_ctas(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    persistent_surface: bool,
+    facts: &NvidiaTargetFacts,
+) -> u32 {
+    if !persistent_surface
+        || !matches!(req.kind, AttentionScheduleKind::DecodeDirect)
+        || !crate::codegen::attention::persistent_blackwell_decode_tile_fits(
+            plan.family,
+            1,
+            req.dtype,
+            req.page_size,
+            req.values_in_key,
+            req.staged_key_bytes,
+            plan.block_q,
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            plan.stages,
+            plan.kv_splits,
+        )
+    {
+        return 0;
+    }
+    let resident = attention_cta_resident(256, plan.smem_bytes, plan.tmem_columns, facts);
+    let packed = plan.gqa_group_tile.max(1);
+    let tile_tokens = (plan.block_q / packed).max(1);
+    let q_blks = req.seq_q.div_ceil(tile_tokens) * (plan.gqa_ratio / packed).max(1);
+    let z_heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
+    let denom = u64::from(q_blks).saturating_mul(u64::from(z_heads)).max(1);
+    let max_batch_ctas = ((u64::from(facts.multiprocessors) * u64::from(resident)) / denom)
+        .min(u64::from(crate::codegen::attention::plan::CUDA_MAX_GRID_YZ)) as u32;
+    if max_batch_ctas >= 1 && req.batch > max_batch_ctas {
+        max_batch_ctas
+    } else {
+        0
+    }
 }
 
 fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
@@ -1988,7 +2065,7 @@ fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
 /// most tiles is the longest chain.
 #[cfg(test)]
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
-    attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default())
+    attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), 0)
 }
 
 fn attention_work_with_grid(
@@ -1996,12 +2073,20 @@ fn attention_work_with_grid(
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
+    persistent_batch_ctas: u32,
 ) -> Option<Work> {
-    let tiles = prefill_key_tiles(req, plan.block_q, plan.block_kv);
-    let walked = tiles.iter().sum::<u64>() as f64;
+    let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
+    let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
+    let tile_tokens = (plan.block_q / packed).max(1);
+    let kv_splits = if is_decode { plan.kv_splits.max(1) } else { 1 };
+    let groups = if packed > 1 { (plan.gqa_ratio / packed).max(1) } else { 1 };
+    let split_req = AttentionPlanRequest { seq_kv: req.seq_kv.div_ceil(kv_splits), ..*req };
+    let tiles = prefill_key_tiles(&split_req, tile_tokens, plan.block_kv);
+    let walked = (tiles.iter().sum::<u64>() as f64) * f64::from(kv_splits);
     let longest = tiles.iter().copied().max().unwrap_or(0) as f64;
-    let heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
+    let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
+    let heads = if packed > 1 { kv_heads * f64::from(groups) } else { q_heads };
     let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
     // The plan's heads are as wide as their tiles.
     let (head_cols, value_cols) = (plan.head_dim, plan.value_dim);
@@ -2019,12 +2104,12 @@ fn attention_work_with_grid(
     let (head_cols, part, pv_k, parts) = (f64::from(head_cols), f64::from(part), f64::from(pv_k), f64::from(parts));
     let part_ctas = f64::from(part_ctas);
     let element = f64::from(req.dtype.element_bits()) / 8.0;
-    let rows = f64::from(req.seq_q) * heads;
+    let rows = f64::from(req.seq_q) * q_heads;
     let scores = part_ctas * walked * block_q * block_kv * heads;
     // A mask cuts the tiles that hold the diagonal or the end of the keys, which take a compare and a select a score.
     let cut = match req.mask {
-        AttentionMask::Full => f64::from(u32::from(!req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
-        _ => (block_q / block_kv).ceil().max(1.0) * tiles.len() as f64,
+        AttentionMask::Full => f64::from(u32::from(!split_req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
+        _ => (f64::from(tile_tokens) / block_kv).ceil().max(1.0) * tiles.len() as f64,
     }
     .min(walked)
         * part_ctas;
@@ -2039,7 +2124,12 @@ fn attention_work_with_grid(
         0.0
     };
     let stage_bytes = (block_kv * head_cols + if shares { 0.0 } else { pv_k * part }) * element;
-    let staged = part_ctas * (walked * stage_bytes * heads + rows * head_cols * element);
+    let q_staged = if is_decode {
+        (tiles.len() as f64) * f64::from(kv_splits) * block_q * head_cols * element * heads
+    } else {
+        rows * head_cols * element
+    };
+    let staged = part_ctas * (walked * stage_bytes * heads + q_staged);
     let consumers = f64::from(match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
@@ -2047,19 +2137,36 @@ fn attention_work_with_grid(
         NvidiaIsaFamily::HopperWgmmaTma => (plan.block_q / 64).max(1),
         _ => 1,
     });
-    let out_narrow = surface.narrow_output && req.dtype != MmaDType::Tf32;
+    let partials = matches!(req.kind, AttentionScheduleKind::DecodeSplitKv);
+    let out_narrow = !partials
+        && (surface.narrow_output || matches!(req.kind, AttentionScheduleKind::DecodeDirect))
+        && req.dtype != MmaDType::Tf32;
     let out_elem = if out_narrow { element } else { 4.0 };
-    let outputs = rows * f64::from(req.value_dim) * out_elem;
+    let out_splits = if partials { f64::from(kv_splits) } else { 1.0 };
+    let outputs = rows * f64::from(req.value_dim) * out_elem * out_splits;
     let values = if req.values_in_key { 0.0 } else { f64::from(req.value_dim) };
     work.exponentials = scores + part_ctas * walked * block_q * heads;
     // Per-tile softmax + causal masking + `O` accumulator rescale (`parts * walked * block_q * part * heads`).
     work.operations =
         4.0 * scores + 3.0 * cut * block_q * block_kv * heads + parts * walked * block_q * part * heads + split_ops;
     work.conversions = scores / 2.0 + if out_narrow { rows * f64::from(req.value_dim) / 2.0 } else { 0.0 };
+    let stats_bytes = if is_decode { 1.0 } else { 2.0 } * rows * 4.0 * out_splits;
+    // Multi-page decode tiles (`block_kv > page_size`) issue `block_kv / page_size` separate page TMA
+    // descriptors per step and over-read half a multi-page stride of padded tail tokens on variable-length KV.
+    let pages_per_tile = if is_decode && req.page_size > 0 && plan.block_kv > req.page_size {
+        f64::from(plan.block_kv / req.page_size)
+    } else {
+        1.0
+    };
+    let page_overread = if is_decode && req.page_size > 0 && plan.block_kv > req.page_size {
+        f64::from(plan.block_kv - req.page_size) * 0.5
+    } else {
+        0.0
+    };
     work.device_bytes = rows * f64::from(req.head_dim) * element
-        + f64::from(req.seq_kv) * (f64::from(req.head_dim) + values) * element * kv_heads
+        + (f64::from(req.seq_kv) + page_overread) * (f64::from(req.head_dim) + values) * element * kv_heads
         + outputs
-        + 2.0 * rows * 4.0;
+        + stats_bytes;
     work.l2_bytes = staged + outputs;
     // Each warpgroup's products read its queries, the keys and the values of a tile, and the probabilities each tile
     // hands over are written once and read by each other part.
@@ -2082,32 +2189,84 @@ fn attention_work_with_grid(
     );
     let hopper_overlapped = plan.family == NvidiaIsaFamily::HopperWgmmaTma
         && (plan.stages >= 3 || (values_ring && plan.stages >= 2));
-    let waited = if hopper_overlapped && longest >= 1.0 {
-        Chain {
-            products: split_mult * (longest + 1.0),
-            columns: longest * block_kv + part,
-            barriers: longest,
+    let q_cta_bytes = block_q * head_cols * element;
+    let o_cta_bytes = block_q * f64::from(req.value_dim) * out_elem;
+    let blackwell_split_d256 = blackwell
+        && !plan.uses_cta_group_2
+        && !is_decode
+        && !shares
+        && req.staged_key_bytes == 0
+        && plan.block_q == 128
+        && plan.block_kv == 64
+        && plan.head_dim == 256
+        && value_part(false, plan.value_dim) == 256
+        && req.dtype.element_bits() == 16
+        && plan.stages == 2;
+    let eff_stages = if values_ring || blackwell_split_d256 { plan.stages + 1 } else { plan.stages };
+    let max_tiles_u64 = tiles.iter().copied().max().unwrap_or(0);
+    if persistent_batch_ctas > 0 {
+        let items_u64 = u64::from(req.batch.div_ceil(persistent_batch_ctas));
+        let items = items_u64 as f64;
+        let cta_tiles = longest * items;
+        let waited = Chain {
+            products: 2.0 * split_mult * cta_tiles,
+            columns: cta_tiles * (block_kv + part),
+            barriers: cta_tiles,
+            whole_copies: 1.0,
+            whole_copy_bytes: q_cta_bytes,
+            stores: 1.0,
+            store_bytes: o_cta_bytes,
             ..Chain::default()
-        }
+        };
+        let ring = max_tiles_u64.saturating_mul(items_u64).min(u64::from(eff_stages));
+        let copy_bytes = cta_tiles * stage_bytes + (items - 1.0).max(0.0) * q_cta_bytes;
+        let copies = cta_tiles * pages_per_tile;
+        work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
+            Some(stages) if stages.get() > 1 => Chain { copies, copy_bytes, stages, ..waited },
+            _ => Chain {
+                whole_copies: waited.whole_copies + copies,
+                whole_copy_bytes: waited.whole_copy_bytes + copy_bytes,
+                ..waited
+            },
+        }];
     } else {
-        Chain {
-            products: 2.0 * split_mult * longest,
-            columns: longest * (block_kv + part),
-            barriers: if plan.family == NvidiaIsaFamily::HopperWgmmaTma { 2.0 * longest } else { longest },
-            ..Chain::default()
+        let mut waited = if hopper_overlapped && longest >= 1.0 {
+            Chain {
+                products: split_mult * (longest + 1.0),
+                columns: longest * block_kv + part,
+                barriers: longest,
+                ..Chain::default()
+            }
+        } else {
+            Chain {
+                products: 2.0 * split_mult * longest,
+                columns: longest * (block_kv + part),
+                barriers: if plan.family == NvidiaIsaFamily::HopperWgmmaTma { 2.0 * longest } else { longest },
+                ..Chain::default()
+            }
+        };
+        if is_decode {
+            waited.whole_copies = 1.0;
+            waited.whole_copy_bytes = q_cta_bytes;
+            waited.stores = 1.0;
+            waited.store_bytes = o_cta_bytes;
         }
-    };
-    // A ring has no more loads on their way than the walk makes, and with one stage waits for each in turn (`gemm_chain`).
-    // Hopper's split K/V ring (`values_ring` at `stages == 2`) releases K immediately after `QK` and V after `PV`,
-    // matching the overlap depth of a 3-stage combined ring (emulated H100 `D=256`: `128x64 st=2` beats `128x32 st=3` 1.26x).
-    let eff_stages = if values_ring { plan.stages + 1 } else { plan.stages };
-    let ring = tiles.iter().copied().max().unwrap_or(0).min(u64::from(eff_stages));
-    work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
-        Some(stages) if stages.get() > 1 => {
-            Chain { copies: longest, copy_bytes: longest * stage_bytes, stages, ..waited }
-        }
-        _ => Chain { whole_copies: longest, whole_copy_bytes: longest * stage_bytes, ..waited },
-    }];
+        // A ring has no more loads on their way than the walk makes, and with one stage waits for each in turn (`gemm_chain`).
+        // Hopper's split K/V ring (`values_ring` at `stages == 2`) releases K immediately after `QK` and V after `PV`,
+        // matching the overlap depth of a 3-stage combined ring (emulated H100 `D=256`: `128x64 st=2` beats `128x32 st=3` 1.26x).
+        let ring = max_tiles_u64.min(u64::from(eff_stages));
+        let copies = longest * pages_per_tile;
+        work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
+            Some(stages) if stages.get() > 1 => {
+                Chain { copies, copy_bytes: longest * stage_bytes, stages, ..waited }
+            }
+            _ => Chain {
+                whole_copies: waited.whole_copies + copies,
+                whole_copy_bytes: waited.whole_copy_bytes + longest * stage_bytes,
+                ..waited
+            },
+        }];
+    }
     Some(work)
 }
 
@@ -2227,6 +2386,7 @@ fn backward_attention_work_with_grid(
     );
     let blackwell_split = !walks_keys
         && is_bw
+        && !plan.uses_cta_group_2
         && crate::codegen::attention::plan::splits_key_tile(
             plan.block_kv,
             plan.head_dim,
@@ -2440,6 +2600,7 @@ fn backward_attention_work_with_grid(
     Some((work, zero_dkv_bytes))
 }
 
+#[cfg(test)]
 fn attention_launch_geometry_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -2447,13 +2608,38 @@ fn attention_launch_geometry_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Option<Vec<(Work, LaunchGeometry, u32)>> {
-    let (work, programs, zero_dkv_bytes) = match req.kind {
-        AttentionScheduleKind::PrefillForward => {
-            let work = attention_work_with_grid(req, plan, grid_z, surface)?;
-            let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
-                * i64::from(req.batch)
-                * i64::from(req.num_q_heads)
-                * i64::from(grid_z.0.max(1))
+    let entries = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)?;
+    Some(entries.into_iter().map(|(w, g, regs, _, _)| (w, g, regs)).collect())
+}
+
+fn attention_launch_entries_with_grid(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    surface: AttentionCostSurface,
+    facts: &NvidiaTargetFacts,
+) -> Option<Vec<(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>)>> {
+    let (work, programs, feature_programs, threads_override, serial, zero_dkv_bytes) = match req.kind {
+        AttentionScheduleKind::PrefillForward
+        | AttentionScheduleKind::DecodeDirect
+        | AttentionScheduleKind::DecodeSplitKv
+            if plan.uses_tensor_core =>
+        {
+            let p_ctas = persistent_decode_batch_ctas(req, plan, surface.persistent_decode, facts);
+            let work = attention_work_with_grid(req, plan, grid_z, surface, p_ctas)?;
+            let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
+            let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
+            let tile_tokens = (plan.block_q / packed).max(1);
+            let groups = if packed > 1 { (plan.gqa_ratio / packed).max(1) } else { 1 };
+            let head_programs = if packed > 1 {
+                i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from(groups)
+            } else {
+                i64::from(req.num_q_heads) * i64::from(grid_z.0.max(1))
+            };
+            let kv_splits = if is_decode { i64::from(plan.kv_splits.max(1)) } else { 1 };
+            let base_mult = i64::from(req.seq_q.div_ceil(tile_tokens))
+                * head_programs
+                * kv_splits
                 * i64::from(plan.cluster_ctas.max(1))
                 * i64::from(forward_part_ctas(
                     plan.family,
@@ -2464,7 +2650,21 @@ fn attention_launch_geometry_with_grid(
                     plan.block_kv,
                     plan.value_dim,
                 ));
-            (work, programs, 0.0)
+            let feature_programs = base_mult * i64::from(req.batch);
+            let programs = if p_ctas > 0 { base_mult * i64::from(p_ctas) } else { feature_programs };
+            let threads = if p_ctas > 0 { 256 } else { plan.threads_per_block };
+            let consumers = match plan.family {
+                NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                    blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
+                }
+                NvidiaIsaFamily::HopperWgmmaTma => (plan.block_q / 64).max(1),
+                _ => 1,
+            };
+            // Single-warpgroup decode CTAs (`consumers == 1`) serialize tensor + issue unless 2+ CTAs/SM overlap;
+            // multi-warpgroup CTAs (`256x64` = 2 softmax WGs) ping-pong tensor & softmax internally.
+            let serial = (is_decode && consumers == 1)
+                .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
+            (work, programs, feature_programs, threads, serial, 0.0)
         }
         AttentionScheduleKind::PrefillBackward
             if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
@@ -2496,15 +2696,10 @@ fn attention_launch_geometry_with_grid(
                     * kv_heads
                     * i64::from(gqa_splits)
             };
-            (work, programs, zero_dkv_bytes)
+            (work, programs, programs, plan.threads_per_block, None, zero_dkv_bytes)
         }
         _ => return None,
     };
-    let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
-    let cta_smem = u64::from(plan.smem_bytes) + u64::from(facts.reserved_smem_per_cta);
-    let by_memory = u64::from(facts.smem_per_sm)
-        .checked_div(cta_smem)
-        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
     let mut tmem = plan.tmem_columns;
     if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
         && req.kind == AttentionScheduleKind::PrefillBackward
@@ -2520,9 +2715,8 @@ fn attention_launch_geometry_with_grid(
             tmem = single.columns;
         }
     }
-    let by_tmem = facts.max_tmem_columns.checked_div(tmem).unwrap_or(u32::MAX);
-    let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
-    let main_launch = (work, (programs, resident, plan.threads_per_block, plan.smem_bytes), 0);
+    let resident = i64::from(attention_cta_resident(threads_override, plan.smem_bytes, tmem, facts));
+    let main_launch = (work, (programs, resident, threads_override, plan.smem_bytes), 0, feature_programs, serial);
     if zero_dkv_bytes > 0.0 {
         let zero_threads = 256u32;
         let zero_resident = i64::from((facts.resident_threads / zero_threads).max(1));
@@ -2533,7 +2727,7 @@ fn attention_launch_geometry_with_grid(
             kernels: 1.0,
             ..Work::default()
         };
-        Some(vec![(zero_work, (zero_programs, zero_resident, zero_threads, 0), 0), main_launch])
+        Some(vec![(zero_work, (zero_programs, zero_resident, zero_threads, 0), 0, zero_programs, None), main_launch])
     } else {
         Some(vec![main_launch])
     }
@@ -2550,10 +2744,10 @@ fn score_attention_with_grid<F, E>(
 where
     F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 {
-    let Some(launches) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
+    let Some(launches) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts) else {
         return Ok(None);
     };
-    score_launches(facts, "attention", &launches, scorer)
+    score_launches_with_features(facts, "attention", &launches, scorer)
         .map(Some)
         .map_err(AttentionPlanError::Legalize)
 }
@@ -2799,6 +2993,99 @@ pub fn cheapest_attention_request_with_admit(
     admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
 ) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
     cheapest_attention_request_with_surface_admit(req, grid_z, AttentionCostSurface::default(), facts, admit)
+}
+
+fn attention_analytic_seconds_with_grid(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    surface: AttentionCostSurface,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some(entries) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts) else {
+        return Ok(None);
+    };
+    let target = priced_target(facts).map_err(AttentionPlanError::Legalize)?;
+    let mut analytic = 0.0;
+    for (work, (programs, resident, threads, _), _, _, serial) in &entries {
+        analytic += launch_seconds(work, *programs, &target, *resident, f64::from(*threads) / 32.0, *serial);
+    }
+    Ok(Some(analytic))
+}
+
+/// Ranks legal tensor-core decode candidates (`block_q ∈ {64, 128, 256}` × page-aligned `block_kv` ×
+/// `stages ∈ {2, 3, 4}`) by device-facts physics (`launch_seconds`), honoring any caller-pinned tile extents.
+/// (Uses analytic `launch_seconds` directly rather than the prefill-trained attention GBDT residual, which has
+/// zero 2-CTA/SM half-SMEM decode receipts and mispenalizes `smem_pressure ~ 0.99` by `+60%`.)
+pub fn cheapest_decode_attention_plan(
+    req: AttentionPlanRequest,
+    surface: AttentionCostSurface,
+    facts: &NvidiaTargetFacts,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    let base = derive_attention_plan(req, *facts)?;
+    if !base.uses_tensor_core
+        || !matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv)
+        || (req.requested_block_q > 0 && req.requested_block_kv > 0 && req.requested_stages > 0)
+    {
+        return Ok(base);
+    }
+    let mut best = (
+        attention_analytic_seconds_with_grid(&req, &base, (1, 1), surface, facts)?.unwrap_or(f64::INFINITY),
+        base,
+    );
+    let q_cands: &[u32] = if req.requested_block_q > 0 {
+        std::slice::from_ref(&req.requested_block_q)
+    } else {
+        &[64, 128, 256]
+    };
+    let kv_cands: &[u32] = if req.requested_block_kv > 0 {
+        std::slice::from_ref(&req.requested_block_kv)
+    } else {
+        &[16, 32, 64, 128]
+    };
+    let st_cands: &[u32] = if req.requested_stages > 0 {
+        std::slice::from_ref(&req.requested_stages)
+    } else {
+        &[2, 3, 4]
+    };
+    let aligned_pages = req.page_size >= 8 && req.page_size.is_multiple_of(8);
+    for &bq in q_cands {
+        for &bkv in kv_cands {
+            if aligned_pages && !crate::codegen::attention::decode_pages_line_up(req.page_size, bkv) {
+                continue;
+            }
+            if req.requested_block_q == 0
+                && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
+                && !hopper_rows_hold_values(bq, bkv, req.value_dim)
+            {
+                continue;
+            }
+            for &st in st_cands {
+                let cand = AttentionPlanRequest {
+                    requested_block_q: bq,
+                    requested_block_kv: bkv,
+                    requested_stages: st,
+                    // Preserve `DecodeSplitKv`'s composite-bound `kv_splits` (matched to `DecodeMerge` and output shape).
+                    requested_splits: if matches!(req.kind, AttentionScheduleKind::DecodeSplitKv) {
+                        base.kv_splits
+                    } else {
+                        req.requested_splits
+                    },
+                    ..req
+                };
+                let Ok(plan) = derive_attention_plan(cand, *facts) else { continue };
+                if !plan.uses_tensor_core {
+                    continue;
+                }
+                if let Some(key) = attention_analytic_seconds_with_grid(&cand, &plan, (1, 1), surface, facts)?
+                    && key < best.0
+                {
+                    best = (key, plan);
+                }
+            }
+        }
+    }
+    Ok(best.1)
 }
 
 /// `req` with the prefill forward tile whose plan has the lowest rank key, of those the planner allows. What `req` states
@@ -5767,6 +6054,31 @@ mod tests {
         assert!(matches!(b200_plan.block_q, 64 | 128));
         assert!(matches!(b200_plan.block_kv, 64 | 128));
         assert!(attention_plan_seconds(&b200_chosen, &b200_plan, &sm100).unwrap().is_some());
+
+        // CM02 decode tile/stage ranking picks 2-CTA/SM 64x64 for Sq=1 decode and 256x64 for Sq=64 admission.
+        let dec_sq1 = crate::codegen::attention::tests::decode_plan_req(
+            AttentionScheduleKind::DecodeDirect,
+            256,
+            1,
+            1280,
+            32,
+            8,
+            128,
+            64,
+            AttentionMask::Full,
+            1,
+        );
+        let dec_surf = AttentionCostSurface {
+            narrow_output: true,
+            persistent_decode: true,
+            ..AttentionCostSurface::default()
+        };
+        let p_sq1 = cheapest_decode_attention_plan(dec_sq1, dec_surf, &sm100).unwrap();
+        assert_eq!((p_sq1.block_q, p_sq1.block_kv, p_sq1.stages), (64, 64, 3));
+        assert!(p_sq1.smem_bytes <= sm100.max_smem_bytes / 2, "decode ranking must keep 2-CTA/SM occupancy on B200");
+        let dec_sq64 = AttentionPlanRequest { batch: 64, seq_q: 64, ..dec_sq1 };
+        let p_sq64 = cheapest_decode_attention_plan(dec_sq64, dec_surf, &sm100).unwrap();
+        assert_eq!(p_sq64.block_q, 256, "dec_sq64 chose {}x{} st={}", p_sq64.block_q, p_sq64.block_kv, p_sq64.stages);
     }
 
     #[test]

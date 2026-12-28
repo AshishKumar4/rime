@@ -3357,7 +3357,7 @@ impl<'a> Machine<'a> {
                     PtxInst::Scalar { .. }
                     | PtxInst::Pack { .. }
                     | PtxInst::Unpack { .. }
-                    | PtxInst::Load { space: Space::Shared | Space::Param, .. } => {
+                    | PtxInst::Load { space: Space::Shared | Space::SharedCluster | Space::Param, .. } => {
                         active[at + 1 - start] |= cur;
                         if yes != 0 {
                             self.maybe(c, w, at, yes)?;
@@ -3408,7 +3408,7 @@ impl<'a> Machine<'a> {
             PtxInst::Scalar { .. }
             | PtxInst::Pack { .. }
             | PtxInst::Unpack { .. }
-            | PtxInst::Load { space: Space::Shared | Space::Param, .. } => {
+            | PtxInst::Load { space: Space::Shared | Space::SharedCluster | Space::Param, .. } => {
                 self.exec_plain((c, w), pc, op, mask)?;
             }
             PtxInst::Load { space: Space::Global, ty, addr, dst } => {
@@ -3432,6 +3432,10 @@ impl<'a> Machine<'a> {
                     let range = self.shared_range((c, w, lane), addr)?;
                     self.scatter((c, w, lane), pc, range, bytes, access.by_lane(lane))?;
                 }
+            }
+            PtxInst::Store { space: Space::SharedCluster, ty, addr, src } => {
+                self.decide(op, warp, mask)?;
+                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
             }
             PtxInst::AtomSharedAddU32 { dst, addr, .. } => {
                 self.decide(op, warp, mask)?;
@@ -4205,6 +4209,44 @@ impl<'a> Machine<'a> {
         }
         if let Some(tally) = self.tally.as_deref_mut().filter(|_| staged) {
             tally.staged(u64::from(total) * u64::from(mask.count_ones()));
+        }
+        Ok(())
+    }
+
+    /// The lanes of `mask` store `src`, `bytes` each, into cluster peer shared memory at `mapa`-mapped `addr`.
+    fn shared_cluster_store(&mut self, place_cw: (usize, usize), pc: usize, mask: u32, bytes: u32, args: (&Addr<u32>, &[Operand<u32>])) -> Step<()> {
+        let ((c, w), (addr, src)) = (place_cw, args);
+        let total = bytes * src.len() as u32;
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+        }
+        let access = self.access(c, w, mask);
+        for lane in lanes(mask) {
+            let (peer, at) = self.cluster_addr((c, w, lane), addr)?;
+            self.check_aligned(at, total)?;
+            let by = self.agent(c, w, lane, Proxy::Generic);
+            self.shared_write(peer, by, (at, total), access.by_lane(lane), None, Val::unknown(pc))?;
+        }
+        Ok(())
+    }
+
+    /// The lanes of `mask` load `dst`, `bytes` each, from cluster peer shared memory at `mapa`-mapped `addr`.
+    fn shared_cluster_load(&mut self, place_cw: (usize, usize), pc: usize, mask: u32, bytes: u32, args: (&[u32], &Addr<u32>)) -> Step<()> {
+        let ((c, w), (dst, addr)) = (place_cw, args);
+        let total = bytes * dst.len() as u32;
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+        }
+        let access = self.access(c, w, mask);
+        for lane in lanes(mask) {
+            let place = (c, w, lane);
+            let (peer, at) = self.cluster_addr(place, addr)?;
+            self.check_aligned(at, total)?;
+            let by = self.agent(c, w, lane, Proxy::Generic);
+            self.shared_read(peer, by, at, total, access.by_lane(lane))?;
+        }
+        for &reg in dst {
+            self.ctas[c].warps[w].regs.fill(reg, mask, Val::unknown(pc));
         }
         Ok(())
     }
@@ -5121,6 +5163,10 @@ impl<'a> Machine<'a> {
                 self.shared_load((c, w), pc, mask, ty.bytes(), (dst, addr))?;
                 dst.iter().for_each(|&reg| self.followers.same(warp, reg, mask));
             }
+            PtxInst::Load { space: Space::SharedCluster, ty, dst, addr } => {
+                self.shared_cluster_load((c, w), pc, mask, ty.bytes(), (dst, addr))?;
+                dst.iter().for_each(|&reg| self.followers.same(warp, reg, mask));
+            }
             PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } => {
                 self.global_store((c, w), op, mask)?;
             }
@@ -5202,6 +5248,9 @@ impl<'a> Machine<'a> {
             }
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
                 self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
+            }
+            PtxInst::Store { space: Space::SharedCluster, ty, addr, src } => {
+                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
             }
             PtxInst::Store { space: Space::Param, .. } => return Err("parameters are read-only".into()),
             PtxInst::AtomSharedAddU32 { dst, addr, src } => {
@@ -5361,7 +5410,7 @@ impl<'a> Machine<'a> {
                 warp.park(waiting, Park::Poll);
                 if passed == 0 { Ok(Next::Wait(Park::Poll)) } else { Ok(Next::Moved(passed)) }
             }
-            PtxInst::ProxyFence => {
+            PtxInst::ProxyFence { .. } => {
                 // A bidirectional proxy fence "takes effect within a single thread": it covers what its
                 // own lanes did and which asynchronous operations they saw finish, not what other
                 // warps did before a barrier.
@@ -7040,6 +7089,9 @@ impl<'a> Machine<'a> {
             Err(at) => Some(self.shared_addr(place, at)?),
             Ok(_) => None,
         };
+        if *group == 2 && m == 128 && a_tmem.is_some() {
+            return Err("tcgen05.mma.cta_group::2 M=128 requires A in shared memory".into());
+        }
         let accumulates = self.operand(place, accumulate);
         if let Some(tally) = self.tally.as_deref_mut() {
             tally.products(bits, k, u64::from(m) * u64::from(n) * u64::from(k));
@@ -7075,7 +7127,10 @@ impl<'a> Machine<'a> {
                     self.tmem_operand(cta, by, &cells, access)?;
                 }
             }
-            let cells = self.cells(cta, to, n, None)?;
+            // Layout B (`cta_group::2`, `M=128`) folds columns `0..N/2` into lanes `0..63` and
+            // `N/2..N` into lanes `64..127`, occupying `N / 2` TMEM columns per CTA (`NV/Async/Tcgen05.lean`).
+            let dst_cols = if *group == 2 && m == 128 { n / 2 } else { n };
+            let cells = self.cells(cta, to, dst_cols, None)?;
             let restarts = accumulates == Val::known(0);
             self.tmem_causes(&mut causes, cta, &cells, restarts, queue);
             if restarts {
