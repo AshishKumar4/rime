@@ -5928,6 +5928,11 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
             source: None,
             names: vec!["attn_out".into()],
         });
+        me.program.origins.insert(out_lse, crate::program::Origin {
+            name: Some("jit(step)/rematted_computation/explicit_attn".into()),
+            source: None,
+            names: vec!["lse_tag".into()],
+        });
         let out_bf16 = me.op(0, Op::Convert, &[out_f32], (Element::Bf16, &[2, 64, 64]));
         me.program.origins.insert(out_bf16, crate::program::Origin {
             name: Some("jit(step)/cast".into()),
@@ -5939,10 +5944,24 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
         let cost_exp = crate::plan::cost_analysis(&c_exp);
         assert!(cost_exp.hardware_flops > 0.0);
         assert_eq!(cost_exp.model_flops, Some(0.0), "absorbed cast must not drop explicit attention remat origin");
-        assert!(
-            c_exp.program.origins.get(&out_bf16).is_some_and(|o| o.names.iter().any(|n| n == "attn_out")),
-            "explicit attention checkpoint label must transfer to fused output"
-        );
+        let attn_step = c_exp
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.attention"))
+            .expect("compiled rime.attention launch");
+        assert_eq!(attn_step.writes.len(), 3);
+        let write_labels = |slot: usize| -> Vec<String> {
+            let tid = attn_step.writes[slot];
+            let src = attn_step
+                .definitions
+                .iter()
+                .find_map(|&(t, v)| (t == tid).then_some(v))
+                .expect("launch write definition");
+            c_exp.program.origins.get(&src).map(|o| o.names.clone()).unwrap_or_default()
+        };
+        assert_eq!(write_labels(0), vec!["attn_out".to_string()], "only O slot must inherit attn_out");
+        assert_eq!(write_labels(1), vec!["lse_tag".to_string()], "lse slot must keep lse_tag without attn_out");
+        assert!(write_labels(2).is_empty(), "max slot must not inherit attn_out, got {:?}", write_labels(2));
     }
 }
 

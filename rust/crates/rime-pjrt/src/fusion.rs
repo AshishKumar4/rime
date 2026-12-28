@@ -261,8 +261,12 @@ impl Read {
             .iter()
             .filter_map(|slot| slot.value.map(|v| self.values[v.0 as usize]))
             .collect();
+        let def_in_removed: HashMap<Value, usize> = removed
+            .iter()
+            .copied()
+            .flat_map(|idx| body_nodes[idx].results.iter().copied().map(move |v| (v, idx)))
+            .collect();
         let mut work_origins: Vec<Option<Origin>> = Vec::new();
-        let mut eliminated_labels: Vec<String> = Vec::new();
         for &idx in &removed {
             if !crate::kernel::is_work_op(&body_nodes[idx].op) {
                 continue;
@@ -277,16 +281,43 @@ impl Read {
                     if entry.source.is_none() {
                         entry.source.clone_from(&o.source);
                     }
-                    if !surviving_values.contains(&v) {
-                        for label in &o.names {
-                            if !eliminated_labels.contains(label) {
-                                eliminated_labels.push(label.clone());
-                            }
-                        }
-                    }
                 }
             }
             work_origins.push(node_origin);
+        }
+        // Collect checkpoint labels eliminated along each surviving result's own lineage inside
+        // `removed` (stopping at replaced work ops) so labels transfer only to the slot that
+        // replaced them and never leak onto sibling outputs (e.g. `O`'s label onto `lse`/`max`).
+        let mut slot_lineage_labels: HashMap<Value, Vec<String>> = HashMap::new();
+        for &slot_val in &surviving_values {
+            let Some(&start_idx) = def_in_removed.get(&slot_val) else { continue };
+            if crate::kernel::is_work_op(&body_nodes[start_idx].op) {
+                continue;
+            }
+            let mut labels = Vec::new();
+            let mut seen = HashSet::from([slot_val]);
+            let mut stack: Vec<Value> = body_nodes[start_idx].operands.clone();
+            while let Some(v) = stack.pop() {
+                if !seen.insert(v) {
+                    continue;
+                }
+                let Some(&idx) = def_in_removed.get(&v) else { continue };
+                if !surviving_values.contains(&v)
+                    && let Some(o) = program.origins.get(&v)
+                {
+                    for label in &o.names {
+                        if !labels.contains(label) {
+                            labels.push(label.clone());
+                        }
+                    }
+                }
+                if !crate::kernel::is_work_op(&body_nodes[idx].op) {
+                    stack.extend(&body_nodes[idx].operands);
+                }
+            }
+            if !labels.is_empty() {
+                slot_lineage_labels.insert(slot_val, labels);
+            }
         }
         let mut before = Vec::new();
         let mut operands = Vec::with_capacity(found.operands.len());
@@ -347,10 +378,11 @@ impl Read {
             match slot.value.map(|value| self.values[value.0 as usize]) {
                 Some(value) if program.values[value].dims == slot.composite_dims => {
                     if !work_origins.is_empty() {
+                        let extra = slot_lineage_labels.get(&value).cloned().unwrap_or_default();
                         match Origin::resolve_products(
                             work_origins.iter().cloned(),
                             program.origins.get(&value).cloned(),
-                            eliminated_labels.iter().cloned(),
+                            extra,
                         ) {
                             Some(merged) => {
                                 program.origins.insert(value, merged);
@@ -366,10 +398,11 @@ impl Read {
                 Some(value) => {
                     let (made, reshaped) = (fresh(program, shape.clone()), fresh(program, shape));
                     let origin = if !work_origins.is_empty() {
+                        let extra = slot_lineage_labels.get(&value).cloned().unwrap_or_default();
                         Origin::resolve_products(
                             work_origins.iter().cloned(),
                             program.origins.get(&value).cloned(),
-                            eliminated_labels.iter().cloned(),
+                            extra,
                         )
                     } else {
                         program.origins.get(&value).or(root.as_ref()).cloned()
