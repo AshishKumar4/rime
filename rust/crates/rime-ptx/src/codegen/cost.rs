@@ -1624,13 +1624,14 @@ fn tma_ring_service_chain(
     let mma_busy_cycles = u64::from(step.mma_busy).max(issue_floor);
     let load_busy_s = f64::from(step.load_busy) / boost_clock_hz;
     let load_done_s = f64::from(step.load_done) / boost_clock_hz;
+    let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
     let mma_busy_s = (mma_busy_cycles as f64) / loaded_clock_hz;
-    let ring_fill_s = (load_done_s + mma_busy_s) / f64::from(plan.stages.max(1));
+    // A stage slot is not released until `tcgen05.commit` drains (`mma_busy_s + drain_s`).
+    let ring_fill_s = (load_done_s + mma_busy_s + drain_s) / f64::from(plan.stages.max(1));
     let k_steps = gemm_cta_k_steps(req, plan);
     if k_steps == 0 {
         return None;
     }
-    let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
     Some(Chain {
         seconds: drain_s + f64::from(k_steps) * load_busy_s.max(mma_busy_s).max(ring_fill_s),
         ..Chain::default()
