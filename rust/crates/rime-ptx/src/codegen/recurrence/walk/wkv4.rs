@@ -187,6 +187,7 @@ impl WalkBody<'_> {
         if self.backward {
             body.push("mov.b32 %r_age, %f_aged_bits;".into());
             emit_aged(body, "%f_top");
+            emit_frame_origin(body);
         }
         self.wkv_inputs(body);
         for i in 0..self.layout.turn {
