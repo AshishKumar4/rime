@@ -11999,7 +11999,7 @@ mod tests {
         // 4. Legacy non-persistent `emit_gemm_ptx` on Hopper with `cluster_ctas = 2` keeps independent
         //    128-row A boxes (`check_transactions` passes with 32,768 B TMA tx).
         let legacy_hopper = emit_gemm_ptx(&GemmCodegenSpec {
-            kernel_name: "legacy_hopper_cl2".into(),
+            symbol: "legacy_hopper_cl2".into(),
             target_sm: TargetSm::Sm90a,
             dtype: MmaDType::Bf16,
             tile_m: 128,
@@ -12007,9 +12007,10 @@ mod tests {
             tile_k: 64,
             stages: 2,
             cluster_ctas: 2,
+            allow_nonportable_cluster: false,
             uses_cta_group_2: false,
             uses_pdl: false,
-            allow_nonportable_cluster: false,
+            swizzle: SwizzleMode::B128,
         })
         .expect("legacy non-persistent Hopper cluster_ctas=2 must pass certification");
         assert_eq!(legacy_hopper.formal_abi.required_cluster, [2, 1, 1]);
