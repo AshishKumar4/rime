@@ -11592,7 +11592,13 @@ mod tests {
         };
         let prefill_plan = derive_gemm_plan(prefill_req, b300_facts).unwrap();
         assert_eq!((prefill_plan.tile_m, prefill_plan.tile_n, prefill_plan.tile_k, prefill_plan.stages), (64, 128, 64, 3));
-        assert_eq!(prefill_plan.smem_bytes, 108_544);
+        assert_eq!(prefill_plan.threads_per_block, super::plan::WEIGHT_ONLY_TCGEN05_WIDE_THREADS);
+        assert_eq!(
+            super::plan::weight_only_tcgen05_plan_ep_and_packed(prefill_req, prefill_plan, b300_facts),
+            (32, 4),
+            "64x128x64 NVFP4 prefill must expand ep_rows to 32 while keeping 4-stage async packed-W ring at 2 CTAs/SM"
+        );
+        assert_eq!(prefill_plan.smem_bytes, 110_592);
         assert!(prefill_plan.active_ctas >= b300_facts.multiprocessors * 2);
         let pinned_s3 = derive_gemm_plan(
             GemmPlanRequest {
@@ -11605,14 +11611,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!((pinned_s3.tile_m, pinned_s3.tile_n, pinned_s3.tile_k, pinned_s3.stages), (128, 128, 64, 3));
-        assert_eq!(pinned_s3.smem_bytes, 165_888);
+        assert!(pinned_s3.active_ctas >= b300_facts.multiprocessors * 2);
+        let pinned_k128_s3 = derive_gemm_plan(
+            GemmPlanRequest {
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 128,
+                requested_stages: 3,
+                ..prefill_req
+            },
+            b300_facts,
+        )
+        .unwrap();
+        assert_eq!(
+            (pinned_k128_s3.tile_m, pinned_k128_s3.tile_n, pinned_k128_s3.tile_k, pinned_k128_s3.stages),
+            (128, 128, 128, 3),
+        );
+        assert!(pinned_k128_s3.smem_bytes <= b300_facts.max_smem_bytes);
         assert_eq!(
             derive_gemm_plan(
                 GemmPlanRequest {
                     requested_tile_m: 128,
                     requested_tile_n: 128,
                     requested_tile_k: 128,
-                    requested_stages: 3,
+                    requested_stages: 4,
                     ..prefill_req
                 },
                 b300_facts,
@@ -11827,10 +11849,14 @@ mod tests {
                 };
                 let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
                 assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, req_tk));
+                let (_, p_packed) = super::plan::weight_only_tcgen05_plan_ep_and_packed(preq, pplan, facts);
                 let pkern = emit_grouped_gmm_ptx_called(pspec, facts, pcall).unwrap();
-                assert!(pkern.ptx_text.contains("L_W_NO_PREF:"));
-                assert!(pkern.ptx_text.contains("L_EPV_M:"));
-                assert!(pkern.ptx_text.contains("ld.global.u16"));
+                if p_packed >= 2 {
+                    assert!(pkern.ptx_text.contains("cp.async.cg.shared.global"));
+                } else {
+                    assert!(pkern.ptx_text.contains("ld.global.u16"));
+                }
+                assert!(pkern.ptx_text.contains("st.global.v4.b32"));
                 let pbufs = run_ptx_grid(
                     &pkern.ptx_text,
                     [pplan.active_ctas, 1],

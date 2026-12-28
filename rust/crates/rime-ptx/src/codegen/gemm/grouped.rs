@@ -330,6 +330,7 @@ pub(crate) fn emit_gmm_tma_atoms(
 fn build_gmm_abi_and_params(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
     b_kn_swz: Option<SwizzleMode>,
     call: GroupedCall<'_>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
@@ -381,8 +382,12 @@ fn build_gmm_abi_and_params(
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
     // A packed operand's K is the planned one (`Hooks::packed_depth`).
+    let (_, wo_packed_stages) = super::plan::weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
     let k_rule = match (hooks.packed_depth(req), req.scale_mode) {
         (Some(planned), _) => planned,
+        (None, GemmScaleMode::WeightOnlyNvFp4) if wo_packed_stages >= 2 => {
+            DimConstraint::LogicalMultipleOf(64)
+        }
         (
             None,
             GemmScaleMode::BlockScaledMxFp8
@@ -4156,12 +4161,21 @@ pub fn plan_grouped_gmm_called(
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
     let fixed_groups = is_tcgen05_wo || super::plan::blackwell_gmm_uses_prefix(req, plan);
+    let (wo_ep_rows, wo_packed_stages) =
+        super::plan::weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
     let fast_wo_k32 = is_tcgen05_wo
         && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
         && (plan.tile_k == 128 || (plan.tile_k == 64 && plan.tile_n == 128))
         && req.k.is_multiple_of(32);
-    let grp_tag = if fixed_groups {
-        format!("_g{}{}", req.groups, if fast_wo_k32 { "_k32" } else { "" })
+    let grp_tag = if is_tcgen05_wo {
+        let ep_tag = if wo_ep_rows < plan.tile_m { format!("_ep{wo_ep_rows}") } else { String::new() };
+        if wo_packed_stages >= 2 {
+            format!("_g{}{}_ap{}", req.groups, ep_tag, wo_packed_stages)
+        } else {
+            format!("_g{}{}{}", req.groups, ep_tag, if fast_wo_k32 { "_k32" } else { "" })
+        }
+    } else if fixed_groups {
+        format!("_g{}", req.groups)
     } else {
         String::new()
     };
@@ -4194,7 +4208,7 @@ pub fn plan_grouped_gmm_called(
         &spec_key,
     );
 
-    let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, b_kn_swz, call)?;
+    let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, facts, b_kn_swz, call)?;
     Ok(PlannedGemmKernel {
         target_sm: spec.target_sm,
         isa_plan,
