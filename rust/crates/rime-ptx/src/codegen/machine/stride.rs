@@ -5,7 +5,7 @@
 //! `and.b32 %r, %r, 4` both lie in 0 to 4. How an address is computed says the rest, whatever it is computed of.
 
 use super::{Constant, Op, reg_of};
-use crate::codegen::inst::{PtxInst, ScalarOp, Space};
+use crate::codegen::inst::{Access, PtxInst, ScalarOp, Space};
 
 /// The low bits counted, all that an address in shared memory has.
 const ALL: u32 = 32;
@@ -15,7 +15,10 @@ const OF_SYMBOLS: u32 = 7;
 /// Of each statement that addresses shared memory, how many low bits of its base register are 0 there, whatever it holds.
 pub(super) fn low_zeros(ops: &[Op], constants: &[(u32, Constant)], n_regs: usize) -> Vec<u32> {
     let mut entered = vec![false; ops.len()];
+    // An instruction that works in place on a register, as products do on their accumulators, may leave any bits in it.
+    let mut updated = vec![false; n_regs];
     for op in ops {
+        op.inst.map_regs(&mut |access, reg| updated[*reg as usize] |= access == Access::Update);
         if matches!(op.inst, PtxInst::Bra { .. }) && op.target < ops.len() {
             entered[op.target] = true;
         }
@@ -41,6 +44,7 @@ pub(super) fn low_zeros(ops: &[Op], constants: &[(u32, Constant)], n_regs: usize
         for (pc, op) in ops.iter().enumerate() {
             block += usize::from(entered[pc]);
             let held = |reg: u32| match last[reg as usize] {
+                _ if updated[reg as usize] => 0,
                 Some((of, by)) if of == block => made[by],
                 _ => any[reg as usize],
             };
@@ -83,5 +87,41 @@ fn of_result(op: ScalarOp, srcs: &[u32], held: impl Fn(u32) -> u32, number: impl
         ShlB32 | ShlB64 => (of(0) + shift().unwrap_or(0)).min(ALL),
         ShrU32 | ShrU64 => shift().map_or(0, |by| of(0).saturating_sub(by)),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::codegen::inst::parse_ptx_body;
+    use crate::codegen::machine::Program;
+
+    /// The low zeros of the address a load has that is all of shared memory `body` reads.
+    fn of_load(body: &str) -> u32 {
+        let stmts = parse_ptx_body(&[body, "ret;"]).unwrap();
+        let program = Program::lower(&stmts).unwrap();
+        let loads: Vec<u32> = (0..program.ops.len()).map(|pc| program.low_zeros(pc)).filter(|zeros| *zeros > 0).collect();
+        assert!(loads.len() < 2, "{loads:?}");
+        loads.first().copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_value_keeps_the_low_zeros_that_every_way_to_it_gives() {
+        const LOAD: &str = "ld.shared.u32 %r9, [%r1];";
+        for (body, zeros) in [
+            ("mov.u32 %r1, 48;", 4),
+            ("mov.u32 %r2, %tid.x; mul.lo.u32 %r1, %r2, 24;", 3),
+            ("mov.u32 %r2, %tid.x; shl.b32 %r2, %r2, 4; shr.u32 %r1, %r2, 1; add.u32 %r1, %r1, 32;", 3),
+            // One of two ways to the load leaves a multiple of 4.
+            ("mov.u32 %r1, 64; setp.eq.u32 %p0, %r1, 0; @%p0 bra L_END; mov.u32 %r1, 4; L_END:", 2),
+            ("mov.u32 %r1, 64; setp.eq.u32 %p0, %r1, 0; @%p0 mov.u32 %r1, 4;", 2),
+            // A loop adds 8 to 64 again and again.
+            ("mov.u32 %r1, 64; L_TOP: add.u32 %r1, %r1, 8; setp.lt.u32 %p0, %r1, 128; @%p0 bra L_TOP;", 3),
+            // A product leaves any bits in the accumulators that began as 0.
+            ("mov.u64 %rd2, 0; mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;
+              wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd2, %rd2, 1, 1, 1, 0, 0;
+              mov.b32 %r1, %f0;", 0),
+        ] {
+            assert_eq!(of_load(&format!("{body} {LOAD}")), zeros, "{body}");
+        }
     }
 }

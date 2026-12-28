@@ -21,7 +21,7 @@ check_crate() {
   local crate="$1"
   shift
   local dig
-  dig=$(python3 tools/rust_inputs.py crate-digest "$crate" tools/miri.sh tools/miri_checks.sh "$@")
+  dig=$(python3 tools/rust_inputs.py crate-digest "$crate" tools/miri.sh tools/miri_checks.sh tools/ci/test_bundle.py "$@")
   digest_of["$crate"]="$dig"
   if [ -n "$passed" ] && [ -e "$passed/$crate-$dig" ]; then
     echo "$crate: Miri passed on this build already ($dig)"
