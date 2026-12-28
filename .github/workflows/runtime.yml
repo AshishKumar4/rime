@@ -1,7 +1,6 @@
 name: Runtime
 
-# On main, CI's run calls it once its other jobs have finished, so that the two never take the account's jobs together
-# and a newer commit's CI ends it with the rest of the older run.
+# CI's full runs call it beside their other jobs, on main and on a branch.
 on:
   workflow_call:
   workflow_dispatch:
