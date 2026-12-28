@@ -984,6 +984,12 @@ impl<'py> Walk<'py> {
         if let Some(node) = self.record(&value, &at, &entry, use_known)? {
             return Ok(node);
         }
+        if self.flags.jax_values
+            && matches!(self.mode, KeyMode::Ask { .. })
+            && let Some(node) = self.saved_scalar_or_enum(&value)?
+        {
+            return Ok(node);
+        }
         self.asked(value, at, entry, use_known)
     }
 
@@ -1460,6 +1466,65 @@ impl<'py> Walk<'py> {
         Ok((self.alloc(NodeKind::JaxprLiteral, payload.as_bytes())?, None))
     }
 
+    /// Saved-form `NodeKind::Native` encoding for `str`/`int`/`float`/`complex` subclasses and
+    /// `enum.Enum` members in `KeyMode::Ask`, matching `_stated._plain_check(_keys.parameter_key)`
+    /// precedence (`str`, `int`, `float`, `complex`, then `enum`). Runs after `scalar`, `array`,
+    /// and `record`, and defers values with `__wrapped__`/`__qualname__` to `ask`.
+    fn saved_scalar_or_enum(&mut self, value: &Bound<'py, PyAny>) -> PyResult<Option<NodeId>> {
+        if names_another(value)? {
+            return Ok(None);
+        }
+        let payload = if value.is_instance_of::<PyString>() {
+            let kname: String = value.get_type().getattr("__name__")?.extract()?;
+            let vlen = value.len()?;
+            let sval: String = value.call_method1("__format__", ("",))?.extract()?;
+            format!("T2:\0S{}:{kname}\0S{vlen}:{sval}", kname.chars().count())
+        } else if value.is_instance_of::<PyInt>() {
+            let ival: String = self
+                .py
+                .get_type::<PyInt>()
+                .call1((value,))?
+                .str()?
+                .extract()?;
+            format!("T2:\0S3:int\0I{ival}")
+        } else if value.is_instance_of::<PyFloat>() {
+            let hex: String = self
+                .py
+                .get_type::<PyFloat>()
+                .call1((value,))?
+                .call_method0("hex")?
+                .extract()?;
+            format!("T2:\0S5:float\0S{}:{hex}", hex.chars().count())
+        } else if value.is_instance_of::<PyComplex>() {
+            let re: String = value.getattr("real")?.call_method0("hex")?.extract()?;
+            let im: String = value.getattr("imag")?.call_method0("hex")?.extract()?;
+            format!(
+                "T3:\0S7:complex\0S{}:{re}\0S{}:{im}",
+                re.chars().count(),
+                im.chars().count()
+            )
+        } else if let Some(enum_cls) = &self.enum_cls
+            && value.is_instance(enum_cls)?
+        {
+            let kind = value.get_type();
+            let module: String = kind.getattr("__module__")?.extract()?;
+            let qual: String = kind.getattr("__qualname__")?.extract()?;
+            let dotted = format!("{module}.{qual}");
+            let n = dotted.chars().count();
+            let name_obj = value.getattr("name")?;
+            if name_obj.is_none() {
+                format!("T3:\0S4:enum\0S{n}:{dotted}\0N")
+            } else {
+                let name: String = name_obj.extract()?;
+                let m = name.chars().count();
+                format!("T3:\0S4:enum\0S{n}:{dotted}\0S{m}:{name}")
+            }
+        } else {
+            return Ok(None);
+        };
+        self.alloc(NodeKind::Native, payload.as_bytes()).map(Some)
+    }
+
     /// Native Rust walker for `enum.Enum`, JAX programs (`Jaxpr`/`ClosedJaxpr`), and JAX library
     /// values (`ShapedArray`, `Layout`, `Mesh`, `AbstractMesh`, `NamedSharding`, `PartitionSpec`,
     /// `Device`, `SingleDeviceSharding`, `jax.Array`, `Primitive`, `HiPrim`).
@@ -1470,59 +1535,10 @@ impl<'py> Walk<'py> {
         entry: &Bound<'py, PyAny>,
         use_known: bool,
     ) -> PyResult<Option<NodeId>> {
-        if let Some(enum_cls) = &self.enum_cls
+        if !matches!(self.mode, KeyMode::Ask { .. })
+            && let Some(enum_cls) = &self.enum_cls
             && value.is_instance(enum_cls)?
         {
-            if matches!(self.mode, KeyMode::Ask { .. }) {
-                let payload = if value.is_instance_of::<PyString>() {
-                    let kname: String = value.get_type().getattr("__name__")?.extract()?;
-                    let vlen = value.len()?;
-                    let sval: String = value.call_method1("__format__", ("",))?.extract()?;
-                    format!(
-                        "T2:\0S{}:{kname}\0S{vlen}:{sval}",
-                        kname.chars().count(),
-                    )
-                } else if value.is_instance_of::<PyInt>() {
-                    let ival: String = self
-                        .py
-                        .get_type::<PyInt>()
-                        .call1((value,))?
-                        .str()?
-                        .extract()?;
-                    format!("T2:\0S3:int\0I{ival}")
-                } else if value.is_instance_of::<PyFloat>() {
-                    let hex: String = self
-                        .py
-                        .get_type::<PyFloat>()
-                        .call1((value,))?
-                        .call_method0("hex")?
-                        .extract()?;
-                    format!("T2:\0S5:float\0S{}:{hex}", hex.chars().count())
-                } else if value.is_instance_of::<PyComplex>() {
-                    let re: String = value.getattr("real")?.call_method0("hex")?.extract()?;
-                    let im: String = value.getattr("imag")?.call_method0("hex")?.extract()?;
-                    format!(
-                        "T3:\0S7:complex\0S{}:{re}\0S{}:{im}",
-                        re.chars().count(),
-                        im.chars().count()
-                    )
-                } else {
-                    let kind = value.get_type();
-                    let module: String = kind.getattr("__module__")?.extract()?;
-                    let qual: String = kind.getattr("__qualname__")?.extract()?;
-                    let dotted = format!("{module}.{qual}");
-                    let n = dotted.chars().count();
-                    let name_obj = value.getattr("name")?;
-                    if name_obj.is_none() {
-                        format!("T3:\0S4:enum\0S{n}:{dotted}\0N")
-                    } else {
-                        let name: String = name_obj.extract()?;
-                        let m = name.chars().count();
-                        format!("T3:\0S4:enum\0S{n}:{dotted}\0S{m}:{name}")
-                    }
-                };
-                return self.alloc(NodeKind::Native, payload.as_bytes()).map(Some);
-            }
             let path = type_path(&value.get_type())?;
             let name_obj = value.getattr("name")?;
             if name_obj.is_none() {
