@@ -433,54 +433,58 @@ pub(crate) fn parse_block_quantize_attrs(
         "f32" => Some(ReductionIoDType::F32),
         _ => None,
     };
-    let mut format: Option<BlockQuantFormat> = None;
-    let mut transpose = false;
-    let mut tiled_scales = false;
-    let mut tiled_scales_col = false;
-    let mut dynamic_tensor_scale = false;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut scale_group_blocks = 1u32;
-    let mut decoded_dtype = None;
-    let mut kept_dtype = None;
+    let mut has_format = false;
+    let mut parsed = ParsedBqAttrs {
+        format: BlockQuantFormat::MxFp8,
+        transpose: false,
+        tiled_scales: false,
+        tiled_scales_col: false,
+        dynamic_tensor_scale: false,
+        accurate: false,
+        uses_pdl: false,
+        threads_per_block: 0,
+        scale_group_blocks: 1,
+        decoded_dtype: None,
+        kept_dtype: None,
+    };
     for (k, v) in attrs {
         match k.as_str() {
             "format" => {
                 let AttrVal::Str(s) = v else { return None };
-                let parsed = match s.as_str() {
+                let fmt = match s.as_str() {
                     "mxfp8" => BlockQuantFormat::MxFp8,
                     "nvfp4" => BlockQuantFormat::NvFp4,
                     _ => return None,
                 };
-                if for_swiglu && parsed != BlockQuantFormat::MxFp8 {
+                if for_swiglu && fmt != BlockQuantFormat::MxFp8 {
                     return None;
                 }
-                format = Some(parsed);
+                parsed.format = fmt;
+                has_format = true;
             }
             "decoded_dtype" if !for_swiglu => {
                 let AttrVal::Str(s) = v else { return None };
-                decoded_dtype = Some(parse_io(s)?);
+                parsed.decoded_dtype = Some(parse_io(s)?);
             }
             "kept_dtype" if !for_swiglu => {
                 let AttrVal::Str(s) = v else { return None };
-                kept_dtype = Some(parse_io(s)?);
+                parsed.kept_dtype = Some(parse_io(s)?);
             }
             "tiled_scales" => {
                 let AttrVal::Bool(b) = v else { return None };
-                tiled_scales = *b;
+                parsed.tiled_scales = *b;
             }
             "tiled_scales_col" => {
                 let AttrVal::Bool(b) = v else { return None };
-                tiled_scales_col = *b;
+                parsed.tiled_scales_col = *b;
             }
             "dynamic_tensor_scale" => {
                 let AttrVal::Bool(b) = v else { return None };
-                dynamic_tensor_scale = *b;
+                parsed.dynamic_tensor_scale = *b;
             }
             "uses_pdl" => {
                 let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
+                parsed.uses_pdl = *b;
             }
             "batched" | "has_live" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -493,11 +497,11 @@ pub(crate) fn parse_block_quantize_attrs(
                 if for_swiglu && *b {
                     return None;
                 }
-                transpose = *b;
+                parsed.transpose = *b;
             }
             "accurate" => {
                 let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
+                parsed.accurate = *b;
             }
             "tensor_scale" => {
                 if !matches!(v, AttrVal::F64(_)) {
@@ -506,11 +510,11 @@ pub(crate) fn parse_block_quantize_attrs(
             }
             "scale_group_blocks" => {
                 let AttrVal::I64(x) = v else { return None };
-                scale_group_blocks = u32::try_from(*x).ok()?;
+                parsed.scale_group_blocks = u32::try_from(*x).ok()?;
             }
             "threads_per_block" => {
                 let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
+                parsed.threads_per_block = u32::try_from(*x).ok()?;
             }
             "fused_gated_swiglu" | "dual_orientation" | "keep_activation" => {
                 if *v != AttrVal::Bool(false) {
@@ -530,19 +534,7 @@ pub(crate) fn parse_block_quantize_attrs(
             _ => return None,
         }
     }
-    Some(ParsedBqAttrs {
-        format: format?,
-        transpose,
-        tiled_scales,
-        tiled_scales_col,
-        dynamic_tensor_scale,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        scale_group_blocks,
-        decoded_dtype,
-        kept_dtype,
-    })
+    has_format.then_some(parsed)
 }
 
 fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) -> Option<bool> {

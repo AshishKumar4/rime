@@ -937,24 +937,8 @@ mod tests {
 
         // Feed every replacement straight into Stage 5 `plan_region` + `compile_kernel` -> real PTX!
         for rep in &resp_rt.plan.replacements {
-            let operands: Vec<TensorDesc> = rep
-                .operands
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect();
-            let results: Vec<TensorDesc> = rep
-                .results
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect();
+            let operands = slot_descs(&rep.operands);
+            let results = slot_descs(&rep.results);
             let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), fusion_attr_to_wire(v))).collect();
 
             let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
@@ -2938,6 +2922,17 @@ mod tests {
         }
     }
 
+    fn slot_descs(slots: &[rime_fusion::ir::SlotShape]) -> Vec<TensorDesc> {
+        slots
+            .iter()
+            .map(|s| TensorDesc {
+                dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
+                dims: s.composite_dims.clone(),
+                minor_to_major: row_major_layout(s.composite_dims.len()),
+            })
+            .collect()
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn stage5_cross_template_boundary_fusion_complete_e2e() {
@@ -2950,29 +2945,11 @@ mod tests {
             let plan = plan_replacement(target, rep)
                 .expect("Stage 4 plan_replacement must not error")
                 .expect("Stage 4 must admit replacement");
-            let operands: Vec<TensorDesc> = rep
-                .operands
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect();
-            let results: Vec<TensorDesc> = rep
-                .results
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect();
             let compiled = compile_kernel(&CompileKernelRequest {
                 target,
                 backend_config: plan.backend_config.clone(),
-                operands,
-                results,
+                operands: slot_descs(&rep.operands),
+                results: slot_descs(&rep.results),
                 output_aliases: plan.output_aliases.clone(),
                 ptxas_path: None,
                 scratch_dir: None,
