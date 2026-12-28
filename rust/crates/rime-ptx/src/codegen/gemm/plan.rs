@@ -2430,9 +2430,13 @@ pub(crate) fn tgmm_mn_atom_swizzles(
     a_cols: u32,
     b_cols: u32,
 ) -> Option<(SwizzleMode, SwizzleMode)> {
-    let a = tgmm_mn_atom_swizzle(family, dtype, a_cols)?;
-    let b = tgmm_mn_atom_swizzle(family, dtype, b_cols)?;
-    Some((a, b))
+    match tgmm_mn_atom_swizzle(family, dtype, a_cols) {
+        Some(a) => match tgmm_mn_atom_swizzle(family, dtype, b_cols) {
+            Some(b) => Some((a, b)),
+            None => None,
+        },
+        None => None,
+    }
 }
 
 /// How the operands of a tile lie in a stage: their swizzle, which of them TMA loads, and the bytes kept beside them for
@@ -3625,6 +3629,37 @@ fn weight_only_tcgen05_k_fits(
 /// Widest fitting `tile_k` (`128`/`64`/`32`, or pinned `req.requested_tile_k`) for one Blackwell
 /// `tcgen05` weight-only `(tile_m, tile_n)`, favoring reservation-aware 2-CTA occupancy and
 /// honoring any explicit `requested_stages` pin, returning `0` when no legal `tile_k` fits.
+fn weight_only_tcgen05_pick_k_in_cap(
+    tile_m: u32,
+    tile_n: u32,
+    req: GemmPlanRequest,
+    cap: u32,
+    max_tmem: u32,
+    req_s: u32,
+    min_s: u32,
+    try_32: bool,
+) -> u32 {
+    if cap == 0 {
+        return 0;
+    }
+    if req.k >= 128
+        && weight_only_tcgen05_k_fits(tile_m, tile_n, 128, req.groups, cap, max_tmem, req_s, min_s)
+    {
+        return 128;
+    }
+    if req.k >= 64
+        && weight_only_tcgen05_k_fits(tile_m, tile_n, 64, req.groups, cap, max_tmem, req_s, min_s)
+    {
+        return 64;
+    }
+    if try_32
+        && weight_only_tcgen05_k_fits(tile_m, tile_n, 32, req.groups, cap, max_tmem, req_s, min_s)
+    {
+        return 32;
+    }
+    0
+}
+
 fn weight_only_tcgen05_pick_k(
     tile_m: u32,
     tile_n: u32,
@@ -3636,28 +3671,28 @@ fn weight_only_tcgen05_pick_k(
     let tmem = facts.max_tmem_columns;
     let req_s = req.requested_stages;
     if req.requested_tile_k > 0 {
-        if weight_only_tcgen05_k_fits(tile_m, tile_n, req.requested_tile_k, req.groups, max_cap, tmem, req_s, 1) {
+        if weight_only_tcgen05_k_fits(
+            tile_m, tile_n, req.requested_tile_k, req.groups, max_cap, tmem, req_s, 1,
+        ) {
             return req.requested_tile_k;
         }
         return 0;
     }
-    let k128 = req.k >= 128;
-    let k64 = req.k >= 64;
-    if k128 && cap2 > 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 128, req.groups, cap2, tmem, req_s, 2) {
-        128
-    } else if k64 && cap2 > 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 64, req.groups, cap2, tmem, req_s, 2) {
-        64
-    } else if k128 && weight_only_tcgen05_k_fits(tile_m, tile_n, 128, req.groups, max_cap, tmem, req_s, 2) {
-        128
-    } else if k64 && weight_only_tcgen05_k_fits(tile_m, tile_n, 64, req.groups, max_cap, tmem, req_s, 2) {
-        64
-    } else if weight_only_tcgen05_k_fits(tile_m, tile_n, 32, req.groups, max_cap, tmem, req_s, 2) {
-        32
-    } else if k128 && req_s == 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 128, req.groups, max_cap, tmem, 0, 1) {
-        128
-    } else if k64 && req_s == 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 64, req.groups, max_cap, tmem, 0, 1) {
-        64
-    } else if weight_only_tcgen05_k_fits(tile_m, tile_n, 32, req.groups, max_cap, tmem, req_s, 1) {
+    let k1 = weight_only_tcgen05_pick_k_in_cap(tile_m, tile_n, req, cap2, tmem, req_s, 2, false);
+    if k1 > 0 {
+        return k1;
+    }
+    let k2 = weight_only_tcgen05_pick_k_in_cap(tile_m, tile_n, req, max_cap, tmem, req_s, 2, true);
+    if k2 > 0 {
+        return k2;
+    }
+    if req_s == 0 {
+        let k3 = weight_only_tcgen05_pick_k_in_cap(tile_m, tile_n, req, max_cap, tmem, 0, 1, false);
+        if k3 > 0 {
+            return k3;
+        }
+    }
+    if weight_only_tcgen05_k_fits(tile_m, tile_n, 32, req.groups, max_cap, tmem, req_s, 1) {
         32
     } else {
         0
