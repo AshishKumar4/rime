@@ -1141,27 +1141,26 @@ impl Layout {
         tiler.check_congruent()?;
         if let (IntTuple::Tuple(asv), IntTuple::Tuple(adv), IntTuple::Tuple(tsv), IntTuple::Tuple(tdv)) =
             (&self.shape, &self.stride, &tiler.shape, &tiler.stride)
+            && asv.len() == tsv.len()
         {
-            if asv.len() == tsv.len() {
-                let mut out_s = Vec::with_capacity(asv.len());
-                let mut out_d = Vec::with_capacity(asv.len());
-                let mut err: Option<LayoutError> = None;
-                let mut i = 0usize;
-                while err.is_none() && i < asv.len() {
-                    match Self::divide_mode_step(asv, adv, tsv, tdv, i) {
-                        Ok((tile_l, rest_l)) => {
-                            out_s.push(IntTuple::pair(tile_l.shape, rest_l.shape));
-                            out_d.push(IntTuple::pair(tile_l.stride, rest_l.stride));
-                        }
-                        Err(e) => err = Some(e),
+            let mut out_s = Vec::with_capacity(asv.len());
+            let mut out_d = Vec::with_capacity(asv.len());
+            let mut err: Option<LayoutError> = None;
+            let mut i = 0usize;
+            while err.is_none() && i < asv.len() {
+                match Self::divide_mode_step(asv, adv, tsv, tdv, i) {
+                    Ok((tile_l, rest_l)) => {
+                        out_s.push(IntTuple::pair(tile_l.shape, rest_l.shape));
+                        out_d.push(IntTuple::pair(tile_l.stride, rest_l.stride));
                     }
-                    i += 1;
+                    Err(e) => err = Some(e),
                 }
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                return Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d));
+                i += 1;
             }
+            if let Some(e) = err {
+                return Err(e);
+            }
+            return Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d));
         }
         let (tile_l, rest_l) = Self::divide_layouts(self, tiler)?;
         Self::new(
