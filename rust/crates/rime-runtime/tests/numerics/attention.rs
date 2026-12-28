@@ -4642,6 +4642,7 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
             num_pages: (b * total.div_ceil(ps) + 1) as u32,
             page_size: ps as u32,
             max_pages: total.div_ceil(ps) as u32,
+            table_kind: IndexerIntKind::S32,
         });
         let spec = IndexerScoresSpec::new(
             target_sm,

@@ -52,7 +52,7 @@ impl IndexerPlan {
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&s.target_sm.as_u16().to_le_bytes());
         out.push(u8::from(s.dtype == MmaDType::F16));
-        out.push(u8::from(s.paged.is_some()));
+        out.push(kind_byte(s.paged.map(|p| p.table_kind)));
         out.push(kind_byte(s.live));
         out.push(kind_byte(s.offset));
         out.push(u8::from(s.uses_pdl));
@@ -82,13 +82,13 @@ impl IndexerPlan {
         let target_sm =
             TargetSm::from_u16(sm_code).ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
         let dtype = if cur.read_bool()? { MmaDType::F16 } else { MmaDType::Bf16 };
-        let is_paged = cur.read_bool()?;
         let decode_kind = |tag: u8, what: &str| match tag {
             0 => Ok(None),
             1 => Ok(Some(IndexerIntKind::S32)),
             2 => Ok(Some(IndexerIntKind::U32)),
             other => Err(XlaError::Wire(format!("unknown Stage4IndexerPlan {what} kind {other}"))),
         };
+        let table_kind = decode_kind(cur.read_u8()?, "table")?;
         let live = decode_kind(cur.read_u8()?, "live")?;
         let offset = decode_kind(cur.read_u8()?, "offset")?;
         let uses_pdl = cur.read_bool()?;
@@ -100,8 +100,8 @@ impl IndexerPlan {
             return Err(XlaError::Wire("trailing bytes after Stage4IndexerPlan".into()));
         }
         let [rows, queries, heads, width, total_keys, chunk, num_pages, page_size, max_pages, scale_bits, max_smem_bytes, sm_count] = d;
-        let paged = if is_paged {
-            Some(IndexerPages { num_pages, page_size, max_pages })
+        let paged = if let Some(table_kind) = table_kind {
+            Some(IndexerPages { num_pages, page_size, max_pages, table_kind })
         } else if num_pages != 0 || page_size != 0 || max_pages != 0 {
             return Err(XlaError::Wire("dense Stage4IndexerPlan carries non-zero paging dims".into()));
         } else {
@@ -189,7 +189,10 @@ fn build_indexer_plan(
     let (paged_spec, total_keys) = if paged {
         let tbl = &req.operands[op_idx];
         op_idx += 1;
-        if int_kind(tbl.dtype).is_none() || tbl.dims.len() != 2 || tbl.dims[0] != u64::from(rows) {
+        let Some(table_kind) = int_kind(tbl.dtype) else {
+            return Ok(Err(format!("{name}: paged table must be [B, max_pages] s32/u32")));
+        };
+        if tbl.dims.len() != 2 || tbl.dims[0] != u64::from(rows) {
             return Ok(Err(format!("{name}: paged table must be [B, max_pages] s32/u32")));
         }
         let (Ok(num_pages), Ok(page_size), Ok(max_pages)) = (
@@ -210,7 +213,7 @@ fn build_indexer_plan(
         } else {
             return Ok(Err(format!("{name}: total_keys {total_keys_attr} exceeds paged capacity {capacity}")));
         };
-        (Some(IndexerPages { num_pages, page_size, max_pages }), total)
+        (Some(IndexerPages { num_pages, page_size, max_pages, table_kind }), total)
     } else {
         if k.dims[0] != u64::from(rows) {
             return Ok(Err(format!("{name}: keys batch {} != query batch {rows}", k.dims[0])));

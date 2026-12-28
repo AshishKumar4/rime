@@ -5217,7 +5217,12 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 MmaDType::F16,
                 (4, 1, 8, 128),
                 (128, 128),
-                Some(rime_ptx::codegen::attention::indexer::IndexerPages { num_pages: 32, page_size: 32, max_pages: 4 }),
+                Some(rime_ptx::codegen::attention::indexer::IndexerPages {
+                    num_pages: 32,
+                    page_size: 32,
+                    max_pages: 4,
+                    table_kind: rime_ptx::codegen::attention::indexer::IndexerIntKind::S32,
+                }),
             ),
         ] {
             let spec = rime_ptx::codegen::attention::indexer::IndexerScoresSpec::new(

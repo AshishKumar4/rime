@@ -31,6 +31,7 @@ pub struct IndexerPages {
     pub num_pages: u32,
     pub page_size: u32,
     pub max_pages: u32,
+    pub table_kind: IndexerIntKind,
 }
 
 /// Signedness of optional 32-bit integer control operands (`live`, `offset`).
@@ -84,7 +85,7 @@ pub struct IndexerScoresSpec {
 enum GridMapping {
     Normal,
     Swapped,
-    Flat,
+    Split3D,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,7 +113,6 @@ struct IndexerLayout {
     smem_bytes: u32,
     q_tiles: u32,
     k_tiles: u32,
-    tile_grid: u32,
     grid_mapping: GridMapping,
     grid: [u32; 3],
 }
@@ -163,13 +163,19 @@ impl IndexerScoresSpec {
         let smem_bytes = sm.bytes();
         let q_tiles = if pack_heads { 1 } else { self.queries.div_ceil(block_m) };
         let k_tiles = self.chunk.div_ceil(block_k);
-        let tile_grid = q_tiles.checked_mul(k_tiles).ok_or(AttentionPlanError::InvalidDimensions)?;
-        let (grid_mapping, grid) = if self.rows <= CUDA_MAX_GRID_YZ && tile_grid <= CUDA_MAX_GRID_X {
-            (GridMapping::Normal, [tile_grid, self.rows, 1])
-        } else if self.rows <= CUDA_MAX_GRID_X && tile_grid <= CUDA_MAX_GRID_YZ {
-            (GridMapping::Swapped, [self.rows, tile_grid, 1])
-        } else if let Some(flat) = self.rows.checked_mul(tile_grid).filter(|&g| g <= CUDA_MAX_GRID_X) {
-            (GridMapping::Flat, [flat, 1, 1])
+        let tile_grid = q_tiles.checked_mul(k_tiles);
+        let (grid_mapping, grid) = if let Some(tg) = tile_grid
+            && self.rows <= CUDA_MAX_GRID_YZ
+            && tg <= CUDA_MAX_GRID_X
+        {
+            (GridMapping::Normal, [tg, self.rows, 1])
+        } else if let Some(tg) = tile_grid
+            && self.rows <= CUDA_MAX_GRID_X
+            && tg <= CUDA_MAX_GRID_YZ
+        {
+            (GridMapping::Swapped, [self.rows, tg, 1])
+        } else if self.rows <= CUDA_MAX_GRID_X && q_tiles <= CUDA_MAX_GRID_YZ && k_tiles <= CUDA_MAX_GRID_YZ {
+            (GridMapping::Split3D, [self.rows, q_tiles, k_tiles])
         } else {
             return Err(AttentionPlanError::InvalidDimensions);
         };
@@ -197,7 +203,6 @@ impl IndexerScoresSpec {
             smem_bytes,
             q_tiles,
             k_tiles,
-            tile_grid,
             grid_mapping,
             grid,
         })
@@ -213,14 +218,11 @@ impl IndexerScoresSpec {
             || self.width == 0
             || self.total_keys == 0
             || self.chunk == 0
-            || self.total_keys > i32::MAX as u32
-            || self.chunk > i32::MAX as u32
         {
             return Err(AttentionPlanError::InvalidDimensions);
         }
         if let Some(p) = self.paged {
             if p.num_pages == 0
-                || p.num_pages > i32::MAX as u32
                 || p.page_size == 0
                 || p.max_pages == 0
                 || u64::from(self.total_keys) > u64::from(p.max_pages).saturating_mul(u64::from(p.page_size))
@@ -300,13 +302,12 @@ pub fn plan_indexer_scores_with_facts(
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     let lay = spec.layout(facts.max_smem_bytes)?;
     let in_mask = dtype_bit(buffer_dtype(spec.dtype));
-    let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut operands: Vec<(&str, FormalBufferSpec)> =
         vec![("p_q", fixed_buffer(in_mask, &[spec.rows, spec.queries, spec.heads, spec.width]))];
     if let Some(p) = spec.paged {
         operands.push(("p_k", fixed_buffer(in_mask, &[p.num_pages, p.page_size, spec.width])));
-        operands.push(("p_table", fixed_buffer(i32_mask, &[spec.rows, p.max_pages])));
+        operands.push(("p_table", fixed_buffer(p.table_kind.dtype_bit(), &[spec.rows, p.max_pages])));
     } else {
         operands.push(("p_k", fixed_buffer(in_mask, &[spec.rows, spec.total_keys, spec.width])));
     }
@@ -387,7 +388,7 @@ pub fn plan_indexer_scores_with_facts(
         spec.width,
         spec.total_keys,
         spec.chunk,
-        if spec.paged.is_some() { "_pg" } else { "" },
+        spec.paged.map_or(String::new(), |p| format!("_pg{}", p.table_kind.tag())),
         spec.live.map_or(String::new(), |k| format!("_lv{}", k.tag())),
         spec.offset.map_or(String::new(), |k| format!("_off{}", k.tag())),
     );
@@ -699,19 +700,31 @@ pub fn emit_indexer_scores_ptx_with_facts(
         "shl.b32 %r_lm_bc, %r_lm_bc, 4;".into(),
     ]);
     match lay.grid_mapping {
-        GridMapping::Normal => body.extend(["mov.u32 %r_bx, %ctaid.x;".into(), "mov.u32 %r_batch, %ctaid.y;".into()]),
-        GridMapping::Swapped => body.extend(["mov.u32 %r_batch, %ctaid.x;".into(), "mov.u32 %r_bx, %ctaid.y;".into()]),
-        GridMapping::Flat => {
-            body.push("mov.u32 %r_idx, %ctaid.x;".into());
-            emit_div_rem_const(&mut body, "%r_batch", "%r_bx", "%r_idx", lay.tile_grid);
+        GridMapping::Normal => {
+            body.extend(["mov.u32 %r_bx, %ctaid.x;".into(), "mov.u32 %r_batch, %ctaid.y;".into()]);
+            if lay.q_tiles == 1 {
+                body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
+            } else {
+                emit_div_rem_const(&mut body, "%r_qblk", "%r_kblk", "%r_bx", lay.k_tiles);
+            }
+        }
+        GridMapping::Swapped => {
+            body.extend(["mov.u32 %r_batch, %ctaid.x;".into(), "mov.u32 %r_bx, %ctaid.y;".into()]);
+            if lay.q_tiles == 1 {
+                body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
+            } else {
+                emit_div_rem_const(&mut body, "%r_qblk", "%r_kblk", "%r_bx", lay.k_tiles);
+            }
+        }
+        GridMapping::Split3D => {
+            body.extend([
+                "mov.u32 %r_batch, %ctaid.x;".into(),
+                "mov.u32 %r_qblk, %ctaid.y;".into(),
+                "mov.u32 %r_kblk, %ctaid.z;".into(),
+            ]);
         }
     }
     emit_div_rem_const(&mut body, "%r_mw", "%r_nw", "%r_warp", lay.n_warps);
-    if lay.q_tiles == 1 {
-        body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
-    } else {
-        emit_div_rem_const(&mut body, "%r_qblk", "%r_kblk", "%r_bx", lay.k_tiles);
-    }
     if lay.pack_heads {
         body.push("mov.u32 %r_s0, 0;".into());
     } else {
@@ -793,7 +806,10 @@ pub fn emit_indexer_scores_ptx_with_facts(
             "shl.b64 %rd_row64, %rd_row64, 2;".into(),
             "add.u64 %rd_ptr, %rd_tbl, %rd_row64;".into(),
             "ld.global.u32 %r_pg, [%rd_ptr];".into(),
-            format!("setp.lt.u32 %p_pg, %r_pg, {};", p.num_pages),
+            format!("{} %rd_tmp, %r_pg;", p.table_kind.widen_to_s64()),
+            "setp.ge.s64 %p_pg, %rd_tmp, 0;".into(),
+            "and.pred %p_ok, %p_ok, %p_pg;".into(),
+            format!("setp.lt.s64 %p_pg, %rd_tmp, {};", p.num_pages),
             "and.pred %p_ok, %p_ok, %p_pg;".into(),
             "selp.u32 %r_pg, %r_pg, 0, %p_ok;".into(),
             "L_META_ST:".into(),
@@ -1194,7 +1210,7 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let paged = page_size.map(|ps| {
                 let max_pages = total_keys.div_ceil(ps);
-                IndexerPages { num_pages: rows * max_pages + 1, page_size: ps, max_pages }
+                IndexerPages { num_pages: rows * max_pages + 1, page_size: ps, max_pages, table_kind: IndexerIntKind::S32 }
             });
             let spec = IndexerScoresSpec::new(
                 sm,
@@ -1349,39 +1365,41 @@ mod tests {
         let dot_want: f32 = (0..16).map(|d| (q64[d] * k64[d]) as f32).sum();
         assert_eq!(u32_run(u32::MAX, 0), vec![dot_want, dot_want], "U32 live=0xffffffff must keep all keys");
 
-        // Invalid page IDs (`-1` and `num_pages`) alongside one valid page (`0`).
-        let pg_spec = IndexerScoresSpec::new(
-            TargetSm::Sm100a,
-            MmaDType::Bf16,
-            (1, 1, 1, 16),
-            (12, 12),
-            Some(IndexerPages { num_pages: 1, page_size: 4, max_pages: 3 }),
-            (None, None, false),
-        );
-        let pg_em = emit_indexer_scores_ptx_with_facts(pg_spec, sm100).unwrap();
+        // Invalid page IDs (`-1` for S32, `u32::MAX` for U32, and `num_pages`) alongside valid page `0`.
         let (pool_bytes, _) = to_narrow_bytes(&vec![2.0f32; 4 * 16], MmaDType::Bf16);
-        let pg_args = [
-            ("p_q", Argument::Buffer { buffer: 0, first: 0 }),
-            ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
-            ("p_table", Argument::Buffer { buffer: 2, first: 0 }),
-            ("p_out", Argument::Buffer { buffer: 3, first: 0 }),
-            ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
-        ];
-        let pg_out = numbers::launch(
-            &pg_em,
-            &pg_args,
-            vec![q_bytes, pool_bytes, i32_bytes(&[-1, 0, 1]), vec![0xabu8; 12 * 4]],
-        )
-        .unwrap();
-        let pg_got: Vec<f32> = pg_out.buffers[3].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
-        assert_eq!(&pg_got[0..4], &[0.0; 4], "negative page id must score 0.0");
-        assert_eq!(&pg_got[4..8], &[dot_want; 4], "valid page 0 must compute exact score");
-        assert_eq!(&pg_got[8..12], &[0.0; 4], "page id == num_pages must score 0.0");
+        for table_kind in [IndexerIntKind::S32, IndexerIntKind::U32] {
+            let pg_spec = IndexerScoresSpec::new(
+                TargetSm::Sm100a,
+                MmaDType::Bf16,
+                (1, 1, 1, 16),
+                (12, 12),
+                Some(IndexerPages { num_pages: 1, page_size: 4, max_pages: 3, table_kind }),
+                (None, None, false),
+            );
+            let pg_em = emit_indexer_scores_ptx_with_facts(pg_spec, sm100).unwrap();
+            let pg_args = [
+                ("p_q", Argument::Buffer { buffer: 0, first: 0 }),
+                ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
+                ("p_table", Argument::Buffer { buffer: 2, first: 0 }),
+                ("p_out", Argument::Buffer { buffer: 3, first: 0 }),
+                ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
+            ];
+            let pg_out = numbers::launch(
+                &pg_em,
+                &pg_args,
+                vec![q_bytes.clone(), pool_bytes.clone(), i32_bytes(&[-1, 0, 1]), vec![0xabu8; 12 * 4]],
+            )
+            .unwrap();
+            let pg_got: Vec<f32> = pg_out.buffers[3].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+            assert_eq!(&pg_got[0..4], &[0.0; 4], "{table_kind:?}: 0xffffffff/-1 page id must score 0.0");
+            assert_eq!(&pg_got[4..8], &[dot_want; 4], "{table_kind:?}: valid page 0 must compute exact score");
+            assert_eq!(&pg_got[8..12], &[0.0; 4], "{table_kind:?}: page id == num_pages must score 0.0");
+        }
 
-        // Low-SMEM A10/L4 (`101,376 B`) with `S=64, H=2, D=256` (dense and paged) adapts tile to fit SMEM,
-        // and large batch (`B=65,536`) uses swapped X/Y grid cleanly.
+        // Low-SMEM A10/L4 (`101,376 B`) with `S=64, H=2, D=256` (dense and paged) adapts tile to fit SMEM;
+        // large batch uses Swapped (`B=65,536`) or Split3D (`B=70,000, q_tiles=1000, k_tiles=71`) grid cleanly.
         let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
-        for paged in [None, Some(IndexerPages { num_pages: 8, page_size: 16, max_pages: 4 })] {
+        for paged in [None, Some(IndexerPages { num_pages: 8, page_size: 16, max_pages: 4, table_kind: IndexerIntKind::S32 })] {
             let low_smem = IndexerScoresSpec::new(
                 TargetSm::Sm89,
                 MmaDType::Bf16,
@@ -1405,5 +1423,20 @@ mod tests {
         let big_plan = plan_indexer_scores_with_facts(big_b, sm100).expect("B=65536 must be accepted via batch-on-X");
         assert_eq!(big_plan.formal_abi.grid_rules, [GridDimRule::Fixed(65_536), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]);
         assert!(emit_indexer_scores_ptx_with_facts(big_b, sm100).is_ok());
+
+        let split3d = IndexerScoresSpec::new(
+            TargetSm::Sm100a,
+            MmaDType::Bf16,
+            (70_000, 64_000, 1, 16),
+            (9_000, 9_000),
+            None,
+            (None, None, false),
+        );
+        let s3d_plan = plan_indexer_scores_with_facts(split3d, sm100).expect("B=70000 with tile_grid>65535 must use Split3D");
+        assert_eq!(
+            s3d_plan.formal_abi.grid_rules,
+            [GridDimRule::Fixed(70_000), GridDimRule::Fixed(1_000), GridDimRule::Fixed(71)]
+        );
+        assert!(emit_indexer_scores_ptx_with_facts(split3d, sm100).is_ok());
     }
 }
