@@ -5616,6 +5616,27 @@ mod tests {
         }
     }
 
+    fn block_quantize_spec(sm: TargetSm, threads_per_block: u32) -> BlockQuantizeSpec {
+        BlockQuantizeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block,
+        }
+    }
+
     #[test]
     fn every_rows_family_quotes_above_physics_and_picks_cheapest_threads() {
         for sm in [
@@ -5828,24 +5849,7 @@ mod tests {
             if facts.supports_fp8 {
                 cases.push((
                     RowPriceSpec::BlockQuantize {
-                        spec: BlockQuantizeSpec {
-                            target_sm: sm,
-                            io_dtype: ReductionIoDType::Bf16,
-                            format: BlockQuantFormat::MxFp8,
-                            transpose: false,
-                            tiled_scales: false,
-                            dual_orientation: false,
-                            tiled_scales_col: false,
-                            batched: false,
-                            has_live: false,
-                            rounded_to: None,
-                            dynamic_tensor_scale: false,
-                            fused_gated_swiglu: false,
-                            keep_activation: false,
-                            accurate: false,
-                            uses_pdl: false,
-                            threads_per_block: 0,
-                        },
+                        spec: block_quantize_spec(sm, 0),
                         input_parts: 1,
                         decoded_dtype: None,
                         kept_dtype: None,
@@ -6029,24 +6033,7 @@ mod tests {
             assert_eq!(pro_opts.prologue_special_ops, 1);
             // 1 narrow BF16 side load (`s_w`) + 1 final BF16 output round.
             assert_eq!(pro_opts.prologue_convs, 2);
-            let bq_spec = BlockQuantizeSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::Bf16,
-                format: BlockQuantFormat::MxFp8,
-                transpose: false,
-                tiled_scales: false,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: false,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
-                fused_gated_swiglu: false,
-                keep_activation: false,
-                accurate: false,
-                uses_pdl: false,
-                threads_per_block: 128,
-            };
+            let bq_spec = block_quantize_spec(TargetSm::Sm103a, 128);
             let (w_bare, ..) = row_launch_work(
                 RowPriceSpec::BlockQuantize {
                     spec: bq_spec,

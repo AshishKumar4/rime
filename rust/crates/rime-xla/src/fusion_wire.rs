@@ -2997,6 +2997,8 @@ mod tests {
                     version: 1,
                     attrs: vec![
                         ("direction".into(), AttrVal::Str("forward".into())),
+                        ("mask".into(), AttrVal::Str("causal".into())),
+                        ("scale".into(), AttrVal::F64(0.125)),
                         ("layout".into(), AttrVal::Str("bshd".into())),
                         ("heads".into(), AttrVal::I64(8)),
                     ],
@@ -3059,6 +3061,8 @@ mod tests {
                     version: 1,
                     attrs: vec![
                         ("direction".into(), AttrVal::Str("delta".into())),
+                        ("mask".into(), AttrVal::Str("causal".into())),
+                        ("scale".into(), AttrVal::F64(0.125)),
                         ("delta_form".into(), AttrVal::Str("output".into())),
                     ],
                 },
@@ -3108,6 +3112,8 @@ mod tests {
                     version: 1,
                     attrs: vec![
                         ("direction".into(), AttrVal::Str("backward".into())),
+                        ("mask".into(), AttrVal::Str("causal".into())),
+                        ("scale".into(), AttrVal::F64(0.125)),
                         ("gate".into(), AttrVal::Str("sigmoid".into())),
                     ],
                 },

@@ -29,9 +29,9 @@ use rime_ptx::codegen::gemm::plan::{
 use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Program as HookProgram, Unary};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, CollapsedHookOut, GateActivation,
-    GateForm, GatedReadHooks, GatedReadSpec, ResidualMode, RowNormEpilogue, RowNormKind,
-    RowNormPriceOpts, RowNormSpec, plan_block_quantize_with_options, plan_gated_read_with_facts,
+    BlockQuantizeOptions, BlockQuantizeSpec, CollapsedHookOut, GateActivation, GateForm,
+    GatedReadHooks, GatedReadSpec, ResidualMode, RowNormEpilogue, RowNormKind, RowNormPriceOpts,
+    RowNormSpec, plan_block_quantize_with_options, plan_gated_read_with_facts,
     row_norm_fwd_warp_per_row,
 };
 
@@ -119,17 +119,7 @@ enum ConsumerKind {
     },
     BlockQuantize {
         attrs: Vec<(String, AttrVal)>,
-        format: BlockQuantFormat,
-        transpose: bool,
-        tiled_scales: bool,
-        tiled_scales_col: bool,
-        dynamic_tensor_scale: bool,
-        accurate: bool,
-        uses_pdl: bool,
-        threads_per_block: u32,
-        scale_group_blocks: u32,
-        decoded_dtype: Option<rime_ptx::codegen::reduction::ReductionIoDType>,
-        kept_dtype: Option<rime_ptx::codegen::reduction::ReductionIoDType>,
+        parsed: crate::boundary_fusion::ParsedBqAttrs,
         rows: u64,
         cols: u64,
     },
@@ -842,17 +832,7 @@ fn try_split_row_norm(
             }
             ConsumerKind::BlockQuantize {
                 attrs: orig_attrs,
-                format,
-                transpose,
-                tiled_scales,
-                tiled_scales_col,
-                dynamic_tensor_scale,
-                accurate,
-                uses_pdl,
-                threads_per_block,
-                scale_group_blocks,
-                decoded_dtype,
-                kept_dtype,
+                parsed,
                 rows,
                 cols,
             } => {
@@ -867,24 +847,24 @@ fn try_split_row_norm(
                 )?;
                 let src_io = source_dtype.to_row_io_dtype()?;
                 let bare_io = out_dtype.to_row_io_dtype()?;
-                let fused_accurate = options.accurate || norm.accurate || *accurate;
+                let fused_accurate = options.accurate || norm.accurate || parsed.accurate;
                 let base_spec = BlockQuantizeSpec {
                     target_sm: target.target_sm,
                     io_dtype: src_io,
-                    format: *format,
-                    transpose: *transpose,
-                    tiled_scales: *tiled_scales,
+                    format: parsed.format,
+                    transpose: parsed.transpose,
+                    tiled_scales: parsed.tiled_scales,
                     dual_orientation: false,
-                    tiled_scales_col: *tiled_scales_col,
+                    tiled_scales_col: parsed.tiled_scales_col,
                     batched: false,
                     has_live: false,
                     rounded_to: None,
-                    dynamic_tensor_scale: *dynamic_tensor_scale,
+                    dynamic_tensor_scale: parsed.dynamic_tensor_scale,
                     fused_gated_swiglu: false,
                     keep_activation: false,
                     accurate: fused_accurate,
-                    uses_pdl: *uses_pdl,
-                    threads_per_block: *threads_per_block,
+                    uses_pdl: parsed.uses_pdl,
+                    threads_per_block: parsed.threads_per_block,
                 };
                 let bq_rows = u32::try_from(*rows).ok()?;
                 let bq_cols = u32::try_from(*cols).ok()?;
@@ -894,9 +874,9 @@ fn try_split_row_norm(
                     RowPriceSpec::BlockQuantize {
                         spec: base_spec,
                         input_parts: 1,
-                        decoded_dtype: *decoded_dtype,
-                        kept_dtype: *kept_dtype,
-                        scale_group_blocks: *scale_group_blocks,
+                        decoded_dtype: parsed.decoded_dtype,
+                        kept_dtype: parsed.kept_dtype,
+                        scale_group_blocks: parsed.scale_group_blocks,
                         prologue: fused_bq_price_opts,
                     },
                     bq_rows,
@@ -911,9 +891,9 @@ fn try_split_row_norm(
                 let bq_opts = BlockQuantizeOptions {
                     prologue: Some(&hook.program),
                     input_parts: 1,
-                    decoded_dtype: *decoded_dtype,
-                    kept_dtype: *kept_dtype,
-                    scale_group_blocks: *scale_group_blocks,
+                    decoded_dtype: parsed.decoded_dtype,
+                    kept_dtype: parsed.kept_dtype,
+                    scale_group_blocks: parsed.scale_group_blocks,
                     slices: &[],
                 };
                 plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
@@ -935,16 +915,16 @@ fn try_split_row_norm(
                 }
                 let bare_spec = BlockQuantizeSpec {
                     io_dtype: bare_io,
-                    accurate: options.accurate || *accurate,
+                    accurate: options.accurate || parsed.accurate,
                     ..base_spec
                 };
                 let (_, bare_bq_s) = resolve_row_plan_seconds(
                     RowPriceSpec::BlockQuantize {
                         spec: bare_spec,
                         input_parts: 1,
-                        decoded_dtype: *decoded_dtype,
-                        kept_dtype: *kept_dtype,
-                        scale_group_blocks: *scale_group_blocks,
+                        decoded_dtype: parsed.decoded_dtype,
+                        kept_dtype: parsed.kept_dtype,
+                        scale_group_blocks: parsed.scale_group_blocks,
                         prologue: BlockQuantizePriceOpts::default(),
                     },
                     bq_rows,
@@ -1385,17 +1365,7 @@ fn match_block_quantize(
     let parsed = crate::boundary_fusion::parse_block_quantize_attrs(attrs, false)?;
     Some(ConsumerKind::BlockQuantize {
         attrs: attrs.to_vec(),
-        format: parsed.format,
-        transpose: parsed.transpose,
-        tiled_scales: parsed.tiled_scales,
-        tiled_scales_col: parsed.tiled_scales_col,
-        dynamic_tensor_scale: parsed.dynamic_tensor_scale,
-        accurate: parsed.accurate,
-        uses_pdl: parsed.uses_pdl,
-        threads_per_block: parsed.threads_per_block,
-        scale_group_blocks: parsed.scale_group_blocks,
-        decoded_dtype: parsed.decoded_dtype,
-        kept_dtype: parsed.kept_dtype,
+        parsed,
         rows,
         cols,
     })
