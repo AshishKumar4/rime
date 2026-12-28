@@ -3352,7 +3352,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("persistent".into(), AttrValue::Bool(true)),
                 ("uses_clc".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(4096), ScalarU32(4096), ScalarU32(4096)],
         },
         // B300 dense `b_layout="kn"` (`B[K, N]` zero-copy MN-major TMA + tcgen05), unsplit and
@@ -4594,6 +4594,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     for (base, label, tm, tn) in [
         ("gemm_relu_sq_b300_tma", "gemm_relu_sq_b300_tma_store", 64, 64),
         ("gemm_bias_res_b300_tma", "gemm_bias_res_b300_tma_store", 64, 64),
+        ("gemm_bf16_4096_2cta_256x256_clc_b300", "gemm_bf16_4096_2cta_256x256_clc_b300_tma_store", 256, 256),
         ("gemm_mxfp8_tiled_in_b300", "gemm_mxfp8_tiled_in_b300_tma_store", 128, 64),
     ] {
         let mut case = cases.iter().find(|case| case.label == base).unwrap().clone();

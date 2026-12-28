@@ -8530,8 +8530,7 @@ mod tests {
 
         // (d) Narrow LoRA N=8 prefers fitting `tile_n <= N.next_multiple_of(n_align)` in Pass 1
         //     (zero-waste N=8 B128 TMA box) while retaining wider padded `tile_n` in the deferred
-        //     pass when admission requires it, and 3-stage epilogue reserve retains `TmaStore` on
-        //     4096^3 CLC B300.
+        //     pass when admission requires it.
         let lora_gmm_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm, groups: 128, output_dtype: GemmOutputDType::Bf16,
             persistent: true, uses_pdl: false, ..request(512, 8, 2048)
@@ -8558,19 +8557,5 @@ mod tests {
             pinned_2cta_n8, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
         ).expect("deferred padded-N tier must admit 2-CTA TN=16 when TM=256 forbids TN=8 and TN=64 overflows SMEM");
         assert_eq!((p_2cta_n8.tile_m, p_2cta_n8.tile_n, p_2cta_n8.uses_cta_group_2), (256, 16, true));
-
-        let clc_4096_req = GemmPlanRequest {
-            output_dtype: GemmOutputDType::Bf16, persistent: true, uses_clc: true, uses_pdl: false,
-            ..request(4096, 4096, 4096)
-        };
-        let (clc_sel_req, clc_sel, _) = cheapest_gemm_request_for_layout(
-            clc_4096_req, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
-        ).unwrap();
-        assert!(
-            crate::codegen::gemm::persistent::blackwell_smem_epilogue(
-                clc_sel_req, clc_sel, clc_sel.exec_family(), false, false
-            ).is_some(),
-            "4096^3 CLC B300 must retain TMA store epilogue: {clc_sel:?}",
-        );
     }
 }

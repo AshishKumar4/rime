@@ -23306,7 +23306,7 @@ def codegen.gemm.plan.gemm_ring
             | some stride =>
               if stride > 0#u32
               then
-                let o1 ← lift (U32.checked_mul stride 3#u32)
+                let o1 ← lift (U32.checked_mul stride 4#u32)
                 let (facts1, min_ring) ←
                   match o1 with
                   | none => ok (facts, facts.max_smem_bytes)
@@ -23384,7 +23384,7 @@ def codegen.gemm.plan.gemm_ring
                 | some stride =>
                   if stride > 0#u32
                   then
-                    let o1 ← lift (U32.checked_mul stride 3#u32)
+                    let o1 ← lift (U32.checked_mul stride 4#u32)
                     let (facts1, min_ring) ←
                       match o1 with
                       | none => ok (facts, facts.max_smem_bytes)
