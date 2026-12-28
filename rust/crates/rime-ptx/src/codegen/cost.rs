@@ -1956,6 +1956,8 @@ pub struct AttentionCostSurface {
     pub split_products: bool,
     /// Query-walking backward GQA split factor (`0` or `1` = unsplit; `> 1` divides `gqa_ratio`).
     pub gqa_splits: u32,
+    /// Forward writes `O` in `req.dtype` (`bf16`/`f16`) instead of `f32` (`AttentionSurface::narrow_output`).
+    pub narrow_output: bool,
 }
 
 fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
@@ -2035,13 +2037,15 @@ fn attention_work_with_grid(
         NvidiaIsaFamily::HopperWgmmaTma => (plan.block_q / 64).max(1),
         _ => 1,
     });
-    let outputs = rows * f64::from(req.value_dim) * 4.0;
+    let out_narrow = surface.narrow_output && req.dtype != MmaDType::Tf32;
+    let out_elem = if out_narrow { element } else { 4.0 };
+    let outputs = rows * f64::from(req.value_dim) * out_elem;
     let values = if req.values_in_key { 0.0 } else { f64::from(req.value_dim) };
     work.exponentials = scores + part_ctas * walked * block_q * heads;
     // Per-tile softmax + causal masking + `O` accumulator rescale (`parts * walked * block_q * part * heads`).
     work.operations =
         4.0 * scores + 3.0 * cut * block_q * block_kv * heads + parts * walked * block_q * part * heads + split_ops;
-    work.conversions = scores / 2.0;
+    work.conversions = scores / 2.0 + if out_narrow { rows * f64::from(req.value_dim) / 2.0 } else { 0.0 };
     work.device_bytes = rows * f64::from(req.head_dim) * element
         + f64::from(req.seq_kv) * (f64::from(req.head_dim) + values) * element * kv_heads
         + outputs
@@ -2145,7 +2149,7 @@ fn backward_attention_work_with_grid(
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
-) -> Option<Work> {
+) -> Option<(Work, f64)> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
     let tiles = if walks_keys {
@@ -2307,9 +2311,9 @@ fn backward_attention_work_with_grid(
         0.0
     };
     let gqa_split_f = gqa_splits as f64;
-    // When `gqa_splits > 1`, `dK`/`dV` are pre-zeroed in DRAM once and each split CTA issues one atomic epilogue
-    // reduction into L2; each split CTA also loads its held K/V tile (hitting L2 across peer splits).
-    let dk_dv_dram = if gqa_splits > 1 { 2.0 * dk_dv_writes } else { dk_dv_writes };
+    // When `gqa_splits > 1`, `attention_launch_geometry_with_grid` emits the pre-zero `dK`/`dV` launch
+    // separately, so this backward launch accounts only for its own DRAM reads/writes and L2 atomic epilogue.
+    let dk_dv_dram = dk_dv_writes;
     let dk_dv_l2 = dk_dv_writes * gqa_split_f;
     let held_bytes = if walks_keys {
         q_bytes
@@ -2363,8 +2367,7 @@ fn backward_attention_work_with_grid(
     });
     work.shared_bytes = split_ctas * walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
         + held_bytes * gqa_split_f;
-    // `gqa_splits > 1` pre-zeroes `dK`/`dV` (`zeroed_ret_indices`) before launching the backward kernel.
-    work.kernels = if gqa_splits > 1 { 2.0 } else { 1.0 };
+    work.kernels = 1.0;
     let mmas_per_step = 2.0
         + if makes.key_grads { if blackwell_split { 1.0 } else { 2.0 } } else { 0.0 }
         + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 }
@@ -2423,7 +2426,8 @@ fn backward_attention_work_with_grid(
             ..waited
         },
     }];
-    Some(work)
+    let zero_dkv_bytes = if !walks_keys && gqa_splits > 1 { dk_dv_writes } else { 0.0 };
+    Some((work, zero_dkv_bytes))
 }
 
 fn attention_launch_geometry_with_grid(
@@ -2432,8 +2436,8 @@ fn attention_launch_geometry_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
-) -> Option<(Work, (i64, i64, u32, u32))> {
-    let (work, programs) = match req.kind {
+) -> Option<Vec<(Work, LaunchGeometry, u32)>> {
+    let (work, programs, zero_dkv_bytes) = match req.kind {
         AttentionScheduleKind::PrefillForward => {
             let work = attention_work_with_grid(req, plan, grid_z, surface)?;
             let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
@@ -2450,12 +2454,12 @@ fn attention_launch_geometry_with_grid(
                     plan.block_kv,
                     plan.value_dim,
                 ));
-            (work, programs)
+            (work, programs, 0.0)
         }
         AttentionScheduleKind::PrefillBackward
             if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
         {
-            let work = backward_attention_work_with_grid(req, plan, grid_z, surface)?;
+            let (work, zero_dkv_bytes) = backward_attention_work_with_grid(req, plan, grid_z, surface)?;
             let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, req.makes);
             let programs = if walks_keys {
                 i64::from(req.seq_q.div_ceil(plan.block_q))
@@ -2475,15 +2479,14 @@ fn attention_launch_geometry_with_grid(
                 } else {
                     1i64
                 };
-                let gqa_splits = i64::from(validated_gqa_splits(effective_gqa(req, grid_z), surface)?);
+                let gqa_splits = validated_gqa_splits(effective_gqa(req, grid_z), surface)?;
+                let kv_heads = i64::from(req.batch) * i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1));
                 i64::from(req.seq_kv.div_ceil(plan.block_kv))
                     * split_ctas
-                    * i64::from(req.batch)
-                    * i64::from(req.num_kv_heads)
-                    * i64::from(grid_z.1.max(1))
-                    * gqa_splits
+                    * kv_heads
+                    * i64::from(gqa_splits)
             };
-            (work, programs)
+            (work, programs, zero_dkv_bytes)
         }
         _ => return None,
     };
@@ -2509,7 +2512,21 @@ fn attention_launch_geometry_with_grid(
     }
     let by_tmem = facts.max_tmem_columns.checked_div(tmem).unwrap_or(u32::MAX);
     let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
-    Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
+    let main_launch = (work, (programs, resident, plan.threads_per_block, plan.smem_bytes), 0);
+    if zero_dkv_bytes > 0.0 {
+        let zero_threads = 256u32;
+        let zero_resident = i64::from((facts.resident_threads / zero_threads).max(1));
+        let zero_programs = (zero_dkv_bytes / f64::from(zero_threads * 16)).ceil().max(1.0) as i64;
+        let zero_work = Work {
+            device_bytes: zero_dkv_bytes,
+            l2_bytes: zero_dkv_bytes,
+            kernels: 1.0,
+            ..Work::default()
+        };
+        Some(vec![(zero_work, (zero_programs, zero_resident, zero_threads, 0), 0), main_launch])
+    } else {
+        Some(vec![main_launch])
+    }
 }
 
 fn score_attention_with_grid<F, E>(
@@ -2523,43 +2540,12 @@ fn score_attention_with_grid<F, E>(
 where
     F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 {
-    let Some((mut work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
+    let Some(launches) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
         return Ok(None);
     };
-    // When `gqa_splits > 1`, `zeroed_ret_indices` executes a real pre-zero launch for `dK`/`dV` before
-    // the backward kernel; price it as a 2-launch sequence `[zero_dkv, bwd]` so both the second launch
-    // latency and its DRAM zero-fill wave are charged accurately.
-    let zero_dkv_bytes = if matches!(req.kind, AttentionScheduleKind::PrefillBackward)
-        && !crate::codegen::attention::plan::delta_of_output(true, req.makes)
-        && !crate::codegen::attention::plan::backward_walks_keys(true, req.makes)
-        && req.makes.key_grads
-        && validated_gqa_splits(effective_gqa(req, grid_z), surface).is_some_and(|s| s > 1)
-    {
-        let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
-        f64::from(req.seq_kv) * f64::from(req.head_dim + req.value_dim) * 4.0 * kv_heads
-    } else {
-        0.0
-    };
-    let scored = if zero_dkv_bytes > 0.0 {
-        work.device_bytes = (work.device_bytes - zero_dkv_bytes).max(0.0);
-        work.kernels = 1.0;
-        let zero_work = Work {
-            device_bytes: zero_dkv_bytes,
-            l2_bytes: zero_dkv_bytes,
-            kernels: 1.0,
-            ..Work::default()
-        };
-        let zero_programs = (zero_dkv_bytes / 4096.0).ceil().max(1.0) as i64;
-        score_launches(
-            facts,
-            "attention",
-            &[(zero_work, (zero_programs, 4, 256, 0), 0), (work, launch, 0)],
-            scorer,
-        )
-    } else {
-        score_launch(facts, "attention", work, launch, 0, scorer)
-    };
-    scored.map(Some).map_err(AttentionPlanError::Legalize)
+    score_launches(facts, "attention", &launches, scorer)
+        .map(Some)
+        .map_err(AttentionPlanError::Legalize)
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`
@@ -4416,33 +4402,18 @@ mod tests {
     }
 
     fn prefill(seq: u32, head_dim: u32, mask: AttentionMask) -> AttentionPlanRequest {
-        AttentionPlanRequest {
-            kind: AttentionScheduleKind::PrefillForward,
-            dtype: MmaDType::Bf16,
-            batch: 1,
-            seq_q: seq,
-            seq_kv: seq,
-            num_q_heads: 16,
-            num_kv_heads: 16,
+        crate::codegen::attention::tests::decode_plan_req(
+            AttentionScheduleKind::PrefillForward,
+            1,
+            seq,
+            seq,
+            16,
+            16,
             head_dim,
-            value_dim: head_dim,
-            page_size: 0,
+            0,
             mask,
-            softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: crate::codegen::attention::GRADIENTS_MADE,
-            split_grads: false,
-        }
+            0,
+        )
     }
 
     #[test]
@@ -4613,8 +4584,8 @@ mod tests {
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let bw_req = make(2, 1024, 8, 2);
         let bw_plan = derive_attention_plan(bw_req, b200).unwrap();
-        let w_bw1 = backward_attention_work_with_grid(&bw_req, &bw_plan, (1, 1), AttentionCostSurface::default()).unwrap();
-        let w_bw2 = backward_attention_work_with_grid(
+        let (w_bw1, _) = backward_attention_work_with_grid(&bw_req, &bw_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+        let (w_bw2, _) = backward_attention_work_with_grid(
             &bw_req,
             &bw_plan,
             (1, 1),
@@ -5553,10 +5524,10 @@ mod tests {
         let wide_plan = derive_attention_plan(wide_h100, sm90).unwrap();
         let bare_surf = AttentionCostSurface::default();
         let both_surf = AttentionCostSurface { has_spans: true, has_dropout: true, ..AttentionCostSurface::default() };
-        let (w_bare, g_bare) =
-            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), bare_surf, &sm90).unwrap();
-        let (w_both, g_both) =
-            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), both_surf, &sm90).unwrap();
+        let (w_bare, g_bare, _) =
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), bare_surf, &sm90).unwrap().remove(0);
+        let (w_both, g_both, _) =
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), both_surf, &sm90).unwrap().remove(0);
         assert!(w_both.flops > w_bare.flops && w_both.operations > w_bare.operations);
         assert_eq!(w_both.exponentials, 2.0 * w_bare.exponentials);
         // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats only the Q+dO ring loads:
@@ -5627,8 +5598,8 @@ mod tests {
             ),
         ] {
             let plan = derive_attention_plan(req, sm80).unwrap();
-            let (w_tf, g_tf) = attention_launch_geometry_with_grid(&req, &plan, (1, 1), bare_surf, &sm80).unwrap();
-            let (w_hi, g_hi) = attention_launch_geometry_with_grid(&req, &plan, (1, 1), high_surf, &sm80).unwrap();
+            let (w_tf, g_tf, _) = attention_launch_geometry_with_grid(&req, &plan, (1, 1), bare_surf, &sm80).unwrap().remove(0);
+            let (w_hi, g_hi, _) = attention_launch_geometry_with_grid(&req, &plan, (1, 1), high_surf, &sm80).unwrap().remove(0);
             assert_eq!(w_hi.flops, mult * w_tf.flops, "{tag}: split_products flops must scale by SPLIT_PRODUCT_TERMS");
             assert_eq!(
                 w_hi.chains[0].products,
@@ -5673,12 +5644,40 @@ mod tests {
             sm90,
         )
         .unwrap();
-        let (w_st1, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st1, (1, 1), bare_surf, &sm90).unwrap();
-        let (w_st3, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st3, (1, 1), bare_surf, &sm90).unwrap();
-        let (w_pp2, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_pp2, (1, 1), bare_surf, &sm90).unwrap();
+        let (w_st1, _, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st1, (1, 1), bare_surf, &sm90).unwrap().remove(0);
+        let (w_st3, _, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st3, (1, 1), bare_surf, &sm90).unwrap().remove(0);
+        let (w_pp2, _, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_pp2, (1, 1), bare_surf, &sm90).unwrap().remove(0);
         assert!(w_st1.chains[0].whole_copies > 0.0 && w_st3.chains[0].copies > 0.0 && w_pp2.chains[0].copies > 0.0);
         assert!(w_st3.chains[0].columns < w_st1.chains[0].columns);
         assert_eq!(w_pp2.chains[0].barriers, w_st3.chains[0].barriers);
+
+        // Narrow forward output (`bf16` vs `f32`) halves O output bytes and adds narrow-store conversions.
+        let narrow_surf = AttentionCostSurface { narrow_output: true, ..bare_surf };
+        let (w_narrow, _, _) =
+            attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st3, (1, 1), narrow_surf, &sm90).unwrap().remove(0);
+        let saved_o_bytes = 2.0 * 1024.0 * 8.0 * 256.0 * 2.0;
+        assert_eq!(w_st3.device_bytes - w_narrow.device_bytes, saved_o_bytes);
+        assert_eq!(w_st3.l2_bytes - w_narrow.l2_bytes, saved_o_bytes);
+        assert_eq!(w_narrow.conversions - w_st3.conversions, 2.0 * 1024.0 * 8.0 * 256.0 / 2.0);
+
+        // `gqa_splits > 1` returns both `[zero_dkv, bwd]` launches directly from `attention_launch_geometry_with_grid`.
+        let gqa_bwd = AttentionPlanRequest { num_q_heads: 8, num_kv_heads: 2, ..wide_h100 };
+        let gqa_plan = derive_attention_plan(gqa_bwd, sm90).unwrap();
+        let (w_gqa1, _, _) =
+            attention_launch_geometry_with_grid(&gqa_bwd, &gqa_plan, (1, 1), bare_surf, &sm90).unwrap().remove(0);
+        let split_launches = attention_launch_geometry_with_grid(
+            &gqa_bwd,
+            &gqa_plan,
+            (1, 1),
+            AttentionCostSurface { gqa_splits: 2, ..bare_surf },
+            &sm90,
+        )
+        .unwrap();
+        assert_eq!(split_launches.len(), 2);
+        let expected_zero_bytes = f64::from(gqa_bwd.seq_kv) * f64::from(gqa_bwd.head_dim + gqa_bwd.value_dim)
+            * 4.0 * f64::from(gqa_bwd.batch * gqa_bwd.num_kv_heads);
+        assert_eq!(split_launches[0].0.device_bytes, expected_zero_bytes);
+        assert_eq!(split_launches[1].0.device_bytes, w_gqa1.device_bytes);
 
         // Blackwell backward ranks 128x128 / 128x64 / 64x128 tiles.
         let b200_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };
