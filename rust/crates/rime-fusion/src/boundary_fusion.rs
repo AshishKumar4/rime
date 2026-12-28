@@ -1053,6 +1053,39 @@ impl SwigluQuantFusion {
         }
     }
 
+    /// Estimated total seconds of the unfused baseline (bare product(s) plus eliminated standalone
+    /// SwiGLU, block_quantize, and unwrapped B-transpose ops).
+    pub(crate) fn unfused_baseline_seconds(
+        &self,
+        graph: &Graph,
+        target: NvidiaTargetFacts,
+        options: &RewriteOptions,
+    ) -> Option<f64> {
+        Some(self.quote_bare_products(graph, target, options)? + self.standalone_extra_seconds)
+    }
+
+    /// Baseline seconds without `prologue_a` for `rms_split_fusion`: when `options.use_cost_gate`
+    /// is enabled, `boundary_fusion` only claims the SwiGLU/quant launch if it beats the unfused
+    /// baseline, so the competing baseline is `min(boundary_fused, unfused)`.
+    pub(crate) fn cost_gated_baseline_seconds(
+        &self,
+        graph: &Graph,
+        target: NvidiaTargetFacts,
+        options: &RewriteOptions,
+    ) -> Option<Option<f64>> {
+        let boundary = self.plan_and_quote_fused(target, None, self.base_accurate);
+        if !options.use_cost_gate {
+            return boundary;
+        }
+        let unfused = self.unfused_baseline_seconds(graph, target, options);
+        Some(match (boundary.flatten(), unfused) {
+            (Some(b), Some(u)) => Some(b.min(u)),
+            (None, Some(u)) => Some(u),
+            (Some(b), None) => Some(b),
+            (None, None) => None,
+        })
+    }
+
     /// Applies the CM02 baseline-vs-candidate cost gate when `options.use_cost_gate` is enabled,
     /// rejecting candidates whose emitted fused schedule is slower than the bare product(s) plus
     /// eliminated standalone ops before any node is claimed.
@@ -1066,8 +1099,8 @@ impl SwigluQuantFusion {
             return Some(self.replacement);
         }
         let fused_s = self.plan_and_quote_fused(target, None, self.base_accurate)??;
-        let bare_s = self.quote_bare_products(graph, target, options)?;
-        let saved_s = (bare_s + self.standalone_extra_seconds) - fused_s;
+        let unfused_s = self.unfused_baseline_seconds(graph, target, options)?;
+        let saved_s = unfused_s - fused_s;
         if saved_s <= 0.0 {
             return None;
         }

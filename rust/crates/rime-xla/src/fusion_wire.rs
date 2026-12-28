@@ -3014,15 +3014,43 @@ mod tests {
             );
         }
 
-        // Explicit `requested_splits > 1` must never be serialized to 1 launch by epilogue fusion.
-        for out_dt in [FusionDtype::F32, FusionDtype::Bf16] {
-            let g = build_tgmm_graph(out_dt, Some(2));
+        // Explicit `requested_splits > 1` must never be serialized to 1 launch by epilogue fusion:
+        // F32 emits a parallel split-K hooked pair preserving `requested_splits=2`, while BF16
+        // (which does not support multi-split bare TGMM) is cleanly declined.
+        {
+            let g_f32 = build_tgmm_graph(FusionDtype::F32, Some(2));
             let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
-            let plan = rewrite_graph_admitted(&g, sm80, &opts).expect("rewrite explicit splits>1");
+            let plan = rewrite_graph_admitted(&g_f32, sm80, &opts).expect("rewrite explicit f32 splits=2");
+            assert_eq!(plan.replacements.len(), 1, "explicit F32 requested_splits=2 should emit split pair: {plan:?}");
+            let rep = &plan.replacements[0];
             assert!(
-                plan.replacements.is_empty(),
-                "out_dt={out_dt:?} explicit requested_splits=2 must be declined, got {:?}",
-                plan.replacements
+                rep.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)),
+                "explicit requested_splits=2 must be preserved, got {:?}",
+                rep.attrs
+            );
+            let plan_req = replacement_request(sm80, rep).expect("replacement_request");
+            let PlanOutcome::Accepted(stage4) = plan_region(&plan_req).expect("stage4 pair plan") else {
+                panic!("admitted split-K hooked TGMM must plan");
+            };
+            assert!(!stage4.scratch_buffers.is_empty(), "split-K hooked pair needs FP32 sums scratch");
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target: sm80,
+                backend_config: stage4.backend_config,
+                operands: plan_req.operands,
+                results: plan_req.results,
+                output_aliases: stage4.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("compile split-K hooked TGMM pair");
+            assert_eq!(compiled.launches.len(), 2, "split-K hooked TGMM must emit 2-launch pair");
+
+            let g_bf16 = build_tgmm_graph(FusionDtype::Bf16, Some(2));
+            let plan_bf16 = rewrite_graph_admitted(&g_bf16, sm80, &opts).expect("rewrite explicit bf16 splits=2");
+            assert!(
+                plan_bf16.replacements.is_empty(),
+                "BF16 explicit requested_splits=2 must be declined, got {:?}",
+                plan_bf16.replacements
             );
         }
     }
@@ -3955,13 +3983,13 @@ mod tests {
             //         in-place `accumulate=true, inplace=true` preserving parallel split-K (`splits > 1`)
             //         and emitting `OutputAlias { result_index: 0, operand_index: 4 }`.
             {
-                let build_tgmm_add = |tgmm_dt: FusionDtype| {
+                let build_tgmm_add_shape = |tgmm_dt: FusionDtype, m_tok: u64, m_src: u64, g_cnt: u64, n: u64, k: u64| {
                     let mut g = Graph::default();
-                    let (_, dy) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, 2048])]);
-                    let (_, x) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 512])]);
-                    let (_, offs) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [33])]);
-                    let (_, gath) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [8192])]);
-                    let (_, acc) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [32, 2048, 512])]);
+                    let (_, dy) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [m_tok, n])]);
+                    let (_, x) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [m_src, k])]);
+                    let (_, offs) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [g_cnt + 1])]);
+                    let (_, gath) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [m_tok])]);
+                    let (_, acc) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [g_cnt, n, k])]);
                     let (_, tgmm) = g.push_node(
                         Op::Composite {
                             name: "rime.grouped_tgmm".into(),
@@ -3972,24 +4000,24 @@ mod tests {
                             ],
                         },
                         vec![dy[0], x[0], offs[0], gath[0]],
-                        vec![Shape::new(tgmm_dt, [32, 2048, 512])],
+                        vec![Shape::new(tgmm_dt, [g_cnt, n, k])],
                     );
                     let widened = if tgmm_dt == FusionDtype::F32 {
                         tgmm[0]
                     } else {
-                        g.push_node(Op::Convert, vec![tgmm[0]], vec![Shape::new(FusionDtype::F32, [32, 2048, 512])]).1[0]
+                        g.push_node(Op::Convert, vec![tgmm[0]], vec![Shape::new(FusionDtype::F32, [g_cnt, n, k])]).1[0]
                     };
                     let (_, sum) = g.push_node(
                         Op::Binary(BinaryOp::Add),
                         vec![acc[0], widened],
-                        vec![Shape::new(FusionDtype::F32, [32, 2048, 512])],
+                        vec![Shape::new(FusionDtype::F32, [g_cnt, n, k])],
                     );
                     g.outputs = vec![sum[0]];
                     (g, dy[0], x[0], offs[0], gath[0], acc[0], sum[0])
                 };
 
                 // 11a: BF16 -> Convert(F32) -> Add(acc_f32): exact hooked grouped TGMM.
-                let (g_bf16, dy, x, offs, gath, acc, sum) = build_tgmm_add(FusionDtype::Bf16);
+                let (g_bf16, dy, x, offs, gath, acc, sum) = build_tgmm_add_shape(FusionDtype::Bf16, 8192, 1024, 32, 2048, 512);
                 let plan_bf16 = rewrite_graph_admitted(&g_bf16, target, &opts).unwrap();
                 assert_eq!(plan_bf16.replacements.len(), 1, "bf16 tgmm+convert+add must fuse: {plan_bf16:?}");
                 let rep_bf16 = &plan_bf16.replacements[0];
@@ -4003,34 +4031,60 @@ mod tests {
                 let hook = rime_ptx::codegen::hooks::Program::parse(hook_str).expect("valid grouped hook");
                 assert_eq!(hook.sides().len(), 1);
                 assert!(hook.sides()[0].index.group, "side must use group=true for [G, N, K]");
+                assert!(
+                    hook.reads_lane_rounded_alone(0, rime_ptx::codegen::hooks::Dtype::Bf16),
+                    "bf16 tgmm+convert+add hook must preserve BF16 seed rounding: {hook_str}"
+                );
                 assert_eq!(
                     rep_bf16.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
                     vec![Some(dy), Some(x), Some(offs), Some(gath), Some(acc)]
                 );
                 assert_eq!(rep_bf16.results[0].value, Some(sum));
-                compile_rep(rep_bf16);
+                let (bf16_stage4, bf16_compiled) = compile_rep(rep_bf16);
+                assert!(bf16_stage4.scratch_buffers.is_empty(), "single-split bf16 hooked TGMM must use zero scratch");
+                assert_eq!(bf16_compiled.launches.len(), 1, "single-split bf16 hooked TGMM must emit 1 launch");
 
-                // 11b: F32 -> dead-accumulator Add(acc_f32): native in-place accumulate=true.
-                let (g_f32, dy, x, offs, gath, acc, sum) = build_tgmm_add(FusionDtype::F32);
-                let plan_f32 = rewrite_graph_admitted(&g_f32, target, &opts).unwrap();
-                assert_eq!(plan_f32.replacements.len(), 1, "f32 tgmm+add must fuse in-place: {plan_f32:?}");
-                let rep_f32 = &plan_f32.replacements[0];
-                assert_eq!(rep_f32.composite_name, "rime.grouped_tgmm");
-                assert!(rep_f32.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
-                assert!(rep_f32.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
-                assert!(!rep_f32.attrs.iter().any(|(k, _)| k == "hook"));
-                assert_eq!(
-                    rep_f32.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
-                    vec![Some(dy), Some(x), Some(offs), Some(gath), Some(acc)]
-                );
-                assert_eq!(rep_f32.results[0].value, Some(sum));
-                compile_rep(rep_f32);
+                // 11b: F32 -> dead-accumulator Add(acc_f32): native in-place accumulate=true on both
+                //      saturated (G=32, splits=1) and parallel split-K (G=4, M=16384, splits>1) shapes.
+                for (m_tok, m_src, g_cnt, n, k, expect_split) in [
+                    (8192u64, 1024u64, 32u64, 2048u64, 512u64, false),
+                    (16384, 8192, 4, 128, 128, true),
+                ] {
+                    let (g_f32, dy, x, offs, gath, acc, sum) = build_tgmm_add_shape(FusionDtype::F32, m_tok, m_src, g_cnt, n, k);
+                    let plan_f32 = rewrite_graph_admitted(&g_f32, target, &opts).unwrap();
+                    assert_eq!(plan_f32.replacements.len(), 1, "f32 tgmm+add must fuse in-place: {plan_f32:?}");
+                    let rep_f32 = &plan_f32.replacements[0];
+                    assert_eq!(rep_f32.composite_name, "rime.grouped_tgmm");
+                    assert!(rep_f32.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+                    assert!(rep_f32.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+                    assert!(!rep_f32.attrs.iter().any(|(k, _)| k == "hook"));
+                    assert_eq!(
+                        rep_f32.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                        vec![Some(dy), Some(x), Some(offs), Some(gath), Some(acc)]
+                    );
+                    assert_eq!(rep_f32.results[0].value, Some(sum));
+                    let (f32_stage4, f32_compiled) = compile_rep(rep_f32);
+                    assert_eq!(
+                        f32_stage4.output_aliases,
+                        vec![crate::wire::OutputAlias { result_index: 0, operand_index: 4 }],
+                        "in-place TGMM accumulate must alias result 0 -> acc operand 4"
+                    );
+                    assert!(f32_stage4.scratch_buffers.is_empty(), "in-place TGMM accumulate uses zero scratch");
+                    assert_eq!(f32_compiled.launches.len(), 1);
+                    assert!(f32_compiled.launches[0].zeroed_output_indices.is_empty());
+                    let dec_f32 = crate::stage4_gemm::Stage4GemmPlan::decode(&f32_stage4.backend_config).unwrap();
+                    let splits = dec_f32.plan_kernel().unwrap().launch_plan.unwrap().splits;
+                    if expect_split {
+                        assert!(splits > 1, "in-place F32 TGMM accumulate must preserve parallel split-K, got {splits}");
+                    } else {
+                        assert_eq!(splits, 1);
+                    }
+                }
             }
 
-            // 12. Weight `Op::Transpose([1, 0])` unwrapped on GEMMs claimed by `rms_split_fusion`
-            //     and `product_fusion` (so post-product boundary fusion does not leave transposed
-            //     weights stranded when the consumer GEMM already carries a prologue/epilogue).
-            {
+            // 12. Weight `Op::Transpose([1, 0])` unwrapped on GEMMs claimed by BOTH
+            //     `PlainProduct` (`try_fuse_matmul_inner`) AND `ExistingProduct` (`rms_split_fusion`).
+            for existing_hook in [false, true] {
                 let mut g = Graph::default();
                 let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
                 let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
@@ -4041,38 +4095,58 @@ mod tests {
                     vec![w_nk[0]],
                     vec![Shape::new(FusionDtype::Bf16, [1024, 128])],
                 );
+                let mut gm_attrs = vec![("b_layout".into(), AttrVal::Str("kn".into()))];
+                if existing_hook {
+                    gm_attrs.push(("hook".into(), AttrVal::Str("h1 l1;lane 0;neg 0;round bf16 1;o 2 bf16".into())));
+                }
                 let (_, gm) = g.push_node(
-                    Op::Composite {
-                        name: "rime.gemm".into(),
-                        version: 1,
-                        attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-                    },
+                    Op::Composite { name: "rime.gemm".into(), version: 1, attrs: gm_attrs },
                     vec![norm[0], w_kn[0]],
                     vec![Shape::new(FusionDtype::Bf16, [16384, 128])],
                 );
                 g.outputs = vec![gm[0], norm[1]];
                 let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
                 let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused gemm");
-                assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
-                assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())));
-                assert!(rep.replaced_nodes.contains(&tr_id), "must absorb weight transpose: {rep:?}");
-                assert_eq!(rep.operands[1].value, Some(w_nk[0]));
+                assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "existing_hook={existing_hook}");
+                assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())), "existing_hook={existing_hook}");
+                assert!(rep.replaced_nodes.contains(&tr_id), "existing_hook={existing_hook}: must absorb weight transpose: {rep:?}");
+                assert_eq!(rep.operands[1].value, Some(w_nk[0]), "existing_hook={existing_hook}");
                 compile_rep(rep);
             }
 
-            // 13. P0 product-boundary CM02 cost gate (`use_cost_gate=true`):
+            // 13. P0 product-boundary & RMSNorm-split CM02 cost gate (`use_cost_gate=true`):
             //     A deep-K small-M/N `Dot(Bf16 -> F32)` (`M=64, N=128, K=32768`) -> `rime.swiglu`
             //     loses parallel Split-K when fused into a single-CTA `epilogue="swiglu"` launch.
             //     `use_cost_gate=false` fuses it, whereas `use_cost_gate=true` rejects the slower
-            //     fused schedule before claiming any node, while admitting profitable `[1024, 1024]`.
+            //     fused schedule both standalone and behind an upstream `rime.row_norm_fwd`, while
+            //     admitting profitable `[1024, 1024]`.
             {
-                let build_swiglu = |m: u64, n_half: u64, k: u64| {
+                let build_swiglu = |m: u64, n_half: u64, k: u64, with_norm: bool| {
                     let mut g = Graph::default();
                     let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [m, k])]);
                     let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [2 * n_half, k])]);
+                    let (dot_in, extra_out) = if with_norm {
+                        let (_, nw) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [k])]);
+                        let (_, norm) = g.push_node(
+                            Op::Composite {
+                                name: "rime.row_norm_fwd".into(),
+                                version: 1,
+                                attrs: vec![
+                                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                                    ("has_weight".into(), AttrVal::Bool(true)),
+                                    ("eps".into(), AttrVal::F64(1e-6)),
+                                ],
+                            },
+                            vec![a[0], nw[0]],
+                            vec![Shape::new(FusionDtype::Bf16, [m, k]), Shape::new(FusionDtype::F32, [m])],
+                        );
+                        (norm[0], Some(norm[1]))
+                    } else {
+                        (a[0], None)
+                    };
                     let (_, dot) = g.push_node(
                         Op::Dot(dot_nk.clone()),
-                        vec![a[0], b[0]],
+                        vec![dot_in, b[0]],
                         vec![Shape::new(FusionDtype::F32, [m, 2 * n_half])],
                     );
                     let (_, sw) = g.push_node(
@@ -4084,29 +4158,34 @@ mod tests {
                         vec![dot[0]],
                         vec![Shape::new(FusionDtype::F32, [m, n_half])],
                     );
-                    g.outputs = vec![sw[0]];
+                    g.outputs = match extra_out {
+                        Some(msq) => vec![sw[0], msq],
+                        None => vec![sw[0]],
+                    };
                     g
                 };
 
-                let g_deep_k = build_swiglu(64, 64, 32768);
-                let plan_nogate = rewrite_graph_admitted(&g_deep_k, target, &opts_nogate).unwrap();
-                assert!(
-                    plan_nogate.replacements.iter().any(|r| {
-                        r.composite_name == "rime.gemm"
-                            && r.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into()))
-                    }),
-                    "use_cost_gate=false must still emit legal fused swiglu: {plan_nogate:?}"
-                );
-                let plan_gated = rewrite_graph_admitted(&g_deep_k, target, &opts).unwrap();
-                assert!(
-                    !plan_gated.replacements.iter().any(|r| {
-                        r.composite_name == "rime.gemm"
-                            && r.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into()))
-                    }),
-                    "use_cost_gate=true must reject 1-CTA fused swiglu that sacrifices parallel split-K: {plan_gated:?}"
-                );
+                for with_norm in [false, true] {
+                    let g_deep_k = build_swiglu(64, 64, 32768, with_norm);
+                    let plan_nogate = rewrite_graph_admitted(&g_deep_k, target, &opts_nogate).unwrap();
+                    assert!(
+                        plan_nogate.replacements.iter().any(|r| {
+                            r.composite_name == "rime.gemm"
+                                && r.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into()))
+                        }),
+                        "with_norm={with_norm}: use_cost_gate=false must still emit legal fused swiglu: {plan_nogate:?}"
+                    );
+                    let plan_gated = rewrite_graph_admitted(&g_deep_k, target, &opts).unwrap();
+                    assert!(
+                        !plan_gated.replacements.iter().any(|r| {
+                            r.composite_name == "rime.gemm"
+                                && r.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into()))
+                        }),
+                        "with_norm={with_norm}: use_cost_gate=true must reject 1-CTA fused swiglu that sacrifices parallel split-K: {plan_gated:?}"
+                    );
+                }
 
-                let g_good = build_swiglu(1024, 1024, 1024);
+                let g_good = build_swiglu(1024, 1024, 1024, false);
                 let plan_good = rewrite_graph_admitted(&g_good, target, &opts).unwrap();
                 let rep_good = plan_good
                     .replacements

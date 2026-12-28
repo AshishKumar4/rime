@@ -1169,9 +1169,9 @@ fn price_norm_swiglu_fusion(
         return None;
     }
 
-    // Compare strictly against the same boundary-fused SwiGLU/quant launch without `prologue_a`,
-    // since `boundary_fusion` already achieves SwiGLU/quant fusion when `split_row_norm` declines.
-    let base_secs = fusion.plan_and_quote_fused(target, None, fusion.base_accurate)?;
+    // Compare against the best non-split baseline: under `use_cost_gate`, `boundary_fusion`
+    // declines slower fused SwiGLU/quant schedules, so the baseline is `min(boundary_fused, unfused)`.
+    let base_secs = fusion.cost_gated_baseline_seconds(graph, target, options)?;
     let delta_s = match (fused_secs, base_secs) {
         (Some(fused_s), Some(base_s)) => fused_s - base_s,
         _ if options.use_cost_gate => return None,

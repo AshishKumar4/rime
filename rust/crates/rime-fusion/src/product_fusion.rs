@@ -1062,7 +1062,9 @@ fn try_fuse_matmul_inner(
         // side operand severed across the opaque hook boundary forces an extra DRAM round-trip.
         let mut saved_seconds = 0.0;
         let mut cost_delta_seconds = 0.0;
-        if (options.use_cost_gate || has_synthetic_a) && (ca.is_some() || cb.is_some() || ce.is_some()) {
+        if (options.use_cost_gate || has_synthetic_a)
+            && (ca.is_some() || cb.is_some() || ce.is_some() || b_tr_node.is_some())
+        {
             let ce_materialized = ce.is_some_and(|e| {
                 e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op))
             });
@@ -1141,7 +1143,9 @@ fn try_fuse_matmul_inner(
                     }
                 }
             }
-            if let Some((_, tbytes)) = b_tr_node {
+            if let Some((tid, tbytes)) = b_tr_node
+                && replaced_set.contains(&tid)
+            {
                 boundary_saved_bytes = boundary_saved_bytes.saturating_add(tbytes.saturating_mul(2));
                 net_eliminated_kernels += 1.0;
                 any_pro_materialized = true;
@@ -1769,15 +1773,40 @@ fn try_fuse_grouped_tgmm(
             (acc_req, acc_planned, Hooks::default(), false, true, false)
         } else {
             let hooks = Hooks { epilogue: Some(&epi.hook.program), a: None, b: None };
-            if bare_splits > 1 || controls.requested_splits > 1 {
-                return None;
-            }
-            let single_req = make_req(primary_out_dtype, false, 1);
-            let single_planned =
+            let single_cand = if bare_splits == 1 && controls.requested_splits <= 1 {
+                let single_req = make_req(primary_out_dtype, false, 1);
                 plan_grouped_tgmm_called(make_spec(single_req), target, hooks)
                     .ok()
-                    .filter(|p| p.launch_plan.as_ref().is_some_and(|lp| lp.splits == 1))?;
-            (single_req, single_planned, hooks, false, false, true)
+                    .filter(|p| p.launch_plan.as_ref().is_some_and(|lp| lp.splits == 1))
+                    .map(|p| (single_req, p, false, true))
+            } else {
+                None
+            };
+            let pair_cand = if controls.requested_splits != 1
+                && !options.deterministic
+                && (bare_splits > 1 || controls.requested_splits > 1 || options.use_cost_gate)
+            {
+                let pair_req = make_req(primary_out_dtype, false, controls.requested_splits);
+                plan_grouped_tgmm_pair(make_spec(pair_req), target, hooks)
+                    .ok()
+                    .flatten()
+                    .map(|pair| (pair_req, pair.sums, true, false))
+            } else {
+                None
+            };
+            let chosen = match (single_cand, pair_cand) {
+                (Some(s), Some(p)) => {
+                    match (quote_plan(&s.0, &s.1, hooks, false), quote_plan(&p.0, &p.1, hooks, true)) {
+                        (Some(ss), Some(ps)) if ps < ss => p,
+                        (None, Some(_)) => p,
+                        _ => s,
+                    }
+                }
+                (Some(s), None) => s,
+                (None, Some(p)) => p,
+                (None, None) => return None,
+            };
+            (chosen.0, chosen.1, hooks, chosen.2, false, chosen.3)
         };
 
     let mut saved_seconds = 0.0;
