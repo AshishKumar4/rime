@@ -1773,7 +1773,7 @@ fn try_fuse_grouped_tgmm(
             (acc_req, acc_planned, Hooks::default(), false, true, false)
         } else {
             let hooks = Hooks { epilogue: Some(&epi.hook.program), a: None, b: None };
-            let single_cand = if bare_splits == 1 && controls.requested_splits <= 1 {
+            let single_cand = if controls.requested_splits <= 1 && (bare_splits == 1 || options.use_cost_gate) {
                 let single_req = make_req(primary_out_dtype, false, 1);
                 plan_grouped_tgmm_called(make_spec(single_req), target, hooks)
                     .ok()

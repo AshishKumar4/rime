@@ -1077,13 +1077,8 @@ impl SwigluQuantFusion {
         if !options.use_cost_gate {
             return boundary;
         }
-        let unfused = self.unfused_baseline_seconds(graph, target, options);
-        Some(match (boundary.flatten(), unfused) {
-            (Some(b), Some(u)) => Some(b.min(u)),
-            (None, Some(u)) => Some(u),
-            (Some(b), None) => Some(b),
-            (None, None) => None,
-        })
+        let unfused = self.unfused_baseline_seconds(graph, target, options)?;
+        Some(Some(boundary.flatten().map_or(unfused, |b| b.min(unfused))))
     }
 
     /// Applies the CM02 baseline-vs-candidate cost gate when `options.use_cost_gate` is enabled,

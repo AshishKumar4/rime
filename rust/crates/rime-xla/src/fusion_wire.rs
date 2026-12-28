@@ -4172,6 +4172,7 @@ mod tests {
                         plan_nogate.replacements.iter().any(|r| {
                             r.composite_name == "rime.gemm"
                                 && r.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into()))
+                                && (!with_norm || r.attrs.iter().any(|(k, _)| k == "prologue_a"))
                         }),
                         "with_norm={with_norm}: use_cost_gate=false must still emit legal fused swiglu: {plan_nogate:?}"
                     );
