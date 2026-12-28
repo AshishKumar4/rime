@@ -296,15 +296,9 @@ mod tests {
         .expect("rmsnorm reduction");
 
         let topk = emit_top_k_mask_ptx(TopKMaskSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::F32,
-            top_k: 2,
-            emit_indices: true,
-            emit_values: true,
-            has_keep: true,
-            mask_output: true,
-            uses_pdl: false,
-            threads_per_block: 128,
+            target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::F32, top_k: 2,
+            emit_indices: true, emit_values: true, has_keep: true, mask_output: true,
+            uses_pdl: false, threads_per_block: 128,
         })
         .expect("frontier top_k_mask with u8 keep and mask_output");
 
