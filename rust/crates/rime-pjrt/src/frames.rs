@@ -256,29 +256,6 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
     targets
 }
 
-/// Combines a narrowed product's own origin with its absorbed `Op::Convert`'s origin so both
-/// rank-preserving and reshaped narrowings keep the product's remat/op name (never fabricating
-/// original provenance from an absorbed Convert if the product was unnamed) while retaining any
-/// `checkpoint_name` labels from both.
-fn merge_narrowed_origin(product: Option<Origin>, convert: Option<Origin>) -> Option<Origin> {
-    if product.is_none() && convert.is_none() {
-        return None;
-    }
-    let prod = product.unwrap_or_default();
-    let conv = convert.unwrap_or_default();
-    let mut names = prod.names;
-    for label in conv.names {
-        if !names.contains(&label) {
-            names.push(label);
-        }
-    }
-    Some(Origin {
-        name: prod.name,
-        source: prod.source.or(conv.source),
-        names,
-    })
-}
-
 /// Pre-warms `kernels` across all reachable composite and product nodes in parallel so `Writer::frame`
 /// hits the thread-safe cache in O(1) while preserving deterministic ordering and error reporting.
 fn prewarm_kernels(
@@ -510,8 +487,13 @@ impl Writer<'_> {
                     skipped_mids.extend(&target.mids);
                     let prod_origin = self.program.origins.get(&out).cloned();
                     let conv_origin = self.program.origins.get(&target.convert_dst).cloned();
-                    if let Some(merged) = merge_narrowed_origin(prod_origin, conv_origin) {
-                        self.program.origins.insert(target.narrow_out, merged);
+                    match Origin::merge_absorbed(prod_origin, conv_origin) {
+                        Some(merged) => {
+                            self.program.origins.insert(target.narrow_out, merged);
+                        }
+                        None => {
+                            self.program.origins.remove(&target.narrow_out);
+                        }
                     }
                     if target.narrow_out != target.convert_dst {
                         reshaped_converts.insert(target.convert_dst, target.narrow_out);

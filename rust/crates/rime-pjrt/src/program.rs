@@ -102,6 +102,26 @@ impl Origin {
                 .any(|token| token == "rematted_computation"),
         )
     }
+
+    /// Combines a product's own origin with an absorbed epilogue/cast node's origin so fused and
+    /// narrowed products preserve the product's remat/op name (never fabricating original
+    /// provenance from an absorbed epilogue if the product was unnamed) while retaining
+    /// `checkpoint_name` labels from both.
+    pub(crate) fn merge_absorbed(product: Option<Self>, absorbed: Option<Self>) -> Option<Self> {
+        if product.is_none() && absorbed.is_none() {
+            return None;
+        }
+        let prod = product.unwrap_or_default();
+        let abs = absorbed.unwrap_or_default();
+        let mut names = prod.names;
+        for label in abs.names {
+            if !names.contains(&label) {
+                names.push(label);
+            }
+        }
+        let merged = Self { name: prod.name, source: prod.source.or(abs.source), names };
+        (merged != Self::default()).then_some(merged)
+    }
 }
 
 impl Program {

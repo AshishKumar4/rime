@@ -19,7 +19,7 @@ use crate::Error;
 use crate::flat::value as fresh;
 use crate::kernel::{on_tensor_cores, stored_by_rows};
 use crate::number::{Element, Number};
-use crate::program::{Binary, Body, Compare, Composite, Function, Grouped, Literal, Node, Op, Param, Program, Setting, Shape, Space, Unary, Value};
+use crate::program::{Binary, Body, Compare, Composite, Function, Grouped, Literal, Node, Op, Origin, Param, Program, Setting, Shape, Space, Unary, Value};
 
 /// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`; each
 /// product summing its depth in one part where runs are to agree to the bit (`deterministic`).
@@ -248,8 +248,23 @@ impl Read {
         let at = *removed.last().ok_or_else(|| broken("it replaces nothing"))?;
         let mut inside: Vec<_> = self.definition_nodes(program, found)
             .ok_or_else(|| broken("the admitted definition changed"))?.into_iter().cloned().collect();
-        // What the composite makes anew was made where the region's own was, or else where the region's root was.
-        let root = program.bodies[self.body].nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
+        // What the composite makes anew was made where the region's own was, or else where the
+        // region's root was. When a replacement absorbs an epilogue onto a product (`Dot`,
+        // `Grouped`, or product `Composite`), the product node owns remat/op provenance so fused
+        // casts/reshapes never drop or overwrite it.
+        let body_nodes = &program.bodies[self.body].nodes;
+        let root = body_nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
+        let product_node = removed.iter().copied().find(|&idx| {
+            matches!(&body_nodes[idx].op, Op::Dot(_) | Op::Grouped(_))
+                || matches!(&body_nodes[idx].op, Op::Composite(c) if crate::kernel::product(&c.name))
+        });
+        let product_origin = product_node.map(|idx| {
+            body_nodes[idx]
+                .results
+                .iter()
+                .find_map(|value| program.origins.get(value))
+                .cloned()
+        });
         let mut before = Vec::new();
         let mut operands = Vec::with_capacity(found.operands.len());
         for slot in &found.operands {
@@ -304,12 +319,28 @@ impl Read {
             let shape = Shape { element, dims: slot.composite_dims.clone() };
             match slot.value.map(|value| self.values[value.0 as usize]) {
                 Some(value) if program.values[value].dims == slot.composite_dims => {
+                    if let Some(prod_origin) = &product_origin {
+                        match Origin::merge_absorbed(prod_origin.clone(), program.origins.get(&value).cloned()) {
+                            Some(merged) => {
+                                program.origins.insert(value, merged);
+                            }
+                            None => {
+                                program.origins.remove(&value);
+                            }
+                        }
+                    }
                     results.push(value);
                     defined.push(mine(value)?);
                 }
                 Some(value) => {
                     let (made, reshaped) = (fresh(program, shape.clone()), fresh(program, shape));
-                    if let Some(origin) = program.origins.get(&value).or(root.as_ref()).cloned() {
+                    let origin = match &product_origin {
+                        Some(prod_origin) => {
+                            Origin::merge_absorbed(prod_origin.clone(), program.origins.get(&value).cloned())
+                        }
+                        None => program.origins.get(&value).or(root.as_ref()).cloned(),
+                    };
+                    if let Some(origin) = origin {
                         program.origins.insert(made, origin);
                     }
                     after.push(node(Op::Reshape, vec![made], vec![value]));
@@ -320,7 +351,11 @@ impl Read {
                 // A result nothing reads, which the kernel writes and its definition has as zeros.
                 None => {
                     let made = fresh(program, shape.clone());
-                    if let Some(origin) = root.clone() {
+                    let origin = match &product_origin {
+                        Some(prod_origin) => prod_origin.clone(),
+                        None => root.clone(),
+                    };
+                    if let Some(origin) = origin {
                         program.origins.insert(made, origin);
                     }
                     let zero = fresh(program, Shape { element, dims: Vec::new() });
