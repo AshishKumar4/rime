@@ -1339,6 +1339,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%r_idesc", "%r_tmem_cur",
             ],
         ),
+        PtxRegDecl::bank(PtxType::B32, "%b_xl", 16),
         PtxRegDecl::named(
             PtxType::U32,
             &[
