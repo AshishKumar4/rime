@@ -33,6 +33,7 @@ use rime_facts::work::{
     WalkSchedule, Work,
 };
 use crate::errors::val_err;
+use crate::online_cal_py::PyNodeSiliconProfile;
 
 struct ArgReader<'a, 'py> {
     cls_name: &'static str,
@@ -1042,6 +1043,11 @@ impl PyWork {
             .map(|inner| PyChain { inner })
             .collect();
         PyTuple::new(py, items)
+    }
+
+    #[getter]
+    fn has_lean_work(&self) -> bool {
+        self.inner.has_lean_work()
     }
 
     fn __add__(&self, other: &PyWork) -> PyResult<Self> {
@@ -2613,6 +2619,139 @@ fn facts_quote(sku: &str, family: &str, launches: &Bound<'_, PyAny>, analytic: f
     rime_facts::quote::quote(sku, family, &launch_inputs(launches)?, analytic).map_err(val_err)
 }
 
+fn read_optional_field<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        Ok(dict.get_item(name)?.filter(|v| !v.is_none()))
+    } else {
+        match obj.getattr(name) {
+            Ok(val) if !val.is_none() => Ok(Some(val)),
+            Ok(_) => Ok(None),
+            Err(err) if err.is_instance_of::<pyo3::exceptions::PyAttributeError>(obj.py()) => {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Calibrated seconds for `launches` of `family` on `target` (`TargetHandle`, `TargetView`, or
+/// `device_kind` string), optionally adjusted onto a measured `NodeSiliconProfile`.
+#[pyfunction]
+#[pyo3(signature = (target, family, launches, physics_seconds, *, profile=None))]
+fn facts_calibrated_seconds(
+    target: &Bound<'_, PyAny>,
+    family: &str,
+    launches: &Bound<'_, PyAny>,
+    physics_seconds: f64,
+    profile: Option<PyRef<'_, PyNodeSiliconProfile>>,
+) -> PyResult<f64> {
+    let device_kind: String = if let Ok(s) = target.extract::<String>() {
+        s
+    } else {
+        extract_target(target)?.priced.spec().device_kind.clone()
+    };
+    let parsed = launch_inputs(launches)?;
+    rime_facts::quote::quote_calibrated(
+        &device_kind,
+        family,
+        &parsed,
+        physics_seconds,
+        profile.as_deref().map(|p| &p.inner),
+    )
+    .map_err(val_err)
+}
+
+/// Prices each emitted launch (dict or `EmittedLaunch`-like object) on `target` once in Rust,
+/// returning `{"total", "calibrated", "launch_inputs", "per_kernel", "by_kernel"}`.
+#[pyfunction]
+#[pyo3(signature = (launches, target, *, family=None, profile=None))]
+fn facts_quote_emitted<'py>(
+    py: Python<'py>,
+    launches: &Bound<'_, PyAny>,
+    target: &Bound<'_, PyAny>,
+    family: Option<&str>,
+    profile: Option<PyRef<'_, PyNodeSiliconProfile>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let handle = extract_target(target)?;
+    let mut emitted = Vec::new();
+    for item in launches.try_iter()? {
+        let item = item?;
+        let name: String = read_named_field(&item, "name")?;
+        let work: PyRef<'_, PyWork> = read_named_field(&item, "work")?;
+        let programs: i64 = read_named_field(&item, "programs")?;
+        let resident: i64 = read_named_field(&item, "resident")?;
+        let warps: f64 = read_named_field(&item, "warps")?;
+        let live_regs: f64 = if let Some(live_obj) = read_optional_field(&item, "live")? {
+            let live: Vec<i64> = live_obj.extract()?;
+            live.into_iter().max().map(|m| m as f64).unwrap_or(0.0)
+        } else if let Some(lr_obj) = read_optional_field(&item, "live_regs")? {
+            lr_obj.extract()?
+        } else {
+            0.0
+        };
+        let shared_bytes_cta: Option<u64> =
+            match read_optional_field(&item, "shared_bytes_cta")? {
+                Some(v) => Some(v.extract()?),
+                None => None,
+            };
+        emitted.push(rime_facts::quote::EmittedLaunchInput {
+            name,
+            work: work.inner.clone(),
+            programs: programs.max(1) as u64,
+            resident: resident.max(1) as u64,
+            warps,
+            live_regs,
+            shared_bytes_cta,
+        });
+    }
+
+    let quoted = rime_facts::quote::quote_emitted(
+        &emitted,
+        &handle.priced,
+        family,
+        profile.as_deref().map(|p| &p.inner),
+    )
+    .map_err(val_err)?;
+
+    let py_inputs = PyList::empty(py);
+    for (feat, shared_opt) in quoted.launch_inputs {
+        let d = PyDict::new(py);
+        d.set_item("work", PyWork { inner: feat.work })?;
+        d.set_item("programs", feat.programs)?;
+        d.set_item("resident", feat.resident)?;
+        d.set_item("warps", feat.warps)?;
+        d.set_item("live_regs", feat.live_regs)?;
+        if let Some(sb) = shared_opt {
+            d.set_item("shared_bytes_cta", sb)?;
+        }
+        py_inputs.append(d)?;
+    }
+
+    let py_per_kernel = PyList::empty(py);
+    for (name, secs) in quoted.per_kernel {
+        py_per_kernel.append((name, secs))?;
+    }
+
+    let py_by_kernel = PyDict::new(py);
+    for (name, secs) in quoted.by_kernel {
+        py_by_kernel.set_item(name, secs)?;
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("total", quoted.total)?;
+    match quoted.calibrated {
+        Some(v) => out.set_item("calibrated", v)?,
+        None => out.set_item("calibrated", py.None())?,
+    }
+    out.set_item("launch_inputs", py_inputs)?;
+    out.set_item("per_kernel", py_per_kernel)?;
+    out.set_item("by_kernel", py_by_kernel)?;
+    Ok(out)
+}
+
 /// What a planner ranks `launches` by among the other candidates of one decision (`rime_facts::quote::rank_key`).
 #[pyfunction]
 fn facts_rank_key(sku: &str, family: &str, launches: &Bound<'_, PyAny>, analytic: f64) -> PyResult<f64> {
@@ -4126,82 +4265,83 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySerial>()?;
     m.add_class::<PyTargetHandle>()?;
 
-    m.add_function(wrap_pyfunction!(facts_capability, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_architecture_for, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_family_for, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_catalog_targets, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_catalog_skus, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sku_of, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_resolve_generation, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_has_pinned_facts, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_held_out_report, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_extract_residual_features, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_quote, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_rank_key, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_reduction_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_special_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_extra_elementwise_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_form_prim_names, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_dtype_lossless_in, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_dtype_round_trips_in, m)?)?;
-    m.add_function(wrap_pyfunction!(reconcile_nvgpu_lean_facts, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_followed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_repeated, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_most, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_multiplied, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_issued, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_nvfp4_product, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_rates, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_core_rates, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_units, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_latency_bound, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_spanned, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_step_latency, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_path, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_chained, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_waited_whole, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_core_computed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_copy_exposed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_grouped, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_overlapped, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_walked, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_wave, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_spread_int, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_waved_spans, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_sharing, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_busiest_programs, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_streamed, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_launch_seconds, m)?)?;
-    for f in [
-        wrap_pyfunction!(facts_fused_pieces, m)?,
-        wrap_pyfunction!(facts_fused_spanned, m)?,
-        wrap_pyfunction!(facts_fused_unpriced, m)?,
-    ] {
-        m.add_function(f)?;
-    }
-    m.add_function(wrap_pyfunction!(facts_walk_pieces, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_walk_unpriced, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_walk_tiebreak, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_cheaper_values, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_mosaic_division, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_ieee_division, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_polynomial_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_kernel_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_xla_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_conversion_form, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_software_division, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_tpu_passes, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_tpu_algorithm_precision, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_mode_work_field, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_product_mode, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_operation_work, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_laid_reduction, m)?)?;
+    register_pyfunctions!(
+        m,
+        facts_capability,
+        facts_architecture_for,
+        facts_family_for,
+        facts_catalog_targets,
+        facts_catalog_skus,
+        facts_target_by_sku,
+        facts_sku_of,
+        facts_resolve_generation,
+        facts_has_pinned_facts,
+        facts_sku_bounds_summary,
+        facts_sku_roofline_bound,
+        facts_select_candidates,
+        facts_held_out_report,
+        facts_extract_residual_features,
+        facts_quote,
+        facts_calibrated_seconds,
+        facts_quote_emitted,
+        facts_rank_key,
+        facts_is_free_primitive,
+        facts_operation_prim_names,
+        facts_reduction_prim_names,
+        facts_special_prim_names,
+        facts_extra_elementwise_prim_names,
+        facts_form_prim_names,
+        facts_dtype_lossless_in,
+        facts_dtype_round_trips_in,
+        reconcile_nvgpu_lean_facts,
+        facts_followed,
+        facts_repeated,
+        facts_most,
+        facts_multiplied,
+        facts_issued,
+        facts_nvfp4_product,
+        facts_rates,
+        facts_core_rates,
+        facts_units,
+        facts_latency_bound,
+        facts_spanned,
+        facts_step_latency,
+        facts_path,
+        facts_chained,
+        facts_waited_whole,
+        facts_core_computed,
+        facts_copy_exposed,
+        facts_grouped,
+        facts_overlapped,
+        facts_walked,
+        facts_seconds,
+        facts_wave,
+        facts_spread_int,
+        facts_waved_spans,
+        facts_sharing,
+        facts_busiest_programs,
+        facts_streamed,
+        facts_launch_seconds,
+        facts_fused_pieces,
+        facts_fused_spanned,
+        facts_fused_unpriced,
+        facts_walk_pieces,
+        facts_walk_unpriced,
+        facts_walk_tiebreak,
+        facts_cheaper_values,
+        facts_mosaic_division,
+        facts_ieee_division,
+        facts_polynomial_form,
+        facts_kernel_form,
+        facts_xla_form,
+        facts_conversion_form,
+        facts_software_division,
+        facts_tpu_passes,
+        facts_tpu_algorithm_precision,
+        facts_mode_work_field,
+        facts_product_mode,
+        facts_operation_work,
+        facts_laid_reduction,
+    );
     Ok(())
 }

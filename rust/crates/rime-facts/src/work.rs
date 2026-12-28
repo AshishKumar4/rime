@@ -695,6 +695,22 @@ impl Work {
         self.scalars().issued()
     }
 
+    /// Whether `self` carries any positive hardware-resource demand extractable by
+    /// `extract_residual_features` (memory traffic, tensor FLOPs, MUFU exponentials, or positive
+    /// net issued instructions).
+    pub fn has_lean_work(&self) -> bool {
+        self.device_bytes > 0.0
+            || self.l2_bytes > 0.0
+            || self.shared_bytes > 0.0
+            || self.flops > 0.0
+            || self.tf32_flops > 0.0
+            || self.fp8_flops > 0.0
+            || self.nvfp4_flops > 0.0
+            || self.nvfp4_k96_flops > 0.0
+            || self.exponentials > 0.0
+            || self.scalars().issued() > 0.0
+    }
+
     pub fn with_scalar_field(&self, field: &str, value: f64) -> Result<Self, FactsError> {
         let mut out = self.clone();
         match field {

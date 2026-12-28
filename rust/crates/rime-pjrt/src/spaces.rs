@@ -8,11 +8,9 @@ use crate::Error;
 use crate::frames::name_of;
 use crate::program::{Node, Op, Program, Space, Value};
 
-/// The values of `program`, which is as `flat` has it, that are in the host's memory. Only what moves them reads one: its
-/// placement elsewhere, a reshape, transpose, broadcast or slice of it, an update of it or into it, or a loop that hands
-/// it on. Anything else
-/// would compute with the host's memory, over the bus, where the program says it is to be brought back first.
-pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
+/// Values of `program` residing in pinned host memory (`Space::PinnedHost`), propagated through
+/// pure movement and loop state without rejecting invalid compute users yet.
+pub(crate) fn pinned(program: &Program) -> HashSet<Value> {
     let main = program.main();
     let args = &program.bodies[main.body].args;
     let mut hosted: HashSet<_> = args.iter().zip(&main.params)
@@ -28,6 +26,15 @@ pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
             break;
         }
     }
+    hosted
+}
+
+/// The values of `program`, which is as `flat` has it, that are in the host's memory. Only what moves them reads one: its
+/// placement elsewhere, a reshape, transpose, broadcast or slice of it, an update of it or into it, or a loop that hands
+/// it on. Anything else
+/// would compute with the host's memory, over the bus, where the program says it is to be brought back first.
+pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
+    let hosted = pinned(program);
     for node in program.bodies.iter().flat_map(|body| &body.nodes) {
         let read = node.operands.iter().enumerate().find(|(nth, value)| hosted.contains(value) && !moves(&node.op, *nth));
         if let Some((nth, _)) = read {

@@ -46,7 +46,7 @@ impl FormsTable {
 }
 
 /// Optional explicit dot-algorithm arithmetic parameters supplied by JAX's `dot_arithmetic`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DotArithmeticSpec {
     pub tf32: bool,
     pub lhs_bits: u8,
