@@ -321,7 +321,8 @@ jobs:
         id: auditor
         run: |
           mkdir -p ~/.cache/dew/audited
-          echo "audits=rime-audited-$(python3 tools/rust_inputs.py auditor-digest)-${{ matrix.share }}-" >> "$GITHUB_OUTPUT"
+          auditor=$(python3 tools/rust_inputs.py auditor-digest)
+          echo "audits=rime-audited-$auditor-${{ matrix.share }}-" >> "$GITHUB_OUTPUT"
 
       - name: Restore its audits
         id: audits

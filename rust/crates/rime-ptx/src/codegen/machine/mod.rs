@@ -3455,7 +3455,7 @@ impl<'a> Machine<'a> {
                 let bytes = ty.bytes() * src.len() as u32;
                 let access = self.access(c, w, mask);
                 for lane in lanes(mask) {
-                    let range = self.shared_range((c, w, lane), addr)?;
+                    let range = self.shared_range((c, w, lane), addr, bytes)?;
                     self.scatter((c, w, lane), pc, range, bytes, access.by_lane(lane))?;
                 }
             }
@@ -3560,7 +3560,7 @@ impl<'a> Machine<'a> {
         addr: &Addr<u32>,
         add: Val,
     ) -> Step<()> {
-        let (at, last) = self.shared_range((c, w, lane), addr)?;
+        let (at, last) = self.shared_range((c, w, lane), addr, 4)?;
         self.check_aligned(at, 4)?;
         let by = self.agent(c, w, lane, Proxy::Generic);
         let access = self.access(c, w, 1 << lane).by_many();
@@ -3621,15 +3621,18 @@ impl<'a> Machine<'a> {
         if val.by == NOTHING { Err("stores a value nothing wrote".into()) } else { Ok(()) }
     }
 
-    /// The first and last byte offset `addr` may name: the same one unless tensor data picks it.
-    fn shared_range(&self, at: (usize, usize, usize), addr: &Addr<u32>) -> Step<(u32, u32)> {
+    /// The first and last byte offset `addr` may name `bytes` at: the same one unless tensor data picks it. All from the
+    /// first to the end of the last is this CTA's shared memory.
+    fn shared_range(&self, at: (usize, usize, usize), addr: &Addr<u32>, bytes: u32) -> Step<(u32, u32)> {
         let base = self.operand(at, &addr.base);
         let (low, high) = base.bounds();
-        if !base.is_known() && high == u64::from(u32::MAX) {
+        let [first, last] = [low, high].map(|bound| bound as i64 + addr.offset);
+        // Addresses that `addr.offset` moves past either end of 32 bits, but not all of them, are no range.
+        if !base.is_known() && (high == u64::from(u32::MAX) || first >> 32 != last >> 32) {
             return self.shared_addr(at, addr).map(|at| (at, at));
         }
-        let moved = |bound: u64| (bound as u32).wrapping_add(addr.offset as u32);
-        Ok((moved(low), moved(high)))
+        self.shared_span(last as u32, bytes)?;
+        Ok((first as u32, last as u32))
     }
 
     /// The byte offset in this CTA's shared memory that `addr` names.
@@ -4192,7 +4195,7 @@ impl<'a> Machine<'a> {
             staged = staged || (self.tally.is_some() && self.stages_loaded(pc, &vals));
             let (at, last) = match &places {
                 Some(places) => (places.at[lane], places.at[lane]),
-                None => self.shared_range(place, addr)?,
+                None => self.shared_range(place, addr, total)?,
             };
             if at != last {
                 self.scatter(place, pc, (at, last), total, access.by_lane(lane))?;
@@ -6754,7 +6757,7 @@ impl<'a> Machine<'a> {
             return Ok(());
         }
         if base.is_some_and(|val| !val.is_known()) {
-            let (at, last) = self.shared_range((c, w, mask.trailing_zeros() as usize), addr)?;
+            let (at, last) = self.shared_range((c, w, mask.trailing_zeros() as usize), addr, total)?;
             // Data that picks one place picks none: what is there and whether it is aligned are known.
             if at != last && self.read_somewhere((c, w), mask, (at, last - at + total), access)? {
                 for &reg in dst {
@@ -6769,7 +6772,7 @@ impl<'a> Machine<'a> {
             if anywhere(base) {
                 self.read_anywhere((c, w), 1 << lane, access)?;
             } else {
-                let (at, last) = self.shared_range(place, addr)?;
+                let (at, last) = self.shared_range(place, addr, total)?;
                 if at == last {
                     self.check_aligned(at, total)?;
                 }
