@@ -76,8 +76,15 @@ pub struct GatedReadHooks<'a> {
     pub cotangent: Option<(&'a Program, &'a [CollapsedHookOut])>,
 }
 
+impl GatedReadHooks<'_> {
+    pub(crate) const fn has_any(&self) -> bool {
+        self.streams_prologue.is_some() || self.cotangent.is_some()
+    }
+}
+
 /// Vector width (`16 / element_bytes` for contiguous, hookless, uniform-dtype BF16/F16/F32; `1` otherwise)
-/// shared between [`emit_gated_read_ptx_with_facts`] and cost-model candidate warp generation.
+/// shared between [`emit_gated_read_ptx_with_facts`], [`gated_read_launch_plan`], and cost-model
+/// candidate warp generation.
 pub(crate) const fn gated_read_vec_elems(spec: GatedReadSpec, has_hooks: bool) -> u32 {
     if spec.run_cols == 0
         && !has_hooks
@@ -94,9 +101,11 @@ pub(crate) const fn gated_read_vec_elems(spec: GatedReadSpec, has_hooks: bool) -
     }
 }
 
-pub(crate) fn validate_gated_read_spec(
+/// Validates static `GatedReadSpec` parameters and derives the launch plan for `has_hooks`
+/// without requiring full hook ASTs, shared between kernel planning and `cost.rs`.
+pub(crate) fn gated_read_launch_plan(
     spec: GatedReadSpec,
-    hooks: GatedReadHooks<'_>,
+    has_hooks: bool,
     facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
@@ -108,6 +117,36 @@ pub(crate) fn validate_gated_read_spec(
     if spec.has_other && !spec.backward {
         return Err(RowSpecError::InvalidChainConfig);
     }
+    let plan = derive_row_launch_plan(
+        spec.io_dtype,
+        spec.row_width_hint,
+        0,
+        false,
+        spec.threads_per_block,
+        facts,
+    )?;
+    let warps = if spec.threads_per_block == 0 && spec.row_width_hint > 0 {
+        let vlen = gated_read_vec_elems(spec, has_hooks);
+        let width = if spec.row_width_hint.is_multiple_of(vlen) { vlen } else { 1 };
+        plan.warps_per_block.min(spec.row_width_hint.div_ceil(width * 32).max(1))
+    } else {
+        plan.warps_per_block
+    };
+    Ok(RowLaunchPlan {
+        threads_per_block: warps * 32,
+        warps_per_block: warps,
+        reduce_scratch_bytes: 0,
+        stage_smem_bytes: 0,
+        total_smem_bytes: 0,
+        ..plan
+    })
+}
+
+pub(crate) fn validate_gated_read_spec(
+    spec: GatedReadSpec,
+    hooks: GatedReadHooks<'_>,
+    facts: NvidiaTargetFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
     if let Some(prog) = hooks.streams_prologue {
         validate_row_program(prog, 1, facts)?;
         if prog.outputs().len() != 1
@@ -127,19 +166,7 @@ pub(crate) fn validate_gated_read_spec(
             return Err(RowSpecError::InvalidChainConfig);
         }
     }
-    let plan = derive_row_launch_plan(
-        spec.io_dtype,
-        spec.row_width_hint,
-        0,
-        false,
-        spec.threads_per_block,
-        facts,
-    )?;
-    Ok(RowLaunchPlan {
-        stage_smem_bytes: 0,
-        total_smem_bytes: 0,
-        ..plan
-    })
+    gated_read_launch_plan(spec, hooks.has_any(), facts)
 }
 
 fn plan_gated_read_inner(
@@ -459,8 +486,7 @@ pub fn emit_gated_read_ptx_with_facts(
     let contiguous = run_cols == 0;
     // 128-bit vectorized `v4.b32` fast path for contiguous, hookless, uniform-dtype BF16/F16/F32
     // forward & backward: cuts global load/store instructions 8x (BF16/F16) or 4x (F32).
-    let has_hooks = hooks.streams_prologue.is_some() || hooks.cotangent.is_some();
-    let vec_elems: u32 = gated_read_vec_elems(spec, has_hooks);
+    let vec_elems: u32 = gated_read_vec_elems(spec, hooks.has_any());
     let can_vec16 = vec_elems > 1;
     if can_vec16 {
         // Runtime alignment check: `cols % vec_elems == 0` AND all row bases 16-byte aligned.

@@ -41,7 +41,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
-    GatedReadHooks, GatedReadSpec, gated_read_vec_elems, validate_gated_read_spec,
+    GatedReadSpec, gated_read_launch_plan, gated_read_vec_elems,
 };
 use crate::codegen::rows::norm::{
     RowNormPriceOpts, derive_row_norm_bwd_plan, derive_row_norm_fwd_plan, row_norm_fwd_warp_per_row,
@@ -3652,8 +3652,8 @@ fn row_launch_work(
                 mixed_sources_est_regs(opts),
             ))
         }
-        RowPriceSpec::GatedRead(spec, _) => {
-            let plan = validate_gated_read_spec(spec, GatedReadHooks::default(), *facts)?;
+        RowPriceSpec::GatedRead(spec, has_hooks) => {
+            let plan = gated_read_launch_plan(spec, has_hooks, *facts)?;
             let w = f64::from(spec.ways);
             let io_e = f64::from(spec.io_dtype.element_bytes());
             let up_e = f64::from(spec.up_dtype.element_bytes());
@@ -3966,16 +3966,36 @@ fn row_launch_work(
 
 /// Predicted seconds of launching `spec` on `(rows, cols)` on `facts`' device, through Rime's calibrated
 /// `"rows"` quote (`rime_facts::quote::quote`), bounded below by the `nvgpu-lean` physics floor.
+/// Unpinned (`threads_per_block == 0`) specs resolve through [`cheapest_row_spec`] first so callers
+/// always quote the emitted thread geometry.
 pub fn row_plan_seconds(
     spec: RowPriceSpec,
     rows: u32,
     cols: u32,
     facts: &NvidiaTargetFacts,
 ) -> Result<f64, RowSpecError> {
-    let (work, programs, threads, shared, live_regs) = row_launch_work(spec, rows, cols, facts)?;
+    let resolved = if spec.requested_threads() > 0 {
+        spec
+    } else {
+        cheapest_row_spec(spec, rows, cols, facts)?
+    };
+    let (work, programs, threads, shared, live_regs) = row_launch_work(resolved, rows, cols, facts)?;
     let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
     score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, quote)
         .map_err(RowSpecError::Legalize)
+}
+
+/// Resolves any unpinned (`threads_per_block == 0`) row spec to its emitted thread count via
+/// [`cheapest_row_spec`] and returns `(resolved_spec, seconds)`.
+pub fn resolve_row_plan_seconds(
+    spec: RowPriceSpec,
+    rows: u32,
+    cols: u32,
+    facts: &NvidiaTargetFacts,
+) -> Result<(RowPriceSpec, f64), RowSpecError> {
+    let chosen = cheapest_row_spec(spec, rows, cols, facts)?;
+    let seconds = row_plan_seconds(chosen, rows, cols, facts)?;
+    Ok((chosen, seconds))
 }
 
 /// Within-group candidate rank key for `spec` on `(rows, cols)` on `facts`' device, through
@@ -5609,6 +5629,22 @@ mod tests {
         };
         assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, false), 64, 256, &sm103), vec![1]);
         assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, false), 64, 255, &sm103).contains(&8));
+        let (gr_bare_chosen, gr_bare_s) =
+            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, false), 512, 256, &sm103).unwrap();
+        assert_eq!(gr_bare_chosen.requested_threads(), 32);
+        assert_eq!(
+            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, false), 512, 256, &sm103).unwrap(),
+            gr_bare_s,
+            "unpinned row_plan_seconds must match emitted 1-warp GatedRead geometry"
+        );
+        let (gr_hook_chosen, gr_hook_s) =
+            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, true), 512, 256, &sm103).unwrap();
+        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, true), 512, 256, &sm103).contains(&8));
+        assert_eq!(
+            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, true), 512, 256, &sm103).unwrap(),
+            gr_hook_s,
+            "unpinned hooked GatedRead quote must match its resolved geometry ({gr_hook_chosen:?})"
+        );
     }
 
     #[test]
