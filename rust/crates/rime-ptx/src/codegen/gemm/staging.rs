@@ -1385,6 +1385,59 @@ pub(crate) enum Fragment {
 /// `mma.sync` fragments lay them; each element's lanes read where its copy lies (its element widened, or its codes of
 /// its words), the program run at its row (as `row_src` resolves it) and depth, zero past K or where the operand has no
 /// such row. K and the step's first depth are in `k` and `k0`.
+/// Whether `emit_read_fragment` takes its fixed-word, column-held register path at depth step
+/// `k_step` for an operand stored as `stored` inside a `tile_k`-deep stage.
+pub(crate) fn fragment_read_step_fixed(
+    stored: Stored,
+    placed: MmaDType,
+    tile_k: u32,
+    k_step: u32,
+) -> bool {
+    let per_reg = 4 / element_bytes(placed);
+    let half = 4 * per_reg;
+    match stored {
+        Stored::Packed(packing) => {
+            let fits = |offset: u32| {
+                packing
+                    .planes()
+                    .all(|plane| plane.words == 1 && offset % plane.block() + 4 * per_reg <= plane.block())
+            };
+            tile_k.is_multiple_of(packing.group)
+                && packing.group.is_multiple_of(per_reg)
+                && fits(k_step)
+                && fits(k_step + half)
+        }
+        Stored::Elements(_) => false,
+    }
+}
+
+/// Whether every `mma.sync` K-subtile of a `tile_k`-deep stage takes the fixed-word path in
+/// [`emit_read_fragment`].
+pub(crate) fn fragment_read_is_fixed(stored: Stored, placed: MmaDType, tile_k: u32) -> bool {
+    let mk = placed.mma_sync_k();
+    tile_k >= mk
+        && (0..tile_k / mk).all(|ks| fragment_read_step_fixed(stored, placed, tile_k, ks * mk))
+}
+
+/// Returns `Some(raised)` when [`emit_read_fragment`] lowers `program` through its fused
+/// `emit_scaled_e2m1_codes` pair path (`placed == Bf16`, fixed-word packed E2M1 stream).
+pub(crate) fn fragment_read_uses_scaled_e2m1(
+    stored: Stored,
+    placed: MmaDType,
+    tile_k: u32,
+    program: &Program,
+    held: &[bool],
+) -> Option<bool> {
+    match stored {
+        Stored::Packed(packing)
+            if placed == MmaDType::Bf16 && fragment_read_is_fixed(stored, placed, tile_k) =>
+        {
+            scaled_e2m1(program, packing, held, false).map(|s| s.raised)
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_read_fragment(
     body: &mut Vec<String>,
@@ -1410,18 +1463,7 @@ pub(crate) fn emit_read_fragment(
     // fixes, read once, and at the thread's bit past the quad's first (`%r_fr_tsh*`); a register lies wholly within
     // K or past it, K a whole number of groups (`Hooks::admitted`). There a program making each element an E2M1
     // code times a value the register holds makes the register's pair in one instruction (`emit_scaled_e2m1`).
-    let fixed = match read.stored {
-        Stored::Packed(packing) => {
-            let fits = |offset: u32| {
-                packing.planes().all(|plane| plane.words == 1 && offset % plane.block() + 4 * per_reg <= plane.block())
-            };
-            tile.depths.is_multiple_of(packing.group)
-                && packing.group.is_multiple_of(per_reg)
-                && fits(k_step)
-                && fits(k_step + half)
-        }
-        Stored::Elements(_) => false,
-    };
+    let fixed = fragment_read_step_fixed(read.stored, placed, tile.depths, k_step);
     let held = read.hooked.held(Run { along: Coordinate::Col, length: per_reg as u16 });
     let scaled = match read.stored {
         Stored::Packed(packing) if fixed && placed == MmaDType::Bf16 => {

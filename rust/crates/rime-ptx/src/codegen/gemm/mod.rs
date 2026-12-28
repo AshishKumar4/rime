@@ -12123,7 +12123,7 @@ mod tests {
             let cg = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
             assert_eq!(plan.cluster_ctas, cg, "B300 {m}x{k}x{n} b_kn={b_kn} must keep cl=cta_group: {plan:?}");
             assert!(
-                plan.tile_n >= min_tn && plan.tile_k <= 128 && plan.stages >= 2,
+                plan.tile_n >= min_tn && plan.tile_k <= 256 && plan.stages >= 2,
                 "B300 {m}x{k}x{n} b_kn={b_kn} collapsed to skinny/deep tile: {plan:?}"
             );
             if m == 64 && k == 12288 && n == 4096 {

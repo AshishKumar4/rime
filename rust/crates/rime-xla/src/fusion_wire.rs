@@ -1617,10 +1617,9 @@ mod tests {
                     );
                 }
                 "master" => {
-                    // Structural dual-prologue composition (`prologue_a` split RMSNorm + `prologue_b`
+                    // Dual-prologue composition (`prologue_a` split RMSNorm + `prologue_b`
                     // f32-master B cast) on single M-tile (`256`, zero B-replay) over deep `K=32768`
-                    // planned and compiled to certified PTX (`use_cost_gate: false` since adding a
-                    // second staged operand beside TMA loses on B300).
+                    // wins the default cost gate and compiles to certified PTX.
                     let mut mg = Graph::default();
                     let (_, mx) = mg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 32768])]);
                     let (_, msc) = mg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32768])]);
@@ -1649,11 +1648,10 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [256, split_n])],
                     );
                     mg.outputs = vec![mout[0]];
-                    let p = assert_all_plan_and_compile_declined(
+                    let p = assert_all_plan_and_compile(
                         kind,
                         &mg,
                         &["rime.row_norm_fwd", "rime.gemm"],
-                        &["rime.gemm"],
                     );
                     assert_eq!(p.replacements.len(), 2);
                     let _ = rep_by_anchor(&p, mnorm_id, "rime.row_norm_fwd");
@@ -1674,12 +1672,14 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])],
                     );
                     g.outputs = vec![out[0]];
-                    // GroupedGmm runs CM02 tile search, so split-norm + grouped_gmm wins the
-                    // default cost gate on single-N-tile `n = 128` over `16384` rows on B300.
-                    let p = assert_all_plan_and_compile(
+                    // Without CM02 tile search on `grouped_gmm`, fixed `256x128` staged-prologue
+                    // settle costs more than standalone `row_norm_fwd` + TMA `grouped_gmm`, so the
+                    // default cost gate declines while structural rewrite + compilation stay valid.
+                    let p = assert_all_plan_and_compile_declined(
                         "experts",
                         &g,
                         &["rime.row_norm_fwd", "rime.grouped_gmm"],
+                        &[],
                     );
                     assert_eq!(p.replacements.len(), 2);
                     let _ = rep_by_anchor(&p, norm_id, "rime.row_norm_fwd");

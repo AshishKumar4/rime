@@ -4071,22 +4071,9 @@ pub fn plan_grouped_gmm_called(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
-    let (plan, b_kn_swz) = if is_weight_only {
-        let (plan, b_kn_swz) =
-            derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
-        admit_gmm(&plan, b_kn_swz)?;
-        (plan, b_kn_swz)
-    } else {
-        let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
-            req,
-            &facts,
-            (spec.b_kn, spec.b_parts),
-            hooks.reads(),
-            crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-            admit_gmm,
-        )?;
-        (plan, b_kn_swz)
-    };
+    let (plan, b_kn_swz) =
+        derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
+    admit_gmm(&plan, b_kn_swz)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
