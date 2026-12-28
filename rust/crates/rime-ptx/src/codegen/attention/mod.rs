@@ -458,56 +458,39 @@ impl AttentionCodegenSpec {
             && self.surface.spans.is_none()
     }
 
-    /// Whether Blackwell `tcgen05` forward splits `128x64 D=256` (`stages == 2`) into a `3xK + 2xV` ring with
-    /// `lookahead = 2` (`<= 3 KiB` header + `64 KiB Q` + `96 KiB K` + `64 KiB V` = `227 KiB`, `384 <= 512` TMEM cols),
-    /// eliminating the softmax tensor-core bubble and overlapping `K` TMA behind `PV`.
-    pub(super) fn split_kv_d256_fwd(&self, family: NvidiaIsaFamily, cta_div: u32) -> bool {
-        family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-            && self.direction == AttentionDirection::Forward
-            && cta_div == 1
-            && !self.persistent_decode()
-            && !self.gathers_keys()
-            && self.surface.rounds.is_none()
-            && !self.values_share_keys()
-            && self.surface.codes().is_none()
-            && self.surface.query_prologue.is_none()
-            && self.block_q == 128
-            && self.block_kv == 64
-            && self.head_cols() == 256
-            && self.value_part() == 256
-            && self.dtype.element_bits() == 16
-            && self.stages == 2
-            && self.most_tiles() > 1
-    }
-
-    /// Whether Blackwell `tcgen05` `skip_bits` forward publishes surviving 128×2 bitmasks and 64 `key_ids`
-    /// (`+ (min, max)` uniform-doc pair) into `v_empty`-bound SMEM metadata and evaluates a unified 64-bit
-    /// visibility mask `(%r_vm0, %r_vm1)` in softmax (eliminating duplicate global bitmask reloads and
-    /// 8,192 global `key_ids` loads/tile).
-    pub(super) fn fwd_sparse_meta(&self, family: NvidiaIsaFamily, cta_div: u32) -> bool {
-        let eligible = family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-            && self.direction == AttentionDirection::Forward
-            && self.surface.spans.is_some_and(|s| s.bits && s.runs == 1)
-            && !self.surface.fill
-            && self.surface.rounds.is_none()
-            && cta_div == 1
-            && self.surface.codes().is_none()
-            && !self.gathers_keys()
-            && self.block_kv == 64
-            && !self.persistent_decode()
-            && self.block_q == 128
-            && self.packed_heads == 1
-            && !self.varying_key_ids()
-            && self.surface.bias.is_none()
-            && !self.surface.key_scales
-            && !self.surface.query_scales
-            && !self.surface.output_only
-            && self.surface.dropout.is_none();
-        if !eligible {
-            return false;
+    /// Builds the single-source Blackwell forward layout input shared by `to_isa_request_with_facts`,
+    /// `build_blackwell_tcgen05_attn_kernel`, and `cost.rs` ranking.
+    pub(super) fn blackwell_fwd_input(
+        &self,
+        family: NvidiaIsaFamily,
+        cta_div: u32,
+        threads_per_block: u32,
+        max_smem_bytes: u32,
+    ) -> BlackwellFwdLayoutInput {
+        BlackwellFwdLayoutInput {
+            family,
+            dtype: self.dtype,
+            block_q: self.block_q,
+            block_kv: self.block_kv,
+            head_cols: self.head_cols(),
+            value_cols: self.value_cols(),
+            stages: self.stages,
+            cta_div,
+            threads_per_block,
+            packed_heads: self.packed_heads.max(1),
+            most_tiles: self.most_tiles(),
+            shares: self.values_share_keys(),
+            gathers: self.gathers_keys(),
+            persistent: self.persistent_decode(),
+            has_prologue: self.surface.query_prologue.is_some(),
+            has_rounds: self.surface.rounds.is_some(),
+            has_codes: self.surface.codes().is_some(),
+            has_fill: self.surface.fill,
+            has_key_bits: self.surface.spans.is_some_and(|s| s.bits),
+            has_key_ids: self.surface.spans.is_some_and(|s| s.ids),
+            sparse_meta_surface: supports_fwd_sparse_meta_surface(&self.surface) && !self.varying_key_ids(),
+            max_smem_bytes,
         }
-        let max_smem = NvidiaTargetFacts::for_sm(self.target_sm).map_or(0, |f| f.max_smem_bytes);
-        BlackwellFwdSmem::try_of(self, family, cta_div, 192, true).is_some_and(|s| s.total_smem <= max_smem)
     }
 
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
@@ -697,6 +680,14 @@ impl AttentionCodegenSpec {
     }
 
     pub fn to_isa_request(&self) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
+        let facts = NvidiaTargetFacts::for_sm(self.target_sm)?;
+        self.to_isa_request_with_facts(facts)
+    }
+
+    pub fn to_isa_request_with_facts(
+        &self,
+        facts: NvidiaTargetFacts,
+    ) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
         let (family, cta_div) = self.tile_family()?;
         let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let is_bwd = self.backward();
@@ -727,16 +718,14 @@ impl AttentionCodegenSpec {
         if self.persistent_decode() {
             // 4 softmax warps (WG0) + 4 dedicated producer/MMA warps (WG1: Q, K, V, MMA) with zero warp divergence.
             res.threads_per_block = 256;
-            res.smem_bytes = BlackwellFwdSmem::try_of(self, family, cta_div, res.threads_per_block, false)
+            let input = self.blackwell_fwd_input(family, cta_div, res.threads_per_block, facts.max_smem_bytes);
+            res.smem_bytes = blackwell_fwd_choice(input)
                 .ok_or(IsaLegalityError::ArithmeticOverflow)?
-                .total_smem;
+                .smem_bytes;
         } else if !is_bwd && is_blackwell_dc {
-            let split = self.split_kv_d256_fwd(family, cta_div);
-            let meta = self.fwd_sparse_meta(family, cta_div);
-            if split || meta {
-                res.smem_bytes = BlackwellFwdSmem::try_of(self, family, cta_div, res.threads_per_block, meta)
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?
-                    .total_smem;
+            let input = self.blackwell_fwd_input(family, cta_div, res.threads_per_block, facts.max_smem_bytes);
+            if let Some(choice) = blackwell_fwd_choice(input) {
+                res.smem_bytes = choice.smem_bytes;
             }
         } else if is_bwd && !self.uses_cta_group_2 {
             let base_hdr = align_up(self.stages.saturating_mul(16).saturating_add(288), 1024);
@@ -1208,7 +1197,7 @@ pub fn plan_attention_with_facts(
         });
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
-        normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
+        normalized_spec.to_isa_request_with_facts(facts).map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
     if !bwd::supports_gqa_splits_geometry(&normalized_spec, plan.family, threads_per_block) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
@@ -3951,47 +3940,158 @@ struct BlackwellFwdSmem {
     total_smem: u32,
 }
 
-impl BlackwellFwdSmem {
-    fn of(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily, cta_group: u32, threads_per_block: u32) -> Self {
-        Self::try_of(spec, family, cta_group, threads_per_block, spec.fwd_sparse_meta(family, cta_group))
-            .expect("legalized Blackwell forward SMEM fits u32")
-    }
+/// Surface-level eligibility for Blackwell `tcgen05` `fwd_sparse_meta` (`128×64` forward with
+/// `spans.bits && runs == 1`, no fill/rounds/codes/bias/scales/output_only/dropout/persistent decode).
+pub fn supports_fwd_sparse_meta_surface(surface: &AttentionSurface) -> bool {
+    surface.spans.is_some_and(|s| s.bits && s.runs == 1)
+        && !surface.fill
+        && surface.rounds.is_none()
+        && surface.codes().is_none()
+        && surface.persistent_batch_ctas == 0
+        && surface.bias.is_none()
+        && !surface.key_scales
+        && !surface.query_scales
+        && !surface.output_only
+        && surface.dropout.is_none()
+}
 
-    fn try_of(
+/// Geometry and surface flags governing Blackwell forward SMEM layout (`split_kv_d256`, `fwd_sparse_meta`,
+/// and persistent decode ring), shared across `to_isa_request_with_facts`, codegen, and `cost.rs`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlackwellFwdLayoutInput {
+    pub family: NvidiaIsaFamily,
+    pub dtype: MmaDType,
+    pub block_q: u32,
+    pub block_kv: u32,
+    pub head_cols: u32,
+    pub value_cols: u32,
+    pub stages: u32,
+    pub cta_div: u32,
+    pub threads_per_block: u32,
+    pub packed_heads: u32,
+    pub most_tiles: u32,
+    pub shares: bool,
+    pub gathers: bool,
+    pub persistent: bool,
+    pub has_prologue: bool,
+    pub has_rounds: bool,
+    pub has_codes: bool,
+    pub has_fill: bool,
+    pub has_key_bits: bool,
+    pub has_key_ids: bool,
+    pub sparse_meta_surface: bool,
+    pub max_smem_bytes: u32,
+}
+
+/// Selected Blackwell forward ring variant and its exact emitted SMEM bytes (single source of truth).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlackwellFwdChoice {
+    pub smem_bytes: u32,
+    pub split_kv_d256: bool,
+    pub fwd_sparse_meta: bool,
+}
+
+/// Whether `input` splits `128x64 D=256` (`stages == 2`) into a `3xK + 2xV` ring with `lookahead = 2`.
+fn split_kv_d256_for_input(input: BlackwellFwdLayoutInput) -> bool {
+    input.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+        && input.cta_div == 1
+        && !input.persistent
+        && !input.gathers
+        && !input.has_rounds
+        && !input.shares
+        && !input.has_codes
+        && !input.has_prologue
+        && input.block_q == 128
+        && input.block_kv == 64
+        && input.head_cols == 256
+        && value_part(false, input.value_cols) == 256
+        && input.dtype.element_bits() == 16
+        && input.stages == 2
+        && input.most_tiles > 1
+}
+
+/// Derives the selected Blackwell forward SMEM variant and exact emitted SMEM bytes from `input` and
+/// `input.max_smem_bytes` (returns `None` when the standard unified ring in `plan.rs` applies).
+pub(crate) fn blackwell_fwd_choice(input: BlackwellFwdLayoutInput) -> Option<BlackwellFwdChoice> {
+    if input.family != NvidiaIsaFamily::BlackwellTcgen05Tmem {
+        return None;
+    }
+    let split_kv_d256 = split_kv_d256_for_input(input);
+    let meta_eligible = input.cta_div == 1
+        && !input.persistent
+        && !input.gathers
+        && input.block_q == 128
+        && input.block_kv == 64
+        && input.packed_heads == 1
+        && input.sparse_meta_surface;
+    if meta_eligible
+        && let Some(sm) = BlackwellFwdSmem::try_of_input(input, split_kv_d256, true)
+        && sm.total_smem <= input.max_smem_bytes
+    {
+        return Some(BlackwellFwdChoice {
+            smem_bytes: sm.total_smem,
+            split_kv_d256,
+            fwd_sparse_meta: true,
+        });
+    }
+    if input.persistent || split_kv_d256 {
+        let sm = BlackwellFwdSmem::try_of_input(input, split_kv_d256, false)?;
+        return Some(BlackwellFwdChoice {
+            smem_bytes: sm.total_smem,
+            split_kv_d256,
+            fwd_sparse_meta: false,
+        });
+    }
+    None
+}
+
+impl BlackwellFwdSmem {
+    fn of(
         spec: &AttentionCodegenSpec,
         family: NvidiaIsaFamily,
         cta_group: u32,
         threads_per_block: u32,
+        max_smem_bytes: u32,
+    ) -> Self {
+        let input = spec.blackwell_fwd_input(family, cta_group, threads_per_block, max_smem_bytes);
+        let choice = blackwell_fwd_choice(input);
+        let split_kv_d256 = choice.is_some_and(|c| c.split_kv_d256);
+        let fwd_sparse_meta = choice.is_some_and(|c| c.fwd_sparse_meta);
+        Self::try_of_input(input, split_kv_d256, fwd_sparse_meta)
+            .expect("legalized Blackwell forward SMEM fits u32")
+    }
+
+    fn try_of_input(
+        input: BlackwellFwdLayoutInput,
+        split_kv_d256: bool,
         fwd_sparse_meta: bool,
     ) -> Option<Self> {
+        let cta_group = input.cta_div;
         let pair = cta_group == 2;
-        let local_q = spec.block_q / cta_group;
-        let local_kv = spec.block_kv / cta_group;
-        let n_pv = spec.pv_cols(cta_group);
-        let shares = spec.values_share_keys();
+        let local_q = input.block_q / cta_group;
+        let local_kv = input.block_kv / cta_group;
+        let n_pv = plan::pair_value_cols(input.dtype, value_part(false, input.value_cols), pair)?;
+        let shares = input.shares;
         let local_dv = n_pv / cta_group;
         let consumers = blackwell_prefill_consumers(local_q);
-        let tc_k = spec.dtype.tcgen05_k();
-        let pv_k = align_up(spec.block_kv, tc_k);
-        let gathers = spec.gathers_keys();
-        let rounds = spec.surface.rounds.is_some();
-        let persistent = spec.persistent_decode();
-        let split_kv_d256 = spec.split_kv_d256_fwd(family, cta_group);
+        let tc_k = input.dtype.tcgen05_k();
+        let pv_k = align_up(input.block_kv, tc_k);
+        let persistent = input.persistent;
         let split_kv_ring = persistent || split_kv_d256;
         let lookahead = if split_kv_d256 {
             2
         } else {
-            blackwell_prefill_lookahead(consumers, spec.block_kv, n_pv, spec.stages, 512)
+            blackwell_prefill_lookahead(consumers, input.block_kv, n_pv, input.stages, 512)
         };
         let slots = consumers.checked_mul(lookahead)?;
         let q_stages = if persistent { 2u32 } else { 1u32 };
-        let k_stages = if split_kv_d256 { 3u32 } else { spec.stages };
-        let v_stages = if persistent { spec.stages.checked_sub(1)? } else if split_kv_d256 { 2u32 } else { spec.stages };
-        let raw_q_bytes = spec.dtype.checked_tile_bytes(local_q.checked_mul(spec.head_cols())?)?;
+        let k_stages = if split_kv_d256 { 3u32 } else { input.stages };
+        let v_stages = if persistent { input.stages.checked_sub(1)? } else if split_kv_d256 { 2u32 } else { input.stages };
+        let raw_q_bytes = input.dtype.checked_tile_bytes(local_q.checked_mul(input.head_cols)?)?;
         let q_bytes = align_up(raw_q_bytes, 1024);
-        let k_tile_bytes = spec.dtype.checked_tile_bytes(local_kv.checked_mul(spec.head_cols())?)?;
-        let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv.checked_mul(local_dv)?)? };
-        let v_stage_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(pv_k.checked_mul(local_dv)?)? };
+        let k_tile_bytes = input.dtype.checked_tile_bytes(local_kv.checked_mul(input.head_cols)?)?;
+        let v_tile_bytes = if shares { 0 } else { input.dtype.checked_tile_bytes(input.block_kv.checked_mul(local_dv)?)? };
+        let v_stage_bytes = if shares { 0 } else { input.dtype.checked_tile_bytes(pv_k.checked_mul(local_dv)?)? };
         let kv_stage_stride = align_up(k_tile_bytes.checked_add(v_stage_bytes)?, 1024);
         let k_stride = align_up(k_tile_bytes, 1024);
         let v_stride = align_up(v_stage_bytes, 1024);
@@ -4009,24 +4109,24 @@ impl BlackwellFwdSmem {
         let s_full_off = meta_full_off.checked_add(if fwd_sparse_meta { 8u32.checked_mul(v_stages)? } else { 0 })?;
         let p_full_off = s_full_off.checked_add(8u32.checked_mul(slots)?)?;
         let o_full_off = p_full_off.checked_add(8u32.checked_mul(slots)?)?;
-        let prologue = spec.surface.query_prologue.is_some();
         let q_ready_off = o_full_off.checked_add(8u32.checked_mul(consumers)?)?;
         let q_landed_off = q_ready_off.checked_add(8)?;
         let o_empty_off = q_ready_off;
-        let tmem_slot_off = q_ready_off.checked_add(if prologue { 8 * cta_group } else if persistent { 8 } else { 0 })?;
+        let tmem_slot_off =
+            q_ready_off.checked_add(if input.has_prologue { 8 * cta_group } else if persistent { 8 } else { 0 })?;
         let slots_off = align_up(tmem_slot_off.checked_add(4)?, 8);
-        let slots_end = slots_off.checked_add(8 * threads_per_block / 32)?;
-        let skip_bits = spec.surface.spans.is_some_and(|s| s.bits)
-            && !spec.surface.fill
-            && !rounds
+        let slots_end = slots_off.checked_add(8 * input.threads_per_block / 32)?;
+        let skip_bits = input.has_key_bits
+            && !input.has_fill
+            && !input.has_rounds
             && !pair
-            && spec.surface.codes().is_none()
-            && !gathers
-            && spec.block_kv.is_multiple_of(32);
+            && !input.has_codes
+            && !input.gathers
+            && input.block_kv.is_multiple_of(32);
         let stage_kv_off = align_up(slots_end, 4);
         let s_kv_off = stage_kv_off.checked_add(if skip_bits { 4u32.checked_mul(k_stages)? } else { 0 })?;
         let after_kv = s_kv_off.checked_add(if skip_bits { 4u32.checked_mul(slots)? } else { 0 })?;
-        let has_ids = fwd_sparse_meta && spec.surface.spans.is_some_and(|s| s.ids);
+        let has_ids = fwd_sparse_meta && input.has_key_ids;
         let v_bits_off = align_up(after_kv, 8);
         let v_kids_off = v_bits_off.checked_add(if fwd_sparse_meta { v_stages.checked_mul(1024)? } else { 0 })?;
         let v_uni_off = align_up(v_kids_off.checked_add(if has_ids { v_stages.checked_mul(256)? } else { 0 })?, 8);
@@ -4255,7 +4355,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let local_dv = n_pv / cta_group;
     let consumers = blackwell_prefill_consumers(local_q);
     let rows = local_q / consumers;
-    let smem_cfg = BlackwellFwdSmem::of(spec, plan.family, cta_group, threads_per_block);
+    let smem_cfg = BlackwellFwdSmem::of(spec, plan.family, cta_group, threads_per_block, plan.max_smem_bytes);
     let lookahead = smem_cfg.lookahead;
     let load_warp = 4 * consumers;
     let m_mma = rows * cta_group;

@@ -1932,14 +1932,8 @@ fn build_family_plan(
                                 plan_attention_with_facts(&spec, facts).map(|_| ())
                             }
                         };
-                        let cost_surface_of = |s: &AttentionSurface, splits: u32| AttentionCostSurface {
-                            has_spans: s.spans.is_some(),
-                            has_key_bits: s.spans.is_some_and(|sp| sp.bits),
-                            has_dropout: s.dropout.is_some(),
-                            split_products: s.highest && dtype == MmaDType::Tf32,
-                            gqa_splits: splits,
-                            narrow_output: s.narrow_output || s.cache.is_some_and(|c| !c.partials),
-                            ..AttentionCostSurface::default()
+                        let cost_surface_of = |s: &AttentionSurface, splits: u32| {
+                            AttentionCostSurface::from_surface(s, dtype, splits)
                         };
                         if split_cands.len() == 1 {
                             let cost_surface = cost_surface_of(&pass_surface, 1);
@@ -2121,14 +2115,7 @@ fn build_family_plan(
                         };
                         match (one_res, two_res) {
                             (Ok((one_splits, req_one, plan_one)), Ok(((_, req_dq, plan_dq), dkv_opt))) => {
-                                let base_surface = AttentionCostSurface {
-                                    has_spans: surface.spans.is_some(),
-                                    has_dropout: surface.dropout.is_some(),
-                                    split_products: surface.highest && dtype == MmaDType::Tf32,
-                                    gqa_splits: 1,
-                                    narrow_output: surface.narrow_output || surface.cache.is_some_and(|c| !c.partials),
-                                    ..AttentionCostSurface::default()
-                                };
+                                let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
                                 let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
                                     match attention_plan_seconds_with_surface(
                                         r,
@@ -2575,9 +2562,8 @@ fn decode_on_forward(
         && supports_persistent_blackwell_decode_surface(&AttentionSurface { batch_on_x: false, ..surface });
     let cost_surface = AttentionCostSurface {
         narrow_output: direct,
-        has_spans: surface.spans.is_some(),
         persistent_decode: persistent_surface,
-        ..AttentionCostSurface::default()
+        ..AttentionCostSurface::from_surface(&surface, plan_req.dtype, 1)
     };
     let plan = match cheapest_decode_attention_plan(plan_req, cost_surface, &facts) {
         Ok(plan) if plan.uses_tensor_core => plan,
