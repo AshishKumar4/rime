@@ -530,7 +530,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         ScalarU32(512), ScalarU32(256), ScalarU32(1024),
     ];
 
-    let cases = vec![
+    let mut cases = vec![
         // 1. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
         CertCase {
             label: "gemm_s4_bf16_b300_tma",
@@ -2297,23 +2297,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
-            label: "gemm_relu_sq_b300_tma_store",
-            composite: COMPOSITE_STAGE4_GEMM,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[256, 256]),
-                tensor(Dtype::Bf16, &[256, 256]),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[256, 256])],
-            attrs: vec![
-                ("epilogue".into(), AttrValue::Str("relu_sq".into())),
-                ("requested_tile_m".into(), AttrValue::I64(64)),
-                ("requested_tile_n".into(), AttrValue::I64(64)),
-            ],
-            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
-            expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
-        },
-        CertCase {
             label: "gemm_bias_res_b300_tma",
             composite: COMPOSITE_STAGE4_GEMM,
             target: b300,
@@ -2326,25 +2309,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("bias_residual_add".into()))],
             has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
-            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
-        },
-        CertCase {
-            label: "gemm_bias_res_b300_tma_store",
-            composite: COMPOSITE_STAGE4_GEMM,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[256, 256]),
-                tensor(Dtype::Bf16, &[256, 256]),
-                tensor(Dtype::F32, &[256]),
-                tensor(Dtype::Bf16, &[256, 256]),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[256, 256])],
-            attrs: vec![
-                ("epilogue".into(), AttrValue::Str("bias_residual_add".into())),
-                ("requested_tile_m".into(), AttrValue::I64(64)),
-                ("requested_tile_n".into(), AttrValue::I64(64)),
-            ],
-            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
@@ -4626,6 +4590,17 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         },
     ];
 
+    // The same two at a 64x64 tile, whose result a TMA store writes.
+    for (base, label) in [
+        ("gemm_relu_sq_b300_tma", "gemm_relu_sq_b300_tma_store"),
+        ("gemm_bias_res_b300_tma", "gemm_bias_res_b300_tma_store"),
+    ] {
+        let mut case = cases.iter().find(|case| case.label == base).unwrap().clone();
+        case.label = label;
+        case.expect_tma = 3;
+        case.attrs.extend(["requested_tile_m", "requested_tile_n"].map(|side| (side.into(), AttrValue::I64(64))));
+        cases.push(case);
+    }
     for label in ON_HOPPER_TOO {
         assert!(cases.iter().any(|case| case.label == label), "{label} names no case");
     }
