@@ -4376,3 +4376,462 @@ fn copack_does_not_delay_view_read_past_intervening_donated_gemm() {
         "defer_alias_writers must not reorder recv (channel 1) after send (channel 2)"
     );
 }
+
+/// A counted reverse scan whose weight-bank slices pass through `Op::Barrier` must be written out
+/// by `apart::write_out` so weight slices fold to zero-copy views, while shared zero-splat seeds
+/// for full-coverage straight-line `DynamicUpdateSlice` chains are elided cleanly without breaking
+/// horizontal `beside` fusion (and partial chains retain their zero fill).
+#[test]
+fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
+    const LAYERS: u64 = 4;
+    const M: u64 = 64;
+    const K: u64 = 64;
+    const N: u64 = 64;
+    let mut maker = Maker::new(207340);
+    let weights = maker.param(Element::Bf16, &[LAYERS, K, N]);
+    let act = maker.param(Element::Bf16, &[M, K]);
+    let zero_i = maker.splat(0, Element::S32, &[], 0);
+    let shared_zero = maker.splat(0, Element::Bf16, &[LAYERS, M, N], 0);
+    // Build a 4-turn reverse `While` loop: `idx = 3 - i`, slices `weights[idx]`, passes the slice
+    // through `Op::Barrier` into a GEMM, and writes two outputs into two banks sharing `shared_zero`.
+    let state = [zero_i, act, shared_zero, shared_zero];
+    let (cond, turn) = (maker.body(&state), maker.body(&state));
+    let limit_c = maker.splat(cond, Element::S32, &[], LAYERS as i64);
+    let keep_going = maker.op(cond, Op::Compare(Compare::Lt), &[maker.program.bodies[cond].args[0], limit_c], (Element::Pred, &[]));
+    maker.program.bodies[cond].results = vec![keep_going];
+
+    let [t_i, t_x, t_out0, t_out1] = maker.program.bodies[turn].args[..] else { unreachable!() };
+    let last_i = maker.splat(turn, Element::S32, &[], (LAYERS - 1) as i64);
+    let one_i = maker.splat(turn, Element::S32, &[], 1);
+    let zero_t = maker.splat(turn, Element::S32, &[], 0);
+    let rev = maker.op(turn, Op::Binary(Binary::Subtract), &[last_i, t_i], (Element::S32, &[]));
+    let w_slice = maker.op(turn, Op::DynamicSlice, &[weights, rev, zero_t, zero_t], (Element::Bf16, &[1, K, N]));
+    let w_2d = maker.op(turn, Op::Reshape, &[w_slice], (Element::Bf16, &[K, N]));
+    // Multi-result `Op::Barrier` mimicking JAX remat's backward checkpoint barrier.
+    let b_w = maker.value(Element::Bf16, &[K, N]);
+    let b_x = maker.value(Element::Bf16, &[M, K]);
+    maker.node(turn, Op::Barrier, &[w_2d, t_x], vec![b_w, b_x]);
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+    let y = maker.op(turn, Op::Dot(dot), &[b_x, b_w], (Element::Bf16, &[M, N]));
+    let y_neg = maker.op(turn, Op::Unary(Unary::Negate), &[y], (Element::Bf16, &[M, N]));
+    let y_3d = maker.op(turn, Op::Reshape, &[y], (Element::Bf16, &[1, M, N]));
+    let y_neg_3d = maker.op(turn, Op::Reshape, &[y_neg], (Element::Bf16, &[1, M, N]));
+    let next_out0 = maker.op(turn, Op::DynamicUpdateSlice, &[t_out0, y_3d, rev, zero_t, zero_t], (Element::Bf16, &[LAYERS, M, N]));
+    let next_out1 = maker.op(turn, Op::DynamicUpdateSlice, &[t_out1, y_neg_3d, rev, zero_t, zero_t], (Element::Bf16, &[LAYERS, M, N]));
+    let next_i = maker.op(turn, Op::Binary(Binary::Add), &[t_i, one_i], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![next_i, t_x, next_out0, next_out1];
+
+    let r_i = maker.value(Element::S32, &[]);
+    let r_x = maker.value(Element::Bf16, &[M, K]);
+    let r_out0 = maker.value(Element::Bf16, &[LAYERS, M, N]);
+    let r_out1 = maker.value(Element::Bf16, &[LAYERS, M, N]);
+    maker.node(
+        0,
+        Op::While { condition: cond, body: turn },
+        &state,
+        vec![r_i, r_x, r_out0, r_out1],
+    );
+    maker.program.bodies[0].nodes.last_mut().expect("while node").captures.push(weights);
+    let prog = maker.returns(&[r_out0, r_out1]);
+    // Executes against `0xa5` poison-initialized workspace memory and compares bit-exact to Host.
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want, "unrolled reverse scan diverged from reference");
+    assert!(
+        compiled.steps.iter().all(|s| !matches!(s.action, Action::Loop { .. })),
+        "reverse scan through Op::Barrier must be written out by apart::write_out"
+    );
+    assert!(
+        compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy | Action::Zero)),
+        "full-coverage straight-line DUS chains must elide both seed copies and zero fills: {:?}",
+        compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+    );
+    let assembled: usize = compiled.steps.iter().map(|s| s.assembling.len()).sum();
+    assert_eq!(assembled, 2, "both full-coverage banks must record straight-line assembly");
+    // Serialization roundtrip preserves `Step.assembling` (FORMAT 18).
+    let raw = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("serialize");
+    let roundtrip = crate::serial::read(&raw, Some(&B200)).expect("deserialize").0;
+    assert_eq!(
+        compiled.steps.iter().map(|s| &s.assembling).collect::<Vec<_>>(),
+        roundtrip.steps.iter().map(|s| &s.assembling).collect::<Vec<_>>()
+    );
+
+    // Partial straight-line DUS chain (only 2 of 4 rows written) must keep its zero fill so
+    // unwritten rows stay exact `0.0` rather than reading `0xa5` poison memory.
+    let mut partial = Maker::new(207341);
+    let row = partial.param(Element::F32, &[1, 16]);
+    let z0 = partial.splat(0, Element::F32, &[4, 16], 0);
+    let c0 = partial.splat(0, Element::S32, &[], 0);
+    let c1 = partial.splat(0, Element::S32, &[], 1);
+    let u0 = partial.op(0, Op::DynamicUpdateSlice, &[z0, row, c0, c0], (Element::F32, &[4, 16]));
+    let u1 = partial.op(0, Op::DynamicUpdateSlice, &[u0, row, c1, c0], (Element::F32, &[4, 16]));
+    let p_prog = partial.returns(&[u1]);
+    let (p_compiled, p_found, p_want) = both_on(&p_prog, &mut partial.random, B200);
+    assert_eq!(p_found, p_want, "partial DUS chain must preserve zero-initialized unwritten rows");
+    assert!(
+        p_compiled.steps.iter().all(|s| s.assembling.is_empty()),
+        "partial DUS chain must not elide its zero seed"
+    );
+
+    // A copied non-zero seed behind `Op::Barrier` (`barrier(x, y) -> (x', y')` followed by
+    // full-coverage DUS on `x'`) must preserve the barrier ordering edge from `y`'s producer to
+    // the DUS launch in `compiled.schedule` (`Placement.local.waits`). Use `COLS = 16384` so the
+    // two DUS launches exceed `BLOCK` and stay distinct (`dus_ops.len() == 2`), ensuring
+    // `Assembly::begin(d0)` / `finish(d1)` actually runs and would fail if `Action::Copy` were elided.
+    const BARRIER_COLS: u64 = 16_384;
+    let mut bmaker = Maker::new(207342);
+    let x = bmaker.param(Element::F32, &[2, BARRIER_COLS]);
+    let a = bmaker.param(Element::F32, &[BARRIER_COLS]);
+    let row0 = bmaker.param(Element::F32, &[1, BARRIER_COLS]);
+    let row1 = bmaker.param(Element::F32, &[1, BARRIER_COLS]);
+    let y = bmaker.op(0, Op::Unary(Unary::Exp), &[a], (Element::F32, &[BARRIER_COLS]));
+    let x_b = bmaker.value(Element::F32, &[2, BARRIER_COLS]);
+    let y_b = bmaker.value(Element::F32, &[BARRIER_COLS]);
+    bmaker.node(0, Op::Barrier, &[x, y], vec![x_b, y_b]);
+    let i0 = bmaker.splat(0, Element::S32, &[], 0);
+    let i1 = bmaker.splat(0, Element::S32, &[], 1);
+    let d0 = bmaker.op(0, Op::DynamicUpdateSlice, &[x_b, row0, i0, i0], (Element::F32, &[2, BARRIER_COLS]));
+    let d1 = bmaker.op(0, Op::DynamicUpdateSlice, &[d0, row1, i1, i0], (Element::F32, &[2, BARRIER_COLS]));
+    let b_prog = bmaker.returns(&[d1, y_b]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let b_compiled = compile(b_prog, &Options::default(), &target).expect("compile barriered DUS");
+    let root_plan = &b_compiled.schedule.for_rank(0).expect("rank 0 placement").last().expect("outer frame").local;
+    let y_tensor = b_compiled.outputs[1];
+    let bank_tensor = b_compiled.outputs[0];
+    let mut op_idx = 0usize;
+    let mut y_op = None;
+    let mut dus_ops = Vec::new();
+    for step in &b_compiled.steps {
+        let count = match &step.action {
+            Action::Launch(k) => k.launches.len(),
+            Action::Copy | Action::Zero | Action::Barrier => 1,
+            _ => 0,
+        };
+        if matches!(step.action, Action::Launch(_)) {
+            if step.writes.contains(&y_tensor) {
+                y_op = Some(op_idx);
+            }
+            if step.writes.contains(&bank_tensor) {
+                dus_ops.push(op_idx);
+            }
+        }
+        op_idx += count;
+    }
+    assert_eq!(dus_ops.len(), 2, "two >BLOCK DUS launches must remain distinct to exercise Assembly::begin/finish");
+    assert!(
+        b_compiled.steps.iter().all(|s| s.assembling.is_empty()),
+        "copied barriered seed must not be elided into assembling"
+    );
+    let y_op = y_op.expect("y producer launch");
+    let first_dus_op = dus_ops[0];
+    let mut seen = HashSet::new();
+    let mut stack = vec![first_dus_op];
+    while let Some(cur) = stack.pop() {
+        for &prev in &root_plan.waits[cur] {
+            if seen.insert(prev) {
+                stack.push(prev);
+            }
+        }
+    }
+    assert!(
+        seen.contains(&y_op),
+        "DUS launch (op {first_dus_op}) must transitively wait on barriered y producer (op {y_op}); waits={:?}",
+        root_plan.waits
+    );
+
+    // Small `[2, 16]` zero-seeded full-coverage DUS chain fused by `phase_after` must carry its
+    // `fresh` start key (`d0 -> d1`) and still elide the private zero fill cleanly.
+    let mut small = Maker::new(207343);
+    let sr0 = small.param(Element::F32, &[1, 16]);
+    let sr1 = small.param(Element::F32, &[1, 16]);
+    let sz = small.splat(0, Element::F32, &[2, 16], 0);
+    let si0 = small.splat(0, Element::S32, &[], 0);
+    let si1 = small.splat(0, Element::S32, &[], 1);
+    let sd0 = small.op(0, Op::DynamicUpdateSlice, &[sz, sr0, si0, si0], (Element::F32, &[2, 16]));
+    let sd1 = small.op(0, Op::DynamicUpdateSlice, &[sd0, sr1, si1, si0], (Element::F32, &[2, 16]));
+    let s_prog = small.returns(&[sd1]);
+    let (s_compiled, s_found, s_want) = both_on(&s_prog, &mut small.random, B200);
+    assert_eq!(s_found, s_want, "small phase-fused DUS chain diverged from reference");
+    assert!(
+        s_compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy | Action::Zero)),
+        "small phase-fused full-coverage DUS chain must elide its zero seed: {:?}",
+        s_compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+    );
+    assert_eq!(s_compiled.steps.iter().map(|s| s.assembling.len()).sum::<usize>(), 1);
+}
+
+/// Unbatched `[K, M] × [K, N]` contractions (`A^T @ B`, such as weight-gradient dots) route
+/// directly to 1-group `rime.grouped_tgmm` with zero operand transposes and zero transpose
+/// workspace, while tiny L2-resident contractions keep folding into `rime_loops` and non-K-major
+/// LHS contractions preserve a K-major RHS (`b_kn`) without transposing `b`.
+#[test]
+fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
+    use rime_xla::schema::COMPOSITE_GROUPED_TGMM;
+    use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+
+    fn launch_names(compiled: &Compiled) -> Vec<&str> {
+        compiled
+            .steps
+            .iter()
+            .flat_map(|s| match &s.action {
+                Action::Launch(k) => vec![k.name.as_str(); k.launches.len()],
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    // 1. Direct `[K, M] × [K, N]` (`64 × 128 × 128`) and multi-dim contracting `[2, 32, 128] × [2, 32, 64]`
+    // execute bit-exact against `Op::Dot` through 1-group `rime.grouped_tgmm` with zero `loops` transposes.
+    for (seed, a_dims, b_dims, out_dims, contract, deterministic) in [
+        (207325, vec![64u64, 128], vec![64u64, 128], vec![128u64, 128], vec![(0, 0)], false),
+        (207326, vec![2u64, 32, 128], vec![2u64, 32, 64], vec![128u64, 64], vec![(0, 0), (1, 1)], true),
+    ] {
+        let mut maker = Maker::new(seed);
+        let a = maker.param(Element::Bf16, &a_dims);
+        let b = maker.param(Element::Bf16, &b_dims);
+        let dot = Dot { batch: Vec::new(), contract, accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &out_dims));
+        let prog = maker.returns(&[y]);
+        let (compiled, found, want) = both_as(&prog, &mut maker.random, B200, deterministic);
+        assert_eq!(found, want, "seed {seed}: TGMM output diverged from Op::Dot");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "seed {seed}: expected single TGMM launch");
+        assert_eq!(compiled.workspace, 0, "seed {seed}: expected zero transpose workspace");
+    }
+
+    // 2. Production vocab-head weight gradient `[2048, 248320] × [2048, 2560]` on real H100 and B300
+    // targets compiles to 1 `rime.grouped_tgmm` launch with zero transpose launches or transpose workspace.
+    for spec in ["h100:1", "b300:1"] {
+        let mut maker = Maker::new(207327);
+        let dlogits = maker.param(Element::Bf16, &[2048, 248320]);
+        let hidden = maker.param(Element::Bf16, &[2048, 2560]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let dw = maker.op(0, Op::Dot(dot), &[dlogits, hidden], (Element::F32, &[248320, 2560]));
+        let prog = maker.returns(&[dw]);
+        let target = Target::cuda_offline(spec, &[]).expect("offline target");
+        let compiled = compile(prog, &Options::default(), &target).expect("compile vocab dW");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected 1 TGMM launch");
+        assert_eq!(compiled.workspace, 0, "{spec}: expected zero transpose workspace");
+    }
+
+    // 2b. Deep-K split-eligible `[8192, 128] × [8192, 128]` on real H100 contrasts auto split-K
+    // (non-repeatable atomic splits) against `deterministic = true` (single repeatable launch).
+    {
+        let mut maker = Maker::new(207330);
+        let a = maker.param(Element::Bf16, &[8192, 128]);
+        let b = maker.param(Element::Bf16, &[8192, 128]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[128, 128]));
+        let prog = maker.returns(&[y]);
+        let target = Target::cuda_offline("h100:1", &[]).expect("h100 target");
+        let auto = compile(prog.clone(), &Options::default(), &target).expect("auto deep-K TGMM");
+        let det = compile(prog, &Options { deterministic: true, ..Options::default() }, &target)
+            .expect("deterministic deep-K TGMM");
+        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM]);
+        assert_eq!(launch_names(&det), vec![COMPOSITE_GROUPED_TGMM]);
+        fn kernel_of(c: &Compiled) -> &crate::kernel::Kernel {
+            c.steps
+                .iter()
+                .find_map(|s| match &s.action {
+                    Action::Launch(k) => Some(k.as_ref()),
+                    _ => None,
+                })
+                .expect("tgmm kernel")
+        }
+        assert!(!kernel_of(&auto).repeatable(), "auto deep-K TGMM should split K on 132 SMs");
+        assert!(kernel_of(&det).repeatable(), "deterministic deep-K TGMM must stay repeatable (splits=1)");
+    }
+
+    // 2c. Near-`u32::MAX` positive TGMM axes (`[3, u32::MAX]^T × [3, 2]` and `[2, 2]^T × [2, u32::MAX]`)
+    // compile cleanly across Ampere, Hopper, and Blackwell, and semantically evaluating both the
+    // emitted tile-grid setup and the last-tile vector-load bounds check (`gc = u32::MAX - 1`,
+    // aligned for 4-byte `ld.global.u32` on row 2) proves neither `%r_tm`/`%r_tn`/`%r_total_tiles`
+    // nor the vector tail bound wraps in `u32`.
+    for (spec, k_dim, m_dim, n_dim) in [
+        ("sm_80:1", 3u64, u64::from(u32::MAX), 2u64),
+        ("h100:1", 3u64, u64::from(u32::MAX), 2u64),
+        ("b300:1", 3u64, u64::from(u32::MAX), 2u64),
+        ("h100:1", 2u64, 2u64, u64::from(u32::MAX)),
+    ] {
+        use rime_ptx::codegen::inst::{Imm, Operand, PtxInst, ScalarOp};
+        let mut maker = Maker::new(207331);
+        let a = maker.param(Element::Bf16, &[k_dim, m_dim]);
+        let b = maker.param(Element::Bf16, &[k_dim, n_dim]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[m_dim, n_dim]));
+        let prog = maker.returns(&[y]);
+        let mut target = Target::cuda_offline(spec, &[]).expect("offline target");
+        target.memory = None;
+        let compiled = compile(prog, &Options::default(), &target).expect("compile u32::MAX-width TGMM");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected TGMM");
+        let code = compiled
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Launch(k) => Some(&k.launches[0].code),
+                _ => None,
+            })
+            .expect("tgmm code");
+        let (_, _, stmts) = entry(code);
+        let val = |op: &Operand, regs: &HashMap<String, u32>| -> Option<u32> {
+            match op {
+                Operand::Reg(r) => regs.get(r.as_str()).copied(),
+                Operand::Imm(Imm::Dec(v)) => u32::try_from(*v).ok(),
+                Operand::Imm(Imm::Hex(v)) => u32::try_from(*v).ok(),
+                _ => None,
+            }
+        };
+        let mut regs: HashMap<String, u32> = HashMap::from([
+            ("%r_N".to_owned(), m_dim as u32),
+            ("%r_K".to_owned(), n_dim as u32),
+            ("%r_G".to_owned(), 1u32),
+        ]);
+        for stmt in &stmts {
+            if let PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } } = stmt
+                && let [a, b] = srcs.as_slice()
+                && let (Some(x), Some(y)) = (val(a, &regs), val(b, &regs))
+            {
+                let out = match op {
+                    ScalarOp::AddU32 => x.wrapping_add(y),
+                    ScalarOp::SubU32 => x.wrapping_sub(y),
+                    ScalarOp::DivU32 => x / y,
+                    ScalarOp::MulLoU32 => x.wrapping_mul(y),
+                    _ => continue,
+                };
+                regs.insert(dst.as_str().to_owned(), out);
+                if dst.as_str() == "%r_total_tiles" {
+                    break;
+                }
+            }
+        }
+        assert!(regs.get("%r_tm").copied().unwrap_or(0) > 0, "{spec} ({m_dim}x{n_dim}): %r_tm wrapped");
+        assert!(regs.get("%r_tn").copied().unwrap_or(0) > 0, "{spec} ({m_dim}x{n_dim}): %r_tn wrapped");
+        assert!(
+            regs.get("%r_total_tiles").copied().unwrap_or(0) > 0,
+            "{spec} ({m_dim}x{n_dim}): %r_total_tiles wrapped"
+        );
+        // On SM80 transposed-stage TGMM, semantically execute the exact vector-guard block
+        // directly preceding `ld.global.u32 %r_val` (before `L_LDSC_*` scalar fallback) with a
+        // 4-byte-aligned address (`ptr & 3 == 0`, as on row 2 of `[3, u32::MAX]`):
+        // `gc = u32::MAX - 1` must reject the 2-BF16 vector load while `gc = u32::MAX - 3` accepts.
+        if spec == "sm_80:1" {
+            use rime_ptx::codegen::inst::Space as PtxSpace;
+            use rime_ptx::codegen::ir::PtxType;
+            let vec_load = stmts
+                .iter()
+                .position(|s| {
+                    matches!(
+                        s,
+                        PtxStmt::Op {
+                            guard: None,
+                            inst: PtxInst::Load { space: PtxSpace::Global, ty: PtxType::U32, dst, .. }
+                        } if dst.first().map(|r| r.as_str()) == Some("%r_val")
+                    )
+                })
+                .expect("SM80 TGMM must emit vectorized ld.global.u32 %r_val");
+            let branch_idx = vec_load.checked_sub(1).expect("branch before vector load");
+            let guard_pred = match &stmts[branch_idx] {
+                PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { .. } } if g.negated => g.pred.as_str(),
+                other => panic!("expected negated guard branch before ld.global.u32, got {other:?}"),
+            };
+            let block_start = stmts[..branch_idx]
+                .iter()
+                .rposition(|s| matches!(s, PtxStmt::Label(_)) || matches!(s, PtxStmt::Op { inst: PtxInst::Bra { .. }, .. }))
+                .map_or(0, |i| i + 1);
+            let guard_block = &stmts[block_start..branch_idx];
+            let eval_vec_guard = |gc: u32, limit: u32| -> Option<bool> {
+                let mut r: HashMap<String, u32> = HashMap::from([
+                    ("%r_gc".to_owned(), gc),
+                    ("%r_N".to_owned(), limit),
+                    ("%rd_ep_ptr".to_owned(), 0x1000u32),
+                ]);
+                let mut p: HashMap<String, bool> = HashMap::new();
+                for stmt in guard_block {
+                    let PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } } = stmt else {
+                        continue;
+                    };
+                    match (op, srcs.as_slice()) {
+                        (ScalarOp::AddU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                r.insert(dst.as_str().to_owned(), x.wrapping_add(y));
+                            }
+                        }
+                        (ScalarOp::SubU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                r.insert(dst.as_str().to_owned(), x.wrapping_sub(y));
+                            }
+                        }
+                        (ScalarOp::AndB32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                r.insert(dst.as_str().to_owned(), x & y);
+                            }
+                        }
+                        (ScalarOp::CvtU32U64, [a]) => {
+                            if let Some(x) = val(a, &r) {
+                                r.insert(dst.as_str().to_owned(), x);
+                            }
+                        }
+                        (ScalarOp::SetpLtU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                p.insert(dst.as_str().to_owned(), x < y);
+                            }
+                        }
+                        (ScalarOp::SetpLeU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                p.insert(dst.as_str().to_owned(), x <= y);
+                            }
+                        }
+                        (ScalarOp::SetpEqU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                p.insert(dst.as_str().to_owned(), x == y);
+                            }
+                        }
+                        (ScalarOp::AndPred, [Operand::Reg(a), Operand::Reg(b)]) => {
+                            if let (Some(&x), Some(&y)) = (p.get(a.as_str()), p.get(b.as_str())) {
+                                p.insert(dst.as_str().to_owned(), x && y);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                p.get(guard_pred).copied()
+            };
+            assert_eq!(eval_vec_guard(u32::MAX - 1, u32::MAX), Some(false), "gc=u32::MAX-1 must reject 2-BF16 vector load");
+            assert_eq!(eval_vec_guard(u32::MAX - 3, u32::MAX), Some(true), "gc=u32::MAX-3 must accept 2-BF16 vector load");
+            assert_eq!(eval_vec_guard(10, 11), Some(false), "gc=10, N=11 must reject 2-BF16 vector load");
+            assert_eq!(eval_vec_guard(10, 12), Some(true), "gc=10, N=12 must accept 2-BF16 vector load");
+        }
+    }
+
+    // 3. Tiny L2-resident `[16, 16] × [16, 16]` on H100 must keep folding into `loops`, not launch TGMM.
+    {
+        let mut maker = Maker::new(207328);
+        let a = maker.param(Element::Bf16, &[16, 16]);
+        let b = maker.param(Element::Bf16, &[16, 16]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[16, 16]));
+        let prog = maker.returns(&[y]);
+        let target = Target::cuda_offline("h100:1", &[]).expect("h100 target");
+        let compiled = compile(prog, &Options::default(), &target).expect("compile tiny dot");
+        assert_eq!(launch_names(&compiled), vec!["loops"], "tiny dot must remain folded in loops");
+    }
+
+    // 4. Non-K-major LHS `[4, 64, 32]` (contract dim 1) with K-major RHS `[64, 128]` (contract dim 0)
+    // must transpose only LHS and keep RHS untransposed (`b_kn`) for `rime.gemm`.
+    {
+        let mut maker = Maker::new(207329);
+        let a = maker.param(Element::Bf16, &[4, 64, 32]);
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[4, 32, 128]));
+        let prog = maker.returns(&[y]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "b_kn fallback diverged from Op::Dot");
+        assert_eq!(launch_names(&compiled), vec!["loops", COMPOSITE_STAGE4_GEMM]);
+        let b_tensor = compiled.inputs[1];
+        let loop_step = compiled
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+            .expect("lhs transpose loop");
+        assert!(!loop_step.reads.contains(&b_tensor), "K-major RHS must not be transposed");
+    }
+}

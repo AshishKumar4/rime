@@ -242,6 +242,7 @@ fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<
         }
     };
     step.reads.iter_mut().chain(&mut step.writes).for_each(&mut is);
+    for (tensor, _) in &mut step.assembling { is(tensor); }
     if let Action::Loop { until, steps, stacks, .. } = &mut step.action {
         for stack in stacks { is(&mut stack.tensor); }
         if let Until::Zero(flag) = until {
@@ -470,7 +471,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
         let groups = crate::exchange::together(4, joined.iter().map(|pair| &pair[..]));
         Step {
             action: Action::Exchange(Exchange { kind: Kind::Permute(pairs), groups }, vec![shape.clone()]),
-            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(),
+            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(), assembling: Vec::new(),
         }
     };
     let steps = [

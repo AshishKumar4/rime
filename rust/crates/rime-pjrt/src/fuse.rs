@@ -53,7 +53,7 @@ pub(crate) struct Fuser<'p> {
     /// Values in the host's memory (`spaces`).
     pub(crate) hosted: &'p HashSet<Value>,
     /// Scan results whose stores replace every row before the first read.
-    pub(crate) fresh: &'p HashMap<Value, Value>,
+    pub(crate) fresh: &'p mut HashMap<Value, Value>,
 }
 
 /// An element of a value, by its index.
@@ -651,7 +651,7 @@ impl Fuser<'_> {
                         small(before) && small(&copy) && buffers <= MOST_BUFFERS && !renamed(before, &copy)
                     });
                     match chained.pop() {
-                        Some(before) if fits => chained.push(phase_after(before, copy)),
+                        Some(before) if fits => chained.push(phase_after(before, copy, self.fresh)),
                         before => {
                             chained.extend(before);
                             chained.push(copy);
@@ -700,7 +700,7 @@ impl Fuser<'_> {
                 None => work,
             };
             let before = chained.pop().expect("the work that the next joins");
-            chained.push(phase_after(as_phase(before, before_alone), as_phase(next, next_alone)));
+            chained.push(phase_after(as_phase(before, before_alone), as_phase(next, next_alone), self.fresh));
         }
         self.views = views;
         chained
@@ -791,22 +791,41 @@ impl Fuser<'_> {
         // partial store always retains its in-place kernel contract.
         let mut separate = HashSet::new();
         for work in &frame.work {
-            if matches!(work.doing, Doing::Loop { .. }) {
-                for (&input, result) in work.reads.iter().zip(&work.writes) {
-                    if self.fresh.contains_key(result) { separate.insert(input); }
+            match &work.doing {
+                Doing::Loop { .. } => {
+                    for (&input, result) in work.reads.iter().zip(&work.writes) {
+                        if self.fresh.contains_key(result) { separate.insert(input); }
+                    }
                 }
+                Doing::Node(Node { op: Op::DynamicUpdateSlice, .. }) => {
+                    if let (Some(&input), Some(result)) = (work.reads.first(), work.writes.first())
+                        && self.fresh.contains_key(result)
+                    {
+                        separate.insert(input);
+                    }
+                }
+                _ => {}
             }
         }
         zeros.retain(|value, count| *count > 1 || separate.contains(value));
         if zeros.is_empty() { return; }
         let mut work = Vec::with_capacity(frame.work.len());
         for mut next in frame.work.drain(..) {
-            for (_, input) in next.updates() {
+            let mut update_inputs: Vec<usize> = next.updates().into_iter().map(|(_, input)| input).collect();
+            if matches!(&next.doing, Doing::Node(Node { op: Op::DynamicUpdateSlice | Op::Scatter(_), .. }))
+                && !next.reads.is_empty()
+            {
+                update_inputs.push(0);
+            }
+            for input in update_inputs {
                 let value = next.reads[input];
                 if zeros.contains_key(&value) {
                     let Shape { element, dims } = self.shape(value).clone();
                     let initial = self.value(element, dims);
                     next.reads[input] = initial;
+                    if let Doing::Node(node) = &mut next.doing {
+                        node.operands[input] = initial;
+                    }
                     work.push(Work { reads: vec![], writes: vec![initial], doing: Doing::Zero });
                 }
             }
@@ -1359,21 +1378,47 @@ fn beside(
     let mut joined: Vec<Work> = Vec::with_capacity(work.len());
     'next: for next in work {
         if matches!(&next.doing, Doing::Loops(_)) {
+            let mut hoist_zeros: Vec<usize> = Vec::new();
             for at in (0..joined.len()).rev() {
                 let before = &joined[at];
-                if is_fence(before) || data_waits(before, &next, views, program) {
+                if is_fence(before)
+                    || hoist_zeros.iter().any(|&z| data_waits(before, &joined[z], views, program))
+                {
+                    break;
+                }
+                // A pure zero fill (`Doing::Zero`, no reads) that `next` depends on has no prior
+                // dependencies of its own; hoisting it before an earlier co-packed loop keeps
+                // adjacent DUS launches fused into one kernel before `Assembly::elide` runs.
+                if matches!(before.doing, Doing::Zero) && before.reads.is_empty() {
+                    if data_waits(before, &next, views, program) {
+                        hoist_zeros.push(at);
+                    }
+                    continue;
+                }
+                if data_waits(before, &next, views, program) {
                     break;
                 }
                 let alias_hazard = reads_alias_of(before, &next) || reads_alias_of(&next, before);
                 if matches!(&before.doing, Doing::Loops(_)) && fit_beside(before, &next) {
+                    let place = |joined: &mut Vec<Work>, at: usize, merged: Work, hoist_zeros: &mut Vec<usize>| {
+                        joined.insert(at, merged);
+                        hoist_zeros.sort_unstable();
+                        let mut moved = Vec::with_capacity(hoist_zeros.len());
+                        for &z in hoist_zeros.iter().rev() {
+                            moved.push(joined.remove(z));
+                        }
+                        moved.reverse();
+                        joined.splice(at..at, moved);
+                    };
                     if !alias_hazard {
                         let before = joined.remove(at);
-                        joined.insert(at, join(before, next));
+                        place(&mut joined, at, join(before, next), &mut hoist_zeros);
                         continue 'next;
                     }
                     let candidate = join(before.clone(), next.clone());
                     if can_alias_all(&candidate, alias_of, views, program) {
-                        joined[at] = candidate;
+                        joined.remove(at);
+                        place(&mut joined, at, candidate, &mut hoist_zeros);
                         continue 'next;
                     }
                 }
@@ -1390,7 +1435,7 @@ fn beside(
 /// The phases of `before`, its loops or phases, then the loops of `next` as one more: each input of those that `before`
 /// writes is bound to the phase and output that last stored it. What `next` updates in place of that, it stores in that
 /// memory, which then holds what `next` makes of it.
-fn phase_after(before: Work, next: Work) -> Work {
+fn phase_after(before: Work, next: Work, fresh: &mut HashMap<Value, Value>) -> Work {
     let (mut phases, mut reads) = match before.doing {
         Doing::Loops(loops) => {
             let bound = vec![None; loops.inputs.len()];
@@ -1416,7 +1461,12 @@ fn phase_after(before: Work, next: Work) -> Work {
     for (output, value) in next.writes.iter().enumerate() {
         let over = loops.in_place.iter().find(|(own, _)| *own == output).and_then(|(_, input)| bound[*input]);
         match over.and_then(|(phase, stored)| last.iter().position(|place| *place == (phase, stored))) {
-            Some(slot) => writes[slot] = *value,
+            Some(slot) => {
+                if let Some(end) = fresh.remove(&writes[slot]) {
+                    fresh.insert(*value, end);
+                }
+                writes[slot] = *value;
+            }
             None => own.push(*value),
         }
     }
