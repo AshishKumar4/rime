@@ -342,6 +342,8 @@ mod tests {
         // merging a param pointer with a loaded 64-bit pointer stays absorbing across all buffers.
         let profile_of = |combine: &str| {
             let lines: Vec<String> = [
+                "mov.u32 %r0, %tid.x;",
+                "setp.eq.u32 %p0, %r0, 0;",
                 "ld.param.u64 %rd_a, [p_a];",
                 "ld.param.u64 %rd_b, [p_b];",
                 "ld.shared.u64 %rd_u, [%r0];",
