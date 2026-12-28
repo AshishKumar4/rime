@@ -149,6 +149,9 @@ fn dispatch_plan_uncached(
             crate::stage4_walk::plan_stage4_walk_composite_detailed(req, results_optional)
         }
         CompositeFamily::BitPacking => crate::stage4_bits::plan_stage4_bits_composite_detailed(req, results_optional),
+        CompositeFamily::IndexerScores => {
+            crate::stage4_indexer::plan_stage4_indexer_composite_detailed(req, results_optional)
+        }
     }
 }
 
