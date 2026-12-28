@@ -5499,41 +5499,29 @@ mod tests {
         assert_eq!(w_ln520.l2_bytes, w_ln520_stream.l2_bytes);
         // Accurate LayerNorm adds one centered-variance reread (SMEM when staged, L2 when streaming);
         // FP8 quantization adds an absmax reread (+ weight L2 + extra block reduction).
-        let ln_fast_stream = RowPriceSpec::RowNorm {
-            spec: RowNormSpec { accurate: false, row_width_hint: 0, ..ln_384_spec },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
+        let fwd_work = |spec: RowNormSpec, opts: RowNormPriceOpts, cols: u32| {
+            row_launch_work(
+                RowPriceSpec::RowNorm { spec, backward: false, fixed_ctas: None, opts },
+                16,
+                cols,
+                &sm103,
+            )
+            .unwrap()
+            .0
         };
-        let (w_ln520_fast, ..) = row_launch_work(ln_fast_stream, 16, 520, &sm103).unwrap();
+        let d_opts = RowNormPriceOpts::default();
+        let w_ln520_fast = fwd_work(RowNormSpec { accurate: false, row_width_hint: 0, ..ln_384_spec }, d_opts, 520);
         assert_eq!(w_ln520_stream.l2_bytes - w_ln520_fast.l2_bytes, 16.0 * 520.0 * 2.0);
-        let ln_fast_staged = RowPriceSpec::RowNorm {
-            spec: RowNormSpec { accurate: false, ..ln_384_spec },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts { has_epilogue_hook: true, ..Default::default() },
-        };
-        let (w_ln384_fast_st, ..) = row_launch_work(ln_fast_staged, 16, 384, &sm103).unwrap();
+        let w_ln384_fast_st = fwd_work(
+            RowNormSpec { accurate: false, ..ln_384_spec },
+            RowNormPriceOpts { has_epilogue_hook: true, ..d_opts },
+            384,
+        );
         assert_eq!(w_ln384.shared_bytes - w_ln384_fast_st.shared_bytes, 16.0 * 384.0 * 2.0);
-        let fp8_stream = RowPriceSpec::RowNorm {
-            spec: RowNormSpec {
-                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
-                threads_per_block: 64,
-                row_width_hint: 0,
-                ..rms_norm_spec(TargetSm::Sm103a, 0)
-            },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
-        };
-        let plain_stream = RowPriceSpec::RowNorm {
-            spec: RowNormSpec { threads_per_block: 64, row_width_hint: 0, ..rms_norm_spec(TargetSm::Sm103a, 0) },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
-        };
-        let (w_fp8_st, ..) = row_launch_work(fp8_stream, 16, 520, &sm103).unwrap();
-        let (w_plain_st, ..) = row_launch_work(plain_stream, 16, 520, &sm103).unwrap();
+        let stream_64 = RowNormSpec { threads_per_block: 64, row_width_hint: 0, ..rms_norm_spec(TargetSm::Sm103a, 0) };
+        let fp8_64 = RowNormSpec { epilogue: RowNormEpilogue::RowQuantizeFp8E4M3, ..stream_64 };
+        let w_fp8_st = fwd_work(fp8_64, d_opts, 520);
+        let w_plain_st = fwd_work(stream_64, d_opts, 520);
         assert_eq!(w_fp8_st.whole_reductions, w_plain_st.whole_reductions + 16.0);
         // FP8 rereads X and weight twice (vs once for plain), while writing 1B FP8 + 4B scale vs 2B BF16.
         assert_eq!(
@@ -5541,20 +5529,8 @@ mod tests {
             16.0 * 520.0 * (2.0 + 2.0)
         );
         // Warp-per-row non-fast width (96 BF16) streams instead of staying register-resident.
-        let wpr_96 = RowPriceSpec::RowNorm {
-            spec: RowNormSpec { row_width_hint: 96, ..rms_norm_spec(TargetSm::Sm103a, 96) },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
-        };
-        let wpr_128 = RowPriceSpec::RowNorm {
-            spec: RowNormSpec { row_width_hint: 128, ..rms_norm_spec(TargetSm::Sm103a, 128) },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
-        };
-        let (w_wpr96, ..) = row_launch_work(wpr_96, 16, 96, &sm103).unwrap();
-        let (w_wpr128, ..) = row_launch_work(wpr_128, 16, 128, &sm103).unwrap();
+        let w_wpr96 = fwd_work(RowNormSpec { row_width_hint: 96, ..rms_norm_spec(TargetSm::Sm103a, 96) }, d_opts, 96);
+        let w_wpr128 = fwd_work(RowNormSpec { row_width_hint: 128, ..rms_norm_spec(TargetSm::Sm103a, 128) }, d_opts, 128);
         assert_eq!(w_wpr128.l2_bytes - w_wpr128.device_bytes, 16.0 * 128.0 * 2.0);
         assert_eq!(w_wpr96.l2_bytes - w_wpr96.device_bytes, 16.0 * 96.0 * 4.0);
         // Backward single-reg requires alignment and partial SMEM honors dynamic width:
@@ -5564,7 +5540,7 @@ mod tests {
             spec: RowNormSpec { threads_per_block: 64, row_width_hint: 400, ..rms_norm_spec(TargetSm::Sm103a, 400) },
             backward: true,
             fixed_ctas: Some(8),
-            opts: RowNormPriceOpts::default(),
+            opts: d_opts,
         };
         let (w_bwd384, ..) = row_launch_work(bwd_400, 64, 384, &sm103).unwrap();
         let (w_bwd385, ..) = row_launch_work(bwd_400, 64, 385, &sm103).unwrap();
@@ -5579,80 +5555,29 @@ mod tests {
         let bwd420_expected_part_gmem = (8.0 * 4.0 + 64.0 * 8.0) * 420.0;
         let bwd420_no_part_w = (w_bwd420.device_bytes - bwd420_expected_part_gmem) / (64.0 * 420.0);
         assert!(bwd420_no_part_w > 6.0 && bwd420_no_part_w < 7.0);
-        // 1-warp backward always uses warp-only stats/injection (0 CTA reductions/reduce SMEM) even when cols != hint.
+        // 1-warp backward & non-WPR forward use warp-only reduction (0 CTA reductions/reduce SMEM).
         let bwd_1w = RowPriceSpec::RowNorm {
-            spec: RowNormSpec {
-                threads_per_block: 32,
-                row_width_hint: 128,
-                has_weight: false,
-                ..rms_norm_spec(TargetSm::Sm103a, 128)
-            },
+            spec: RowNormSpec { threads_per_block: 32, row_width_hint: 128, has_weight: false, ..rms_norm_spec(TargetSm::Sm103a, 128) },
             backward: true,
             fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
+            opts: d_opts,
         };
         let (w_bwd1w, ..) = row_launch_work(bwd_1w, 16, 96, &sm103).unwrap();
-        assert_eq!(w_bwd1w.shared_bytes, 0.0);
-        assert_eq!(w_bwd1w.whole_reductions, 0.0);
-        assert_eq!(w_bwd1w.shuffles, 16.0 * 32.0 * 5.0);
-        // 1-warp non-WPR forward (32t, cols=520, hint=0) also uses warp-only reduction (0 CTA SMEM/whole reductions).
-        let fwd_1w = RowPriceSpec::RowNorm {
-            spec: RowNormSpec {
-                threads_per_block: 32,
-                row_width_hint: 0,
-                ..rms_norm_spec(TargetSm::Sm103a, 0)
-            },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
-        };
-        let (w_fwd1w, ..) = row_launch_work(fwd_1w, 16, 520, &sm103).unwrap();
-        assert_eq!(w_fwd1w.shared_bytes, 0.0);
-        assert_eq!(w_fwd1w.whole_reductions, 0.0);
-        assert_eq!(w_fwd1w.shuffles, 16.0 * 32.0 * 5.0);
+        let w_fwd1w = fwd_work(RowNormSpec { threads_per_block: 32, ..stream_64 }, d_opts, 520);
+        for w_1w in [w_bwd1w, w_fwd1w] {
+            assert_eq!(w_1w.shared_bytes, 0.0);
+            assert_eq!(w_1w.whole_reductions, 0.0);
+            assert_eq!(w_1w.shuffles, 16.0 * 32.0 * 5.0);
+        }
         // Gate exponentials match actual pass count (3x gate-first streaming FP8, 2x post-gate FP8).
-        let gf_fp8 = RowPriceSpec::RowNorm {
-            spec: RowNormSpec {
-                gate_form: crate::codegen::rows::GateForm::GateFirst,
-                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
-                threads_per_block: 64,
-                row_width_hint: 0,
-                ..rms_norm_spec(TargetSm::Sm103a, 0)
-            },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
-        };
-        let pg_fp8 = RowPriceSpec::RowNorm {
-            spec: RowNormSpec {
-                gate_form: crate::codegen::rows::GateForm::GateAfter,
-                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
-                threads_per_block: 64,
-                row_width_hint: 0,
-                ..rms_norm_spec(TargetSm::Sm103a, 0)
-            },
-            backward: false,
-            fixed_ctas: None,
-            opts: RowNormPriceOpts::default(),
-        };
-        let (w_gf_fp8, ..) = row_launch_work(gf_fp8, 16, 520, &sm103).unwrap();
-        let (w_pg_fp8, ..) = row_launch_work(pg_fp8, 16, 520, &sm103).unwrap();
+        let w_gf_fp8 = fwd_work(RowNormSpec { gate_form: crate::codegen::rows::GateForm::GateFirst, ..fp8_64 }, d_opts, 520);
+        let w_pg_fp8 = fwd_work(RowNormSpec { gate_form: crate::codegen::rows::GateForm::GateAfter, ..fp8_64 }, d_opts, 520);
         assert_eq!(w_gf_fp8.exponentials, 3.0 * 16.0 * 520.0);
         assert_eq!(w_pg_fp8.exponentials, 2.0 * 16.0 * 520.0);
         // StatsOnly emit_msq adds 4B/row write; mixed bias-only periodic LN aligns to 8 cols.
-        let stats_base = RowNormSpec {
-            epilogue: RowNormEpilogue::StatsOnly,
-            has_weight: false,
-            ..rms_norm_spec(TargetSm::Sm103a, 520)
-        };
-        let (w_st_no_msq, ..) = row_launch_work(
-            RowPriceSpec::RowNorm { spec: stats_base, backward: false, fixed_ctas: None, opts: RowNormPriceOpts::default() },
-            16, 520, &sm103,
-        ).unwrap();
-        let (w_st_msq, ..) = row_launch_work(
-            RowPriceSpec::RowNorm { spec: stats_base, backward: false, fixed_ctas: None, opts: RowNormPriceOpts { emit_msq: true, ..Default::default() } },
-            16, 520, &sm103,
-        ).unwrap();
+        let stats_base = RowNormSpec { epilogue: RowNormEpilogue::StatsOnly, has_weight: false, ..rms_norm_spec(TargetSm::Sm103a, 520) };
+        let w_st_no_msq = fwd_work(stats_base, d_opts, 520);
+        let w_st_msq = fwd_work(stats_base, RowNormPriceOpts { emit_msq: true, ..d_opts }, 520);
         assert_eq!(w_st_msq.device_bytes - w_st_no_msq.device_bytes, 16.0 * 4.0);
         let bias_only_ln = RowNormSpec {
             kind: RowNormKind::LayerNorm,
