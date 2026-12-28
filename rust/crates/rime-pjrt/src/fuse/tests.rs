@@ -6598,13 +6598,13 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let (y_norm, msq_out) = (m.value(Element::Bf16, &[128, 128]), m.value(Element::F32, &[128]));
         m.node(
             0,
-            Op::Composite(Composite {
+            Op::Composite(crate::program::Composite {
                 name: "rime.row_norm_fwd".into(),
                 version: 1,
                 attrs: vec![
-                    ("kind".into(), Setting::Text("rmsnorm".into())),
-                    ("has_weight".into(), Setting::Bool(true)),
-                    ("eps".into(), Setting::Float(1e-6)),
+                    ("kind".into(), crate::program::Setting::Text("rmsnorm".into())),
+                    ("has_weight".into(), crate::program::Setting::Bool(true)),
+                    ("eps".into(), crate::program::Setting::Float(1e-6)),
                 ],
                 function: fn_idx,
             }),

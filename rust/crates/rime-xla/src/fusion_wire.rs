@@ -3577,12 +3577,21 @@ mod tests {
                 compile_rep(rep);
             }
 
-            // 9d. Dense split `Dot` + `Dot` -> `rime.swiglu(apart)` -> `rime.block_quantize(mxfp8)`
-            //     with `accurate = true` propagated from `rime.row_norm_fwd`.
+            // 9d. Dense split `Dot` + `Dot` -> `rime.swiglu(apart, backward=false, uses_pdl=true)`
+            //     -> `rime.block_quantize(mxfp8)` with `accurate = true` propagated from norm and
+            //     `uses_pdl = true` preserved on B300 (declined on Ampere where PDL is unsupported).
             {
                 let (mut g, norm, dg, du) = make_dense_split(true);
                 let (_, sw) = g.push_node(
-                    Op::Composite { name: "rime.swiglu".into(), version: 1, attrs: vec![("layout".into(), AttrVal::Str("apart".into()))] },
+                    Op::Composite {
+                        name: "rime.swiglu".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("layout".into(), AttrVal::Str("apart".into())),
+                            ("backward".into(), AttrVal::Bool(false)),
+                            ("uses_pdl".into(), AttrVal::Bool(true)),
+                        ],
+                    },
                     vec![dg, du],
                     vec![Shape::new(FusionDtype::F32, [512, 1024])],
                 );
@@ -3598,9 +3607,107 @@ mod tests {
                 assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
                 assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("mxfp8".into())));
                 assert!(rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)));
+                assert!(rep.attrs.iter().any(|(k, v)| k == "uses_pdl" && *v == AttrVal::Bool(true)));
                 assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
                 assert_eq!(rep.operands.len(), 5, "must carry [x, wg, wu, msq, nw]");
                 compile_rep(rep);
+
+                // On Ampere (no PDL), absorbing `uses_pdl=true` from `rime.swiglu` must be declined
+                // rather than silently dropping `uses_pdl`.
+                let sm80 = DeviceTarget {
+                    sm_major: 8, sm_minor: 0, arch_suffix: ArchSuffix::Base, sm_count: 108,
+                    smem_per_block_optin: 163 * 1024, l2_bytes: 40 * 1024 * 1024, clock_mhz: 1410,
+                    driver_ptx_major: 8, driver_ptx_minor: 7,
+                };
+                let (mut ga, _, dga, dua) = make_dense_split(false);
+                let (_, swa) = ga.push_node(
+                    Op::Composite {
+                        name: "rime.swiglu".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("layout".into(), AttrVal::Str("apart".into())),
+                            ("backward".into(), AttrVal::Bool(false)),
+                            ("uses_pdl".into(), AttrVal::Bool(true)),
+                        ],
+                    },
+                    vec![dga, dua],
+                    vec![Shape::new(FusionDtype::F32, [512, 1024])],
+                );
+                ga.outputs = vec![swa[0]];
+                let sm80_plan = rewrite_graph_admitted(&ga, sm80, &opts).unwrap();
+                assert!(
+                    !sm80_plan.replacements.iter().any(|r| r.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into()))),
+                    "SM80 must not drop uses_pdl=true from rime.swiglu: {sm80_plan:?}"
+                );
+            }
+
+            // 9e. Explicit `requested_splits = 2` on two plain FP32 dense `rime.gemm` consumers
+            //     of `rime.row_norm_fwd` feeding raw `silu(gate) * up` must NOT silently downgrade
+            //     to 1-split `b_parts=2`: direct Stage 4 admission rejects `b_parts=2 + hook +
+            //     requested_splits=2`, and rewriting preserves two `requested_splits=2` launches
+            //     whose actual planned launch geometry keeps `splits == 2`.
+            {
+                let mut g = Graph::default();
+                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                let norm = add_norm(&mut g, x[0], nw[0], false);
+                let gemm_sp2 = Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("requested_splits".into(), AttrVal::I64(2)),
+                    ],
+                };
+                let (_, dg) = g.push_node(gemm_sp2.clone(), vec![norm[0], wg[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let (_, du) = g.push_node(gemm_sp2, vec![norm[0], wu[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let out = add_raw_sw(&mut g, dg[0], du[0]);
+                g.outputs = vec![out, norm[1]];
+
+                // Direct Stage 4 admission of `b_parts=2 + hook + requested_splits=2` must decline.
+                let bad_req = RegionPlanRequest {
+                    target,
+                    composite_name: "rime.gemm".into(),
+                    composite_version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), crate::wire::AttrValue::Str("nk".into())),
+                        ("b_parts".into(), crate::wire::AttrValue::I64(2)),
+                        ("epilogue".into(), crate::wire::AttrValue::Str("swiglu".into())),
+                        ("hook".into(), crate::wire::AttrValue::Str(
+                            "h1 l2;lane 0;lane 1;sig 0;mul 0 2;mul 3 1;o 4 bf16".into(),
+                        )),
+                        ("requested_splits".into(), crate::wire::AttrValue::I64(2)),
+                    ],
+                    operands: vec![
+                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![512, 1024] },
+                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![1024, 1024] },
+                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![1024, 1024] },
+                    ],
+                    results: vec![TensorDesc { dtype: WireDtype::Bf16, dims: vec![512, 1024] }],
+                    has_inplace_accumulator: false,
+                };
+                assert!(
+                    matches!(plan_region(&bad_req).unwrap(), PlanOutcome::Declined(_)),
+                    "b_parts=2 + epilogue hook + requested_splits=2 must be declined, not downgraded to 1"
+                );
+
+                let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                let gemms: Vec<&Replacement> = plan.replacements.iter().filter(|r| r.composite_name == "rime.gemm").collect();
+                assert_eq!(gemms.len(), 2, "split-K pin must decline b_parts=2 merge and keep 2 split products: {plan:?}");
+                for rep in gemms {
+                    assert!(!rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+                    assert!(rep.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)));
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    let (admitted, _) = compile_rep(rep);
+                    let dec = crate::stage4_gemm::Stage4GemmPlan::decode(&admitted.backend_config).unwrap();
+                    let actual_splits = match dec.plan_pair().unwrap() {
+                        Some(pair) => pair.sums.launch_plan.unwrap().splits,
+                        None => dec.plan_kernel().unwrap().launch_plan.unwrap().splits,
+                    };
+                    assert_eq!(actual_splits, 2, "planned launch geometry must preserve splits == 2");
+                }
             }
         }
     }
