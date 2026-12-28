@@ -722,15 +722,15 @@ mod tests {
             requested_splits: 0,
         };
         let p_dense = derive_gemm_plan(dense_req, b300).unwrap();
-        assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 4);
+        assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 2);
         assert_eq!(p_dense.tile_m, 256);
         assert_eq!(p_dense.tile_n, 256);
         assert_eq!(p_dense.tmem_turns, 2);
         assert_eq!(p_dense.tmem_columns, 512);
         assert!(p_dense.grid_block_n >= 1);
-        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (4x4=16 tiles, 4 clusters <= 18 -> 1 turn, 128 cols).
+        // Smaller dense shapes keep 2-CTA 256×128 (4x8=32 tiles, 2-CTA clusters <= 74 -> 1 turn, 128 cols).
         let p_dense_med = derive_gemm_plan(GemmPlanRequest { m: 1024, n: 1024, ..dense_req }, b300).unwrap();
-        assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 8);
+        assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 2);
         assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 1, 128));
 
         // Blackwell block-scaled NVFP4 with N=256 falls back cleanly to 1 TMEM turn (512 cols).
@@ -1263,7 +1263,7 @@ mod tests {
                 &[buf2(Bt::Bf16, 128, 128)],
                 grid,
                 k.formal_abi.required_block,
-                [1, 1, 1],
+                k.formal_abi.required_cluster,
                 k.smem_bytes,
                 Some(&[]),
             )
@@ -1284,7 +1284,7 @@ mod tests {
                 &[buf2(Bt::Bf16, 128, 128)],
                 grid,
                 k.formal_abi.required_block,
-                [1, 1, 1],
+                k.formal_abi.required_cluster,
                 k.smem_bytes,
                 Some(&[]),
             )
@@ -4273,8 +4273,7 @@ mod tests {
         }
 
         // 3. Lone overrides solve the free dimension / CTA count against full divisibility & area limits.
-        // 3a. `sm_103a` BF16 512x48x64 SwiGLU, lone `requested_tile_n=24` -> 1-CTA `(128, 24)`
-        //     upgraded to 2-CTA A-multicast across the 2 N-tiles (`uses_cta_group_2 = false`).
+        // 3a. `sm_103a` BF16 512x48x64 SwiGLU, lone `requested_tile_n=24` -> 1-CTA `(128, 24)`.
         let req_n24 = GemmPlanRequest {
             epilogue: GemmEpilogue::SwigluPacked,
             m: 512,
@@ -4285,11 +4284,10 @@ mod tests {
             ..base
         };
         let p_n24 = derive_gemm_plan(req_n24, b300).unwrap();
-        assert_eq!((p_n24.tile_m, p_n24.tile_n, p_n24.cluster_ctas, p_n24.uses_cta_group_2), (128, 24, 2, false));
+        assert_eq!((p_n24.tile_m, p_n24.tile_n, p_n24.cluster_ctas, p_n24.uses_cta_group_2), (128, 24, 1, false));
         emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n24, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
-        // 3b. `sm_103a` BF16 512x384x64 SwiGLU -> MXFP8, lone `requested_tile_n=192` -> 1-CTA `(128, 192)`
-        //     (96-col seg) upgraded to 2-CTA A-multicast across the 2 N-tiles (`uses_cta_group_2 = false`).
+        // 3b. `sm_103a` BF16 512x384x64 SwiGLU -> MXFP8, lone `requested_tile_n=192` -> 1-CTA `(128, 192)` (96-col seg).
         let req_n192 = GemmPlanRequest {
             epilogue: GemmEpilogue::SwigluPacked,
             output_dtype: GemmOutputDType::MxFp8,
@@ -4301,7 +4299,7 @@ mod tests {
             ..base
         };
         let p_n192 = derive_gemm_plan(req_n192, b300).unwrap();
-        assert_eq!((p_n192.tile_m, p_n192.tile_n, p_n192.cluster_ctas, p_n192.uses_cta_group_2), (128, 192, 2, false));
+        assert_eq!((p_n192.tile_m, p_n192.tile_n, p_n192.cluster_ctas, p_n192.uses_cta_group_2), (128, 192, 1, false));
         emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n192, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // 3c. `sm_120a` F8E4M3 step128 512x256x256, lone `requested_tile_m=128` -> `(128, 32)` fitting area 4096.
@@ -7105,7 +7103,7 @@ mod tests {
             };
             let plan = derive_gemm_plan(req, b300).unwrap();
             assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (256, 256, 64));
-            assert!(plan.uses_cta_group_2 && plan.cluster_ctas == if clc { 2 } else { 8 });
+            assert!(plan.uses_cta_group_2 && plan.cluster_ctas == 2);
             assert_eq!(plan.tmem_turns, 2);
             assert_eq!(plan.tmem_columns, 512);
             assert_eq!(plan.uses_clc, clc);

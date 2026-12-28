@@ -959,10 +959,19 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     clc_tma_b = rime.codegen_derive_tma_2d(
         256, 256, True, plan_clc["tma_box_n"], plan_clc["tile_k"], "bf16", "sm_103a", plan_clc["swizzle"]
     )
+    if "tma_output:0" in clc_k["param_signature"]:
+        clc_out_cols = 16 if (plan_clc["tma_box_n"] % 16 == 0) else 8
+        clc_tma_out = rime.codegen_derive_tma_2d(
+            512, 128, True, plan_clc["tile_m"] // clc_cta_div, clc_out_cols, "bf16", "sm_103a",
+            f"b{clc_out_cols * 2}",
+        )
+        clc_ret_bind = {"kind": "tma_output", "index": 0, "spec": clc_tma_out}
+    else:
+        clc_ret_bind = {"kind": "device_ret", "index": 0}
     clc_bindings = [
         {"kind": "tma_input", "index": 0, "spec": clc_tma_a},
         {"kind": "tma_input", "index": 1, "spec": clc_tma_b},
-        {"kind": "device_ret", "index": 0},
+        clc_ret_bind,
         {"kind": "u32", "value": 512},
         {"kind": "u32", "value": 256},
         {"kind": "u32", "value": 256},

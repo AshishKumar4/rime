@@ -398,10 +398,10 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
             return;
         }
         "grouped_gmm_lora_r8_narrow_n_b300"
-            if launch.tma_descriptors[1].box_dims[1] != 16 =>
+            if launch.tma_descriptors[1].box_dims[1] != 8 =>
         {
             failures.push(format!(
-                "{}: expected narrow N=16 TMA box for r=8 LoRA, got {:?}",
+                "{}: expected zero-waste narrow N=8 TMA box for r=8 LoRA, got {:?}",
                 case.label, launch.tma_descriptors[1]
             ));
             return;

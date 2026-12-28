@@ -2196,15 +2196,18 @@ mod tests {
                 }
             };
             let options = RewriteOptions::default();
+            let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let score = |a| {
-                let plan = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
-                let [rep] = &plan.replacements[..] else { panic!("missing admitted variant for N={n}, A={a}") };
-                assert!(rep.estimated_saved_seconds > 0.0);
+                let plan = rewrite_graph_with_admission(&g, facts, &ungated, choose(a, false));
+                let [rep] = &plan.replacements[..] else { panic!("missing variant for N={n}, A={a}") };
                 assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
                 assert!(!rep.replaced_nodes.contains(&bw_id));
+                let gated = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
+                assert_eq!(gated.replacements.len(), usize::from(rep.estimated_saved_seconds > 0.0));
                 rep.estimated_saved_seconds
             };
             let (with_a, alone) = (score(true), score(false));
+            assert!(alone > 0.0, "expected positive savings for bare+bias at N={n}, got {alone}");
             decisions.insert(with_a.total_cmp(&alone));
             let best = rewrite_graph(&g, facts, &options);
             let [winner] = &best.replacements[..] else { panic!("expected a single product region") };
@@ -2219,7 +2222,6 @@ mod tests {
             let both = choose(true, true);
             let gated = rewrite_graph_with_admission(&g, facts, &options, both);
             assert!(gated.replacements.is_empty());
-            let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let all = rewrite_graph_with_admission(&g, facts, &ungated, both);
             assert_eq!(all.replacements.len(), 1);
         }
