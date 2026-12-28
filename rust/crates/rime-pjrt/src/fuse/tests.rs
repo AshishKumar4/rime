@@ -4944,7 +4944,7 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         let y_b = maker.value(Element::F32, &[COLS]);
         maker.node(0, Op::Barrier, &[d1, y], vec![d1_b, y_b]);
         let d0 = maker.op(0, Op::DynamicUpdateSlice, &[d1_b, row0, c0, c0], (Element::F32, &[2, COLS]));
-        let one = maker.splat(0, Element::F32, &[2, COLS], 1.0f32.to_bits() as u64);
+        let one = maker.splat(0, Element::F32, &[2, COLS], 1);
         let out = maker.op(0, Op::Binary(Binary::Add), &[d0, one], (Element::F32, &[2, COLS]));
         let prog = maker.returns(&[out, y_b]);
         let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
@@ -4975,7 +4975,7 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
                 if step.writes.contains(&y_tensor) {
                     y_op = Some(op_idx);
                 }
-                if step.writes.iter().any(|&w| Tensor::root(&compiled.tensors, w) == bank_root) {
+                if step.writes.iter().any(|&w| crate::compile::Tensor::root(&compiled.tensors, w) == bank_root) {
                     bank_ops.push(op_idx);
                 }
             }
@@ -5011,7 +5011,7 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         let mid = maker.op(0, Op::Unary(Unary::Tanh), &[h0], (Element::F32, &[1, COLS]));
         let h1 = maker.op(0, Op::Unary(Unary::Tanh), &[mid], (Element::F32, &[1, COLS]));
         let d1 = maker.op(0, Op::DynamicUpdateSlice, &[d0, h1, c1, c0], (Element::F32, &[2, COLS]));
-        let one = maker.splat(0, Element::F32, &[2, COLS], 1.0f32.to_bits() as u64);
+        let one = maker.splat(0, Element::F32, &[2, COLS], 1);
         let out = maker.op(0, Op::Binary(Binary::Add), &[d1, one], (Element::F32, &[2, COLS]));
         let prog = maker.returns(&[out]);
         let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
@@ -5057,14 +5057,14 @@ fn sliced_stack_while_and_concat_simplifications() {
     let zero_stack = maker.splat(0, Element::F32, &[TURNS, WIDTH], 0);
 
     // Condition: i < TURNS.
-    let cond = maker.body(&[(Element::S32, &[]), (Element::F32, &[TURNS, WIDTH])]);
+    let cond = maker.body(&[zero_i, zero_stack]);
     let c_i = maker.program.bodies[cond].args[0];
-    let c_lim = maker.splat(cond, Element::S32, &[], TURNS);
+    let c_lim = maker.splat(cond, Element::S32, &[], TURNS as i64);
     let c_lt = maker.op(cond, Op::Compare(Compare::Lt), &[c_i, c_lim], (Element::Pred, &[]));
     maker.program.bodies[cond].results = vec![c_lt];
 
     // Turn: row = x + float(i); stack = DUS(stack, broadcast(row, [1]), i, 0); i = i + 1.
-    let turn = maker.body(&[(Element::S32, &[]), (Element::F32, &[TURNS, WIDTH])]);
+    let turn = maker.body(&[zero_i, zero_stack]);
     let (t_i, t_stack) = (maker.program.bodies[turn].args[0], maker.program.bodies[turn].args[1]);
     let t_if = maker.op(turn, Op::Convert, &[t_i], (Element::F32, &[]));
     let t_ib = maker.op(turn, Op::Broadcast { dims: vec![] }, &[t_if], (Element::F32, &[WIDTH]));

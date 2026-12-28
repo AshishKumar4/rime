@@ -662,7 +662,9 @@ impl Kernel {
             let PlanOutcome::Accepted(wide_plan) = &wide_admitted.outcome else {
                 return Ok(false);
             };
-            if !stored_by_rows(wide_plan) || Self::is_folded(&wide_req, &wide_admitted, wide_plan)? {
+            if !stored_by_rows(wide_plan)
+                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan)?
+            {
                 return Ok(false);
             }
             let narrow_admitted =
@@ -670,7 +672,9 @@ impl Kernel {
             let PlanOutcome::Accepted(narrow_plan) = &narrow_admitted.outcome else {
                 return Ok(false);
             };
-            if !stored_by_rows(narrow_plan) || Self::is_folded(&narrow_req, &narrow_admitted, narrow_plan)? {
+            if !stored_by_rows(narrow_plan)
+                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan)?
+            {
                 return Ok(false);
             }
             // Unequal split counts in either direction (or differing split-K `tile_k` partitions)
@@ -699,11 +703,11 @@ impl Kernel {
 
     fn is_folded(
         request: &RegionPlanRequest,
-        admitted: &rime_xla::plan::PlanResult,
+        gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
         plan: &RegionPlanResponse,
     ) -> Result<bool, Error> {
         if request.composite_name == COMPOSITE_STAGE4_GEMM
-            && let Some(tile) = admitted.gemm_launch
+            && let Some(tile) = gemm_launch
         {
             let product = Stage4GemmPlan::decode(&plan.backend_config)
                 .map_err(|why| Error::internal(format!("{}: {why}", request.composite_name)))?;
@@ -717,6 +721,7 @@ impl Kernel {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+        let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
             PlanOutcome::Declined(why) => return because(&why),
@@ -724,7 +729,7 @@ impl Kernel {
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        if Self::is_folded(&request, &admitted, &plan)? {
+        if Self::is_folded(&request, gemm_launch, &plan)? {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
