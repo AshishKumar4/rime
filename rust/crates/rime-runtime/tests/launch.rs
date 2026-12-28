@@ -1988,3 +1988,47 @@ fn a_tensor_is_exactly_its_shape() {
         ));
     }
 }
+
+/// Shared VMM workspace high-water marks must record both workspace-only peak and simultaneous
+/// `(pool tensors + workspace)` peak, surviving `trim_workspace()` so device peak HBM stats match
+/// true memory usage even after idle pages are reclaimed.
+#[test]
+fn shared_workspace_tracks_workspace_and_simultaneous_total_peak_across_trim() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    gpu.share_workspace().unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let count = 1u64 << 18; // 1 MiB f32 tensor
+    let tensor_bytes = count * 4;
+    let src = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let dst = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let mut step = Step::new();
+    let a = step.argument(BufferDType::F32, &[count]).unwrap();
+    let b = step.argument(BufferDType::F32, &[count]).unwrap();
+    let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
+    step.copy(a, tmp).unwrap();
+    step.copy(tmp, b).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+
+    stream.replay_with(&mut graph, &[&src, &dst], None).unwrap();
+    stream.synchronize().unwrap();
+    let during = gpu.workspace_memory().unwrap();
+    let pool = gpu.pool_held().unwrap();
+    assert!(during.mapped >= tensor_bytes);
+    assert_eq!(during.peak_mapped, during.mapped);
+    assert!(
+        during.peak_total >= pool.used + during.mapped,
+        "peak_total {} must cover live pool {} + workspace {}",
+        during.peak_total,
+        pool.used,
+        during.mapped
+    );
+
+    assert!(gpu.trim_workspace().unwrap());
+    let after = gpu.workspace_memory().unwrap();
+    assert_eq!(after.mapped, 0);
+    assert_eq!(after.peak_mapped, during.peak_mapped);
+    assert_eq!(after.peak_total, during.peak_total);
+    driver.assert_no_misuse();
+}

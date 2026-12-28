@@ -295,8 +295,12 @@ impl Backend for Cuda {
         let held = device.gpu.pool_held().map_err(failed)?;
         let limit = self.target.memory.unwrap_or(device.limit);
         let pool = Some((held.reserved, held.reserved_most));
-        let reserved = device.gpu.workspace_bytes();
-        Ok(Some(Held { in_use: held.used, peak: Some(held.used_most), limit, pool, reserved }))
+        let ws = device.gpu.workspace_memory();
+        let reserved = ws.map(|m| (m.mapped, m.peak_mapped));
+        let peak = ws.map_or(held.used_most, |m| {
+            held.used_most.max(m.peak_total).max(held.used.saturating_add(m.mapped))
+        });
+        Ok(Some(Held { in_use: held.used, peak: Some(peak), limit, pool, reserved }))
     }
 
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {

@@ -44,6 +44,18 @@ struct Held {
     /// One entry per physical allocation, including older buckets and
     /// private graphs. Each graph can have its own virtual mapping.
     collective: Vec<(Weak<Backing>, bool)>,
+    /// High-water mark of physical workspace bytes mapped (VMM pieces + live collective backings).
+    peak_mapped: u64,
+    /// High-water mark of simultaneous `(pool live tensors + physical workspace)` bytes.
+    peak_total: u64,
+}
+
+/// Snapshot of physical workspace bytes outside `cuMemPool`, including process high-water marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceMemory {
+    pub mapped: u64,
+    pub peak_mapped: u64,
+    pub peak_total: u64,
 }
 
 fn lock(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
@@ -147,6 +159,7 @@ impl Workspace {
                 self.room()?;
                 let backing = Backing::allocate(&self.context, bytes)?;
                 held.collective.push((Arc::downgrade(&backing), private));
+                self.record_peak(&mut held);
                 backing
             }
         };
@@ -182,7 +195,30 @@ impl Workspace {
         held.pieces.push((handle, bytes));
         let devices: Vec<sys::CUdevice> = [self.context.cu_device()].into_iter().chain(held.peers.iter().copied()).collect();
         grant(self.base + at as u64, bytes, &devices)?;
+        self.record_peak(held);
         Ok(())
+    }
+
+    /// Updates high-water marks for workspace-only and simultaneous `(pool + workspace)` memory
+    /// whenever physical workspace grows. Context must already be current on the calling thread.
+    fn record_peak(&self, held: &mut Held) {
+        let ws_now = total_mapped(held) as u64;
+        held.peak_mapped = held.peak_mapped.max(ws_now);
+        let mut pool_used = 0u64;
+        // SAFETY: `self.pool` is live and the context is current; driver writes one `u64`.
+        let status = unsafe {
+            sys::cuMemPoolGetAttribute(
+                self.pool.cu_pool(),
+                sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+                (&raw mut pool_used).cast(),
+            )
+        };
+        if status == sys::cudaError_enum_CUDA_SUCCESS {
+            let live_pool = pool_used.saturating_sub(self.kept.bytes() as u64);
+            held.peak_total = held.peak_total.max(live_pool.saturating_add(ws_now));
+        } else {
+            held.peak_total = held.peak_total.max(ws_now);
+        }
     }
 
     /// Lets `devices` reach all of it, what is mapped now and later: the other ranks' devices, which write into it.
@@ -224,11 +260,20 @@ fn mapped(held: &Held) -> usize {
     held.pieces.iter().map(|(_, bytes)| bytes).sum()
 }
 
+fn total_mapped(held: &Held) -> usize {
+    mapped(held) + held.collective.iter().filter_map(|(weak, _)| weak.upgrade()).map(|b| b.mapped).sum::<usize>()
+}
+
 impl Workspace {
-    /// The bytes it has mapped now, counting each live backing exactly once.
-    pub(crate) fn mapped(&self) -> usize {
+    /// Physical workspace bytes now mapped and their process high-water marks.
+    pub(crate) fn memory(&self) -> WorkspaceMemory {
         let held = lock(&self.held);
-        mapped(&held) + held.collective.iter().filter_map(|(weak, _)| weak.upgrade()).map(|b| b.mapped).sum::<usize>()
+        let now = total_mapped(&held) as u64;
+        WorkspaceMemory {
+            mapped: now,
+            peak_mapped: held.peak_mapped.max(now),
+            peak_total: held.peak_total.max(now),
+        }
     }
 }
 

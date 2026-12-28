@@ -14,6 +14,7 @@ use crate::error::INVALID_CONTEXT;
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::tensor::contract;
+pub use crate::workspace::WorkspaceMemory;
 use crate::workspace::Workspace;
 use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
 
@@ -102,7 +103,12 @@ impl Gpu {
 
     /// Physical workspace outside the pool, counting every live collective allocation once.
     pub fn workspace_bytes(&self) -> Option<u64> {
-        self.shared_workspace().map(|workspace| workspace.mapped() as u64)
+        self.workspace_memory().map(|memory| memory.mapped)
+    }
+
+    /// Physical workspace snapshot outside the pool, including process high-water marks.
+    pub fn workspace_memory(&self) -> Option<WorkspaceMemory> {
+        self.shared_workspace().map(|workspace| workspace.memory())
     }
 
     /// Releases idle physical workspace pages not held by any in-flight execution back to the driver.

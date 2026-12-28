@@ -327,6 +327,9 @@ fn graphs_that_share_a_workspace_compute_as_by_themselves() {
     assert!(gpu.workspace_bytes().unwrap() >= u64::from(count) * 4);
     assert!(gpu.trim_workspace().unwrap());
     assert_eq!(gpu.workspace_bytes(), Some(0));
+    let ws_mem = gpu.workspace_memory().unwrap();
+    assert!(ws_mem.peak_mapped >= u64::from(count) * 4);
+    assert!(ws_mem.peak_total >= ws_mem.peak_mapped + u64::from(count) * 8);
     stream.replay_with(&mut ready_graph, &[&src, &dst], None).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(dst.to_host::<u32>(&mut stream).unwrap(), words);

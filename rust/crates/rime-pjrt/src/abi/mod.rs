@@ -1374,8 +1374,8 @@ functions! {
         ((*args).pool_bytes, (*args).pool_bytes_is_set) = known(pool.map(|(now, _)| now))?;
         ((*args).peak_pool_bytes, (*args).peak_pool_bytes_is_set) = known(pool.map(|(_, most)| most))?;
         ((*args).num_allocs_is_set, (*args).largest_alloc_size_is_set) = (false, false);
-        ((*args).bytes_reserved, (*args).bytes_reserved_is_set) = known(reserved)?;
-        (*args).peak_bytes_reserved_is_set = false;
+        ((*args).bytes_reserved, (*args).bytes_reserved_is_set) = known(reserved.map(|(now, _)| now))?;
+        ((*args).peak_bytes_reserved, (*args).peak_bytes_reserved_is_set) = known(reserved.map(|(_, most)| most))?;
         ((*args).bytes_reservable_limit_is_set, (*args).largest_free_block_bytes_is_set) = (false, false);
         (*args).peak_allocated_bytes_is_set = false;
     }

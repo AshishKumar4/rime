@@ -438,7 +438,12 @@ impl<'a> Reader<'a> {
             7 => Attr::Unit,
             8 => {
                 let ty = self.type_id(data)?;
-                Attr::Integer { ty, value: self.number(ty, data)? }
+                let value = self.number(ty, data)?;
+                if self.element(ty).ok() == Some("i1") {
+                    Attr::Bool(value != 0)
+                } else {
+                    Attr::Integer { ty, value }
+                }
             }
             9 => {
                 let ty = self.type_id(data)?;
@@ -789,4 +794,40 @@ fn use_lists(input: &mut Cursor<'_>, values: usize) -> Result<(), Malformed> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MLIR `builtin` dialect bytecode encodes `BoolAttr` as `IntegerAttr` (code 8) of type `i1`.
+    /// Decoding `i1` integers as `Attr::Bool` ensures `jax.buffer_donor` and composite boolean
+    /// attributes match text parsing instead of arriving as `Attr::Integer`.
+    #[test]
+    fn builtin_i1_integer_attr_decodes_as_bool() {
+        let mut reader = Reader {
+            version: version::NEWEST,
+            strings: Vec::new(),
+            dialects: Vec::new(),
+            op_names: Vec::new(),
+            properties: Vec::new(),
+            named: Vec::new(),
+            module: Module {
+                types: vec![Type::Element("i1".into()), Type::Element("i32".into())],
+                attrs: Vec::new(),
+                ops: Vec::new(),
+                blocks: Vec::new(),
+                values: Vec::new(),
+            },
+        };
+        let mut data_true = Cursor::new(&[0u8, 1u8]);
+        assert_eq!(reader.builtin_attr(0, 8, &mut data_true).unwrap(), Some(Attr::Bool(true)));
+        let mut data_false = Cursor::new(&[0u8, 0u8]);
+        assert_eq!(reader.builtin_attr(1, 8, &mut data_false).unwrap(), Some(Attr::Bool(false)));
+        let mut data_i32 = Cursor::new(&[1u8, 14u8]); // signed zigzag varint 14 -> 7
+        assert_eq!(
+            reader.builtin_attr(2, 8, &mut data_i32).unwrap(),
+            Some(Attr::Integer { ty: 1, value: 7 })
+        );
+    }
 }
