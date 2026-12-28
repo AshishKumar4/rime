@@ -1085,11 +1085,10 @@ impl Carry {
         &self, body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec,
         row: u32, (base, offset, pitch): (&str, u32, u32), product: Contribution,
     ) {
-        let (name, right, mode) = match product {
-            Contribution::Write => ("HU", "%r_u_addr", SmemAccumMode::Add),
-            Contribution::Query => ("QDO", "%r_do_addr", SmemAccumMode::Add),
-            Contribution::QueryLow => ("QDO_LO", "%r_do_addr", SmemAccumMode::Add),
-            Contribution::Erase => ("WDV", "%r_do_addr", SmemAccumMode::Sub),
+        let (right, mode) = match product {
+            Contribution::Write => ("%r_u_addr", SmemAccumMode::Add),
+            Contribution::Query | Contribution::QueryLow => ("%r_do_addr", SmemAccumMode::Add),
+            Contribution::Erase => ("%r_do_addr", SmemAccumMode::Sub),
         };
         let matrix = self.family == NvidiaIsaFamily::HopperWgmmaTma;
         for col in (0..self.values).step_by(64) {
@@ -2822,7 +2821,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                         core_matrix, threads, label);
         publish(body);
     };
-    let product = |body: &mut Vec<String>, op, dst, sign, adjoint: bool, columns: u32| {
+    let product = |body: &mut Vec<String>, dst, sign, adjoint: bool, columns: u32| {
         // dH held in registers replaces dO a chunk at a time. The
         // other products use both operands in place at their full widths.
         let resident = if adjoint && pairs.shared() < columns { c.min(columns) } else { columns };
@@ -2863,19 +2862,19 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             head(&mut body, hv, "%r_h", width, 2, &["dw"]);
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
-        product(&mut body, "DW_INT", "%r_dw_addr", SmemAccumMode::Sub, false, dk);
+        product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk);
     }
     tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
-    product(&mut body, "DQ_INT", "%r_dq_addr", SmemAccumMode::Add, false, dk);
+    product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk);
     tokens(&mut body, "%rd_vn_v", "%r_sb_addr", "VNV");
     if striped {
         body.push("@!%p_first_stripe bra L_DS_HELD;".into());
     }
-    product(&mut body, "DS_HELD", "%r_ds_addr", SmemAccumMode::Add, false, c);
+    product(&mut body, "%r_ds_addr", SmemAccumMode::Add, false, c);
     if striped {
         body.push("L_DS_HELD:".into());
     }
-    product(&mut body, "DK_INT", "%r_dk_addr", SmemAccumMode::Add, true, dk);
+    product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk);
     body.push(format!("add.u32 %r_voff, %r_voff, {vq};"));
     body.push("bra L_VLOOP;".into());
     body.push("L_VLOOP_END:".into());
