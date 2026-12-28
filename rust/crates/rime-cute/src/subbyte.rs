@@ -241,8 +241,8 @@ pub fn blackwell_scale_factor_flat_128x4(
     m_tiles: u64,
     k_sf_tiles: u64,
 ) -> Result<FlatLayout, LayoutError> {
-    let modes = blackwell_scale_factor_modes_128x4(m_tiles, k_sf_tiles)?;
     let mut out = Vec::new();
+    let modes = blackwell_scale_factor_modes_128x4(m_tiles, k_sf_tiles)?;
     out.push(modes[0]);
     out.push(modes[1]);
     out.push(modes[2]);

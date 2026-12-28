@@ -16,7 +16,8 @@ use crate::catalog::{
     skus,
 };
 use crate::gbdt::{
-    LaunchFeatureInput, LaunchFeatureRef, RESIDUAL_FEATURE_COUNT, launch_features_borrowed,
+    LaunchFeatureInput, LaunchFeatureRef, LaunchFeatureView, RESIDUAL_FEATURE_COUNT,
+    launch_features_from,
 };
 use crate::online_cal::NodeSiliconProfile;
 use crate::work::{self, PricedTarget, Work};
@@ -161,10 +162,10 @@ pub fn quote_tiled(sku: &str, family: &str, launches: &[LaunchFeatureInput], ana
     quote_demand(sku, family, launches, analytic, |work| work.l2_bytes.min(work.device_bytes))
 }
 
-fn quote_demand_with_features_borrowed(
+fn quote_demand_with_features_from<T: LaunchFeatureView>(
     sku: &str,
     family: &str,
-    launches: &[LaunchFeatureRef<'_>],
+    launches: &[T],
     analytic: f64,
     compulsory_l2: impl Fn(&crate::work::Work) -> f64,
 ) -> Result<(f64, Option<[f64; RESIDUAL_FEATURE_COUNT]>), BoundsError> {
@@ -172,7 +173,7 @@ fn quote_demand_with_features_borrowed(
         return Ok((analytic, None));
     };
     let (physics, features) =
-        launch_features_borrowed(facts, launches, Some(analytic), None, compulsory_l2)?;
+        launch_features_from(facts, launches, Some(analytic), None, compulsory_l2)?;
     let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
     Ok((estimate.mu_seconds.max(physics), Some(features)))
 }
@@ -184,8 +185,7 @@ fn quote_demand(
     analytic: f64,
     compulsory_l2: impl Fn(&crate::work::Work) -> f64,
 ) -> Result<f64, BoundsError> {
-    let refs: Vec<LaunchFeatureRef<'_>> = launches.iter().map(LaunchFeatureInput::as_ref).collect();
-    Ok(quote_demand_with_features_borrowed(sku, family, &refs, analytic, compulsory_l2)?.0)
+    Ok(quote_demand_with_features_from(sku, family, launches, analytic, compulsory_l2)?.0)
 }
 
 /// What a planner ranks `launches` by among the other candidates of one decision, the lowest first: comparable within
@@ -207,19 +207,31 @@ pub struct EmittedLaunchInput {
     pub shared_bytes_cta: Option<u64>,
 }
 
-/// Borrowed emitted launch input for zero-clone pricing in [`quote_emitted_borrowed`].
-#[derive(Debug, Clone, Copy)]
-pub struct EmittedLaunchRef<'a> {
-    pub name: Option<&'a str>,
-    pub work: &'a Work,
-    pub programs: u64,
-    pub resident: u64,
-    pub warps: f64,
-    pub live_regs: f64,
-    pub shared_bytes_cta: Option<u64>,
+/// Zero-allocation slice view over an emitted launch carrying an optional kernel name.
+pub trait EmittedLaunchView: LaunchFeatureView {
+    fn launch_name(&self) -> Option<&str>;
 }
 
-/// Optional breakdown outputs materialized by [`quote_emitted_borrowed`] / [`quote_emitted_with_options`].
+impl LaunchFeatureView for EmittedLaunchInput {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_> {
+        LaunchFeatureRef {
+            work: &self.work,
+            programs: self.programs.max(1),
+            resident: self.resident.max(1),
+            warps: self.warps,
+            live_regs: self.live_regs,
+            shared_bytes_cta: self.shared_bytes_cta.unwrap_or(0),
+        }
+    }
+}
+
+impl EmittedLaunchView for EmittedLaunchInput {
+    fn launch_name(&self) -> Option<&str> {
+        Some(self.name.as_str())
+    }
+}
+
+/// Optional breakdown outputs materialized by [`quote_emitted_from`] / [`quote_emitted_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmittedQuoteOptions {
     pub by_kernel: bool,
@@ -232,7 +244,7 @@ impl Default for EmittedQuoteOptions {
     }
 }
 
-/// Breakdown and calibrated quote returned by [`quote_emitted_borrowed`] without cloning `Work`.
+/// Breakdown and calibrated quote returned by [`quote_emitted_from`] without cloning `Work`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorrowedEmittedQuote {
     pub total: f64,
@@ -251,12 +263,11 @@ pub struct EmittedQuoteResult {
     pub launch_inputs: Vec<(LaunchFeatureInput, Option<u64>)>,
 }
 
-/// Calibrated seconds for borrowed `launches` of `family` on `device_kind` given their analytic
-/// `physics_seconds`, adjusted onto a measured `profile` when provided.
-pub fn quote_calibrated_borrowed(
+/// Calibrated seconds for any slice implementing [`LaunchFeatureView`] without extra allocations.
+pub fn quote_calibrated_from<T: LaunchFeatureView>(
     device_kind: &str,
     family: &str,
-    launches: &[LaunchFeatureRef<'_>],
+    launches: &[T],
     physics_seconds: f64,
     profile: Option<&NodeSiliconProfile>,
 ) -> Result<f64, BoundsError> {
@@ -267,11 +278,12 @@ pub fn quote_calibrated_borrowed(
         return Ok(physics_seconds);
     }
     let (seconds, extracted_features) =
-        quote_demand_with_features_borrowed(&sku, family, launches, physics_seconds, |w| w.l2_bytes)?;
+        quote_demand_with_features_from(&sku, family, launches, physics_seconds, |w| w.l2_bytes)?;
     let Some(prof) = profile else {
         return Ok(seconds);
     };
-    let features = extracted_features.filter(|_| launches.iter().any(|l| l.work.has_lean_work()));
+    let features = extracted_features
+        .filter(|_| launches.iter().any(|l| l.as_feature_ref().work.has_lean_work()));
     let estimate = ResidualEstimate::from_lognormal(seconds, seconds.ln(), 0.0)?;
     Ok(prof
         .adjust_estimate(
@@ -294,14 +306,13 @@ pub fn quote_calibrated(
     physics_seconds: f64,
     profile: Option<&NodeSiliconProfile>,
 ) -> Result<f64, BoundsError> {
-    let refs: Vec<LaunchFeatureRef<'_>> = launches.iter().map(LaunchFeatureInput::as_ref).collect();
-    quote_calibrated_borrowed(device_kind, family, &refs, physics_seconds, profile)
+    quote_calibrated_from(device_kind, family, launches, physics_seconds, profile)
 }
 
-/// Prices each borrowed emitted launch on `target` once without cloning `Work`, materializing
-/// calibration features and per-kernel breakdowns only when requested.
-pub fn quote_emitted_borrowed(
-    launches: &[EmittedLaunchRef<'_>],
+/// Prices each emitted launch in `launches` on `target` once without cloning `Work` or allocating
+/// intermediate feature vectors, materializing per-kernel breakdowns only when requested.
+pub fn quote_emitted_from<T: EmittedLaunchView>(
+    launches: &[T],
     target: &PricedTarget,
     family: Option<&str>,
     profile: Option<&NodeSiliconProfile>,
@@ -314,52 +325,36 @@ pub fn quote_emitted_borrowed(
         Vec::new()
     };
     let mut by_kernel: BTreeMap<String, f64> = BTreeMap::new();
-    let mut feature_refs = if family.is_some() {
-        Vec::with_capacity(launches.len())
-    } else {
-        Vec::new()
-    };
 
-    for launch in launches {
-        let programs = launch.programs.max(1);
-        let resident = launch.resident.max(1);
+    for entry in launches {
+        let feat = entry.as_feature_ref();
         let secs = work::launch_seconds(
-            launch.work,
-            programs as i64,
+            feat.work,
+            feat.programs as i64,
             target,
-            resident as i64,
-            launch.warps,
+            feat.resident as i64,
+            feat.warps,
             None,
         );
         total += secs;
         if options.per_kernel {
-            per_kernel.push((launch.name.unwrap_or("").to_owned(), secs));
+            per_kernel.push((entry.launch_name().unwrap_or("").to_owned(), secs));
         }
         if options.by_kernel {
-            let name = launch.name.unwrap_or("");
+            let name = entry.launch_name().unwrap_or("");
             if let Some(slot) = by_kernel.get_mut(name) {
                 *slot += secs;
             } else {
                 by_kernel.insert(name.to_owned(), secs);
             }
         }
-        if family.is_some() {
-            feature_refs.push(LaunchFeatureRef {
-                work: launch.work,
-                programs,
-                resident,
-                warps: launch.warps,
-                live_regs: launch.live_regs,
-                shared_bytes_cta: launch.shared_bytes_cta.unwrap_or(0),
-            });
-        }
     }
 
     let calibrated = match family {
-        Some(fam) => Some(quote_calibrated_borrowed(
+        Some(fam) => Some(quote_calibrated_from(
             &target.spec().device_kind,
             fam,
-            &feature_refs,
+            launches,
             total,
             profile,
         )?),
@@ -375,7 +370,7 @@ pub fn quote_emitted_borrowed(
 }
 
 /// Prices each emitted launch on `target` once, keeping one feature inventory and building
-/// requested kernel breakdowns.
+/// requested kernel breakdowns without intermediate feature allocations.
 pub fn quote_emitted_with_options(
     launches: &[EmittedLaunchInput],
     target: &PricedTarget,
@@ -383,19 +378,7 @@ pub fn quote_emitted_with_options(
     profile: Option<&NodeSiliconProfile>,
     options: EmittedQuoteOptions,
 ) -> Result<EmittedQuoteResult, BoundsError> {
-    let borrowed: Vec<EmittedLaunchRef<'_>> = launches
-        .iter()
-        .map(|l| EmittedLaunchRef {
-            name: Some(l.name.as_str()),
-            work: &l.work,
-            programs: l.programs,
-            resident: l.resident,
-            warps: l.warps,
-            live_regs: l.live_regs,
-            shared_bytes_cta: l.shared_bytes_cta,
-        })
-        .collect();
-    let summary = quote_emitted_borrowed(&borrowed, target, family, profile, options)?;
+    let summary = quote_emitted_from(launches, target, family, profile, options)?;
     let launch_inputs = launches
         .iter()
         .map(|launch| {

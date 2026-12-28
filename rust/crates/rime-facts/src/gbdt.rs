@@ -133,6 +133,11 @@ pub struct LaunchFeatureRef<'a> {
     pub shared_bytes_cta: u64,
 }
 
+/// Zero-allocation slice view over any per-launch workload representation.
+pub trait LaunchFeatureView {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_>;
+}
+
 impl LaunchFeatureInput {
     pub fn as_ref(&self) -> LaunchFeatureRef<'_> {
         LaunchFeatureRef {
@@ -143,6 +148,18 @@ impl LaunchFeatureInput {
             live_regs: self.live_regs,
             shared_bytes_cta: self.shared_bytes_cta,
         }
+    }
+}
+
+impl LaunchFeatureView for LaunchFeatureInput {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_> {
+        self.as_ref()
+    }
+}
+
+impl LaunchFeatureView for LaunchFeatureRef<'_> {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_> {
+        *self
     }
 }
 
@@ -315,13 +332,12 @@ pub(crate) fn launch_features(
     sm_clock_mhz: Option<f64>,
     compulsory_l2: impl Fn(&Work) -> f64,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
-    let refs: Vec<LaunchFeatureRef<'_>> = launches.iter().map(LaunchFeatureInput::as_ref).collect();
-    launch_features_borrowed(facts, &refs, rime_seconds, sm_clock_mhz, compulsory_l2)
+    launch_features_from(facts, launches, rime_seconds, sm_clock_mhz, compulsory_l2)
 }
 
-pub(crate) fn launch_features_borrowed(
+pub(crate) fn launch_features_from<T: LaunchFeatureView>(
     facts: &NvgpuLeanFacts,
-    launches: &[LaunchFeatureRef<'_>],
+    launches: &[T],
     rime_seconds: Option<f64>,
     sm_clock_mhz: Option<f64>,
     compulsory_l2: impl Fn(&Work) -> f64,
@@ -371,7 +387,8 @@ pub(crate) fn launch_features_borrowed(
     let mut max_regs_per_thread = 0.0f64;
     let mut max_smem_pressure = 0.0f64;
 
-    for launch in launches {
+    for entry in launches {
+        let launch = entry.as_feature_ref();
         let w = launch.work;
         let t_dram = demand_time(w.device_bytes, Some(rates.dram_per_s), "device_bytes")?;
         let t_l2 = demand_time(w.l2_bytes, rates.l2_per_s, "l2_bytes")?;

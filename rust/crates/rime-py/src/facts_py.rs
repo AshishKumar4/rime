@@ -2688,6 +2688,23 @@ fn facts_quote_emitted<'py>(
         live_regs: f64,
         shared_bytes_cta: Option<u64>,
     }
+    impl rime_facts::gbdt::LaunchFeatureView for ParsedEmitted {
+        fn as_feature_ref(&self) -> rime_facts::gbdt::LaunchFeatureRef<'_> {
+            rime_facts::gbdt::LaunchFeatureRef {
+                work: &self.work_obj.get().inner,
+                programs: self.programs,
+                resident: self.resident,
+                warps: self.warps,
+                live_regs: self.live_regs,
+                shared_bytes_cta: self.shared_bytes_cta.unwrap_or(0),
+            }
+        }
+    }
+    impl rime_facts::quote::EmittedLaunchView for ParsedEmitted {
+        fn launch_name(&self) -> Option<&str> {
+            self.name.as_deref()
+        }
+    }
     let mut parsed = Vec::new();
     for item in launches.try_iter()? {
         let item = item?;
@@ -2724,33 +2741,14 @@ fn facts_quote_emitted<'py>(
         });
     }
 
-    let work_refs: Vec<PyRef<'py, PyWork>> = parsed
-        .iter()
-        .map(|entry| entry.work_obj.borrow(py))
-        .collect();
-    let borrowed: Vec<rime_facts::quote::EmittedLaunchRef<'_>> = parsed
-        .iter()
-        .zip(work_refs.iter())
-        .map(|(entry, work)| rime_facts::quote::EmittedLaunchRef {
-            name: entry.name.as_deref(),
-            work: &work.inner,
-            programs: entry.programs,
-            resident: entry.resident,
-            warps: entry.warps,
-            live_regs: entry.live_regs,
-            shared_bytes_cta: entry.shared_bytes_cta,
-        })
-        .collect();
-    let quoted = rime_facts::quote::quote_emitted_borrowed(
-        &borrowed,
+    let quoted = rime_facts::quote::quote_emitted_from(
+        &parsed,
         &handle.priced,
         family,
         profile.as_deref().map(|p| &p.inner),
         rime_facts::quote::EmittedQuoteOptions { by_kernel, per_kernel },
     )
     .map_err(val_err)?;
-    drop(borrowed);
-    drop(work_refs);
 
     let py_inputs = PyList::empty(py);
     for entry in parsed {
