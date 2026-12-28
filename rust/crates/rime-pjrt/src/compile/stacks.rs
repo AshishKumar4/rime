@@ -338,7 +338,7 @@ impl Assembly {
                     let Some(seed) = seed else { continue };
                     let mut writes = 0usize;
                     let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
-                        is_whole_bank_write(s, tensor, tensors, &mut writes)
+                        is_assembly_write(s, tensor, tensors, false, &mut writes)
                     });
                     if !in_place || writes == 0 { continue; }
                     steps[start].assembling.push((tensor, writes - 1));
@@ -368,7 +368,7 @@ impl Assembly {
             };
             let mut writes = 0usize;
             let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
-                is_direct_or_dus_write(s, tensor, tensors, &mut writes)
+                is_assembly_write(s, tensor, tensors, true, &mut writes)
             });
             if !in_place || writes == 0 { continue; }
             steps[start].assembling.push((tensor, writes - 1));
@@ -385,27 +385,16 @@ impl Assembly {
     }
 }
 
-fn is_whole_bank_write(s: &Step, tensor: usize, tensors: &[Tensor], writes: &mut usize) -> bool {
-    if matches!(s.action, Action::Barrier) { return true; }
-    let Action::Launch(k) = &s.action else { return false };
-    if k.launches.len() != 1 { return false; }
-    let mut out_hits = s.writes.iter().enumerate().filter(|&(_, &w)| Tensor::root(tensors, w) == tensor);
-    let Some((out_pos, &out_id)) = out_hits.next() else { return false };
-    if out_id != tensor || out_hits.next().is_some() { return false; }
-    let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
-    let Some((in_pos, &in_id)) = in_hits.next() else { return false };
-    if in_id != tensor || in_hits.next().is_some() { return false; }
-    if !k.updates.contains(&(out_pos, in_pos)) || !k.fill_inputs.contains(&in_pos) {
-        return false;
-    }
-    *writes += 1;
-    true
-}
-
-fn is_direct_or_dus_write(s: &Step, tensor: usize, tensors: &[Tensor], writes: &mut usize) -> bool {
+fn is_assembly_write(
+    s: &Step,
+    tensor: usize,
+    tensors: &[Tensor],
+    allow_views: bool,
+    writes: &mut usize,
+) -> bool {
     if matches!(s.action, Action::Barrier) { return true; }
     match &s.action {
-        Action::Zero => {
+        Action::Zero if allow_views => {
             if !s.reads.is_empty() || s.writes.len() != 1 { return false; }
             let w = s.writes[0];
             if Tensor::root(tensors, w) != tensor || w == tensor { return false; }
@@ -419,11 +408,12 @@ fn is_direct_or_dus_write(s: &Step, tensor: usize, tensors: &[Tensor], writes: &
             if out_hits.next().is_some() { return false; }
             if k.launches[0].cleared_results().any(|c| c == out_pos) { return false; }
             let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
-            if out_id != tensor {
+            if allow_views && out_id != tensor {
                 if in_hits.next().is_some() { return false; }
                 *writes += 1;
                 true
             } else {
+                if out_id != tensor { return false; }
                 let Some((in_pos, &in_id)) = in_hits.next() else { return false };
                 if in_id != tensor || in_hits.next().is_some() { return false; }
                 if !k.updates.contains(&(out_pos, in_pos)) || !k.fill_inputs.contains(&in_pos) {

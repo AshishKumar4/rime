@@ -973,7 +973,7 @@ impl Placer<'_> {
                     })
                     .collect()
             };
-            for (_output, result, prior, parts) in candidates {
+            for (output, result, prior, parts) in candidates {
                 let Some(&dst) = self.of.get(&result) else { continue };
                 let (root_dst, base_off) = self.tensors[dst].within.unwrap_or((dst, 0));
                 if self.tensors[root_dst].space != Space::Device {
@@ -1049,6 +1049,18 @@ impl Placer<'_> {
                             readers.push(wi);
                         }
                     }
+                    // If another surviving output of `work[nth]` (fused via `beside`) also loads
+                    // `reads[input_idx]`, record `nth` as an active reader of `tmp` so hazard and
+                    // zero-seed checks account for the surviving read of `view_k`.
+                    let shared_in_nth = match &frame.work[nth].doing {
+                        Doing::Loops(loops) => loops.parts.iter().any(|part| {
+                            part.stores.iter().any(|s| s.output != output)
+                                && part.nodes.iter().any(|n| {
+                                    matches!(n, rime_xla::loops::Node::Load { input, .. } if *input == input_idx)
+                                })
+                        }),
+                        _ => false,
+                    };
                     if bad_nth || writers.len() != 1 || writers[0] >= nth {
                         ok = false;
                         break;
@@ -1079,7 +1091,26 @@ impl Placer<'_> {
                         ok = false;
                         break;
                     }
-                    let last_user = readers.iter().copied().max().unwrap_or(writer);
+                    let mut last_user = readers.iter().copied().max().unwrap_or(writer);
+                    if shared_in_nth {
+                        last_user = last_user.max(nth);
+                        // If `work[nth]` has another output touching `root_dst`, forbid sharing.
+                        let other_touches_root = frame.work[nth]
+                            .writes
+                            .iter()
+                            .enumerate()
+                            .any(|(oi, &v)| {
+                                oi != output
+                                    && self
+                                        .of
+                                        .get(&self.views.is(v))
+                                        .is_some_and(|&t| Tensor::root(&self.tensors, t) == root_dst)
+                            });
+                        if other_touches_root {
+                            ok = false;
+                            break;
+                        }
+                    }
                     pieces.push((tmp, slice_off, slice_len, writer, last_user));
                 }
                 if !ok || pieces.is_empty() {

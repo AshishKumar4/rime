@@ -5049,7 +5049,18 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         assert_eq!(views, 2, "both h0 and h1 gemms must write directly into `within` views of the bank");
         assert!(
             compiled.steps.iter().any(|s| matches!(s.action, Action::Zero)),
-            "Action::Zero must stay when an intervening reader reads an early slice"
+            "Action::Zero must stay when an intervening reader reads an early slice; steps={:?}",
+            compiled
+                .steps
+                .iter()
+                .map(|s| (&s.reads, &s.writes, &s.assembling, match &s.action {
+                    Action::Launch(k) => k.name.as_str(),
+                    Action::Zero => "Zero",
+                    Action::Copy => "Copy",
+                    Action::Barrier => "Barrier",
+                    _ => "Other",
+                }))
+                .collect::<Vec<_>>()
         );
     }
 
