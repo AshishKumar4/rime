@@ -2200,6 +2200,28 @@ pub fn derive_prefill_resources(
     })
 }
 
+/// Single owner for promoting 1-consumer Blackwell forward CTAs (`192` threads) to a full
+/// producer warpgroup (`256` threads) when 2 CTAs/SM fit in SMEM + TMEM so `setmaxnreg (48, 200)`
+/// + `.maxnreg 128` sustains 2 CTAs/SM with zero spills.
+pub(crate) const fn blackwell_fwd_promote_2cta_threads(
+    facts: NvidiaTargetFacts,
+    cta_div: u32,
+    threads_per_block: u32,
+    tmem_columns: u32,
+    smem_bytes: u32,
+) -> u32 {
+    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && cta_div == 1
+        && threads_per_block == 192
+        && tmem_columns <= 256
+        && (smem_bytes as u64 + facts.reserved_smem_per_cta as u64) * 2 <= facts.smem_per_sm as u64
+    {
+        256
+    } else {
+        threads_per_block
+    }
+}
+
 #[allow(clippy::too_many_arguments)] fn try_prefill_candidate(
     facts: NvidiaTargetFacts,
     is_bwd: bool,
@@ -2220,7 +2242,7 @@ pub fn derive_prefill_resources(
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
     // own.
-    let res = if delta_of_output(is_bwd, makes) {
+    let mut res = if delta_of_output(is_bwd, makes) {
         output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim, split_grads, accurate)?
     } else {
         derive_prefill_resources(PrefillTileConfig {
@@ -2245,6 +2267,15 @@ pub fn derive_prefill_resources(
             ordered_band: is_bwd && makes.ordered_band,
         })?
     };
+    if !is_bwd {
+        res.threads_per_block = blackwell_fwd_promote_2cta_threads(
+            facts,
+            1,
+            res.threads_per_block,
+            res.tmem_columns,
+            res.smem_bytes,
+        );
+    }
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }

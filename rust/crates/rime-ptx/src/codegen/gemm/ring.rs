@@ -5781,7 +5781,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%rd_gath", "%rd_b_col_all", "%rd_b_col_s", "%rd_acc_in", "%rd_acc_grp", "%rd_acc_g",
                 "%rd_dw", "%rd_dw_g", "%rd_dw_stride", "%rd_smem", "%rd_pbar", "%rd_ep_off",
                 "%rd_ep_ptr", "%rd_ep_ptr0", "%rd_ep_ptr1", "%rd_ep_ptr2", "%rd_ep_ptr3",
-                "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_red_ptr",
+                "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_acc_ptr2", "%rd_acc_ptr3", "%rd_red_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", drain_regs),

@@ -733,13 +733,13 @@ impl AttentionCodegenSpec {
             // `.maxnreg 128` sustains 2 CTAs/SM (`200` regs for softmax, 0 spills, 2x occupancy).
             let unused_codes_192 =
                 codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
-            if cta_div == 1
-                && res.threads_per_block == 192
-                && res.tmem_columns <= 256
-                && (u64::from(res.smem_bytes - unused_codes_192)
-                    + u64::from(facts.reserved_smem_per_cta))
-                    * 2
-                    <= u64::from(facts.smem_per_sm)
+            if plan::blackwell_fwd_promote_2cta_threads(
+                facts,
+                cta_div,
+                res.threads_per_block,
+                res.tmem_columns,
+                res.smem_bytes - unused_codes_192,
+            ) == 256
             {
                 let input256 = self.blackwell_fwd_input(family, cta_div, 256, facts.max_smem_bytes);
                 let smem256 = if let Some(choice256) = blackwell_fwd_choice(input256) {
@@ -754,10 +754,13 @@ impl AttentionCodegenSpec {
                     None
                 };
                 if let Some(smem256) = smem256
-                    && (u64::from(smem256 - unused_codes_192)
-                        + u64::from(facts.reserved_smem_per_cta))
-                        * 2
-                        <= u64::from(facts.smem_per_sm)
+                    && plan::blackwell_fwd_promote_2cta_threads(
+                        facts,
+                        cta_div,
+                        res.threads_per_block,
+                        res.tmem_columns,
+                        smem256 - unused_codes_192,
+                    ) == 256
                 {
                     res.threads_per_block = 256;
                     res.smem_bytes = smem256;

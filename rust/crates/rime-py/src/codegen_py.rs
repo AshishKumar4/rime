@@ -2995,16 +2995,13 @@ fn codegen_plan_attention_launch<'py>(
         req.kind,
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
     );
-    let planned = cheapest_attention_request_with_admit(req, (1, 1), &facts, |candidate| {
-        if !is_prefill {
-            return Ok(());
-        }
+    let build_prefill_spec = |candidate: &rime_ptx::codegen::attention::plan::AttentionLaunchPlan| {
         let direction = if matches!(req.kind, AttentionScheduleKind::PrefillForward) {
             AttentionDirection::Forward
         } else {
             AttentionDirection::BackwardDkvDq
         };
-        let spec = AttentionCodegenSpec {
+        AttentionCodegenSpec {
             symbol: "rime_attn_py_plan".into(),
             target_sm: sm,
             direction,
@@ -3033,12 +3030,24 @@ fn codegen_plan_attention_launch<'py>(
             },
             kv_splits: candidate.kv_splits,
             packed_heads: candidate.gqa_group_tile,
-        };
-        plan_attention_with_facts(&spec, facts).map(|_| ())
+        }
+    };
+    let planned = cheapest_attention_request_with_admit(req, (1, 1), &facts, |candidate| {
+        if !is_prefill {
+            return Ok(());
+        }
+        plan_attention_with_facts(&build_prefill_spec(candidate), facts).map(|_| ())
     });
     let d = PyDict::new(py);
     match planned {
-        Ok((_, plan)) => {
+        Ok((_, mut plan)) => {
+            if is_prefill
+                && let Ok(final_plan) = plan_attention_with_facts(&build_prefill_spec(&plan), facts)
+            {
+                plan.threads_per_block = final_plan.threads_per_block;
+                plan.smem_bytes = final_plan.smem_bytes;
+                plan.tmem_columns = final_plan.tmem_columns;
+            }
             d.set_item("admitted", true)?;
             d.set_item("reason", py.None())?;
             d.set_item("family", format!("{:?}", plan.family))?;

@@ -14129,6 +14129,49 @@ mod tests {
                 .unwrap();
         assert!(searched_h.tile_m == 64 && searched_h.tile_n >= 128);
 
+        // 2b. Blackwell 1-split FP32 accumulating TGMM (`128x128x64`, `batch=4` coalesced_acc)
+        // declares `%rd_acc_ptr2..3` and certifies cleanly.
+        let tgmm_acc_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 128,
+            n: 128,
+            k: 128,
+            groups: 2,
+            persistent: true,
+            uses_clc: false,
+            uses_pdl: false,
+            accumulate: true,
+            tiled_scales: false,
+            accurate: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_stages: 4,
+            requested_splits: 1,
+        };
+        let tgmm_acc_k = emit_grouped_tgmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: tgmm_acc_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+        )
+        .expect("Blackwell 1-split FP32 accumulating TGMM must certify with batch=4");
+        assert!(
+            tgmm_acc_k.ptx_text.contains("@%p_ep_ok3 ld.global.v4.f32"),
+            "expected batch=4 coalesced_acc in TGMM PTX"
+        );
+
         // 3. Blackwell `local_m=64` and `local_m=128` Dense BF16 GEMMs use the warp-local
         // coalesced SMEM store path (`smem_bytes >= base + local_m * 32`) and match exact math.
         for (m, n, k, tm) in [(64u32, 64u32, 64u32, 64u32), (128, 128, 64, 128)] {

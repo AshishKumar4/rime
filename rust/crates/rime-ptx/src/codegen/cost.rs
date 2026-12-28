@@ -3342,7 +3342,18 @@ fn attention_launch_entries_with_grid(
                 ));
             let feature_programs = base_mult * i64::from(req.batch);
             let programs = if p_ctas > 0 { base_mult * i64::from(p_ctas) } else { feature_programs };
-            let threads = if p_ctas > 0 { 256 } else { eff_plan.threads_per_block };
+            let final_smem = smem_override.unwrap_or(eff_plan.smem_bytes);
+            let threads = if p_ctas > 0 {
+                256
+            } else {
+                crate::codegen::attention::plan::blackwell_fwd_promote_2cta_threads(
+                    *facts,
+                    if eff_plan.uses_cta_group_2 { 2 } else { 1 },
+                    eff_plan.threads_per_block,
+                    eff_plan.tmem_columns,
+                    final_smem,
+                )
+            };
             let consumers = match eff_plan.family {
                 NvidiaIsaFamily::BlackwellTcgen05Tmem => {
                     blackwell_prefill_consumers(eff_plan.block_q / if eff_plan.uses_cta_group_2 { 2 } else { 1 })
@@ -3359,7 +3370,7 @@ fn attention_launch_entries_with_grid(
                 programs,
                 feature_programs,
                 threads,
-                smem_override.unwrap_or(eff_plan.smem_bytes),
+                final_smem,
                 eff_plan.tmem_columns,
                 serial,
                 0.0,
