@@ -527,7 +527,8 @@ impl Page {
         }
     }
 
-    fn fill(&mut self, words: u64, val: Val) {
+    /// Makes `val` what each of `words` holds.
+    pub(super) fn fill(&mut self, words: u64, val: Val) {
         if words == u64::MAX {
             self.vals = Vals::Alike(val);
         } else {

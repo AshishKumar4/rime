@@ -4110,6 +4110,10 @@ impl<'a> Machine<'a> {
         for part in parts(self.shared_span(at, bytes)?, bytes_in(at, bytes), access.lane) {
             if overlap.is_none() && part.bytes == WHOLE {
                 self.ctas[c].smem.overwrite(&part, val, access.class);
+            } else if part.bytes == WHOLE {
+                let page = &mut self.ctas[c].smem.pages[part.page];
+                page.fill(part.words, val);
+                page.note_write(&part, access.class, overlap, &self.events);
             } else {
                 self.put(c, &part, access.class, overlap, |_| val);
             }

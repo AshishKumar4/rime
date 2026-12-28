@@ -6020,7 +6020,7 @@ mod tests {
     }
 
     /// Which of two counters a thread adds to is the data's to say, so what either holds then is not known, the last one's
-    /// count no more than the first's: an address made of it is refused.
+    /// count no more than the first's: a store at an address made of it is refused.
     #[test]
     fn a_counter_the_data_picks_holds_no_known_count() {
         let kernel = |read: &str| {
@@ -6048,9 +6048,9 @@ mod tests {
         };
         assert_eq!(kernel("ld.shared.u32 %r4, [%r1+4];"), Ok(()));
         for counter in ["%r1", "%r1+4"] {
-            let read = format!("ld.shared.u32 %r4, [{counter}]; shl.b32 %r5, %r4, 2; ld.shared.u32 %r6, [%r5];");
-            let known = kernel(&read).expect_err("the data picks the counter");
-            assert!(known.contains("a shared-memory address depends on"), "{counter}: {known}");
+            let stored = format!("ld.shared.u32 %r4, [{counter}]; shl.b32 %r5, %r4, 2; bar.sync 0; @%p0 st.shared.u32 [%r5], %r1;");
+            let unknown = kernel(&stored).expect_err("the data picks the counter");
+            assert!(unknown.contains("a shared-memory address depends on"), "{counter}: {unknown}");
         }
     }
 
