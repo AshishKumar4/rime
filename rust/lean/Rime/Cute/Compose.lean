@@ -265,6 +265,22 @@ private theorem posModeSize_le_modeListSize (ms : List layout.Mode)
         _ ≤ m.shape.val * posModeSize xs := Nat.mul_le_mul_right _ hm
         _ ≤ m.shape.val * modeListSize xs := Nat.mul_le_mul_left _ hxs
 
+theorem crd2idxMod_le_spanSum (ms : List layout.Mode) (k : ℕ)
+    (hok : ∀ m ∈ ms, ModeOk m) :
+    crd2idxMod ms k ≤ modeListSpanSum ms := by
+  induction ms generalizing k with
+  | nil => simp [crd2idxMod, crd2idxModPrefix, modeListSpanSum]
+  | cons m xs ih =>
+    have hm : 0 < m.shape.val := hok m (List.mem_cons_self ..)
+    have hxs : ∀ x ∈ xs, ModeOk x := fun x hx => hok x (List.mem_cons_of_mem m hx)
+    rw [crd2idxMod_cons, modeListSpanSum_cons]
+    have hmod_le : k % m.shape.val ≤ m.shape.val - 1 := by
+      have := Nat.mod_lt k hm; omega
+    have h1 : k % m.shape.val * m.stride.val ≤ (m.shape.val - 1) * m.stride.val :=
+      Nat.mul_le_mul_right _ hmod_le
+    have h2 := ih (k / m.shape.val) hxs
+    omega
+
 private theorem crd2idxPrefix_lt_cosize (ms : List layout.Mode) (idx : ℕ)
     (hok : ∀ m ∈ ms, ModeOk m) (hidx : idx < modeListSize ms) :
     crd2idxPrefix ms idx ms.length < modeListCosize ms := by
@@ -272,23 +288,7 @@ private theorem crd2idxPrefix_lt_cosize (ms : List layout.Mode) (idx : ℕ)
     rw [getElem!_pos ms j hj]; exact hok _ (List.getElem_mem hj)
   rw [← crd2idxMod_eq_crd2idx ms idx hok_j hidx]
   unfold modeListCosize
-  have hle : ∀ (l : List layout.Mode) (k : ℕ), (∀ m ∈ l, ModeOk m) →
-      crd2idxMod l k ≤ modeListSpanSum l := by
-    intro l
-    induction l with
-    | nil => intro _ _; simp [crd2idxMod, crd2idxModPrefix, modeListSpanSum]
-    | cons m xs ih =>
-      intro k hokl
-      have hm : 0 < m.shape.val := hokl m (List.mem_cons_self ..)
-      have hxs : ∀ x ∈ xs, ModeOk x := fun x hx => hokl x (List.mem_cons_of_mem m hx)
-      rw [crd2idxMod_cons, modeListSpanSum_cons]
-      have hmod_le : k % m.shape.val ≤ m.shape.val - 1 := by
-        have := Nat.mod_lt k hm; omega
-      have h1 : k % m.shape.val * m.stride.val ≤ (m.shape.val - 1) * m.stride.val :=
-        Nat.mul_le_mul_right _ hmod_le
-      have h2 := ih (k / m.shape.val) hxs
-      omega
-  have := hle ms idx hok
+  have := crd2idxMod_le_spanSum ms idx hok
   omega
 
 private theorem pow2_lt_64_bound {n : ℕ} (h : 2 ^ n < 2 ^ 64) : n < 64 := by

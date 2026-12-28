@@ -30822,7 +30822,7 @@ def codegen.rows.plan.derive_row_warps
       then
         if width_hint > 0#u32
         then if width_hint <= 128#u32
-             then ok 2#u32
+             then ok 1#u32
              else ok 4#u32
         else ok 4#u32
       else
@@ -30992,7 +30992,7 @@ def codegen.rows.plan.derive_persistent_ctas
           ok (core.result.Result.Err
             codegen.rows.plan.RowSpecError.InvalidThreadsPerBlock)
         else
-          let by_warps ← 8#u32 / warps
+          let by_warps ← 32#u32 / warps
           let per_sm ← if by_warps > 2#u32
                          then ok by_warps
                          else ok 2#u32

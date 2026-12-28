@@ -586,8 +586,12 @@ impl Stage4RowsPlan {
                     };
                     Some((RowPriceSpec::MixedSources(*spec, *opts), rows, cols))
                 }
-                Self::GatedRead { spec, .. } if spec.threads_per_block == 0 => Some((
-                    RowPriceSpec::GatedRead(*spec),
+                Self::GatedRead {
+                    spec,
+                    streams_prologue,
+                    cotangent,
+                } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::GatedRead(*spec, streams_prologue.is_some() || cotangent.is_some()),
                     dim_u32(op0, 0)?,
                     div_u32(op0, 1, spec.ways)?,
                 )),

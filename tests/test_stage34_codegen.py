@@ -469,9 +469,10 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     p4096 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=4096)
     assert p4096["admitted"] is True and p4096["warps_per_block"] == 8
     # Active target facts override canonical SM facts without changing target_sm.
-    p_h100_sxm = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024)
-    p_h100_pcie = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024, sm_count=114)
-    assert p_h100_sxm["persistent_ctas"] == 528 and p_h100_pcie["persistent_ctas"] == 456
+    # 2 warps/block targets 32/2 = 16 CTAs/SM -> 132*16 = 2112 (H100 SXM) vs 114*16 = 1824 (PCIe).
+    p_h100_sxm = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=4096)
+    p_h100_pcie = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=4096, sm_count=114)
+    assert p_h100_sxm["persistent_ctas"] == 2112 and p_h100_pcie["persistent_ctas"] == 1824
     p_tight_smem = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=2560, smem_per_block_optin=4096)
     assert p_tight_smem["admitted"] is True and p_tight_smem["cache_tier"] == "streaming"
     # Unsupported CUDA targets (e.g. sm_110a) return a typed decline instead of raising ValueError.
@@ -603,15 +604,19 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     with pytest.raises(ValueError):
         rime.codegen_emit_sinkhorn_ptx("sm_120a", dim=8, backward=True, threads_per_block=128)
 
-    # Gate-first BF16 stages FP32 (`2x` IO bytes) for wide block-per-row widths so staged and
-    # streaming agree bit-for-bit, while narrow rows (<=512B) stay register-resident with 0 SMEM.
-    gf_staged = rime.codegen_emit_row_norm_ptx(
+    # Gate-first BF16 stages FP32 (`2x` IO bytes) for wide block-per-row widths (> threads*vlen),
+    # keeps scratch-only SMEM on single-reg multi-warp (D=512, 64 threads), and uses 0 SMEM on WPR (<=512B).
+    gf_single = rime.codegen_emit_row_norm_ptx(
         "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=512
+    )
+    gf_staged = rime.codegen_emit_row_norm_ptx(
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=576
     )
     gf_stream = rime.codegen_emit_row_norm_ptx(
         "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=0
     )
-    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 512 * 4
+    assert gf_single["smem_bytes"] == gf_stream["smem_bytes"]
+    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 576 * 4
     gf_narrow = rime.codegen_emit_row_norm_ptx(
         "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
     )

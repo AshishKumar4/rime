@@ -831,14 +831,14 @@ fn try_split_row_norm(
                 let gr_rows = u32::try_from(*rows).ok()?;
                 let gr_cols = u32::try_from(*cols).ok()?;
                 let fused_gr_s = row_plan_seconds(
-                    RowPriceSpec::GatedRead(spec),
+                    RowPriceSpec::GatedRead(spec, true),
                     gr_rows,
                     gr_cols,
                     &target,
                 )
                 .ok()?;
                 let bare_gr_s = row_plan_seconds(
-                    RowPriceSpec::GatedRead(bare_spec),
+                    RowPriceSpec::GatedRead(bare_spec, false),
                     gr_rows,
                     gr_cols,
                     &target,
