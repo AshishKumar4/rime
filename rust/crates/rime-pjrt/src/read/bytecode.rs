@@ -814,10 +814,7 @@ mod tests {
             named: Vec::new(),
             module: Module {
                 types: vec![Type::Element("i1".into()), Type::Element("i32".into())],
-                attrs: Vec::new(),
-                ops: Vec::new(),
-                blocks: Vec::new(),
-                values: Vec::new(),
+                ..Module::default()
             },
         };
         let mut data_true = Cursor::new(&[0u8, 1u8]);
