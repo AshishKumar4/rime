@@ -659,14 +659,14 @@ impl Part {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }
         }
-        // By their ABIs, which hold a digest of the code, in deterministic program order. Kernels that do
-        // different things may have one symbol.
-        let mut seen_abis = HashSet::new();
+        // By their ABIs, which hold a digest of the code, in the program's order. Kernels that do different things may
+        // have one symbol.
+        let mut seen = HashSet::new();
         let mut kernels: Vec<(_, &Launch)> = Vec::new();
         for_each(&compiled.steps, &mut |step| {
             if let Action::Launch(kernel) = &step.action {
                 for launch in &kernel.launches {
-                    if seen_abis.insert(&launch.code.abi) {
+                    if seen.insert(&launch.code.abi) {
                         kernels.push((&launch.code.abi, launch));
                     }
                 }
@@ -1050,15 +1050,12 @@ impl Writer<'_> {
 }
 
 /// Each of `kernels`, which the driver compiles for `gpu` as it loads them, on as many threads as there are to compile
-/// them at once (preserving input order directly when single-threaded).
+/// them at once, each its share in their order.
 fn load_kernels<K: Eq + std::hash::Hash + Send>(
     gpu: &Gpu,
     kernels: Vec<(K, &Launch)>,
 ) -> Result<HashMap<K, LoadedKernel>, Error> {
     let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(kernels.len().max(1));
-    if workers <= 1 {
-        return kernels.into_iter().map(|(key, code)| Ok((key, load_kernel(gpu, code)?))).collect();
-    }
     let share = kernels.len().div_ceil(workers);
     std::thread::scope(|scope| {
         let mut left = kernels;

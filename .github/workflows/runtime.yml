@@ -42,7 +42,7 @@ jobs:
           key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}
           restore-keys: runtime-${{ runner.os }}-
 
-      - name: Restore rolling runtime Cargo target
+      - name: Restore the runtime's Cargo target
         id: runtime-target
         uses: actions/cache/restore@v4
         with:
@@ -52,7 +52,8 @@ jobs:
             runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}-
             runtime-target-${{ runner.os }}-
 
-      - name: Restore content-addressed nvgpu-lean launch cache
+      # What nvgpu-lean simulated before: a launch found here, by all its result depends on, is not simulated again.
+      - name: Restore the emulated GPUs' recorded launches
         id: launch-cache
         uses: actions/cache/restore@v4
         with:
@@ -116,33 +117,26 @@ jobs:
           # execute the cancellation path even when no fourth launch arrives.
           NVGPU_LEAN_GPU=b200x4 NVGPU_LEAN_GANG_MS=5000 sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml \
             --release --locked --lib -- --ignored running:: --test-threads=1
-          cache_dir="$HOME/.cache/dew/nvgpu-launch-cache"
-          mkdir -p "$cache_dir"
-          before_count=$(find "$cache_dir" -type f -name '*.nvlc' | wc -l)
-          before_sig=$(find "$cache_dir" -type f -name '*.nvlc' | sort | sha256sum | awk '{print $1}')
-          NVGPU_LEAN_LAUNCH_CACHE="$cache_dir" \
-            PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
+          launches="$HOME/.cache/dew/nvgpu-launch-cache"
+          mkdir -p "$launches"
+          touch "$RUNNER_TEMP/began"
+          NVGPU_LEAN_LAUNCH_CACHE="$launches" PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py
-          # Expire entries untouched for 7 days so superseded kernel builds never accumulate.
-          find "$cache_dir" -type f -name '*.nvlc' -mtime +7 -delete
-          after_count=$(find "$cache_dir" -type f -name '*.nvlc' | wc -l)
-          after_sig=$(find "$cache_dir" -type f -name '*.nvlc' | sort | sha256sum | awk '{print $1}')
-          echo "nvgpu-lean launch cache: $before_count -> $after_count entries ($(du -sh "$cache_dir" | awk '{print $1}'))"
-          if [ "$after_sig" != "$before_sig" ]; then
-            echo "launch_cache_dirty=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "launch_cache_dirty=false" >> "$GITHUB_OUTPUT"
-          fi
+          # A launch recorded a week ago is simulated again where it is still asked for, so the cache keeps no kernel's
+          # every past.
+          find "$launches" -name '*.nvlc' -mtime +7 -delete
+          du -sh "$launches"
+          echo "recorded=$(find "$launches" -name '*.nvlc' -newer "$RUNNER_TEMP/began" | wc -l)" >> "$GITHUB_OUTPUT"
 
-      - name: Save rolling runtime Cargo target on main or initial seed
+      - name: Keep the runtime's Cargo target, on main or where there was none
         if: (github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true') || steps.runtime-target.outputs.cache-matched-key == ''
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target-runtime
           key: ${{ steps.runtime-target.outputs.cache-primary-key }}
 
-      - name: Save nvgpu-lean launch cache when updated on main or initial seed
-        if: steps.jax-cuda.outputs.launch_cache_dirty == 'true' && (github.ref == 'refs/heads/main' || steps.launch-cache.outputs.cache-matched-key == '')
+      - name: Keep the emulated GPUs' recorded launches, on main or where there were none
+        if: steps.jax-cuda.outputs.recorded != '0' && (github.ref == 'refs/heads/main' || steps.launch-cache.outputs.cache-matched-key == '')
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/nvgpu-launch-cache
