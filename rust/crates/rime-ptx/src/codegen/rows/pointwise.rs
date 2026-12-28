@@ -1439,6 +1439,37 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
         // Shared backward per-column term computation (Pass 1, hooked Pass 2, and unhooked Pass 2):
         // expects `%f_val` = collapsed read, `%rd_coff = %r_col * elem_bytes`, `%f_mult`.
         // Leaves `%f_dy` (post-epilogue), `%f_xhat` (post-after_cast), `%f_w`, and `%f_m = %f_dy * %f_w`.
+        let emit_mhc_epilogue_deriv =
+            |body: &mut Vec<String>, advance_col: bool, col_reg: &str, xr: &str, dyr: &str, wr: &str| {
+                if let Some(ep) = hooks.epilogue {
+                    if advance_col {
+                        body.push(format!("add.u32 {col_reg}, {col_reg}, 1;"));
+                    }
+                    emit_mhc_preact_f32(
+                        body,
+                        "%f_ypre",
+                        xr,
+                        spec.has_weight.then_some(wr),
+                        opts,
+                        spec,
+                        true,
+                    );
+                    let outs = emit_program_at(
+                        body,
+                        ep,
+                        RowHookRole::Epilogue,
+                        &["%f_ypre"],
+                        "%r_row",
+                        col_reg,
+                        "%r_rows",
+                        "%r_cols",
+                        spec.accurate,
+                    );
+                    if let Some(slope_reg) = outs.first() {
+                        body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
+                    }
+                }
+            };
         let emit_cb_bwd_col_terms = |body: &mut Vec<String>| {
             if out_bytes == elem_bytes {
                 body.push("add.u64 %rd_ptr, %rd_dy_row, %rd_coff;".into());
@@ -1462,31 +1493,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             if spec.after_cast {
                 emit_round_to_io_f32(body, "%f_xhat", out_dtype);
             }
-            if let Some(ep) = hooks.epilogue {
-                emit_mhc_preact_f32(
-                    body,
-                    "%f_ypre",
-                    "%f_val",
-                    spec.has_weight.then_some("%f_w"),
-                    opts,
-                    spec,
-                    true,
-                );
-                let outs = emit_program_at(
-                    body,
-                    ep,
-                    RowHookRole::Epilogue,
-                    &["%f_ypre"],
-                    "%r_row",
-                    "%r_col",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                );
-                if let Some(slope_reg) = outs.first() {
-                    body.push(format!("mul.f32 %f_dy, %f_dy, {slope_reg};"));
-                }
-            }
+            emit_mhc_epilogue_deriv(body, false, "%r_col", "%f_val", "%f_dy", "%f_w");
             if spec.has_weight {
                 body.push("mul.f32 %f_m, %f_dy, %f_w;".into());
             } else {
@@ -1677,34 +1684,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 let xr = x_vec[i];
                 let dyr = dy_vec[i];
                 let wr = w_vec[i];
-                if let Some(ep) = hooks.epilogue {
-                    if i > 0 {
-                        body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
-                    }
-                    emit_mhc_preact_f32(
-                        &mut body,
-                        "%f_ypre",
-                        xr,
-                        spec.has_weight.then_some(wr),
-                        opts,
-                        spec,
-                        true,
-                    );
-                    let outs = emit_program_at(
-                        &mut body,
-                        ep,
-                        RowHookRole::Epilogue,
-                        &["%f_ypre"],
-                        "%r_row",
-                        "%r_hcol",
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
-                    );
-                    if let Some(slope_reg) = outs.first() {
-                        body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
-                    }
-                }
+                emit_mhc_epilogue_deriv(&mut body, i > 0, "%r_hcol", xr, dyr, wr);
                 if spec.has_weight {
                     body.push(format!("mul.f32 %f_m, {dyr}, {wr};"));
                 } else {
@@ -1916,34 +1896,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 if spec.after_cast {
                     emit_round_to_io_f32(&mut body, "%f_xhat", out_dtype);
                 }
-                if let Some(ep) = hooks.epilogue {
-                    if i > 0 {
-                        body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
-                    }
-                    emit_mhc_preact_f32(
-                        &mut body,
-                        "%f_ypre",
-                        xr,
-                        spec.has_weight.then_some(wr),
-                        opts,
-                        spec,
-                        true,
-                    );
-                    let outs = emit_program_at(
-                        &mut body,
-                        ep,
-                        RowHookRole::Epilogue,
-                        &["%f_ypre"],
-                        "%r_row",
-                        "%r_hcol",
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
-                    );
-                    if let Some(slope_reg) = outs.first() {
-                        body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
-                    }
-                }
+                emit_mhc_epilogue_deriv(&mut body, i > 0, "%r_hcol", xr, dyr, wr);
                 if spec.has_weight {
                     body.push(format!("mul.f32 %f_m, {dyr}, {wr};"));
                     body.push(format!("mul.f32 {}, {dyr}, %f_xhat;", dw_vec[i]));

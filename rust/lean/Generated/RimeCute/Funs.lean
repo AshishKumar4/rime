@@ -33,6 +33,222 @@ set_option linter.concreteInstances false
     Visibility: public -/
 @[global_simps, irreducible] def copy.TMA_MAX_RANK : Std.Usize := 5#usize
 
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::element_bytes]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+def copy.TmaDataType.element_bytes
+  (self : copy.TmaDataType) : Result (Option Std.U64) := do
+  match self with
+  | copy.TmaDataType.Uint8 => ok (some 1#u64)
+  | copy.TmaDataType.Uint16 => ok (some 2#u64)
+  | copy.TmaDataType.Uint32 => ok (some 4#u64)
+  | copy.TmaDataType.Int32 => ok (some 4#u64)
+  | copy.TmaDataType.Uint64 => ok (some 8#u64)
+  | copy.TmaDataType.Int64 => ok (some 8#u64)
+  | copy.TmaDataType.Float16 => ok (some 2#u64)
+  | copy.TmaDataType.Float32 => ok (some 4#u64)
+  | copy.TmaDataType.Float64 => ok (some 8#u64)
+  | copy.TmaDataType.BFloat16 => ok (some 2#u64)
+  | copy.TmaDataType.Float32Ftz => ok (some 4#u64)
+  | copy.TmaDataType.TFloat32 => ok (some 4#u64)
+  | copy.TmaDataType.TFloat32Ftz => ok (some 4#u64)
+  | copy.TmaDataType.U4x16Align8B => ok none
+  | copy.TmaDataType.U4x16Align16B => ok none
+  | copy.TmaDataType.U6x16Align16B => ok none
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_extent_bytes]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+def copy.TmaDataType.inner_extent_bytes
+  (self : copy.TmaDataType) (elems : Std.U64) :
+  Result (core.result.Result Std.U64 copy.TmaSpecError)
+  := do
+  let o ← copy.TmaDataType.element_bytes self
+  match o with
+  | none =>
+    if elems = 0#u64
+    then
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        0#u64))
+    else
+      let b ← core.num.U64.is_multiple_of elems 16#u64
+      if b
+      then
+        let groups ← elems / 16#u64
+        let group_bytes ←
+          match self with
+          | copy.TmaDataType.Uint8 => ok 0#u64
+          | copy.TmaDataType.Uint16 => ok 0#u64
+          | copy.TmaDataType.Uint32 => ok 0#u64
+          | copy.TmaDataType.Int32 => ok 0#u64
+          | copy.TmaDataType.Uint64 => ok 0#u64
+          | copy.TmaDataType.Int64 => ok 0#u64
+          | copy.TmaDataType.Float16 => ok 0#u64
+          | copy.TmaDataType.Float32 => ok 0#u64
+          | copy.TmaDataType.Float64 => ok 0#u64
+          | copy.TmaDataType.BFloat16 => ok 0#u64
+          | copy.TmaDataType.Float32Ftz => ok 0#u64
+          | copy.TmaDataType.TFloat32 => ok 0#u64
+          | copy.TmaDataType.TFloat32Ftz => ok 0#u64
+          | copy.TmaDataType.U4x16Align8B => ok 8#u64
+          | copy.TmaDataType.U4x16Align16B => ok 16#u64
+          | copy.TmaDataType.U6x16Align16B => ok 16#u64
+        let o1 ← lift (U64.checked_mul groups group_bytes)
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+        | some b1 => ok (core.result.Result.Ok b1)
+      else
+        ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+          0#u64))
+  | some elem_bytes =>
+    let o1 ← lift (U64.checked_mul elems elem_bytes)
+    match o1 with
+    | none => ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+    | some b => ok (core.result.Result.Ok b)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_elems_for_bytes]:
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+def copy.TmaDataType.inner_elems_for_bytes
+  (self : copy.TmaDataType) (bytes : Std.U64) :
+  Result (core.result.Result Std.U32 copy.TmaSpecError)
+  := do
+  let o ← copy.TmaDataType.element_bytes self
+  match o with
+  | none =>
+    match self with
+    | copy.TmaDataType.Uint8 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Uint16 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Uint32 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Int32 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Uint64 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Int64 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Float16 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Float32 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Float64 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.BFloat16 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.Float32Ftz =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.TFloat32 =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.TFloat32Ftz =>
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    | copy.TmaDataType.U4x16Align8B =>
+      let b ← core.num.U64.is_multiple_of bytes 8#u64
+      if b
+      then
+        let i ← bytes / 8#u64
+        let o1 ← lift (U64.checked_mul i 16#u64)
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+        | some e =>
+          if e = 0#u64
+          then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+          else
+            let i1 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+            if e > i1
+            then
+              ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+            else
+              let i2 ← lift (UScalar.cast .U32 e)
+              ok (core.result.Result.Ok i2)
+      else
+        ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+          bytes))
+    | copy.TmaDataType.U4x16Align16B =>
+      let b ← core.num.U64.is_multiple_of bytes 16#u64
+      if b
+      then
+        let i ← bytes / 16#u64
+        let o1 ← lift (U64.checked_mul i 16#u64)
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+        | some e =>
+          if e = 0#u64
+          then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+          else
+            let i1 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+            if e > i1
+            then
+              ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+            else
+              let i2 ← lift (UScalar.cast .U32 e)
+              ok (core.result.Result.Ok i2)
+      else
+        ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+          bytes))
+    | copy.TmaDataType.U6x16Align16B =>
+      let b ← core.num.U64.is_multiple_of bytes 16#u64
+      if b
+      then
+        let i ← bytes / 16#u64
+        let o1 ← lift (U64.checked_mul i 16#u64)
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+        | some e =>
+          if e = 0#u64
+          then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+          else
+            let i1 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+            if e > i1
+            then
+              ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+            else
+              let i2 ← lift (UScalar.cast .U32 e)
+              ok (core.result.Result.Ok i2)
+      else
+        ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+          bytes))
+  | some elem_bytes =>
+    if elem_bytes = 0#u64
+    then
+      ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+        bytes))
+    else
+      let b ← core.num.U64.is_multiple_of bytes elem_bytes
+      if b
+      then
+        let elems ← bytes / elem_bytes
+        if elems = 0#u64
+        then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+        else
+          let i ← lift (UScalar.cast .U64 core.num.U32.MAX)
+          if elems > i
+          then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+          else
+            let i1 ← lift (UScalar.cast .U32 elems)
+            ok (core.result.Result.Ok i1)
+      else
+        ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid
+          bytes))
+
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::from_code]:
     Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
@@ -2840,6 +3056,219 @@ def layout.AxisProjection.project
   (self : layout.AxisProjection) (rank : Std.U64) : Result Std.U64 := do
   layout.AxisProjection.project_loop self rank 0#u64 0#usize
 
+/-- [rime_cute::mma::{rime_cute::mma::MmaOperandType}::elem_bits]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.MmaOperandType.elem_bits
+  (self : mma.MmaOperandType) : Result subbyte.ElementBits := do
+  match self with
+  | mma.MmaOperandType.Bf16 => ok subbyte.ElementBits.Bits16
+  | mma.MmaOperandType.F16 => ok subbyte.ElementBits.Bits16
+  | mma.MmaOperandType.Tf32 => ok subbyte.ElementBits.Bits32
+  | mma.MmaOperandType.Fp8 => ok subbyte.ElementBits.Bits8
+  | mma.MmaOperandType.NvFp4 => ok subbyte.ElementBits.Bits4
+  | mma.MmaOperandType.MxFp4 => ok subbyte.ElementBits.Bits4
+
+/-- [rime_cute::subbyte::{rime_cute::subbyte::ElementBits}::bits]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.ElementBits.bits
+  (self : subbyte.ElementBits) : Result Std.U32 := do
+  match self with
+  | subbyte.ElementBits.Bits2 => ok 2#u32
+  | subbyte.ElementBits.Bits4 => ok 4#u32
+  | subbyte.ElementBits.Bits8 => ok 8#u32
+  | subbyte.ElementBits.Bits16 => ok 16#u32
+  | subbyte.ElementBits.Bits32 => ok 32#u32
+  | subbyte.ElementBits.Bits64 => ok 64#u32
+
+/-- [rime_cute::mma::{rime_cute::mma::MmaAtom}::mma_sync]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.MmaAtom.mma_sync
+  (operand_type : mma.MmaOperandType) : Result mma.MmaAtom := do
+  let eb ← mma.MmaOperandType.elem_bits operand_type
+  let i ← subbyte.ElementBits.bits eb
+  let i1 ← 256#u32 / i
+  ok
+    {
+      kind := mma.MmaAtomKind.MmaSync,
+      operand_type,
+      m := 16#u32,
+      n := 8#u32,
+      k := i1
+    }
+
+/-- [rime_cute::mma::{rime_cute::mma::MmaAtom}::threads]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.MmaAtom.threads (self : mma.MmaAtom) : Result Std.U32 := do
+  match self.kind with
+  | mma.MmaAtomKind.MmaSync => ok 32#u32
+  | mma.MmaAtomKind.Wgmma => ok 128#u32
+  | mma.MmaAtomKind.Tcgen05 _ _ => ok 128#u32
+
+/-- [rime_cute::mma::{rime_cute::mma::MmaAtom}::cta_group]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.MmaAtom.cta_group (self : mma.MmaAtom) : Result Std.U32 := do
+  match self.kind with
+  | mma.MmaAtomKind.MmaSync => ok 1#u32
+  | mma.MmaAtomKind.Wgmma => ok 1#u32
+  | mma.MmaAtomKind.Tcgen05 cta_group _ => ok (UScalar.cast .U32 cta_group)
+
+/-- [rime_cute::mma::{rime_cute::mma::MmaAtom}::tmem_accum_columns]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.MmaAtom.tmem_accum_columns (self : mma.MmaAtom) : Result Std.U32 := do
+  match self.kind with
+  | mma.MmaAtomKind.MmaSync => ok 0#u32
+  | mma.MmaAtomKind.Wgmma => ok 0#u32
+  | mma.MmaAtomKind.Tcgen05 i _ =>
+    match i with
+    | 2#uscalar => if self.m = 128#u32
+                   then self.n / 2#u32
+                   else ok self.n
+    | _ => ok self.n
+
+/-- [rime_cute::mma::{rime_cute::mma::TiledMma}::new]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.TiledMma.new
+  (atom : mma.MmaAtom) (atom_grid : Array Std.U32 3#usize)
+  (val_reps : Array Std.U32 3#usize) :
+  Result (Option mma.TiledMma)
+  := do
+  if atom.m = 0#u32
+  then ok none
+  else
+    if atom.n = 0#u32
+    then ok none
+    else
+      if atom.k = 0#u32
+      then ok none
+      else
+        let i ← Array.index_usize atom_grid 0#usize
+        if i = 0#u32
+        then ok none
+        else
+          let i1 ← Array.index_usize atom_grid 1#usize
+          if i1 = 0#u32
+          then ok none
+          else
+            let i2 ← Array.index_usize atom_grid 2#usize
+            if i2 = 0#u32
+            then ok none
+            else
+              let i3 ← Array.index_usize val_reps 0#usize
+              if i3 = 0#u32
+              then ok none
+              else
+                let i4 ← Array.index_usize val_reps 1#usize
+                if i4 = 0#u32
+                then ok none
+                else
+                  let i5 ← Array.index_usize val_reps 2#usize
+                  if i5 = 0#u32
+                  then ok none
+                  else ok (some { atom, atom_grid, val_reps })
+
+/-- [rime_cute::mma::{rime_cute::mma::TiledMma}::tile_mnk]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.TiledMma.tile_mnk
+  (self : mma.TiledMma) : Result (Option (Array Std.U32 3#usize)) := do
+  let i ← Array.index_usize self.atom_grid 0#usize
+  let o ← lift (U32.checked_mul self.atom.m i)
+  match o with
+  | none => ok none
+  | some tm =>
+    let i1 ← Array.index_usize self.val_reps 0#usize
+    let o1 ← lift (U32.checked_mul tm i1)
+    match o1 with
+    | none => ok none
+    | some tm1 =>
+      let i2 ← Array.index_usize self.atom_grid 1#usize
+      let o2 ← lift (U32.checked_mul self.atom.n i2)
+      match o2 with
+      | none => ok none
+      | some tn =>
+        let i3 ← Array.index_usize self.val_reps 1#usize
+        let o3 ← lift (U32.checked_mul tn i3)
+        match o3 with
+        | none => ok none
+        | some tn1 =>
+          let i4 ← Array.index_usize self.atom_grid 2#usize
+          let o4 ← lift (U32.checked_mul self.atom.k i4)
+          match o4 with
+          | none => ok none
+          | some tk =>
+            let i5 ← Array.index_usize self.val_reps 2#usize
+            let o5 ← lift (U32.checked_mul tk i5)
+            match o5 with
+            | none => ok none
+            | some tk1 => ok (some (Array.make 3#usize [ tm1, tn1, tk1 ]))
+
+/-- [rime_cute::mma::{rime_cute::mma::TiledMma}::consumer_threads]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.TiledMma.consumer_threads
+  (self : mma.TiledMma) : Result (Option Std.U32) := do
+  let i ← Array.index_usize self.atom_grid 0#usize
+  let i1 ← Array.index_usize self.atom_grid 1#usize
+  let o ← lift (U32.checked_mul i i1)
+  match o with
+  | none => ok none
+  | some g =>
+    let i2 ← Array.index_usize self.atom_grid 2#usize
+    let o1 ← lift (U32.checked_mul g i2)
+    match o1 with
+    | none => ok none
+    | some g1 =>
+      let i3 ← mma.MmaAtom.threads self.atom
+      ok (U32.checked_mul g1 i3)
+
+/-- [rime_cute::mma::{rime_cute::mma::TiledMma}::tmem_columns]:
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+def mma.TiledMma.tmem_columns
+  (self : mma.TiledMma) (accum_buffers : Std.U32) :
+  Result (Option Std.U32)
+  := do
+  let columns ← mma.MmaAtom.tmem_accum_columns self.atom
+  if columns = 0#u32
+  then ok (some 0#u32)
+  else
+    let i ← Array.index_usize self.atom_grid 0#usize
+    let i1 ← Array.index_usize self.val_reps 0#usize
+    let o ← lift (U32.checked_mul i i1)
+    match o with
+    | none => ok none
+    | some rows =>
+      let bands ←
+        if self.atom.m = 64#u32
+        then core.num.U32.div_ceil rows 2#u32
+        else ok rows
+      let o1 ← lift (U32.checked_mul columns bands)
+      match o1 with
+      | none => ok none
+      | some columns1 =>
+        let i2 ← Array.index_usize self.atom_grid 1#usize
+        let o2 ← lift (U32.checked_mul columns1 i2)
+        match o2 with
+        | none => ok none
+        | some columns2 =>
+          let i3 ← Array.index_usize self.val_reps 1#usize
+          let o3 ← lift (U32.checked_mul columns2 i3)
+          match o3 with
+          | none => ok none
+          | some columns3 =>
+            let i4 ← Array.index_usize self.atom_grid 2#usize
+            let o4 ← lift (U32.checked_mul columns3 i4)
+            match o4 with
+            | none => ok none
+            | some columns4 => ok (U32.checked_mul columns4 accum_buffers)
+
 /-- [rime_cute::storage::{rime_cute::storage::SmemStorage}::new]:
     Source: 'crates/rime-cute/src/storage.rs'
     Visibility: public -/
@@ -2912,19 +3341,6 @@ def storage.SmemStorage.overlay
     | core.result.Result.Ok _ => ok (core.result.Result.Ok (), self1)
     | core.result.Result.Err error => ok (core.result.Result.Err error, self1)
 
-/-- [rime_cute::subbyte::{rime_cute::subbyte::ElementBits}::bits]:
-    Source: 'crates/rime-cute/src/subbyte.rs'
-    Visibility: public -/
-def subbyte.ElementBits.bits
-  (self : subbyte.ElementBits) : Result Std.U32 := do
-  match self with
-  | subbyte.ElementBits.Bits2 => ok 2#u32
-  | subbyte.ElementBits.Bits4 => ok 4#u32
-  | subbyte.ElementBits.Bits8 => ok 8#u32
-  | subbyte.ElementBits.Bits16 => ok 16#u32
-  | subbyte.ElementBits.Bits32 => ok 32#u32
-  | subbyte.ElementBits.Bits64 => ok 64#u32
-
 /-- [rime_cute::subbyte::packed_row_bytes_checked]:
     Source: 'crates/rime-cute/src/subbyte.rs'
     Visibility: public -/
@@ -2979,6 +3395,44 @@ def subbyte.block_scale_tiled_offset_128x4
           match o4 with
           | none => ok none
           | some in_tile1 => ok (U64.checked_add tile_base in_tile1)
+
+/-- [rime_cute::subbyte::blackwell_scale_factor_flat_128x4]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.blackwell_scale_factor_flat_128x4
+  (m_tiles : Std.U64) (k_sf_tiles : Std.U64) :
+  Result (core.result.Result layout.FlatLayout layout.LayoutError)
+  := do
+  if m_tiles = 0#u64
+  then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
+  else
+    if k_sf_tiles = 0#u64
+    then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
+    else
+      let o ← lift (U64.checked_mul k_sf_tiles 512#u64)
+      let r ← core.option.Option.ok_or o layout.LayoutError.Overflow
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let modes ←
+          alloc.vec.Vec.push (alloc.vec.Vec.new layout.Mode)
+            ({ shape := 32#u64, stride := 16#u64 } : layout.Mode)
+        let modes1 ←
+          alloc.vec.Vec.push modes ({ shape := 4#u64, stride := 4#u64 } :
+            layout.Mode)
+        let modes2 ←
+          alloc.vec.Vec.push modes1 ({ shape := m_tiles, stride := val } :
+            layout.Mode)
+        let modes3 ←
+          alloc.vec.Vec.push modes2 ({ shape := 4#u64, stride := 1#u64 } :
+            layout.Mode)
+        let modes4 ←
+          alloc.vec.Vec.push modes3 ({ shape := k_sf_tiles, stride := 512#u64 }
+            : layout.Mode)
+        layout.FlatLayout.new modes4
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::NONE]
     Source: 'crates/rime-cute/src/swizzle.rs'

@@ -2003,7 +2003,13 @@ private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group
           · intro _; exact Or.inr (Or.inr ⟨rfl, rfl⟩)
           · intro h; exact absurd h (by decide)
         · simp only [h256, ↓reduceIte, WP.spec_ok]; intro h; cases h
-    · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [↓reduceIte]
+      cases is_bwd
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
+      · simp only [↓reduceIte, WP.spec_ok]
+        intro h
+        rw [of_decide_eq_true h]
+        exact Or.inl rfl
 
 theorem valueParts_pos (is_bwd : Bool) (dv : Nat) : 0 < valueParts is_bwd dv := by
   unfold valueParts
@@ -3490,6 +3496,8 @@ private theorem derive_prefill_resources_spec
         have hdiv_val : cfg.cta_div.val = 1 := by rw [hdiv1]; rfl
         step as ⟨local_q, hlq⟩
         step as ⟨local_kv, hlkv⟩
+        have hne2 : ¬(cfg.cta_div = 2#u32) := by rw [hdiv1]; decide
+        simp only [hne2, ↓reduceIte]
         step as ⟨part, hpart⟩
         -- One CTA a tile: its part of the values as it is (`pair_value_cols`).
         step as ⟨opart, hopart⟩

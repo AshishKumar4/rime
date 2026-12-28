@@ -1310,11 +1310,7 @@ fn build_vec_gqa_decode_kernel(
     body.push("bra L_GQA_GRP;".into());
 
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    super::emit_pdl_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -1807,10 +1803,7 @@ pub fn emit_decode_merge_ptx_with_facts(
         }
     }
     body.extend([format!("add.u32 %r_d, %r_d, {threads};"), "bra L_D;".into(), "L_EXIT:".into()]);
-    if spec.uses_pdl {
-        body.extend(["bar.sync 0;".into(), "griddepcontrol.launch_dependents;".into()]);
-    }
-    body.push("ret;".into());
+    super::emit_pdl_exit(&mut body, spec.uses_pdl, Some("bar.sync 0;"));
 
     let loads = PARTS_MERGED_AT_ONCE.min(splits.max(1));
     let reg_decls = vec![

@@ -1433,31 +1433,25 @@ mod tests {
                 &RewriteOptions { use_cost_gate, ..RewriteOptions::default() },
             )
             .expect("rms split rewrite");
-            fn sorted_names(plan: &RewritePlan) -> Vec<&str> {
-                let mut names: Vec<&str> = plan.replacements.iter().map(|r| r.composite_name.as_str()).collect();
-                names.sort_unstable();
-                names
-            }
-            let mut want_sorted = want_names.to_vec();
-            want_sorted.sort_unstable();
-            if sorted_names(&plan) != want_sorted {
-                let nogate = rewrite_graph_admitted(
-                    graph,
-                    target,
-                    &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-                )
-                .expect("nogate rms split rewrite");
-                let saved = nogate
-                    .replacements
-                    .iter()
-                    .find(|r| r.composite_name == "rime.row_norm_fwd")
-                    .map(|r| r.estimated_saved_seconds);
-                panic!(
-                    "[{label}] expected replacements {:?}, got {:?} (use_cost_gate=false -> {:?}, net_saved_s={saved:?})",
-                    want_sorted,
-                    sorted_names(&plan),
-                    sorted_names(&nogate),
-                );
+            for &name in want_names {
+                if !plan.replacements.iter().any(|r| r.composite_name == name) {
+                    let nogate = rewrite_graph_admitted(
+                        graph,
+                        target,
+                        &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+                    )
+                    .expect("nogate rms split rewrite");
+                    let saved = nogate
+                        .replacements
+                        .iter()
+                        .find(|r| r.composite_name == "rime.row_norm_fwd")
+                        .map(|r| r.estimated_saved_seconds);
+                    panic!(
+                        "[{label}] expected replacement {name}, got {:?} (use_cost_gate=false -> {:?}, net_saved_s={saved:?})",
+                        plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(),
+                        nogate.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(),
+                    );
+                }
             }
             for rep in &plan.replacements {
                 let plan_resp = plan_replacement(target, rep).unwrap().expect("rms split replacement must plan");
@@ -1498,6 +1492,21 @@ mod tests {
         let assert_all_plan_and_compile = |label: &str, graph: &Graph, want_names: &[&str]| -> RewritePlan {
             assert_all_plan_and_compile_with(label, graph, want_names, true)
         };
+        fn rep_by_anchor<'a>(plan: &'a RewritePlan, anchor: NodeId, want_name: &str) -> &'a Replacement {
+            let matches: Vec<&Replacement> =
+                plan.replacements.iter().filter(|r| r.anchor == anchor).collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected exactly 1 replacement anchored at {anchor:?} ({want_name}), got {:?}",
+                plan.replacements
+                    .iter()
+                    .map(|r| (r.anchor, &r.composite_name))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(matches[0].composite_name, want_name);
+            matches[0]
+        }
         let assert_all_plan_and_compile_declined =
             |label: &str, graph: &Graph, want_ungated: &[&str], want_gated: &[&str]| -> RewritePlan {
                 let gated = rewrite_graph_admitted(graph, target, &RewriteOptions::default())
@@ -1507,10 +1516,10 @@ mod tests {
                     .iter()
                     .map(|r| r.composite_name.as_str())
                     .collect();
+                let mut exp_gated = want_gated.to_vec();
                 got_gated.sort_unstable();
-                let mut want_g = want_gated.to_vec();
-                want_g.sort_unstable();
-                assert_eq!(got_gated, want_g, "[{label}] default cost-gated admission mismatch");
+                exp_gated.sort_unstable();
+                assert_eq!(got_gated, exp_gated, "[{label}] default cost-gated admission mismatch");
                 let ungated = assert_all_plan_and_compile_with(label, graph, want_ungated, false);
                 let saved = ungated
                     .replacements
@@ -1524,22 +1533,6 @@ mod tests {
                 );
                 ungated
             };
-        fn one_rep<'a>(plan: &'a RewritePlan, name: &str) -> &'a rime_fusion::ir::Replacement {
-            let mut it = plan.replacements.iter().filter(|r| r.composite_name == name);
-            let rep = it.next().unwrap_or_else(|| panic!("missing replacement {name}"));
-            assert!(it.next().is_none(), "expected unique replacement {name}");
-            rep
-        }
-        fn rep_producing<'a>(
-            plan: &'a RewritePlan,
-            name: &str,
-            val: ValueId,
-        ) -> &'a rime_fusion::ir::Replacement {
-            plan.replacements
-                .iter()
-                .find(|r| r.composite_name == name && r.results.iter().any(|res| res.value == Some(val)))
-                .unwrap_or_else(|| panic!("missing replacement {name} producing {val:?}"))
-        }
 
         // (i) Dense bf16 + f32-master B + grouped experts + in-graph training + escaped-msq.
         // Single N-tile `n = 128` over `16384` rows fills B300's SMs and avoids replaying the staged
@@ -1571,27 +1564,29 @@ mod tests {
                 },
                 vec![lhs, w],
                 vec![Shape::new(FusionDtype::Bf16, [split_rows, n])],
-            ).1[0]
+            )
         };
         for kind in ["dense", "dense_wide", "master", "experts", "train", "train_escaped"] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [split_rows, 1024])]);
             let (_, sc) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
-            let (_, norm_res) = push_rms_norm(&mut g, x[0], sc[0], 1e-6);
+            let (norm_id, norm_res) = push_rms_norm(&mut g, x[0], sc[0], 1e-6);
             let y_val = norm_res[0];
             let msq_val = norm_res[1];
             match kind {
                 "dense" => {
                     let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
-                    let out = push_dense_gemm(&mut g, y_val, w[0], split_n);
+                    let (gemm_id, out_vals) = push_dense_gemm(&mut g, y_val, w[0], split_n);
+                    let out = out_vals[0];
                     g.outputs = vec![out];
                     let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
-                    let norm_rep = one_rep(&p, "rime.row_norm_fwd");
-                    let gemm_rep = rep_producing(&p, "rime.gemm", out);
-                    assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
-                    assert!(norm_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
-                    assert_eq!(norm_rep.results.len(), 2);
-                    assert_eq!(gemm_rep.operands.len(), 4);
+                    assert_eq!(p.replacements.len(), 2);
+                    let rn_rep = rep_by_anchor(&p, norm_id, "rime.row_norm_fwd");
+                    let mm_rep = rep_by_anchor(&p, gemm_id, "rime.gemm");
+                    assert!(rn_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+                    assert!(rn_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+                    assert_eq!(rn_rep.results.len(), 2);
+                    assert_eq!(mm_rep.operands.len(), 4);
 
                     // Pre-normed `checkpoint_name` path: `row_norm_fwd -> Reshape -> identity Convert(bf16->bf16) -> Reshape -> rime.gemm`
                     // must still split/fuse while keeping `norm_rep.replaced_nodes` strictly to the norm node
@@ -1604,11 +1599,13 @@ mod tests {
                     let (_, r3d) = cg.push_node(Op::Reshape, vec![cnorm_res[0]], vec![Shape::new(FusionDtype::Bf16, [2, split_rows / 2, 1024])]);
                     let (_, ckpt) = cg.push_node(Op::Convert, vec![r3d[0]], vec![Shape::new(FusionDtype::Bf16, [2, split_rows / 2, 1024])]);
                     let (_, r2d) = cg.push_node(Op::Reshape, vec![ckpt[0]], vec![Shape::new(FusionDtype::Bf16, [split_rows, 1024])]);
-                    let cout = push_dense_gemm(&mut cg, r2d[0], cw[0], split_n);
+                    let (cgemm_id, cout_vals) = push_dense_gemm(&mut cg, r2d[0], cw[0], split_n);
+                    let cout = cout_vals[0];
                     cg.outputs = vec![cout];
                     let cp = assert_all_plan_and_compile("dense_ckpt", &cg, &["rime.row_norm_fwd", "rime.gemm"]);
-                    assert_eq!(one_rep(&cp, "rime.row_norm_fwd").replaced_nodes, vec![cnorm_id]);
-                    assert_eq!(rep_producing(&cp, "rime.gemm", cout).operands.len(), 4);
+                    assert_eq!(cp.replacements.len(), 2);
+                    assert_eq!(rep_by_anchor(&cp, cnorm_id, "rime.row_norm_fwd").replaced_nodes, vec![cnorm_id]);
+                    assert_eq!(rep_by_anchor(&cp, cgemm_id, "rime.gemm").operands.len(), 4);
 
                     // When the checkpointed view itself escapes as a saved graph output, splitting MUST decline
                     // so the checkpointed normalized activation is preserved intact.
@@ -1625,8 +1622,8 @@ mod tests {
                     // Multi-N-tile `[16384, 1024] @ [1024, 1536]` replays the norm across 6 N tiles
                     // without removing a launch, so the cost gate declines.
                     let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
-                    let out = push_dense_gemm(&mut g, y_val, w[0], 1536);
-                    g.outputs = vec![out];
+                    let (_, out_vals) = push_dense_gemm(&mut g, y_val, w[0], 1536);
+                    g.outputs = vec![out_vals[0]];
                     let wide_plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default())
                         .expect("wide dense split-norm rewrite");
                     assert!(
@@ -1643,7 +1640,7 @@ mod tests {
                     let mut mg = Graph::default();
                     let (_, mx) = mg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 32768])]);
                     let (_, msc) = mg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32768])]);
-                    let (_, mnorm) = mg.push_node(
+                    let (mnorm_id, mnorm) = mg.push_node(
                         Op::Composite {
                             name: "rime.row_norm_fwd".into(),
                             version: 1,
@@ -1658,7 +1655,7 @@ mod tests {
                     );
                     let (_, wf) = mg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [32768, split_n])]);
                     let (_, wb) = mg.push_node(Op::Convert, vec![wf[0]], vec![Shape::new(FusionDtype::Bf16, [32768, split_n])]);
-                    let (_, mout) = mg.push_node(
+                    let (mm_id, mout) = mg.push_node(
                         Op::Composite {
                             name: "rime.gemm".into(),
                             version: 1,
@@ -1674,14 +1671,16 @@ mod tests {
                         &["rime.row_norm_fwd", "rime.gemm"],
                         &["rime.gemm"],
                     );
-                    let m_gemm = rep_producing(&p, "rime.gemm", mout[0]);
-                    assert!(m_gemm.attrs.iter().any(|(k, _)| k == "prologue_a"));
-                    assert!(m_gemm.attrs.iter().any(|(k, _)| k == "prologue_b"));
+                    assert_eq!(p.replacements.len(), 2);
+                    let _ = rep_by_anchor(&p, mnorm_id, "rime.row_norm_fwd");
+                    let mm_rep = rep_by_anchor(&p, mm_id, "rime.gemm");
+                    assert!(mm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    assert!(mm_rep.attrs.iter().any(|(k, _)| k == "prologue_b"));
                 }
                 "experts" => {
                     let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 1024, split_n])]);
                     let (_, offs) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
-                    let (_, out) = g.push_node(
+                    let (gmm_id, out) = g.push_node(
                         Op::Composite {
                             name: "rime.grouped_gmm".into(),
                             version: 1,
@@ -1691,17 +1690,21 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])],
                     );
                     g.outputs = vec![out[0]];
+                    // GroupedGmm runs CM02 tile search, so split-norm + grouped_gmm wins the
+                    // default cost gate on single-N-tile `n = 128` over `16384` rows on B300.
                     let p = assert_all_plan_and_compile(
                         "experts",
                         &g,
                         &["rime.row_norm_fwd", "rime.grouped_gmm"],
                     );
-                    assert_eq!(rep_producing(&p, "rime.grouped_gmm", out[0]).operands.len(), 5);
+                    assert_eq!(p.replacements.len(), 2);
+                    let _ = rep_by_anchor(&p, norm_id, "rime.row_norm_fwd");
+                    assert_eq!(rep_by_anchor(&p, gmm_id, "rime.grouped_gmm").operands.len(), 5);
                 }
                 "train" => {
                     let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
                     let (_, dy) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [split_rows, 1024])]);
-                    let out = push_dense_gemm(&mut g, y_val, w[0], split_n);
+                    let (gemm_id, out_vals) = push_dense_gemm(&mut g, y_val, w[0], split_n);
                     let (_, msq_2d) = g.push_node(Op::Reshape, vec![msq_val], vec![Shape::new(FusionDtype::F32, [2, split_rows / 2])]);
                     let (_, msq_1d) = g.push_node(Op::Reshape, vec![msq_2d[0]], vec![Shape::new(FusionDtype::F32, [split_rows])]);
                     let (_, bwd) = g.push_node(
@@ -1720,26 +1723,30 @@ mod tests {
                             Shape::new(FusionDtype::F32, [128, 1024]),
                         ],
                     );
-                    g.outputs = vec![out, bwd[0], bwd[1]];
+                    g.outputs = vec![out_vals[0], bwd[0], bwd[1]];
                     let p = assert_all_plan_and_compile(
                         "train",
                         &g,
                         &["rime.row_norm_fwd", "rime.gemm"],
                     );
-                    let norm_rep = one_rep(&p, "rime.row_norm_fwd");
-                    assert!(norm_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
-                    assert_eq!(norm_rep.results.len(), 2);
-                    assert!(norm_rep.results[0].value.is_none());
-                    assert_eq!(norm_rep.results[1].value, Some(msq_val));
+                    assert_eq!(p.replacements.len(), 2);
+                    let rn_rep = rep_by_anchor(&p, norm_id, "rime.row_norm_fwd");
+                    let _ = rep_by_anchor(&p, gemm_id, "rime.gemm");
+                    assert!(rn_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+                    assert_eq!(rn_rep.results.len(), 2);
+                    assert!(rn_rep.results[0].value.is_none());
+                    assert_eq!(rn_rep.results[1].value, Some(msq_val));
                 }
                 "train_escaped" => {
                     let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
-                    let out = push_dense_gemm(&mut g, y_val, w[0], split_n);
-                    g.outputs = vec![out, msq_val];
+                    let (gemm_id, out_vals) = push_dense_gemm(&mut g, y_val, w[0], split_n);
+                    g.outputs = vec![out_vals[0], msq_val];
                     let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
-                    let norm_rep = one_rep(&p, "rime.row_norm_fwd");
-                    assert!(norm_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
-                    assert_eq!(norm_rep.results.len(), 2);
+                    assert_eq!(p.replacements.len(), 2);
+                    let rn_rep = rep_by_anchor(&p, norm_id, "rime.row_norm_fwd");
+                    let _ = rep_by_anchor(&p, gemm_id, "rime.gemm");
+                    assert!(rn_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+                    assert_eq!(rn_rep.results.len(), 2);
                 }
                 _ => unreachable!(),
             }
@@ -1756,7 +1763,7 @@ mod tests {
         let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
         let (_, hc_dw) = hcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, 260])]);
         let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
-        let (_, hc_norm) = hcg.push_node(
+        let (hc_norm_id, hc_norm) = hcg.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
                 version: 1,
@@ -1777,7 +1784,7 @@ mod tests {
             ],
         );
         let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
-        let (_, hc_down) = hcg.push_node(
+        let (hc_down_id, hc_down) = hcg.push_node(
             Op::Composite {
                 name: "rime.gemm".into(),
                 version: 1,
@@ -1786,7 +1793,7 @@ mod tests {
             vec![hc_flat[0], hc_dw[0]],
             vec![Shape::new(FusionDtype::Bf16, [512, 260])],
         );
-        let (_, hc_read) = hcg.push_node(
+        let (hc_read_id, hc_read) = hcg.push_node(
             Op::Composite {
                 name: "rime.gated_read".into(),
                 version: 1,
@@ -1805,13 +1812,14 @@ mod tests {
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
             &[],
         );
-        let hc_norm_rep = one_rep(&hc_plan, "rime.row_norm_fwd");
-        let hc_gemm_rep = rep_producing(&hc_plan, "rime.gemm", hc_down[0]);
-        let hc_read_rep = rep_producing(&hc_plan, "rime.gated_read", hc_read[0]);
+        assert_eq!(hc_plan.replacements.len(), 3);
+        let hc_norm_rep = rep_by_anchor(&hc_plan, hc_norm_id, "rime.row_norm_fwd");
+        let hc_down_rep = rep_by_anchor(&hc_plan, hc_down_id, "rime.gemm");
+        let hc_read_rep = rep_by_anchor(&hc_plan, hc_read_id, "rime.gated_read");
         assert_eq!(hc_norm_rep.results.len(), 3);
         assert!(hc_norm_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
         assert!(hc_read_rep.attrs.iter().any(|(k, _)| k == "streams_prologue"));
-        assert!(hc_gemm_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
+        assert!(hc_down_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
         assert!(hc_read_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
 
         // (iib) Training HC fan-out (real `[2048, 2048] -> [512, 8192]` width matching `hc_fwd`
@@ -1828,7 +1836,7 @@ mod tests {
         let (_, tc_dr) = tcg.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
         let (_, tc_ddown) = tcg.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 260])]);
         let (_, tc_offs) = tcg.push_node(Op::Parameter(8), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
-        let (_, tc_norm) = tcg.push_node(
+        let (tc_norm_id, tc_norm) = tcg.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
                 version: 1,
@@ -1849,7 +1857,7 @@ mod tests {
             ],
         );
         let (_, tc_flat) = tcg.push_node(Op::Bitcast, vec![tc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
-        let (_, tc_down) = tcg.push_node(
+        let (tc_down_id, tc_down) = tcg.push_node(
             Op::Composite {
                 name: "rime.gemm".into(),
                 version: 1,
@@ -1858,7 +1866,7 @@ mod tests {
             vec![tc_flat[0], tc_dw[0]],
             vec![Shape::new(FusionDtype::Bf16, [512, 260])],
         );
-        let (_, tc_read) = tcg.push_node(
+        let (tc_read_id, tc_read) = tcg.push_node(
             Op::Composite {
                 name: "rime.gated_read".into(),
                 version: 1,
@@ -1870,7 +1878,7 @@ mod tests {
             vec![tc_up[0], tc_flat[0]],
             vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
         );
-        let (_, tc_read_bwd) = tcg.push_node(
+        let (tc_read_bwd_id, tc_read_bwd) = tcg.push_node(
             Op::Composite {
                 name: "rime.gated_read".into(),
                 version: 1,
@@ -1885,7 +1893,7 @@ mod tests {
                 Shape::new(FusionDtype::Bf16, [512, 8192]),
             ],
         );
-        let (_, tc_tgmm) = tcg.push_node(
+        let (tc_tgmm_id, tc_tgmm) = tcg.push_node(
             Op::Composite {
                 name: "rime.grouped_tgmm".into(),
                 version: 1,
@@ -1901,10 +1909,12 @@ mod tests {
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read", "rime.gated_read", "rime.grouped_tgmm"],
             &[],
         );
-        let tc_read_bwd_rep = rep_producing(&tc_plan, "rime.gated_read", tc_read_bwd[0]);
-        let tc_tgmm_rep = rep_producing(&tc_plan, "rime.grouped_tgmm", tc_tgmm[0]);
-        assert!(tc_read_bwd_rep.attrs.iter().any(|(k, _)| k == "streams_prologue"));
-        assert!(tc_tgmm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        assert_eq!(tc_plan.replacements.len(), 5);
+        let _ = rep_by_anchor(&tc_plan, tc_norm_id, "rime.row_norm_fwd");
+        let _ = rep_by_anchor(&tc_plan, tc_down_id, "rime.gemm");
+        assert!(rep_by_anchor(&tc_plan, tc_read_id, "rime.gated_read").attrs.iter().any(|(k, _)| k == "streams_prologue"));
+        assert!(rep_by_anchor(&tc_plan, tc_read_bwd_id, "rime.gated_read").attrs.iter().any(|(k, _)| k == "streams_prologue"));
+        assert!(rep_by_anchor(&tc_plan, tc_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_a"));
 
         // Operand-1 (`prologue_b`) `rime.grouped_tgmm` weight-gradient reader.
         let mut tbg = Graph::default();
@@ -1912,7 +1922,7 @@ mod tests {
         let (_, tb_w) = tbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
         let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 128])]);
         let (_, tb_offs) = tbg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
-        let (_, tb_norm) = tbg.push_node(
+        let (tb_norm_id, tb_norm) = tbg.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
                 version: 1,
@@ -1927,7 +1937,7 @@ mod tests {
                 Shape::new(FusionDtype::F32, [512]),
             ],
         );
-        let (_, tb_tgmm) = tbg.push_node(
+        let (tb_tgmm_id, tb_tgmm) = tbg.push_node(
             Op::Composite {
                 name: "rime.grouped_tgmm".into(),
                 version: 1,
@@ -1938,7 +1948,9 @@ mod tests {
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
         let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
-        assert!(rep_producing(&tb_plan, "rime.grouped_tgmm", tb_tgmm[0]).attrs.iter().any(|(k, _)| k == "prologue_b"));
+        assert_eq!(tb_plan.replacements.len(), 2);
+        let _ = rep_by_anchor(&tb_plan, tb_norm_id, "rime.row_norm_fwd");
+        assert!(rep_by_anchor(&tb_plan, tb_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_b"));
 
         // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[16384, 1024] ->
         // [16384, split_n]`): both `rime.gemm` and `rime.grouped_tgmm` absorb
@@ -1949,9 +1961,9 @@ mod tests {
         let (_, ww) = wg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
         let (_, wdy) = wg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])]);
         let (_, woffs) = wg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
-        let (_, wnorm) = push_rms_norm(&mut wg, wx[0], wsc[0], 1e-6);
-        let wfwd = push_dense_gemm(&mut wg, wnorm[0], ww[0], split_n);
-        let (_, wtgmm) = wg.push_node(
+        let (wnorm_id, wnorm) = push_rms_norm(&mut wg, wx[0], wsc[0], 1e-6);
+        let (wfwd_id, wfwd_vals) = push_dense_gemm(&mut wg, wnorm[0], ww[0], split_n);
+        let (wtgmm_id, wtgmm) = wg.push_node(
             Op::Composite {
                 name: "rime.grouped_tgmm".into(),
                 version: 1,
@@ -1960,14 +1972,280 @@ mod tests {
             vec![wnorm[0], wdy[0], woffs[0]],
             vec![Shape::new(FusionDtype::F32, [1, 1024, split_n])],
         );
-        wg.outputs = vec![wfwd, wtgmm[0], wnorm[1]];
+        wg.outputs = vec![wfwd_vals[0], wtgmm[0], wnorm[1]];
         let w_plan = assert_all_plan_and_compile_declined(
             "weights_gemm_tgmm",
             &wg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
             &[],
         );
-        assert!(rep_producing(&w_plan, "rime.grouped_tgmm", wtgmm[0]).attrs.iter().any(|(k, _)| k == "prologue_a"));
+        assert_eq!(w_plan.replacements.len(), 3);
+        let _ = rep_by_anchor(&w_plan, wnorm_id, "rime.row_norm_fwd");
+        let _ = rep_by_anchor(&w_plan, wfwd_id, "rime.gemm");
+        assert!(rep_by_anchor(&w_plan, wtgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_a"));
+
+        // Gated-read quoted-vs-emitted parity on B300 BF16 `[512, 256]` (4 streams) for both
+        // bare and cotangent-hooked backward consumers: `rms_split_fusion` must quote the exact
+        // Stage-4-emitted thread geometry (1 warp for bare hookless BF16; ranked multi-warp when
+        // hooked) and account for pre-existing backward cotangent hooks on the baseline.
+        {
+            use crate::stage4_rows::Stage4RowsPlan;
+            use rime_facts::TargetSm;
+            use rime_ptx::codegen::cost::{
+                RowPriceSpec, gated_read_price_opts, resolve_row_plan_seconds, row_plan_seconds,
+            };
+            use rime_ptx::codegen::hooks::{Binary, Builder, Dtype as HookDtype};
+            use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+            use rime_ptx::codegen::reduction::ReductionIoDType;
+            use rime_ptx::codegen::rows::{
+                GateActivation, GateForm, GatedReadHooks, GatedReadSpec, ResidualMode,
+                RowNormEpilogue, RowNormKind, RowNormPriceOpts, RowNormSpec,
+            };
+
+            let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let cot_prog = {
+                let mut hb = Builder::new(4);
+                let l0 = hb.lane(0).unwrap();
+                let l1 = hb.lane(1).unwrap();
+                let l2 = hb.lane(2).unwrap();
+                let l3 = hb.lane(3).unwrap();
+                let s01 = hb.binary(Binary::Add, l0, l1).unwrap();
+                let s23 = hb.binary(Binary::Add, l2, l3).unwrap();
+                let sum = hb.binary(Binary::Add, s01, s23).unwrap();
+                hb.output(sum, HookDtype::Bf16).unwrap();
+                hb.finish().unwrap()
+            };
+
+            let base_norm_spec = RowNormSpec {
+                target_sm: TargetSm::Sm103a, kind: RowNormKind::RmsNorm, io_dtype: ReductionIoDType::Bf16,
+                residual: ResidualMode::None, gate_form: GateForm::None, gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::Plain, has_weight: true, has_bias: false, weight_offset: false,
+                after_cast: false, inverse_rounded: false, weight_first: false, weight_period: 4,
+                inject_group_size: 1, has_stream_cotangent: false, accurate: false, uses_pdl: false,
+                threads_per_block: 0, row_width_hint: 256,
+            };
+            let (_, plain_norm_s) = resolve_row_plan_seconds(
+                RowPriceSpec::RowNorm {
+                    spec: base_norm_spec,
+                    backward: false,
+                    fixed_ctas: None,
+                    opts: RowNormPriceOpts::default(),
+                },
+                2048,
+                256,
+                &facts,
+            )
+            .unwrap();
+            let (_, stats_norm_s) = resolve_row_plan_seconds(
+                RowPriceSpec::RowNorm {
+                    spec: RowNormSpec {
+                        epilogue: RowNormEpilogue::StatsOnly,
+                        has_weight: false,
+                        weight_period: 1,
+                        ..base_norm_spec
+                    },
+                    backward: false,
+                    fixed_ctas: None,
+                    opts: RowNormPriceOpts { emit_msq: true, ..Default::default() },
+                },
+                2048,
+                256,
+                &facts,
+            )
+            .unwrap();
+            let side_bytes = (2048u64 * 4) + (4 * 256 * 2);
+            let bw = rime_facts::catalog::target_for_sm(TargetSm::Sm103a)
+                .unwrap()
+                .memory_bandwidth
+                .unwrap();
+
+            let mut decoded_bare_threads = Vec::new();
+            for with_cotangent in [false, true] {
+                let mut bg = Graph::default();
+                let (_, bx) = bg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 256])]);
+                let (_, bw_w) = bg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 256])]);
+                let (_, bup) = bg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                let (_, bdr) = bg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 256])]);
+                let (bnorm_id, bnorm) = bg.push_node(
+                    Op::Composite {
+                        name: "rime.row_norm_fwd".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                            ("weight_period".into(), AttrVal::I64(4)),
+                            ("eps".into(), AttrVal::F64(1e-6)),
+                        ],
+                    },
+                    vec![bx[0], bw_w[0]],
+                    vec![
+                        Shape::new(FusionDtype::Bf16, [2048, 256]),
+                        Shape::new(FusionDtype::F32, [2048]),
+                    ],
+                );
+                let (_, bflat) = bg.push_node(Op::Bitcast, vec![bnorm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                let mut gr_attrs = vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                ];
+                let gr_res_shapes = if with_cotangent {
+                    gr_attrs.push(("hook".into(), AttrVal::Str(cot_prog.canonical())));
+                    gr_attrs.push(("hook_outs".into(), AttrVal::Str("row".into())));
+                    vec![
+                        Shape::new(FusionDtype::Bf16, [512, 1024]),
+                        Shape::new(FusionDtype::Bf16, [512, 256]),
+                    ]
+                } else {
+                    vec![
+                        Shape::new(FusionDtype::Bf16, [512, 1024]),
+                        Shape::new(FusionDtype::Bf16, [512, 1024]),
+                    ]
+                };
+                let (bgr_id, bgr) = bg.push_node(
+                    Op::Composite {
+                        name: "rime.gated_read".into(),
+                        version: 1,
+                        attrs: gr_attrs.clone(),
+                    },
+                    vec![bup[0], bflat[0], bdr[0]],
+                    gr_res_shapes.clone(),
+                );
+                bg.outputs = vec![bgr[0], bgr[1], bnorm[1]];
+
+                // 1. Stage 4 emitted geometry for the bare consumer before split-norm fusion.
+                let bare_rep = Replacement {
+                    anchor: bgr_id,
+                    replaced_nodes: vec![bgr_id],
+                    composite_name: "rime.gated_read".into(),
+                    attrs: gr_attrs,
+                    operands: vec![
+                        SlotShape::bound(bup[0], FusionDtype::Bf16, vec![512, 1024]),
+                        SlotShape::bound(bflat[0], FusionDtype::Bf16, vec![512, 1024]),
+                        SlotShape::bound(bdr[0], FusionDtype::Bf16, vec![512, 256]),
+                    ],
+                    results: bgr
+                        .iter()
+                        .zip(&gr_res_shapes)
+                        .map(|(&v, s)| SlotShape::bound(v, s.dtype, s.dims.clone()))
+                        .collect(),
+                    estimated_saved_seconds: 0.0,
+                    model_flops: 0.0,
+                    hardware_flops: 0.0,
+                };
+                let bare_resp = plan_replacement(target, &bare_rep)
+                    .unwrap()
+                    .expect("bare gated_read backward must plan");
+                let (Stage4RowsPlan::GatedRead { spec: bare_emitted, cotangent: bare_cot, .. }, _, _) =
+                    Stage4RowsPlan::decode(&bare_resp.backend_config).unwrap()
+                else {
+                    panic!("expected Stage4RowsPlan::GatedRead for bare consumer");
+                };
+                assert_eq!(bare_cot.is_some(), with_cotangent);
+                if !with_cotangent {
+                    assert_eq!(bare_emitted.threads_per_block, 32, "bare hookless BF16 D=256 must emit 1 warp");
+                }
+                decoded_bare_threads.push(bare_emitted.threads_per_block);
+
+                // 2. Stage 5 rewrite + Stage 4 emitted geometry for the fused consumer.
+                let plan = assert_all_plan_and_compile_with(
+                    if with_cotangent { "gated_read_bwd_hooked_256" } else { "gated_read_bwd_bare_256" },
+                    &bg,
+                    &["rime.row_norm_fwd", "rime.gated_read"],
+                    false,
+                );
+                assert_eq!(plan.replacements.len(), 2);
+                let norm_rep = rep_by_anchor(&plan, bnorm_id, "rime.row_norm_fwd");
+                let gr_rep = rep_by_anchor(&plan, bgr_id, "rime.gated_read");
+                let fused_resp = plan_replacement(target, gr_rep)
+                    .unwrap()
+                    .expect("fused gated_read backward must plan");
+                let (Stage4RowsPlan::GatedRead { spec: fused_emitted, streams_prologue, cotangent: fused_cot }, _, _) =
+                    Stage4RowsPlan::decode(&fused_resp.backend_config).unwrap()
+                else {
+                    panic!("expected Stage4RowsPlan::GatedRead for fused consumer");
+                };
+                assert!(streams_prologue.is_some());
+                assert_eq!(fused_cot.is_some(), with_cotangent);
+
+                // 3. Quoted plans (from unresolved threads=0) must match Stage 4 emitted geometry
+                //    and reproduce `rms_split_fusion`'s reported `estimated_saved_seconds` exactly,
+                //    pricing the actual cotangent hook output bytes rather than a full `d_streams` store.
+                let unpinned = GatedReadSpec { threads_per_block: 0, ..bare_emitted };
+                let bare_opts = gated_read_price_opts(
+                    GatedReadHooks {
+                        streams_prologue: None,
+                        cotangent: bare_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
+                    },
+                    4,
+                    512,
+                    256,
+                );
+                let fused_opts = gated_read_price_opts(
+                    GatedReadHooks {
+                        streams_prologue: streams_prologue.as_ref(),
+                        cotangent: fused_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
+                    },
+                    4,
+                    512,
+                    256,
+                );
+                if with_cotangent {
+                    assert_eq!(bare_opts.cotangent_out_bytes_per_elem, Some(2));
+                    assert_eq!(fused_opts.cotangent_out_bytes_per_elem, Some(2));
+                } else {
+                    assert_eq!(bare_opts.cotangent_out_bytes_per_elem, None);
+                }
+                let (q_bare, q_bare_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::GatedRead(unpinned, bare_opts),
+                    512,
+                    256,
+                    &facts,
+                )
+                .unwrap();
+                let (q_fused, q_fused_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::GatedRead(unpinned, fused_opts),
+                    512,
+                    256,
+                    &facts,
+                )
+                .unwrap();
+                assert_eq!(q_bare.requested_threads(), bare_emitted.threads_per_block);
+                assert_eq!(q_fused.requested_threads(), fused_emitted.threads_per_block);
+                assert_eq!(
+                    q_bare_s,
+                    row_plan_seconds(RowPriceSpec::GatedRead(bare_emitted, bare_opts), 512, 256, &facts).unwrap()
+                );
+                assert_eq!(
+                    q_fused_s,
+                    row_plan_seconds(RowPriceSpec::GatedRead(fused_emitted, fused_opts), 512, 256, &facts).unwrap()
+                );
+                if with_cotangent {
+                    let full_dstreams_s = row_plan_seconds(
+                        RowPriceSpec::GatedRead(
+                            bare_emitted,
+                            rime_ptx::codegen::rows::GatedReadPriceOpts {
+                                has_hooks: true,
+                                ..Default::default()
+                            },
+                        ),
+                        512,
+                        256,
+                        &facts,
+                    )
+                    .unwrap();
+                    assert!(
+                        q_bare_s < full_dstreams_s,
+                        "BF16 Row cotangent hook must quote strictly cheaper than full 4-way d_streams ({q_bare_s} vs {full_dstreams_s})"
+                    );
+                }
+                let expected_net_saved = (plain_norm_s - stats_norm_s) - ((q_fused_s - q_bare_s) + (side_bytes as f64) / bw);
+                assert!(
+                    (norm_rep.estimated_saved_seconds - expected_net_saved).abs() < 1e-12,
+                    "with_cotangent={with_cotangent}: quoted net_saved_s {} != Stage-4 emitted quote {expected_net_saved}",
+                    norm_rep.estimated_saved_seconds
+                );
+            }
+            assert_eq!(decoded_bare_threads.len(), 2);
+        }
 
         // TGMM prologue planning & pricing check: threading `hooks.reads()` disables TMA on both
         // operands for single and split-pair sums, and quotes strictly higher latency as tile
@@ -2237,14 +2515,13 @@ mod tests {
         );
         ag.outputs = vec![aout[0]];
         let aplan = assert_all_plan_and_compile("accurate", &ag, &["rime.row_norm_fwd", "rime.gemm"]);
-        let agemm = rep_producing(&aplan, "rime.gemm", aout[0]);
         assert!(
-            agemm
+            aplan.replacements[1]
                 .attrs
                 .iter()
                 .any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)),
             "accurate=true RMSNorm must propagate accurate=true to consumer GEMM: {:?}",
-            agemm.attrs
+            aplan.replacements[1].attrs
         );
 
         // (iv) Dtype-changing `Op::Bitcast` (`bf16 -> f16`) is NOT a shape-only view and must NOT

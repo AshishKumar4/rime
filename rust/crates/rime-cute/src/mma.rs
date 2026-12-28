@@ -163,19 +163,25 @@ impl TiledMma {
 
     /// Total CTA tile dimensions `(tile_m, tile_n, tile_k)`.
     pub const fn tile_mnk(self) -> Option<[u32; 3]> {
-        let mut tile = [self.atom.m, self.atom.n, self.atom.k];
-        let mut i = 0;
-        while i < tile.len() {
-            let Some(threads) = tile[i].checked_mul(self.atom_grid[i]) else {
-                return None;
-            };
-            let Some(size) = threads.checked_mul(self.val_reps[i]) else {
-                return None;
-            };
-            tile[i] = size;
-            i += 1;
-        }
-        Some(tile)
+        let Some(tm) = self.atom.m.checked_mul(self.atom_grid[0]) else {
+            return None;
+        };
+        let Some(tm) = tm.checked_mul(self.val_reps[0]) else {
+            return None;
+        };
+        let Some(tn) = self.atom.n.checked_mul(self.atom_grid[1]) else {
+            return None;
+        };
+        let Some(tn) = tn.checked_mul(self.val_reps[1]) else {
+            return None;
+        };
+        let Some(tk) = self.atom.k.checked_mul(self.atom_grid[2]) else {
+            return None;
+        };
+        let Some(tk) = tk.checked_mul(self.val_reps[2]) else {
+            return None;
+        };
+        Some([tm, tn, tk])
     }
 
     /// Total consumer threads executing this `TiledMma`.
@@ -194,20 +200,27 @@ impl TiledMma {
     /// destinations occupy the full lane set. Parallel K groups
     /// hold distinct partial sums, serial K steps update the same D.
     pub const fn tmem_columns(self, accum_buffers: u32) -> Option<u32> {
-        let mut columns = self.atom.tmem_accum_columns();
-        if columns == 0 { return Some(0); }
+        let columns = self.atom.tmem_accum_columns();
+        if columns == 0 {
+            return Some(0);
+        }
         let Some(rows) = self.atom_grid[0].checked_mul(self.val_reps[0]) else {
             return None;
         };
         let bands = if self.atom.m == 64 { rows.div_ceil(2) } else { rows };
-        let factors = [bands, self.atom_grid[1], self.val_reps[1], self.atom_grid[2], accum_buffers];
-        let mut i = 0;
-        while i < factors.len() {
-            let Some(product) = columns.checked_mul(factors[i]) else { return None; };
-            columns = product;
-            i += 1;
-        }
-        Some(columns)
+        let Some(columns) = columns.checked_mul(bands) else {
+            return None;
+        };
+        let Some(columns) = columns.checked_mul(self.atom_grid[1]) else {
+            return None;
+        };
+        let Some(columns) = columns.checked_mul(self.val_reps[1]) else {
+            return None;
+        };
+        let Some(columns) = columns.checked_mul(self.atom_grid[2]) else {
+            return None;
+        };
+        columns.checked_mul(accum_buffers)
     }
 
     /// Canonical row-major `(tile_m, tile_n)` accumulator output [`Layout`].

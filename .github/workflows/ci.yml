@@ -38,7 +38,7 @@ permissions:
   contents: read
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
-# branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping jobs already passed on the
+# branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping cells already passed on the
 # commit or on the branch parent of a disjoint clean merge); Linux x86-64 and aarch64 release wheels build only when
 # called by release.yml (inputs.upload_artifacts == true). A newer push ends a branch's run, and waits for main's.
 concurrency:
@@ -58,178 +58,75 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check for new Rust copies
+      - name: Check for new Rust copies and test CI tooling
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         run: |
-          python3 -m unittest discover -s tests -p test_rust_duplicates.py
+          python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py tests/test_rime_fs_trace.py
           python3 tools/duplicates.py --base "$BASE"
 
-  # What a push to main need not check again: a commit (or the branch parent of a disjoint merge commit) that already
-  # passed its checks on its branch skips them on main; a release run (inputs.upload_artifacts) builds Linux x86_64 and
-  # aarch64 wheels (skipping formal proofs/tests when inputs.packages_only is true for -rc.* tags).
-  # Branch runs share two concurrency lanes so concurrent Rime branches never starve Dew trains on the 40-job cap.
+  # Derive which cells must run from event inputs and completed successful job evidence (skipping already-passed cells
+  # on main push without re-scheduling credited package or test cells when another cell is missing).
   passed:
     name: What this commit passed already
-    if: ${{ !inputs.upload_artifacts && (github.event_name == 'push' || github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
       contents: read
     outputs:
-      jobs: ${{ steps.asked.outputs.jobs }}
-      lane: ${{ steps.placed.outputs.lane }}
+      lane: ${{ steps.plan.outputs.lane }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      run_clippy: ${{ steps.plan.outputs.run_clippy }}
+      run_rust_build: ${{ steps.plan.outputs.run_rust_build }}
+      rust_tests_matrix: ${{ steps.plan.outputs.rust_tests_matrix }}
+      run_packages: ${{ steps.plan.outputs.run_packages }}
+      packages_matrix: ${{ steps.plan.outputs.packages_matrix }}
+      run_verus: ${{ steps.plan.outputs.run_verus }}
+      run_miri: ${{ steps.plan.outputs.run_miri }}
+      run_kani: ${{ steps.plan.outputs.run_kani }}
+      kani_matrix: ${{ steps.plan.outputs.kani_matrix }}
+      run_lean: ${{ steps.plan.outputs.run_lean }}
+      run_runtime: ${{ steps.plan.outputs.run_runtime }}
     steps:
-      - id: placed
-        if: github.ref != 'refs/heads/main'
-        run: echo "lane=$((GITHUB_RUN_NUMBER % 2 + 1))" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@v4
-        if: github.ref == 'refs/heads/main'
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ (!inputs.upload_artifacts && github.event_name == 'push' && github.ref == 'refs/heads/main') && '0' || '1' }}
           persist-credentials: false
 
-      - id: asked
-        if: github.ref == 'refs/heads/main'
+      - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          shas="$GITHUB_SHA"
-          # For a clean 2-parent merge commit where one parent is the previous main tip (github.event.before) and
-          # the other is the landed branch tip, verify BOTH disjoint filenames AND exact bit-for-bit git merge-tree
-          # equality (object IDs + file modes) against the actual merge commit before crediting branch-parent jobs.
-          parents=$(git rev-list --parents -n 1 "$GITHUB_SHA" | cut -d' ' -f2-)
-          read -r p1 p2 p3 <<< "$parents"
-          base=""
-          branch=""
-          if [ -n "${p1:-}" ] && [ -n "${p2:-}" ] && [ -z "${p3:-}" ] \
-            && [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            if [ "$p1" = "$BEFORE" ] && [ "$p2" != "$BEFORE" ]; then
-              base="$p1"
-              branch="$p2"
-            elif [ "$p2" = "$BEFORE" ] && [ "$p1" != "$BEFORE" ]; then
-              base="$p2"
-              branch="$p1"
-            fi
-          fi
-          if [ -n "$branch" ]; then
-            f_base=$(git diff --name-only "$branch...$base" | LC_ALL=C sort -u)
-            f_branch=$(git diff --name-only "$base...$branch" | LC_ALL=C sort -u)
-            merge_tree=""
-            if [ -n "$f_branch" ] \
-              && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f_base") <(printf '%s\n' "$f_branch"))" ] \
-              && merge_tree=$(git merge-tree --write-tree "$base" "$branch" 2>/dev/null) \
-              && [ "$merge_tree" = "$(git rev-parse "$GITHUB_SHA^{tree}")" ]; then
-              shas="$shas $branch"
-              echo "verified clean disjoint merge tree ($merge_tree) over $base: also checking passed jobs on branch parent $branch"
-            fi
-          fi
-          # Derive reusable evidence strictly from completed successful job identities across ci.yml and
-          # release.yml (never crediting a `packages_only` RC release with skipped tests/Verus/Miri/Kani/Lean).
-          jobs=$(for sha in $shas; do
-            if [ "$sha" = "$GITHUB_SHA" ]; then
-              ev_filter='(.event == "workflow_dispatch" or .event == "push")'
-              workflows="ci.yml release.yml"
-            else
-              ev_filter='(.event == "workflow_dispatch")'
-              workflows="ci.yml"
-            fi
-            for wf in $workflows; do
-              runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$sha" \
-                --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and $ev_filter) | .id")
-              for run in $runs; do
-                gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
-                  | select(.conclusion == "success")
-                  | ((.name | sub("^.* / "; "")) as $n | {
-                      "Build, test & package (linux-x86_64, clippy)": "rust-clippy",
-                      "Build, test & package (linux-x86_64, tests 1/5)": "rust-1",
-                      "Build, test & package (linux-x86_64, tests 2/5)": "rust-2",
-                      "Build, test & package (linux-x86_64, tests 3/5)": "rust-3",
-                      "Build, test & package (linux-x86_64, tests 4/5)": "rust-4",
-                      "Build, test & package (linux-x86_64, tests 5/5)": "rust-5",
-                      "Build, test & package (linux-x86_64, packages)": "packages-x86_64",
-                      "Build, test & package (linux-aarch64, packages)": "packages-aarch64",
-                      "Verus SMT verification": "verus", "Miri UB checks": "miri",
-                      "Kani harnesses (rime-algebra)": "algebra-proofs",
-                      "Kani harnesses (the other crates)": "crate-proofs",
-                      "Aeneas Lean 4 proofs & audit": "lean",
-                      "Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4": "runtime"}[$n])
-                  | select(.)'
-              done
-            done
-            rt_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/runtime.yml/runs?head_sha=$sha" \
-              --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty')
-            if [ -n "$rt_ok" ]; then
-              echo "runtime"
-            fi
-          done | sort -u | tr '\n' ' ')
-          # credit NAME CELL...: what NAME checks has passed when each of its cells has.
-          credit() {
-            unmet=$(LC_ALL=C comm -23 <(printf '%s\n' "${@:2}" | LC_ALL=C sort) <(tr ' ' '\n' <<< "$jobs" | LC_ALL=C sort))
-            if [ -z "$unmet" ]; then jobs="$jobs $1"; fi
-          }
-          credit tests packages-x86_64 rust-{1..5} rust-clippy
-          credit kani algebra-proofs crate-proofs
-          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
-          echo "passed already: ${jobs:-nothing}"
+          INPUT_JOB: ${{ inputs.job }}
+          INPUT_UPLOAD_ARTIFACTS: ${{ inputs.upload_artifacts }}
+          INPUT_PACKAGES_ONLY: ${{ inputs.packages_only }}
+        run: python3 tools/ci/plan.py --write-github-output
 
-  # Native tests and manylinux cross-builds use different Cargo targets, C++ toolchains and
-  # linker flags.
-  rust-and-packaging:
-    name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
+  # Isolated Clippy, doc tests, and JAX host PJRT plugin check.
+  clippy:
+    name: Build, test & package (linux-x86_64, clippy)
     needs: passed
-    permissions:
-      actions: read
-      contents: read
-    if: >-
-      ${{ !cancelled() && needs.passed.result != 'failure' &&
-          (inputs.upload_artifacts ||
-           (inputs.job == 'packages' && !contains(needs.passed.outputs.jobs, 'packages-x86_64')) ||
-           ((!inputs.job || inputs.job == 'all' || inputs.job == 'rust') && !contains(needs.passed.outputs.jobs, 'tests'))) }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_clippy == 'true' }}
     concurrency:
-      group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
+      group: linux-x86_64-clippy-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      # The final (non-RC) distribution keeps thin LTO.
-      CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.part != 'packages' || inputs.packages_only || !inputs.upload_artifacts) && 'false' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (matrix.part != 'packages' || inputs.packages_only || !inputs.upload_artifacts) && '16' || '4' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # The Rust checks took 33 minutes one after the other; each cell of tests runs its share of every crate's.
-        # A full run tests the wheel too: only Python's tests read what its functions emit, and a merge turned one red
-        # (8f6f06ac) with every Rust cell green.
-        include: >-
-          ${{ fromJSON(format(
-             inputs.job == 'packages' && '[{1}]' || inputs.packages_only && '[{1},{2}]' ||
-             inputs.upload_artifacts && '[{0},{1},{2}]' || inputs.job == 'rust' && '[{0}]' || '[{0},{1}]',
-             '{"name":"linux-x86_64","os":"ubuntu-latest","part":"clippy"},
-              {"name":"linux-x86_64","os":"ubuntu-latest","part":"tests 1/5"},
-              {"name":"linux-x86_64","os":"ubuntu-latest","part":"tests 2/5"},
-              {"name":"linux-x86_64","os":"ubuntu-latest","part":"tests 3/5"},
-              {"name":"linux-x86_64","os":"ubuntu-latest","part":"tests 4/5"},
-              {"name":"linux-x86_64","os":"ubuntu-latest","part":"tests 5/5"}',
-             '{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}',
-             '{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}')) }}
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ matrix.part == 'packages' && '0' || '1' }}
+          fetch-depth: 1
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
 
-      - name: Cache the native Rust test toolchain and dependencies
-        if: matrix.part != 'packages'
+      - name: Cache the native Rust clippy toolchain and dependencies
         uses: actions/cache@v4
         with:
           path: |
@@ -239,108 +136,23 @@ jobs:
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
             ~/.cache/dew/rust/target
-          key: rime-${{ matrix.name }}-${{ matrix.part == 'clippy' && 'clippy' || 'tests' }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
-          restore-keys: rime-${{ matrix.name }}-${{ matrix.part == 'clippy' && 'clippy' || 'tests' }}-
+          key: rime-linux-x86_64-clippy-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-linux-x86_64-clippy-
 
-      - name: Restore manylinux dependencies from the last successful ancestor release
-        if: matrix.part == 'packages'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEPS: wheel-deps-${{ matrix.name }}-glibc${{ matrix.glibc }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml') }}
-        run: |
-          echo "DEPS=$DEPS" >> "$GITHUB_ENV"
-          bash tools/ci/wheel_deps.sh restore
-
-      - name: Set up Python 3.12 packaging environment
-        shell: bash
-        env:
-          MATRIX_NAME: ${{ matrix.name }}
-          MATRIX_PART: ${{ matrix.part }}
-        run: |
-          set -euo pipefail
-          venv_dir="$RUNNER_TEMP/ci-venv"
-          rm -rf "$venv_dir"
-          uv venv --seed -p 3.12 "$venv_dir"
-          py="$venv_dir/bin/python"
-          packages=(packaging pytest auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0)
-          if [ "$MATRIX_PART" != "packages" ]; then
-            packages+=(nvidia-cuda-nvcc==13.4.92)
-          fi
-          uv pip install --python "$py" "${packages[@]}"
-          "$py" - <<'PY'
-          import importlib.util
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          venv_py = Path(os.path.abspath(sys.executable))
-          venv_bin = venv_py.parent
-          rust_home = Path.home() / ".cache" / "dew" / "rust"
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_f:
-              env_f.write(f"PYO3_PYTHON={venv_py}\n")
-              env_f.write(f"DEW_RUST_HOME={rust_home}\n")
-              env_f.write(f"CARGO_TARGET_DIR={rust_home / 'target'}\n")
-              if os.environ.get("MATRIX_NAME") == "linux-x86_64" and os.environ.get("MATRIX_PART") != "packages":
-                  spec = importlib.util.find_spec("nvidia.cu13")
-                  assert spec is not None and spec.submodule_search_locations, (
-                      "nvidia-cuda-nvcc (nvidia.cu13) not found in linux-x86_64 CI venv"
-                  )
-                  ptxas = next(
-                      (
-                          Path(os.path.abspath(loc)) / "bin" / "ptxas"
-                          for loc in spec.submodule_search_locations
-                          if (Path(os.path.abspath(loc)) / "bin" / "ptxas").is_file()
-                      ),
-                      None,
-                  )
-                  assert ptxas is not None, (
-                      f"ptxas binary missing under {list(spec.submodule_search_locations)}"
-                  )
-                  subprocess.run([str(ptxas), "--version"], check=True)
-                  env_f.write(f"DEW_PTXAS={ptxas}\n")
-                  env_f.write("DEW_REQUIRE_PTXAS=1\n")
-
-          import ziglang
-
-          path_entries = [str(Path(os.path.abspath(ziglang.__file__)).parent), str(venv_bin)]
-          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as path_f:
-              for entry in path_entries:
-                  path_f.write(f"{entry}\n")
-          PY
+      - name: Set up Python 3.12 and ptxas environment
+        run: python3 tools/ci/setup_env.py --mode clippy
 
       - name: Install pinned Rust toolchain and clippy
-        if: matrix.part != 'packages'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sh tools/rust_toolchain.sh rustup component add clippy
+        run: sh tools/rust_toolchain.sh rustup component add clippy
 
       - name: Clippy and doc tests
-        if: matrix.part == 'clippy'
-        shell: bash
         run: |
           set -euo pipefail
           # Every crate's findings in one run: `-- -D warnings` stopped at the first crate that had one.
           CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked --keep-going
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --doc --release --locked --no-fail-fast
 
-      - name: Rust workspace tests
-        if: startsWith(matrix.part, 'tests')
-        shell: bash
-        env:
-          RIME_AUDIT: "1"
-          PART: ${{ matrix.part }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/tools/ci/test_share.sh
-        run: |
-          set -euo pipefail
-          export SHARE=${PART#tests }
-          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --tests --release --locked --no-fail-fast -- --nocapture
-
       - name: Run JAX on the PJRT plugin for the host
-        if: matrix.part == 'clippy'
-        shell: bash
         run: |
           set -euo pipefail
           sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release --locked
@@ -351,9 +163,155 @@ jobs:
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
 
+  # Compile and enumerate all workspace test binaries once, then hand the archive to only the missing test shards.
+  rust-test-build:
+    name: Build Rust test binaries (linux-x86_64)
+    needs: passed
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_rust_build == 'true' }}
+    outputs:
+      bundle_name: ${{ steps.bundle.outputs.name }}
+    concurrency:
+      group: linux-x86_64-test-build-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Cache the native Rust test toolchain and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            ~/.cache/dew/rust/highs
+            ~/.cache/dew/rust/target
+          key: rime-linux-x86_64-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-linux-x86_64-tests-
+
+      - name: Set up Python 3.12 environment
+        run: python3 tools/ci/setup_env.py --mode test-build
+
+      - name: Ensure pinned Rust toolchain
+        run: sh tools/rust_toolchain.sh rustc -vV
+
+      - id: bundle
+        name: Build and enumerate workspace test binaries once
+        run: |
+          name="rust-test-bundle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          python3 tools/ci/test_bundle.py build \
+            --manifest-path rust/Cargo.toml \
+            --target-dir "$CARGO_TARGET_DIR" \
+            --out "$RUNNER_TEMP/rust-tests.tar.zst"
+
+      - name: Upload prebuilt test bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: ${{ runner.temp }}/rust-tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  # Execute only the missing shards from the single prebuilt test bundle (zero Rust compilation here).
+  rust-tests:
+    name: Build, test & package (linux-x86_64, ${{ matrix.part }})
+    needs: [passed, rust-test-build]
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_rust_build == 'true' && needs.rust-test-build.result == 'success' }}
+    concurrency:
+      group: linux-x86_64-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.passed.outputs.rust_tests_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download prebuilt test bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.rust-test-build.outputs.bundle_name }}
+          path: ${{ runner.temp }}/rust-test-bundle
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Set up ptxas environment
+        run: python3 tools/ci/setup_env.py --mode test-run
+
+      - name: Rust workspace tests
+        env:
+          RIME_AUDIT: "1"
+        run: |
+          python3 tools/ci/test_bundle.py run \
+            --bundle "$RUNNER_TEMP/rust-test-bundle/rust-tests.tar.zst" \
+            --target-dir "$CARGO_TARGET_DIR" \
+            --share "${{ matrix.share }}" \
+            -- --nocapture
+
+  # Native manylinux wheels: linux-x86_64 on branch/main when missing, and both linux-x86_64 + linux-aarch64 on release.
+  packages:
+    name: Build, test & package (${{ matrix.name }}, packages)
+    needs: passed
+    permissions:
+      actions: read
+      contents: read
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_packages == 'true' }}
+    concurrency:
+      group: ${{ matrix.name }}-packages-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      # The final (non-RC) distribution keeps thin LTO.
+      CARGO_PROFILE_RELEASE_LTO: ${{ (inputs.packages_only || !inputs.upload_artifacts) && 'false' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (inputs.packages_only || !inputs.upload_artifacts) && '16' || '4' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.passed.outputs.packages_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Restore manylinux dependencies from the last successful ancestor release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS: wheel-deps-${{ matrix.name }}-glibc${{ matrix.glibc }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml') }}
+        run: |
+          echo "DEPS=$DEPS" >> "$GITHUB_ENV"
+          bash tools/ci/wheel_deps.sh restore
+
+      - name: Set up Python 3.12 packaging environment
+        run: python3 tools/ci/setup_env.py --mode packages
+
       - name: Build and smoke-test release wheel
-        if: matrix.part == 'packages'
-        shell: bash
         env:
           GLIBC: ${{ matrix.glibc }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
@@ -429,11 +387,11 @@ jobs:
           PY
 
       - name: Keep the manylinux dependencies for the next release
-        if: inputs.upload_artifacts && matrix.part == 'packages'
+        if: inputs.upload_artifacts
         run: bash tools/ci/wheel_deps.sh save
 
       - uses: actions/upload-artifact@v4
-        if: inputs.upload_artifacts && matrix.part == 'packages'
+        if: inputs.upload_artifacts
         with:
           name: ${{ env.DEPS }}
           path: ${{ runner.temp }}/wheel-deps.tar.zst
@@ -442,7 +400,7 @@ jobs:
           retention-days: 7
 
       - name: Upload release artifacts
-        if: ${{ inputs.upload_artifacts && matrix.part == 'packages' }}
+        if: inputs.upload_artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
@@ -456,7 +414,7 @@ jobs:
   verus:
     name: Verus SMT verification
     needs: passed
-    if: ${{ !cancelled() && !inputs.packages_only && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'verus') && (!inputs.job || inputs.job == 'all' || inputs.job == 'verus') }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_verus == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -481,7 +439,7 @@ jobs:
   miri:
     name: Miri UB checks
     needs: passed
-    if: ${{ !cancelled() && !inputs.packages_only && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_miri == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -510,16 +468,14 @@ jobs:
   kani:
     name: Kani harnesses (${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && !inputs.packages_only && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'kani') && (!inputs.job || inputs.job == 'all' || inputs.job == 'kani') }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_kani == 'true' }}
     concurrency:
       group: kani-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {part: rime-algebra, crates: rime-algebra}
-          - {part: the other crates, crates: rime-facts rime-canon rime-schedule rime-ptx rime-fusion rime-xla rime-ffi}
+        include: ${{ fromJSON(needs.passed.outputs.kani_matrix) }}
     runs-on: ubuntu-latest
     # Every harness, two at a time, each at its limit below.
     timeout-minutes: 180
@@ -585,7 +541,7 @@ jobs:
   lean:
     name: Aeneas Lean 4 proofs & audit
     needs: passed
-    if: ${{ !cancelled() && !inputs.packages_only && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'lean') && (!inputs.job || inputs.job == 'all' || inputs.job == 'lean') }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_lean == 'true' }}
     concurrency:
       group: lean-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -648,7 +604,7 @@ jobs:
   runtime:
     name: Runtime
     needs: passed
-    if: ${{ !cancelled() && !inputs.upload_artifacts && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'runtime') && (!inputs.job || inputs.job == 'all') }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_runtime == 'true' }}
     concurrency:
       group: runtime-lane-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
