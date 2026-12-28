@@ -1576,6 +1576,9 @@ fn derive_blackwell_dc_tile_cluster(
         256
     };
     let (tm, tn, raw_cg) = blackwell_select_raw_tile(req, facts);
+    if tn == 0 || tn > max_tn {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
     let layout_b_ok = tm == 128
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
@@ -1587,7 +1590,7 @@ fn derive_blackwell_dc_tile_cluster(
         && (min_2cta_tn == 0 || tn.is_multiple_of(min_2cta_tn));
     let (cg, cluster_ctas) = if requested_cluster == 4 {
         let mcast_4_ok = req.kind.is_dense()
-            && (req.persistent || req.uses_clc)
+            && req.persistent
             && !req.uses_clc
             && !needs_m128
             && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
@@ -1622,12 +1625,6 @@ fn derive_blackwell_dc_tile_cluster(
     let valid_lm = local_m == 128 || (local_m == 64 && !needs_m128);
     let n_align = if cg == 2 { 16 } else { 8 };
     if !valid_lm {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if tn == 0 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if tn > max_tn {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if !tn.is_multiple_of(n_align) {

@@ -349,7 +349,9 @@ fn build_gemm_formal_abi(
     let in_mask = mma_dtype_mask(spec.dtype);
     let d_any = DimConstraint::AnyPos;
     let cta_div = plan.cta_group_size;
+    let bw_a_peers = plan::blackwell_a_mcast_peers_of(plan.family, cta_div, spec.cluster_ctas);
     let local_m = spec.tile_m / cta_div;
+    let a_box_m = local_m / bw_a_peers;
     let local_n = spec.tile_n / cta_div;
     let (param_roles, tma_expectations) = if uses_tma {
         (
@@ -361,7 +363,7 @@ fn build_gemm_formal_abi(
                 FormalParamRole::ScalarU32,
             ],
             vec![
-                derive_expected_tma_spec(0, 2, local_m, spec.tile_k, spec.dtype, spec.swizzle)?,
+                derive_expected_tma_spec(0, 2, a_box_m, spec.tile_k, spec.dtype, spec.swizzle)?,
                 derive_expected_tma_spec(1, 2, local_n, spec.tile_k, spec.dtype, spec.swizzle)?,
             ],
         )
@@ -12337,7 +12339,10 @@ mod tests {
             )
             .unwrap();
             let cg = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-            assert_eq!(plan.cluster_ctas, cg, "B300 {m}x{k}x{n} b_kn={b_kn} must keep cl=cta_group: {plan:?}");
+            assert!(
+                plan.cluster_ctas == cg || plan.cluster_ctas == cg * 2,
+                "B300 {m}x{k}x{n} b_kn={b_kn} must keep cl in {{cta_group, 2*cta_group}}: {plan:?}"
+            );
             assert!(
                 plan.tile_n >= min_tn && plan.tile_k <= 128 && plan.stages >= 2,
                 "B300 {m}x{k}x{n} b_kn={b_kn} collapsed to skinny/deep tile: {plan:?}"
@@ -16060,7 +16065,7 @@ mod tests {
         for (ep, m_val, req_m, req_k, req_st, want_tile) in [
             (GemmEpilogue::Plain, 1024u32, 0u32, 128u32, 3u32, (64u32, 128u32, 128u32)),
             (GemmEpilogue::SwigluPacked, 1024, 0, 128, 3, (64, 128, 128)),
-            (GemmEpilogue::Plain, 1024, 128, 128, 3, (128, 64, 128)),
+            (GemmEpilogue::Plain, 1024, 128, 128, 3, (128, 128, 128)),
             (GemmEpilogue::Plain, 400, 0, 128, 5, (32, 128, 128)),
         ] {
             let lp = derive_gemm_plan(wo_req(ep, m_val, 8192, 4096, 8, req_m, req_k, req_st), b300)

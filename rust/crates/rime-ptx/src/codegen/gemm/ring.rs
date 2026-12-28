@@ -1429,7 +1429,9 @@ fn emit_blackwell_tma_epilogue_store(
     body.push("fence.proxy.async.shared::cta;".into());
     body.push("bar.sync 1, 128;".into());
     emit_elected_tma_issue(body, "%p_ep_ok", &format!("L_BTMA_S_{tag}"), false, |body| {
-        let emit_store = |body: &mut Vec<String>, col_r: &str, src_r: &str| {
+        let emit_store = |body: &mut Vec<String>, col_r: &str, src_r: &str, part: u32| {
+            body.push(format!("setp.ge.u32 %p_col_ok, {col_r}, %r_ldo;"));
+            body.push(format!("@%p_col_ok bra L_BTMA_OOB_{tag}_{part};"));
             if dense_split_k {
                 body.push(format!(
                     "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group [%rd_tmap_out, {{{col_r}, {arow_reg}}}], [{src_r}];"
@@ -1439,13 +1441,14 @@ fn emit_blackwell_tma_epilogue_store(
                     "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd_tmap_out, {{{col_r}, {arow_reg}}}], [{src_r}];"
                 ));
             }
+            body.push(format!("L_BTMA_OOB_{tag}_{part}:"));
         };
-        emit_store(body, col_base_reg, "%r_ep_src");
+        emit_store(body, col_base_reg, "%r_ep_src", 0);
         if let Some(half_cols) = layout_b_half_cols {
             let half_bytes = ep.sub_bytes / 2;
             body.push(format!("add.u32 %r_tmp, {col_base_reg}, {half_cols};"));
             body.push(format!("add.u32 %r_dst, %r_ep_src, {half_bytes};"));
-            emit_store(body, "%r_tmp", "%r_dst");
+            emit_store(body, "%r_tmp", "%r_dst", 1);
         }
         body.push("cp.async.bulk.commit_group;".into());
     });
@@ -3342,8 +3345,9 @@ fn build_ws_tcgen05_kernel(
                 body.push(format!("mov.u32 {dst}, %r_cx;"));
             }
         } else {
-            if cta_group == 2 {
-                body.push("shr.u32 %r_nt, %r_cx, 1;".into());
+            let n_unit_shift = (cta_group * bw_a_peers).trailing_zeros();
+            if n_unit_shift > 0 {
+                body.push(format!("shr.u32 %r_nt, %r_cx, {n_unit_shift};"));
             } else {
                 body.push("mov.u32 %r_nt, %r_cx;".into());
             }
@@ -4374,11 +4378,6 @@ fn build_ws_tcgen05_kernel(
         body.push("shl.b32 %r_wbase, %r_warp, 21;".into());
         body.push("add.u32 %r_wbase, %r_tmem_cur, %r_wbase;".into());
 
-        if is_bw_mcast_a {
-            body.push(format!("mul.lo.u32 %r_tmp, %r_nt, {out_tile_n};"));
-            body.push("setp.lt.u32 %p_col_ok, %r_tmp, %r_N;".into());
-            body.push("@!%p_col_ok bra L_EP_OOB_SKIP;".into());
-        }
         emit_ws_tcgen05_epilogue(
             &mut body,
             cfg.target_sm,
@@ -4399,12 +4398,6 @@ fn build_ws_tcgen05_kernel(
             element,
             |body| emit_ep_tmem_release(body, "L_EP_REL_DONE"),
         );
-        if is_bw_mcast_a {
-            body.push("bra L_EP_AFTER_STORE;".into());
-            body.push("L_EP_OOB_SKIP:".into());
-            emit_ep_tmem_release(&mut body, "L_EP_OOB_REL_DONE");
-            body.push("L_EP_AFTER_STORE:".into());
-        }
 
         emit_next_turn(&mut body, turns);
     }
@@ -4760,7 +4753,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     });
     let has_g4 = mn_major.is_some_and(|(a, b)| a.gather4 || b.gather4);
     let tma_zero_ops: Vec<(u32, u32, u32)> = match (mn_major, mn_atoms) {
-        (Some((a, b)), Some((atom_a, atom_b))) => [
+        (Some((a, b)), Some((atom_a, atom_b))) if !has_step_scales => [
             (a, (0, a_bytes, atom_a)),
             (b, (a_bytes, b_bytes, atom_b)),
         ]
@@ -4879,6 +4872,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("and.b32 %r_peer, %r_rank, 1;".into());
         body.push("and.b32 %r_lrank, %r_rank, 0xFFFFFFFE;".into());
         body.push("setp.eq.u32 %p_leader, %r_peer, 0;".into());
+        body.push("mov.u16 %rh0, 3;".into());
     } else {
         body.push("mov.u32 %r_rank, 0;".into());
         body.push("mov.u32 %r_peer, 0;".into());

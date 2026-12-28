@@ -560,10 +560,19 @@ fn gemm_chains(
             } else {
                 1.0
             };
-            // `Clocked.product` per-column latency is calibrated at 128 local rows per CTA;
-            // 64-row local tiles (`M=128 cta_group::2` Layout B and `M=64` single-CTA) execute
-            // half the MACs per column.
-            let bw_m_scale = f64::from(plan.tile_m / cta_div) / 128.0;
+            // `Clocked.product` per-column latency is calibrated at `N` TMEM columns per CTA
+            // (`Layout F` / `cta_group::1`); `M=128 cta_group::2` Layout B distributes `N/2`
+            // TMEM columns to each CTA in the pair (`64` local rows), halving per-CTA MACs.
+            // Single-CTA `M=64` still runs on the 128-lane TMEM datapath and pays full `N` columns.
+            let bw_m_scale = if crate::codegen::gemm::plan::blackwell_is_layout_b(
+                family,
+                plan.tile_m,
+                cta_div,
+            ) {
+                0.5
+            } else {
+                1.0
+            };
             Chain {
                 products,
                 columns: columns * bw_m_scale,
@@ -977,7 +986,9 @@ impl HookReadProfile {
                         let l1_per_elem = if held[idx] {
                             per_element
                         } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
-                            vector_share * bytes / 16.0 + (1.0 - vector_share)
+                            // Contiguous `Along::K` vector side loads within one 16B piece
+                            // (`per_piece` elements) are independent and overlap their L1 latency.
+                            vector_share / f64::from(per_piece.max(1)) + (1.0 - vector_share)
                         } else {
                             1.0
                         };
@@ -1413,14 +1424,37 @@ fn gemm_work(
                 .b
                 .map_or(0u64, |r| side_footprint_bytes(r.program, b_tot, groups)),
         );
-    // Shared LRU capacity-miss fraction across BOTH operands' side vectors against the SM's actual
-    // remaining L1 SRAM (`None` when pinned facts are unavailable -> no fabricated L2 stall).
+    // Per-SM L1 working set for the `resident` CTAs active on one SM during a tile's K-walk
+    // (distinct from whole-chip `aggregate_side_bytes` charged to HBM `device_bytes`).
+    let res_u32 = u32::try_from(resident.max(1)).unwrap_or(u32::MAX);
+    let [a_sm, b_sm] = if req.kind.is_tgmm() {
+        [
+            [a_tot[0], (plan.tile_m / cta_div).saturating_mul(res_u32).min(a_tot[1])],
+            [b_tot[0], (plan.tile_n / cta_div).saturating_mul(res_u32).min(b_tot[1])],
+        ]
+    } else {
+        [
+            [(a_rows / cta_div).saturating_mul(res_u32).min(a_tot[0]), a_tot[1]],
+            [(plan.tile_n / cta_div).saturating_mul(res_u32).min(b_tot[0]), b_tot[1]],
+        ]
+    };
+    let sm_groups = res_u32.min(groups);
+    let sm_side_bytes = read_hooks
+        .a
+        .map_or(0u64, |r| side_footprint_bytes(r.program, a_sm, sm_groups))
+        .saturating_add(
+            read_hooks
+                .b
+                .map_or(0u64, |r| side_footprint_bytes(r.program, b_sm, sm_groups)),
+        );
+    // Shared LRU capacity-miss fraction across BOTH operands' per-SM side working set against the
+    // SM's actual remaining L1 SRAM (`None` when pinned facts are unavailable -> no fabricated L2 stall).
     let l2_miss_frac = match l1_cap_bytes {
-        Some(cap) if aggregate_side_bytes > cap => {
+        Some(cap) if sm_side_bytes > cap => {
             if cap == 0 {
                 1.0
             } else {
-                1.0 - (cap as f64 / aggregate_side_bytes as f64)
+                1.0 - (cap as f64 / sm_side_bytes as f64)
             }
         }
         _ => 0.0,

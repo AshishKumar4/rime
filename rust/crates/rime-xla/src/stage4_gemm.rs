@@ -3070,6 +3070,23 @@ mod tests {
         assert_ne!(tgmm_bf16.entry_symbol, tgmm_det.entry_symbol);
         assert!(tgmm_bf16.zeroed_output_indices.is_empty());
 
+        let (tgmm_bf16_sp4_plan, tgmm_bf16_sp4_launches) = plan_and_compile_launches(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            tgmm_ops.clone(),
+            vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("requested_splits".into(), AttrValue::I64(4)),
+            ],
+            false,
+        );
+        let dec_tgmm_bf16_sp4 = Stage4GemmPlan::decode(&tgmm_bf16_sp4_plan.backend_config).unwrap();
+        assert_eq!(dec_tgmm_bf16_sp4.req.output_dtype, GemmOutputDType::Bf16);
+        assert_eq!(tgmm_bf16_sp4_launches.len(), 2, "multi-split BF16 TGMM compiles as Sums->Finish pair");
+        assert!(tgmm_bf16_sp4_launches[0].entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert!(tgmm_bf16_sp4_launches[1].entry_symbol.contains("finish"));
+
         // Skinny BLOCK_M=16 weight-only MXFP8 grouped_gmm (`scale_mode="mxfp8_w"`).
         let (wmx_plan, wmx) = plan_and_compile(
             COMPOSITE_GROUPED_GMM,
@@ -3165,7 +3182,7 @@ mod tests {
 
         // Raw U8 two-result pair disambiguates MXFP8 (`[M, N]`) vs packed NVFP4 (`[M, N/2]`),
         // declining cleanly on unrecognized widths rather than misclassifying MXFP8 as NVFP4.
-        let (u8_mxfp8_plan, _) = plan_and_compile(
+        let (u8_mxfp8_plan, u8_mxfp8_launches) = plan_and_compile_launches(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -3179,6 +3196,7 @@ mod tests {
             Vec::new(),
             false,
         );
+        assert!(!u8_mxfp8_launches.is_empty());
         assert_eq!(
             Stage4GemmPlan::decode(&u8_mxfp8_plan.backend_config)
                 .unwrap()

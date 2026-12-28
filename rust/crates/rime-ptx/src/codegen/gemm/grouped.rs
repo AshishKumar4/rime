@@ -6989,7 +6989,6 @@ fn plan_tgmm_pair<'a>(
 ) -> Result<Option<(SplitPair<PlannedGemmKernel>, GroupedGemmSpec, Hooks<'a>)>, EmitError<GemmPlanError>> {
     check_gemm_grouped_caps(spec.req)?;
     let splits_itself = spec.req.output_dtype == GemmOutputDType::F32
-        && !spec.req.accumulate
         && !spec.epilogue_scales.any()
         && hooks.epilogue.is_none();
     if splits_itself
