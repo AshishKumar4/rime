@@ -47,7 +47,7 @@ impl IndexerPlan {
             Some(IndexerIntKind::S32) => 1u8,
             Some(IndexerIntKind::U32) => 2u8,
         };
-        let mut out = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(72);
         out.extend_from_slice(MAGIC_STAGE4_INDEXER_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&s.target_sm.as_u16().to_le_bytes());
@@ -56,7 +56,8 @@ impl IndexerPlan {
         out.push(kind_byte(s.live));
         out.push(kind_byte(s.offset));
         out.push(u8::from(s.uses_pdl));
-        let (num_pages, page_size, max_pages) = s.paged.map_or((0, 0, 0), |p| (p.num_pages, p.page_size, p.max_pages));
+        let (num_pages, page_size, max_pages, per, size) =
+            s.paged.map_or((0, 0, 0, 0, 0), |p| (p.num_pages, p.page_size, p.max_pages, p.per, p.size));
         for v in [
             s.rows,
             s.queries,
@@ -67,6 +68,8 @@ impl IndexerPlan {
             num_pages,
             page_size,
             max_pages,
+            per,
+            size,
             self.scale_bits,
             self.max_smem_bytes,
             self.sm_count,
@@ -92,17 +95,17 @@ impl IndexerPlan {
         let live = decode_kind(cur.read_u8()?, "live")?;
         let offset = decode_kind(cur.read_u8()?, "offset")?;
         let uses_pdl = cur.read_bool()?;
-        let mut d = [0u32; 12];
+        let mut d = [0u32; 14];
         for slot in &mut d {
             *slot = cur.read_u32()?;
         }
         if cur.remaining() != 0 {
             return Err(XlaError::Wire("trailing bytes after Stage4IndexerPlan".into()));
         }
-        let [rows, queries, heads, width, total_keys, chunk, num_pages, page_size, max_pages, scale_bits, max_smem_bytes, sm_count] = d;
+        let [rows, queries, heads, width, total_keys, chunk, num_pages, page_size, max_pages, per, size, scale_bits, max_smem_bytes, sm_count] = d;
         let paged = if let Some(table_kind) = table_kind {
-            Some(IndexerPages { num_pages, page_size, max_pages, table_kind })
-        } else if num_pages != 0 || page_size != 0 || max_pages != 0 {
+            Some(IndexerPages { num_pages, page_size, max_pages, per, size, table_kind })
+        } else if num_pages != 0 || page_size != 0 || max_pages != 0 || per != 0 || size != 0 {
             return Err(XlaError::Wire("dense Stage4IndexerPlan carries non-zero paging dims".into()));
         } else {
             None
@@ -148,6 +151,8 @@ fn build_indexer_plan(
     let mut attrs = AttrMap::build(name, &req.attrs)?;
     let scale_f64 = attrs.take_req_f64("scale")?;
     let paged = attrs.take_bool("paged", false)?;
+    let per_attr = attrs.take_u32("per", 0)?;
+    let size_attr = attrs.take_u32("size", 0)?;
     let has_live = attrs.take_bool("has_live", false)?;
     let has_offset = attrs.take_bool("has_offset", false)?;
     let total_keys_attr = attrs.take_u32("total_keys", 0)?;
@@ -187,6 +192,9 @@ fn build_indexer_plan(
     }
     let mut op_idx = 2usize;
     let (paged_spec, total_keys) = if paged {
+        if per_attr == 0 || size_attr == 0 {
+            return Ok(Err(format!("{name}: paged=true requires positive per and size attrs")));
+        }
         let tbl = &req.operands[op_idx];
         op_idx += 1;
         let Some(table_kind) = int_kind(tbl.dtype) else {
@@ -202,7 +210,15 @@ fn build_indexer_plan(
         ) else {
             return Ok(Err(format!("{name}: paging dims exceed u32 or are zero")));
         };
-        let capacity = u64::from(max_pages).saturating_mul(u64::from(page_size));
+        if size_attr.div_ceil(per_attr) > page_size {
+            return Ok(Err(format!(
+                "{name}: pool entries/page {page_size} < ceil(size={size_attr} / per={per_attr})"
+            )));
+        }
+        let capacity = u64::from(max_pages).saturating_mul(u64::from(size_attr)) / u64::from(per_attr);
+        if capacity == 0 {
+            return Ok(Err(format!("{name}: paged capacity max_pages*size/per is zero")));
+        }
         let total = if total_keys_attr == 0 {
             match u32::try_from(capacity) {
                 Ok(v) => v,
@@ -213,8 +229,11 @@ fn build_indexer_plan(
         } else {
             return Ok(Err(format!("{name}: total_keys {total_keys_attr} exceeds paged capacity {capacity}")));
         };
-        (Some(IndexerPages { num_pages, page_size, max_pages, table_kind }), total)
+        (Some(IndexerPages { num_pages, page_size, max_pages, per: per_attr, size: size_attr, table_kind }), total)
     } else {
+        if per_attr != 0 || size_attr != 0 {
+            return Ok(Err(format!("{name}: per/size attrs are only valid when paged=true")));
+        }
         if k.dims[0] != u64::from(rows) {
             return Ok(Err(format!("{name}: keys batch {} != query batch {rows}", k.dims[0])));
         }
@@ -386,30 +405,35 @@ mod tests {
         assert_eq!(dense_compiled.launches.len(), 1);
         assert_eq!(dense_compiled.launches[0].grid_dims, [2, 1, 2]);
 
-        // 2. Paged F16 single-token decode (head-packed) with live + total_keys < max_pages * page_size + unaligned D=20.
+        // 2. Paged F16 single-token decode (head-packed) with boundary-split `per=6, size=32` (`ceil(32/6)=6` entries/page,
+        // `count = 8*32/6 = 42` default total_keys) + live + unaligned D=20.
         let paged_req = RegionPlanRequest {
             composite_name: COMPOSITE_INDEXER_SCORES.into(),
             composite_version: 1,
             target: dev,
             operands: vec![
                 td(Dtype::F16, &[4, 1, 8, 20]),
-                td(Dtype::F16, &[32, 16, 20]),
+                td(Dtype::F16, &[32, 6, 20]),
                 td(Dtype::S32, &[4, 8]),
                 td(Dtype::S32, &[4]),
             ],
-            results: vec![td(Dtype::F32, &[4, 1, 100])],
+            results: vec![td(Dtype::F32, &[4, 1, 40])],
             attrs: vec![
                 ("scale".into(), AttrValue::F64(0.25)),
                 ("paged".into(), AttrValue::Bool(true)),
+                ("per".into(), AttrValue::I64(6)),
+                ("size".into(), AttrValue::I64(32)),
                 ("has_live".into(), AttrValue::Bool(true)),
-                ("total_keys".into(), AttrValue::I64(120)),
             ],
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(paged_plan) = plan_region(&paged_req).unwrap() else {
             panic!("paged decode indexer_scores must be accepted");
         };
-        assert_eq!(IndexerPlan::decode(&paged_plan.backend_config).unwrap().encode(), paged_plan.backend_config);
+        let paged_dec = IndexerPlan::decode(&paged_plan.backend_config).unwrap();
+        assert_eq!(paged_dec.encode(), paged_plan.backend_config);
+        assert_eq!(paged_dec.spec.total_keys, 42);
+        assert_eq!(paged_dec.spec.paged.map(|p| (p.per, p.size)), Some((6, 32)));
         let paged_compiled = compile_kernel(&with_layouts(&paged_req, &paged_plan)).unwrap();
         assert_eq!(paged_compiled.launches.len(), 1);
         assert_eq!(paged_compiled.launches[0].grid_dims, [1, 1, 4]);
@@ -468,25 +492,53 @@ mod tests {
         let big_compiled = compile_kernel(&with_layouts(&big_req, &big_plan)).unwrap();
         assert_eq!(big_compiled.launches[0].grid_dims, [65_536, 1, 1]);
 
-        // 4. Invalid contracts decline cleanly: FP32 input, mismatched dtypes, total_keys > capacity.
+        // 4. Invalid contracts decline cleanly: FP32 input, mismatched dtypes, missing/invalid per/size, total_keys > capacity.
         let fp32_req = RegionPlanRequest {
             operands: vec![td(Dtype::F32, &[2, 64, 8, 64]), td(Dtype::F32, &[2, 256, 64]), td(Dtype::S32, &[2]), td(Dtype::S32, &[1])],
             ..dense_req.clone()
         };
         let mismatch_req = RegionPlanRequest {
             operands: vec![td(Dtype::Bf16, &[2, 64, 8, 64]), td(Dtype::F16, &[2, 256, 64]), td(Dtype::S32, &[2]), td(Dtype::S32, &[1])],
+            ..dense_req.clone()
+        };
+        let dense_with_per = RegionPlanRequest {
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("per".into(), AttrValue::I64(2)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("has_offset".into(), AttrValue::Bool(true)),
+            ],
             ..dense_req
+        };
+        let missing_per_size = RegionPlanRequest {
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.25)),
+                ("paged".into(), AttrValue::Bool(true)),
+                ("has_live".into(), AttrValue::Bool(true)),
+            ],
+            ..paged_req.clone()
+        };
+        let pool_too_small = RegionPlanRequest {
+            operands: vec![
+                td(Dtype::F16, &[4, 1, 8, 20]),
+                td(Dtype::F16, &[32, 5, 20]),
+                td(Dtype::S32, &[4, 8]),
+                td(Dtype::S32, &[4]),
+            ],
+            ..paged_req.clone()
         };
         let overflow_total = RegionPlanRequest {
             attrs: vec![
                 ("scale".into(), AttrValue::F64(0.25)),
                 ("paged".into(), AttrValue::Bool(true)),
+                ("per".into(), AttrValue::I64(6)),
+                ("size".into(), AttrValue::I64(32)),
                 ("has_live".into(), AttrValue::Bool(true)),
-                ("total_keys".into(), AttrValue::I64(129)),
+                ("total_keys".into(), AttrValue::I64(43)),
             ],
             ..paged_req
         };
-        for bad in [fp32_req, mismatch_req, overflow_total] {
+        for bad in [fp32_req, mismatch_req, dense_with_per, missing_per_size, pool_too_small, overflow_total] {
             assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
         }
     }

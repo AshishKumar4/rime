@@ -4635,14 +4635,21 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
     let cases = [
         ("prefill_dense_bf16", MmaDType::Bf16, 2usize, 64usize, 8usize, 64usize, 192usize, 160usize, None, 16i32),
-        ("decode_paged_f16", MmaDType::F16, 4, 1, 8, 128, 120, 112, Some(32usize), 8),
+        // Non-divisible `per=6, size=32` (`entries/page = ceil(32/6) = 6`): runs cross page boundaries.
+        ("decode_paged_f16", MmaDType::F16, 4, 1, 8, 128, 120, 112, Some((6usize, 32usize)), 8),
     ];
-    for &(tag, dtype, b, sq, hq, d, total, chunk, page_size, offset) in &cases {
-        let paged = page_size.map(|ps| IndexerPages {
-            num_pages: (b * total.div_ceil(ps) + 1) as u32,
-            page_size: ps as u32,
-            max_pages: total.div_ceil(ps) as u32,
-            table_kind: IndexerIntKind::S32,
+    for &(tag, dtype, b, sq, hq, d, total, chunk, page_cfg, offset) in &cases {
+        let paged = page_cfg.map(|(per, size)| {
+            let page_size = size.div_ceil(per);
+            let max_pages = (total * per).div_ceil(size);
+            IndexerPages {
+                num_pages: (b * max_pages + 1) as u32,
+                page_size: page_size as u32,
+                max_pages: max_pages as u32,
+                per: per as u32,
+                size: size as u32,
+                table_kind: IndexerIntKind::S32,
+            }
         });
         let spec = IndexerScoresSpec::new(
             target_sm,
@@ -4676,8 +4683,10 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
             let mut dk = vec![0.0f32; b * total * d];
             for r in 0..b {
                 for t in 0..total {
-                    let pg = tbl_h[r * mp + t / ps] as usize;
-                    let ipg = t % ps;
+                    let owning = t * p.per as usize + p.per as usize - 1;
+                    let col = owning / p.size as usize;
+                    let ipg = (owning % p.size as usize) / p.per as usize;
+                    let pg = tbl_h[r * mp + col] as usize;
                     dk[(r * total + t) * d..(r * total + t + 1) * d]
                         .copy_from_slice(&pool_h[(pg * ps + ipg) * d..(pg * ps + ipg + 1) * d]);
                 }

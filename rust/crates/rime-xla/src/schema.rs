@@ -941,6 +941,8 @@ const PACKED_BITS_ATTRS: &[AttrSpec] = &[opt_bool("uses_pdl", false)];
 const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
     req_f64("scale"),
     opt_bool("paged", false),
+    opt_u32("per", 0),
+    opt_u32("size", 0),
     opt_bool("has_live", false),
     opt_bool("has_offset", false),
     opt_u32("total_keys", 0),

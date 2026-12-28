@@ -26,11 +26,19 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::tma::BufferDType;
 
 /// Paged key pool geometry for [`IndexerScoresSpec`].
+///
+/// Entry `e` owns the run of `per` cache slots ending at `owning = e * per + (per - 1)`,
+/// stored at `pool[table[batch, owning / size], (owning % size) / per]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndexerPages {
     pub num_pages: u32,
+    /// Entries stored per page (`pool.shape[1]`), at least `ceil(size / per)`.
     pub page_size: u32,
     pub max_pages: u32,
+    /// Slots per entry (`>= 1`).
+    pub per: u32,
+    /// Slots per page (`>= 1`).
+    pub size: u32,
     pub table_kind: IndexerIntKind,
 }
 
@@ -222,13 +230,21 @@ impl IndexerScoresSpec {
         {
             return Err(AttentionPlanError::InvalidDimensions);
         }
-        if let Some(p) = self.paged
-            && (p.num_pages == 0
+        if let Some(p) = self.paged {
+            let capacity = u64::from(p.max_pages)
+                .saturating_mul(u64::from(p.size))
+                .checked_div(u64::from(p.per))
+                .unwrap_or(0);
+            if p.num_pages == 0
                 || p.page_size == 0
                 || p.max_pages == 0
-                || u64::from(self.total_keys) > u64::from(p.max_pages).saturating_mul(u64::from(p.page_size)))
-        {
-            return Err(AttentionPlanError::InvalidDimensions);
+                || p.per == 0
+                || p.size == 0
+                || p.size.div_ceil(p.per) > p.page_size
+                || u64::from(self.total_keys) > capacity
+            {
+                return Err(AttentionPlanError::InvalidDimensions);
+            }
         }
         let d_pad_16 = align_up(self.width, 16);
         if d_pad_16 == 0 || d_pad_16 < self.width {
@@ -388,7 +404,7 @@ pub fn plan_indexer_scores_with_facts(
         spec.width,
         spec.total_keys,
         spec.chunk,
-        spec.paged.map_or(String::new(), |p| format!("_pg{}", p.table_kind.tag())),
+        spec.paged.map_or(String::new(), |p| format!("_pg{}_{}p{}s", p.table_kind.tag(), p.per, p.size)),
         spec.live.map_or(String::new(), |k| format!("_lv{}", k.tag())),
         spec.offset.map_or(String::new(), |k| format!("_off{}", k.tag())),
     );
@@ -790,7 +806,35 @@ pub fn emit_indexer_scores_ptx_with_facts(
             "@!%p_ok bra L_META_ST;".into(),
             "cvt.u32.u64 %r_k, %rd_key64;".into(),
         ]);
-        emit_div_rem_const(&mut body, "%r_col", "%r_ipg", "%r_k", p.page_size);
+        if p.size.is_multiple_of(p.per) {
+            emit_div_rem_const(&mut body, "%r_col", "%r_ipg", "%r_k", p.size / p.per);
+        } else {
+            // Owning slot `e * per + (per - 1)` computed in 64 bits (overflow-free for all u32 `e`, `per`).
+            body.extend([
+                format!("mul.wide.u32 %rd_tmp, %r_k, {};", p.per),
+                format!("add.u64 %rd_tmp, %rd_tmp, {};", p.per - 1),
+            ]);
+            if p.size.is_power_of_two() {
+                body.extend([
+                    format!("shr.u64 %rd_row64, %rd_tmp, {};", p.size.trailing_zeros()),
+                    format!("and.b64 %rd_tmp, %rd_tmp, {};", p.size - 1),
+                ]);
+            } else {
+                body.extend([
+                    format!("div.u64 %rd_row64, %rd_tmp, {};", p.size),
+                    format!("rem.u64 %rd_tmp, %rd_tmp, {};", p.size),
+                ]);
+            }
+            body.extend([
+                "cvt.u32.u64 %r_col, %rd_row64;".into(),
+                "cvt.u32.u64 %r_ipg, %rd_tmp;".into(),
+                if p.per.is_power_of_two() {
+                    format!("shr.u32 %r_ipg, %r_ipg, {};", p.per.trailing_zeros())
+                } else {
+                    format!("div.u32 %r_ipg, %r_ipg, {};", p.per)
+                },
+            ]);
+        }
         body.extend([
             format!("mul.wide.u32 %rd_row64, %r_batch, {};", p.max_pages),
             "cvt.u64.u32 %rd_tmp, %r_col;".into(),
@@ -1191,18 +1235,21 @@ mod tests {
         let cases = [
             // Dense BF16 prefill with live skip + non-zero offset + chunk < total_keys (2-stage Q cp.async ring).
             ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 2u32, 20u32, 4u32, 32u32, 160u32, 140u32, None, true, 12i32),
-            // Head-packed F16 decode (S=1, H=6 <= 16) over paged pool with live + offset.
-            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 2, 1, 6, 32, 72, 64, Some(16u32), true, 4),
-            // Head-packed BF16 decode with H=20 (> 16, 2-stage Q ring) + non-pow2 page_size=12 + unaligned D=20.
-            ("decode_bf16_h20_d20_pg12", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some(12), false, 0),
+            // Head-packed F16 decode (S=1, H=6 <= 16) over paged pool (`size % per == 0`, per=2, size=32 -> 16 entries/page).
+            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 2, 1, 6, 32, 72, 64, Some((2u32, 32u32)), true, 4),
+            // Head-packed BF16 decode with H=20 (> 16, 2-stage Q ring) + boundary-split pow2 page (`per=6, size=16`, 3 entries/page) + unaligned D=20.
+            ("decode_bf16_h20_d20_split_pow2", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some((6, 16)), false, 0),
+            // Boundary-split non-pow2 page (`per=4, size=15`, 4 entries/page -> exercises 64-bit `div.u64`/`rem.u64` + `shr.u32`).
+            ("decode_bf16_split_nonpow2", TargetSm::Sm100a, MmaDType::Bf16, 2, 1, 4, 32, 30, 30, Some((4, 15)), true, 3),
             // Wide D=272 (> 256) 2-stage streaming (K, Q) cp.async ring on Sm100a.
             ("stream_bf16_d272", TargetSm::Sm100a, MmaDType::Bf16, 1, 16, 2, 272, 70, 70, None, false, 0),
         ];
-        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_size, has_live, offset) in &cases {
+        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offset) in &cases {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            let paged = page_size.map(|ps| {
-                let max_pages = total_keys.div_ceil(ps);
-                IndexerPages { num_pages: rows * max_pages + 1, page_size: ps, max_pages, table_kind: IndexerIntKind::S32 }
+            let paged = page_cfg.map(|(per, size)| {
+                let page_size = size.div_ceil(per);
+                let max_pages = (total_keys * per).div_ceil(size);
+                IndexerPages { num_pages: rows * max_pages + 1, page_size, max_pages, per, size, table_kind: IndexerIntKind::S32 }
             });
             let spec = IndexerScoresSpec::new(
                 sm,
@@ -1242,8 +1289,10 @@ mod tests {
                 let mut dense_k64 = vec![0.0f64; (rows * total_keys * width) as usize];
                 for b in 0..rows as usize {
                     for t in 0..total_keys as usize {
-                        let pg = table[b * p.max_pages as usize + t / p.page_size as usize] as usize;
-                        let ipg = t % p.page_size as usize;
+                        let owning = t * p.per as usize + p.per as usize - 1;
+                        let col = owning / p.size as usize;
+                        let ipg = (owning % p.size as usize) / p.per as usize;
+                        let pg = table[b * p.max_pages as usize + col] as usize;
                         for d in 0..width as usize {
                             dense_k64[(b * total_keys as usize + t) * width as usize + d] =
                                 pool64[(pg * p.page_size as usize + ipg) * width as usize + d];
@@ -1366,7 +1415,7 @@ mod tests {
                 MmaDType::Bf16,
                 (1, 1, 1, 16),
                 (12, 12),
-                Some(IndexerPages { num_pages: 1, page_size: 4, max_pages: 3, table_kind }),
+                Some(IndexerPages { num_pages: 1, page_size: 4, max_pages: 3, per: 1, size: 4, table_kind }),
                 (Some(table_kind), Some(table_kind), false),
             );
             let pg_em = emit_indexer_scores_ptx_with_facts(pg_spec, sm100).unwrap();
@@ -1401,7 +1450,7 @@ mod tests {
         // Low-SMEM A10/L4 (`101,376 B`) with `S=64, H=2, D=256` (dense and paged) adapts tile to fit SMEM;
         // oversized axes (> 65,535) select QFirst (`q_tiles=70,313`) or BatchFirst (`B=65,536`) 3D grids cleanly.
         let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
-        for paged in [None, Some(IndexerPages { num_pages: 8, page_size: 16, max_pages: 4, table_kind: IndexerIntKind::S32 })] {
+        for paged in [None, Some(IndexerPages { num_pages: 8, page_size: 16, max_pages: 4, per: 1, size: 16, table_kind: IndexerIntKind::S32 })] {
             let low_smem = IndexerScoresSpec::new(
                 TargetSm::Sm89,
                 MmaDType::Bf16,

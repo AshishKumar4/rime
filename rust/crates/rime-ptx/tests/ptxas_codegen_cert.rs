@@ -5219,8 +5219,10 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 (128, 128),
                 Some(rime_ptx::codegen::attention::indexer::IndexerPages {
                     num_pages: 32,
-                    page_size: 32,
-                    max_pages: 4,
+                    page_size: 6,
+                    max_pages: 24,
+                    per: 6,
+                    size: 32,
                     table_kind: rime_ptx::codegen::attention::indexer::IndexerIntKind::S32,
                 }),
             ),
