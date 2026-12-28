@@ -1969,6 +1969,7 @@ mod tests {
             "weights_gemm_tgmm",
             &wg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
+            &[],
         );
         assert_eq!(w_plan.replacements.len(), 3);
         let _ = rep_by_anchor(&w_plan, wnorm_id, "rime.row_norm_fwd");
