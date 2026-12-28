@@ -1988,3 +1988,65 @@ fn a_tensor_is_exactly_its_shape() {
         ));
     }
 }
+
+/// Shared VMM workspace high-water marks must record both workspace-only peak and simultaneous
+/// `(pool tensors + workspace)` peak, surviving `trim_workspace()` so device peak HBM stats match
+/// true memory usage even after idle pages are reclaimed.
+#[test]
+fn shared_workspace_tracks_workspace_and_simultaneous_total_peak_across_trim() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    gpu.share_workspace().unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let count = 1u64 << 18; // 1 MiB f32 tensor
+    let tensor_bytes = count * 4;
+    let src = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let dst = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let mut step = Step::new();
+    let a = step.argument(BufferDType::F32, &[count]).unwrap();
+    let b = step.argument(BufferDType::F32, &[count]).unwrap();
+    let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
+    step.copy(a, tmp).unwrap();
+    step.copy(tmp, b).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+
+    stream.replay_with(&mut graph, &[&src, &dst], None).unwrap();
+    stream.synchronize().unwrap();
+    let during = gpu.workspace_memory();
+    let pool = gpu.pool_held().unwrap();
+    assert!(during.mapped >= tensor_bytes);
+    assert_eq!(during.peak_mapped, during.mapped);
+    assert_eq!(during.peak_pool, 2 * tensor_bytes);
+    assert_eq!(during.peak_total, 2 * tensor_bytes + during.mapped);
+    assert_eq!(pool.used, 2 * tensor_bytes);
+
+    // Allocate an additional 8 MiB while the workspace stays mapped (without querying in between),
+    // then trim the workspace and drop the extra tensor into `Kept`: peak must retain the exact
+    // simultaneous `(10 MiB + W)` high-water mark, never regressing after trim.
+    let extra_count = 2u64 << 20; // 8 MiB f32 tensor
+    let extra_bytes = extra_count * 4;
+    let extra = gpu.zeros(&mut stream, BufferDType::F32, &[extra_count]).unwrap();
+    assert!(gpu.trim_workspace().unwrap());
+    stream.synchronize().unwrap();
+    let after_trim = gpu.workspace_memory();
+    assert_eq!(after_trim.mapped, 0);
+    assert_eq!(after_trim.peak_mapped, during.mapped);
+    assert_eq!(after_trim.peak_pool, 2 * tensor_bytes + extra_bytes);
+    assert_eq!(after_trim.peak_total, 2 * tensor_bytes + extra_bytes + during.mapped);
+    drop(extra);
+    // Allocating a different size (4 MiB) while the 8 MiB block sits unused in `Kept`, and then
+    // re-taking the 8 MiB block from `Kept`, must not count unused `Kept` blocks toward peaks.
+    let other = gpu.zeros(&mut stream, BufferDType::F32, &[1u64 << 20]).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(gpu.pool_held().unwrap().used_most, after_trim.peak_pool);
+    assert_eq!(gpu.workspace_memory().peak_pool, after_trim.peak_pool);
+    assert_eq!(gpu.workspace_memory().peak_total, after_trim.peak_total);
+    drop(other);
+    let reused = gpu.zeros(&mut stream, BufferDType::F32, &[extra_count]).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(gpu.workspace_memory().peak_pool, after_trim.peak_pool);
+    assert_eq!(gpu.workspace_memory().peak_total, after_trim.peak_total);
+    drop(reused);
+    driver.assert_no_misuse();
+}

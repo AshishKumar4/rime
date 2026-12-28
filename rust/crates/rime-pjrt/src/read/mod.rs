@@ -238,6 +238,21 @@ impl Module {
     }
 }
 
+/// Normalizes a scalar integer attribute: in MLIR `builtin` IR and bytecode, `BoolAttr` is an
+/// `IntegerAttr` of type `i1`, so valid `i1` values (`0` or `1`) decode as `Attr::Bool` while
+/// out-of-range bits are rejected as malformed.
+pub(super) fn scalar_integer(element: &str, ty: TypeId, value: i64) -> Result<Attr, Malformed> {
+    if element == "i1" {
+        match value {
+            0 => Ok(Attr::Bool(false)),
+            1 => Ok(Attr::Bool(true)),
+            _ => Err(Malformed::new(format!("i1 attribute value {value} is not 0 or 1"))),
+        }
+    } else {
+        Ok(Attr::Integer { ty, value })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +317,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Scalar `i1` attributes (`1 : i1`, `0 : i1`) normalize through `scalar_integer` identically
+    /// in text and bytecode so `jax.buffer_donor = 1 : i1` and composite boolean attributes parse
+    /// as booleans while out-of-range `i1` values (`2 : i1`) are rejected.
+    #[test]
+    fn scalar_i1_attrs_drive_donor_and_composite_bools_and_reject_invalid_bits() {
+        let mlir = r#"
+"builtin.module"() <{sym_name = "jit_i1_bool"}> ({
+  "func.func"() <{arg_attrs = [{jax.buffer_donor = 1 : i1}, {jax.buffer_donor = 0 : i1}], function_type = (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%a: tensor<4xf32>, %b: tensor<4xf32>):
+    %y = "stablehlo.composite"(%a, %b) <{composite_attributes = {accurate = 1 : i1, flag = 0 : i1}, decomposition = @comp, name = "rime.test_i1", version = 1 : i32}> : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    "func.return"(%y) : (tensor<4xf32>) -> ()
+  }) : () -> ()
+  "func.func"() <{function_type = (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>, sym_name = "comp", sym_visibility = "private"}> ({
+  ^bb0(%a: tensor<4xf32>, %b: tensor<4xf32>):
+    %y = "stablehlo.add"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    "func.return"(%y) : (tensor<4xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+        let program = crate::program::Program::read(mlir.as_bytes()).expect("i1 bool attrs parse");
+        assert!(program.main().params[0].donor, "jax.buffer_donor = 1 : i1 must enable donor");
+        assert!(!program.main().params[1].donor, "jax.buffer_donor = 0 : i1 must not enable donor");
+        let comp = program.bodies[program.main().body]
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                crate::program::Op::Composite(c) => Some(c),
+                _ => None,
+            })
+            .expect("composite node");
+        assert!(comp.attrs.contains(&("accurate".to_owned(), crate::program::Setting::Bool(true))));
+        assert!(comp.attrs.contains(&("flag".to_owned(), crate::program::Setting::Bool(false))));
+
+        let bad = mlir.replace("jax.buffer_donor = 1 : i1", "jax.buffer_donor = 2 : i1");
+        assert!(crate::program::Program::read(bad.as_bytes()).is_err(), "2 : i1 must be rejected");
     }
 }
