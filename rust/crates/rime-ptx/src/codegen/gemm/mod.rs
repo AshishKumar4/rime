@@ -7220,7 +7220,7 @@ mod tests {
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             assert!(k_bw.uses_tma, "Blackwell KN BF16 must use MN-major TMA");
-            assert!(k_bw.module.kernels[0].name.contains("_kn"));
+            assert_eq!(k_bw.formal_abi.arg_specs[1].dims[0], crate::codegen::abi::DimConstraint::EqArgDim { arg: 0, dim: 1 });
             let a_exp = k_bw.formal_abi.tma_expectations[0];
             let b_exp = k_bw.formal_abi.tma_expectations[1];
             let out_n = if is_sw { 32usize } else { 64usize };
@@ -10666,7 +10666,6 @@ mod tests {
             round_pre_act: true,
         })
         .unwrap();
-        assert!(k_rpa.module.kernels[0].name.contains("_rpa"));
         let k_raw = emit_stage4_gemm_ptx(Stage4GemmSpec {
             target_sm: TargetSm::Sm80,
             req: dense_req,
@@ -10677,6 +10676,7 @@ mod tests {
             round_pre_act: false,
         })
         .unwrap();
+        assert_ne!(k_rpa.module.kernels[0].name, k_raw.module.kernels[0].name);
         let run_dense = |kern: &GeneratedKernel| -> Vec<f32> {
             let res = run_ptx_grid(
                 &kern.ptx_text,
@@ -10717,7 +10717,7 @@ mod tests {
             round_pre_act: true,
         })
         .unwrap();
-        assert!(gmm_rpa.module.kernels[0].name.contains("_rpa"));
+        assert_ne!(gmm_rpa.module.kernels[0].name, k_rpa.module.kernels[0].name);
         let to_u32_bytes = |vals: &[u32]| -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         };

@@ -19,6 +19,8 @@ jobs:
     name: Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RIME_AUDIT: "1"
     steps:
       - &checkout
         uses: actions/checkout@v4

@@ -793,7 +793,10 @@ mod tests {
         let wpr = emit_row_norm_fwd_ptx_with_operands(wpr_spec, wpr_ops, h100).unwrap();
         assert_eq!(wpr.smem_bytes, 0);
         assert!(!wpr.ptx_text.contains("bar.sync"));
-        assert!(wpr.module.kernels[0].name.contains("_wpr4_"));
+        assert_eq!(
+            wpr.formal_abi.grid_rules[0],
+            crate::codegen::abi::GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 4, mul: 1 }
+        );
         for &(nrows, ncols) in &[(19usize, 128usize), (5usize, 192usize)] {
             let x_vals: Vec<f32> = (0..nrows * ncols)
                 .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.125)

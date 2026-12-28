@@ -68,12 +68,27 @@ use crate::codegen::rows::quantize::{
 };
 use crate::codegen::rows::row_map::RowMapSpec;
 
-/// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
-fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, IsaLegalityError> {
+/// The device `facts` describes, at its catalogued rates and its own multiprocessor count,
+/// cached per `(target_sm, multiprocessors)` so tile ranking never rebuilds `PricedTarget` per candidate.
+#[cfg(not(miri))]
+fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
+    static TARGETS: std::sync::LazyLock<
+        crate::codegen::cache::Cache<(rime_facts::TargetSm, u32), std::sync::Arc<PricedTarget>, ()>,
+    > = std::sync::LazyLock::new(crate::codegen::cache::Cache::default);
+    TARGETS.get_or_try_build((facts.target_sm, facts.multiprocessors), || {
+        let unavailable = |_| IsaLegalityError::CatalogFactUnavailable;
+        let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
+        spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);
+        PricedTarget::new(spec).map(std::sync::Arc::new).map_err(unavailable)
+    })
+}
+
+#[cfg(miri)]
+fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
     let unavailable = |_| IsaLegalityError::CatalogFactUnavailable;
     let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
     spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);
-    PricedTarget::new(spec).map_err(unavailable)
+    PricedTarget::new(spec).map(std::sync::Arc::new).map_err(unavailable)
 }
 
 type LaunchGeometry = (i64, i64, u32, u32);
@@ -1347,10 +1362,14 @@ type KWalk = (std::cmp::Reverse<u32>, u32);
 
 struct RankedGemmTiles {
     own_err: Option<GemmPlanError>,
-    /// Legal tile overrides sorted stably by CM02 rank key, then by the deepest in-flight K depth and
-    /// the fewer K steps (`None` denotes the planner's own un-overridden `req`, inserted first so it
-    /// stands at a full tie).
+    /// Legal `part_rows == false` tile overrides sorted stably by CM02 rank key, then by the
+    /// deepest in-flight K depth and the fewer K steps (`None` denotes the planner's own
+    /// un-overridden `req`, inserted first so it stands at a full tie).
     tiles: Vec<Option<TileTriple>>,
+    /// Whether any `part_rows == true` fallback candidates exist; scored lazily in `part_rows`
+    /// only if no tile in `tiles` is admitted.
+    has_part_rows: bool,
+    part_rows: OnceLock<Result<Vec<Option<TileTriple>>, GemmPlanError>>,
 }
 
 const RANK_CACHE_CAPACITY: usize = 4096;
@@ -1520,14 +1539,18 @@ fn gemm_tile(
     Ok((plan, swizzle))
 }
 
-fn rank_dense_gemm_tiles(
+type ScoredTile = (f64, KWalk, Option<TileTriple>);
+type RankedPass = (Option<GemmPlanError>, Vec<Option<TileTriple>>, bool);
+
+fn rank_dense_gemm_tiles_pass(
     req: GemmPlanRequest,
     facts: &NvidiaTargetFacts,
     b_layout: (bool, u8),
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
     finish: Option<GemmPlanRequest>,
-) -> Result<RankedGemmTiles, GemmPlanError> {
+    part_rows_only: bool,
+) -> Result<RankedPass, GemmPlanError> {
     // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
     // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
     // the price counts, so it prices every K tile alike and a tie kept the narrowest. A tile of part rows ranks after
@@ -1537,17 +1560,15 @@ fn rank_dense_gemm_tiles(
     // 4096 at 128 x 208 (416-byte rows) at 0.66 of the rate of 128 x 200 with B K-minor, and 192- and 320-row products of
     // 6144 columns at 64 x 144 and 128 x 144 at 0.52 and 0.70 of the price's rate, where rows of 64 bytes ran at it.
     let row_k = 1024 / req.dtype.element_bits();
+    let hopper_or_blackwell = matches!(
+        facts.family,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+    );
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
-        matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        hopper_or_blackwell
             && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes()))
     };
-    // At a tie the deepest in-flight K depth `(stages.min(k_steps) * tile_k).min(req.k)` ranks first, then the fewer
-    // per-CTA K steps. A price counts a program's steps' waits (`chained`) only where they outlast its streaming, though
-    // each step hands a slot from producer to consumer and back: a few-row product's K tiles of 64 and 128 price alike,
-    // and an H100 ran a 64-row 4096 x 4096 one 1.24 times as long at 64. Measuring in-flight K depth rather than raw
-    // stage count keeps wider K tiles from losing solely because a larger stage divides fixed SMEM into fewer slots,
-    // and bounding by the longest split's `k_steps` stops unused stages past a split CTA's walk from skewing ties.
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
         let red_k = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
@@ -1558,23 +1579,32 @@ fn rank_dense_gemm_tiles(
         let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
         (std::cmp::Reverse(in_flight_k), k_steps)
     };
-    let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    // Rank tile geometries by their full estimated L2 traffic. The
-    // duration comparison across different launches instead uses
-    // quote_tiled, where repeated reads are a feature, not a floor.
     let price = |tile: &GemmLaunchPlan| product_price(
         finish.as_ref().unwrap_or(&req), tile, facts, b_layout.0, (reads, hooks), finish.is_some(), rank_key,
     );
     let derive = |asked| gemm_tile(asked, *facts, b_layout, reads, finish.is_some());
+    let mut derived: Vec<(GemmLaunchPlan, Option<TileTriple>)> = Vec::new();
+    let mut has_part_rows = false;
+    let mut own_priced_key: Option<f64> = None;
     let (own_err, own_tma) = match derive(req) {
         Ok((plan, b_swizzle)) => {
-            if let Some(key) = price(&plan)? {
-                scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), None));
-                (None, (plan.uses_tma, plan.b_uses_tma))
-            } else {
-                return Ok(RankedGemmTiles { own_err: None, tiles: vec![None] });
+            let own_part = part_rows(&plan, b_swizzle);
+            let own_tma = (plan.uses_tma, plan.b_uses_tma);
+            if !part_rows_only {
+                let Some(key) = price(&plan)? else {
+                    return Ok((None, vec![None], false));
+                };
+                if !own_part {
+                    own_priced_key = Some(key);
+                }
             }
+            if own_part == part_rows_only {
+                derived.push((plan, None));
+            } else if !part_rows_only {
+                has_part_rows = true;
+            }
+            (None, own_tma)
         }
         Err(err) => (Some(err), (false, false)),
     };
@@ -1608,8 +1638,6 @@ fn rank_dense_gemm_tiles(
             8,
         ),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            // `derive_mma_sync_tile` bounds `(tile_m, tile_n)` solely by area and alignment
-            // (`tile_m % 32 == 0`, `tile_n % n_align == 0`, `tile_m * tile_n <= max_area`).
             let area = if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
                 64 * 64
             } else {
@@ -1648,6 +1676,12 @@ fn rank_dense_gemm_tiles(
         let max_k = (u128::from(facts.max_smem_bytes) * u128::from(smem_scale) * den) / bits_num;
         u64::try_from(max_k).unwrap_or(u64::MAX)
     };
+    let k_step = if !part_rows_only && hopper_or_blackwell && req.requested_tile_k == 0 && req.k >= row_k {
+        has_part_rows = true;
+        row_k
+    } else {
+        step_k
+    };
     for tile_m in m_sides {
         let eff_m = if tile_m == 0 { 64 } else { tile_m };
         let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1)));
@@ -1655,32 +1689,134 @@ fn rank_dense_gemm_tiles(
             continue;
         }
         for tile_n in sides(req.requested_tile_n, n_step, max_n) {
-            for tile_k in sides(req.requested_tile_k, step_k, deepest(eff_m, tile_n)) {
+            for tile_k in sides(req.requested_tile_k, k_step, deepest(eff_m, tile_n)) {
                 let asked = GemmPlanRequest {
                     requested_tile_m: tile_m,
                     requested_tile_n: tile_n,
                     requested_tile_k: tile_k,
                     ..req
                 };
-                let Ok((plan, b_swizzle)) = derive(asked)
-                else {
-                    continue;
+                let (plan, b_swizzle) = match derive(asked) {
+                    Ok(v) => v,
+                    // `raw_stage` strictly increases with `tile_k` for fixed `(tile_m, tile_n)`;
+                    // once a `tile_k` exceeds SMEM, no larger `tile_k` can fit.
+                    Err(GemmPlanError::SmemBudgetExceeded) if req.requested_tile_k == 0 => break,
+                    Err(_) => continue,
                 };
-                // Never drop hardware TMA when the planner's own tile uses TMA: `gemm_work` prices a
-                // staged operand's moves through shared memory, not its threads' issue of the copies.
                 if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
                     continue;
                 }
-                if let Some(key) = price(&plan)? {
-                    scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), Some((tile_m, tile_n, tile_k))));
+                let is_part = part_rows(&plan, b_swizzle);
+                if is_part != part_rows_only {
+                    if !part_rows_only {
+                        has_part_rows = true;
+                    }
+                    continue;
                 }
+                derived.push((plan, Some((tile_m, tile_n, tile_k))));
             }
         }
     }
 
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-    let tiles = scored.into_iter().map(|(_, _, _, tile)| tile).collect();
-    Ok(RankedGemmTiles { own_err, tiles })
+    // For split-pair searches (`finish.is_some()`), `plan_pair` discards any result with
+    // `splits <= 1`. If zero candidates in this pass split K, their relative rank cannot change
+    // the outcome (any admitted tile has `splits == 1` -> `plan_pair` returns `None`; if none are
+    // admitted, `cheapest_gemm_launch` falls back to `part_rows`), so skip GBDT scoring entirely.
+    if finish.is_some() && !derived.iter().any(|(plan, _)| plan.splits > 1) {
+        let tiles = derived.into_iter().map(|(_, tile)| tile).collect();
+        return Ok((own_err, tiles, has_part_rows));
+    }
+
+    let score_slice = |slice: &[(GemmLaunchPlan, Option<TileTriple>)]|
+     -> Result<Vec<ScoredTile>, GemmPlanError> {
+        let mut local = Vec::with_capacity(slice.len());
+        for &(ref plan, tile) in slice {
+            let key = if tile.is_none() {
+                if let Some(k) = own_priced_key {
+                    Some(k)
+                } else {
+                    price(plan)?
+                }
+            } else {
+                price(plan)?
+            };
+            if let Some(k) = key {
+                local.push((k, walk(plan), tile));
+            }
+        }
+        Ok(local)
+    };
+
+    #[cfg(not(miri))]
+    let mut scored: Vec<ScoredTile> = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RANK_PAR_ACTIVE: AtomicBool = AtomicBool::new(false);
+        let workers = if derived.len() >= 64 {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .min(8)
+        } else {
+            1
+        };
+        if workers > 1
+            && RANK_PAR_ACTIVE
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            struct ResetGuard<'a>(&'a AtomicBool);
+            impl Drop for ResetGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetGuard(&RANK_PAR_ACTIVE);
+            let chunk_size = derived.len().div_ceil(workers);
+            let score_slice_ref = &score_slice;
+            let parts: Vec<Result<Vec<ScoredTile>, GemmPlanError>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = derived
+                        .chunks(chunk_size)
+                        .map(|chunk| scope.spawn(move || score_slice_ref(chunk)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("rank_dense_gemm_tiles worker panicked"))
+                        .collect()
+                });
+            let mut all = Vec::with_capacity(derived.len());
+            for part in parts {
+                all.extend(part?);
+            }
+            all
+        } else {
+            score_slice(&derived)?
+        }
+    };
+    #[cfg(miri)]
+    let mut scored: Vec<ScoredTile> = score_slice(&derived)?;
+
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let tiles = scored.into_iter().map(|(_, _, tile)| tile).collect();
+    Ok((own_err, tiles, has_part_rows))
+}
+
+fn rank_dense_gemm_tiles(
+    req: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+    b_layout: (bool, u8),
+    reads: GemmReads,
+    read_hooks: OperandReadHooks<'_>,
+    finish: Option<GemmPlanRequest>,
+) -> Result<RankedGemmTiles, GemmPlanError> {
+    let (own_err, tiles, has_part_rows) =
+        rank_dense_gemm_tiles_pass(req, facts, b_layout, reads, read_hooks, finish, false)?;
+    Ok(RankedGemmTiles {
+        own_err,
+        tiles,
+        has_part_rows,
+        part_rows: OnceLock::new(),
+    })
 }
 
 /// `req` with the tile whose plan has the lowest CM02 rank key among legal plans accepted by
@@ -1724,23 +1860,42 @@ pub(crate) fn cheapest_gemm_launch(
     })?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
-    for &tile in &ranked.tiles {
-        let asked = match tile {
-            None => req,
-            Some((tm, tn, tk)) => GemmPlanRequest {
-                requested_tile_m: tm,
-                requested_tile_n: tn,
-                requested_tile_k: tk,
-                ..req
-            },
-        };
-        let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, finish.is_some()) else {
-            continue;
-        };
-        match admit(&plan, swz) {
-            Ok(()) => return Ok((asked, plan, swz)),
-            Err(err) if tile.is_none() => own_admit_err = Some(err),
-            Err(_) => {}
+    let mut try_tiles = |tiles: &[Option<TileTriple>]| {
+        for &tile in tiles {
+            let asked = match tile {
+                None => req,
+                Some((tm, tn, tk)) => GemmPlanRequest {
+                    requested_tile_m: tm,
+                    requested_tile_n: tn,
+                    requested_tile_k: tk,
+                    ..req
+                },
+            };
+            let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, finish.is_some()) else {
+                continue;
+            };
+            match admit(&plan, swz) {
+                Ok(()) => return Some((asked, plan, swz)),
+                Err(err) if tile.is_none() => own_admit_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        None
+    };
+    if let Some(found) = try_tiles(&ranked.tiles) {
+        return Ok(found);
+    }
+    if ranked.has_part_rows {
+        let fallback = ranked
+            .part_rows
+            .get_or_init(|| {
+                rank_dense_gemm_tiles_pass(req, facts, b_layout, reads, read_hooks, finish, true)
+                    .map(|(_, tiles, _)| tiles)
+            })
+            .as_ref()
+            .map_err(|e| *e)?;
+        if let Some(found) = try_tiles(fallback) {
+            return Ok(found);
         }
     }
     Err(own_admit_err
