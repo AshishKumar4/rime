@@ -1798,16 +1798,37 @@ fn radix_sort_keys_descending_and_stability() {
         .expect("emit keep=1 small f32");
         assert_eq!(k_small.formal_abi.smem_bytes, 0, "keep=1 single-warp tile must use 0 B SMEM");
 
-        // Multi-line `4 x 5000` `F32` `totalOrder` descending (`wanted = 1`) exercises both the
-        // multi-warp (`to = 4096, keep = 1`) and single-warp (`to = 2, keep = 1`) passes with ties.
+        // Oversized line count (`U8 [2^31, 2]`, `keep = 1`) must pack short runs into warp
+        // subgroups so `grid.x` stays well below `CUDA_MAX_GRID_X` with 0 B SMEM.
+        let of_u8 = [Ty::U8];
+        let k_huge_lines = emit_sort(
+            &Sort {
+                of: of_u8.to_vec(),
+                lines: 1u64 << 31,
+                length: 2,
+                pass: Pass { from: 1, to: 2, keep: 1 },
+                before: lesser(&of_u8),
+            },
+            &sm90a,
+        )
+        .expect("U8 [2^31, 2] keep=1 must pack into warp subgroups below CUDA_MAX_GRID_X");
+        assert_eq!(k_huge_lines.formal_abi.smem_bytes, 0);
+
+        // Multi-line `4 x 5000` `F32` `totalOrder` descending (`wanted = 1`) places winners in the
+        // short final tail run (`4096..5000`, including the last slot and tail ties) as well as
+        // cross-run ties so dropping the tail run or mis-ordering ties fails immediately.
         let (lines, length) = (4u64, 5000u64);
+        let peaks: [(usize, usize); 4] = [
+            (4500, 4800), // both in tail run -> winner 4500
+            (4999, 4999), // very last slot in tail run -> winner 4999
+            (3000, 4300), // tied across run 0 and tail run -> stability picks 3000
+            (17, 1251),   // both in run 0 -> winner 17
+        ];
         let mut keys = Vec::with_capacity((lines * length) as usize);
         let mut vals = Vec::with_capacity((lines * length) as usize);
         let mut want_k = Vec::new();
         let mut want_v = Vec::new();
-        for line in 0..lines {
-            let peak_a = (line * 997 + 17) as usize % length as usize;
-            let peak_b = (peak_a + 1234) % length as usize;
+        for (line, &(peak_a, peak_b)) in peaks.iter().enumerate() {
             let first_peak = peak_a.min(peak_b);
             let mut row = Vec::with_capacity(length as usize);
             for i in 0..length as usize {
@@ -1816,7 +1837,7 @@ fn radix_sort_keys_descending_and_stability() {
                 } else if i % 11 == 0 {
                     0x8000_0000 // -0.0
                 } else {
-                    (((i * 37 + line as usize * 13) % 100) as f32 - 50.0).to_bits()
+                    (((i * 37 + line * 13) % 100) as f32 - 50.0).to_bits()
                 };
                 row.push(bits);
                 keys.extend_from_slice(&bits.to_le_bytes());
@@ -1828,6 +1849,31 @@ fn radix_sort_keys_descending_and_stability() {
         let out = sorted_by(&of_f32, (lines, length, 1), before_desc, vec![keys, vals], &sm90a);
         assert_eq!(out[0], want_k, "keep=1 multi-line f32 totalOrder winner key");
         assert_eq!(out[1], want_v, "keep=1 multi-line f32 totalOrder tie-breaking index");
+
+        // Narrow `U16` payload winner on subgroup-packed short runs (`37 x 8`, non-multiple of
+        // warp packing, ascending with ties in tail slots).
+        let of_narrow = [Ty::U8, Ty::U16];
+        let (n_lines, n_len) = (37u64, 8u64);
+        let mut nk = Vec::new();
+        let mut nv = Vec::new();
+        let mut want_nk = Vec::new();
+        let mut want_nv = Vec::new();
+        for line in 0..n_lines as usize {
+            let win_a = (line * 3 + 5) % n_len as usize;
+            let win_b = (win_a + 2) % n_len as usize;
+            let first = win_a.min(win_b);
+            for i in 0..n_len as usize {
+                let k = if i == win_a || i == win_b { (line % 5) as u8 } else { (10 + (i * 7 + line) % 200) as u8 };
+                let v = (line * 100 + i) as u16;
+                nk.push(k);
+                nv.extend_from_slice(&v.to_le_bytes());
+            }
+            want_nk.push((line % 5) as u8);
+            want_nv.extend_from_slice(&((line * 100 + first) as u16).to_le_bytes());
+        }
+        let narrow_out = sorted_by(&of_narrow, (n_lines, n_len, 1), lesser(&of_narrow), vec![nk, nv], &sm90a);
+        assert_eq!(narrow_out[0], want_nk, "keep=1 packed short-run u8 key");
+        assert_eq!(narrow_out[1], want_nv, "keep=1 packed short-run narrow u16 payload");
     }
 
     // 5. Verify bitonic and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).
