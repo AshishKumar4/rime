@@ -6664,7 +6664,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
               | none => ok facts.max_smem_bytes
               | some stride =>
                 if stride > 0#u32 then do
-                  let o1 ← lift (U32.checked_mul stride 4#u32)
+                  let o1 ← lift (U32.checked_mul stride 3#u32)
                   let (facts1, min_ring) ← match o1 with
                     | none => ok (facts, facts.max_smem_bytes)
                     | some v => do
@@ -6690,14 +6690,14 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
             by_cases hs0 : stride > 0#u32
             · simp only [hs0, ↓reduceIte, lift, bind_ok]
               have hmr :
-                  (match U32.checked_mul stride 4#u32 with
+                  (match U32.checked_mul stride 3#u32 with
                    | none => ok (facts, facts.max_smem_bytes)
                    | some v =>
                      match U32.checked_add v 1024#u32 with
                      | none => ok (facts, facts.max_smem_bytes)
                      | some t => ok (facts, t)) ⦃ p =>
                     p.1 = facts ∧ (1024 ≤ p.2.val ∨ p.2 = facts.max_smem_bytes) ⦄ := by
-                cases hm1 : U32.checked_mul stride 4#u32 with
+                cases hm1 : U32.checked_mul stride 3#u32 with
                 | none => dsimp only; rw [WP.spec_ok]; exact ⟨rfl, Or.inr rfl⟩
                 | some v =>
                   dsimp only

@@ -469,9 +469,9 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     use KernelArgBinding::{Operand, Result as Res, ScalarF32Bits, ScalarU32};
 
     assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
-    let Some(ptxas) = resolve_ptxas_from_env().expect("resolve ptxas from env") else {
-        return;
-    };
+    let ptxas = resolve_ptxas_from_env()
+        .expect("resolve ptxas from env")
+        .expect("ptxas not found in DEW_PTXAS or PATH; cannot certify rime-xla C ABI composites");
     let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
     require_blackwell_ptxas_if_enforced(fp.version).expect("blackwell ptxas version check");
 
@@ -3454,7 +3454,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
                 ("tiled_scales".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
@@ -4590,15 +4590,19 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         },
     ];
 
-    // The same two at a 64x64 tile, whose result a TMA store writes.
-    for (base, label) in [
-        ("gemm_relu_sq_b300_tma", "gemm_relu_sq_b300_tma_store"),
-        ("gemm_bias_res_b300_tma", "gemm_bias_res_b300_tma_store"),
+    // The same cases at a wide TMA-store tile, whose result a TMA store writes.
+    for (base, label, tm, tn) in [
+        ("gemm_relu_sq_b300_tma", "gemm_relu_sq_b300_tma_store", 64, 64),
+        ("gemm_bias_res_b300_tma", "gemm_bias_res_b300_tma_store", 64, 64),
+        ("gemm_mxfp8_tiled_in_b300", "gemm_mxfp8_tiled_in_b300_tma_store", 128, 64),
     ] {
         let mut case = cases.iter().find(|case| case.label == base).unwrap().clone();
         case.label = label;
         case.expect_tma = 3;
-        case.attrs.extend(["requested_tile_m", "requested_tile_n"].map(|side| (side.into(), AttrValue::I64(64))));
+        case.attrs.extend([
+            ("requested_tile_m".into(), AttrValue::I64(tm)),
+            ("requested_tile_n".into(), AttrValue::I64(tn)),
+        ]);
         cases.push(case);
     }
     for label in ON_HOPPER_TOO {
@@ -4610,12 +4614,23 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         let mut failures = Vec::new();
         while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
             let sm = case.target.to_target_sm().expect("valid TargetSm");
-            if ptxas_supports_target(fp.version, sm) {
+            if !ptxas_supports_target(fp.version, sm) {
+                failures.push(format!(
+                    "{}: ptxas {} (v{}.{}.{}) does not support target {sm:?}",
+                    case.label, ptxas.display(), fp.version.0, fp.version.1, fp.version.2,
+                ));
+            } else {
                 certify_case(case, &ptxas, &scratch, &mut failures);
             }
             if ON_HOPPER_TOO.contains(&case.label) {
                 let hopper = CertCase { target: h100, ..case.clone() };
-                if ptxas_supports_target(fp.version, hopper.target.to_target_sm().expect("valid TargetSm")) {
+                let h_sm = hopper.target.to_target_sm().expect("valid TargetSm");
+                if !ptxas_supports_target(fp.version, h_sm) {
+                    failures.push(format!(
+                        "{}: ptxas {} (v{}.{}.{}) does not support target {h_sm:?}",
+                        case.label, ptxas.display(), fp.version.0, fp.version.1, fp.version.2,
+                    ));
+                } else {
                     let mut found = Vec::new();
                     certify_case(&hopper, &ptxas, &scratch, &mut found);
                     failures.extend(found.into_iter().map(|why| format!("{why} (on sm_90a)")));

@@ -2717,7 +2717,7 @@ fn gemm_ring(
         ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, cluster_ctas, loaded, extra)?;
     // On Hopper/Blackwell dense/grouped kernels without an explicit stage request, derive the
     // epilogue SMEM reserve from the eligible epilogue helper itself (zero when the shape/dtype
-    // cannot use it) whenever >= 4 mainloop stages still fit.
+    // cannot use it) whenever >= 3 mainloop stages still fit.
     let budget = if requested_stages == 0
         && ((matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
             && matches!(
@@ -2732,7 +2732,7 @@ fn gemm_ring(
     {
         match checked_align_up(raw_stage, 1024) {
             Some(stride) if stride > 0 => {
-                let min_ring = match stride.checked_mul(4) {
+                let min_ring = match stride.checked_mul(3) {
                     Some(v) => match v.checked_add(1024) {
                         Some(t) => t,
                         None => facts.max_smem_bytes,

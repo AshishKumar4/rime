@@ -2487,6 +2487,13 @@ fn rank_dense_gemm_tiles_pass(
     } else {
         step_k
     };
+    let out_n = if req.kind.is_tgmm() { req.k } else { req.n };
+    let n_align = if req.epilogue.is_gated_packed() { n_step.max(16) } else { n_step };
+    let req_n_cap = if req.requested_tile_n == 0 && !req.output_dtype.is_block_quant() && out_n > 0 {
+        u64::from(out_n.next_multiple_of(n_align).max(n_align))
+    } else {
+        u64::MAX
+    };
     for tile_m in m_sides {
         let eff_m = if tile_m == 0 { 64 } else { tile_m };
         let local_m = if matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
@@ -2494,7 +2501,7 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             eff_m
         };
-        let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1)));
+        let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1))).min(req_n_cap);
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
@@ -8519,5 +8526,31 @@ mod tests {
         let s_db2 = tma_ring_service(&db_2tiles, &p_db2, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
         let s_db4 = tma_ring_service(&db_4tiles, &p_db4, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
         assert!(s_db4 < s_db2, "4-tile double-buffered TMEM ({s_db4}) must expose less per-tile drain than 2-tile ({s_db2})");
+
+        // (d) Narrow LoRA N=8 caps search width to `N.next_multiple_of(n_step)` (zero-waste N=8
+        //     B128 TMA box), and 3-stage epilogue reserve retains `TmaStore` on 4096^3 CLC B300.
+        let lora_gmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm, groups: 128, output_dtype: GemmOutputDType::Bf16,
+            persistent: false, uses_pdl: false, ..request(512, 8, 2048)
+        };
+        let (_, lora_sel, _) = cheapest_gemm_request_for_layout(
+            lora_gmm_req, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+        ).unwrap();
+        assert_eq!(lora_sel.tile_n, 8, "r=8 LoRA GMM must pick zero-waste N=8 tile: {lora_sel:?}");
+        assert!(lora_sel.uses_tma && lora_sel.b_uses_tma);
+
+        let clc_4096_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16, persistent: true, uses_clc: true, uses_pdl: false,
+            ..request(4096, 4096, 4096)
+        };
+        let (clc_sel_req, clc_sel, _) = cheapest_gemm_request_for_layout(
+            clc_4096_req, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+        ).unwrap();
+        assert!(
+            crate::codegen::gemm::persistent::blackwell_smem_epilogue(
+                clc_sel_req, clc_sel, clc_sel.exec_family(), false, false
+            ).is_some(),
+            "4096^3 CLC B300 must retain TMA store epilogue: {clc_sel:?}",
+        );
     }
 }
