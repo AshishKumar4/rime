@@ -4458,19 +4458,21 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
         assert!(kernel_of(&det).repeatable(), "deterministic deep-K TGMM must stay repeatable (splits=1)");
     }
 
-    // 2c. Near-`u32::MAX` positive TGMM axes (`[2, u32::MAX]^T × [2, 2]` and `[2, 2]^T × [2, u32::MAX]`)
-    // compile cleanly across Ampere, Hopper, and Blackwell, and evaluating the emitted PTX tile-grid
-    // setup produces positive non-wrapping `%r_tm`, `%r_tn`, and `%r_total_tiles`.
-    for (spec, m_dim, n_dim) in [
-        ("sm_80:1", u64::from(u32::MAX), 2u64),
-        ("h100:1", u64::from(u32::MAX), 2u64),
-        ("b300:1", u64::from(u32::MAX), 2u64),
-        ("h100:1", 2u64, u64::from(u32::MAX)),
+    // 2c. Near-`u32::MAX` positive TGMM axes (`[3, u32::MAX]^T × [3, 2]` and `[2, 2]^T × [2, u32::MAX]`)
+    // compile cleanly across Ampere, Hopper, and Blackwell, and semantically evaluating both the
+    // emitted tile-grid setup and the last-tile vector-load bounds check (`gc = u32::MAX - 1`,
+    // aligned for 4-byte `ld.global.u32` on row 2) proves neither `%r_tm`/`%r_tn`/`%r_total_tiles`
+    // nor the vector tail bound wraps in `u32`.
+    for (spec, k_dim, m_dim, n_dim) in [
+        ("sm_80:1", 3u64, u64::from(u32::MAX), 2u64),
+        ("h100:1", 3u64, u64::from(u32::MAX), 2u64),
+        ("b300:1", 3u64, u64::from(u32::MAX), 2u64),
+        ("h100:1", 2u64, 2u64, u64::from(u32::MAX)),
     ] {
         use rime_ptx::codegen::inst::{Imm, Operand, PtxInst, ScalarOp};
         let mut maker = Maker::new(207331);
-        let a = maker.param(Element::Bf16, &[2, m_dim]);
-        let b = maker.param(Element::Bf16, &[2, n_dim]);
+        let a = maker.param(Element::Bf16, &[k_dim, m_dim]);
+        let b = maker.param(Element::Bf16, &[k_dim, n_dim]);
         let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
         let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[m_dim, n_dim]));
         let prog = maker.returns(&[y]);
@@ -4487,11 +4489,6 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
             })
             .expect("tgmm code");
         let (_, _, stmts) = entry(code);
-        let mut regs: HashMap<String, u32> = HashMap::from([
-            ("%r_N".to_owned(), m_dim as u32),
-            ("%r_K".to_owned(), n_dim as u32),
-            ("%r_G".to_owned(), 1u32),
-        ]);
         let val = |op: &Operand, regs: &HashMap<String, u32>| -> Option<u32> {
             match op {
                 Operand::Reg(r) => regs.get(r.as_str()).copied(),
@@ -4500,6 +4497,11 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
                 _ => None,
             }
         };
+        let mut regs: HashMap<String, u32> = HashMap::from([
+            ("%r_N".to_owned(), m_dim as u32),
+            ("%r_K".to_owned(), n_dim as u32),
+            ("%r_G".to_owned(), 1u32),
+        ]);
         for stmt in &stmts {
             if let PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } } = stmt
                 && let [a, b] = srcs.as_slice()
@@ -4524,6 +4526,38 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
             regs.get("%r_total_tiles").copied().unwrap_or(0) > 0,
             "{spec} ({m_dim}x{n_dim}): %r_total_tiles wrapped"
         );
+        // On SM80 transposed-stage TGMM, semantically execute the vector-load bounds check at
+        // `gc = u32::MAX - 1` (the final aligned 2-BF16 vector start on row 2, 1 element short of
+        // `N = u32::MAX`) and at `gc = u32::MAX - 3` (fully in bounds) to prove no `gc + 2` wrap.
+        if spec == "sm_80:1" {
+            let eval_vec_bound = |gc: u32| -> Option<bool> {
+                let r = HashMap::from([("%r_gc".to_owned(), gc), ("%r_N".to_owned(), u32::MAX)]);
+                for w in stmts.windows(2) {
+                    if let (
+                        PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: ScalarOp::AddU32, dst: tmp, srcs: add_s } },
+                        PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: cmp, dst: pred, srcs: cmp_s } },
+                    ) = (&w[0], &w[1])
+                        && pred.as_str() == "%p_r_in"
+                        && let [Operand::Reg(g), imm] = add_s.as_slice()
+                        && g.as_str() == "%r_gc"
+                        && let Some(delta) = val(imm, &r)
+                        && let [Operand::Reg(lhs), Operand::Reg(rhs)] = cmp_s.as_slice()
+                        && lhs.as_str() == tmp.as_str()
+                        && rhs.as_str() == "%r_N"
+                    {
+                        let end = gc.wrapping_add(delta);
+                        return match cmp {
+                            ScalarOp::SetpLtU32 => Some(end < u32::MAX),
+                            ScalarOp::SetpLeU32 => Some(end <= u32::MAX),
+                            _ => None,
+                        };
+                    }
+                }
+                None
+            };
+            assert_eq!(eval_vec_bound(u32::MAX - 1), Some(false), "gc=0xfffffffe must reject 2-BF16 vector load");
+            assert_eq!(eval_vec_bound(u32::MAX - 3), Some(true), "gc=0xfffffffc must accept 2-BF16 vector load");
+        }
     }
 
     // 3. Tiny L2-resident `[16, 16] × [16, 16]` on H100 must keep folding into `loops`, not launch TGMM.

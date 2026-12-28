@@ -4414,8 +4414,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
                 body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {elem_bytes};"));
             }
             body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-            body.push(format!("add.u32 %r_tmp, %r_gc, {vec_cols};"));
-            body.push(format!("setp.le.u32 %p_r_in, %r_tmp, {lim_c_reg};"));
+            emit_aligned_vec_in_bounds(body, "%p_r_in", "%r_tmp", "%r_gc", vec_cols, lim_c_reg);
             body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
             body.push("and.b32 %r_tmp, %r_tmp, 3;".into());
             body.push("setp.eq.u32 %p_k_in, %r_tmp, 0;".into());
@@ -4858,8 +4857,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             // Guard both remaining columns and runtime 16B address alignment so unaligned row
             // strides or partial tail pieces fall cleanly to the scalar element loop.
             if tgmm_mn_copy_vectorizes(dtype, read.stored.raw()) {
-                body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));
-                body.push(format!("setp.le.u32 %p_mc, %r_mc_n, {};", op.extent));
+                emit_aligned_vec_in_bounds(body, "%p_mc", "%r_mc_n", "%r_mc_col", per_piece, op.extent);
                 body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
                 body.push("and.b64 %rd_mc_ep, %rd_mc_src, 15;".into());
                 body.push("setp.eq.u64 %p_mc, %rd_mc_ep, 0;".into());
@@ -5028,6 +5026,26 @@ pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, oper
         body.push(format!("L_AUX_ROWS_{i}_DONE:"));
     }
     body.push("L_AUX_ROWS_ZEROED:".into());
+}
+
+/// Sets `pred` iff the `vec_cols`-aligned start `col` has all `vec_cols` elements strictly inside
+/// `extent` (`col + (vec_cols - 1) < extent`). Because `col` is a multiple of power-of-two
+/// `vec_cols`, `col + (vec_cols - 1)` never wraps in `u32` (at most `u32::MAX`).
+fn emit_aligned_vec_in_bounds(
+    body: &mut Vec<String>,
+    pred: &str,
+    tmp: &str,
+    col: &str,
+    vec_cols: u32,
+    extent: &str,
+) {
+    debug_assert!(vec_cols.is_power_of_two());
+    if vec_cols > 1 {
+        body.push(format!("add.u32 {tmp}, {col}, {};", vec_cols - 1));
+        body.push(format!("setp.lt.u32 {pred}, {tmp}, {extent};"));
+    } else {
+        body.push(format!("setp.lt.u32 {pred}, {col}, {extent};"));
+    }
 }
 
 /// Shared `gmm` tile-count (`%r_tn`, `%r_kt`) and thread/CTA/shared-memory prologue setup.
