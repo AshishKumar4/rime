@@ -345,6 +345,9 @@ pub struct AttentionSurface {
     /// Forward (`Bf16`/`F16`, non-partial): write `O` directly in the queries' 16-bit dtype instead of FP32,
     /// eliminating trailing host/XLA `convert(O_f32 -> bf16/f16)` kernels in fused prefill attention.
     pub narrow_output: bool,
+    /// Forward Blackwell `tcgen05` cache decode (`0` = disabled; `> 0` = clamp batch grid axis to this many CTAs
+    /// and stride `%r_batch += %nctaid.y` persistently across all `batch_total` items without CTA teardown).
+    pub persistent_batch_ctas: u32,
 }
 
 impl Default for AttentionSurface {
@@ -380,6 +383,7 @@ impl Default for AttentionSurface {
             batch_on_x: false,
             gqa_splits: 0,
             narrow_output: false,
+            persistent_batch_ctas: 0,
         }
     }
 }
@@ -1270,6 +1274,68 @@ pub(super) fn emit_consumer_surface_setup(body: &mut Vec<String>, spec: &Attenti
             ]);
         }
         body.push("mov.u32 %r_kv_reach, %r_seq_kv;".into());
+    }
+}
+
+/// Emits batch-invariant cache setup ONCE before a persistent decode CTA's batch loop: loads
+/// `%rd_kv_lens_base`, `%r_kv_reach` (full cache capacity), and (when paged/sourced) `%rd_pages_base`,
+/// `%r_table_cols`, `%r_table_last`, `%r_pool_pages`, or `%rd_sources_base` / `%r_pool_rows`.
+pub(super) fn emit_persistent_cache_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    body.extend([
+        "ld.param.u64 %rd_kv_lens_base, [ptr_kv_lens];".into(),
+        "cvta.to.global.u64 %rd_kv_lens_base, %rd_kv_lens_base;".into(),
+    ]);
+    if let Some(cache) = spec.surface.cache {
+        if let Some(pages) = cache.pages {
+            body.extend([
+                "ld.param.u64 %rd_pages_base, [ptr_page_table];".into(),
+                "cvta.to.global.u64 %rd_pages_base, %rd_pages_base;".into(),
+                "mov.u32 %r_table_cols, %r_seq_kv;".into(),
+                "sub.u32 %r_table_last, %r_seq_kv, 1;".into(),
+                "ld.param.u32 %r_pool_pages, [pool_pages];".into(),
+                format!("mul.lo.u32 %r_kv_reach, %r_seq_kv, {};", pages.size),
+            ]);
+        } else {
+            body.push("mov.u32 %r_kv_reach, %r_seq_kv;".into());
+        }
+        if cache.sources {
+            body.extend([
+                "ld.param.u64 %rd_sources_base, [ptr_sources];".into(),
+                "cvta.to.global.u64 %rd_sources_base, %rd_sources_base;".into(),
+                "ld.param.u32 %r_pool_rows, [pool_rows];".into(),
+                "sub.u32 %r_pool_rows, %r_pool_rows, 1;".into(),
+            ]);
+        }
+    }
+}
+
+/// Emits per-batch-item cache length (`%r_seq_kv`, `%r_q_shift`) and, for the loader role (`needs_key_tables`),
+/// `%rd_pages` (paged) or `%r_kv_batch` (sourced) for the current `%r_batch` inside a persistent decode loop.
+pub(super) fn emit_persistent_batch_item(body: &mut Vec<String>, spec: &AttentionCodegenSpec, needs_key_tables: bool) {
+    body.extend([
+        "mul.wide.u32 %rd_sf, %r_batch, 4;".into(),
+        "add.u64 %rd_sf_ptr, %rd_kv_lens_base, %rd_sf;".into(),
+        "ld.global.u32 %r_q_shift, [%rd_sf_ptr];".into(),
+        "max.s32 %r_q_shift, %r_q_shift, 0;".into(),
+        "min.u32 %r_seq_kv, %r_kv_reach, %r_q_shift;".into(),
+        "sub.u32 %r_q_shift, %r_seq_kv, %r_seq_q;".into(),
+    ]);
+    if needs_key_tables && let Some(cache) = spec.surface.cache {
+        if cache.pages.is_some() {
+            body.extend([
+                "mul.wide.u32 %rd_sf, %r_batch, %r_table_cols;".into(),
+                "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+                "add.u64 %rd_pages, %rd_pages_base, %rd_sf;".into(),
+            ]);
+        }
+        if cache.sources {
+            body.extend([
+                "mul.wide.u32 %rd_sf, %r_batch, 4;".into(),
+                "add.u64 %rd_sf_ptr, %rd_sources_base, %rd_sf;".into(),
+                "ld.global.u32 %r_kv_batch, [%rd_sf_ptr];".into(),
+                "min.u32 %r_kv_batch, %r_kv_batch, %r_pool_rows;".into(),
+            ]);
+        }
     }
 }
 
