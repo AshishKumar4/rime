@@ -5,7 +5,7 @@
 
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyList, PyMapping, PySequence, PyString, PyTuple, PyType};
 
 use crate::errors::val_err;
 
@@ -243,6 +243,19 @@ pub struct MemoryPlan {
 
 #[pymethods]
 impl MemoryPlan {
+    /// Builds a validated [`MemoryPlan`] from the same Python mapping structure rendered as JSON
+    /// by `rime.plan(...)`, running the same structural checks as `decode_report`.
+    #[classmethod]
+    fn from_records(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        records: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let plan = parse_plan_records(py, records)?;
+        rime_pjrt::plan::validate_plan(&plan).map_err(|why| val_err(why.message))?;
+        Self::from_rust(py, plan)
+    }
+
     #[getter]
     fn steps(&self, py: Python<'_>) -> Py<PyTuple> {
         self.steps.clone_ref(py)
@@ -344,6 +357,419 @@ fn memory_plan(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<MemoryPlan
         rime_pjrt::plan::decode_report(text.to_str()?).map_err(|why| val_err(why.message))?
     };
     MemoryPlan::from_rust(py, parsed)
+}
+
+fn is_py_mapping(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if obj.is_instance_of::<pyo3::types::PyDict>() {
+        return Ok(true);
+    }
+    let mapping_abc = py.import("collections.abc")?.getattr("Mapping")?;
+    obj.is_instance(&mapping_abc)
+}
+
+fn as_mapping<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+) -> PyResult<Bound<'py, PyMapping>> {
+    if !is_py_mapping(py, obj)? {
+        return Err(val_err(format!("{what} must be a mapping")));
+    }
+    obj.downcast::<PyMapping>()
+        .cloned()
+        .map_err(|_| val_err(format!("{what} must be a mapping")))
+}
+
+fn check_allowed_keys(map: &Bound<'_, PyMapping>, allowed: &[&str], what: &str) -> PyResult<()> {
+    let keys = map.keys()?;
+    for item in keys.iter() {
+        let key: String = item
+            .downcast::<PyString>()
+            .map_err(|_| val_err(format!("{what} keys must be strings")))?
+            .extract()?;
+        if !allowed.contains(&key.as_str()) {
+            return Err(val_err(format!("unknown key {key:?} in {what}")));
+        }
+    }
+    Ok(())
+}
+
+fn get_opt<'py>(
+    py: Python<'py>,
+    map: &Bound<'py, PyMapping>,
+    key: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    match map.get_item(key) {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if err.is_instance_of::<PyKeyError>(py) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn extract_uint<'py, T: FromPyObject<'py>>(val: &Bound<'py, PyAny>, what: &str) -> PyResult<T> {
+    if val.is_instance_of::<PyBool>() {
+        return Err(val_err(format!("{what} must be an integer, not bool")));
+    }
+    val.extract::<T>()
+        .map_err(|_| val_err(format!("{what} must be a non-negative integer")))
+}
+
+fn extract_bool(val: &Bound<'_, PyAny>, what: &str) -> PyResult<bool> {
+    if !val.is_instance_of::<PyBool>() {
+        return Err(val_err(format!("{what} must be a bool")));
+    }
+    val.extract::<bool>()
+}
+
+fn extract_str(val: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
+    val.downcast::<PyString>()
+        .map_err(|_| val_err(format!("{what} must be a string")))?
+        .extract()
+}
+
+fn extract_opt_str(val: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<String>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        extract_str(val, what).map(Some)
+    }
+}
+
+fn as_sequence<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+) -> PyResult<Bound<'py, PySequence>> {
+    if obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || is_py_mapping(py, obj)?
+    {
+        return Err(val_err(format!("{what} must be a sequence")));
+    }
+    obj.downcast::<PySequence>()
+        .cloned()
+        .map_err(|_| val_err(format!("{what} must be a sequence")))
+}
+
+fn extract_seq<'py, T>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+    mut parse: impl FnMut(&Bound<'py, PyAny>, &str) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
+    let seq = as_sequence(py, obj, what)?;
+    let len = seq.len()?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(parse(&seq.get_item(i)?, what)?);
+    }
+    Ok(out)
+}
+
+fn extract_origin(
+    py: Python<'_>,
+    map: &Bound<'_, PyMapping>,
+    what: &str,
+) -> PyResult<rime_pjrt::program::Origin> {
+    let name = match get_opt(py, map, "name")? {
+        Some(v) => extract_opt_str(&v, &format!("{what}.name"))?,
+        None => None,
+    };
+    let source = match get_opt(py, map, "source")? {
+        Some(v) => match extract_opt_str(&v, &format!("{what}.source"))? {
+            Some(s) => Some(rime_pjrt::plan::parse_source(&s).map_err(|why| val_err(why.message))?),
+            None => None,
+        },
+        None => None,
+    };
+    let names = match get_opt(py, map, "names")? {
+        Some(v) => extract_seq(py, &v, &format!("{what}.names"), extract_str)?,
+        None => Vec::new(),
+    };
+    Ok(rime_pjrt::program::Origin { name, source, names })
+}
+
+fn extract_lifetime(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    default_storage: Option<usize>,
+    what: &str,
+) -> PyResult<rime_pjrt::plan::Lifetime> {
+    let map = as_mapping(py, obj, what)?;
+    check_allowed_keys(
+        &map,
+        &["storage", "first", "last", "complete", "name", "source", "names"],
+        what,
+    )?;
+    let storage = match get_opt(py, &map, "storage")? {
+        Some(v) => extract_uint::<usize>(&v, &format!("{what}.storage"))?,
+        None => default_storage.ok_or_else(|| val_err(format!("{what} missing required key 'storage'")))?,
+    };
+    let first = match get_opt(py, &map, "first")? {
+        Some(v) => extract_uint::<usize>(&v, &format!("{what}.first"))?,
+        None => return Err(val_err(format!("{what} missing required key 'first'"))),
+    };
+    let last = match get_opt(py, &map, "last")? {
+        Some(v) => extract_uint::<usize>(&v, &format!("{what}.last"))?,
+        None => return Err(val_err(format!("{what} missing required key 'last'"))),
+    };
+    let complete = match get_opt(py, &map, "complete")? {
+        Some(v) => extract_bool(&v, &format!("{what}.complete"))?,
+        None => false,
+    };
+    let origin = extract_origin(py, &map, what)?;
+    Ok(rime_pjrt::plan::Lifetime { storage, first, last, origin, complete })
+}
+
+fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<rime_pjrt::plan::Plan> {
+    let root = as_mapping(py, records, "memory plan records")?;
+    check_allowed_keys(
+        &root,
+        &["format", "temporary_bytes", "steps", "tensors", "loops"],
+        "memory plan records",
+    )?;
+    let format = match get_opt(py, &root, "format")? {
+        Some(v) => extract_uint::<u32>(&v, "format")?,
+        None => rime_pjrt::plan::FORMAT,
+    };
+    let temporary_bytes = match get_opt(py, &root, "temporary_bytes")? {
+        Some(v) => extract_uint::<u64>(&v, "temporary_bytes")?,
+        None => 0,
+    };
+
+    let steps = match get_opt(py, &root, "steps")? {
+        None => Vec::new(),
+        Some(v) => {
+            let seq = as_sequence(py, &v, "steps")?;
+            let len = seq.len()?;
+            let mut out = Vec::with_capacity(len);
+            for si in 0..len {
+                let what = format!("steps[{si}]");
+                let map = as_mapping(py, &seq.get_item(si)?, &what)?;
+                check_allowed_keys(
+                    &map,
+                    &["kind", "reads", "writes", "data_reads", "fills", "name", "write_names"],
+                    &what,
+                )?;
+                let kind_raw = match get_opt(py, &map, "kind")? {
+                    Some(k) => extract_str(&k, &format!("{what}.kind"))?,
+                    None => return Err(val_err(format!("{what} missing required key 'kind'"))),
+                };
+                let kind = rime_pjrt::plan::step_kind(&kind_raw)
+                    .ok_or_else(|| val_err(format!("unknown step kind {kind_raw:?} in {what}")))?;
+                let reads = match get_opt(py, &map, "reads")? {
+                    Some(r) => extract_seq(py, &r, &format!("{what}.reads"), extract_uint::<usize>)?,
+                    None => Vec::new(),
+                };
+                let writes = match get_opt(py, &map, "writes")? {
+                    Some(w) => extract_seq(py, &w, &format!("{what}.writes"), extract_uint::<usize>)?,
+                    None => Vec::new(),
+                };
+                let data_reads = match get_opt(py, &map, "data_reads")? {
+                    Some(dr) => extract_seq(py, &dr, &format!("{what}.data_reads"), extract_uint::<usize>)?,
+                    None if rime_pjrt::plan::step_reads_data(kind) => reads.clone(),
+                    None => Vec::new(),
+                };
+                let fills = match get_opt(py, &map, "fills")? {
+                    Some(f) => extract_seq(py, &f, &format!("{what}.fills"), extract_uint::<usize>)?,
+                    None => Vec::new(),
+                };
+                let step_name = match get_opt(py, &map, "name")? {
+                    Some(n) => Some(extract_opt_str(&n, &format!("{what}.name"))?),
+                    None => None,
+                };
+                let write_names = match get_opt(py, &map, "write_names")? {
+                    Some(wn) => {
+                        let parsed = extract_seq(py, &wn, &format!("{what}.write_names"), extract_opt_str)?;
+                        if let Some(expected) = step_name {
+                            let derived = parsed.iter().flatten().next().cloned();
+                            if expected != derived {
+                                return Err(val_err(format!(
+                                    "{what}.name {expected:?} does not match write_names {parsed:?}"
+                                )));
+                            }
+                        }
+                        parsed
+                    }
+                    None => match step_name.flatten() {
+                        Some(name) => {
+                            if writes.is_empty() {
+                                return Err(val_err(format!(
+                                    "{what}.name {name:?} requires at least one write"
+                                )));
+                            }
+                            let mut names = vec![None; writes.len()];
+                            names[0] = Some(name);
+                            names
+                        }
+                        None => vec![None; writes.len()],
+                    },
+                };
+                out.push(rime_pjrt::plan::Said { kind, reads, writes, data_reads, fills, write_names });
+            }
+            out
+        }
+    };
+
+    let tensors = match get_opt(py, &root, "tensors")? {
+        None => Vec::new(),
+        Some(v) => {
+            let seq = as_sequence(py, &v, "tensors")?;
+            let len = seq.len()?;
+            let mut out = Vec::with_capacity(len);
+            for ti in 0..len {
+                let what = format!("tensors[{ti}]");
+                let map = as_mapping(py, &seq.get_item(ti)?, &what)?;
+                check_allowed_keys(
+                    &map,
+                    &[
+                        "bytes",
+                        "shape",
+                        "dtype",
+                        "kind",
+                        "number",
+                        "first",
+                        "last",
+                        "storage",
+                        "memory_space",
+                        "in_workspace",
+                        "name",
+                        "source",
+                        "names",
+                        "lifetimes",
+                    ],
+                    &what,
+                )?;
+                let bytes = match get_opt(py, &map, "bytes")? {
+                    Some(b) => extract_uint::<usize>(&b, &format!("{what}.bytes"))?,
+                    None => return Err(val_err(format!("{what} missing required key 'bytes'"))),
+                };
+                let shape = match get_opt(py, &map, "shape")? {
+                    Some(s) => extract_seq(py, &s, &format!("{what}.shape"), extract_uint::<u64>)?,
+                    None => Vec::new(),
+                };
+                let dtype = match get_opt(py, &map, "dtype")? {
+                    Some(d) => extract_str(&d, &format!("{what}.dtype"))?,
+                    None => return Err(val_err(format!("{what} missing required key 'dtype'"))),
+                };
+                let kind_raw = match get_opt(py, &map, "kind")? {
+                    Some(k) => extract_str(&k, &format!("{what}.kind"))?,
+                    None => return Err(val_err(format!("{what} missing required key 'kind'"))),
+                };
+                let kind = rime_pjrt::plan::tensor_kind(&kind_raw)
+                    .ok_or_else(|| val_err(format!("unknown tensor kind {kind_raw:?} in {what}")))?;
+                let number = match get_opt(py, &map, "number")? {
+                    Some(n) if !n.is_none() => Some(extract_uint::<usize>(&n, &format!("{what}.number"))?),
+                    _ => None,
+                };
+                let first = match get_opt(py, &map, "first")? {
+                    Some(f) if !f.is_none() => Some(extract_uint::<usize>(&f, &format!("{what}.first"))?),
+                    _ => None,
+                };
+                let last = match get_opt(py, &map, "last")? {
+                    Some(l) if !l.is_none() => Some(extract_uint::<usize>(&l, &format!("{what}.last"))?),
+                    _ => None,
+                };
+                let used = match (first, last) {
+                    (Some(f), Some(l)) => Some((f, l)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(val_err(format!(
+                            "{what} must specify both 'first' and 'last' or neither"
+                        )));
+                    }
+                };
+                let storage = match get_opt(py, &map, "storage")? {
+                    Some(s) => extract_uint::<usize>(&s, &format!("{what}.storage"))?,
+                    None => ti,
+                };
+                let memory_space = match get_opt(py, &map, "memory_space")? {
+                    Some(ms) => {
+                        let s = extract_str(&ms, &format!("{what}.memory_space"))?;
+                        rime_pjrt::program::Space::named(&s).ok_or_else(|| {
+                            val_err(format!("unknown memory_space {s:?} in {what}"))
+                        })?
+                    }
+                    None => rime_pjrt::program::Space::Device,
+                };
+                let in_workspace = match get_opt(py, &map, "in_workspace")? {
+                    Some(w) => extract_bool(&w, &format!("{what}.in_workspace"))?,
+                    None => false,
+                };
+                let origin = extract_origin(py, &map, &what)?;
+                let lifetimes = match get_opt(py, &map, "lifetimes")? {
+                    None => Vec::new(),
+                    Some(ls) => {
+                        let lseq = as_sequence(py, &ls, &format!("{what}.lifetimes"))?;
+                        let llen = lseq.len()?;
+                        let mut lives = Vec::with_capacity(llen);
+                        for li in 0..llen {
+                            lives.push(extract_lifetime(
+                                py,
+                                &lseq.get_item(li)?,
+                                Some(storage),
+                                &format!("{what}.lifetimes[{li}]"),
+                            )?);
+                        }
+                        lives
+                    }
+                };
+                out.push(rime_pjrt::plan::Held {
+                    storage, memory_space, in_workspace, bytes, shape,
+                    dtype, kind, number, used, origin, lifetimes,
+                });
+            }
+            out
+        }
+    };
+
+    let loops = match get_opt(py, &root, "loops")? {
+        None => Vec::new(),
+        Some(v) => {
+            let seq = as_sequence(py, &v, "loops")?;
+            let len = seq.len()?;
+            let mut out = Vec::with_capacity(len);
+            for li in 0..len {
+                let what = format!("loops[{li}]");
+                let map = as_mapping(py, &seq.get_item(li)?, &what)?;
+                check_allowed_keys(&map, &["start", "end", "stacked", "stack_lifetimes"], &what)?;
+                let start = match get_opt(py, &map, "start")? {
+                    Some(s) => extract_uint::<usize>(&s, &format!("{what}.start"))?,
+                    None => return Err(val_err(format!("{what} missing required key 'start'"))),
+                };
+                let end = match get_opt(py, &map, "end")? {
+                    Some(e) => extract_uint::<usize>(&e, &format!("{what}.end"))?,
+                    None => return Err(val_err(format!("{what} missing required key 'end'"))),
+                };
+                let stacked = match get_opt(py, &map, "stacked")? {
+                    Some(s) => extract_seq(py, &s, &format!("{what}.stacked"), extract_uint::<usize>)?,
+                    None => Vec::new(),
+                };
+                let stack_lifetimes = match get_opt(py, &map, "stack_lifetimes")? {
+                    None => Vec::new(),
+                    Some(sl) => {
+                        let slseq = as_sequence(py, &sl, &format!("{what}.stack_lifetimes"))?;
+                        let sllen = slseq.len()?;
+                        let mut lives = Vec::with_capacity(sllen);
+                        for si in 0..sllen {
+                            lives.push(extract_lifetime(
+                                py,
+                                &slseq.get_item(si)?,
+                                None,
+                                &format!("{what}.stack_lifetimes[{si}]"),
+                            )?);
+                        }
+                        lives
+                    }
+                };
+                out.push(rime_pjrt::plan::Looped { start, end, stacked, stack_lifetimes });
+            }
+            out
+        }
+    };
+
+    Ok(rime_pjrt::plan::Plan { format, temporary_bytes, steps, tensors, loops })
 }
 
 /// What the executable that Rime's PJRT plugin serialized as `serialized` holds of memory and when,

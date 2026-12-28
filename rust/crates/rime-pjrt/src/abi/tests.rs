@@ -1000,3 +1000,122 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
     get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
+
+#[test]
+fn device_description_exposes_memory_bytes_attribute_when_target_states_memory() {
+    struct OfflineCudaPlugin;
+    impl Plugin for OfflineCudaPlugin {
+        fn open(_: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
+            Err(Error::unimplemented("offline only"))
+        }
+        fn topology(name: &str, options: &[(String, Value)]) -> Result<TopologyInfo, Error> {
+            Ok(TopologyInfo {
+                name: "rime_cuda".into(),
+                version: "rime offline cuda".into(),
+                target: Target::cuda_offline(name, options)?,
+            })
+        }
+    }
+    static CUDA_API: Api = api::<OfflineCudaPlugin>();
+
+    let read_attrs = |topo: *mut PJRT_TopologyDescription| -> HashMap<String, (PJRT_NamedValue_Type, i64, String)> {
+        // SAFETY: zero-initialized C-ABI structs with valid `struct_size` and non-null topology.
+        unsafe {
+            let mut devs: PJRT_TopologyDescription_GetDeviceDescriptions_Args = std::mem::zeroed();
+            devs.struct_size = size_of::<PJRT_TopologyDescription_GetDeviceDescriptions_Args>();
+            devs.topology = topo;
+            assert_eq!(outcome(CUDA_API.0.TopologyDescription_GetDeviceDescriptions.unwrap()(&raw mut devs)), Ok(()));
+            let desc = list(devs.descriptions, devs.num_descriptions)[0];
+            let mut attr_args: PJRT_DeviceDescription_Attributes_Args = std::mem::zeroed();
+            attr_args.struct_size = size_of::<PJRT_DeviceDescription_Attributes_Args>();
+            attr_args.device_description = desc;
+            assert_eq!(outcome(CUDA_API.0.DeviceDescription_Attributes.unwrap()(&raw mut attr_args)), Ok(()));
+            let mut out = HashMap::new();
+            for prop in list(attr_args.attributes, attr_args.num_attributes) {
+                let key = string(prop.name, prop.name_size);
+                let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
+                    (prop.value.int64_value, String::new())
+                } else if prop.type_ == PJRT_NamedValue_kString {
+                    (0, string(prop.value.string_value, prop.value_size))
+                } else {
+                    (0, String::new())
+                };
+                out.insert(key, (prop.type_, i, s));
+            }
+            out
+        }
+    };
+
+    let create_topo = |spec: &str, mem: Option<i64>| -> *mut PJRT_TopologyDescription {
+        let mut opts = Vec::new();
+        if let Some(bytes) = mem {
+            opts.push(PJRT_NamedValue {
+                struct_size: PJRT_NamedValue::SIZE,
+                extension_start: null_mut(),
+                name: b"memory_bytes".as_ptr().cast(),
+                name_size: b"memory_bytes".len(),
+                type_: PJRT_NamedValue_kInt64,
+                value: PJRT_NamedValue_Value { int64_value: bytes },
+                value_size: 1,
+            });
+        }
+        // SAFETY: valid C-ABI args with live slices for the call duration.
+        unsafe {
+            let mut args: PJRT_TopologyDescription_Create_Args = std::mem::zeroed();
+            args.struct_size = size_of::<PJRT_TopologyDescription_Create_Args>();
+            args.topology_name = spec.as_ptr().cast();
+            args.topology_name_size = spec.len();
+            args.create_options = opts.as_ptr();
+            args.num_options = opts.len();
+            assert_eq!(outcome(CUDA_API.0.TopologyDescription_Create.unwrap()(&raw mut args)), Ok(()));
+            args.topology
+        }
+    };
+
+    let destroy_topo = |topo: *mut PJRT_TopologyDescription| unsafe {
+        let mut args: PJRT_TopologyDescription_Destroy_Args = std::mem::zeroed();
+        args.struct_size = size_of::<PJRT_TopologyDescription_Destroy_Args>();
+        args.topology = topo;
+        assert_eq!(outcome(CUDA_API.0.TopologyDescription_Destroy.unwrap()(&raw mut args)), Ok(()));
+    };
+
+    // 1. Explicit `memory_bytes` option surfaces as int64 attribute and survives serialize/deserialize.
+    let explicit_bytes: i64 = 192 * (1 << 30);
+    let topo = create_topo("h100:1", Some(explicit_bytes));
+    let attrs = read_attrs(topo);
+    assert_eq!(attrs.get("compute_capability").map(|v| v.2.as_str()), Some("9.0"));
+    assert!(attrs.get("core_count").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
+    assert_eq!(attrs.get("memory_bytes").map(|v| (v.0, v.1)), Some((PJRT_NamedValue_kInt64, explicit_bytes)));
+
+    // SAFETY: valid C-ABI serialize + deserialize round-trip.
+    let topo2 = unsafe {
+        let mut ser: PJRT_TopologyDescription_Serialize_Args = std::mem::zeroed();
+        ser.struct_size = size_of::<PJRT_TopologyDescription_Serialize_Args>();
+        ser.topology = topo;
+        assert_eq!(outcome(CUDA_API.0.TopologyDescription_Serialize.unwrap()(&raw mut ser)), Ok(()));
+        let bytes = list(ser.serialized_bytes.cast::<u8>(), ser.serialized_bytes_size).to_vec();
+        ser.serialized_topology_deleter.expect("deleter")(ser.serialized_topology);
+        let mut des: PJRT_TopologyDescription_Deserialize_Args = std::mem::zeroed();
+        des.struct_size = size_of::<PJRT_TopologyDescription_Deserialize_Args>();
+        des.serialized_topology = bytes.as_ptr().cast();
+        des.serialized_topology_size = bytes.len();
+        assert_eq!(outcome(CUDA_API.0.TopologyDescription_Deserialize.unwrap()(&raw mut des)), Ok(()));
+        des.topology
+    };
+    let attrs2 = read_attrs(topo2);
+    assert_eq!(attrs2.get("memory_bytes").map(|v| (v.0, v.1)), Some((PJRT_NamedValue_kInt64, explicit_bytes)));
+    destroy_topo(topo2);
+    destroy_topo(topo);
+
+    // 2. Catalog default memory populates `memory_bytes` even without explicit option.
+    let catalog_topo = create_topo("h100:1", None);
+    let catalog_attrs = read_attrs(catalog_topo);
+    assert!(catalog_attrs.get("memory_bytes").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
+    destroy_topo(catalog_topo);
+
+    // 3. Clearing memory (`memory_bytes = 0` -> `Target.memory = None`) omits `memory_bytes`.
+    let no_mem_topo = create_topo("h100:1", Some(0));
+    let no_mem_attrs = read_attrs(no_mem_topo);
+    assert!(!no_mem_attrs.contains_key("memory_bytes"));
+    destroy_topo(no_mem_topo);
+}
