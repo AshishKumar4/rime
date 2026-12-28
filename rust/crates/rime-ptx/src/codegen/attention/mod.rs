@@ -467,6 +467,11 @@ impl AttentionCodegenSpec {
         threads_per_block: u32,
         max_smem_bytes: u32,
     ) -> BlackwellFwdLayoutInput {
+        let most_tiles = if self.surface.cache.is_none() && self.tile_tokens() > self.block_kv {
+            2
+        } else {
+            self.most_tiles()
+        };
         BlackwellFwdLayoutInput {
             family,
             dtype: self.dtype,
@@ -478,8 +483,8 @@ impl AttentionCodegenSpec {
             cta_div,
             threads_per_block,
             packed_heads: self.packed_heads.max(1),
-            most_tiles: self.most_tiles(),
-            shares: self.values_share_keys(),
+            most_tiles,
+            shares: self.values_share_keys_for(family, cta_div),
             gathers: self.gathers_keys(),
             persistent: self.persistent_decode(),
             has_prologue: self.surface.query_prologue.is_some(),
@@ -546,6 +551,10 @@ impl AttentionCodegenSpec {
     /// (`plan::values_share_keys`): its part from the atom of its first column on.
     pub(super) fn values_share_keys(&self) -> bool {
         let Ok((family, cta_div)) = self.tile_family() else { return false };
+        self.values_share_keys_for(family, cta_div)
+    }
+
+    pub(super) fn values_share_keys_for(&self, family: NvidiaIsaFamily, cta_div: u32) -> bool {
         let forward = self.direction == AttentionDirection::Forward;
         let pv_k = if forward && family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
             align_up(self.block_kv, self.dtype.tcgen05_k())
@@ -714,12 +723,25 @@ impl AttentionCodegenSpec {
             res.smem_bytes = blackwell_fwd_choice(input)
                 .ok_or(IsaLegalityError::ArithmeticOverflow)?
                 .smem_bytes;
-        } else if !is_bwd && is_blackwell_dc {
+        } else if !is_bwd
+            && is_blackwell_dc
+            && cta_div == 1
+            && self.block_q == 128
+            && self.block_kv == 64
+            && (supports_fwd_sparse_meta_surface(&self.surface)
+                || (self.head_cols() == 256
+                    && self.value_part() == 256
+                    && self.dtype.element_bits() == 16
+                    && self.stages == 2))
+        {
             let input = self.blackwell_fwd_input(family, cta_div, res.threads_per_block, facts.max_smem_bytes);
             if let Some(choice) = blackwell_fwd_choice(input) {
                 res.smem_bytes = choice.smem_bytes;
             }
-        } else if is_bwd && !self.uses_cta_group_2 {
+        } else if is_bwd
+            && !self.uses_cta_group_2
+            && (self.surface.spans.is_some() || self.surface.bias_grads)
+        {
             let base_hdr = align_up(self.stages.saturating_mul(16).saturating_add(288), 1024);
             let actual_hdr = bwd::bwd_header_bytes(self, family, res.threads_per_block);
             if actual_hdr > base_hdr {

@@ -868,12 +868,14 @@ fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads:
 fn bwd_skips_bits(spec: &AttentionCodegenSpec) -> bool {
     // A Hopper warpgroup's 255 registers hold a dropout's state or the skipped walk's bookkeeping, not both: wide heads
     // with a dropout spilled 288 bytes a thread with both on sm_90a.
-    let wgmma = matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)));
-    spec.surface.spans.is_some_and(|s| s.bits)
-        && !spec.surface.fill
-        && !takes_turns(spec)
-        && spec.block_kv.is_multiple_of(32)
-        && !(wgmma && spec.surface.dropout.is_some())
+    if !spec.surface.spans.is_some_and(|s| s.bits)
+        || spec.surface.fill
+        || takes_turns(spec)
+        || !spec.block_kv.is_multiple_of(32)
+    {
+        return false;
+    }
+    !(spec.surface.dropout.is_some() && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _))))
 }
 
 pub(super) const BWD_Q_CHUNK: u32 = 32;
@@ -964,13 +966,14 @@ impl BwdSkipSmem {
         } else {
             slots_end
         };
-        let blackwell = matches!(spec.tile_family(), Ok((NvidiaIsaFamily::BlackwellTcgen05Tmem, _)));
-        let needs_key_ids = bwd_uses_fast_vis(spec) && spec.surface.spans.is_some_and(|s| s.ids);
+        let needs_key_ids = spec.surface.spans.is_some_and(|s| s.ids) && bwd_uses_fast_vis(spec);
         // 8-byte aligned for `ld/st.shared.v2.u32` (2 warps x 8 B = 16 B).
         let key_ids_reduce_off = align_up(after_skip, 8);
         let key_ids_off = key_ids_reduce_off.saturating_add(if needs_key_ids { 16 } else { 0 });
         let after_key_ids = key_ids_off.saturating_add(if needs_key_ids { 4u32.saturating_mul(spec.block_kv) } else { 0 });
-        let needs_columns = blackwell && !spec.walks_keys() && surface::bias_sums_columns(spec);
+        let needs_columns = !spec.walks_keys()
+            && surface::bias_sums_columns(spec)
+            && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::BlackwellTcgen05Tmem, _)));
         let columns_off = align_up(after_key_ids, 4);
         let end = columns_off.saturating_add(if needs_columns { 4u32.saturating_mul(spec.block_kv) } else { 0 });
         Self {
