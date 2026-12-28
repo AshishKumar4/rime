@@ -1773,6 +1773,7 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
       | .Err _ => False
       | .Ok proj =>
           FlatLayoutOk self ∧
+            modeListSize self.modes.val ≤ U64.max ∧
             (∀ a ∈ axes.val, a.val < self.modes.val.length) ∧
             AxisProjectionOk proj ∧
             proj.axes.val.length = axes.val.length ∧
@@ -2208,6 +2209,6 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
               exact htel
             have hproj_ok : AxisProjectionOk { axes := entries1, codomain_size := dst_size } :=
               ⟨haxes_ok, by change projectSpanSum entries1.val < dst_size.val; omega, u64_val_le_max dst_size⟩
-            exact ⟨hok, hbnd, hproj_ok, helen, hdsz_eq, he_eq⟩
+            exact ⟨hok, hsz_self_le, hbnd, hproj_ok, helen, hdsz_eq, he_eq⟩
 
 end Rime.Cute
