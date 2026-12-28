@@ -7337,8 +7337,9 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
 }
 
 /// Verifies the four Stage 6 hardware-peak compiler optimizations end to end against Host truth:
-/// 1. Expensive 0-D scalar schedules (`1 / -expm1(step * ln(beta))`) feeding grids larger than
-///    `parallel.resident` materialize into a 1-thread launch with zero `.f64` instructions.
+/// 1. Expensive 0-D scalar schedules (`1 / -expm1(step * ln(beta))`) shared across multiple
+///    consumer groups whose grids exceed `parallel.resident` materialize into one 1-thread launch
+///    with zero `.f64` instructions (while single-group AdamW steps stay one launch).
 /// 2. `Reshape(Concatenate(a, b))` feeding a stored/GEMM consumer keeps `Concatenate` as a
 ///    coalesced 2-part root and aliases `Reshape` zero-copy (`views.same`) without `Select`.
 /// 3. `rime.row_norm_bwd` absorbs a same-side `Reshape` + residual `Add` into its cotangent hook,
@@ -7351,13 +7352,16 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
 fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
     let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
 
-    // 1. AdamW-style 0-D scalar bias correction feeding `[64, 64]` (`4096 > 1-SM resident 2048`).
+    // 1. AdamW-style 0-D scalar bias correction shared across two distinct parameter groups
+    //    (`[64, 64]` and `[32, 96]`, total `7168 > 1-SM resident 2048`).
     {
         let mut m = Maker::new(207420);
         let step = m.param(Element::S32, &[]);
         let lr = m.param(Element::F32, &[]);
-        let p = m.param(Element::F32, &[64, 64]);
-        let g = m.param(Element::F32, &[64, 64]);
+        let p1 = m.param(Element::F32, &[64, 64]);
+        let g1 = m.param(Element::F32, &[64, 64]);
+        let p2 = m.param(Element::F32, &[32, 96]);
+        let g2 = m.param(Element::F32, &[32, 96]);
         let step_f = m.op(0, Op::Convert, &[step], (Element::F32, &[]));
         let ln_b1 = m.op(
             0,
@@ -7369,11 +7373,14 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         let em1 = m.op(0, Op::Unary(Unary::ExpMinusOne), &[prod], (Element::F32, &[]));
         let neg = m.op(0, Op::Unary(Unary::Negate), &[em1], (Element::F32, &[]));
         let scaled_lr = m.op(0, Op::Binary(Binary::Divide), &[lr, neg], (Element::F32, &[]));
-        let bcast = m.op(0, Op::Broadcast { dims: vec![] }, &[scaled_lr], (Element::F32, &[64, 64]));
-        let delta = m.op(0, Op::Binary(Binary::Multiply), &[g, bcast], (Element::F32, &[64, 64]));
-        let out = m.op(0, Op::Binary(Binary::Subtract), &[p, delta], (Element::F32, &[64, 64]));
+        let bcast1 = m.op(0, Op::Broadcast { dims: vec![] }, &[scaled_lr], (Element::F32, &[64, 64]));
+        let delta1 = m.op(0, Op::Binary(Binary::Multiply), &[g1, bcast1], (Element::F32, &[64, 64]));
+        let out1 = m.op(0, Op::Binary(Binary::Subtract), &[p1, delta1], (Element::F32, &[64, 64]));
+        let bcast2 = m.op(0, Op::Broadcast { dims: vec![] }, &[scaled_lr], (Element::F32, &[32, 96]));
+        let delta2 = m.op(0, Op::Binary(Binary::Multiply), &[g2, bcast2], (Element::F32, &[32, 96]));
+        let out2 = m.op(0, Op::Binary(Binary::Subtract), &[p2, delta2], (Element::F32, &[32, 96]));
 
-        let prog = m.returns(&[out]);
+        let prog = m.returns(&[out1, out2]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host scalar sched");
         let dev = compile(prog, &Options::default(), &b200).expect("dev scalar sched");
         let launch_steps: Vec<_> = dev
@@ -7384,15 +7391,16 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
                 _ => None,
             })
             .collect();
-        assert_eq!(launch_steps.len(), 2, "expected 1-thread scalar prep launch + 1 main update launch");
+        assert_eq!(launch_steps.len(), 3, "expected 1 shared scalar prep launch + 2 parameter update launches");
         assert_eq!(
             launch_steps[0].1.code.abi.grid_rules[0],
             rime_ptx::codegen::abi::GridDimRule::Fixed(1),
             "scalar schedule must run in 1 block"
         );
+        let scalar_tid = launch_steps[0].0.writes[0];
         assert!(
-            launch_steps[1].0.reads.contains(&launch_steps[0].0.writes[0]),
-            "main parameter update launch must read the materialized 0-D scalar directly"
+            launch_steps[1].0.reads.contains(&scalar_tid) && launch_steps[2].0.reads.contains(&scalar_tid),
+            "both parameter update launches must read the materialized 0-D scalar directly"
         );
         assert!(
             launch_steps.iter().all(|(_, l)| !l.code.ptx.contains(".f64")),
@@ -7403,6 +7411,8 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
             0.01f32.to_le_bytes().to_vec(),
             m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
             m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[5]].shape),
         ]];
         near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
     }
