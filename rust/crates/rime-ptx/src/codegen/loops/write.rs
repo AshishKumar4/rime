@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::index::Atom;
 use super::math::{Bank, Writer};
 use super::{Parallelism, StreamGrid, TargetSm};
-use super::{Binary, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
+use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
 
 /// Bytes of the widest load and store.

@@ -708,7 +708,7 @@ impl Loops {
             .filter_map(|node| {
                 let Node::Load { input, at } = node else { return None };
                 let ok = self.inputs[*input].count > 1
-                    && !at.depends(|atom| matches!(atom, index::Atom::Start(..)));
+                    && !at.depends(&|atom| matches!(atom, index::Atom::Start(..)));
                 ok.then(|| (*input, at.over(&part.dims)))
             })
             .collect()

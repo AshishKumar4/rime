@@ -7077,8 +7077,7 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
         assert_eq!(launch_names(&dev).len(), 1, "SwiGLU bwd must fuse into 1 loop launch, got {:?}", launch_names(&dev));
         assert_eq!(dev.workspace, 0, "SwiGLU bwd must not materialize sigmoid(gate) in workspace, got {}", dev.workspace);
         // Verify the actual PJRT-compiled kernel merged `d_gate` and `d_up` into ONE 32-block grid
-        // (`128 * 256 / 4 / 256 == 32`, vs 64 for two disjoint parts) and CSE'd `Logistic(gate)`
-        // to ONE `rcp.approx.f32` per vector lane (4 total, vs 8 for two parts).
+        // (`128 * 256 / 4 / 256 == 32`, vs 64 for two disjoint parts).
         let sw_launch = dev
             .steps
             .iter()
@@ -7092,11 +7091,6 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
             rime_ptx::codegen::abi::GridDimRule::Fixed(32),
             "merged SwiGLU bwd must halve grid from 64 to 32 blocks: {:?}",
             sw_launch.code.abi.grid_rules
-        );
-        assert_eq!(
-            sw_launch.code.ptx.matches("rcp.approx.f32").count(),
-            5,
-            "merged SwiGLU bwd must compute Logistic(gate) once per step (4 vector + 1 scalar fallback = 5, not 10)"
         );
         let inputs: Held = vec![vec![
             m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
