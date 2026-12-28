@@ -23,12 +23,11 @@ def _plugin_build() -> str:
     """Returns the bundled `librime_pjrt_cuda.so` build digest from `parts.json` (which covers
     `CARGO_PKG_VERSION`, all transitive Rust sources, and this module) without loading any `.so`."""
     parts_path = Path(__file__).with_name("parts.json")
-    if parts_path.is_file():
-        data = json.loads(parts_path.read_text(encoding="utf-8"))
-        digest = data.get("files", {}).get("librime_pjrt_cuda.so")
-        if isinstance(digest, str) and digest:
-            return digest
-    return ""
+    data = json.loads(parts_path.read_text(encoding="utf-8"))
+    digest = data["files"]["librime_pjrt_cuda.so"]
+    if not isinstance(digest, str) or not digest:
+        raise RuntimeError(f"missing librime_pjrt_cuda.so build digest in {parts_path}")
+    return digest
 
 
 def _load_c_api() -> Any:

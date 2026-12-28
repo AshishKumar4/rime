@@ -222,7 +222,9 @@ impl Device {
 
 impl Cuda {
     pub(crate) fn open() -> Result<Self, Error> {
-        let count = Context::device_count().map_err(|why| failed(why.into()))? as usize;
+        let count = Context::device_count()
+            .map_err(|why| Error::unavailable(RuntimeError::from(why).to_string()))?
+            as usize;
         let mut devices = Vec::with_capacity(count);
         let mut targets = Vec::with_capacity(count);
         for ordinal in 0..count {

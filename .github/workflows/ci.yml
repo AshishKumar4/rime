@@ -432,8 +432,8 @@ jobs:
           assert rime.memory_plan(compiled).format == rime.MEMORY_PLAN_FORMAT
           print("PJRT_CPU_SMOKE_OK")
           PY
-          # 3. JAX_PLATFORMS=rime_cuda with no GPU driver: loads the plugin and fails loudly from
-          #    the PJRT driver error (typed JaxRuntimeError context naming libcuda.so.1).
+          # 3. JAX_PLATFORMS=rime_cuda with no GPU driver: loads the plugin and fails loudly with
+          #    typed JaxRuntimeError UNAVAILABLE (14, distinct from Internal=13 panics).
           env -u PJRT_NAMES_AND_LIBRARY_PATHS JAX_PLATFORMS=rime_cuda "$smoke_py" -I - <<'PY'
           from pathlib import Path
           import jax
@@ -444,9 +444,8 @@ jobs:
               assert "librime_pjrt_cuda.so" in Path("/proc/self/maps").read_text(encoding="utf-8")
               assert xla_client.pjrt_plugin_loaded("rime_cuda") and xla_client.pjrt_plugin_initialized("rime_cuda")
               assert isinstance(exc.__context__, jax.errors.JaxRuntimeError), repr(exc.__context__)
-              ctx = str(exc.__context__).lower()
-              assert "driver" in ctx or "libcuda" in ctx, repr(str(exc.__context__))
-              print("PJRT_NO_GPU_FAIL_OK", str(exc.__context__).splitlines()[0])
+              assert exc.__context__.error_code == 14, (exc.__context__.error_code, str(exc.__context__))
+              print("PJRT_NO_GPU_FAIL_OK", exc.__context__.error_code, str(exc.__context__).splitlines()[0])
           else:
               raise AssertionError("expected RuntimeError when JAX_PLATFORMS=rime_cuda has no GPU driver")
           PY
