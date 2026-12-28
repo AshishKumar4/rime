@@ -1349,11 +1349,11 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: NvidiaTargetFacts, tile_n: u3
         return false;
     }
     if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        req.n >= 256
+        req.n >= 129
     } else if matches!(req.kind, GemmKernelKind::GroupedGmm) {
-        req.groups > 0 && (req.m / req.groups) >= 256
+        req.groups > 0 && (req.m / req.groups) >= 129
     } else {
-        req.m >= 256
+        req.m >= 129
     }
 }
 

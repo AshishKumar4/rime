@@ -13497,7 +13497,14 @@ mod tests {
             }
         }
 
-        // 6. Non-dense `cost.rs` pricing returns positive seconds for GroupedGmm and GroupedTgmm.
+        // 6. R6 `blackwell_can_pair` lifts the >=256 wall down to >=129 (M=192 pairs 2-CTA; M=128 stays 1-CTA).
+        let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let p_m192 = derive_gemm_plan(base_req(GemmKernelKind::Dense, 192, 4096, 4096, 1), b300_full).unwrap();
+        let p_m128 = derive_gemm_plan(base_req(GemmKernelKind::Dense, 128, 4096, 4096, 1), b300_full).unwrap();
+        assert!(p_m192.uses_cta_group_2, "M=192 Blackwell Dense should admit default 2-CTA: {p_m192:?}");
+        assert!(!p_m128.uses_cta_group_2, "M=128 Blackwell Dense must stay 1-CTA: {p_m128:?}");
+
+        // 7. Non-dense `cost.rs` pricing returns positive seconds for GroupedGmm and GroupedTgmm.
         for kind in [GemmKernelKind::GroupedGmm, GemmKernelKind::GroupedTgmm] {
             let req = base_req(kind, 512, 256, 256, 4);
             let p = derive_gemm_plan(req, sm90).unwrap();
