@@ -1187,6 +1187,7 @@ fn gemm_work_for(
         _ => 0.0,
     };
 
+    let mut extra_prod_chains: Vec<Chain> = Vec::new();
     if tcgen05_weights {
         // `weight_only::build_tcgen05_weight_only`: `(threads_per_block - 192)`-thread W loader+decoder
         // decodes directly from global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
@@ -1318,14 +1319,16 @@ fn gemm_work_for(
                 moved = 0.5 * (staged + extra_l2_bytes);
             }
             TgmmLoads::MnMajor { a, b } if hooked_elems > 0.0 => {
-                // `emit_tgmm_mn_rows_copy` runs on 64 threads when the peer operand uses TMA (128
-                // otherwise), issuing synchronous 16B `ld.global.v4.u32` + hoisted row sides +
-                // vectorized column sides + packed `cvt.rn.{bf16,f16}x2.f32` + `st.shared.v4.u32`
-                // directly into the stage (no raw-slot round trip).
-                // Blackwell `ring.rs` dedicates 1 warp (32 threads) per copied MN-major operand
-                // (32 when peer uses TMA, 64 when both copy); Hopper assigns 64 / 128 threads.
+                // `emit_tgmm_mn_rows_copy` issues synchronous 16B `ld.global.v4.u32` + hoisted row
+                // sides + vectorized column sides + packed `cvt.rn.{bf16,f16}x2.f32` + `st.shared.v4.u32`.
+                // On Blackwell (`ring.rs`), warp 6 (32 threads) copies operand A and warp 7 (32 threads)
+                // copies operand B independently in parallel, so each hooked operand receives its own
+                // 32-thread producer chain (even when the peer is gathered without a hook).
+                // On Hopper, the 128-thread producer warpgroup assigns 64 threads when one operand uses TMA
+                // and 128 threads when both are copied.
+                let bw_per_operand = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
                 copier_threads = match family {
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem => if a.tma || b.tma { 32 } else { 64 },
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 0,
                     NvidiaIsaFamily::HopperWgmmaTma => if a.tma || b.tma { 64 } else { 128 },
                     _ => 0,
                 };
@@ -1373,18 +1376,37 @@ fn gemm_work_for(
                             RawOperand::Elements(MmaDType::Tf32) => (0.0, 0.0),
                             _ => (0.0, 1.0),
                         };
-                        // Direct `ld.global.v4` -> widen -> hook -> `cvt.rn.*x2` -> `st.shared.v4`
-                        // (no raw-slot `ld.shared` + `shf.r.clamp` funnel-shift round trip).
-                        producer_work.integer_operations += (widen_int + prof.int_ops) * vec_elems
-                            + (2.5 + prof.int_ops) * scalar_elems;
-                        producer_work.operations += prof.fp_ops * valid;
-                        producer_work.exponentials += prof.special_ops * valid;
-                        producer_work.conversions += (unpack_conv + narrow_conv + prof.convs) * vec_elems
+                        let op_int = (widen_int + prof.int_ops) * vec_elems + (2.5 + prof.int_ops) * scalar_elems;
+                        let op_fp = prof.fp_ops * valid;
+                        let op_sp = prof.special_ops * valid;
+                        let op_cv = (unpack_conv + narrow_conv + prof.convs) * vec_elems
                             + (2.0 + prof.convs) * scalar_elems;
-                        extra_l2_bytes += prof.side_bytes * valid;
-                        l1_stall_ops += prof.l1_stall_ops * valid;
-                        l2_stall_ops += prof.l2_stall_ops * valid;
+                        let op_sb = prof.side_bytes * valid;
+                        let op_l1 = prof.l1_stall_ops * valid;
+                        let op_l2 = prof.l2_stall_ops * valid;
+                        producer_work.integer_operations += op_int;
+                        producer_work.operations += op_fp;
+                        producer_work.exponentials += op_sp;
+                        producer_work.conversions += op_cv;
+                        extra_l2_bytes += op_sb;
                         copied_op_bytes += lying_bytes;
+                        if bw_per_operand {
+                            let op_work = Work {
+                                integer_operations: op_int,
+                                operations: op_fp,
+                                exponentials: op_sp,
+                                conversions: op_cv,
+                                shared_bytes: lying_bytes,
+                                l2_bytes: lying_bytes + op_sb,
+                                ..Work::default()
+                            };
+                            if let Some(ch) = staged_producer_chain(facts, programs, &op_work, 32, op_l1, op_l2) {
+                                extra_prod_chains.push(ch);
+                            }
+                        } else {
+                            l1_stall_ops += op_l1;
+                            l2_stall_ops += op_l2;
+                        }
                     }
                 }
                 producer_work.shared_bytes = copied_op_bytes;
@@ -1398,6 +1420,7 @@ fn gemm_work_for(
         }
     }
     let mut chains = gemm_chains_for(req, plan, family, reads, scratch, has_hook)?;
+    chains.extend(extra_prod_chains);
     if let Some(prod_chain) = staged_producer_chain(
         facts,
         programs,
@@ -7512,6 +7535,61 @@ mod tests {
             "MN-major TGMM with M/G=16 must not inflate tile_k to 64 (got {})",
             short_tgmm_plan.tile_k
         );
+
+        // Non-swizzlable TGMM (`128x120x64` -> 240 B local B row) falls back to scalar `Transposed`
+        // and must advertise `uses_tma == false && b_uses_tma == false` on the planned launch.
+        let unswz_tgmm_req = GemmPlanRequest {
+            m: 4096,
+            n: 512,
+            k: 1920,
+            groups: 4,
+            requested_tile_m: 128,
+            requested_tile_n: 120,
+            requested_tile_k: 64,
+            requested_splits: 1,
+            ..short_tgmm_req
+        };
+        let unswz_plan = plan_grouped_tgmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: unswz_tgmm_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+            Hooks::default(),
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
+        assert!(!unswz_plan.uses_tma && !unswz_plan.b_uses_tma);
+
+        // Blackwell MN-major TGMM with hooked A + gathered B still prices A's hook on 32 threads
+        // (warp 6 alone), never halving its issue/stall time across warp 7.
+        let gath_tgmm_req = GemmPlanRequest {
+            gather_mode: GemmGatherMode::GatheredSteps,
+            m: 4096,
+            n: 128,
+            k: 128,
+            groups: 1,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 1,
+            ..short_tgmm_req
+        };
+        let nongath_tgmm_req = GemmPlanRequest { gather_mode: GemmGatherMode::None, ..gath_tgmm_req };
+        let hooks_a = OperandReadHooks::from_hooks(rms_hooks);
+        let p_gath = derive_gemm_plan_for_layout(gath_tgmm_req, b300, (false, 1), hooks_a.reads()).unwrap().0;
+        let p_nongath = derive_gemm_plan_for_layout(nongath_tgmm_req, b300, (false, 1), hooks_a.reads()).unwrap().0;
+        let w_gath = gemm_work(&gath_tgmm_req, &p_gath, &b300, hooks_a.reads(), hooks_a, false, [1, 1]).unwrap();
+        let w_nongath = gemm_work(&nongath_tgmm_req, &p_nongath, &b300, hooks_a.reads(), hooks_a, false, [1, 1]).unwrap();
+        let prod_gath = w_gath.chains.iter().find(|c| c.seconds > 0.0).unwrap();
+        let prod_nongath = w_nongath.chains.iter().find(|c| c.seconds > 0.0).unwrap();
+        assert_eq!(prod_gath.seconds, prod_nongath.seconds);
 
         // 3. Slot side is coordinate-independent (1 word, not 32768 words) and stays L1-resident.
         let slot_hook = {

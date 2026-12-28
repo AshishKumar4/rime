@@ -2454,6 +2454,21 @@ fn raw_stage_bytes(
     }
 }
 
+/// Shared single source of truth for whether a non-block-scaled TGMM tile admits MN-major swizzled
+/// atoms on `(a_cols, b_cols) = (tile_m / cta_group, tile_n / cta_group)`.
+pub(crate) fn tgmm_mn_atom_swizzles(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    a_cols: u32,
+    b_cols: u32,
+) -> Option<(SwizzleMode, SwizzleMode)> {
+    let atoms = |columns: u32| {
+        gemm_n_minor_swizzle(family, dtype, columns, SwizzleMode::B128)
+            .filter(|&swizzle| gemm_tma_swizzle_legal(family, dtype, columns, swizzle))
+    };
+    Some((atoms(a_cols)?, atoms(b_cols)?))
+}
+
 /// How the operands of a tile lie in a stage: their swizzle, which of them TMA loads, and the bytes kept beside them for
 /// the others. All of it depends on the tile's steps.
 #[allow(clippy::question_mark)]
@@ -2467,7 +2482,7 @@ fn gemm_lay_rows(
     let local_m = gemm_local_m(exec_family, tile_m, cta_group, cluster_ctas);
     let local_n = tile_n / cta_group;
     let swizzle = gemm_stage_swizzle(req, exec_family, rows, local_m, tile_n, tile_k);
-    let loaded = gemm_loaded_rows(req, exec_family, rows, local_n, tile_k, swizzle);
+    let loaded = gemm_loaded_rows(req, exec_family, rows, tile_m / cta_group, local_n, tile_k, swizzle);
     let raw_bytes = gemm_raw_bytes(req, exec_family, loaded, local_m, local_n, tile_k)?;
     Ok((swizzle, loaded, raw_bytes))
 }
@@ -2630,13 +2645,23 @@ fn gemm_loaded_rows(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     rows: GemmRows,
+    tgmm_a_cols: u32,
     local_n: u32,
     tile_k: u32,
     swizzle: SwizzleMode,
 ) -> GemmRows {
-    // A kernel gradient's MN-major boxes are its operands' own atoms, which `tgmm_operand_lies` admits.
+    // Non-block-scaled TGMM uses TMA only when `(tile_m / cta_group, tile_n / cta_group)` admits
+    // MN-major swizzled atoms (`tgmm_mn_atom_swizzles`) and supported reads; otherwise it falls
+    // back to scalar `Transposed` staging with zero TMA descriptors.
     if tgmm_mn_rows(req) {
-        return rows;
+        let reads = GemmReads { a: Some(rows.a_raw), b: Some(rows.b_raw) };
+        let ok = tgmm_mn_reads_supported(reads)
+            && tgmm_mn_atom_swizzles(exec_family, req.dtype, tgmm_a_cols, local_n).is_some();
+        return if ok {
+            rows
+        } else {
+            GemmRows { a_tma: false, b_tma: false, ..rows }
+        };
     }
     let box_fits = gemm_tma_swizzle_legal(exec_family, req.dtype, tile_k, swizzle);
     let b_tma = if !rows.b_tma {

@@ -51,8 +51,7 @@ use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, check_gemm_grouped_caps, copy_bytes, derive_gemm_box_mn,
-    derive_gemm_tma_box_mn, gemm_n_minor_swizzle, gemm_row_stride_tma_aligned,
-    gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
+    derive_gemm_tma_box_mn, gemm_row_stride_tma_aligned, tgmm_gathers, weight_only_codes,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -4635,13 +4634,14 @@ impl TgmmLoads {
             return if plan.uses_tma { Self::KMajor } else { Self::Transposed };
         }
         let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
-        let atoms = |columns: u32| {
-            gemm_n_minor_swizzle(plan.family, req.dtype, columns, SwizzleMode::B128)
-                .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
-        };
         let reads_ok = super::plan::tgmm_mn_reads_supported(reads);
-        match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
-            (Some(a), Some(b)) if reads_ok => Self::MnMajor {
+        match super::plan::tgmm_mn_atom_swizzles(
+            plan.family,
+            req.dtype,
+            plan.tile_m / cta_group,
+            plan.tile_n / cta_group,
+        ) {
+            Some((a, b)) if reads_ok => Self::MnMajor {
                 a: MnRows { swizzle: a, tma: plan.uses_tma },
                 b: MnRows { swizzle: b, tma: plan.b_uses_tma },
             },
