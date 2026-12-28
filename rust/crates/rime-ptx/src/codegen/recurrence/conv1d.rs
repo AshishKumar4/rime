@@ -2843,6 +2843,7 @@ mod tests {
             // Plain bf16 K=4 backward preserves paired 2-channel b32 prefetch (`vec == 2`) within residency budget.
             let mut plain_req = conv_req(2, 256, 2560, 4);
             plain_req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+            plain_req.accurate = false;
             let plain_spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, plain_req);
             let plain_layout = derive_conv1d_layout(&plain_spec, b300, true).unwrap();
             assert!(!plain_layout.streamed && plain_layout.vec == 2, "{plain_layout:?}");
