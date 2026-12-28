@@ -146,8 +146,9 @@ jobs:
           path: ~/.cache/dew/rust/target-runtime
           key: ${{ steps.runtime-target.outputs.cache-primary-key }}
 
-      - name: Keep the emulated GPUs' recorded launches, on main or where there were none
-        if: steps.jax-cuda.outputs.recorded != '0' && (github.ref == 'refs/heads/main' || steps.launch-cache.outputs.cache-matched-key == '')
+      # Some 30 MB, and most of what a branch's next run has to do again.
+      - name: Keep the emulated GPUs' recorded launches
+        if: steps.jax-cuda.outputs.recorded != '0'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/nvgpu-launch-cache
