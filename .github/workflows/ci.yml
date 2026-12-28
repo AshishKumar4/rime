@@ -42,10 +42,9 @@ permissions:
   contents: read
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
-# branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping cells already passed on the
-# commit, or on the branch it merges where they read nothing that differs there); both architectures' release wheels build
-# only when called by release.yml (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no
-# candidate's, and waits for main's.
+# branch runs share two lanes, main's push runs the Linux x86-64 checks alone, and every run skips the cells that passed on
+# a tree with the same of all they read. Both architectures' release wheels build only when called by release.yml
+# (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no candidate's, and waits for main's.
 concurrency:
   group: ${{ (inputs.upload_artifacts || inputs.candidate) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
   cancel-in-progress: ${{ !inputs.upload_artifacts && !inputs.candidate && github.ref != 'refs/heads/main' }}
@@ -74,8 +73,8 @@ jobs:
           uvx --python 3.12 --with packaging pytest -q tests/test_highs_archive.py tests/test_kept_ptxas.py tests/test_rime_packaging.py
           python3 tools/duplicates.py --base "$BASE"
 
-  # Derive which cells must run from event inputs and completed successful job evidence (skipping already-passed cells
-  # on main push without re-scheduling credited package or test cells when another cell is missing).
+  # Which cells must run: those asked for that passed in no recent run whose tree has the same of all they read, a branch's
+  # last push or the branch a merge brings in.
   passed:
     name: What this commit passed already
     runs-on: ubuntu-latest
@@ -101,7 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ (!inputs.upload_artifacts && github.event_name == 'push' && github.ref == 'refs/heads/main') && '0' || '1' }}
+          fetch-depth: ${{ inputs.upload_artifacts && '1' || '0' }}
           persist-credentials: false
 
       # The crates Cargo.lock names, whatever this workspace's version is: a release's bump is no new toolchain.

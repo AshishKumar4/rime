@@ -15,12 +15,10 @@ from unittest import TestCase
 from tools.ci.plan import (
     JOB_NAME_TO_CELL,
     RUST_SHARD_COUNT,
-    _diff_paths_no_renames,
     compute_ci_plan,
+    credit,
     extract_passed_cells,
-    merged_branch,
     seeds,
-    unread,
 )
 from tools.ci import source_times
 from tools.ci.setup_env import build_env_and_path
@@ -81,15 +79,11 @@ class MergeCreditTests(TestCase):
         _git(repo, "checkout", "-q", "main")
         write(main)
         _git(repo, "commit", "-qm", "main")
-        before = _git(repo, "rev-parse", "HEAD")
         _git(repo, "merge", "-q", "--no-ff", "--no-edit", "topic")
         if amend:
             write(amend)
             _git(repo, "commit", "-q", "--amend", "--no-edit")
-        head = _git(repo, "rev-parse", "HEAD")
-        self.assertEqual(merged_branch(repo, head, before), branch)
-        self.assertIsNone(merged_branch(repo, before, branch))
-        return unread(_diff_paths_no_renames(repo, branch, head), self.CELLS)
+        return credit(repo, "HEAD", [("1", branch), ("2", "0" * 40)], lambda _: JOB_NAME_TO_CELL)
 
     def test_a_branchs_run_is_credited_for_the_cells_that_read_nothing_main_changed(self):
         # In the first, main changes a method and the branch calls it from a file of another crate: each compiles alone and
@@ -120,6 +114,21 @@ class MergeCreditTests(TestCase):
                 _init_repo(repo, {old: module})
                 self.assertEqual(self.credited(repo, topic=topic, main=main, amend=amend) & {"rust-1", "rust-clippy"}, set())
 
+    def test_a_branch_runs_again_only_the_cells_that_read_what_it_changed_since_each_passed(self):
+        jobs = {"1": ["Miri UB checks", "Verus SMT verification", "Build, test & package (linux-x86_64, packages)"],
+                "2": ["Aeneas Lean 4 proofs & audit"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            first = _init_repo(repo, {"rust/lib.rs": "a\n", "rust/lean/Rime.lean": "a\n", "tests/test_calibrator.py": "a\n"})
+            for path in ("rust/lean/Rime.lean", "tests/test_calibrator.py"):
+                (repo / path).write_text("b\n")
+                _git(repo, "commit", "-qam", path)
+            second = _git(repo, "rev-parse", "HEAD~1")
+            runs = [("2", second), ("1", first)]
+            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), {"lean", "miri", "verus"})
+            (repo / "rust/lib.rs").write_text("b\n")
+            _git(repo, "commit", "-qam", "lib")
+            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), set())
 
     def test_main_builds_what_a_new_lock_leaves_no_branch_to_start_from(self):
         self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "docs/a.md"}), set())

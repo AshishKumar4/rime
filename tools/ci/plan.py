@@ -8,12 +8,11 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 RUST_SHARD_COUNT = 5
-ZERO_SHA = "0" * 40
 VALID_JOBS = frozenset({"all", "rust", "packages", "verus", "miri", "kani", "lean"})
 
 PACKAGE_X86_64 = {"name": "linux-x86_64", "os": "ubuntu-latest", "glibc": "2.28"}
@@ -91,17 +90,6 @@ def _diff_paths_no_renames(repo: Path, old_rev: str, new_rev: str) -> set[str]:
     }
 
 
-def merged_branch(repo: Path, head_sha: str, before_sha: str) -> str | None:
-    """The branch `head_sha` merges into `before_sha`, where it is a merge of two parents and that is one."""
-    if not before_sha or before_sha == ZERO_SHA:
-        return None
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", head_sha).stdout.decode().split()[1:]
-    if len(parents) != 2 or before_sha not in parents:
-        return None
-    parents.remove(before_sha)
-    return parents[0]
-
-
 def unread(changed: Iterable[str], cells: Iterable[str]) -> set[str]:
     """Those of `cells` that read none of the `changed` paths."""
     readers = [next((read_by for held, read_by in READERS if path == held or held.endswith("/") and path.startswith(held)), None)
@@ -139,58 +127,43 @@ def _gh_lines(*args: str) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _collect_sha_cells(
-    repository: str,
-    sha: str,
-    current_run_id: str,
-    *,
-    is_head: bool,
-) -> set[str]:
-    ev_filter = (
-        '(.event == "workflow_dispatch" or .event == "push")'
-        if is_head
-        else '(.event == "workflow_dispatch")'
-    )
-    workflows = ("ci.yml", "release.yml") if is_head else ("ci.yml",)
+def credit(repo: Path, head_sha: str, runs: Iterable[tuple[str, str]], jobs_of: Callable[[str], Iterable[str]]) -> set[str]:
+    """The cells of `runs`, each its id and commit, that passed on a tree with the same of all they read as `head_sha`'s.
+    `jobs_of` a run names its jobs that succeeded. That main and a branch changed no path both did says nothing of their
+    merge, for one may call what the other changed: a run counts for the trees it ran on alone."""
+    cells = frozenset(JOB_NAME_TO_CELL.values())
     passed: set[str] = set()
-    for wf in workflows:
-        run_ids = _gh_lines(
-            "--paginate",
-            f"repos/{repository}/actions/workflows/{wf}/runs?head_sha={sha}",
+    for run_id, sha in runs:
+        if _git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            continue
+        same = unread(_diff_paths_no_renames(repo, sha, head_sha), cells) - passed
+        if same and (found := same & extract_passed_cells(jobs_of(run_id))):
+            print(f"run {run_id} of {sha[:9]} passed {' '.join(sorted(found))}")
+            passed |= found
+    return passed
+
+
+def recent_runs(repository: str, current_run_id: str) -> Iterable[tuple[str, str]]:
+    """The last hundred runs, newest first, of each workflow that has a cell; none of a fork's or a pull request's."""
+    for workflow in ("ci.yml", "release.yml", "runtime.yml"):
+        for line in _gh_lines(
+            f"repos/{repository}/actions/workflows/{workflow}/runs?per_page=100",
             "--jq",
-            f'.workflow_runs[] | select((.id | tostring) != "{current_run_id}" '
-            f'and .status != "queued" and {ev_filter}) | .id',
-        )
-        for run_id in run_ids:
-            job_names = _gh_lines(
-                "--paginate",
-                f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
-                "--jq",
-                '.jobs[] | select(.conclusion == "success") | .name',
-            )
-            passed.update(extract_passed_cells(job_names))
-    rt_ok = _gh_lines(
-        f"repos/{repository}/actions/workflows/runtime.yml/runs?head_sha={sha}",
+            '.workflow_runs[] | select(.status != "queued" and (.event == "workflow_dispatch" or .event == "push") '
+            'and .head_repository.id == .repository.id) | [.id, .head_sha] | @tsv',
+        ):
+            run_id, sha = line.split("\t")
+            if run_id != current_run_id:
+                yield run_id, sha
+
+
+def passed_jobs(repository: str, run_id: str) -> list[str]:
+    return _gh_lines(
+        "--paginate",
+        f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
         "--jq",
-        '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty',
+        '.jobs[] | select(.conclusion == "success") | .name',
     )
-    if rt_ok:
-        passed.add("runtime")
-    return passed
-
-
-def collect_passed_cells_from_github(repo: Path, repository: str, head_sha: str, before_sha: str, current_run_id: str) -> set[str]:
-    """The cells that passed on `head_sha`, or on the branch it merges where nothing they read differs between the two
-    trees. That main and the branch changed no path both did says nothing of it: one may call what the other changed."""
-    passed = _collect_sha_cells(repository, head_sha, current_run_id, is_head=True)
-    if branch := merged_branch(repo, head_sha, before_sha):
-        changed = _diff_paths_no_renames(repo, branch, head_sha)
-        on_branch = _collect_sha_cells(repository, branch, current_run_id, is_head=False)
-        kept = unread(changed, on_branch)
-        print(f"{branch}, which this merges, passed {len(on_branch)} cells; {len(changed)} paths differ from it, "
-              f"which {len(kept)} of those do not read")
-        passed |= kept - seeds(_diff_paths_no_renames(repo, before_sha, head_sha))
-    return passed
 
 
 def compute_ci_plan(
@@ -295,8 +268,11 @@ def main(argv: list[str] | None = None) -> int:
     candidate = _parse_bool(os.environ.get("INPUT_CANDIDATE", ""))
 
     passed_cells: set[str] = set()
-    if not upload_artifacts and event_name == "push" and ref == "refs/heads/main":
-        passed_cells = collect_passed_cells_from_github(args.repo, repository, head_sha, before_sha, current_run_id)
+    if not upload_artifacts:
+        passed_cells = credit(args.repo, head_sha, recent_runs(repository, current_run_id),
+                              lambda run_id: passed_jobs(repository, run_id))
+        if event_name == "push" and ref == "refs/heads/main":
+            passed_cells -= seeds(_diff_paths_no_renames(args.repo, before_sha, head_sha))
         print(f"passed already: {' '.join(sorted(passed_cells)) or 'nothing'}")
 
     plan = compute_ci_plan(
