@@ -237,7 +237,7 @@ fn hopper_drains_each_step(
 /// `ring.rs`'s SMEM/vector dispatch predicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlackwellDrainKind {
-    TmaStore(crate::codegen::gemm::persistent::BlackwellTmaEpilogue),
+    TmaStore(crate::codegen::gemm::ring::BlackwellTmaEpilogue),
     SmemCoalesced,
     DirectVector(u32),
     DirectScalar,
@@ -6901,7 +6901,11 @@ mod tests {
             }
             if expect_split {
                 assert!(tma_plan.splits > 1, "B300 {m}x{n}x{k} dW must select Split-K TmaReduceAdd, got {tma_plan:?}");
-                let base_w = gemm_work(&tma_req, &tma_plan, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false, DrainMode::default(), [1, 1]).unwrap();
+                let tiles_m = f64::from(m.div_ceil(tma_plan.tile_m));
+                let tiles_n = f64::from(n.div_ceil(tma_plan.tile_n));
+                let k_steps = f64::from(k.div_ceil(tma_plan.tile_k));
+                let expected_staged = tiles_m * tiles_n * k_steps
+                    * f64::from((tma_plan.tile_m + tma_plan.tile_n) * tma_plan.tile_k * 2);
                 let updates = f64::from(m) * f64::from(n) * 4.0 * f64::from(tma_plan.splits);
                 let mut seen = false;
                 product_price(
@@ -6909,7 +6913,7 @@ mod tests {
                     |_, _, launches, _| -> Result<f64, ()> {
                         seen = true;
                         assert_eq!(launches[0].work.bulk_reductions, updates);
-                        assert_eq!(launches[0].work.shared_bytes - base_w.shared_bytes, updates);
+                        assert_eq!(launches[0].work.shared_bytes, expected_staged + updates);
                         Ok(0.0)
                     },
                 ).unwrap().expect("expected split TmaReduceAdd price");
@@ -6918,7 +6922,7 @@ mod tests {
         }
 
         // 4-split tiled Blackwell TGMM (`SmemCoalesced`) accounts `2 * splits * output` (`8x`) SMEM
-        // exactly once (no double-count with `gemm_work`).
+        // exactly once against independently computed operand staging (no double-count with `gemm_work`).
         let tg_split_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm, output_dtype: GemmOutputDType::F32, groups: 2,
             persistent: true, uses_pdl: false, requested_tile_m: 128, requested_tile_n: 128,
@@ -6927,14 +6931,14 @@ mod tests {
         let tg_split_plan = crate::codegen::gemm::plan::derive_gemm_plan(tg_split_req, b300).unwrap();
         assert_eq!(tg_split_plan.splits, 4);
         assert!(matches!(blackwell_drain_kind(&tg_split_req, &tg_split_plan, b300.family, DrainMode::default()), Some((BlackwellDrainKind::SmemCoalesced, 128))));
-        let tg_base_w = gemm_work(&tg_split_req, &tg_split_plan, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false, DrainMode::default(), [1, 1]).unwrap();
+        let tg_expected_staged = 2.0 * f64::from((4096u32 / 2) / 64) * f64::from((128 + 128) * 64 * 2);
         let tg_out_bytes = 2.0 * 128.0 * 128.0 * 4.0;
         let mut tg_seen = false;
         product_price(
             &tg_split_req, &tg_split_plan, &b300, false, (GemmReads::NONE, Hooks::default()), (false, false),
             |_, _, launches, _| -> Result<f64, ()> {
                 tg_seen = true;
-                assert_eq!(launches[0].work.shared_bytes - tg_base_w.shared_bytes, 8.0 * tg_out_bytes);
+                assert_eq!(launches[0].work.shared_bytes, tg_expected_staged + 8.0 * tg_out_bytes);
                 Ok(0.0)
             },
         ).unwrap().expect("expected 4-split TGMM price");

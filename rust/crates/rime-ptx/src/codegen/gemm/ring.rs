@@ -1153,7 +1153,10 @@ pub(crate) fn blackwell_tcgen05_lsu_drain_chunk(
     is_scattered: bool,
 ) -> (u32, bool) {
     if req.kind.is_tgmm() {
-        let coalesced_acc = has_smem_ep
+        if req.scale_mode.is_per_step() {
+        return (derive_drain_chunk_cols(plan.tile_n), false);
+    }
+    let coalesced_acc = has_smem_ep
             && req.accumulate
             && !dense_split_k
             && !req.scale_mode.is_per_step()
@@ -1171,6 +1174,9 @@ pub(crate) fn blackwell_tcgen05_lsu_drain_chunk(
             blackwell_tcgen05_drain_chunk(req, has_elem_ops, plan, cta_group)
         };
         return (chunk, false);
+    }
+    if req.scale_mode.is_per_step() {
+        return (derive_drain_chunk_cols(plan.tile_n), false);
     }
     let coalesced_acc = has_smem_ep
         && req.accumulate
@@ -2051,16 +2057,15 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             body.push("@%p_v bra L_EP_CH;".into());
         }
     } else {
-        let cap = derive_drain_chunk_cols(plan.tile_n);
-        let chunk = if cap <= 32 {
-            cap
-        } else if plan.tile_n.is_multiple_of(32) {
-            32
-        } else if plan.tile_n.is_multiple_of(16) {
-            16
-        } else {
-            8
-        };
+        let (chunk, _) = blackwell_tcgen05_lsu_drain_chunk(
+            req,
+            epilogue_scales.has_b_column_scales || hooked.is_some(),
+            plan,
+            cta_group,
+            false,
+            dense_split_k,
+            is_scattered,
+        );
         let n_chunks = plan.tile_n / chunk;
         for ch in 0..n_chunks {
             let off = ch * chunk;
