@@ -730,8 +730,25 @@ impl IntTuple {
         Self::Tuple(items)
     }
 
+    fn push_pair(mut items: Vec<IntTuple>, a: IntTuple, b: IntTuple) -> Vec<IntTuple> {
+        items.push(a);
+        items.push(b);
+        items
+    }
+
     pub fn pair(a: IntTuple, b: IntTuple) -> Self {
-        Self::Tuple(vec![a, b])
+        Self::Tuple(Self::push_pair(Vec::with_capacity(2), a, b))
+    }
+
+    /// Builds a 1-level tuple of leaf values.
+    pub fn leaves(values: &[u64]) -> Self {
+        let mut items = Vec::with_capacity(values.len());
+        let mut i = 0usize;
+        while i < values.len() {
+            items.push(Self::Leaf(values[i]));
+            i += 1;
+        }
+        Self::Tuple(items)
     }
 
     /// Top-level rank (1 for a leaf, `items.len()` for a tuple).
@@ -865,8 +882,14 @@ impl Layout {
                 IntTuple::Leaf(flat.modes[0].stride),
             )
         } else {
-            let shapes = flat.modes.iter().map(|m| IntTuple::Leaf(m.shape)).collect();
-            let strides = flat.modes.iter().map(|m| IntTuple::Leaf(m.stride)).collect();
+            let mut shapes = Vec::with_capacity(flat.modes.len());
+            let mut strides = Vec::with_capacity(flat.modes.len());
+            let mut i = 0usize;
+            while i < flat.modes.len() {
+                shapes.push(IntTuple::Leaf(flat.modes[i].shape));
+                strides.push(IntTuple::Leaf(flat.modes[i].stride));
+                i += 1;
+            }
             Self::new(IntTuple::Tuple(shapes), IntTuple::Tuple(strides))
         }
     }
