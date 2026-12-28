@@ -165,38 +165,47 @@ pub(crate) fn frames(
 }
 
 /// Narrowing target for a single-use `f32` GEMM/GMM/TGMM/Dot result consumed by a same-body
-/// `Op::Convert` to `bf16`/`f16` (directly or through one single-use byte-preserving `Reshape`
-/// or unit-dim `Broadcast`, such as `[1, M, N] -> [M, N]` emitted by `for_kernels`).
-#[derive(Clone, Copy)]
+/// `Op::Convert` to `bf16`/`f16` (directly or through single-use byte-preserving `Reshape`,
+/// unit-dim `Broadcast`, or `+ 0.0` identity adds such as a 1-turn loss-accumulation carry).
+#[derive(Clone)]
 struct NarrowTarget {
     /// Value with the product's shape and narrowed element type passed to `Kernel::for_narrowed_output`.
     narrow_out: Value,
     /// The original `Op::Convert` result value.
     convert_dst: Value,
-    /// Optional single-use reshape/unit-broadcast intermediate between the product and `Convert`.
-    mid: Option<Value>,
+    /// Single-use intermediate values (`Reshape` / unit-`Broadcast` / `+0.0` `Add`) skipped when
+    /// narrowing succeeds. Empty when `Convert` directly consumes the product output.
+    mids: Vec<Value>,
 }
 
-/// Maps each `f32` GEMM/GMM/TGMM/Dot result whose sole program-wide user is a same-body
-/// `Op::Convert` to `bf16`/`f16` (optionally via one single-use `Reshape` or unit-dim `Broadcast`)
-/// to its [`NarrowTarget`]. Shared by `prewarm_kernels` and `Writer::frame` so neither compiles
-/// an unused wide kernel.
+/// Maps each `f32` GEMM/GMM/TGMM/Dot result whose sole program-wide consumer chain is a same-body
+/// sequence of single-use `Reshape` / unit-dim `Broadcast` / `+ 0.0f32` `Add` ending in
+/// `Op::Convert` to `bf16`/`f16` to its [`NarrowTarget`]. Shared by `prewarm_kernels` and
+/// `Writer::frame` so neither compiles an unused wide kernel.
 fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> {
     let mut uses: HashMap<Value, usize> = HashMap::new();
+    let mut pos_zero_f32: HashSet<Value> = HashSet::new();
     for body in &program.bodies {
         for node in &body.nodes {
             for &v in node.operands.iter().chain(&node.captures) {
                 *uses.entry(v).or_insert(0) += 1;
+            }
+            if let (Op::Constant(lit), &[res]) = (&node.op, &node.results[..])
+                && program.values[res].element == Element::F32
+                && lit.splat
+                && lit.bytes == 0.0f32.to_le_bytes()
+            {
+                pos_zero_f32.insert(res);
             }
         }
         for &v in &body.results {
             *uses.entry(v).or_insert(0) += 1;
         }
     }
-    let mut pending: Vec<(Value, Value, Option<Value>)> = Vec::new();
+    let mut pending: Vec<(Value, Value, Vec<Value>)> = Vec::new();
     for body in &program.bodies {
         let mut sole_convert: HashMap<Value, Value> = HashMap::new();
-        let mut sole_same_bytes: HashMap<Value, Value> = HashMap::new();
+        let mut sole_pass: HashMap<Value, Value> = HashMap::new();
         for node in &body.nodes {
             if let (Op::Convert, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
                 && uses.get(&src) == Some(&1)
@@ -215,26 +224,46 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
                     _ => false,
                 }
             {
-                sole_same_bytes.insert(src, dst);
+                sole_pass.insert(src, dst);
+            } else if let (Op::Binary(Binary::Add), &[a, b], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && program.values[dst].element == Element::F32
+            {
+                // Non-accumulating FP32 GEMM/Dot starts from `+0.0`, so by IEEE-754 §6.3 it
+                // never produces `-0.0` and `x + (+0.0)` is bit-identical to `x`.
+                if uses.get(&a) == Some(&1) && pos_zero_f32.contains(&b) {
+                    sole_pass.insert(a, dst);
+                } else if uses.get(&b) == Some(&1) && pos_zero_f32.contains(&a) {
+                    sole_pass.insert(b, dst);
+                }
             }
         }
         for node in &body.nodes {
-            if let &[out] = &node.results[..] {
-                let direct = sole_convert.get(&out).map(|&dst| (dst, None));
-                let via_mid = sole_same_bytes
-                    .get(&out)
-                    .and_then(|&mid| sole_convert.get(&mid).map(|&dst| (dst, Some(mid))));
-                if let Some((convert_dst, mid)) = direct.or(via_mid)
-                    && crate::kernel::narrowed_composite_node(program, node, convert_dst).is_some()
-                {
-                    pending.push((out, convert_dst, mid));
+            let &[out] = &node.results[..] else { continue };
+            let mut cur = out;
+            let mut mids = Vec::new();
+            let convert_dst = loop {
+                if let Some(&dst) = sole_convert.get(&cur) {
+                    break Some(dst);
                 }
+                if let Some(&next) = sole_pass.get(&cur) {
+                    mids.push(next);
+                    cur = next;
+                } else {
+                    break None;
+                }
+            };
+            if let Some(convert_dst) = convert_dst
+                && crate::kernel::narrowed_composite_node(program, node, convert_dst).is_some()
+            {
+                pending.push((out, convert_dst, mids));
             }
         }
     }
     let mut targets = HashMap::with_capacity(pending.len());
-    for (out, convert_dst, mid) in pending {
-        let narrow_out = if mid.is_some() {
+    for (out, convert_dst, mids) in pending {
+        let needs_reshape = program.values[out].dims != program.values[convert_dst].dims;
+        let narrow_out = if needs_reshape {
             let dims = program.values[out].dims.clone();
             let element = program.values[convert_dst].element;
             program.values.push(Shape { element, dims });
@@ -242,7 +271,7 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
         } else {
             convert_dst
         };
-        targets.insert(out, NarrowTarget { narrow_out, convert_dst, mid });
+        targets.insert(out, NarrowTarget { narrow_out, convert_dst, mids });
     }
     targets
 }
@@ -320,7 +349,7 @@ fn prewarm_kernels(
                         break;
                     };
                     if let &[out] = &node.results[..]
-                        && let Some(&target) = narrowed_casts.get(&out)
+                        && let Some(target) = narrowed_casts.get(&out)
                         && matches!(
                             Kernel::for_narrowed_output(
                                 program,
@@ -466,7 +495,7 @@ impl Writer<'_> {
             node.operands = self.named(&node.operands);
             if let Some(device) = self.device {
                 if let &[out] = &node.results[..]
-                    && let Some(&target) = self.narrowed_casts.get(&out)
+                    && let Some(target) = self.narrowed_casts.get(&out).cloned()
                     && let Some(kernel) = Kernel::for_narrowed_output(
                         self.program,
                         &node,
@@ -475,8 +504,8 @@ impl Writer<'_> {
                         self.kernels,
                     )?
                 {
-                    if let Some(mid) = target.mid {
-                        skipped_mids.insert(mid);
+                    skipped_mids.extend(&target.mids);
+                    if target.narrow_out != target.convert_dst {
                         reshaped_converts.insert(target.convert_dst, target.narrow_out);
                     } else {
                         skipped_converts.insert(target.convert_dst);

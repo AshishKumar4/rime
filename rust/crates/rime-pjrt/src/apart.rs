@@ -212,7 +212,8 @@ fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Valu
         return false;
     };
     let turn = &program.bodies[body];
-    if !takes_layers(turn, slot, (viewable, &program.values))
+    if turns != 1
+        && !takes_layers(turn, slot, (viewable, &program.values))
         && !builds_sliced_stacks(program, at, &node, turn, slot, u64::from(turns))
     {
         return false;

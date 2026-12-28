@@ -4944,17 +4944,18 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
     const COLS: u64 = 16_384;
 
     // 1. Mixed direct + retained DUS in reverse physical order across `Op::Barrier`:
-    // `p1 = exp(a1)` writes directly to `within(bank, row1)`, `barrier(bank, y)`,
-    // then external `row0` writes `bank[0]` via retained DUS, then `out = bank + 1`.
+    // `p1 = reduce_sum(a1)` (a root launch, never inlined into DUS) writes directly to
+    // `within(bank, row1)`, `barrier(bank, y)`, then external `row0` writes `bank[0]` via
+    // retained DUS, then `out = bank + 1`.
     {
         let mut maker = Maker::new(207360);
-        let a1 = maker.param(Element::F32, &[1, COLS]);
+        let a1 = maker.param(Element::F32, &[1, COLS, 2]);
         let row0 = maker.param(Element::F32, &[1, COLS]);
         let ya = maker.param(Element::F32, &[COLS]);
         let z = maker.splat(0, Element::F32, &[2, COLS], 0);
         let c0 = maker.splat(0, Element::S32, &[], 0);
         let c1 = maker.splat(0, Element::S32, &[], 1);
-        let p1 = maker.op(0, Op::Unary(Unary::Exp), &[a1], (Element::F32, &[1, COLS]));
+        let p1 = maker.reduce(0, a1, &[2], Binary::Add, 0);
         let d1 = maker.op(0, Op::DynamicUpdateSlice, &[z, p1, c1, c0], (Element::F32, &[2, COLS]));
         let y = maker.op(0, Op::Unary(Unary::Exp), &[ya], (Element::F32, &[COLS]));
         let d1_b = maker.value(Element::F32, &[2, COLS]);
@@ -5014,19 +5015,20 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
     }
 
     // 2. Forward saved activation read while the bank is still assembling:
-    // `h0 = tanh(x)` saved into `bank[0]`, `mid = tanh(h0)` reads `bank[0]`, then
-    // `h1 = tanh(mid)` saved into `bank[1]`. Both DUS copies vanish while `Action::Zero` stays
-    // so `mid` reading `within(bank, 0)` before `bank` finishes assembling remains valid.
+    // `h0 = reduce_sum(x)` saved into `bank[0]`, `mid = tanh(h0)` reads `bank[0]`, then
+    // `h1 = reduce_sum(broadcast(mid))` saved into `bank[1]`. Both DUS copies vanish while
+    // `Action::Zero` stays so `mid` reading `within(bank, 0)` before `bank` finishes stays valid.
     {
         let mut maker = Maker::new(207361);
-        let x = maker.param(Element::F32, &[1, COLS]);
+        let x = maker.param(Element::F32, &[1, COLS, 2]);
         let z = maker.splat(0, Element::F32, &[2, COLS], 0);
         let c0 = maker.splat(0, Element::S32, &[], 0);
         let c1 = maker.splat(0, Element::S32, &[], 1);
-        let h0 = maker.op(0, Op::Unary(Unary::Tanh), &[x], (Element::F32, &[1, COLS]));
+        let h0 = maker.reduce(0, x, &[2], Binary::Add, 0);
         let d0 = maker.op(0, Op::DynamicUpdateSlice, &[z, h0, c0, c0], (Element::F32, &[2, COLS]));
         let mid = maker.op(0, Op::Unary(Unary::Tanh), &[h0], (Element::F32, &[1, COLS]));
-        let h1 = maker.op(0, Op::Unary(Unary::Tanh), &[mid], (Element::F32, &[1, COLS]));
+        let mid2 = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[mid], (Element::F32, &[1, COLS, 2]));
+        let h1 = maker.reduce(0, mid2, &[2], Binary::Add, 0);
         let d1 = maker.op(0, Op::DynamicUpdateSlice, &[d0, h1, c1, c0], (Element::F32, &[2, COLS]));
         let one = maker.splat(0, Element::F32, &[2, COLS], 1);
         let out = maker.op(0, Op::Binary(Binary::Add), &[d1, one], (Element::F32, &[2, COLS]));
@@ -5041,20 +5043,20 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         );
     }
 
-    // 3. 3-way outer-dim `Concatenate` (not inlined by `side_by_side`) of independent computed
-    // slices into an output buffer writes directly into `within(output, off)` with zero workspace.
+    // 3. 3-way outer-dim `Concatenate` of independent root producers into an output buffer writes
+    // directly into `within(output, off)` with zero workspace and zero copy launches.
     {
         let mut maker = Maker::new(207362);
-        let a = maker.param(Element::F32, &[1, COLS]);
-        let b = maker.param(Element::F32, &[1, COLS]);
-        let c = maker.param(Element::F32, &[1, COLS]);
-        let ea = maker.op(0, Op::Unary(Unary::Tanh), &[a], (Element::F32, &[1, COLS]));
-        let eb = maker.op(0, Op::Unary(Unary::Tanh), &[b], (Element::F32, &[1, COLS]));
-        let ec = maker.op(0, Op::Unary(Unary::Tanh), &[c], (Element::F32, &[1, COLS]));
+        let a = maker.param(Element::F32, &[1, COLS, 2]);
+        let b = maker.param(Element::F32, &[1, COLS, 2]);
+        let c = maker.param(Element::F32, &[1, COLS, 2]);
+        let ea = maker.reduce(0, a, &[2], Binary::Add, 0);
+        let eb = maker.reduce(0, b, &[2], Binary::Add, 0);
+        let ec = maker.reduce(0, c, &[2], Binary::Add, 0);
         let cat = maker.op(0, Op::Concatenate { dim: 0 }, &[ea, eb, ec], (Element::F32, &[3, COLS]));
         let prog = maker.returns(&[cat]);
         let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
-        near(&found, &want, &compiled);
+        assert_eq!(found, want, "direct output concatenate diverged");
         assert_eq!(compiled.workspace, 0, "direct output concatenate must use zero workspace");
         assert!(compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy)));
     }
