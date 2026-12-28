@@ -4676,8 +4676,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let turns = plan.tmem_turns.max(1);
     let turn_stride = tile_n;
     let sf_tmem_off = turns * tile_n;
-    let bw_a_peers = plan.blackwell_a_mcast_peers();
-    let is_bw_mcast_a = bw_a_peers > 1;
     let tile_stride = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
     let elem_bytes = match req.dtype {
         MmaDType::Tf32 => 4u32,
@@ -4750,6 +4748,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     };
     let tma_direct_full = uses_tma && !is_block_scaled_in && tma_zero_ops.is_empty();
     let uses_tmad = uses_tma && !tma_direct_full;
+    // For unscaled MN-major TMA TGMM with non-gather4 TMA operands, interior full stages
+    // (`t + tile_k <= send`) arrive directly from TMA onto `full_bars[stage]` with zero aux-warp
+    // handoff; only expert-terminal partial tail stages (`t + tile_k > send`) route through
+    // `tmad_bars[stage]` -> aux tail zeroing -> `full_bars[stage]`.
+    let mn_direct_interior = mn_major.is_some() && uses_tmad && !is_block_scaled_in;
     let has_aux_stager = !(tma_direct_full && copied.is_empty());
     let direct_2cta_tma = cta_group == 2 && tma_direct_full && copied.is_empty();
     let g4_batch_cap: u32 = ((stage_stride * stages + gemm_stage_trailer_bytes(stages))
@@ -4760,7 +4763,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         !has_g4 || g4_batch_cap >= 4,
         "TGMM gather4 buffer overflows trailer"
     );
-    let full_arrivals = if tma_direct_full {
+    let full_arrivals = if tma_direct_full || mn_direct_interior {
         1 + 32 * copied.len() as u32
     } else {
         2 + 31 * copied.len() as u32
@@ -4875,7 +4878,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {bw_a_peers};"));
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
         if cta_group == 2 && !direct_2cta_tma {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_pfull_bars + {off}], 1;"));
         }
@@ -4979,11 +4982,17 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
 
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        let dst_bars = if tma_direct_full { "%r_full_bars" } else { "%r_tmad_bars" };
-        body.push(format!("add.u32 %r_bar, {dst_bars}, %r_boff;"));
-        let tma_cluster = if is_bw_mcast_a {
-            TmaLoadCluster::Paired2CtaPeerSlicedA { a_mask: "%rh_amcast", npeer: "%r_npeer" }
-        } else if direct_2cta_tma {
+        if mn_direct_interior {
+            body.push(format!("add.u32 %r_tmp, %r_t, {tile_k};"));
+            body.push("setp.gt.u32 %p_k_in, %r_tmp, %r_send;".into());
+            body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+            body.push("add.u32 %r_tmp, %r_tmad_bars, %r_boff;".into());
+            body.push("selp.u32 %r_bar, %r_tmp, %r_bar, %p_k_in;".into());
+        } else {
+            let dst_bars = if tma_direct_full { "%r_full_bars" } else { "%r_tmad_bars" };
+            body.push(format!("add.u32 %r_bar, {dst_bars}, %r_boff;"));
+        }
+        let tma_cluster = if direct_2cta_tma {
             TmaLoadCluster::Paired2Cta
         } else {
             TmaLoadCluster::Local
@@ -5100,17 +5109,71 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     if has_aux_stager {
     body.push("L_ROLE_AUX:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
-    let mut copied = copied.into_iter();
-    if let (Some((first, _)), Some(_), Some(_)) = (copied.next(), mn_major, mn_atoms) {
-        // Each aux warp a role of its own, neither waiting for what the other's work completes: warp 6 copies an operand
-        // TMA does not load (and warp 7 the other, where TMA loads neither), each lane arriving on a stage's full barrier
-        // as its copies land, while it copies on as stages free; where TMA loads the other operand (non-gather4), warp 7
-        // waits for its loads and zeroes its rows past the step's part.
-        let emit_full_arrive = |body: &mut Vec<String>, stage: &str| {
-            body.push(format!("shl.b32 %r_boff, {stage}, 3;"));
+    // Tail-only MN-major TMA zeroer (`mn_direct_interior`): skips interior full stages and wakes
+    // only on tiles whose `(send - sstart) % tile_k != 0`, tracking per-stage parity in `%r_tstep`.
+    let emit_mn_tail_zeroer =
+        |body: &mut Vec<String>, loaded: &[(u32, u32, u32)], aux_threads: u32, tag: &str| {
+            debug_assert!(stages <= 32);
+            body.push("mov.u32 %r_stage, 0;".into());
+            body.push("mov.u32 %r_tstep, 0;".into());
+            emit_tgmm_init(body);
+            body.push(format!("L_{tag}_TILE:"));
+            emit_tgmm_hdr(body, "L_REJOIN", false);
+            body.push("setp.ge.u32 %p_kempty, %r_sstart, %r_send;".into());
+            body.push(format!("@%p_kempty bra L_{tag}_NEXT;"));
+            body.push("sub.u32 %r_glen, %r_send, %r_sstart;".into());
+            if tile_k.is_power_of_two() {
+                body.push(format!("shr.u32 %r_t, %r_glen, {};", tile_k.trailing_zeros()));
+                body.push(format!("and.b32 %r_rem, %r_glen, {};", tile_k - 1));
+            } else {
+                body.push(format!("div.u32 %r_t, %r_glen, {tile_k};"));
+                body.push(format!("mul.lo.u32 %r_rem, %r_t, {tile_k};"));
+                body.push("sub.u32 %r_rem, %r_glen, %r_rem;".into());
+            }
+            body.push("setp.ne.u32 %p_mz, %r_rem, 0;".into());
+            body.push("selp.u32 %r_tmp, 1, 0, %p_mz;".into());
+            body.push("add.u32 %r_tmp, %r_t, %r_tmp;".into());
+            body.push("add.u32 %r_stage, %r_stage, %r_tmp;".into());
+            if stages.is_power_of_two() {
+                body.push(format!("and.b32 %r_stage, %r_stage, {};", stages - 1));
+            } else {
+                body.push(format!("rem.u32 %r_stage, %r_stage, {stages};"));
+            }
+            body.push(format!("@!%p_mz bra L_{tag}_NEXT;"));
+            body.push(format!("add.u32 %r_astage, %r_stage, {};", stages - 1));
+            if stages.is_power_of_two() {
+                body.push(format!("and.b32 %r_astage, %r_astage, {};", stages - 1));
+            } else {
+                body.push(format!("rem.u32 %r_astage, %r_astage, {stages};"));
+            }
+            body.push("shr.u32 %r_epar, %r_tstep, %r_astage;".into());
+            body.push("and.b32 %r_epar, %r_epar, 1;".into());
+            body.push("mov.u32 %r_tmp, 1;".into());
+            body.push("shl.b32 %r_tmp, %r_tmp, %r_astage;".into());
+            body.push("xor.b32 %r_tstep, %r_tstep, %r_tmp;".into());
+            body.push("shl.b32 %r_boff, %r_astage, 3;".into());
+            body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
+            body.push(format!("L_{tag}_SPIN:"));
+            body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_epar;".into());
+            body.push(format!("@!%p_wait bra L_{tag}_SPIN;"));
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push(format!("mad.lo.u32 %r_sbase, %r_astage, {stage_stride}, %r_smem;"));
+            body.push(format!("mad.lo.u32 %r_t, %r_t, {tile_k}, %r_sstart;"));
+            emit_tgmm_rows_past_part(body, tile_k, loaded, aux_threads);
+            body.push("fence.proxy.async.shared::cta;".into());
+            if aux_threads == 64 {
+                body.push("bar.sync 2, 64;".into());
+            } else {
+                body.push("bar.warp.sync 0xffffffff;".into());
+            }
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             body.push("@%p_l0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+            body.push(format!("L_{tag}_NEXT:"));
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+            body.push(format!("bra L_{tag}_TILE;"));
         };
+    let mut copied = copied.into_iter();
+    if let (Some((first, _)), Some(_), Some(_)) = (copied.next(), mn_major, mn_atoms) {
         let emit_advance = |body: &mut Vec<String>, tag: &str| {
             body.push("add.u32 %r_stage, %r_stage, 1;".into());
             body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
@@ -5166,28 +5229,12 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         } else if tma_zero_ops.is_empty() {
             body.push("bra L_REJOIN;".into());
         } else {
-            body.push("mov.u32 %r_stage, 0;".into());
-            body.push("mov.u32 %r_par, 0;".into());
-            emit_tgmm_init(&mut body);
-            body.push("L_TZ_TILE:".into());
-            emit_tgmm_hdr(&mut body, "L_REJOIN", true);
-            body.push("mov.u32 %r_t, %r_sstart;".into());
-            body.push("L_TZ_K:".into());
-            body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
-            body.push("@%p_kdone bra L_TZ_NEXT;".into());
-            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-            body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
-            body.push("L_TZ_SPIN:".into());
-            body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into());
-            body.push("@!%p_wait bra L_TZ_SPIN;".into());
-            body.push("fence.proxy.async.shared::cta;".into());
-            body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-            emit_tgmm_rows_past_part(&mut body, tile_k, &tma_zero_ops, 32);
-            body.push("fence.proxy.async.shared::cta;".into());
-            body.push("bar.warp.sync 0xffffffff;".into());
-            emit_full_arrive(&mut body, "%r_stage");
-            emit_advance(&mut body, "TZ");
+            emit_mn_tail_zeroer(&mut body, &tma_zero_ops, 32, "TZ");
         }
+    } else if mn_direct_interior {
+        body.push("sub.u32 %r_tid, %r_tid, 192;".into());
+        body.push("setp.eq.u32 %p_l0, %r_tid, 0;".into());
+        emit_mn_tail_zeroer(&mut body, &tma_zero_ops, 64, "TZ");
     } else {
         body.push("sub.u32 %r_tid, %r_tid, 192;".into());
         body.push("mov.u32 %r_gstep, 0;".into());
@@ -5426,28 +5473,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         }
     }
 
-    body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
-    if cta_group == 2 {
-        body.push("mov.u32 %r_mask, 3;".into());
-        body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
-        body.push("cvt.u16.u32 %rh0, %r_mask;".into());
-        if is_bw_mcast_a {
-            body.push("shr.u32 %r_npeer, %r_rank, 1;".into());
-            body.push("mov.u32 %r_tmp, 5;".into());
-            body.push("shl.b32 %r_tmp, %r_tmp, %r_peer;".into());
-            body.push("cvt.u16.u32 %rh_amcast, %r_tmp;".into());
-            body.push("mov.u16 %rh_empty, 15;".into());
-        }
-        body.push(
-            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
-                .into(),
-        );
-    } else {
-        body.push(
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
-                .into(),
-        );
-    }
+    emit_tcgen05_commit(&mut body, cta_group, "%r_empty_bars", "%r_boff");
 
     // The turn's sums whole: at the tile's last slice, or at each slice where its steps are summed apart.
     if !has_step_scales {

@@ -179,16 +179,14 @@ fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     }
 }
 
-/// A TMA warp hands loaded rows to the warp that clears the
-/// out-of-part rows and signals the consumer. The software copiers
-/// share that barrier. Only a fully asynchronous pair of Blackwell
-/// copies can arrive directly without the intermediate handoff.
+/// Interior MN-major TMA stages arrive directly on `full_bars` (no aux handoff); only non-TMA
+/// software copiers with hooks or unaligned rows serialize through generic shared writes + fence.
 fn blackwell_tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: GemmReads) -> bool {
     if !req.kind.is_tgmm() { return false; }
     let TgmmLoads::MnMajor { a, b } = TgmmLoads::planned(*req, *plan, reads) else { return false };
     let asynchronous = |columns| crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, columns) >= 4;
-    (a.tma && !a.gather4) || (b.tma && !b.gather4) || reads.a.is_some() || reads.b.is_some()
-        || (!a.tma && !asynchronous(req.n)) || (!b.tma && !asynchronous(req.k))
+    (!a.tma && (reads.a.is_some() || !asynchronous(req.n)))
+        || (!b.tma && (reads.b.is_some() || !asynchronous(req.k)))
 }
 
 /// Expected M-row tile count across `req.groups` ragged expert groups (shared by `gemm_tiles`
