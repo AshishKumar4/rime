@@ -26,7 +26,10 @@ import numpy as np
 from jax import lax
 from programs import PROGRAMS
 
-M, N, K = 128, 128, 1024
+# A product of these launches Rime's GEMM on the emulated B200: one of 128 x 128 x 1024 reread 64 MiB, which its
+# 126 MiB of L2 holds, so it folded into a loop of scalar products, a minute a launch to emulate. Eight tiles of K
+# split a product summed in F32 and wrap the stages of its pipeline.
+M, N, K = 256, 256, 512
 BF16 = jnp.bfloat16
 CHECKS = {}
 
