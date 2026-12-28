@@ -74,10 +74,11 @@ struct SplittableRowNorm {
     row_width_hint: u32,
 }
 
-/// Pre-existing `rime.gemm`, `rime.grouped_gmm`, or `rime.grouped_tgmm` composite consuming
-/// normalized activations on operand 0 (`is_a = true`) or operand 1 (`GroupedTgmm` `is_a = false`),
-/// carrying pre-fused `b_parts=2`, `epilogue="swiglu"`, `hook`, `gather_mode="gathered_rows"`,
-/// `first`, `scatter`, `accumulate`/`inplace`, `scale_mode=weight_only_*`, or `prologue_b`.
+/// Pre-existing unscaled (`scale_mode="none"`) `rime.gemm`, `rime.grouped_gmm`, or
+/// `rime.grouped_tgmm` composite consuming normalized activations on operand 0 (`is_a = true`) or
+/// operand 1 (`GroupedTgmm` `is_a = false`), carrying pre-fused `b_parts=2`, `epilogue="swiglu"`,
+/// `hook`, `gather_mode="gathered_rows"`, `first`, `scatter`, `accumulate`/`inplace`, or
+/// `prologue_b`.
 struct ExistingProductConsumer {
     kind: GemmKernelKind,
     /// `true` when the normalized activation is operand 0 (`A`, `prologue_a`); `false` for operand 1 (`B`, `prologue_b`).
@@ -87,7 +88,6 @@ struct ExistingProductConsumer {
     other_prologue: Option<(Stored, HookProgram)>,
     epilogue: GemmEpilogue,
     output_dtype: GemmOutputDType,
-    scale_mode: GemmScaleMode,
     gather_mode: GemmGatherMode,
     epilogue_scales: GemmEpilogueScales,
     b_kn: bool,
@@ -673,7 +673,7 @@ fn try_split_row_norm(
                     dtype: out_mma,
                     output_dtype: prod.output_dtype,
                     epilogue: prod.epilogue,
-                    scale_mode: prod.scale_mode,
+                    scale_mode: GemmScaleMode::None,
                     gather_mode: prod.gather_mode,
                     m: prod.m,
                     n: prod.n,
@@ -1201,7 +1201,6 @@ fn match_existing_product(
     let mut prologue_b_packing: Option<&str> = None;
     let mut epilogue = GemmEpilogue::Plain;
     let mut explicit_output_dtype: Option<GemmOutputDType> = None;
-    let mut scale_mode = GemmScaleMode::None;
     let mut gather_mode = GemmGatherMode::None;
     let mut epilogue_scales = GemmEpilogueScales::default();
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
@@ -1263,8 +1262,10 @@ fn match_existing_product(
                 explicit_output_dtype = Some(GemmOutputDType::from_str_name(s).ok()?);
             }
             "scale_mode" => {
-                let AttrVal::Str(s) = v else { return None };
-                scale_mode = GemmScaleMode::from_str_name(s).ok()?;
+                // `hooked.rs:487` rejects any non-`None` `scale_mode` when an operand read hook is present.
+                if !matches!(v, AttrVal::Str(s) if s == "none") {
+                    return None;
+                }
             }
             "gather_mode" => {
                 let AttrVal::Str(s) = v else { return None };
@@ -1374,13 +1375,6 @@ fn match_existing_product(
     if matches!(kind, GemmKernelKind::GroupedGmm) && requested_splits != 0 {
         return None;
     }
-    if matches!(
-        scale_mode,
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::StepScales1x128
-    ) || (matches!(kind, GemmKernelKind::GroupedTgmm) && scale_mode.is_weight_only())
-    {
-        return None;
-    }
     let consumed_mma = graph.value_shape(consumed_val).dtype.to_mma_dtype()?;
     let other_prologue = if is_a {
         match (prologue_b, prologue_b_packing) {
@@ -1412,7 +1406,6 @@ fn match_existing_product(
         }
     };
     if other_prologue.is_none()
-        && !scale_mode.is_weight_only()
         && graph.value_shape(node.operands[usize::from(is_a)]).dtype.to_mma_dtype()? != consumed_mma
     {
         return None;
@@ -1450,8 +1443,7 @@ fn match_existing_product(
                 return None;
             }
             let m_raw = if matches!(gather_mode, GemmGatherMode::GatheredRows) {
-                let gather_idx = past + if scale_mode.is_weight_only() { 4 } else { 3 };
-                let g_sh = graph.value_shape(*node.operands.get(gather_idx)?);
+                let g_sh = graph.value_shape(*node.operands.get(past + 3)?);
                 if g_sh.rank() != 1 {
                     return None;
                 }
@@ -1523,7 +1515,6 @@ fn match_existing_product(
         other_prologue,
         epilogue,
         output_dtype,
-        scale_mode,
         gather_mode,
         epilogue_scales,
         b_kn,

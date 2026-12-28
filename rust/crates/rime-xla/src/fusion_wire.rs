@@ -3851,7 +3851,8 @@ mod tests {
                     compile_rep(rep);
                 }
 
-                // 10d. Negative witness: `rime.gemm` already carrying `prologue_a` declines split.
+                // 10d. Negative witnesses: existing `prologue_a` or non-`None` `scale_mode`
+                //      (`weight_only_mxfp8`, rejected by `hooked.rs:487`) cleanly decline split.
                 {
                     let mut g = Graph::default();
                     let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
@@ -3875,6 +3876,32 @@ mod tests {
                     assert!(
                         !plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"),
                         "existing prologue_a consumer must decline norm split: {plan:?}"
+                    );
+
+                    let mut gwo = Graph::default();
+                    let (_, x) = gwo.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                    let (_, nw) = gwo.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, w) = gwo.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F8E4M3Fn, [4, 1024, 1024])]);
+                    let (_, offs) = gwo.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+                    let (_, ws) = gwo.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F8E8M0Fnu, [4, 1024, 32])]);
+                    let norm = add_norm(&mut gwo, x[0], nw[0], false);
+                    let (_, wo) = gwo.push_node(
+                        Op::Composite {
+                            name: "rime.grouped_gmm".into(),
+                            version: 1,
+                            attrs: vec![
+                                ("b_layout".into(), AttrVal::Str("nk".into())),
+                                ("scale_mode".into(), AttrVal::Str("weight_only_mxfp8".into())),
+                            ],
+                        },
+                        vec![norm[0], w[0], offs[0], ws[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1024])],
+                    );
+                    gwo.outputs = vec![wo[0], norm[1]];
+                    let wo_plan = rewrite_graph_admitted(&gwo, target, &opts).unwrap();
+                    assert!(
+                        !wo_plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"),
+                        "weight_only_mxfp8 consumer must decline norm split: {wo_plan:?}"
                     );
                 }
             }
