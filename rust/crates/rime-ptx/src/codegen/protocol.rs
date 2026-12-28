@@ -6019,6 +6019,41 @@ mod tests {
         assert_eq!(kernel(160, STORE, &both(NOINC)), Ok(()));
     }
 
+    /// Which of two counters a thread adds to is the data's to say, so what either holds then is not known, the last one's
+    /// count no more than the first's: an address made of it is refused.
+    #[test]
+    fn a_counter_the_data_picks_holds_no_known_count() {
+        let kernel = |read: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 @%p0 st.shared.u32 [%r1], %r1;
+                 @%p0 st.shared.u32 [%r1+4], %r1;
+                 bar.sync 0;
+                 mul.wide.u32 %rd2, %r0, 4;
+                 add.u64 %rd3, %rd0, %rd2;
+                 ld.global.u32 %r2, [%rd3];
+                 and.b32 %r2, %r2, 4;
+                 @%p0 atom.shared.add.u32 %r3, [%r2], 1;
+                 bar.sync 0;
+                 {read}
+                 add.u64 %rd4, %rd1, %rd2;
+                 st.global.f32 [%rd4], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("ld.shared.u32 %r4, [%r1+4];"), Ok(()));
+        for counter in ["%r1", "%r1+4"] {
+            let read = format!("ld.shared.u32 %r4, [{counter}]; shl.b32 %r5, %r4, 2; ld.shared.u32 %r6, [%r5];");
+            let known = kernel(&read).expect_err("the data picks the counter");
+            assert!(known.contains("a shared-memory address depends on"), "{counter}: {known}");
+        }
+    }
+
     /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
     #[test]
     fn a_commit_publishes_no_store() {

@@ -3550,7 +3550,8 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// Adds `add` to a shared counter. Which lane sees which intermediate sum is up to the hardware.
+    /// Adds `add` to a shared counter, or to one of those that tensor data picks from. Which lane sees which intermediate
+    /// sum is up to the hardware.
     fn shared_add(
         &mut self,
         (c, w, lane): (usize, usize, usize),
@@ -3563,16 +3564,21 @@ impl<'a> Machine<'a> {
         self.check_aligned(at, 4)?;
         let by = self.agent(c, w, lane, Proxy::Generic);
         let access = self.access(c, w, 1 << lane).by_many();
-        for at in (at..=last).step_by(4) {
-            let word = self.shared_span(at, 4)?.start;
-            let page = &self.ctas[c].smem.pages[word / PAGE];
-            if page.bytes_of(word % PAGE) != WHOLE {
-                return Err(format!("adds to shared byte {at} before anything wrote it"));
+        let reach = (at, (last - at) / 4 * 4 + 4);
+        let words = self.shared_span(reach.0, reach.1)?;
+        let smem = &self.ctas[c].smem;
+        for part in parts(words.clone(), WHOLE, MANY_LANES) {
+            let blank = part.words & !smem.pages[part.page].written(WHOLE);
+            if let Some(word) = bits(blank).next() {
+                return Err(format!("adds to shared byte {} before anything wrote it", 4 * (part.page * PAGE + word)));
             }
-            let sum = eval_val(ScalarOp::AddU32, [page.val(word % PAGE), add, Val::known(0)], 2, pc);
-            let sum = if at == last { sum } else { Val::unknown(pc) };
-            self.shared_write(c, by, (at, 4), access, Some(Overlap::Atomic), sum)?;
         }
+        let sum = if at == last {
+            eval_val(ScalarOp::AddU32, [smem.val(words.start), add, Val::known(0)], 2, pc)
+        } else {
+            Val::unknown(pc)
+        };
+        self.shared_write(c, by, reach, access, Some(Overlap::Atomic), sum)?;
         self.ctas[c].warps[w].regs.set(dst, lane, Val::unknown(pc));
         Ok(())
     }

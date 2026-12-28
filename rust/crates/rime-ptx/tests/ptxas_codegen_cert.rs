@@ -99,7 +99,7 @@ impl Report {
         };
         thread::scope(|scope| {
             let cores = thread::available_parallelism().expect("the cores").get().min(cases.len());
-            let running: Vec<_> = (0..cores).map(|_| scope.spawn(&of_a_core)).collect();
+            let running: Vec<_> = (0..cores).map(|_| scope.spawn(of_a_core)).collect();
             self.failures.extend(running.into_iter().flat_map(|core| core.join().expect("a core's cases")));
         });
     }
