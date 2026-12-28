@@ -338,21 +338,11 @@ mod tests {
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
-    use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, Dtype, KernelArgBinding, TensorDesc};
+    use crate::wire::{AttrValue, DeviceTarget, Dtype, KernelArgBinding, TensorDesc};
     use rime_ptx::codegen::reduction::ReductionIoDType;
 
     fn b300() -> DeviceTarget {
-        DeviceTarget {
-            sm_major: 10,
-            sm_minor: 3,
-            arch_suffix: ArchSuffix::Accelerated,
-            sm_count: 148,
-            clock_mhz: 2032,
-            smem_per_block_optin: 232_448,
-            l2_bytes: 132_120_576,
-            driver_ptx_major: 0,
-            driver_ptx_minor: 0,
-        }
+        DeviceTarget::B300
     }
 
     fn tensor(dtype: Dtype, dims: &[u64]) -> TensorDesc {

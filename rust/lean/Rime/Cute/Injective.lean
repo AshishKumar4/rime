@@ -21,16 +21,12 @@ namespace Rime.Cute
 by `dist`. -/
 def HasOffsetDiff (ms : List layout.Mode) (n : ℕ) (dist : ℕ) : Prop :=
   ∃ i j, i < modeListSize (ms.take n) ∧ j < modeListSize (ms.take n) ∧
-    (crd2idxMod (ms.take n) i + dist = crd2idxMod (ms.take n) j ∨
-     crd2idxMod (ms.take n) j + dist = crd2idxMod (ms.take n) i)
+    crd2idxMod (ms.take n) i + dist = crd2idxMod (ms.take n) j
 
 /-- Injectivity of `crd2idxMod` on the domain `[0, modeListSize ms)`. -/
 def LayoutInjective (ms : List layout.Mode) : Prop :=
   ∀ i j, i < modeListSize ms → j < modeListSize ms →
     crd2idxMod ms i = crd2idxMod ms j → i = j
-
-private theorem u64_le_max (x : U64) : x.val ≤ U64.max := by
-  scalar_tac
 
 private theorem u64_min_val (x y : U64) :
     (core.cmp.impls.OrdU64.min x y).val = min x.val y.val := by
@@ -50,25 +46,47 @@ private theorem u64_saturating_add_val (x y : U64) :
   have hm : U64.max = 2 ^ 64 - 1 := by rw [U64.max_eq]; decide
   exact Nat.mod_eq_of_lt (by omega)
 
+private theorem crd2idxMod_shift_mode (ms : List layout.Mode) (n ip k : ℕ)
+    (hn : n < ms.length) (hok : ∀ m ∈ ms.take (n + 1), ModeOk m)
+    (hip : ip < modeListSize (ms.take n)) (hk : k < (ms[n]!).shape.val) :
+    ip + k * modeListSize (ms.take n) < modeListSize (ms.take (n + 1)) ∧
+    crd2idxMod (ms.take (n + 1)) (ip + k * modeListSize (ms.take n)) =
+      crd2idxMod (ms.take n) ip + k * (ms[n]!).stride.val := by
+  have htake : ms.take (n + 1) = ms.take n ++ [ms[n]!] := by
+    rw [List.take_succ_eq_append_getElem hn, getElem!_pos ms n hn]
+  have hok_pre : ∀ m ∈ ms.take n, ModeOk m := fun m hm =>
+    hok m (by rw [htake]; exact List.mem_append_left _ hm)
+  set P := modeListSize (ms.take n)
+  have hP_pos : 0 < P := modeListSize_pos_of_ok _ hok_pre
+  have hlt : ip + k * P < P * (ms[n]!).shape.val := by
+    have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
+    rw [Nat.succ_mul] at this
+    have := Nat.mul_comm P (ms[n]!).shape.val
+    omega
+  refine ⟨by rw [htake, modeListSize_append]; exact hlt, ?_⟩
+  rw [htake, crd2idxMod_append, ← crd2idxMod_mod_size (ms.take n) (ip + k * P) hok_pre,
+    Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hip,
+    Nat.add_mul_div_right ip k hP_pos, Nat.div_eq_of_lt hip, Nat.zero_add,
+    Nat.mod_eq_of_lt hk]
+
 private theorem hasOffsetDiff_zero (ms : List layout.Mode) (n : ℕ)
     (hok : ∀ m ∈ ms.take n, ModeOk m) : HasOffsetDiff ms n 0 := by
   have hpos : 0 < modeListSize (ms.take n) := modeListSize_pos_of_ok _ hok
-  exact ⟨0, 0, hpos, hpos, Or.inl (Nat.add_zero _)⟩
+  exact ⟨0, 0, hpos, hpos, Nat.add_zero _⟩
 
 private theorem hasOffsetDiff_of_end_zero (ms : List layout.Mode) (dist : ℕ) :
     HasOffsetDiff ms 0 dist ↔ dist = 0 := by
   constructor
-  · rintro ⟨i, j, hi, hj, h | h⟩ <;>
-      simp [modeListSize, crd2idxMod, crd2idxModPrefix] at hi hj h <;> omega
+  · rintro ⟨i, j, hi, hj, h⟩
+    simp [modeListSize, crd2idxMod, crd2idxModPrefix] at hi hj h; omega
   · rintro rfl
     exact hasOffsetDiff_zero ms 0 (by simp)
 
 private theorem hasOffsetDiff_le_span (ms : List layout.Mode) (n dist : ℕ)
     (hok : ∀ m ∈ ms.take n, ModeOk m) (h : HasOffsetDiff ms n dist) :
     dist ≤ modeListSpanSum (ms.take n) := by
-  obtain ⟨i, j, _, _, h1 | h1⟩ := h
-  · have := crd2idxMod_le_spanSum (ms.take n) j hok; omega
-  · have := crd2idxMod_le_spanSum (ms.take n) i hok; omega
+  obtain ⟨_, j, _, _, h1⟩ := h
+  have := crd2idxMod_le_spanSum (ms.take n) j hok; omega
 
 private theorem hasOffsetDiff_one (ms : List layout.Mode) (dist : ℕ)
     (h0 : 0 < ms.length) (hm0 : ModeOk (ms[0]!)) (hs0 : 0 < (ms[0]!).stride.val) :
@@ -85,38 +103,26 @@ private theorem hasOffsetDiff_one (ms : List layout.Mode) (dist : ℕ)
     rw [ht1, crd2idxMod_cons, Nat.mod_eq_of_lt hk]
     simp [crd2idxMod, crd2idxModPrefix]
   constructor
-  · rintro ⟨i, j, hi, hj, h | h⟩
-    · rw [hsz1] at hi hj
-      rw [hcrd1 i hi, hcrd1 j hj] at h
-      have hij : i ≤ j := by
-        by_contra hlt
-        have : j * (ms[0]!).stride.val < i * (ms[0]!).stride.val :=
-          Nat.mul_lt_mul_of_pos_right (by omega) hs0
-        omega
-      have hdist : dist = (j - i) * (ms[0]!).stride.val := by
-        rw [Nat.sub_mul]; omega
-      refine ⟨?_, ⟨j - i, by rw [hdist, Nat.mul_comm]⟩⟩
-      rw [hdist]
-      exact Nat.mul_le_mul_right _ (by omega)
-    · rw [hsz1] at hi hj
-      rw [hcrd1 i hi, hcrd1 j hj] at h
-      have hji : j ≤ i := by
-        by_contra hlt
-        have : i * (ms[0]!).stride.val < j * (ms[0]!).stride.val :=
-          Nat.mul_lt_mul_of_pos_right (by omega) hs0
-        omega
-      have hdist : dist = (i - j) * (ms[0]!).stride.val := by
-        rw [Nat.sub_mul]; omega
-      refine ⟨?_, ⟨i - j, by rw [hdist, Nat.mul_comm]⟩⟩
-      rw [hdist]
-      exact Nat.mul_le_mul_right _ (by omega)
+  · rintro ⟨i, j, hi, hj, h⟩
+    rw [hsz1] at hi hj
+    rw [hcrd1 i hi, hcrd1 j hj] at h
+    have hij : i ≤ j := by
+      by_contra hlt
+      have : j * (ms[0]!).stride.val < i * (ms[0]!).stride.val :=
+        Nat.mul_lt_mul_of_pos_right (by omega) hs0
+      omega
+    have hdist : dist = (j - i) * (ms[0]!).stride.val := by
+      rw [Nat.sub_mul]; omega
+    refine ⟨?_, ⟨j - i, by rw [hdist, Nat.mul_comm]⟩⟩
+    rw [hdist]
+    exact Nat.mul_le_mul_right _ (by omega)
   · rintro ⟨hle, ⟨k, hk⟩⟩
     have hkl : k ≤ (ms[0]!).shape.val - 1 := by
       have : k * (ms[0]!).stride.val ≤ ((ms[0]!).shape.val - 1) * (ms[0]!).stride.val := by
         rw [Nat.mul_comm]; omega
       exact Nat.le_of_mul_le_mul_right this hs0
     have hk_lt : k < (ms[0]!).shape.val := by unfold ModeOk at hm0; omega
-    refine ⟨0, k, by rw [hsz1]; exact hm0, by rw [hsz1]; exact hk_lt, Or.inl ?_⟩
+    refine ⟨0, k, by rw [hsz1]; exact hm0, by rw [hsz1]; exact hk_lt, ?_⟩
     rw [hcrd1 0 hm0, hcrd1 k hk_lt, Nat.zero_mul, Nat.zero_add, hk, Nat.mul_comm]
 
 private theorem hasOffsetDiff_succ (ms : List layout.Mode) (n dist : ℕ)
@@ -202,123 +208,25 @@ private theorem hasOffsetDiff_succ (ms : List layout.Mode) (n dist : ℕ)
           refine ⟨by omega, by omega, by rwa [hEq]⟩
     have hprev_ij : HasOffsetDiff ms n ((ei - ej) + (ej - ei)) := by
       by_cases h : ej ≤ ei
-      · exact ⟨jp, ip, hjp, hip, Or.inl (by omega)⟩
-      · exact ⟨ip, jp, hip, hjp, Or.inl (by omega)⟩
-    have hprev_ji : HasOffsetDiff ms n ((ej - ei) + (ei - ej)) := by
-      have : (ej - ei) + (ei - ej) = (ei - ej) + (ej - ei) := by omega
-      rwa [this]
-    rcases hdiff with h1 | h1
-    · exact hcase a b ei ej hei_le hej_le hprev_ij h1
-    · have hkcomm : (b - a) + (a - b) = k := by omega
-      have := hcase b a ej ei hej_le hei_le hprev_ji h1
-      rwa [hkcomm] at this
+      · exact ⟨jp, ip, hjp, hip, by omega⟩
+      · exact ⟨ip, jp, hip, hjp, by omega⟩
+    exact hcase a b ei ej hei_le hej_le hprev_ij hdiff
   · rintro ⟨k, hk, hbr | ⟨_, _, hbr⟩⟩
-    · obtain ⟨ip, jp, hip, hjp, h | h⟩ := hbr
-      · by_cases hd : k * (ms[n]!).stride.val ≤ dist
-        · refine ⟨ip, jp + k * P, by rw [hsz_succ]; exact lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok),
-            by rw [hsz_succ]
-               have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-               rw [Nat.succ_mul] at this
-               have := Nat.mul_comm P (ms[n]!).shape.val
-               omega, Or.inl ?_⟩
-          have hip_lt : ip < P * (ms[n]!).shape.val :=
-            lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok)
-          have hjk_lt : jp + k * P < P * (ms[n]!).shape.val := by
-            have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-            rw [Nat.succ_mul] at this
-            have := Nat.mul_comm P (ms[n]!).shape.val; omega
-          rw [hcrd_split ip hip_lt, hcrd_split (jp + k * P) hjk_lt,
-            Nat.mod_eq_of_lt hip, Nat.div_eq_of_lt hip, Nat.zero_mul, Nat.add_zero,
-            Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hjp,
-            Nat.add_mul_div_right jp k hP_pos, Nat.div_eq_of_lt hjp, Nat.zero_add]
-          omega
-        · refine ⟨jp, ip + k * P, by rw [hsz_succ]; exact lt_of_lt_of_le hjp (Nat.le_mul_of_pos_right P hm_ok),
-            by rw [hsz_succ]
-               have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-               rw [Nat.succ_mul] at this
-               have := Nat.mul_comm P (ms[n]!).shape.val
-               omega, Or.inl ?_⟩
-          have hjp_lt : jp < P * (ms[n]!).shape.val :=
-            lt_of_lt_of_le hjp (Nat.le_mul_of_pos_right P hm_ok)
-          have hik_lt : ip + k * P < P * (ms[n]!).shape.val := by
-            have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-            rw [Nat.succ_mul] at this
-            have := Nat.mul_comm P (ms[n]!).shape.val; omega
-          rw [hcrd_split jp hjp_lt, hcrd_split (ip + k * P) hik_lt,
-            Nat.mod_eq_of_lt hjp, Nat.div_eq_of_lt hjp, Nat.zero_mul, Nat.add_zero,
-            Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hip,
-            Nat.add_mul_div_right ip k hP_pos, Nat.div_eq_of_lt hip, Nat.zero_add]
-          omega
-      · by_cases hd : k * (ms[n]!).stride.val ≤ dist
-        · refine ⟨jp, ip + k * P, by rw [hsz_succ]; exact lt_of_lt_of_le hjp (Nat.le_mul_of_pos_right P hm_ok),
-            by rw [hsz_succ]
-               have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-               rw [Nat.succ_mul] at this
-               have := Nat.mul_comm P (ms[n]!).shape.val
-               omega, Or.inl ?_⟩
-          have hjp_lt : jp < P * (ms[n]!).shape.val :=
-            lt_of_lt_of_le hjp (Nat.le_mul_of_pos_right P hm_ok)
-          have hik_lt : ip + k * P < P * (ms[n]!).shape.val := by
-            have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-            rw [Nat.succ_mul] at this
-            have := Nat.mul_comm P (ms[n]!).shape.val; omega
-          rw [hcrd_split jp hjp_lt, hcrd_split (ip + k * P) hik_lt,
-            Nat.mod_eq_of_lt hjp, Nat.div_eq_of_lt hjp, Nat.zero_mul, Nat.add_zero,
-            Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hip,
-            Nat.add_mul_div_right ip k hP_pos, Nat.div_eq_of_lt hip, Nat.zero_add]
-          omega
-        · refine ⟨ip, jp + k * P, by rw [hsz_succ]; exact lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok),
-            by rw [hsz_succ]
-               have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-               rw [Nat.succ_mul] at this
-               have := Nat.mul_comm P (ms[n]!).shape.val
-               omega, Or.inl ?_⟩
-          have hip_lt : ip < P * (ms[n]!).shape.val :=
-            lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok)
-          have hjk_lt : jp + k * P < P * (ms[n]!).shape.val := by
-            have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-            rw [Nat.succ_mul] at this
-            have := Nat.mul_comm P (ms[n]!).shape.val; omega
-          rw [hcrd_split ip hip_lt, hcrd_split (jp + k * P) hjk_lt,
-            Nat.mod_eq_of_lt hip, Nat.div_eq_of_lt hip, Nat.zero_mul, Nat.add_zero,
-            Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hjp,
-            Nat.add_mul_div_right jp k hP_pos, Nat.div_eq_of_lt hjp, Nat.zero_add]
-          omega
-    · obtain ⟨ip, jp, hip, hjp, h | h⟩ := hbr
-      · refine ⟨ip + k * P, jp,
-          by rw [hsz_succ]
-             have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-             rw [Nat.succ_mul] at this
-             have := Nat.mul_comm P (ms[n]!).shape.val; omega,
-          by rw [hsz_succ]; exact lt_of_lt_of_le hjp (Nat.le_mul_of_pos_right P hm_ok), Or.inl ?_⟩
-        have hjp_lt : jp < P * (ms[n]!).shape.val :=
-          lt_of_lt_of_le hjp (Nat.le_mul_of_pos_right P hm_ok)
-        have hik_lt : ip + k * P < P * (ms[n]!).shape.val := by
-          have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-          rw [Nat.succ_mul] at this
-          have := Nat.mul_comm P (ms[n]!).shape.val; omega
-        rw [hcrd_split (ip + k * P) hik_lt, hcrd_split jp hjp_lt,
-          Nat.mod_eq_of_lt hjp, Nat.div_eq_of_lt hjp, Nat.zero_mul, Nat.add_zero,
-          Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hip,
-          Nat.add_mul_div_right ip k hP_pos, Nat.div_eq_of_lt hip, Nat.zero_add]
-        omega
-      · refine ⟨jp + k * P, ip,
-          by rw [hsz_succ]
-             have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-             rw [Nat.succ_mul] at this
-             have := Nat.mul_comm P (ms[n]!).shape.val; omega,
-          by rw [hsz_succ]; exact lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok), Or.inl ?_⟩
-        have hip_lt : ip < P * (ms[n]!).shape.val :=
-          lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok)
-        have hjk_lt : jp + k * P < P * (ms[n]!).shape.val := by
-          have : (k + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-          rw [Nat.succ_mul] at this
-          have := Nat.mul_comm P (ms[n]!).shape.val; omega
-        rw [hcrd_split (jp + k * P) hjk_lt, hcrd_split ip hip_lt,
-          Nat.mod_eq_of_lt hip, Nat.div_eq_of_lt hip, Nat.zero_mul, Nat.add_zero,
-          Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hjp,
-          Nat.add_mul_div_right jp k hP_pos, Nat.div_eq_of_lt hjp, Nat.zero_add]
-        omega
+    · obtain ⟨ip, jp, hip, hjp, h⟩ := hbr
+      have ⟨hip0_lt, hip0_eq⟩ := crd2idxMod_shift_mode ms n ip 0 hn hok hip hm_ok
+      have ⟨hjp0_lt, hjp0_eq⟩ := crd2idxMod_shift_mode ms n jp 0 hn hok hjp hm_ok
+      have ⟨hipk_lt, hipk_eq⟩ := crd2idxMod_shift_mode ms n ip k hn hok hip hk
+      have ⟨hjpk_lt, hjpk_eq⟩ := crd2idxMod_shift_mode ms n jp k hn hok hjp hk
+      by_cases hd : k * (ms[n]!).stride.val ≤ dist
+      · refine ⟨ip + 0 * P, jp + k * P, hip0_lt, hjpk_lt, ?_⟩
+        rw [hip0_eq, hjpk_eq]; omega
+      · refine ⟨jp + 0 * P, ip + k * P, hjp0_lt, hipk_lt, ?_⟩
+        rw [hjp0_eq, hipk_eq]; omega
+    · obtain ⟨ip, jp, hip, hjp, h⟩ := hbr
+      have ⟨hjp0_lt, hjp0_eq⟩ := crd2idxMod_shift_mode ms n jp 0 hn hok hjp hm_ok
+      have ⟨hipk_lt, hipk_eq⟩ := crd2idxMod_shift_mode ms n ip k hn hok hip hk
+      refine ⟨ip + k * P, jp + 0 * P, hipk_lt, hjp0_lt, ?_⟩
+      rw [hipk_eq, hjp0_eq]; omega
 
 private theorem layoutInjective_of_modeEquiv {l₁ l₂ : List layout.Mode} (h : ModeEquiv l₁ l₂) :
     LayoutInjective l₁ ↔ LayoutInjective l₂ := by
@@ -368,40 +276,16 @@ private theorem layoutInjective_take_succ (ms : List layout.Mode) (n : ℕ)
       apply hinj i j (by rwa [hsz_succ]) (by rwa [hsz_succ])
       rw [hcrd_split i hi', hcrd_split j hj',
         Nat.mod_eq_of_lt hi, Nat.div_eq_of_lt hi, Nat.mod_eq_of_lt hj, Nat.div_eq_of_lt hj, hcrd]
-    · rcases hdiff with ⟨ip, jp, hip, hjp, hd | hd⟩
-      · have hip' : ip < P * (ms[n]!).shape.val := lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok)
-        have hjp' : jp < P * (ms[n]!).shape.val := lt_of_lt_of_le hjp (Nat.le_mul_of_pos_right P hm_ok)
-        have hik' : ip + delta * P < P * (ms[n]!).shape.val := by
-          have : (delta + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-          rw [Nat.succ_mul] at this
-          have := Nat.mul_comm P (ms[n]!).shape.val; omega
-        have hcol : crd2idxMod (ms.take (n + 1)) (ip + delta * P) = crd2idxMod (ms.take (n + 1)) jp := by
-          rw [hcrd_split (ip + delta * P) hik', hcrd_split jp hjp',
-            Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hip,
-            Nat.add_mul_div_right ip delta hP_pos, Nat.div_eq_of_lt hip, Nat.zero_add,
-            Nat.mod_eq_of_lt hjp, Nat.div_eq_of_lt hjp, Nat.zero_mul, Nat.add_zero]
-          exact hd
-        have heq := hinj (ip + delta * P) jp (by rwa [hsz_succ]) (by rwa [hsz_succ]) hcol
-        have : delta * P ≥ P := by
-          calc delta * P ≥ 1 * P := Nat.mul_le_mul_right P hd1
-            _ = P := Nat.one_mul P
-        omega
-      · have hip' : ip < P * (ms[n]!).shape.val := lt_of_lt_of_le hip (Nat.le_mul_of_pos_right P hm_ok)
-        have hjk' : jp + delta * P < P * (ms[n]!).shape.val := by
-          have : (delta + 1) * P ≤ (ms[n]!).shape.val * P := Nat.mul_le_mul_right P (by omega)
-          rw [Nat.succ_mul] at this
-          have := Nat.mul_comm P (ms[n]!).shape.val; omega
-        have hcol : crd2idxMod (ms.take (n + 1)) (jp + delta * P) = crd2idxMod (ms.take (n + 1)) ip := by
-          rw [hcrd_split (jp + delta * P) hjk', hcrd_split ip hip',
-            Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hjp,
-            Nat.add_mul_div_right jp delta hP_pos, Nat.div_eq_of_lt hjp, Nat.zero_add,
-            Nat.mod_eq_of_lt hip, Nat.div_eq_of_lt hip, Nat.zero_mul, Nat.add_zero]
-          exact hd
-        have heq := hinj (jp + delta * P) ip (by rwa [hsz_succ]) (by rwa [hsz_succ]) hcol
-        have : delta * P ≥ P := by
-          calc delta * P ≥ 1 * P := Nat.mul_le_mul_right P hd1
-            _ = P := Nat.one_mul P
-        omega
+    · obtain ⟨ip, jp, hip, hjp, hd⟩ := hdiff
+      have ⟨hjp0_lt, hjp0_eq⟩ := crd2idxMod_shift_mode ms n jp 0 hn hok hjp hm_ok
+      have ⟨hipd_lt, hipd_eq⟩ := crd2idxMod_shift_mode ms n ip delta hn hok hip hdlt
+      have hcol : crd2idxMod (ms.take (n + 1)) (ip + delta * P) = crd2idxMod (ms.take (n + 1)) (jp + 0 * P) := by
+        rw [hipd_eq, hjp0_eq]; omega
+      have heq := hinj (ip + delta * P) (jp + 0 * P) hipd_lt hjp0_lt hcol
+      have : delta * P ≥ P := by
+        calc delta * P ≥ 1 * P := Nat.mul_le_mul_right P hd1
+          _ = P := Nat.one_mul P
+      omega
   · rintro ⟨hinj_pre, hno_ov⟩ i j hi hj hcrd
     rw [hsz_succ] at hi hj
     rw [hcrd_split i hi, hcrd_split j hj] at hcrd
@@ -416,7 +300,7 @@ private theorem layoutInjective_take_succ (ms : List layout.Mode) (n : ℕ)
     rcases lt_trichotomy a b with hab | hab | hab
     · exfalso
       apply hno_ov (b - a) (Nat.sub_pos_of_lt hab) (lt_of_le_of_lt (Nat.sub_le b a) hb)
-      refine ⟨jp, ip, hjp, hip, Or.inl ?_⟩
+      refine ⟨jp, ip, hjp, hip, ?_⟩
       rw [Nat.sub_mul]
       have : a * (ms[n]!).stride.val ≤ b * (ms[n]!).stride.val :=
         Nat.mul_le_mul_right _ (Nat.le_of_lt hab)
@@ -427,7 +311,7 @@ private theorem layoutInjective_take_succ (ms : List layout.Mode) (n : ℕ)
       rw [← hi_sp, ← hj_sp, show i / P = j / P from hab, show i % P = j % P from hmod_eq]
     · exfalso
       apply hno_ov (a - b) (Nat.sub_pos_of_lt hab) (lt_of_le_of_lt (Nat.sub_le a b) ha)
-      refine ⟨ip, jp, hip, hjp, Or.inl ?_⟩
+      refine ⟨ip, jp, hip, hjp, ?_⟩
       rw [Nat.sub_mul]
       have : b * (ms[n]!).stride.val ≤ a * (ms[n]!).stride.val :=
         Nat.mul_le_mul_right _ (Nat.le_of_lt hab)
@@ -566,7 +450,7 @@ private theorem reaches_spec_aux :
             rw [hspan, modeListSpanSum_take_succ modes.val (by omega), hm_get]
           have hm_span_le : (m.shape.val - 1) * m.stride.val ≤ span.val := by omega
           have hmul_fit : m_last.val * m.stride.val ≤ U64.max := by
-            have hsp_u64 : span.val ≤ U64.max := u64_le_max span
+            have hsp_u64 : span.val ≤ U64.max := u64_val_le_max span
             rw [hm_last]; omega
           step as ⟨m_span, hm_span⟩
           have hsub_span : m_span.val ≤ span.val := by rw [hm_span, hm_last]; omega
@@ -616,7 +500,7 @@ private theorem reaches_spec_aux :
                   step as ⟨span_lh, hspan_lh⟩
                   step as ⟨half, hhalf⟩
                   have hmid_fit : lo.val + half.val ≤ U64.max := by
-                    have hhi_u64 : hi.val ≤ U64.max := u64_le_max hi
+                    have hhi_u64 : hi.val ≤ U64.max := u64_val_le_max hi
                     rw [hhalf, hspan_lh]; omega
                   step as ⟨mid, hmid⟩
                   have hmid_bounds : lo.val ≤ mid.val ∧ mid.val < hi.val := by
@@ -631,7 +515,7 @@ private theorem reaches_spec_aux :
                   | false =>
                     simp only [Bool.false_eq_true, ↓reduceIte]
                     have hmid1_fit : mid.val + 1 ≤ U64.max := by
-                      have hhi_u64 : hi.val ≤ U64.max := u64_le_max hi
+                      have hhi_u64 : hi.val ≤ U64.max := u64_val_le_max hi
                       omega
                     step as ⟨mid1, hmid1⟩
                     apply WP.spec_mono (ihw (hi.val - mid1.val) (by omega) mid1 hi le_rfl hhi_le)
@@ -653,7 +537,7 @@ private theorem reaches_spec_aux :
                   have hoff_fit : lo.val * m.stride.val ≤ U64.max := by
                     have h1 : lo.val * m.stride.val ≤ (m.shape.val - 1) * m.stride.val :=
                       Nat.mul_le_mul_right _ (by omega)
-                    have hsp_u64 : span.val ≤ U64.max := u64_le_max span
+                    have hsp_u64 : span.val ≤ U64.max := u64_val_le_max span
                     omega
                   step as ⟨off, hoff⟩
                   have habs_spec : core.num.U64.abs_diff distance off ⦃ d =>
@@ -690,7 +574,7 @@ private theorem reaches_spec_aux :
                             rw [hrem_r] at this; omega
                           simp only [hd_le_r, ↓reduceIte]
                           have hadd_fit : distance.val + off.val ≤ U64.max := by
-                            have hr_u64 : rest.val ≤ U64.max := u64_le_max rest
+                            have hr_u64 : rest.val ≤ U64.max := u64_val_le_max rest
                             omega
                           step as ⟨d_sum, hd_sum⟩
                           apply WP.spec_mono (ih modes next_u rest d_sum hnext_val (by omega)
@@ -785,7 +669,7 @@ private theorem reaches_spec_aux :
                 · rw [Nat.min_eq_left (Nat.le_of_not_ge hfit)]
                   have hks_le : k * m.stride.val ≤ U64.max :=
                     le_trans (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hk_lt))
-                      (le_trans hm_span_le (u64_le_max span))
+                      (le_trans hm_span_le (u64_val_le_max span))
                   have hmul := Nat.div_le_div_right (c := m.stride.val) hks_le
                   rwa [Nat.mul_div_cancel k hm_str] at hmul
             exact ⟨k, hk_bounds.1, hk_bounds.2, hkd⟩
@@ -812,7 +696,7 @@ private theorem overlaps_spec (modes : Slice layout.Mode) (at_ : Std.Usize) (spa
   have hlast_val : last.val = min (span.val / mode.stride.val) (mode.shape.val - 1) := by
     rw [u64_min_val, hdiv_s, hm_last]
   have hlast_lt_max : last.val < U64.max := by
-    have hm_u64 : mode.shape.val ≤ U64.max := u64_le_max mode.shape
+    have hm_u64 : mode.shape.val ≤ U64.max := u64_val_le_max mode.shape
     have : last.val ≤ mode.shape.val - 1 := by rw [hlast_val]; exact Nat.min_le_right _ _
     omega
   have hok_take : ∀ x ∈ modes.val.take at_.val, ModeOk x := fun x hx => by
@@ -911,7 +795,7 @@ private theorem overlaps_spec (modes : Slice layout.Mode) (at_ : Std.Usize) (spa
                 Nat.mul_le_mul_right _ h1
               have h3 : (span.val / mode.stride.val) * mode.stride.val ≤ span.val := by
                 rw [Nat.mul_comm]; exact Nat.mul_div_le span.val mode.stride.val
-              have hsp_u64 : span.val ≤ U64.max := u64_le_max span
+              have hsp_u64 : span.val ≤ U64.max := u64_val_le_max span
               omega
             step as ⟨dist_u, hdist_u⟩
             apply WP.spec_bind (reaches_spec_aux at_.val modes at_ span dist_u rfl (by omega)

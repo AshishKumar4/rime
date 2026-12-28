@@ -399,6 +399,76 @@ fn in_one_part(name: &str, attrs: &mut Vec<(String, AttrValue)>) -> Result<(), E
     Ok(())
 }
 
+/// Builds the `RegionPlanRequest` for `wanted` on `target`, enforcing single-part accumulation when
+/// `deterministic` is requested. Returns `Ok(Err(why))` if any operand or result element type has
+/// no kernel wire dtype, and `Err` for invalid deterministic split requests.
+fn plan_request(
+    Wanted { name, version, mut attrs, operands, results }: Wanted,
+    (target, deterministic): (&DeviceTarget, bool),
+) -> Result<Result<RegionPlanRequest, String>, Error> {
+    if deterministic && SUMMED_IN_PARTS.contains(&name.as_str()) {
+        in_one_part(&name, &mut attrs)?;
+    }
+    let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
+        return Ok(Err(format!("{name}, of types no kernel takes")));
+    };
+    Ok(Ok(RegionPlanRequest {
+        composite_name: name,
+        composite_version: version,
+        target: *target,
+        operands,
+        results,
+        attrs,
+        has_inplace_accumulator: false,
+    }))
+}
+
+/// Whether an unbatched `[K, M] × [K, N]` contraction (`A^T @ B`) can run directly as a 1-group
+/// `rime.grouped_tgmm` kernel on `device` without transposing either operand, excluding tiny
+/// L2-resident products that [`folded`] keeps in `rime_loops`. Propagates real planner/emission
+/// errors (`Err`), while returning `Ok(false)` for ordinary declines or layout incompatibility.
+pub(crate) fn admits_single_group_tgmm(
+    device: &DeviceTarget,
+    deterministic: bool,
+    [k, m, n]: [u64; 3],
+    [input, output]: [Element; 2],
+) -> Result<bool, Error> {
+    if i32::try_from(k).is_err() || u32::try_from(m).is_err() || u32::try_from(n).is_err() {
+        return Ok(false);
+    }
+    let wanted = Wanted {
+        name: COMPOSITE_GROUPED_TGMM.to_owned(),
+        version: COMPOSITE_VERSION,
+        attrs: Vec::new(),
+        operands: vec![
+            Shape { element: input, dims: vec![k, m] },
+            Shape { element: input, dims: vec![k, n] },
+            Shape { element: Element::S32, dims: vec![2] },
+        ],
+        results: vec![Shape { element: output, dims: vec![1, m, n] }],
+    };
+    let Ok(request) = plan_request(wanted, (device, deterministic))? else {
+        return Ok(false);
+    };
+    let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+    let PlanOutcome::Accepted(plan) = admitted.outcome else {
+        return Ok(false);
+    };
+    if !stored_by_rows(&plan) {
+        return Ok(false);
+    }
+    if let Some(tile) = admitted.gemm_launch {
+        let mut product = Stage4GemmPlan::decode(&plan.backend_config)
+            .map_err(|why| Error::internal(format!("{COMPOSITE_GROUPED_TGMM}: {why}")))?;
+        // TGMM stores `(depth, output_rows, output_cols)` in `(req.m, req.n, req.k)`.
+        (product.req.m, product.req.n, product.req.k) = (product.req.n, product.req.k, product.req.m);
+        if folded(&product.dense_work(tile), &request) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `plan` keeps every tensor stored by rows, as they are here.
 pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
@@ -484,23 +554,12 @@ impl Kernel {
         (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Found, Error> {
-        let Some(Wanted { name, version, mut attrs, operands, results }) = wanted(program, node) else {
+        let Some(wanted) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
-        if deterministic && SUMMED_IN_PARTS.contains(&name.as_str()) {
-            in_one_part(&name, &mut attrs)?;
-        }
-        let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
-            return Ok(Found::Nothing(Some(format!("{name}, of types no kernel takes"))));
-        };
-        let request = RegionPlanRequest {
-            composite_name: name,
-            composite_version: version,
-            target: *target,
-            operands,
-            results,
-            attrs,
-            has_inplace_accumulator: false,
+        let request = match plan_request(wanted, (target, deterministic))? {
+            Ok(request) => request,
+            Err(why) => return Ok(Found::Nothing(Some(why))),
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
         kernels.nodes.get_or_build(key, move || Self::planned(request))

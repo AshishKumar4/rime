@@ -56,6 +56,21 @@ pub struct DeviceTarget {
 }
 
 impl DeviceTarget {
+    /// Canonical Blackwell B300 SXM (`sm_103a`) target for crate unit tests so every module shares
+    /// one source of truth instead of duplicating 10-line struct literals.
+    #[cfg(test)]
+    pub(crate) const B300: Self = Self {
+        sm_major: 10,
+        sm_minor: 3,
+        arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148,
+        clock_mhz: 2032,
+        smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576,
+        driver_ptx_major: 0,
+        driver_ptx_minor: 0,
+    };
+
     /// Strictly maps `(sm_major, sm_minor, arch_suffix)` to a known CUDA `TargetSm`.
     ///
     /// Never promotes `Base` to `Accelerated` and never maps an unrecognized SM to a fallback.

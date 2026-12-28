@@ -1080,18 +1080,13 @@ mod tests {
     fn certify_compiled_pipelines_certifies_split_k_and_equivalent_rewrite_pipelines() {
         use crate::plan::{PlanOutcome, plan_region_with_output_dims};
         use crate::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_STAGE4_GEMM};
-        use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
+        use crate::wire::{AttrValue, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
 
         let b300 = DeviceTarget {
-            sm_major: 10,
-            sm_minor: 3,
-            arch_suffix: ArchSuffix::Accelerated,
-            sm_count: 148,
             clock_mhz: 2100,
-            smem_per_block_optin: 232_448,
             l2_bytes: 132_644_864,
             driver_ptx_major: 9,
-            driver_ptx_minor: 0,
+            ..DeviceTarget::B300
         };
         let desc = |dtype, dims: Vec<u64>| {
             let rank = dims.len();

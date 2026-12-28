@@ -195,20 +195,10 @@ pub const fn driver_ptx_supports_target(
 mod tests {
     use super::*;
     use crate::stage4_gemm::COMPOSITE_STAGE4_GEMM;
-    use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, Dtype, TensorDesc};
+    use crate::wire::{AttrValue, DeviceTarget, Dtype, TensorDesc};
 
     fn b300_target(driver_ptx_major: u16, driver_ptx_minor: u16) -> DeviceTarget {
-        DeviceTarget {
-            sm_major: 10,
-            sm_minor: 3,
-            arch_suffix: ArchSuffix::Accelerated,
-            sm_count: 160,
-            clock_mhz: 2032,
-            smem_per_block_optin: 232_448,
-            l2_bytes: 132_120_576,
-            driver_ptx_major,
-            driver_ptx_minor,
-        }
+        DeviceTarget { sm_count: 160, driver_ptx_major, driver_ptx_minor, ..DeviceTarget::B300 }
     }
 
     #[test]

@@ -196,16 +196,18 @@ impl FlatLayout {
     pub fn idx2crd(&self, mut idx: u64) -> Result<Vec<u64>, LayoutError> {
         let mut coords = Vec::with_capacity(self.modes.len());
         let mut i = 0;
-        while i < self.modes.len() {
+        let mut error = None;
+        while i < self.modes.len() && error.is_none() {
             let m = self.modes[i];
             if m.shape == 0 {
-                return Err(LayoutError::ZeroExtent);
+                error = Some(LayoutError::ZeroExtent);
+            } else {
+                coords.push(if i + 1 == self.modes.len() { idx } else { idx % m.shape });
+                idx /= m.shape;
             }
-            coords.push(if i + 1 == self.modes.len() { idx } else { idx % m.shape });
-            idx /= m.shape;
             i += 1;
         }
-        Ok(coords)
+        match error { Some(why) => Err(why), None => Ok(coords) }
     }
 
     /// Decomposes a row-major flat index `idx` into per-mode coordinates (last mode fastest,
@@ -213,31 +215,36 @@ impl FlatLayout {
     pub fn row_major_idx2crd(&self, mut idx: u64) -> Result<Vec<u64>, LayoutError> {
         let mut coords = vec![0u64; self.modes.len()];
         let mut i = self.modes.len();
-        while i > 0 {
+        let mut error = None;
+        while i > 0 && error.is_none() {
             i -= 1;
             let m = self.modes[i];
             if m.shape == 0 {
-                return Err(LayoutError::ZeroExtent);
+                error = Some(LayoutError::ZeroExtent);
+            } else {
+                let digit = idx % m.shape;
+                coords[i] = digit;
+                idx /= m.shape;
             }
-            coords[i] = idx % m.shape;
-            idx /= m.shape;
         }
-        Ok(coords)
+        match error { Some(why) => Err(why), None => Ok(coords) }
     }
 
     /// Projects this layout onto the ordered subset of mode indices `axes` (CuTe `select<I...>`).
     pub fn select(&self, axes: &[usize]) -> Result<Self, LayoutError> {
         let mut modes = Vec::with_capacity(axes.len());
         let mut i = 0;
-        while i < axes.len() {
+        let mut error = None;
+        while i < axes.len() && error.is_none() {
             let axis = axes[i];
             if axis >= self.modes.len() {
-                return Err(LayoutError::OutOfBounds);
+                error = Some(LayoutError::OutOfBounds);
+            } else {
+                modes.push(self.modes[axis]);
             }
-            modes.push(self.modes[axis]);
             i += 1;
         }
-        Self::new(modes)
+        match error { Some(why) => Err(why), None => Self::new(modes) }
     }
 
     /// Precomputes an allocation-free reusable projection from a row-major flat rank in `self`
@@ -251,28 +258,41 @@ impl FlatLayout {
         let mut src_strides = vec![1u64; self.modes.len()];
         let mut stride: u64 = 1;
         let mut k = self.modes.len();
-        while k > 0 {
+        let mut error = None;
+        while k > 0 && error.is_none() {
             k -= 1;
             let s = self.modes[k].shape;
             if s == 0 {
-                return Err(LayoutError::ZeroExtent);
+                error = Some(LayoutError::ZeroExtent);
+            } else {
+                src_strides[k] = stride;
+                match stride.checked_mul(s) {
+                    Some(next) => stride = next,
+                    None => error = Some(LayoutError::Overflow),
+                }
             }
-            src_strides[k] = stride;
-            stride = stride.checked_mul(s).ok_or(LayoutError::Overflow)?;
+        }
+        if let Some(why) = error {
+            return Err(why);
         }
         let mut dst_strides = vec![1u64; axes.len()];
         let mut dst_size: u64 = 1;
         let mut j = axes.len();
-        while j > 0 {
+        while j > 0 && error.is_none() {
             j -= 1;
             let axis = axes[j];
             if axis >= self.modes.len() {
-                return Err(LayoutError::OutOfBounds);
+                error = Some(LayoutError::OutOfBounds);
+            } else {
+                dst_strides[j] = dst_size;
+                match dst_size.checked_mul(self.modes[axis].shape) {
+                    Some(next) => dst_size = next,
+                    None => error = Some(LayoutError::Overflow),
+                }
             }
-            dst_strides[j] = dst_size;
-            dst_size = dst_size
-                .checked_mul(self.modes[axis].shape)
-                .ok_or(LayoutError::Overflow)?;
+        }
+        if let Some(why) = error {
+            return Err(why);
         }
         let mut entries = Vec::with_capacity(axes.len());
         let mut i = 0;

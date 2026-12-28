@@ -2244,7 +2244,7 @@ pub(crate) fn finalize_stage4_compile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{ArchSuffix, DeviceTarget, Dtype};
+    use crate::wire::{DeviceTarget, Dtype};
     use rime_ptx::codegen::abi::{
         DimConstraint, FormalBufferSpec, FormalParamRole, FormalScratchSpec, GridDimRule,
         ScalarParamRule, dtype_bit,
@@ -2256,15 +2256,11 @@ mod tests {
 
     fn b300_target() -> DeviceTarget {
         DeviceTarget {
-            sm_major: 10,
-            sm_minor: 3,
-            arch_suffix: ArchSuffix::Accelerated,
-            sm_count: 148,
             clock_mhz: 1980,
-            smem_per_block_optin: 232_448,
             l2_bytes: 64 * 1024 * 1024,
             driver_ptx_major: 8,
             driver_ptx_minor: 8,
+            ..DeviceTarget::B300
         }
     }
 
