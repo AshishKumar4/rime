@@ -4150,7 +4150,7 @@ pub fn plan_grouped_gmm_called(
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
     let fast_wo_k32 = is_tcgen05_wo
         && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
-        && plan.tile_k == 128
+        && (plan.tile_k == 128 || (plan.tile_k == 64 && plan.tile_n == 128))
         && req.k.is_multiple_of(32);
     let grp_tag = if is_tcgen05_wo {
         format!("_g{}{}", req.groups, if fast_wo_k32 { "_k32" } else { "" })

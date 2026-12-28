@@ -11839,104 +11839,107 @@ mod tests {
             let g_fac = [0.75f32, 1.25f32];
             let u_fac = [1.5f32, 0.5f32];
 
-            let preq = GemmPlanRequest {
-                kind: GemmKernelKind::GroupedGmm,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::SwigluPacked,
-                scale_mode: GemmScaleMode::WeightOnlyNvFp4,
-                gather_mode: GemmGatherMode::None,
-                m: pm as u32,
-                n: (pn_half * 2) as u32,
-                k: pk as u32,
-                groups: pg as u32,
-                persistent: true,
-                uses_pdl: false,
-                requested_tile_n: 128,
-                ..base_stage4_req()
-            };
-            let pspec = GroupedGemmSpec {
-                target_sm: TargetSm::Sm103a,
-                req: preq,
-                b_kn: false,
-                b_parts: 2,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
-            let pcall = GroupedCall {
-                hooks: Hooks { epilogue: Some(&hook_prog), a: None, b: None },
-                first: false,
-                scatter: false,
-            };
-            let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
-            assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, 128));
-            let pkern = emit_grouped_gmm_ptx_called(pspec, facts, pcall).unwrap();
-            assert!(pkern.ptx_text.contains("L_W_NO_PREF:"));
-            assert!(pkern.ptx_text.contains("L_EPV_M:"));
-            assert!(pkern.ptx_text.contains("ld.global.u16"));
-            let pbufs = run_ptx_grid(
-                &pkern.ptx_text,
-                [pplan.active_ctas, 1],
-                pkern.threads_per_block,
-                pkern.smem_bytes,
-                &[
-                    ("p_a", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_w1", ParamVal::Buf(2)),
-                    ("p_offsets", ParamVal::Buf(3)),
-                    ("p_sfb", ParamVal::Buf(4)),
-                    ("p_sfb1", ParamVal::Buf(5)),
-                    ("p_out", ParamVal::Buf(6)),
-                    ("p_groups", ParamVal::U32(pg as u32)),
-                    ("p_n", ParamVal::U32(pn_half as u32)),
-                    ("p_k", ParamVal::U32(pk as u32)),
-                    ("p_m_src", ParamVal::U32(pm as u32)),
-                    ("p_m_out", ParamVal::U32(pm as u32)),
-                    ("p_hook_s0", ParamVal::Buf(7)),
-                    ("p_hook_s1", ParamVal::Buf(8)),
-                ],
-                vec![
-                    bf16_bytes(&pa),
-                    pw0_codes.clone(),
-                    pw1_codes.clone(),
-                    s32_bytes(&poff),
-                    ps0.clone(),
-                    ps1.clone(),
-                    vec![0xFFu8; pm * pn_half * 2],
-                    f32_bytes(&g_fac),
-                    f32_bytes(&u_fac),
-                ],
-            );
-            let pgot = read_bf16s(&pbufs.buffers[6]);
-            for row in [0usize, 8, 9, 17, 18, 19] {
-                let grp = (0..pg).find(|&eg| (row as i32) >= poff[eg] && (row as i32) < poff[eg + 1]);
-                for col in [0usize, 7, 15, 31, 32, 63] {
-                    let want = match grp {
-                        None => 0.0f32,
-                        Some(eg) => {
-                            let dot = |codes: &[u8], scales: &[u8]| -> f32 {
-                                let mut acc = 0.0f32;
-                                for p in 0..pk {
-                                    let byte = codes[(eg * pn_half + col) * (pk / 2) + p / 2];
-                                    let nib = if p % 2 == 0 { byte & 0x0F } else { byte >> 4 };
-                                    let sc = e4m3fn_to_f32(scales[(eg * pn_half + col) * (pk / 16) + p / 16]);
-                                    acc += pa[row * pk + p] * bf16_to_f32(f32_to_bf16(e2m1(nib) * sc));
-                                }
-                                acc
-                            };
-                            let gv = dot(&pw0_codes, &ps0) * g_fac[eg];
-                            let uv = dot(&pw1_codes, &ps1) * u_fac[eg];
-                            let silu_g = gv / (1.0 + (-gv).exp());
-                            bf16_to_f32(f32_to_bf16(silu_g * uv))
-                        }
-                    };
-                    let tol = 3e-2f32.max(want.abs() * 2e-2);
-                    assert!(
-                        (pgot[row * pn_half + col] - want).abs() <= tol,
-                        "parted hooked nvfp4_w k256 mismatch at ({row},{col}): got {} want {want}",
-                        pgot[row * pn_half + col]
-                    );
+            for req_tk in [128u32, 64u32] {
+                let preq = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                    gather_mode: GemmGatherMode::None,
+                    m: pm as u32,
+                    n: (pn_half * 2) as u32,
+                    k: pk as u32,
+                    groups: pg as u32,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_n: 128,
+                    requested_tile_k: req_tk,
+                    ..base_stage4_req()
+                };
+                let pspec = GroupedGemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: preq,
+                    b_kn: false,
+                    b_parts: 2,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let pcall = GroupedCall {
+                    hooks: Hooks { epilogue: Some(&hook_prog), a: None, b: None },
+                    first: false,
+                    scatter: false,
+                };
+                let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
+                assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, req_tk));
+                let pkern = emit_grouped_gmm_ptx_called(pspec, facts, pcall).unwrap();
+                assert!(pkern.ptx_text.contains("L_W_NO_PREF:"));
+                assert!(pkern.ptx_text.contains("L_EPV_M:"));
+                assert!(pkern.ptx_text.contains("ld.global.u16"));
+                let pbufs = run_ptx_grid(
+                    &pkern.ptx_text,
+                    [pplan.active_ctas, 1],
+                    pkern.threads_per_block,
+                    pkern.smem_bytes,
+                    &[
+                        ("p_a", ParamVal::Buf(0)),
+                        ("p_w", ParamVal::Buf(1)),
+                        ("p_w1", ParamVal::Buf(2)),
+                        ("p_offsets", ParamVal::Buf(3)),
+                        ("p_sfb", ParamVal::Buf(4)),
+                        ("p_sfb1", ParamVal::Buf(5)),
+                        ("p_out", ParamVal::Buf(6)),
+                        ("p_groups", ParamVal::U32(pg as u32)),
+                        ("p_n", ParamVal::U32(pn_half as u32)),
+                        ("p_k", ParamVal::U32(pk as u32)),
+                        ("p_m_src", ParamVal::U32(pm as u32)),
+                        ("p_m_out", ParamVal::U32(pm as u32)),
+                        ("p_hook_s0", ParamVal::Buf(7)),
+                        ("p_hook_s1", ParamVal::Buf(8)),
+                    ],
+                    vec![
+                        bf16_bytes(&pa),
+                        pw0_codes.clone(),
+                        pw1_codes.clone(),
+                        s32_bytes(&poff),
+                        ps0.clone(),
+                        ps1.clone(),
+                        vec![0xFFu8; pm * pn_half * 2],
+                        f32_bytes(&g_fac),
+                        f32_bytes(&u_fac),
+                    ],
+                );
+                let pgot = read_bf16s(&pbufs.buffers[6]);
+                for row in [0usize, 8, 9, 17, 18, 19] {
+                    let grp = (0..pg).find(|&eg| (row as i32) >= poff[eg] && (row as i32) < poff[eg + 1]);
+                    for col in [0usize, 7, 15, 31, 32, 63] {
+                        let want = match grp {
+                            None => 0.0f32,
+                            Some(eg) => {
+                                let dot = |codes: &[u8], scales: &[u8]| -> f32 {
+                                    let mut acc = 0.0f32;
+                                    for p in 0..pk {
+                                        let byte = codes[(eg * pn_half + col) * (pk / 2) + p / 2];
+                                        let nib = if p % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                                        let sc = e4m3fn_to_f32(scales[(eg * pn_half + col) * (pk / 16) + p / 16]);
+                                        acc += pa[row * pk + p] * bf16_to_f32(f32_to_bf16(e2m1(nib) * sc));
+                                    }
+                                    acc
+                                };
+                                let gv = dot(&pw0_codes, &ps0) * g_fac[eg];
+                                let uv = dot(&pw1_codes, &ps1) * u_fac[eg];
+                                let silu_g = gv / (1.0 + (-gv).exp());
+                                bf16_to_f32(f32_to_bf16(silu_g * uv))
+                            }
+                        };
+                        let tol = 3e-2f32.max(want.abs() * 2e-2);
+                        assert!(
+                            (pgot[row * pn_half + col] - want).abs() <= tol,
+                            "parted hooked nvfp4_w k={req_tk} mismatch at ({row},{col}): got {} want {want}",
+                            pgot[row * pn_half + col]
+                        );
+                    }
                 }
             }
         }

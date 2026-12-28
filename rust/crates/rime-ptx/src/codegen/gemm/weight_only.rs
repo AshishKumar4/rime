@@ -717,16 +717,27 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("sub.u32 %r_wtid, %r_tid, 192;".into());
     body.push("shr.u32 %r_wwarp, %r_wtid, 5;".into()); // 0..(w_warps - 1)
     body.push("and.b32 %r_wlane, %r_wtid, 31;".into());
-    body.push("and.b32 %r_wsub, %r_wlane, 3;".into()); // 0..3 (4 threads/row)
-    body.push("shr.u32 %r_wr0, %r_wlane, 2;".into()); // 0..7 (8 rows/warp)
-    body.push("mad.lo.u32 %r_wr0, %r_wwarp, 8, %r_wr0;".into()); // 0..(w_warps * 8 - 1)
-    if is_nvfp4 && is_bf16 {
-        body.push("mov.b32 %b_pz, 0x80008000;".into());
-    }
     let rows_per_pass = w_warps * 8; // 32 for 4 W warps
     let row_passes = tile_n / rows_per_pass; // 2 for tile_n=64, 4 for tile_n=128
     let fast_nvfp4_k128 = is_nvfp4 && tile_k == 128 && req.k.is_multiple_of(32)
         && row_passes >= 2 && row_passes <= 4 && row_passes.is_multiple_of(2);
+    let fast_nvfp4_k64 = is_nvfp4 && tile_k == 64 && req.k.is_multiple_of(32)
+        && tile_n == 128 && w_warps == 4;
+    let fast_nvfp4 = fast_nvfp4_k128 || fast_nvfp4_k64;
+    if fast_nvfp4_k64 {
+        // Wide-prefill K=64 (`64×128×64`, 2 CTAs/SM): 2 threads/row (`wsub ∈ 0..1`) each own
+        // 32 contiguous NVFP4 elements (16 B codes + 2 B scales), covering 64 rows/pass (2 slots).
+        body.push("and.b32 %r_wsub, %r_wlane, 1;".into()); // 0..1 (2 threads/row)
+        body.push("shr.u32 %r_wr0, %r_wlane, 1;".into()); // 0..15 (16 rows/warp)
+        body.push("mad.lo.u32 %r_wr0, %r_wwarp, 16, %r_wr0;".into()); // 0..63
+    } else {
+        body.push("and.b32 %r_wsub, %r_wlane, 3;".into()); // 0..3 (4 threads/row)
+        body.push("shr.u32 %r_wr0, %r_wlane, 2;".into()); // 0..7 (8 rows/warp)
+        body.push("mad.lo.u32 %r_wr0, %r_wwarp, 8, %r_wr0;".into()); // 0..(w_warps * 8 - 1)
+    }
+    if is_nvfp4 && is_bf16 {
+        body.push("mov.b32 %b_pz, 0x80008000;".into());
+    }
     if fast_nvfp4_k128 {
         // Each `wsub ∈ 0..3` owns 32 contiguous NVFP4 elements (16 B codes + 2 B scales):
         // `wsub 0,1` fill atom 0 (`+0`), `wsub 2,3` fill atom 1 (`+tile_n*128`) with swapped
@@ -738,6 +749,10 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("selp.u32 %r_tmp, 32, 0, %p_watom1;".into());
         body.push("add.u32 %r_wcol0, %r_wcol0, %r_tmp;".into()); // 0,64,32,96
         body.push("xor.b32 %r_wcol1, %r_wcol0, 32;".into());      // 32,96,0,64
+    } else if fast_nvfp4_k64 {
+        // Single 128 B atom (`B128` swizzle): `wsub 0,1` write `0/32` and `64/96` with 0 bank conflicts.
+        body.push("shl.b32 %r_wcol0, %r_wsub, 6;".into()); // 0 or 64
+        body.push("xor.b32 %r_wcol1, %r_wcol0, 32;".into()); // 32 or 96
     }
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
@@ -753,13 +768,14 @@ pub(crate) fn build_tcgen05_weight_only(
     let default_sc = if is_nvfp4 { 0u32 } else { 127u32 };
     let col_byte_shift = (chunks_per_sub * 16).trailing_zeros();
 
-    if fast_nvfp4_k128 {
-        // Cross-K-step double-buffered 128-bit W loader + dual-scale hardware NVFP4 decoder:
+    if fast_nvfp4 {
+        // Cross-K-step double-buffered 128-bit W loader + dual-scale hardware NVFP4 decoder
+        // (covers both `tile_k == 128` decode/wide tiles and `tile_k == 64` 2-CTA wide prefill):
         // Slot 0 = passes 0..slot_passes (regs `%b_xl0..7`, `%r_wb0..1`, `%r_xdst0..1`),
-        // Slot 1 = passes slot_passes..row_passes (regs `%b_xl8..15`, `%r_wb2..3`, `%r_xdst2..3`).
-        // Keeps 16 KB/SM (at 2 CTAs/SM, tile_n=128) in flight across both `empty_bars` waits and
-        // decode+SMEM stores with zero `L_W_ATOM` loop overhead and 0 SMEM bank conflicts.
-        let slot_passes = row_passes / 2;
+        // Slot 1 = passes slot_passes..fast_row_passes (regs `%b_xl8..15`, `%r_wb2..3`, `%r_xdst2..3`).
+        let fast_rows_per_pass = if fast_nvfp4_k64 { w_warps * 16 } else { rows_per_pass };
+        let fast_row_passes = tile_n / fast_rows_per_pass;
+        let slot_passes = fast_row_passes / 2;
         let emit_load_slot = |body: &mut Vec<String>, slot: u32, kbase_reg: &str| {
             let pass_base = slot * slot_passes;
             let reg_off = slot * 2;
@@ -772,7 +788,7 @@ pub(crate) fn build_tcgen05_weight_only(
             body.push("shr.u32 %r_kbyte, %r_kcol, 1;".into());
             body.push("shr.u32 %r_kblk, %r_kcol, 4;".into());
             for b in 0..slot_passes {
-                let lrow_off = (pass_base + b) * rows_per_pass;
+                let lrow_off = (pass_base + b) * fast_rows_per_pass;
                 let lr_reg = format!("%r_xdst{}", reg_off + b);
                 let wb_reg = format!("%r_wb{}", reg_off + b);
                 if lrow_off == 0 {
@@ -848,25 +864,31 @@ pub(crate) fn build_tcgen05_weight_only(
                 body.push("mov.b32 {%h0, %h1}, %b_qf;".into());
                 body.push("cvt.f32.f16 %f_w0, %h0;".into());
                 body.push("cvt.f32.f16 %f_w1, %h1;".into());
-                body.push("selp.f32 %f_sc, %f_w1, %f_w0, %p_watom1;".into());
-                body.push("selp.f32 %f_sc1, %f_w0, %f_w1, %p_watom1;".into());
-                body.push(format!("selp.b32 %b_wc0, {c2}, {c0}, %p_watom1;"));
-                body.push(format!("selp.b32 %b_wc1, {c3}, {c1}, %p_watom1;"));
-                body.push(format!("selp.b32 %b_wc2, {c0}, {c2}, %p_watom1;"));
-                body.push(format!("selp.b32 %b_wc3, {c1}, {c3}, %p_watom1;"));
-                for (half_i, (sc_reg, col_reg, w_lo, w_hi)) in [
-                    ("%f_sc", "%r_wcol0", "%b_wc0", "%b_wc1"),
-                    ("%f_sc1", "%r_wcol1", "%b_wc2", "%b_wc3"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let _ = half_i;
+                let halves_plan: [(&str, &str, String, String); 2] = if fast_nvfp4_k128 {
+                    body.push("selp.f32 %f_sc, %f_w1, %f_w0, %p_watom1;".into());
+                    body.push("selp.f32 %f_sc1, %f_w0, %f_w1, %p_watom1;".into());
+                    body.push(format!("selp.b32 %b_wc0, {c2}, {c0}, %p_watom1;"));
+                    body.push(format!("selp.b32 %b_wc1, {c3}, {c1}, %p_watom1;"));
+                    body.push(format!("selp.b32 %b_wc2, {c0}, {c2}, %p_watom1;"));
+                    body.push(format!("selp.b32 %b_wc3, {c1}, {c3}, %p_watom1;"));
+                    [
+                        ("%f_sc", "%r_wcol0", "%b_wc0".into(), "%b_wc1".into()),
+                        ("%f_sc1", "%r_wcol1", "%b_wc2".into(), "%b_wc3".into()),
+                    ]
+                } else {
+                    body.push("mov.f32 %f_sc, %f_w0;".into());
+                    body.push("mov.f32 %f_sc1, %f_w1;".into());
+                    [
+                        ("%f_sc", "%r_wcol0", c0.clone(), c1.clone()),
+                        ("%f_sc1", "%r_wcol1", c2.clone(), c3.clone()),
+                    ]
+                };
+                for (sc_reg, col_reg, w_lo, w_hi) in halves_plan {
                     if is_bf16 {
                         body.push(format!("mul.f32 %f_w0, {sc_reg}, 0f77800000;"));
                         body.push("cvt.rn.bf16x2.f32 %b_ps, %f_w0, %f_w0;".into());
                     }
-                    for (ch, code_reg) in [(0u32, w_lo), (1u32, w_hi)] {
+                    for (ch, code_reg) in [(0u32, w_lo.as_str()), (1u32, w_hi.as_str())] {
                         body.push(format!("mov.b32 {{%b8_0, %b8_1, %b8_2, %b8_3}}, {code_reg};"));
                         for j in 0..4u32 {
                             let out_reg = format!("%b_out{j}");
@@ -905,17 +927,23 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("L_W_K:".into());
         emit_load_slot(&mut body, 1, "%r_kbase");
         emit_wo_stage_wait_empty(&mut body, "W", stage_stride);
-        if layout.w_off == 0 {
-            body.push("add.u32 %r_x_r0, %r_sbase, %r_watom_off;".into());
+        if fast_nvfp4_k128 {
+            if layout.w_off == 0 {
+                body.push("add.u32 %r_x_r0, %r_sbase, %r_watom_off;".into());
+            } else {
+                body.push(format!("add.u32 %r_x_r0, %r_sbase, {};", layout.w_off));
+                body.push("add.u32 %r_x_r0, %r_x_r0, %r_watom_off;".into());
+            }
+        } else if layout.w_off == 0 {
+            body.push("mov.u32 %r_x_r0, %r_sbase;".into());
         } else {
             body.push(format!("add.u32 %r_x_r0, %r_sbase, {};", layout.w_off));
-            body.push("add.u32 %r_x_r0, %r_x_r0, %r_watom_off;".into());
         }
         emit_decode_slot(&mut body, 0);
         body.push("add.u32 %r_tmp, %r_kidx, 1;".into());
         body.push("setp.lt.u32 %p_v, %r_tmp, %r_kt;".into());
         body.push("@!%p_v bra L_W_NO_PREF;".into());
-        body.push("add.u32 %r_kbase_next, %r_kbase, 128;".into());
+        body.push(format!("add.u32 %r_kbase_next, %r_kbase, {tile_k};"));
         emit_load_slot(&mut body, 0, "%r_kbase_next");
         body.push("L_W_NO_PREF:".into());
         emit_decode_slot(&mut body, 1);
@@ -928,7 +956,7 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push("add.u32 %r_kbase, %r_kbase, 128;".into());
+        body.push(format!("add.u32 %r_kbase, %r_kbase, {tile_k};"));
         body.push("setp.lt.u32 %p_kdone, %r_kidx, %r_kt;".into());
         body.push("@%p_kdone bra L_W_K;".into());
         body.push("L_W_K_END:".into());

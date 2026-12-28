@@ -338,9 +338,28 @@ fn gemm_chains_for(
                     // Single-buffered SMEM coalesced 16B stores (`st.global.v4` / `red.global.v4`).
                     (out_bytes / (128.0 * 16.0), out_bytes / 128.0, 0.0, 0.0, 1.0)
                 } else {
-                    // Scalar per-element fallback (`st.global.{u16,u32}`): price every element store.
-                    let elems_per_thr = f64::from(local_m * out_tile_n) / 128.0;
-                    (elems_per_thr, elems_per_thr * f64::from(req.output_dtype.element_bytes()), 0.0, 0.0, 0.0)
+                    // Direct global path (`emit_coalesced_row_stores`): share exact vector-store width.
+                    let chunk = crate::codegen::gemm::ring::blackwell_tcgen05_drain_chunk(
+                        *req,
+                        GemmEpilogueScales::default(),
+                        has_hook,
+                        *plan,
+                        cta_div,
+                    );
+                    let out_eb = req.output_dtype.element_bytes();
+                    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+                    let vec_bytes = crate::codegen::gemm::ring::direct_row_store_vec_bytes(
+                        req.output_dtype,
+                        chunk,
+                        req.splits > 1,
+                        req.splits > 1,
+                    );
+                    let store_bytes = if vec_bytes > 0 && out_n.saturating_mul(out_eb).is_multiple_of(vec_bytes) {
+                        f64::from(vec_bytes)
+                    } else {
+                        f64::from(out_eb)
+                    };
+                    (out_bytes / (128.0 * store_bytes), out_bytes / 128.0, 0.0, 0.0, 0.0)
                 }
             }
         } else {
