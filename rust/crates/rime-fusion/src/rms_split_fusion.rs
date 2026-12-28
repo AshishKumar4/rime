@@ -693,7 +693,37 @@ fn try_split_row_norm(
                     requested_splits,
                 };
                 let fused_req = GemmPlanRequest { accurate: fused_accurate, ..bare_req };
-                let launch_opts = GemmLaunchOptions {
+                let node = graph.node(consumer.node_id);
+                let (eff_b_kn, b_tr_node) = if prod.is_a
+                    && prod.b_parts == 1
+                    && prod.other_prologue.is_none()
+                    && !prod.epilogue_scales.has_b_tensor_scale
+                    && !prod.epilogue_scales.has_b_column_scales
+                    && matches!(prod.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+                    && let Some(&b_val) = node.operands.get(1)
+                {
+                    let grouped = matches!(prod.kind, GemmKernelKind::GroupedGmm);
+                    let (ub_val, ub_kn, ub_tid, ub_bytes) =
+                        crate::boundary_fusion::unwrap_gemm_b_transpose(
+                            graph, index, &local_claimed, b_val, prod.b_kn, grouped,
+                        );
+                    if let Some(tid) = ub_tid {
+                        let check_set: HashSet<NodeId> = [consumer.node_id, tid].into_iter().collect();
+                        let aliased = b_val == source_val
+                            || node.operands.iter().enumerate().any(|(i, &v)| i != 1 && v == b_val)
+                            || hook.sides.iter().any(|s| s.value == Some(b_val));
+                        if !aliased && !index.escapes(b_val, &check_set) {
+                            (ub_kn, Some((ub_val, tid, ub_bytes)))
+                        } else {
+                            (prod.b_kn, None)
+                        }
+                    } else {
+                        (prod.b_kn, None)
+                    }
+                } else {
+                    (prod.b_kn, None)
+                };
+                let bare_opts = GemmLaunchOptions {
                     b_kn: prod.b_kn,
                     b_parts: prod.b_parts,
                     epilogue_scales: prod.epilogue_scales,
@@ -701,6 +731,7 @@ fn try_split_row_norm(
                     first: prod.first,
                     scatter: prod.scatter,
                 };
+                let fused_opts = GemmLaunchOptions { b_kn: eff_b_kn, ..bare_opts };
                 let read = Read { stored: Stored::Elements(source_mma), program: &hook.program };
                 let other_read = prod
                     .other_prologue
@@ -716,17 +747,16 @@ fn try_split_row_norm(
                     a: if prod.is_a { None } else { other_read },
                     b: if prod.is_a { other_read } else { None },
                 };
-                let (fused_k, fused_split) = plan_gemm_launch(target, fused_req, launch_opts, hooks_fused)?;
-                let (bare_k, bare_split) = plan_gemm_launch(target, bare_req, launch_opts, hooks_bare)?;
+                let (fused_k, fused_split) = plan_gemm_launch(target, fused_req, fused_opts, hooks_fused)?;
+                let (bare_k, bare_split) = plan_gemm_launch(target, bare_req, bare_opts, hooks_bare)?;
                 let fused_secs = gemm_product_seconds_for(
                     &fused_req, fused_k.launch_plan.as_ref()?, &target,
-                    prod.b_kn, hooks_fused, prod.epilogue_scales.has_b_column_scales, fused_split,
+                    eff_b_kn, hooks_fused, prod.epilogue_scales.has_b_column_scales, fused_split,
                 ).ok()?;
                 let bare_secs = gemm_product_seconds_for(
                     &bare_req, bare_k.launch_plan.as_ref()?, &target,
                     prod.b_kn, hooks_bare, prod.epilogue_scales.has_b_column_scales, bare_split,
                 ).ok()?;
-                let node = graph.node(consumer.node_id);
                 let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node
                     .operands
@@ -735,6 +765,11 @@ fn try_split_row_norm(
                     .map(|(i, &val)| {
                         if i == replace_idx {
                             SlotShape::bound(source_val, source_dtype, vec![prod.cons_rows, prod.cons_cols])
+                        } else if i == 1
+                            && let Some((ub_val, _, _)) = b_tr_node
+                        {
+                            let sh = graph.value_shape(ub_val);
+                            SlotShape::bound(ub_val, sh.dtype, sh.dims.clone())
                         } else {
                             let sh = graph.value_shape(val);
                             SlotShape::bound(val, sh.dtype, sh.dims.clone())
@@ -753,9 +788,19 @@ fn try_split_row_norm(
                 let mut attrs: Vec<(String, AttrVal)> = prod
                     .attrs
                     .iter()
-                    .filter(|(k, _)| k != "accurate" && k != "requested_splits")
+                    .filter(|(k, _)| {
+                        k != "accurate"
+                            && k != "requested_splits"
+                            && (b_tr_node.is_none() || k != "b_layout")
+                    })
                     .cloned()
                     .collect();
+                if b_tr_node.is_some() {
+                    attrs.push((
+                        "b_layout".to_owned(),
+                        AttrVal::Str(if eff_b_kn { "kn" } else { "nk" }.to_owned()),
+                    ));
+                }
                 attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
                 if !matches!(prod.kind, GemmKernelKind::GroupedGmm) && fused_req.requested_splits > 0 {
                     attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(fused_req.requested_splits))));
@@ -770,9 +815,14 @@ fn try_split_row_norm(
                     GemmKernelKind::GroupedTgmm => "rime.grouped_tgmm",
                     _ => return None,
                 };
+                let mut replaced_nodes = vec![consumer.node_id];
+                if let Some((_, tid, _)) = b_tr_node {
+                    replaced_nodes.push(tid);
+                    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+                }
                 let rep = Replacement {
                     anchor: consumer.node_id,
-                    replaced_nodes: vec![consumer.node_id],
+                    replaced_nodes,
                     composite_name: composite_name.to_owned(),
                     attrs,
                     operands,
@@ -790,10 +840,13 @@ fn try_split_row_norm(
                     .filter_map(|s| s.value)
                     .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
                     .sum();
+                let tr_saved_s = b_tr_node.map_or(0.0, |(_, _, bytes)| {
+                    crate::kernel_launch_seconds(target) + (bytes.saturating_mul(2) as f64) / bw
+                });
                 let prod_delta_s = match (fused_secs, bare_secs) {
-                    (Some(fused_s), Some(bare_s)) => fused_s - bare_s,
+                    (Some(fused_s), Some(bare_s)) => (fused_s - bare_s) - tr_saved_s,
                     _ if options.use_cost_gate => return None,
-                    _ => (side_bytes as f64) / bw,
+                    _ => (side_bytes as f64) / bw - tr_saved_s,
                 };
                 (rep, prod_delta_s)
             }
@@ -1110,44 +1163,15 @@ fn price_norm_swiglu_fusion(
     synth: &PrologueCapture,
     fusion: SwigluQuantFusion,
 ) -> Option<(Replacement, f64)> {
-    let epilogue = if fusion.swiglu_fused { GemmEpilogue::SwigluPacked } else { GemmEpilogue::Plain };
-    let fused_req = fusion.mm.plan_request(
-        fusion.output_dtype, epilogue, fusion.b_parts, fusion.tiled_scales, fusion.fused_accurate,
-    )?;
     let read_a = Read { stored: synth.root_stored, program: &synth.hook.program };
-    let fused_hooks = Hooks { epilogue: fusion.hook_program.as_ref(), a: Some(read_a), b: None };
-    let epilogue_scales = GemmEpilogueScales {
-        has_out_tensor_scale_buf: fusion.has_out_tensor_scale_buf,
-        ..GemmEpilogueScales::default()
-    };
-    let launch_opts = GemmLaunchOptions {
-        b_kn: fusion.fused_b_kn,
-        b_parts: fusion.b_parts,
-        epilogue_scales,
-        round_pre_act: fusion.round_pre_act,
-        first: false,
-        scatter: false,
-    };
-    let (fused_planned, fused_is_split) = plan_gemm_launch(target, fused_req, launch_opts, fused_hooks)?;
+    let fused_secs = fusion.plan_and_quote_fused(target, Some(read_a), fusion.fused_accurate)?;
     if !admit_single(&fusion.replacement) {
         return None;
     }
 
-    // Compare strictly against the same boundary-fused SwiGLU/quant launch without `prologue_a`,
-    // since `boundary_fusion` already achieves SwiGLU/quant fusion when `split_row_norm` declines.
-    let base_req = GemmPlanRequest { accurate: fusion.base_accurate, ..fused_req };
-    let base_hooks = Hooks { epilogue: fusion.hook_program.as_ref(), a: None, b: None };
-    let (base_planned, base_is_split) = plan_gemm_launch(target, base_req, launch_opts, base_hooks)?;
-    let fused_secs = gemm_product_seconds_for(
-        &fused_req, fused_planned.launch_plan.as_ref()?, &target,
-        fusion.fused_b_kn, fused_hooks, epilogue_scales.has_b_column_scales, fused_is_split,
-    )
-    .ok()?;
-    let base_secs = gemm_product_seconds_for(
-        &base_req, base_planned.launch_plan.as_ref()?, &target,
-        fusion.fused_b_kn, base_hooks, epilogue_scales.has_b_column_scales, base_is_split,
-    )
-    .ok()?;
+    // Compare against the best non-split baseline: under `use_cost_gate`, `boundary_fusion`
+    // declines slower fused SwiGLU/quant schedules, so the baseline is `min(boundary_fused, unfused)`.
+    let base_secs = fusion.cost_gated_baseline_seconds(graph, target, options)?;
     let delta_s = match (fused_secs, base_secs) {
         (Some(fused_s), Some(base_s)) => fused_s - base_s,
         _ if options.use_cost_gate => return None,
