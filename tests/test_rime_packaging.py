@@ -94,10 +94,15 @@ def _run_release(
 
 
 def _workspace_version() -> str:
+    pkg_dir = str(ROOT / "rust" / "packaging")
+    if pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
+    from release import normalize_wheel_version
+
     data = tomllib.loads((ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8"))
     version = data["workspace"]["package"]["version"]
     assert isinstance(version, str)
-    return version
+    return normalize_wheel_version(version)
 
 
 def _verify_complete_wheel_record(zf: zipfile.ZipFile, dist_info: str) -> None:
