@@ -1581,23 +1581,10 @@ pub(crate) fn view_bytes(elements: u64, bytes: u64) -> Option<u64> {
     elements.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
 }
 
-/// Source and destination of a part that only moves bytes. A bitcast changes neither the
-/// layout nor the element size. The indices below decide which side is contiguous.
-fn copy_indices<'a>(loops: &Loops, part: &'a Part) -> Option<(usize, &'a Index, &'a Index)> {
-    let [Store { output, at, of, when: None, by: None, .. }] = &part.stores[..] else { return None };
-    let from = match &part.nodes[*of] {
-        loops::Node::Bitcast(_, of) => &part.nodes[*of],
-        node => node,
-    };
-    let loops::Node::Load { input, at: from } = from else { return None };
-    let same_width = loops.inputs[*input].ty.bytes() == loops.outputs[*output].ty.bytes();
-    (same_width && part.fold.is_none()).then_some((*input, from, at))
-}
-
 /// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
 fn copied_from(loops: &Loops) -> Option<u64> {
     let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else { return None };
-    let (_, from, at) = copy_indices(loops, part)?;
+    let (_, from, at) = loops.copy_indices(part)?;
     let bytes = input.ty.bytes();
     let offset = view_offset(from, at, &part.dims, bytes)?;
     let fits = offset / bytes <= input.count.checked_sub(output.count)?;
@@ -1619,7 +1606,7 @@ pub(crate) fn assembled(loops: &Loops, output: usize, prior: Option<usize>) -> O
     let mut pieces = Vec::new();
     let mut end = 0;
     for part in loops.parts.iter().filter(writes) {
-        let (input, from, at) = copy_indices(loops, part)?;
+        let (input, from, at) = loops.copy_indices(part)?;
         let buffer = loops.inputs[input];
         let offset = view_offset(at, from, &part.dims, buffer.ty.bytes())?;
         let entire = Index::ravel(&counters(part.dims.len()), &part.dims);
@@ -1816,6 +1803,15 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// Whether `open` walks `of` bijectively in linear element order (identical shapes or
+    /// pure reshape), with no fold, broadcast expansion, or transposition.
+    fn is_linear_grid(open: &Open, at: &[Index], of: &Shape) -> bool {
+        let linear = Index::ravel(&counters(open.dims.len()), &open.dims).over(&open.dims);
+        open.fold.is_none()
+            && open.steps() == of.count() as u64
+            && Index::ravel(at, &of.dims).over(&open.dims) == linear
+    }
+
     /// Whether `node`'s result, of shape `of`, which none but the frame's results need in memory, is asked for at each of
     /// its elements once, where each is, by one loop that folds nothing: that loop can make it and store it too. Only
     /// what is more than a block's steps, which would be a launch of its own: loops of fewer are a phase of their
@@ -1828,7 +1824,7 @@ impl Pass<'_, '_> {
         let open = &parts[*part];
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
         let few = asks.len() + more + results.len() <= MOST_BUFFERS;
-        let whole = open.fold.is_none() && open.dims == of.dims && *at == counters(of.dims.len());
+        let whole = Self::is_linear_grid(open, at, of);
         let large = of.count() as u64 > BLOCK;
         large && few && whole && updates.is_none() && !self.read_elsewhere.contains(result) && stored(of.element).is_some()
     }
@@ -1860,6 +1856,30 @@ impl Pass<'_, '_> {
             let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
             let again = all <= FOLD && self.light(&node.operands);
             return few && (once_each || again);
+        }
+        // Short SFU activations (`Logistic`, `Exp2`, `Tanh` in f32/f16/bf16) and bf16 SFU ops
+        // (`Divide`, `Sqrt`, `Rsqrt`, `Exp`) fuse across sibling elementwise outputs (e.g. SwiGLU
+        // backward `d_gate`/`d_up`, where `Part::together` CSEs them to one evaluation) strictly
+        // on matching 1:1 non-folding linear grids — never into broadcasts or folds that would
+        // multiply evaluations per element.
+        let bounded_sfu = matches!(
+            (&node.op, of.element),
+            (
+                Op::Unary(Unary::Exp2 | Unary::Logistic | Unary::Tanh),
+                Element::F32 | Element::F16 | Element::Bf16,
+            ) | (
+                Op::Binary(Binary::Divide) | Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp),
+                Element::Bf16,
+            )
+        );
+        if bounded_sfu
+            && few
+            && once_each
+            && asked
+                .iter()
+                .all(|(group, part, at)| Self::is_linear_grid(&self.groups[*group].parts[*part], at, of))
+        {
+            return true;
         }
         // A number of its own, made of numbers of their own or of memory, each step makes again in the few instructions
         // that make it, which is less than a launch of its own and a load of it in each.
