@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    RowPriceSpec, cheapest_row_spec, gemm_product_seconds_for, row_plan_seconds,
+    RowPriceSpec, gated_read_price_opts, gemm_product_seconds_for, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{
@@ -773,15 +773,25 @@ fn try_split_row_norm(
                         u32::try_from(*cols).ok()?
                     },
                 };
-                plan_gated_read_with_facts(
-                    spec,
-                    GatedReadHooks {
-                        streams_prologue: Some(&hook.program),
-                        cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-                    },
-                    target,
+                let gr_rows = u32::try_from(*rows).ok()?;
+                let gr_cols = u32::try_from(*cols).ok()?;
+                let cot_ref = cotangent.as_ref().map(|(p, o)| (p, o.as_slice()));
+                let fused_hooks = GatedReadHooks {
+                    streams_prologue: Some(&hook.program),
+                    cotangent: cot_ref,
+                };
+                let (fused_chosen, fused_gr_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::GatedRead(spec, gated_read_price_opts(fused_hooks, *ways, gr_rows, gr_cols)),
+                    gr_rows,
+                    gr_cols,
+                    &target,
                 )
                 .ok()?;
+                let resolved_fused_spec = GatedReadSpec {
+                    threads_per_block: fused_chosen.requested_threads(),
+                    ..spec
+                };
+                plan_gated_read_with_facts(resolved_fused_spec, fused_hooks, target).ok()?;
                 let side_bytes: u64 = hook
                     .sides
                     .iter()
@@ -837,17 +847,12 @@ fn try_split_row_norm(
                     accurate: options.accurate || *accurate,
                     ..spec
                 };
-                let gr_rows = u32::try_from(*rows).ok()?;
-                let gr_cols = u32::try_from(*cols).ok()?;
-                let fused_gr_s = row_plan_seconds(
-                    RowPriceSpec::GatedRead(spec, true),
-                    gr_rows,
-                    gr_cols,
-                    &target,
-                )
-                .ok()?;
-                let bare_gr_s = row_plan_seconds(
-                    RowPriceSpec::GatedRead(bare_spec, false),
+                let bare_hooks = GatedReadHooks {
+                    streams_prologue: None,
+                    cotangent: cot_ref,
+                };
+                let (_, bare_gr_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::GatedRead(bare_spec, gated_read_price_opts(bare_hooks, *ways, gr_rows, gr_cols)),
                     gr_rows,
                     gr_cols,
                     &target,
@@ -1375,16 +1380,14 @@ fn build_norm_prologue_hook(
 }
 
 /// Quotes the unclamped CM02 time delta of replacing `rime.row_norm_fwd(Plain)` with
-/// `StatsOnly` + `emit_msq = true` (subtracting the extra `[rows]` FP32 `msq` write) and
-/// returns the `threads_per_block` to emit on the `StatsOnly` producer so its CTA-per-row
-/// reduction tree stays bit-identical to `Plain`.
+/// `StatsOnly` + `emit_msq = true` and returns the `threads_per_block` to emit on the
+/// `StatsOnly` producer so its CTA-per-row reduction tree stays bit-identical to `Plain`.
 fn estimate_row_norm_split_saved_seconds(
     graph: &Graph,
     norm: &SplittableRowNorm,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
 ) -> Option<(f64, u32)> {
-    let bw = crate::dram_bytes_per_sec(target);
     let rows = u32::try_from(norm.norm_rows).ok()?;
     let cols = u32::try_from(norm.norm_cols).ok()?;
     let io_dtype = graph.value_shape(norm.x_val).dtype.to_row_io_dtype()?;
@@ -1434,6 +1437,7 @@ fn estimate_row_norm_split_saved_seconds(
     };
     let stats_opts = RowNormPriceOpts {
         branch_dtype: br_dt,
+        emit_msq: true,
         ..Default::default()
     };
     // On warp-per-row (`row_bytes <= 512`), every warp independently reduces one 32-lane row, so
@@ -1446,11 +1450,7 @@ fn estimate_row_norm_split_saved_seconds(
         fixed_ctas: None,
         opts: plain_opts,
     };
-    let plain_chosen = if norm.threads_per_block > 0 {
-        plain_price
-    } else {
-        cheapest_row_spec(plain_price, rows, cols, &target).ok()?
-    };
+    let (plain_chosen, plain_s) = resolve_row_plan_seconds(plain_price, rows, cols, &target).ok()?;
     let stats_threads_per_block = if norm.threads_per_block > 0 {
         norm.threads_per_block
     } else if row_norm_fwd_warp_per_row(plain_spec, plain_opts) {
@@ -1475,13 +1475,6 @@ fn estimate_row_norm_split_saved_seconds(
         fixed_ctas: None,
         opts: stats_opts,
     };
-    let stats_chosen = if stats_threads_per_block > 0 {
-        stats_price
-    } else {
-        cheapest_row_spec(stats_price, rows, cols, &target).ok()?
-    };
-    let plain_s = row_plan_seconds(plain_chosen, rows, cols, &target).ok()?;
-    let stats_s = row_plan_seconds(stats_chosen, rows, cols, &target).ok()?;
-    let extra_msq_write_s = (norm.norm_rows as f64 * 4.0) / bw;
-    Some((plain_s - stats_s - extra_msq_write_s, stats_threads_per_block))
+    let (_, stats_s) = resolve_row_plan_seconds(stats_price, rows, cols, &target).ok()?;
+    Some((plain_s - stats_s, stats_threads_per_block))
 }

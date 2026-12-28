@@ -1210,7 +1210,7 @@ mod tests {
         };
         let plan = plan_stage4_gemm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
-        let grid = [128u32.div_ceil(plan.tile_n), 128u32.div_ceil(plan.tile_m), 1];
+        let grid = [128u32.div_ceil(plan.tile_n) * plan.cluster_ctas, 128u32.div_ceil(plan.tile_m), 1];
         let k = emit_stage4_gemm_ptx(spec).unwrap();
         let tma_a = derive_tma_2d_descriptor(
             128, 256, true, box_m, plan.tile_k, MmaDType::NvFp4, TargetSm::Sm100a, plan.swizzle,

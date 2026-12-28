@@ -1462,8 +1462,14 @@ fn phase_after(before: Work, next: Work, fresh: &mut HashMap<Value, Value>) -> W
         let over = loops.in_place.iter().find(|(own, _)| *own == output).and_then(|(_, input)| bound[*input]);
         match over.and_then(|(phase, stored)| last.iter().position(|place| *place == (phase, stored))) {
             Some(slot) => {
-                if let Some(end) = fresh.remove(&writes[slot]) {
-                    fresh.insert(*value, end);
+                let replaced = writes[slot];
+                if let Some(end) = fresh.remove(&replaced) {
+                    fresh.insert(*value, if end == replaced { *value } else { end });
+                }
+                for end in fresh.values_mut() {
+                    if *end == replaced {
+                        *end = *value;
+                    }
                 }
                 writes[slot] = *value;
             }
