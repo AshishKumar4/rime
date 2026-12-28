@@ -1044,6 +1044,120 @@ def rime_cute.storage.SmemStorage.overlay
     | core.result.Result.Ok _ => ok (core.result.Result.Ok (), self1)
     | core.result.Result.Err error => ok (core.result.Result.Err error, self1)
 
+/-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::NONE]
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::NONE]
+    Visibility: public -/
+@[global_simps, irreducible, rust_const
+  "rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::NONE"]
+def rime_cute.swizzle.Swizzle.NONE : rime_cute.swizzle.Swizzle :=
+  { bits := 0#u8, base := 4#u8, shift := 3#u8 }
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B32]
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B32]
+    Visibility: public -/
+@[global_simps, irreducible, rust_const
+  "rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B32"]
+def rime_cute.swizzle.Swizzle.B32 : rime_cute.swizzle.Swizzle :=
+  { bits := 1#u8, base := 4#u8, shift := 3#u8 }
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B64]
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B64]
+    Visibility: public -/
+@[global_simps, irreducible, rust_const
+  "rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B64"]
+def rime_cute.swizzle.Swizzle.B64 : rime_cute.swizzle.Swizzle :=
+  { bits := 2#u8, base := 4#u8, shift := 3#u8 }
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B128]
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B128]
+    Visibility: public -/
+@[global_simps, irreducible, rust_const
+  "rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B128"]
+def rime_cute.swizzle.Swizzle.B128 : rime_cute.swizzle.Swizzle :=
+  { bits := 3#u8, base := 4#u8, shift := 3#u8 }
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply_u64]:
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply_u64]
+    Visibility: public -/
+@[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply_u64"]
+def rime_cute.swizzle.Swizzle.apply_u64
+  (self : rime_cute.swizzle.Swizzle) (offset : Std.U64) : Result Std.U64 := do
+  if self.bits = 0#u8
+  then ok offset
+  else
+    let i ← 1#u64 <<< self.bits
+    let mask ← i - 1#u64
+    let i1 ← self.base + self.shift
+    let i2 ← offset >>> i1
+    let hi ← lift (i2 &&& mask)
+    let i3 ← hi <<< self.base
+    ok (offset ^^^ i3)
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply]:
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply]
+    Visibility: public -/
+@[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply"]
+def rime_cute.swizzle.Swizzle.apply
+  (self : rime_cute.swizzle.Swizzle) (offset : Std.U32) : Result Std.U32 := do
+  let i ← lift (UScalar.cast .U64 offset)
+  let i1 ← rime_cute.swizzle.Swizzle.apply_u64 self i
+  ok (UScalar.cast .U32 i1)
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::bytes]:
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::bytes]
+    Visibility: public -/
+@[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::bytes"]
+def rime_cute.swizzle.SwizzleMode.bytes
+  (self : rime_cute.swizzle.SwizzleMode) : Result Std.U32 := do
+  match self with
+  | rime_cute.swizzle.SwizzleMode.None => ok 0#u32
+  | rime_cute.swizzle.SwizzleMode.B32 => ok 32#u32
+  | rime_cute.swizzle.SwizzleMode.B64 => ok 64#u32
+  | rime_cute.swizzle.SwizzleMode.B128 => ok 128#u32
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::span]:
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::span]
+    Visibility: public -/
+@[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::span"]
+def rime_cute.swizzle.SwizzleMode.span
+  (self : rime_cute.swizzle.SwizzleMode) : Result Std.U32 := do
+  rime_cute.swizzle.SwizzleMode.bytes self
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::swizzle]:
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::swizzle]
+    Visibility: public -/
+@[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::swizzle"]
+def rime_cute.swizzle.SwizzleMode.swizzle
+  (self : rime_cute.swizzle.SwizzleMode) :
+  Result rime_cute.swizzle.Swizzle
+  := do
+  match self with
+  | rime_cute.swizzle.SwizzleMode.None => ok rime_cute.swizzle.Swizzle.NONE
+  | rime_cute.swizzle.SwizzleMode.B32 => ok rime_cute.swizzle.Swizzle.B32
+  | rime_cute.swizzle.SwizzleMode.B64 => ok rime_cute.swizzle.Swizzle.B64
+  | rime_cute.swizzle.SwizzleMode.B128 => ok rime_cute.swizzle.Swizzle.B128
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::apply]:
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::apply]
+    Visibility: public -/
+@[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::apply"]
+def rime_cute.swizzle.SwizzleMode.apply
+  (self : rime_cute.swizzle.SwizzleMode) («at» : Std.U32) :
+  Result Std.U32
+  := do
+  let s ← rime_cute.swizzle.SwizzleMode.swizzle self
+  rime_cute.swizzle.Swizzle.apply s «at»
+
 /-- [rime_cute::swizzle::{impl core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle> for rime_cute::swizzle::TmaSwizzle}::eq]:
     Source: 'crates/rime-cute/src/swizzle.rs'
     Name pattern: [rime_cute::swizzle::{core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>}::eq]
@@ -38893,6 +39007,253 @@ def codegen.rows.plan.validate_chunked_prefix_scan_spec
             })
     | core.result.Result.Err _ => ok r
 
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::width]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.width
+  (self : codegen.semantics.Format) : Result Std.U32 := do
+  let i ← 1#u32 + self.exponent
+  i + self.fraction
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::most]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.most
+  (self : codegen.semantics.Format) : Result Std.U64 := do
+  let i ← 1#u64 <<< self.exponent
+  i - 1#u64
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::bias]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.bias
+  (self : codegen.semantics.Format) : Result Std.I32 := do
+  let i ← self.exponent - 1#u32
+  let i1 ← 1#i32 <<< i
+  i1 - 1#i32
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::least]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.least
+  (self : codegen.semantics.Format) : Result Std.I32 := do
+  let i ← codegen.semantics.Format.bias self
+  let i1 ← 1#i32 - i
+  let i2 ← lift (UScalar.hcast .I32 self.fraction)
+  i1 - i2
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::pack]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.pack
+  (self : codegen.semantics.Format) (negative : Bool) (exponent : Std.U64)
+  (fraction : Std.U64) :
+  Result Std.U64
+  := do
+  let sign ←
+    if negative
+    then
+      do
+      let i ← codegen.semantics.Format.width self
+      let i1 ← i - 1#u32
+      1#u64 <<< i1
+    else ok 0#u64
+  let i ← 1#u64 <<< self.fraction
+  let i1 ← exponent * i
+  let i2 ← sign + i1
+  i2 + fraction
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::zero]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.zero
+  (self : codegen.semantics.Format) (negative : Bool) : Result Std.U64 := do
+  codegen.semantics.Format.pack self negative 0#u64 0#u64
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::infinity]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.infinity
+  (self : codegen.semantics.Format) (negative : Bool) : Result Std.U64 := do
+  let i ← codegen.semantics.Format.most self
+  codegen.semantics.Format.pack self negative i 0#u64
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::nan]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.nan
+  (self : codegen.semantics.Format) : Result Std.U64 := do
+  let i ← codegen.semantics.Format.most self
+  let i1 ← 1#u64 <<< self.fraction
+  let i2 ← i1 - 1#u64
+  codegen.semantics.Format.pack self false i i2
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::last]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.last
+  (self : codegen.semantics.Format) : Result (Std.U64 × Std.U64) := do
+  let i ← 1#u64 <<< self.fraction
+  let all ← i - 1#u64
+  match self.top with
+  | codegen.semantics.Top.Ieee =>
+    let i1 ← codegen.semantics.Format.most self
+    let i2 ← i1 - 1#u64
+    ok (i2, all)
+  | codegen.semantics.Top.OneNan =>
+    let i1 ← codegen.semantics.Format.most self
+    let i2 ← all - 1#u64
+    ok (i1, i2)
+  | codegen.semantics.Top.Numbers =>
+    let i1 ← codegen.semantics.Format.most self
+    ok (i1, all)
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::largest]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.largest
+  (self : codegen.semantics.Format) (negative : Bool) : Result Std.U64 := do
+  let (exponent, fraction) ← codegen.semantics.Format.last self
+  codegen.semantics.Format.pack self negative exponent fraction
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::is_negative]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.is_negative
+  (self : codegen.semantics.Format) (bits : Std.U64) : Result Bool := do
+  let i ← codegen.semantics.Format.width self
+  let i1 ← i - 1#u32
+  let i2 ← 1#u64 <<< i1
+  let i3 ← bits / i2
+  let i4 ← i3 % 2#u64
+  ok (i4 = 1#u64)
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::magnitude]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.magnitude
+  (self : codegen.semantics.Format) (bits : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.Format.width self
+  let i1 ← i - 1#u32
+  let i2 ← 1#u64 <<< i1
+  bits % i2
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::decode]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.decode
+  (self : codegen.semantics.Format) (bits : Std.U64) :
+  Result codegen.semantics.Value
+  := do
+  let negative ← codegen.semantics.Format.is_negative self bits
+  let i ← codegen.semantics.Format.magnitude self bits
+  let i1 ← 1#u64 <<< self.fraction
+  let exponent ← i / i1
+  let fraction ← bits % i1
+  let i2 ← codegen.semantics.Format.most self
+  let (t, kind) ←
+    match self.top with
+    | codegen.semantics.Top.Ieee =>
+      do
+      let k ←
+        if exponent = i2
+        then
+          if fraction = 0#u64
+          then ok codegen.semantics.Kind.Infinity
+          else
+            if exponent = i2
+            then ok codegen.semantics.Kind.Nan
+            else ok codegen.semantics.Kind.Number
+        else
+          if exponent = i2
+          then ok codegen.semantics.Kind.Nan
+          else ok codegen.semantics.Kind.Number
+      ok (codegen.semantics.Top.Ieee, k)
+    | codegen.semantics.Top.OneNan =>
+      do
+      let k ←
+        if exponent = i2
+        then
+          do
+          let i3 ← i1 - 1#u64
+          if fraction = i3
+          then ok codegen.semantics.Kind.Nan
+          else ok codegen.semantics.Kind.Number
+        else ok codegen.semantics.Kind.Number
+      ok (codegen.semantics.Top.OneNan, k)
+    | codegen.semantics.Top.Numbers =>
+      ok (codegen.semantics.Top.Numbers, codegen.semantics.Kind.Number)
+  if exponent = 0#u64
+  then
+    let i3 ← codegen.semantics.Format.least { self with top := t }
+    ok { kind, negative, digits := fraction, exponent := i3 }
+  else
+    let i3 ← i1 + fraction
+    let i4 ← codegen.semantics.Format.least { self with top := t }
+    let i5 ← lift (UScalar.hcast .I32 exponent)
+    let i6 ← i4 + i5
+    let i7 ← i6 - 1#i32
+    ok { kind, negative, digits := i3, exponent := i7 }
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::is_nan]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.is_nan
+  (self : codegen.semantics.Format) (bits : Std.U64) : Result Bool := do
+  let v ← codegen.semantics.Format.decode self bits
+  match v.kind with
+  | codegen.semantics.Kind.Number => ok false
+  | codegen.semantics.Kind.Infinity => ok false
+  | codegen.semantics.Kind.Nan => ok true
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::nan_of]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.nan_of
+  (self : codegen.semantics.Format) (bits : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.Format.width self
+  if i = 64#u32
+  then let i1 ← 1#u64 <<< 51#i32
+       ok (bits ||| i1)
+  else codegen.semantics.Format.nan self
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::invalid]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.invalid
+  (self : codegen.semantics.Format) : Result Std.U64 := do
+  let i ← codegen.semantics.Format.width self
+  if i = 64#u32
+  then ok 18444492273895866368#u64
+  else codegen.semantics.Format.nan self
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::beyond]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.Format.beyond
+  (self : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (saturates : Bool) (negative : Bool) :
+  Result Std.U64
+  := do
+  let away ←
+    match rounding with
+    | codegen.semantics.Rounding.Nearest => ok true
+    | codegen.semantics.Rounding.Zero => ok false
+    | codegen.semantics.Rounding.Down => ok negative
+    | codegen.semantics.Rounding.Up => ok (¬ negative)
+  match self.top with
+  | codegen.semantics.Top.Ieee =>
+    if away
+    then
+      if saturates
+      then codegen.semantics.Format.largest self negative
+      else codegen.semantics.Format.infinity self negative
+    else codegen.semantics.Format.largest self negative
+  | codegen.semantics.Top.OneNan =>
+    if away
+    then
+      if saturates
+      then codegen.semantics.Format.largest self negative
+      else
+        let i ← codegen.semantics.Format.most self
+        let i1 ← 1#u64 <<< self.fraction
+        let i2 ← i1 - 1#u64
+        codegen.semantics.Format.pack self negative i i2
+    else codegen.semantics.Format.largest self negative
+  | codegen.semantics.Top.Numbers =>
+    codegen.semantics.Format.largest self negative
+
 /-- [rime_ptx::codegen::semantics::length]: loop body 0:
     Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
 @[rust_loop_body]
@@ -38934,6 +39295,701 @@ def codegen.semantics.length (val : Std.U128) : Result Std.U32 := do
   let i ← lift (UScalar.cast .U32 left)
   found + i
 
+/-- [rime_ptx::codegen::semantics::kept]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.kept
+  (rounding : codegen.semantics.Rounding) (negative : Bool) (digits : Std.U128)
+  (cut : Std.U32) (more : Bool) :
+  Result Std.U64
+  := do
+  let (whole, rest, half) ←
+    if cut > 127#u32
+    then ok (0#u64, digits, core.num.U128.MAX)
+    else
+      do
+      let i ← 1#u128 <<< cut
+      let i1 ← digits / i
+      let i2 ← lift (UScalar.cast .U64 i1)
+      let i3 ← digits % i
+      let i4 ← cut - 1#u32
+      let i5 ← 1#u128 <<< i4
+      ok (i2, i3, i5)
+  let up ← if rest != 0#u128
+             then ok true
+             else ok more
+  let up1 ←
+    match rounding with
+    | codegen.semantics.Rounding.Nearest =>
+      if rest > half
+      then ok true
+      else
+        if rest = half
+        then
+          if more
+          then ok true
+          else do
+               let i ← whole % 2#u64
+               ok (i = 1#u64)
+        else ok false
+    | codegen.semantics.Rounding.Zero => ok false
+    | codegen.semantics.Rounding.Down => if negative
+                                         then ok up
+                                         else ok false
+    | codegen.semantics.Rounding.Up => if negative
+                                       then ok false
+                                       else ok up
+  let i ← lift (UScalar.cast_fromBool .U64 up1)
+  whole + i
+
+/-- [rime_ptx::codegen::semantics::{rime_ptx::codegen::semantics::Format}::round]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.Format.round
+  (self : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (saturates : Bool) (exact : codegen.semantics.Exact) :
+  Result Std.U64
+  := do
+  if exact.digits = 0#u128
+  then codegen.semantics.Format.zero self exact.negative
+  else
+    let i ← codegen.semantics.length exact.digits
+    let i1 ← lift (UScalar.hcast .I32 i)
+    let first ← i1 - 1#i32
+    let i2 ← exact.exponent + first
+    let i3 ← lift (UScalar.hcast .I32 self.fraction)
+    let wanted ← i2 - i3
+    let i4 ← codegen.semantics.Format.least self
+    let last ← if wanted < i4
+                 then ok i4
+                 else ok wanted
+    let kept ←
+      if last <= exact.exponent
+      then
+        do
+        let i5 ← exact.exponent - last
+        let i6 ← exact.digits <<< i5
+        ok (UScalar.cast .U64 i6)
+      else
+        do
+        let i5 ← last - exact.exponent
+        let i6 ← lift (IScalar.hcast .U32 i5)
+        codegen.semantics.kept rounding exact.negative exact.digits i6
+          exact.more
+    let i5 ← 2#u64 <<< self.fraction
+    let (last1, kept1) ←
+      if kept = i5
+      then
+        do
+        let kept2 ← 1#u64 <<< self.fraction
+        let last2 ← last + 1#i32
+        ok (last2, kept2)
+      else ok (last, kept)
+    let i6 ← 1#u64 <<< self.fraction
+    let own ←
+      if kept1 >= i6
+      then
+        do
+        let i7 ← last1 - i4
+        let i8 ← lift (IScalar.hcast .U64 i7)
+        i8 + 1#u64
+      else ok 0#u64
+    let fraction ← kept1 % i6
+    let (most, «end») ← codegen.semantics.Format.last self
+    if own > most
+    then codegen.semantics.Format.beyond self rounding saturates exact.negative
+    else
+      if own = most
+      then
+        if fraction > «end»
+        then
+          codegen.semantics.Format.beyond self rounding saturates
+            exact.negative
+        else codegen.semantics.Format.pack self exact.negative own fraction
+      else codegen.semantics.Format.pack self exact.negative own fraction
+
+/-- [rime_ptx::codegen::semantics::root]: loop body 0:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+@[rust_loop_body]
+def codegen.semantics.root_loop.body
+  (val : Std.U128) (root : Std.U128) (place : Std.U128) :
+  Result (ControlFlow (Std.U128 × Std.U128) Std.U128)
+  := do
+  if place > 0#u128
+  then
+    let i ← root + place
+    let i1 ← i * i
+    let root1 ← if i1 <= val
+                  then ok i
+                  else ok root
+    let place1 ← place / 2#u128
+    ok (cont (root1, place1))
+  else ok (done root)
+
+/-- [rime_ptx::codegen::semantics::root]: loop 0:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+@[rust_loop]
+def codegen.semantics.root_loop
+  (val : Std.U128) (root : Std.U128) (place : Std.U128) : Result Std.U128 := do
+  loop
+    (fun (root1, place1) => codegen.semantics.root_loop.body val root1 place1)
+    (root, place)
+
+/-- [rime_ptx::codegen::semantics::root]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.root (val : Std.U128) : Result Std.U128 := do
+  let place ← 1#u128 <<< 63#i32
+  codegen.semantics.root_loop val 0#u128 place
+
+/-- [rime_ptx::codegen::semantics::exact]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.exact
+  (value : codegen.semantics.Value) : Result codegen.semantics.Exact := do
+  let i ← lift (UScalar.cast .U128 value.digits)
+  ok
+    {
+      negative := value.negative,
+      digits := i,
+      exponent := value.exponent,
+      more := false
+    }
+
+/-- [rime_ptx::codegen::semantics::filled]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.filled
+  (a : codegen.semantics.Exact) : Result codegen.semantics.Exact := do
+  let i ← codegen.semantics.length a.digits
+  let «by» ← 126#u32 - i
+  let i1 ← a.digits <<< «by»
+  let i2 ← lift (UScalar.hcast .I32 «by»)
+  let i3 ← a.exponent - i2
+  ok { a with digits := i1, exponent := i3 }
+
+/-- [rime_ptx::codegen::semantics::sum]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.sum
+  (rounding : codegen.semantics.Rounding) (a : codegen.semantics.Exact)
+  (b : codegen.semantics.Exact) :
+  Result codegen.semantics.Exact
+  := do
+  if a.digits = 0#u128
+  then
+    if b.digits = 0#u128
+    then
+      if a.negative = b.negative
+      then ok a
+      else
+        match rounding with
+        | codegen.semantics.Rounding.Nearest => ok { a with negative := false }
+        | codegen.semantics.Rounding.Zero => ok { a with negative := false }
+        | codegen.semantics.Rounding.Down => ok { a with negative := true }
+        | codegen.semantics.Rounding.Up => ok { a with negative := false }
+    else
+      if a.digits = 0#u128
+      then ok b
+      else
+        if b.digits = 0#u128
+        then ok a
+        else
+          let a1 ← codegen.semantics.filled a
+          let b1 ← codegen.semantics.filled b
+          let is_first ←
+            if a1.exponent > b1.exponent
+            then ok true
+            else
+              if a1.exponent = b1.exponent
+              then ok (a1.digits >= b1.digits)
+              else ok false
+          let (negative, i, i1, b2, i2, i3) ←
+            if is_first
+            then
+              ok (a1.negative, a1.digits, a1.exponent, b1.negative, b1.digits,
+                b1.exponent)
+            else
+              ok (b1.negative, b1.digits, b1.exponent, a1.negative, a1.digits,
+                a1.exponent)
+          let i4 ← i1 - i3
+          let «by» ← lift (IScalar.hcast .U32 i4)
+          let (part, more) ←
+            if «by» > 125#u32
+            then ok (0#u128, true)
+            else
+              do
+              let i5 ← 1#u128 <<< «by»
+              let i6 ← i2 / i5
+              let i7 ← i2 % i5
+              ok (i6, i7 != 0#u128)
+          if negative = b2
+          then
+            let i5 ← i + part
+            ok { negative, digits := i5, exponent := i1, more }
+          else
+            let i5 ← i - part
+            let i6 ← lift (UScalar.cast_fromBool .U128 more)
+            let digits ← i5 - i6
+            if digits = 0#u128
+            then
+              match rounding with
+              | codegen.semantics.Rounding.Nearest =>
+                ok { negative := false, digits, exponent := i1, more }
+              | codegen.semantics.Rounding.Zero =>
+                ok { negative := false, digits, exponent := i1, more }
+              | codegen.semantics.Rounding.Down =>
+                ok { negative := true, digits, exponent := i1, more }
+              | codegen.semantics.Rounding.Up =>
+                ok { negative := false, digits, exponent := i1, more }
+            else ok { negative, digits, exponent := i1, more }
+  else
+    if a.digits = 0#u128
+    then ok b
+    else
+      if b.digits = 0#u128
+      then ok a
+      else
+        let a1 ← codegen.semantics.filled a
+        let b1 ← codegen.semantics.filled b
+        let is_first ←
+          if a1.exponent > b1.exponent
+          then ok true
+          else
+            if a1.exponent = b1.exponent
+            then ok (a1.digits >= b1.digits)
+            else ok false
+        let (negative, i, i1, b2, i2, i3) ←
+          if is_first
+          then
+            ok (a1.negative, a1.digits, a1.exponent, b1.negative, b1.digits,
+              b1.exponent)
+          else
+            ok (b1.negative, b1.digits, b1.exponent, a1.negative, a1.digits,
+              a1.exponent)
+        let i4 ← i1 - i3
+        let «by» ← lift (IScalar.hcast .U32 i4)
+        let (part, more) ←
+          if «by» > 125#u32
+          then ok (0#u128, true)
+          else
+            do
+            let i5 ← 1#u128 <<< «by»
+            let i6 ← i2 / i5
+            let i7 ← i2 % i5
+            ok (i6, i7 != 0#u128)
+        if negative = b2
+        then
+          let i5 ← i + part
+          ok { negative, digits := i5, exponent := i1, more }
+        else
+          let i5 ← i - part
+          let i6 ← lift (UScalar.cast_fromBool .U128 more)
+          let digits ← i5 - i6
+          if digits = 0#u128
+          then
+            match rounding with
+            | codegen.semantics.Rounding.Nearest =>
+              ok { negative := false, digits, exponent := i1, more }
+            | codegen.semantics.Rounding.Zero =>
+              ok { negative := false, digits, exponent := i1, more }
+            | codegen.semantics.Rounding.Down =>
+              ok { negative := true, digits, exponent := i1, more }
+            | codegen.semantics.Rounding.Up =>
+              ok { negative := false, digits, exponent := i1, more }
+          else ok { negative, digits, exponent := i1, more }
+
+/-- [rime_ptx::codegen::semantics::product]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.product
+  (a : codegen.semantics.Value) (b : codegen.semantics.Value) :
+  Result codegen.semantics.Exact
+  := do
+  let i ← lift (UScalar.cast .U128 a.digits)
+  let i1 ← lift (UScalar.cast .U128 b.digits)
+  let i2 ← i * i1
+  let i3 ← a.exponent + b.exponent
+  ok
+    {
+      negative := (a.negative != b.negative),
+      digits := i2,
+      exponent := i3,
+      more := false
+    }
+
+/-- [rime_ptx::codegen::semantics::turned]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.turned
+  (of : codegen.semantics.Format) (bits : Std.U64) : Result Std.U64 := do
+  let b ← codegen.semantics.Format.is_negative of bits
+  let i ← codegen.semantics.Format.magnitude of bits
+  codegen.semantics.Format.pack of (¬ b) 0#u64 i
+
+/-- [rime_ptx::codegen::semantics::add]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.add
+  (of : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (a : Std.U64) (b : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode of a
+  let y ← codegen.semantics.Format.decode of b
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      let e ← codegen.semantics.exact x
+      let e1 ← codegen.semantics.exact y
+      let e2 ← codegen.semantics.sum rounding e e1
+      codegen.semantics.Format.round of rounding false e2
+    | codegen.semantics.Kind.Infinity =>
+      codegen.semantics.Format.infinity of y.negative
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Infinity =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      codegen.semantics.Format.infinity of x.negative
+    | codegen.semantics.Kind.Infinity =>
+      if x.negative != y.negative
+      then codegen.semantics.Format.invalid of
+      else codegen.semantics.Format.infinity of x.negative
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of a
+
+/-- [rime_ptx::codegen::semantics::sub]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.sub
+  (of : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (a : Std.U64) (b : Std.U64) :
+  Result Std.U64
+  := do
+  let b1 ← codegen.semantics.Format.is_nan of b
+  let b2 ← if b1
+             then ok b
+             else codegen.semantics.turned of b
+  codegen.semantics.add of rounding a b2
+
+/-- [rime_ptx::codegen::semantics::mul]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.mul
+  (of : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (a : Std.U64) (b : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode of a
+  let y ← codegen.semantics.Format.decode of b
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      let e ← codegen.semantics.product x y
+      codegen.semantics.Format.round of rounding false e
+    | codegen.semantics.Kind.Infinity =>
+      if x.digits = 0#u64
+      then codegen.semantics.Format.invalid of
+      else codegen.semantics.Format.infinity of (x.negative != y.negative)
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Infinity =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      if y.digits = 0#u64
+      then codegen.semantics.Format.invalid of
+      else codegen.semantics.Format.infinity of (x.negative != y.negative)
+    | codegen.semantics.Kind.Infinity =>
+      codegen.semantics.Format.infinity of (x.negative != y.negative)
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of a
+
+/-- [rime_ptx::codegen::semantics::fma]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.fma
+  (of : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (a : Std.U64) (b : Std.U64) (c : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode of a
+  let y ← codegen.semantics.Format.decode of b
+  let z ← codegen.semantics.Format.decode of c
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      match z.kind with
+      | codegen.semantics.Kind.Number =>
+        let e ← codegen.semantics.product x y
+        let e1 ← codegen.semantics.exact z
+        let e2 ← codegen.semantics.sum rounding e e1
+        codegen.semantics.Format.round of rounding false e2
+      | codegen.semantics.Kind.Infinity =>
+        codegen.semantics.Format.infinity of z.negative
+      | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of c
+    | codegen.semantics.Kind.Infinity =>
+      match z.kind with
+      | codegen.semantics.Kind.Number =>
+        if x.digits = 0#u64
+        then codegen.semantics.Format.invalid of
+        else codegen.semantics.Format.infinity of (x.negative != y.negative)
+      | codegen.semantics.Kind.Infinity =>
+        if x.digits = 0#u64
+        then codegen.semantics.Format.invalid of
+        else
+          if (x.negative != y.negative) != z.negative
+          then codegen.semantics.Format.invalid of
+          else codegen.semantics.Format.infinity of (x.negative != y.negative)
+      | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of c
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Infinity =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      match z.kind with
+      | codegen.semantics.Kind.Number =>
+        if y.digits = 0#u64
+        then codegen.semantics.Format.invalid of
+        else codegen.semantics.Format.infinity of (x.negative != y.negative)
+      | codegen.semantics.Kind.Infinity =>
+        if y.digits = 0#u64
+        then codegen.semantics.Format.invalid of
+        else
+          if (x.negative != y.negative) != z.negative
+          then codegen.semantics.Format.invalid of
+          else codegen.semantics.Format.infinity of (x.negative != y.negative)
+      | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of c
+    | codegen.semantics.Kind.Infinity =>
+      match z.kind with
+      | codegen.semantics.Kind.Number =>
+        codegen.semantics.Format.infinity of (x.negative != y.negative)
+      | codegen.semantics.Kind.Infinity =>
+        if (x.negative != y.negative) != z.negative
+        then codegen.semantics.Format.invalid of
+        else
+          if (x.negative != y.negative) != z.negative
+          then codegen.semantics.Format.invalid of
+          else codegen.semantics.Format.infinity of (x.negative != y.negative)
+      | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of c
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of a
+
+/-- [rime_ptx::codegen::semantics::div]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.div
+  (of : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (a : Std.U64) (b : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode of a
+  let y ← codegen.semantics.Format.decode of b
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      if y.digits = 0#u64
+      then
+        if x.digits = 0#u64
+        then codegen.semantics.Format.invalid of
+        else
+          if y.digits = 0#u64
+          then codegen.semantics.Format.infinity of (x.negative != y.negative)
+          else
+            if x.digits = 0#u64
+            then codegen.semantics.Format.zero of (x.negative != y.negative)
+            else
+              let i ← of.fraction + 4#u32
+              let i1 ← lift (UScalar.cast .U128 y.digits)
+              let i2 ← codegen.semantics.length i1
+              let i3 ← i + i2
+              let i4 ← lift (UScalar.cast .U128 x.digits)
+              let i5 ← codegen.semantics.length i4
+              let «by» ← i3 - i5
+              let i6 ← lift (UScalar.cast .U128 x.digits)
+              let all ← i6 <<< «by»
+              let over ← lift (UScalar.cast .U128 y.digits)
+              let i7 ← x.exponent - y.exponent
+              let i8 ← lift (UScalar.hcast .I32 «by»)
+              let exponent ← i7 - i8
+              let i9 ← all / over
+              let i10 ← all % over
+              codegen.semantics.Format.round of rounding false
+                {
+                  negative := (x.negative != y.negative),
+                  digits := i9,
+                  exponent,
+                  more := (i10 != 0#u128)
+                }
+      else
+        if y.digits = 0#u64
+        then codegen.semantics.Format.infinity of (x.negative != y.negative)
+        else
+          if x.digits = 0#u64
+          then codegen.semantics.Format.zero of (x.negative != y.negative)
+          else
+            let i ← of.fraction + 4#u32
+            let i1 ← lift (UScalar.cast .U128 y.digits)
+            let i2 ← codegen.semantics.length i1
+            let i3 ← i + i2
+            let i4 ← lift (UScalar.cast .U128 x.digits)
+            let i5 ← codegen.semantics.length i4
+            let «by» ← i3 - i5
+            let i6 ← lift (UScalar.cast .U128 x.digits)
+            let all ← i6 <<< «by»
+            let over ← lift (UScalar.cast .U128 y.digits)
+            let i7 ← x.exponent - y.exponent
+            let i8 ← lift (UScalar.hcast .I32 «by»)
+            let exponent ← i7 - i8
+            let i9 ← all / over
+            let i10 ← all % over
+            codegen.semantics.Format.round of rounding false
+              {
+                negative := (x.negative != y.negative),
+                digits := i9,
+                exponent,
+                more := (i10 != 0#u128)
+              }
+    | codegen.semantics.Kind.Infinity =>
+      codegen.semantics.Format.zero of (x.negative != y.negative)
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Infinity =>
+    match y.kind with
+    | codegen.semantics.Kind.Number =>
+      codegen.semantics.Format.infinity of (x.negative != y.negative)
+    | codegen.semantics.Kind.Infinity => codegen.semantics.Format.invalid of
+    | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of b
+  | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of a
+
+/-- [rime_ptx::codegen::semantics::sqrt]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.sqrt
+  (of : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (a : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode of a
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    if x.digits = 0#u64
+    then codegen.semantics.Format.zero of x.negative
+    else
+      if x.negative
+      then codegen.semantics.Format.invalid of
+      else
+        let i ← of.fraction + 3#u32
+        let i1 ← 2#u32 * i
+        let i2 ← i1 + 1#u32
+        let i3 ← lift (UScalar.cast .U128 x.digits)
+        let i4 ← codegen.semantics.length i3
+        let least ← i2 - i4
+        let i5 ← lift (UScalar.hcast .I32 least)
+        let i6 ← x.exponent - i5
+        let i7 ← core.num.I32.rem_euclid i6 2#i32
+        let i8 ← lift (IScalar.hcast .U32 i7)
+        let «by» ← least + i8
+        let i9 ← lift (UScalar.cast .U128 x.digits)
+        let all ← i9 <<< «by»
+        let digits ← codegen.semantics.root all
+        let i10 ← lift (UScalar.hcast .I32 «by»)
+        let i11 ← x.exponent - i10
+        let exponent ← i11 / 2#i32
+        let i12 ← digits * digits
+        codegen.semantics.Format.round of rounding false
+          { negative := false, digits, exponent, more := (i12 != all) }
+  | codegen.semantics.Kind.Infinity =>
+    if x.negative
+    then codegen.semantics.Format.invalid of
+    else codegen.semantics.Format.infinity of false
+  | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of a
+
+/-- [rime_ptx::codegen::semantics::place]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.place
+  (of : codegen.semantics.Format) (bits : Std.U64) (apart : Bool) :
+  Result Std.I64
+  := do
+  let i ← codegen.semantics.Format.magnitude of bits
+  let size ← lift (UScalar.hcast .I64 i)
+  let b ← codegen.semantics.Format.is_negative of bits
+  if b
+  then
+    let i1 ← -. size
+    let i2 ← lift (IScalar.cast_fromBool .I64 apart)
+    i1 - i2
+  else ok size
+
+/-- [rime_ptx::codegen::semantics::min_max]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.min_max
+  (of : codegen.semantics.Format) (larger : Bool) (spreads : Bool)
+  (a : Std.U64) (b : Std.U64) :
+  Result Std.U64
+  := do
+  let no_a ← codegen.semantics.Format.is_nan of a
+  let no_b ← codegen.semantics.Format.is_nan of b
+  if spreads
+  then
+    if no_a
+    then codegen.semantics.Format.nan of
+    else
+      if no_b
+      then codegen.semantics.Format.nan of
+      else
+        if no_a
+        then
+          if no_b
+          then codegen.semantics.Format.nan_of of a
+          else
+            if no_a
+            then ok b
+            else
+              if no_b
+              then ok a
+              else
+                let i ← codegen.semantics.place of a true
+                let i1 ← codegen.semantics.place of b true
+                if (i < i1) != larger
+                then ok a
+                else ok b
+        else
+          if no_a
+          then ok b
+          else
+            if no_b
+            then ok a
+            else
+              let i ← codegen.semantics.place of a true
+              let i1 ← codegen.semantics.place of b true
+              if (i < i1) != larger
+              then ok a
+              else ok b
+  else
+    if no_a
+    then
+      if no_b
+      then codegen.semantics.Format.nan_of of a
+      else
+        if no_a
+        then ok b
+        else
+          if no_b
+          then ok a
+          else
+            let i ← codegen.semantics.place of a true
+            let i1 ← codegen.semantics.place of b true
+            if (i < i1) != larger
+            then ok a
+            else ok b
+    else
+      if no_a
+      then ok b
+      else
+        if no_b
+        then ok a
+        else
+          let i ← codegen.semantics.place of a true
+          let i1 ← codegen.semantics.place of b true
+          if (i < i1) != larger
+          then ok a
+          else ok b
+
 /-- [rime_ptx::codegen::semantics::holds]:
     Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
 def codegen.semantics.holds
@@ -38947,6 +40003,250 @@ def codegen.semantics.holds
   | codegen.semantics.Comparison.Le => ok (a <= b)
   | codegen.semantics.Comparison.Gt => ok (a > b)
   | codegen.semantics.Comparison.Ge => ok (a >= b)
+
+/-- [rime_ptx::codegen::semantics::compare]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.compare
+  (of : codegen.semantics.Format) («by» : codegen.semantics.Comparison)
+  (otherwise : Bool) (a : Std.U64) (b : Std.U64) :
+  Result Bool
+  := do
+  let b1 ← codegen.semantics.Format.is_nan of a
+  if b1
+  then ok otherwise
+  else
+    let b2 ← codegen.semantics.Format.is_nan of b
+    if b2
+    then ok otherwise
+    else
+      let i ← codegen.semantics.place of a false
+      let i1 ← lift (IScalar.cast .I128 i)
+      let i2 ← codegen.semantics.place of b false
+      let i3 ← lift (IScalar.cast .I128 i2)
+      codegen.semantics.holds «by» i1 i3
+
+/-- [rime_ptx::codegen::semantics::abs]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.abs
+  (of : codegen.semantics.Format) (a : Std.U64) : Result Std.U64 := do
+  let b ← codegen.semantics.Format.is_nan of a
+  if b
+  then
+    let i ← codegen.semantics.Format.width of
+    if i = 64#u32
+    then ok a
+    else codegen.semantics.Format.nan of
+  else codegen.semantics.Format.magnitude of a
+
+/-- [rime_ptx::codegen::semantics::neg]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.neg
+  (of : codegen.semantics.Format) (a : Std.U64) : Result Std.U64 := do
+  let b ← codegen.semantics.Format.is_nan of a
+  if b
+  then
+    let i ← codegen.semantics.Format.width of
+    if i != 64#u32
+    then codegen.semantics.Format.nan of
+    else codegen.semantics.turned of a
+  else codegen.semantics.turned of a
+
+/-- [rime_ptx::codegen::semantics::convert]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.convert
+  («from» : codegen.semantics.Format) («to» : codegen.semantics.Format)
+  (rounding : codegen.semantics.Rounding) (saturates : Bool) (a : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode «from» a
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    let e ← codegen.semantics.exact x
+    codegen.semantics.Format.round «to» rounding saturates e
+  | codegen.semantics.Kind.Infinity =>
+    codegen.semantics.Format.beyond «to» codegen.semantics.Rounding.Nearest
+      saturates x.negative
+  | codegen.semantics.Kind.Nan =>
+    let i ← codegen.semantics.Format.width «from»
+    if i = 32#u32
+    then
+      let i1 ← codegen.semantics.Format.width «to»
+      if i1 = 64#u32
+      then
+        let i2 ← codegen.semantics.Format.most «to»
+        let i3 ← 1#u64 <<< 23#i32
+        let i4 ← a % i3
+        let i5 ← 1#u64 <<< 29#i32
+        let i6 ← i4 * i5
+        let i7 ← 1#u64 <<< 51#i32
+        let i8 ← lift (i6 ||| i7)
+        codegen.semantics.Format.pack «to» x.negative i2 i8
+      else
+        if i = 64#u32
+        then
+          if i1 = 32#u32
+          then
+            let i2 ← codegen.semantics.Format.most «to»
+            let i3 ← 1#u64 <<< 52#i32
+            let i4 ← a % i3
+            let i5 ← 1#u64 <<< 29#i32
+            let i6 ← i4 / i5
+            let i7 ← 1#u64 <<< 22#i32
+            let i8 ← lift (i6 ||| i7)
+            codegen.semantics.Format.pack «to» x.negative i2 i8
+          else codegen.semantics.Format.nan «to»
+        else codegen.semantics.Format.nan «to»
+    else
+      if i = 64#u32
+      then
+        let i1 ← codegen.semantics.Format.width «to»
+        if i1 = 32#u32
+        then
+          let i2 ← codegen.semantics.Format.most «to»
+          let i3 ← 1#u64 <<< 52#i32
+          let i4 ← a % i3
+          let i5 ← 1#u64 <<< 29#i32
+          let i6 ← i4 / i5
+          let i7 ← 1#u64 <<< 22#i32
+          let i8 ← lift (i6 ||| i7)
+          codegen.semantics.Format.pack «to» x.negative i2 i8
+        else codegen.semantics.Format.nan «to»
+      else codegen.semantics.Format.nan «to»
+
+/-- [rime_ptx::codegen::semantics::flushed]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.flushed
+  (of : codegen.semantics.Format) (a : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.Format.magnitude of a
+  let i1 ← 1#u64 <<< of.fraction
+  if i < i1
+  then
+    let b ← codegen.semantics.Format.is_negative of a
+    codegen.semantics.Format.zero of b
+  else ok a
+
+/-- [rime_ptx::codegen::semantics::whole]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.whole
+  (of : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (a : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode of a
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    if x.exponent < 0#i32
+    then
+      let i ← lift (UScalar.cast .U128 x.digits)
+      let i1 ← -. x.exponent
+      let i2 ← lift (IScalar.hcast .U32 i1)
+      let i3 ← codegen.semantics.kept rounding x.negative i i2 false
+      let digits ← lift (UScalar.cast .U128 i3)
+      codegen.semantics.Format.round of codegen.semantics.Rounding.Zero false
+        { negative := x.negative, digits, exponent := 0#i32, more := false }
+    else ok a
+  | codegen.semantics.Kind.Infinity => ok a
+  | codegen.semantics.Kind.Nan => codegen.semantics.Format.nan_of of a
+
+/-- [rime_ptx::codegen::semantics::float_to_int]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.float_to_int
+  («from» : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (signed : Bool) (width : Std.U32) (a : Std.U64) :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.Format.decode «from» a
+  let «end» ←
+    if signed
+    then do
+         let i ← width - 1#u32
+         let i1 ← 1#u128 <<< i
+         i1 - 1#u128
+    else do
+         let i ← 1#u128 <<< width
+         i - 1#u128
+  let end1 ←
+    if signed
+    then do
+         let i ← width - 1#u32
+         1#u128 <<< i
+    else ok 0#u128
+  let size ← if x.negative
+               then ok end1
+               else ok «end»
+  match x.kind with
+  | codegen.semantics.Kind.Number =>
+    let size1 ←
+      if x.exponent > 64#i32
+      then
+        if x.digits != 0#u64
+        then ok size
+        else
+          if x.exponent >= 0#i32
+          then do
+               let i ← lift (UScalar.cast .U128 x.digits)
+               i <<< x.exponent
+          else
+            do
+            let i ← lift (UScalar.cast .U128 x.digits)
+            let i1 ← -. x.exponent
+            let i2 ← lift (IScalar.hcast .U32 i1)
+            let i3 ← codegen.semantics.kept rounding x.negative i i2 false
+            ok (UScalar.cast .U128 i3)
+      else
+        if x.exponent >= 0#i32
+        then do
+             let i ← lift (UScalar.cast .U128 x.digits)
+             i <<< x.exponent
+        else
+          do
+          let i ← lift (UScalar.cast .U128 x.digits)
+          let i1 ← -. x.exponent
+          let i2 ← lift (IScalar.hcast .U32 i1)
+          let i3 ← codegen.semantics.kept rounding x.negative i i2 false
+          ok (UScalar.cast .U128 i3)
+    let size2 ← if size1 > size
+                  then ok size
+                  else ok size1
+    let val ←
+      if x.negative
+      then do
+           let i ← 1#u128 <<< width
+           i - size2
+      else ok size2
+    let i ← 1#u128 <<< width
+    let i1 ← val % i
+    ok (UScalar.cast .U64 i1)
+  | codegen.semantics.Kind.Infinity =>
+    let size1 ← if size > size
+                  then ok size
+                  else ok size
+    let val ←
+      if x.negative
+      then do
+           let i ← 1#u128 <<< width
+           i - size1
+      else ok size1
+    let i ← 1#u128 <<< width
+    let i1 ← val % i
+    ok (UScalar.cast .U64 i1)
+  | codegen.semantics.Kind.Nan =>
+    let i ← codegen.semantics.Format.width «from»
+    if i = 64#u32
+    then let i1 ← width - 1#u32
+         1#u64 <<< i1
+    else
+      if width = 64#u32
+      then let i1 ← width - 1#u32
+           1#u64 <<< i1
+      else ok 0#u64
 
 /-- [rime_ptx::codegen::semantics::number]:
     Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
@@ -38963,6 +40263,20 @@ def codegen.semantics.number
     then val - i1
     else ok val
   else ok val
+
+/-- [rime_ptx::codegen::semantics::int_to_float]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.int_to_float
+  («to» : codegen.semantics.Format) (rounding : codegen.semantics.Rounding)
+  (signed : Bool) (width : Std.U32) (a : Std.U64) :
+  Result Std.U64
+  := do
+  let val ← codegen.semantics.number signed width a
+  let i ← core.num.I128.unsigned_abs val
+  codegen.semantics.Format.round «to» rounding false
+    { negative := (val < 0#i128), digits := i, exponent := 0#i32, more := false
+    }
 
 /-- [rime_ptx::codegen::semantics::wrapped]:
     Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
@@ -39258,6 +40572,572 @@ def codegen.semantics.popc
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
   let left ← codegen.semantics.low width a
   codegen.semantics.popc_loop left 0#u64
+
+/-- [rime_ptx::codegen::semantics::operand_address]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.operand_address
+  (of : codegen.semantics.Matrix) (bytes : Std.U32) (by_row : Bool)
+  (row : Std.U32) (k : Std.U32) :
+  Result Std.U32
+  := do
+  let span ← rime_cute.swizzle.SwizzleMode.span of.swizzle
+  let in_chunk ← 16#u32 / bytes
+  if of.abs_lbo
+  then
+    if by_row
+    then
+      if span > 0#u32
+      then
+        let start_in_panel ← of.start % span
+        let panel0 ← of.start - start_in_panel
+        let i ← k * bytes
+        let col_byte ← start_in_panel + i
+        let (base, in_panel) ←
+          if col_byte < span
+          then ok (panel0, col_byte)
+          else do
+               let i1 ← col_byte - span
+               ok (of.leading, i1)
+        let i1 ← row % 8#u32
+        let i2 ← i1 * span
+        let i3 ← row / 8#u32
+        let i4 ← i3 * of.stride
+        let i5 ← i2 + i4
+        let «at» ← i5 + in_panel
+        let i6 ← of.first_line % 8#u32
+        let i7 ← 8#u32 - i6
+        let i8 ← i7 % 8#u32
+        let before ← 128#u32 * i8
+        let i9 ← base + «at»
+        let i10 ← i9 + before
+        let i11 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i10
+        i11 - before
+      else
+        let «at» ←
+          if by_row
+          then
+            if span = 0#u32
+            then
+              do
+              let i ← row % 8#u32
+              let i1 ← i * 16#u32
+              let i2 ← row / 8#u32
+              let i3 ← i2 * of.stride
+              let i4 ← i1 + i3
+              let i5 ← k % in_chunk
+              let i6 ← i5 * bytes
+              let i7 ← i4 + i6
+              let i8 ← k / in_chunk
+              let i9 ← i8 * of.leading
+              i7 + i9
+            else
+              if by_row
+              then
+                do
+                let i ← row % 8#u32
+                let i1 ← i * span
+                let i2 ← row / 8#u32
+                let i3 ← i2 * of.stride
+                let i4 ← i1 + i3
+                let i5 ← k * bytes
+                i4 + i5
+              else
+                if span = 0#u32
+                then
+                  do
+                  let i ← row % in_chunk
+                  let i1 ← i * bytes
+                  let i2 ← row / in_chunk
+                  let i3 ← i2 * of.stride
+                  let i4 ← i1 + i3
+                  let i5 ← k % 8#u32
+                  let i6 ← i5 * 16#u32
+                  let i7 ← i4 + i6
+                  let i8 ← k / 8#u32
+                  let i9 ← i8 * of.leading
+                  i7 + i9
+                else
+                  do
+                  let in_line ← span / bytes
+                  let i ← row % in_line
+                  let i1 ← i * bytes
+                  let i2 ← row / in_line
+                  let i3 ← i2 * of.leading
+                  let i4 ← i1 + i3
+                  let i5 ← k % 8#u32
+                  let i6 ← i5 * span
+                  let i7 ← i4 + i6
+                  let i8 ← k / 8#u32
+                  let i9 ← i8 * of.stride
+                  i7 + i9
+          else
+            if by_row
+            then
+              do
+              let i ← row % 8#u32
+              let i1 ← i * span
+              let i2 ← row / 8#u32
+              let i3 ← i2 * of.stride
+              let i4 ← i1 + i3
+              let i5 ← k * bytes
+              i4 + i5
+            else
+              if span = 0#u32
+              then
+                do
+                let i ← row % in_chunk
+                let i1 ← i * bytes
+                let i2 ← row / in_chunk
+                let i3 ← i2 * of.stride
+                let i4 ← i1 + i3
+                let i5 ← k % 8#u32
+                let i6 ← i5 * 16#u32
+                let i7 ← i4 + i6
+                let i8 ← k / 8#u32
+                let i9 ← i8 * of.leading
+                i7 + i9
+              else
+                do
+                let in_line ← span / bytes
+                let i ← row % in_line
+                let i1 ← i * bytes
+                let i2 ← row / in_line
+                let i3 ← i2 * of.leading
+                let i4 ← i1 + i3
+                let i5 ← k % 8#u32
+                let i6 ← i5 * span
+                let i7 ← i4 + i6
+                let i8 ← k / 8#u32
+                let i9 ← i8 * of.stride
+                i7 + i9
+        let i ← of.first_line % 8#u32
+        let i1 ← 8#u32 - i
+        let i2 ← i1 % 8#u32
+        let before ← 128#u32 * i2
+        let i3 ← of.start + «at»
+        let i4 ← i3 + before
+        let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
+        i5 - before
+    else
+      let «at» ←
+        if by_row
+        then
+          if span = 0#u32
+          then
+            do
+            let i ← row % 8#u32
+            let i1 ← i * 16#u32
+            let i2 ← row / 8#u32
+            let i3 ← i2 * of.stride
+            let i4 ← i1 + i3
+            let i5 ← k % in_chunk
+            let i6 ← i5 * bytes
+            let i7 ← i4 + i6
+            let i8 ← k / in_chunk
+            let i9 ← i8 * of.leading
+            i7 + i9
+          else
+            if by_row
+            then
+              do
+              let i ← row % 8#u32
+              let i1 ← i * span
+              let i2 ← row / 8#u32
+              let i3 ← i2 * of.stride
+              let i4 ← i1 + i3
+              let i5 ← k * bytes
+              i4 + i5
+            else
+              if span = 0#u32
+              then
+                do
+                let i ← row % in_chunk
+                let i1 ← i * bytes
+                let i2 ← row / in_chunk
+                let i3 ← i2 * of.stride
+                let i4 ← i1 + i3
+                let i5 ← k % 8#u32
+                let i6 ← i5 * 16#u32
+                let i7 ← i4 + i6
+                let i8 ← k / 8#u32
+                let i9 ← i8 * of.leading
+                i7 + i9
+              else
+                do
+                let in_line ← span / bytes
+                let i ← row % in_line
+                let i1 ← i * bytes
+                let i2 ← row / in_line
+                let i3 ← i2 * of.leading
+                let i4 ← i1 + i3
+                let i5 ← k % 8#u32
+                let i6 ← i5 * span
+                let i7 ← i4 + i6
+                let i8 ← k / 8#u32
+                let i9 ← i8 * of.stride
+                i7 + i9
+        else
+          if by_row
+          then
+            do
+            let i ← row % 8#u32
+            let i1 ← i * span
+            let i2 ← row / 8#u32
+            let i3 ← i2 * of.stride
+            let i4 ← i1 + i3
+            let i5 ← k * bytes
+            i4 + i5
+          else
+            if span = 0#u32
+            then
+              do
+              let i ← row % in_chunk
+              let i1 ← i * bytes
+              let i2 ← row / in_chunk
+              let i3 ← i2 * of.stride
+              let i4 ← i1 + i3
+              let i5 ← k % 8#u32
+              let i6 ← i5 * 16#u32
+              let i7 ← i4 + i6
+              let i8 ← k / 8#u32
+              let i9 ← i8 * of.leading
+              i7 + i9
+            else
+              do
+              let in_line ← span / bytes
+              let i ← row % in_line
+              let i1 ← i * bytes
+              let i2 ← row / in_line
+              let i3 ← i2 * of.leading
+              let i4 ← i1 + i3
+              let i5 ← k % 8#u32
+              let i6 ← i5 * span
+              let i7 ← i4 + i6
+              let i8 ← k / 8#u32
+              let i9 ← i8 * of.stride
+              i7 + i9
+      let i ← of.first_line % 8#u32
+      let i1 ← 8#u32 - i
+      let i2 ← i1 % 8#u32
+      let before ← 128#u32 * i2
+      let i3 ← of.start + «at»
+      let i4 ← i3 + before
+      let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
+      i5 - before
+  else
+    let «at» ←
+      if by_row
+      then
+        if span = 0#u32
+        then
+          do
+          let i ← row % 8#u32
+          let i1 ← i * 16#u32
+          let i2 ← row / 8#u32
+          let i3 ← i2 * of.stride
+          let i4 ← i1 + i3
+          let i5 ← k % in_chunk
+          let i6 ← i5 * bytes
+          let i7 ← i4 + i6
+          let i8 ← k / in_chunk
+          let i9 ← i8 * of.leading
+          i7 + i9
+        else
+          if by_row
+          then
+            do
+            let i ← row % 8#u32
+            let i1 ← i * span
+            let i2 ← row / 8#u32
+            let i3 ← i2 * of.stride
+            let i4 ← i1 + i3
+            let i5 ← k * bytes
+            i4 + i5
+          else
+            if span = 0#u32
+            then
+              do
+              let i ← row % in_chunk
+              let i1 ← i * bytes
+              let i2 ← row / in_chunk
+              let i3 ← i2 * of.stride
+              let i4 ← i1 + i3
+              let i5 ← k % 8#u32
+              let i6 ← i5 * 16#u32
+              let i7 ← i4 + i6
+              let i8 ← k / 8#u32
+              let i9 ← i8 * of.leading
+              i7 + i9
+            else
+              do
+              let in_line ← span / bytes
+              let i ← row % in_line
+              let i1 ← i * bytes
+              let i2 ← row / in_line
+              let i3 ← i2 * of.leading
+              let i4 ← i1 + i3
+              let i5 ← k % 8#u32
+              let i6 ← i5 * span
+              let i7 ← i4 + i6
+              let i8 ← k / 8#u32
+              let i9 ← i8 * of.stride
+              i7 + i9
+      else
+        if by_row
+        then
+          do
+          let i ← row % 8#u32
+          let i1 ← i * span
+          let i2 ← row / 8#u32
+          let i3 ← i2 * of.stride
+          let i4 ← i1 + i3
+          let i5 ← k * bytes
+          i4 + i5
+        else
+          if span = 0#u32
+          then
+            do
+            let i ← row % in_chunk
+            let i1 ← i * bytes
+            let i2 ← row / in_chunk
+            let i3 ← i2 * of.stride
+            let i4 ← i1 + i3
+            let i5 ← k % 8#u32
+            let i6 ← i5 * 16#u32
+            let i7 ← i4 + i6
+            let i8 ← k / 8#u32
+            let i9 ← i8 * of.leading
+            i7 + i9
+          else
+            do
+            let in_line ← span / bytes
+            let i ← row % in_line
+            let i1 ← i * bytes
+            let i2 ← row / in_line
+            let i3 ← i2 * of.leading
+            let i4 ← i1 + i3
+            let i5 ← k % 8#u32
+            let i6 ← i5 * span
+            let i7 ← i4 + i6
+            let i8 ← k / 8#u32
+            let i9 ← i8 * of.stride
+            i7 + i9
+    let i ← of.first_line % 8#u32
+    let i1 ← 8#u32 - i
+    let i2 ← i1 % 8#u32
+    let before ← 128#u32 * i2
+    let i3 ← of.start + «at»
+    let i4 ← i3 + before
+    let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
+    i5 - before
+
+/-- [rime_ptx::codegen::semantics::accumulator_place]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.accumulator_place
+  (warp : Std.U32) (lane : Std.U32) (nth : Std.U32) :
+  Result (Std.U32 × Std.U32)
+  := do
+  let i ← 16#u32 * warp
+  let i1 ← lane / 4#u32
+  let i2 ← i + i1
+  let i3 ← nth / 2#u32
+  let i4 ← i3 % 2#u32
+  let i5 ← 8#u32 * i4
+  let i6 ← i2 + i5
+  let i7 ← lane % 4#u32
+  let i8 ← 2#u32 * i7
+  let i9 ← nth % 2#u32
+  let i10 ← i8 + i9
+  let i11 ← nth / 4#u32
+  let i12 ← 8#u32 * i11
+  let i13 ← i10 + i12
+  ok (i6, i13)
+
+/-- [rime_ptx::codegen::semantics::fragment_place]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.fragment_place
+  (warp : Std.U32) (lane : Std.U32) (nth : Std.U32) :
+  Result (Std.U32 × Std.U32)
+  := do
+  let i ← 16#u32 * warp
+  let i1 ← lane / 4#u32
+  let i2 ← i + i1
+  let i3 ← nth % 2#u32
+  let i4 ← 8#u32 * i3
+  let i5 ← i2 + i4
+  let i6 ← lane % 4#u32
+  let i7 ← nth / 2#u32
+  let i8 ← 4#u32 * i7
+  let i9 ← i6 + i8
+  ok (i5, i9)
+
+/-- [rime_ptx::codegen::semantics::product_lane]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.product_lane
+  (rows : Std.U32) (first : Std.U32) (row : Std.U32) : Result Std.U32 := do
+  if rows = 64#u32
+  then
+    let i ← row / 16#u32
+    let i1 ← 32#u32 * i
+    let i2 ← first + i1
+    let i3 ← row % 16#u32
+    i2 + i3
+  else first + row
+
+/-- [rime_ptx::codegen::semantics::tmem_column]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.tmem_column («at» : Std.U32) : Result Std.U32 := do
+  let i ← 1#u32 <<< 16#i32
+  «at» % i
+
+/-- [rime_ptx::codegen::semantics::tmem_lane]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.tmem_lane («at» : Std.U32) : Result Std.U32 := do
+  let i ← 1#u32 <<< 16#i32
+  «at» / i
+
+/-- [rime_ptx::codegen::semantics::row_scale]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.row_scale
+  (first : Std.U32) (row : Std.U32) : Result (Std.U32 × Std.U32) := do
+  let i ← codegen.semantics.tmem_lane first
+  let i1 ← i + row
+  let i2 ← codegen.semantics.tmem_column first
+  let i3 ← row / 32#u32
+  let i4 ← i2 + i3
+  ok (i1, i4)
+
+/-- [rime_ptx::codegen::semantics::column_scale]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.column_scale
+  (first : Std.U32) (row : Std.U32) (column : Std.U32) :
+  Result (Std.U32 × Std.U32)
+  := do
+  let i ← codegen.semantics.tmem_lane first
+  let i1 ← row / 32#u32
+  let i2 ← 32#u32 * i1
+  let i3 ← i + i2
+  let i4 ← column % 32#u32
+  let i5 ← i3 + i4
+  let i6 ← codegen.semantics.tmem_column first
+  let i7 ← column / 32#u32
+  let i8 ← i6 + i7
+  ok (i5, i8)
+
+/-- [rime_ptx::codegen::semantics::BARRIER_MOST]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.semantics.BARRIER_MOST : Result Std.U32 := do
+  let i ← 1#u32 <<< 20#i32
+  i - 1#u32
+
+/-- [rime_ptx::codegen::semantics::arrive]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.arrive
+  (of : codegen.semantics.Barrier) (arrivals : Std.U32) (bytes : Std.I64) :
+  Result (core.result.Result codegen.semantics.Barrier
+    codegen.semantics.Overrun)
+  := do
+  let next_bytes ← of.bytes + bytes
+  let i ← codegen.semantics.BARRIER_MOST
+  let i1 ← lift (UScalar.hcast .I64 i)
+  if next_bytes > i1
+  then ok (core.result.Result.Err codegen.semantics.Overrun.Bytes)
+  else
+    let i2 ← lift (UScalar.hcast .I64 i)
+    let i3 ← -. i2
+    if next_bytes < i3
+    then ok (core.result.Result.Err codegen.semantics.Overrun.Bytes)
+    else
+      if arrivals > of.left
+      then ok (core.result.Result.Err codegen.semantics.Overrun.Arrivals)
+      else
+        let left ← of.left - arrivals
+        if left = 0#u32
+        then
+          if next_bytes = 0#i64
+          then
+            if arrivals = 0#u32
+            then
+              if bytes > 0#i64
+              then
+                ok (core.result.Result.Ok
+                  { of with left, bytes := next_bytes })
+              else
+                let i4 ← of.phases + 1#u32
+                ok (core.result.Result.Ok
+                  { of with phases := i4, left := of.count, bytes := next_bytes
+                  })
+            else
+              let i4 ← of.phases + 1#u32
+              ok (core.result.Result.Ok
+                { of with phases := i4, left := of.count, bytes := next_bytes })
+          else ok (core.result.Result.Ok { of with left, bytes := next_bytes })
+        else ok (core.result.Result.Ok { of with left, bytes := next_bytes })
+
+/-- [rime_ptx::codegen::semantics::has_ended]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.has_ended
+  (phases : Std.U32) (parity : Std.U32) : Result Bool := do
+  let i ← phases % 2#u32
+  ok (i != parity)
+
+/-- [rime_ptx::codegen::semantics::shuffle_source]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.shuffle_source
+  (shuffle : codegen.semantics.Shuffle) (lane : Std.U32) («by» : Std.U32)
+  (limit : Std.U32) :
+  Result (Std.U32 × Bool)
+  := do
+  let by1 ← «by» % 32#u32
+  let «end» ← limit % 32#u32
+  let i ← limit / 256#u32
+  let segment ← i % 32#u32
+  let least ← lift (lane &&& segment)
+  let i1 ← 31#u32 - segment
+  let i2 ← lift («end» &&& i1)
+  let most ← lift (least ||| i2)
+  match shuffle with
+  | codegen.semantics.Shuffle.Up =>
+    if lane >= by1
+    then
+      let i3 ← lane - by1
+      if i3 >= most
+      then ok (i3, true)
+      else ok (lane, false)
+    else ok (lane, false)
+  | codegen.semantics.Shuffle.Down =>
+    let i3 ← lane + by1
+    if i3 <= most
+    then ok (i3, true)
+    else ok (lane, false)
+  | codegen.semantics.Shuffle.Butterfly =>
+    let i3 ← lift (lane ^^^ by1)
+    if i3 <= most
+    then let i4 ← lift (lane ^^^ by1)
+         ok (i4, true)
+    else ok (lane, false)
+  | codegen.semantics.Shuffle.Index =>
+    let i3 ← lift (by1 &&& i1)
+    let i4 ← lift (least ||| i3)
+    if i4 <= most
+    then
+      let i5 ← lift (by1 &&& i1)
+      let i6 ← lift (least ||| i5)
+      ok (i6, true)
+    else ok (lane, false)
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_DEVICE_ARG]
     Source: 'crates/rime-ptx/src/codegen/tma.rs' -/
