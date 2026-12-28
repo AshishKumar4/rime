@@ -446,6 +446,11 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     class DictNoneInt(int):
         __dict__ = None
 
+    class PropDictInt(int):
+        @property
+        def __dict__(self):
+            raise AssertionError("dynamic __dict__ property must not be invoked")
+
     class OpaqueDictNone:
         __dict__ = None
 
@@ -455,6 +460,11 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     class SubWrappedInt(WrappedInt):
         pass
 
+    @dataclasses.dataclass
+    class ClassWrappedRecord:
+        x: int
+        __wrapped__ = staticmethod(lambda v: v)
+
     f0, f1, f2, fab = Flags(0), Flags.A, Flags(4), Flags.A | Flags.B
     of0 = OtherFlags(0)
     pf0 = PlainFlag(0)
@@ -463,7 +473,7 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     for sample in (
         Color.RED, f0, f1, f2, fab, of0, pf0, CodeInt.ONE, CodeStr.HI, ModeStrMixin.FAST,
         CodeFloat.HALF, CodeComplex.UNIT,
-        MyStr("a"), MyInt(3), MyFloat(1.25), MyComplex(2.0 - 0.5j), DictNoneInt(3),
+        MyStr("a"), MyInt(3), MyFloat(1.25), MyComplex(2.0 - 0.5j), DictNoneInt(3), PropDictInt(3),
     ):
         s = rime.CanonSession()
         root = s.alloc_node(K.NATIVE, _saved_scalar_or_enum_payload(sample))
@@ -476,6 +486,9 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     # Distinct unnamed IntFlag values stay distinct in both `StatedWalk` (`I0` vs `I4`) and `plain_key`.
     assert len({w.digest(x, "v", ROOT)[0] for x in (f0, f1, f2, fab, 0, 4)}) == 6
     assert asked_enums == []
+    # Record dispatch keeps instance-only `names_another` even with class-level `__wrapped__`.
+    w_rec = rime.StatedWalk(named, records, {}, Refused, jax_values=False)
+    assert w_rec.digest(ClassWrappedRecord(1), "v", ROOT)[0] != w_rec.digest(ClassWrappedRecord(2), "v", ROOT)[0]
     # Opaque objects with non-dict `__dict__` and class/inherited `__wrapped__` scalars reach `ask`.
     asked_special: list[object] = []
 

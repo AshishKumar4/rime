@@ -1494,7 +1494,15 @@ impl<'py> Walk<'py> {
         } else {
             return Ok(None);
         };
-        if names_another(value)? {
+        let getattr_static = self.py.import("inspect")?.getattr("getattr_static")?;
+        let none = self.py.None();
+        if !getattr_static
+            .call1((value, "__wrapped__", &none))?
+            .is_none()
+            || !getattr_static
+                .call1((value, "__qualname__", &none))?
+                .is_none()
+        {
             return Ok(None);
         }
         let payload = match kind {
@@ -2594,34 +2602,14 @@ fn unpacked<'py>(pair: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Bound
     }
 }
 
-/// Whether `value` or any class in its MRO statically defines `__wrapped__` or `__qualname__`
-/// (`functools.update_wrapper` or class-level wrapper metadata), bypassing custom
-/// `__getattr__`/`__getattribute__` and tolerating non-dict `__dict__` attributes.
+/// Whether an instance was itself given the name or the function of another
+/// (`functools.update_wrapper`), which its record's fields do not state.
 fn names_another(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let obj_get = value
-        .py()
-        .import("builtins")?
-        .getattr("object")?
-        .getattr("__getattribute__")?;
-    match obj_get.call1((value, "__dict__")) {
-        Ok(held) => {
-            if let Ok(dict) = held.downcast::<PyDict>()
-                && (dict.contains("__wrapped__")? || dict.contains("__qualname__")?)
-            {
-                return Ok(true);
-            }
-        }
-        Err(err) if err.is_instance_of::<PyAttributeError>(value.py()) => {}
-        Err(err) => return Err(err),
+    match value.getattr("__dict__") {
+        Ok(held) => Ok(held.contains("__wrapped__")? || held.contains("__qualname__")?),
+        Err(err) if err.is_instance_of::<PyAttributeError>(value.py()) => Ok(false),
+        Err(err) => Err(err),
     }
-    for cls in value.get_type().getattr("__mro__")?.try_iter()? {
-        let cls = cls?;
-        let cls_dict = cls.getattr("__dict__")?;
-        if cls_dict.contains("__wrapped__")? || cls_dict.contains("__qualname__")? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub fn register_stated(m: &Bound<'_, PyModule>) -> PyResult<()> {
