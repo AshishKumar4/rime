@@ -331,21 +331,32 @@ mod tests {
     use super::*;
     use crate::codegen::machine::launch::{bf16_bytes, f32_bytes, read_bf16s, read_f32s, s32_bytes};
 
-    #[test]
-    fn a_key_tied_with_the_decayed_frame_takes_the_frame_gradient() {
-        let spec = ChannelWalkSpec {
-            target_sm: TargetSm::Sm103a,
+    fn wkv_spec(
+        target_sm: TargetSm,
+        io_dtype: ReductionIoDType,
+        batch: u32,
+        seq_len: u32,
+        channels: u32,
+        has_starts: bool,
+    ) -> ChannelWalkSpec {
+        ChannelWalkSpec {
+            target_sm,
             kind: WalkKind::Wkv4,
-            io_dtype: ReductionIoDType::F32,
+            io_dtype,
             gate_dtype: ReductionIoDType::F32,
             gate_group: 1,
-            batch: 1,
-            seq_len: 1,
-            channels: 1,
-            has_starts: false,
+            batch,
+            seq_len,
+            channels,
+            has_starts,
             uses_pdl: false,
             span_tokens: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_key_tied_with_the_decayed_frame_takes_the_frame_gradient() {
+        let spec = wkv_spec(TargetSm::Sm103a, ReductionIoDType::F32, 1, 1, 1, false);
         let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
         let mut operands: Vec<_> = [1.0, -0.5, -1.0, 0.25].map(|v| f32_bytes(&[v])).into();
         // The entering checkpoint: the state, its frame its key 2.0 at no age (`CARRY`).
@@ -361,19 +372,7 @@ mod tests {
         // own slow decay: the walk's last carry holds the origin key and exact integer age, whose aged frame
         // `fma(age, decay, origin)` matches float64 rounded once.
         let (len, channels) = (4096usize, 32usize);
-        let spec = ChannelWalkSpec {
-            target_sm: TargetSm::Sm80,
-            kind: WalkKind::Wkv4,
-            io_dtype: ReductionIoDType::F32,
-            gate_dtype: ReductionIoDType::F32,
-            gate_group: 1,
-            batch: 1,
-            seq_len: len as u32,
-            channels: channels as u32,
-            has_starts: false,
-            uses_pdl: false,
-            span_tokens: 0,
-        };
+        let spec = wkv_spec(TargetSm::Sm80, ReductionIoDType::F32, 1, len as u32, channels as u32, false);
         let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
         let turns = layout(&spec, facts).unwrap().turns as usize;
         assert!(turns > 1, "the walk ages its frames over several turns");
@@ -403,19 +402,7 @@ mod tests {
 
     #[test]
     fn origin_cotangent_bypasses_ddecay_and_u32_age_stays_exact_past_f32_mantissa() {
-        let spec = ChannelWalkSpec {
-            target_sm: TargetSm::Sm80,
-            kind: WalkKind::Wkv4,
-            io_dtype: ReductionIoDType::F32,
-            gate_dtype: ReductionIoDType::F32,
-            gate_group: 1,
-            batch: 1,
-            seq_len: 1,
-            channels: 1,
-            has_starts: false,
-            uses_pdl: false,
-            span_tokens: 0,
-        };
+        let spec = wkv_spec(TargetSm::Sm80, ReductionIoDType::F32, 1, 1, 1, false);
         let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
         // 1) Large entering age with unchanged origin: pure `dfinal[2] = 0.1f32` must route
         //    directly to `dstate[2]` with exact `0.0` decay gradient (zero FP32 cancellation).
@@ -472,23 +459,11 @@ mod tests {
         // A key that wins at a turn's second last token ages over the turn's boundary to within one rounding of
         // the next turn's first key: its forward's frame `fma(2, decay, 1.5)` keeps it, where a frame aged again
         // from the boundary's rounded one would tie that key and hand it the frame. Splitting the walk at that
-        // turn boundary passes `[num, den, origin, age]` forward and pulls back identically to the uninterrupted
-        // walk: the final origin cotangent reaches only the earlier winning key, and combined decay/key/value
-        // gradients across both halves match the single-call walk bit-for-bit.
+        // turn boundary passes `[num, den, origin, age_bits]` forward and pulls back consistently with the
+        // uninterrupted walk: outputs, final carry, `dv`, and `dstate` match bit-for-bit, pure final-origin
+        // cotangent reaches only the earlier winning key, and combined `dk`/`dw`/`du` match within FP32 rounding.
         let channels = 32usize;
-        let wide = ChannelWalkSpec {
-            target_sm: TargetSm::Sm80,
-            kind: WalkKind::Wkv4,
-            io_dtype: ReductionIoDType::F32,
-            gate_dtype: ReductionIoDType::F32,
-            gate_group: 1,
-            batch: 1,
-            seq_len: u32::MAX,
-            channels: channels as u32,
-            has_starts: false,
-            uses_pdl: false,
-            span_tokens: 0,
-        };
+        let wide = wkv_spec(TargetSm::Sm80, ReductionIoDType::F32, 1, u32::MAX, channels as u32, false);
         let facts = NvidiaTargetFacts::for_sm(wide.target_sm).unwrap();
         let turn = layout(&wide, facts).unwrap().turn as usize;
         let (len, spec) = (turn + 1, ChannelWalkSpec { seq_len: turn as u32 + 1, ..wide });
@@ -592,19 +567,7 @@ mod tests {
         // Differentiate an independent unscaled f64 scan including all four carry cells.
         let (rows, len, channels) = (2usize, 11usize, 3usize);
         let (n, rc) = (rows * len * channels, rows * channels);
-        let spec = ChannelWalkSpec {
-            target_sm: TargetSm::Sm90a,
-            kind: WalkKind::Wkv4,
-            io_dtype: ReductionIoDType::Bf16,
-            gate_dtype: ReductionIoDType::F32,
-            gate_group: 1,
-            batch: rows as u32,
-            seq_len: len as u32,
-            channels: channels as u32,
-            has_starts: true,
-            uses_pdl: false,
-            span_tokens: 0,
-        };
+        let spec = wkv_spec(TargetSm::Sm90a, ReductionIoDType::Bf16, rows as u32, len as u32, channels as u32, true);
         let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
         let layout = layout(&spec, facts).unwrap();
         let data = |size: usize, seed| -> Vec<f32> {
@@ -641,12 +604,12 @@ mod tests {
             let mut y = vec![0.0; n];
             let mut end = initial.clone();
             let mut end_ages = vec![0u32; rc];
-            for b in 0..rows {
+            for (b, &init_age) in init_ages.iter().enumerate() {
                 for c in 0..channels {
                     let cell = b * channels + c;
                     let entry = b * CARRY.len() * channels + c;
                     let mut origin = initial[entry + 2 * channels];
-                    let mut age = init_ages[b];
+                    let mut age = init_age;
                     let mut top = origin + f64::from(age) * w[cell];
                     let mut a = initial[entry] * top.exp();
                     let mut d = initial[entry + channels] * top.exp();

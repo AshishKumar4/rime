@@ -133,19 +133,9 @@ impl WalkPlan {
         }
         let slots = (given > 0 || held > 0).then_some(WalkSlots { given, held });
         let kind = match tag {
-            0 => {
-                if states != 1 {
-                    return Err(XlaError::Wire(format!("noncanonical diagonal walk state width {states}")));
-                }
-                WalkKind::Diagonal
-            }
+            0 => WalkKind::Diagonal,
             1 => WalkKind::Selective { states, biased, rows_dtype, slots },
-            2 => {
-                if states != 4 {
-                    return Err(XlaError::Wire(format!("noncanonical wkv4 walk state width {states} (expected 4)")));
-                }
-                WalkKind::Wkv4
-            }
+            2 => WalkKind::Wkv4,
             _ => return Err(XlaError::Wire(format!("unknown channel walk kind {tag}"))),
         };
         let spec = ChannelWalkSpec {
@@ -161,6 +151,12 @@ impl WalkPlan {
             uses_pdl,
             span_tokens,
         };
+        if states != spec.width() {
+            return Err(XlaError::Wire(format!(
+                "noncanonical walk state width {states} (expected {})",
+                spec.width()
+            )));
+        }
         Ok(Self { spec, backward, max_smem_bytes, sm_count })
     }
 }
