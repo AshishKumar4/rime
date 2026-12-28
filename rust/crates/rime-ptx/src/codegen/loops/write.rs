@@ -71,7 +71,10 @@ fn is_vector(at: &Index, axis: usize, per: u64, needs: &[Needs]) -> bool {
 
 /// How the steps of one part are shared out. A split fold's long pieces and
 /// remainder share a grid, whose total number of active vectors is checked below.
-fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
+/// When `vectorize_non_folding` is false (the whole `Loops` already fits in one
+/// scalar block `<= BLOCK`), non-folding parts stay scalar to preserve full warp
+/// parallelism and avoid sub-warp PTX unrolling.
+fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding: bool) -> Shares {
     let kept = part.dims.len();
     let loads = || {
         part.nodes.iter().filter_map(|node| match node {
@@ -115,8 +118,11 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
         let width = stream.map_or(width, |grid| grid.lanes);
         if stream.is_none()
             && (width == 1
-                || (part.fold.is_some()
-                    && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident))
+                || if part.fold.is_some() {
+                    outer.saturating_mul(Shares::vectors(extent, width)) < device.resident
+                } else {
+                    !vectorize_non_folding
+                })
         {
             return None;
         }
@@ -253,7 +259,25 @@ fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
 }
 
 fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
-    let mut all: Vec<_> = loops.parts.iter().map(|part| shares(part, loops, device)).collect();
+    // Prefer scalar when the entire `Loops` already fits within one block (`<= BLOCK` threads),
+    // retaining vector packing whenever scalar threads would exceed one block (including multipart
+    // phases that pack into one block and multi-block layout loops below `device.resident`).
+    let scalar_steps = loops.parts.iter().try_fold(0u64, |acc, part| {
+        let warp = part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty() && !fold.dims.is_empty());
+        let start = if warp { acc.checked_next_multiple_of(WARP)? } else { acc };
+        let threads = part
+            .dims
+            .iter()
+            .try_fold(1u64, |p, &d| p.checked_mul(d))?
+            .checked_mul(if warp { WARP } else { 1 })?;
+        start.checked_add(threads)
+    });
+    let vectorize_non_folding = scalar_steps.is_none_or(|steps| steps > super::BLOCK);
+    let mut all: Vec<_> = loops
+        .parts
+        .iter()
+        .map(|part| shares(part, loops, device, vectorize_non_folding))
+        .collect();
     // Split remainders share one grid with the longer pieces. Only
     // parts with the same issue window contribute to its coverage.
     let mut active = HashMap::new();
@@ -265,7 +289,7 @@ fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
     }
     for (part, chosen) in loops.parts.iter().zip(&mut all) {
         if let Some(grid) = chosen.streaming && active[&grid] < grid.threads {
-            *chosen = shares(part, loops, Parallelism { stream: None, ..device });
+            *chosen = shares(part, loops, Parallelism { stream: None, ..device }, vectorize_non_folding);
         }
     }
     all
