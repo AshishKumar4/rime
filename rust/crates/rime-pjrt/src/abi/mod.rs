@@ -25,7 +25,7 @@ use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, null, null_mut};
 use std::slice;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use types::*;
 
@@ -481,6 +481,14 @@ impl Shardings {
     }
 }
 
+/// Owned array of PJRT cost-analysis properties pointing at `ExecutableHandle::plan_report`.
+struct CostProperties([PJRT_NamedValue; 1]);
+
+// SAFETY: `CostProperties` holds immutable pointers to a `'static` key and to the immutable buffer
+// owned by `ExecutableHandle::plan_report` (which drops after `cost_properties`).
+unsafe impl Send for CostProperties {}
+unsafe impl Sync for CostProperties {}
+
 struct ExecutableHandle {
     executable: Arc<Executable>,
     code_bytes: usize,
@@ -495,6 +503,9 @@ struct ExecutableHandle {
     output_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
     input_shardings: Shardings,
     output_shardings: Shardings,
+    /// Declared before `plan_report` so it drops before the buffer it points into.
+    cost_properties: OnceLock<CostProperties>,
+    plan_report: OnceLock<String>,
 }
 
 impl Drop for ExecutableHandle {
@@ -826,8 +837,28 @@ impl ExecutableHandle {
             output_layouts: outputs.iter().map(layout).collect(),
             input_shardings: Shardings::new(&compiled.splits.0),
             output_shardings: Shardings::of_results(&compiled.splits.1),
+            cost_properties: OnceLock::new(),
+            plan_report: OnceLock::new(),
             executable,
         }
+    }
+
+    fn cost_analysis(&self) -> &[PJRT_NamedValue] {
+        let properties = self.cost_properties.get_or_init(|| {
+            let report = self.plan_report.get_or_init(|| {
+                crate::plan::encode_report(&crate::plan::of(self.executable.compiled()))
+            });
+            CostProperties([PJRT_NamedValue {
+                struct_size: size_of::<PJRT_NamedValue>(),
+                extension_start: null_mut(),
+                name: crate::plan::COST_ANALYSIS_KEY.as_ptr().cast(),
+                name_size: crate::plan::COST_ANALYSIS_KEY.len(),
+                type_: PJRT_NamedValue_kString,
+                value: PJRT_NamedValue_Value { string_value: report.as_ptr().cast() },
+                value_size: report.len(),
+            }])
+        });
+        &properties.0
     }
 }
 
@@ -1658,7 +1689,9 @@ functions! {
     }
 
     fn executable_cost(args: PJRT_Executable_GetCostAnalysis_Args) {
-        ((*args).num_properties, (*args).properties) = (0, null());
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        let properties = executable.cost_analysis();
+        ((*args).num_properties, (*args).properties) = (properties.len(), properties.as_ptr());
     }
 
     fn executable_output_types(args: PJRT_Executable_OutputElementTypes_Args) {

@@ -883,3 +883,109 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
         assert_eq!(outcome(STATS_API.0.Client_Destroy.unwrap()(&raw mut destroy)), Ok(()));
     }
 }
+
+#[test]
+fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_empty() {
+    let read_plan = |executable: *mut PJRT_Executable| -> crate::plan::Plan {
+        let first = get!(Executable_GetCostAnalysis(PJRT_Executable_GetCostAnalysis_Args { executable }));
+        let second = get!(Executable_GetCostAnalysis(PJRT_Executable_GetCostAnalysis_Args { executable }));
+        assert_eq!(first.num_properties, 1);
+        assert_eq!(second.num_properties, 1);
+        assert_eq!(first.properties, second.properties, "lazy OnceLock must return stable pointer");
+        let props = list(first.properties, first.num_properties);
+        let prop = &props[0];
+        assert_eq!(string(prop.name, prop.name_size), crate::plan::COST_ANALYSIS_KEY);
+        assert_eq!(prop.type_, PJRT_NamedValue_kString);
+        // SAFETY: `type_` was just checked to be `PJRT_NamedValue_kString`.
+        let payload = string(unsafe { prop.value.string_value }, prop.value_size);
+        crate::plan::decode_report(&payload).expect("valid encoded memory plan")
+    };
+
+    // 1. Live compiled executable.
+    let client = open();
+    let (live_exec, live_loaded) = add_one(client);
+    let live_plan = read_plan(live_exec);
+    assert_eq!(live_plan.format, crate::plan::FORMAT);
+    assert!(!live_plan.tensors.is_empty());
+
+    // 2. Serialize and compare against offline `plan::of_serialized` + `plan::plan` JSON rendering.
+    let ser = get!(Executable_Serialize(PJRT_Executable_Serialize_Args { executable: live_exec }));
+    let bytes = list(ser.serialized_bytes.cast::<u8>(), ser.serialized_bytes_size).to_vec();
+    // SAFETY: returned by `Executable_Serialize` and released once here.
+    unsafe { ser.serialized_executable_deleter.expect("deleter")(ser.serialized_executable) };
+    let from_bytes = crate::plan::of_serialized(&bytes).expect("plan from serialized bytes");
+    assert_eq!(live_plan, from_bytes);
+    assert_eq!(crate::plan::json(&live_plan), crate::plan::plan(&bytes).expect("json plan"));
+
+    // 3. Cache-hit deserialized executable (`Executable_DeserializeAndLoad`).
+    let cached_loaded = get!(Executable_DeserializeAndLoad(PJRT_Executable_DeserializeAndLoad_Args {
+        client,
+        serialized_executable: bytes.as_ptr().cast(),
+        serialized_executable_size: bytes.len(),
+    }))
+    .loaded_executable;
+    let cached_exec = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+        loaded_executable: cached_loaded,
+    }))
+    .executable;
+    let cached_plan = read_plan(cached_exec);
+    assert_eq!(cached_plan, live_plan);
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: cached_exec }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: cached_loaded }));
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: live_exec }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: live_loaded }));
+
+    // 4. Offline compile-only executable (`TopologyDescription_Create` + `PJRT_Compile`).
+    let topo_name = "offline_host:2";
+    let topo = get!(TopologyDescription_Create(PJRT_TopologyDescription_Create_Args {
+        topology_name: topo_name.as_ptr().cast(),
+        topology_name_size: topo_name.len(),
+    }))
+    .topology;
+    let code = include_str!("../../tests/fixtures/add_one.generic.mlir");
+    let program = PJRT_Program {
+        struct_size: size_of::<PJRT_Program>(),
+        extension_start: null_mut(),
+        code: code.as_ptr().cast_mut().cast(),
+        code_size: code.len(),
+        format: c"mlir".as_ptr(),
+        format_size: 4,
+    };
+    let offline_exec = get!(Compile(PJRT_Compile_Args {
+        topology: topo,
+        program: &raw const program,
+    }))
+    .executable;
+    let offline_plan = read_plan(offline_exec);
+    assert_eq!(offline_plan, live_plan);
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: offline_exec }));
+
+    // 5. Zero-tensor executable produces an empty MemoryPlan, not an error.
+    let empty_mlir = r#""builtin.module"() ({
+        "func.func"() <{function_type = () -> (), sym_name = "main"}> ({
+            "func.return"() : () -> ()
+        }) : () -> ()
+    }) : () -> ()"#;
+    let empty_prog = PJRT_Program {
+        struct_size: size_of::<PJRT_Program>(),
+        extension_start: null_mut(),
+        code: empty_mlir.as_ptr().cast_mut().cast(),
+        code_size: empty_mlir.len(),
+        format: c"mlir".as_ptr(),
+        format_size: 4,
+    };
+    let empty_exec = get!(Compile(PJRT_Compile_Args {
+        topology: topo,
+        program: &raw const empty_prog,
+    }))
+    .executable;
+    let empty_plan = read_plan(empty_exec);
+    assert_eq!(empty_plan.format, crate::plan::FORMAT);
+    assert_eq!(empty_plan.temporary_bytes, 0);
+    assert!(empty_plan.tensors.is_empty());
+    assert!(empty_plan.steps.is_empty());
+    assert!(empty_plan.loops.is_empty());
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: empty_exec }));
+    get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
