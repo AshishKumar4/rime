@@ -987,8 +987,17 @@ pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, b
     if registers <= facts.thread_registers && registers <= facts.block_registers / 128 { bytes } else { 0 }
 }
 
+/// Whether a `ChunkBwdWyKey` launch copies its queries, keys and output adjoint into tiles of their own ahead
+/// of its state's products: on warp tensor cores over one value block (`value_block` the value width), so each
+/// is copied once a key stripe. A warpgroup's products (Hopper's) hold their accumulators in the registers the
+/// copies' addressing would take, and a streamed value block would copy the output's adjoint once a block.
+pub(super) fn wy_copies_ahead(facts: NvidiaTargetFacts, value_block: u32, value_dim: u32) -> bool {
+    !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && value_block == value_dim
+}
+
 /// Keep all loads in flight when they fit. Only a walk whose inputs and carry exceed the
-/// device budget reuses a retired tile. The next stage prefetches the same inputs as the first.
+/// device budget reuses a retired tile, as does a `ChunkBwdWyKey` launch that copies nothing ahead
+/// (`wy_copies_ahead`). The next stage prefetches the same inputs as the first.
 pub(super) fn resident_backward_tiles(
     req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
@@ -996,7 +1005,8 @@ pub(super) fn resident_backward_tiles(
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
     let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
-    let reuse = full.total_bytes > facts.max_smem_bytes;
+    let ahead = wy_copies_ahead(facts, vb, req.value_dim);
+    let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && !ahead);
     backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers)
 }
 
@@ -1059,9 +1069,17 @@ fn backward_tiles(
         let sb_off = tiles.tile(b_rows, value_block, 2)?;
         keys.tile(chunk_size, key_dim, 2)?;
         tiles.overlay(keys)?;
+        // Where every input fits beside the products, the queries, the keys and the output's adjoint each
+        // have a tile of their own, which their copies fill while the state's products run; where they do
+        // not, they follow the products into the stages (`reuse`, an empty tile each).
+        let qk = chunk_tile_bytes(chunk_size, key_dim, 2)?;
+        let q_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
+        let k_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
+        let output = chunk_tile_bytes(chunk_size, value_block, 2)?;
+        let do_off = tiles.tile(1, prefetched_bytes(reuse, output, output), 1)?;
         Ok(ChunkBwdSmemLayout {
             total_bytes: tiles.bytes(),
-            g_off, q_off: 0, k_off: 0, do_off: 0, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
+            g_off, q_off, k_off, do_off, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
             ds_off, dq_off, dk_off, dw_off, sa_off, sb_off,
         })
     }

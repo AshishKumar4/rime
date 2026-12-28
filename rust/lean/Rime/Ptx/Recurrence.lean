@@ -154,11 +154,22 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
     let dw := if delta_rule = true then grad else 0
     let sa := alignUp1024 (c * max vb dk * 2)
     let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
-    1024 + g + ds + grad + grad + dw + sa + sb
+    let qk := alignUp1024 (c * dk * 2)
+    let do_b := alignUp1024 (c * vb * 2)
+    1024 + g + ds + grad + grad + dw + sa + sb + prefetchedBytes reuse qk qk + prefetchedBytes reuse qk qk +
+      prefetchedBytes reuse do_b do_b
 
-def reuseInputs (budget : Nat) (wy : Bool) (decay : codegen.recurrence.DecayKind)
-    (delta : Bool) (c dk vb : Nat) : Bool :=
-  decide (budget < chunkBwdSmemBytes wy decay delta false 0 c dk vb)
+/-- Whether a `ChunkBwdWyKey` launch copies its queries, keys and output adjoint ahead (`wy_copies_ahead`):
+on warp tensor cores over one value block. -/
+def copiesAhead (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Nat) : Bool :=
+  (match facts.family with
+    | .HopperWgmmaTma => false
+    | _ => true) && vb == dv
+
+def reuseInputs (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (decay : codegen.recurrence.DecayKind)
+    (delta : Bool) (c dk vb dv : Nat) : Bool :=
+  decide (facts.max_smem_bytes.val < chunkBwdSmemBytes wy decay delta false 0 c dk vb) ||
+    (wy && !copiesAhead facts vb dv)
 
 /-- Two registers per fp32 carry component for the current and arriving values of
 the accumulator. The block still allocates registers for all four warps. -/
@@ -178,14 +189,14 @@ def residentRegisters (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool)
   carryRegisterBytes facts decay (if wy then 0 else alignUp1024 (alignUp dk 64 * vb * 4))
 
 def residentBytes (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (decay : codegen.recurrence.DecayKind)
-    (delta : Bool) (c dk vb : Nat) : Nat :=
-  let reuse := reuseInputs facts.max_smem_bytes.val wy decay delta c dk vb
+    (delta : Bool) (c dk vb dv : Nat) : Nat :=
+  let reuse := reuseInputs facts wy decay delta c dk vb dv
   chunkBwdSmemBytes wy decay delta reuse (residentRegisters facts wy decay dk vb) c dk vb
 
 /-- Both stages use the same operand layout, excluding the CTA's persistent state. -/
 def residentStageBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : codegen.recurrence.DecayKind)
     (delta : Bool) (c dk vb : Nat) : Nat :=
-  chunkBwdStageBytes decay delta (reuseInputs facts.max_smem_bytes.val false decay delta c dk vb) c dk vb
+  chunkBwdStageBytes decay delta (reuseInputs facts false decay delta c dk vb vb) c dk vb
 
 /-- Blackwell TMEM columns that hold values at once, before power-of-2 rounding: a slice of at most 64 and,
 for `ChunkBwdDqDh` (`is_wy_key = false`) but with `PerKeyDim`, the Gram matrix beside it. The slices of
@@ -229,6 +240,8 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     let dw := if delta_rule = true then grad else 0
     let sa := alignUp1024 (c * max vb dk * 2)
     let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
+    let qk := alignUp1024 (c * dk * 2)
+    let do_b := alignUp1024 (c * vb * 2)
     lay.dh_16_off.val = 0 ∧ lay.dh_f32_off.val = 0 ∧
     lay.ds_off.val = 1024 + g ∧
     lay.dq_off.val = lay.ds_off.val + ds ∧
@@ -236,7 +249,10 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     lay.dw_off.val = lay.dk_off.val + grad ∧
     lay.sa_off.val = lay.dw_off.val + dw ∧
     lay.sb_off.val = lay.sa_off.val + sa ∧
-    lay.total_bytes.val = lay.sb_off.val + sb)
+    lay.q_off.val = lay.sb_off.val + sb ∧
+    lay.k_off.val = lay.q_off.val + prefetchedBytes reuse qk qk ∧
+    lay.do_off.val = lay.k_off.val + prefetchedBytes reuse qk qk ∧
+    lay.total_bytes.val = lay.do_off.val + prefetchedBytes reuse do_b do_b)
 
 /-- The bytes of the tile a chunk's stage loads beside its keys (`values_bytes`). -/
 def chunkedValueBytes (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen.ir.MmaDType)
@@ -2010,7 +2026,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     req.value_dim.val % p.value_block.val = 0 ∧
     req.batch.val * req.num_heads.val ≤ 2147483647 ∧
     req.value_dim.val / p.value_block.val ≤ 65535 ∧
-    p.smem_bytes.val = residentBytes facts false req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val +
+    p.smem_bytes.val = residentBytes facts false req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val req.value_dim.val +
       (if p.stages.val ≤ 1 then 0 else
         residentStageBytes facts req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val) ∧
     p.smem_bytes.val % 1024 = 0 ∧
@@ -2023,7 +2039,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     16 ≤ p.value_block.val ∧ p.value_block.val ≤ 128 ∧ p.value_block.val % 16 = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     (req.seq_len.val + 63) / 64 ≤ 2147483647 ∧ req.batch.val * req.num_heads.val ≤ 65535 ∧
-    p.smem_bytes.val = residentBytes facts true req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val ∧
+    p.smem_bytes.val = residentBytes facts true req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val req.value_dim.val ∧
     p.smem_bytes.val % 1024 = 0 ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧ chunkBwdTmemMin true req.decay p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
@@ -2841,14 +2857,35 @@ private theorem backward_tiles_spec
     rintro _ fKeys ⟨_, aKeys, hKeys⟩
     place_tile (rec_cursor_overlay fB fKeys ab aKeys)
     rintro _ placed ⟨total, aligned⟩
+    apply WP.spec_bind (rec_chunk_bytes chunk_size key_dim 2#u32)
+    intro r hqk
+    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok qk =>
+    simp only [rec_try_branch_ok, bind_ok]
+    apply WP.spec_bind (prefetched_bytes_spec reuse qk qk hqk.2)
+    rintro readQ ⟨hrq, arq⟩
+    place_tile (rec_chunk_tile placed 1#u32 readQ 1#u32 aligned)
+    rintro qoff fQs ⟨oqs, aqs, hQs⟩
+    place_tile (rec_chunk_tile fQs 1#u32 readQ 1#u32 aqs)
+    rintro koff fKs ⟨oks, aks, hKs⟩
+    apply WP.spec_bind (rec_chunk_bytes chunk_size value_block 2#u32)
+    intro r hob
+    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok output =>
+    simp only [rec_try_branch_ok, bind_ok]
+    apply WP.spec_bind (prefetched_bytes_spec reuse output output hob.2)
+    rintro readO ⟨hro, aro⟩
+    place_tile (rec_chunk_tile fKs 1#u32 readO 1#u32 aks)
+    rintro dooff fOs ⟨oos, aos, hOs⟩
+    simp only [h1, one_mul, mul_one, rec_unpadded _ arq, rec_unpadded _ aro] at hQs hKs hOs
     simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
       chunkBwdSmemBytes, Bool.true_eq_false, ↓reduceIte]
     have overlay (start x y : Nat) : max (start + alignUp1024 x) (start + alignUp1024 y) =
         start + alignUp1024 (max x y) := by rw [← overlayAligned]; omega
     rw [hB, hKeys, overlay] at total
     simp only [h2, h4, ha, hb, hcolsW] at hs hq hk hw hA total
-    exact ⟨by omega, aligned.2.2, by omega, False.elim,
-      fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+    simp only [hrq, hro, hqk.1, hob.1, h2] at hQs hKs hOs
+    exact ⟨by omega, aos.2.2, by omega, False.elim,
+      fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+        by omega⟩⟩
 
 /-- The public layout reserves the input tiles before their reuse is considered. -/
 @[step]
@@ -2884,6 +2921,13 @@ theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
       split <;> scalar_tac
 
 @[step]
+private theorem wy_copies_ahead_spec (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Std.U32) :
+    codegen.recurrence.plan.wy_copies_ahead facts vb dv ⦃ b => b = copiesAhead facts vb.val dv.val ⦄ := by
+  unfold codegen.recurrence.plan.wy_copies_ahead copiesAhead
+  cases facts.family <;> simp only [Bool.false_and, Bool.true_and] <;> by_cases e : vb.val = dv.val <;>
+    simp [e] <;> scalar_tac
+
+@[step]
 private theorem resident_backward_tiles_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (wy : Bool) (chunk vb : Std.U32) :
@@ -2891,8 +2935,8 @@ private theorem resident_backward_tiles_spec
       match r with
       | .Err _ => True
       | .Ok lay => ChunkBwdSmemLayoutOk lay wy req.decay req.delta_rule
-          (reuseInputs facts.max_smem_bytes.val wy req.decay req.delta_rule
-            chunk.val req.key_dim.val vb.val)
+          (reuseInputs facts wy req.decay req.delta_rule
+            chunk.val req.key_dim.val vb.val req.value_dim.val)
           (residentRegisters facts wy req.decay req.key_dim.val vb.val)
           chunk.val req.key_dim.val vb.val ⦄ := by
   unfold codegen.recurrence.plan.resident_backward_tiles
@@ -2915,6 +2959,7 @@ private theorem resident_backward_tiles_spec
     step as ⟨avail, havail⟩
     rw [hbytes, dims, Nat.add_sub_cancel_left] at havail
     have size := hr.1
+    step as ⟨ahead, hahead⟩
     by_cases big : lay.total_bytes > facts.max_smem_bytes
     · have h : facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac
       rw [size] at h
@@ -2922,8 +2967,14 @@ private theorem resident_backward_tiles_spec
         backward_tiles_spec wy req.decay req.delta_rule chunk req.key_dim vb true avail
     · have h : ¬ facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac
       rw [size] at h
-      simpa [big, reuseInputs, h, residentRegisters, havail] using
-        backward_tiles_spec wy req.decay req.delta_rule chunk req.key_dim vb false avail
+      cases wy
+      · simpa [big, reuseInputs, h, residentRegisters, havail, hahead] using
+          backward_tiles_spec false req.decay req.delta_rule chunk req.key_dim vb false avail
+      · cases hc : copiesAhead facts vb.val req.value_dim.val
+        · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc] using
+            backward_tiles_spec true req.decay req.delta_rule chunk req.key_dim vb true avail
+        · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc] using
+            backward_tiles_spec true req.decay req.delta_rule chunk req.key_dim vb false avail
 
 private theorem rec_u32_checked_sub_some {a b r : U32} (h : U32.checked_sub a b = some r) :
     r.val = a.val - b.val := by
@@ -3008,7 +3059,7 @@ private theorem try_chunk_bwd_vb_spec
       | .Ok t =>
         16 ≤ t.1.val ∧ t.1.val ≤ 128 ∧ t.1.val % 16 = 0 ∧
         req.value_dim.val % t.1.val = 0 ∧
-        t.2.1.val = residentBytes facts is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val +
+        t.2.1.val = residentBytes facts is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val req.value_dim.val +
           (if stages.val ≤ 1 then 0 else residentStageBytes facts req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val) ∧
         t.2.1.val % 1024 = 0 ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
@@ -3045,10 +3096,10 @@ private theorem try_chunk_bwd_vb_spec
             | Ok sm =>
               simp only [rec_try_branch_ok, bind_ok]
               have htot : lay.total_bytes.val = residentBytes facts is_wy_key req.decay req.delta_rule
-                  chunk_size.val req.key_dim.val vb.val := hr.1
+                  chunk_size.val req.key_dim.val vb.val req.value_dim.val := hr.1
               have htot_mod : lay.total_bytes.val % 1024 = 0 := hr.2.1
               have hsm : sm.val = residentBytes facts is_wy_key req.decay req.delta_rule
-                    chunk_size.val req.key_dim.val vb.val +
+                    chunk_size.val req.key_dim.val vb.val req.value_dim.val +
                   (if stages.val ≤ 1 then 0
                    else residentStageBytes facts req.decay req.delta_rule chunk_size.val req.key_dim.val vb.val) ∧
                   sm.val % 1024 = 0 := by
@@ -3064,7 +3115,9 @@ private theorem try_chunk_bwd_vb_spec
                   obtain ⟨hq, hk, hdo, hw, hs, hs_mod, _⟩ := hr.2.2.2.1 rfl
                   have hstage : lay.s_off.val - lay.g_off.val =
                       residentStageBytes facts req.decay req.delta_rule chunk_size.val req.key_dim.val vb.val := by
-                    unfold residentStageBytes chunkBwdStageBytes; dsimp only; omega
+                    unfold residentStageBytes chunkBwdStageBytes
+                    simp only [reuseInputs, Bool.false_and, Bool.or_false] at *
+                    omega
                   simp only [h1, ↓reduceIte] at hrb ⊢
                   exact ⟨by rw [hrb, hstage, htot], by rw [hrb]; omega⟩
               obtain ⟨hsm_eq, hsm_mod⟩ := hsm
@@ -3108,7 +3161,7 @@ private theorem pick_chunk_bwd_vb_spec
       | .Ok t =>
         16 ≤ t.1.val ∧ t.1.val ≤ 128 ∧ t.1.val % 16 = 0 ∧
         req.value_dim.val % t.1.val = 0 ∧
-        t.2.1.val = residentBytes facts is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val +
+        t.2.1.val = residentBytes facts is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val req.value_dim.val +
           (if (1#u32 : U32).val ≤ 1 then 0 else residentStageBytes facts req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val) ∧
         t.2.1.val % 1024 = 0 ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
@@ -3150,7 +3203,7 @@ private theorem pick_chunk_bwd_stages_spec
         1 ≤ t.1.val ∧ t.1.val ≤ 2 ∧ (is_wy_key = true → t.1.val ≤ 1) ∧
         16 ≤ t.2.1.val ∧ t.2.1.val ≤ 128 ∧ t.2.1.val % 16 = 0 ∧
         req.value_dim.val % t.2.1.val = 0 ∧
-        t.2.2.1.val = residentBytes facts is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.2.1.val +
+        t.2.2.1.val = residentBytes facts is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.2.1.val req.value_dim.val +
           (if t.1.val ≤ 1 then 0 else residentStageBytes facts req.decay req.delta_rule chunk_size.val req.key_dim.val t.2.1.val) ∧
         t.2.2.1.val % 1024 = 0 ∧ t.2.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.2.val ≤ 512 ∧
