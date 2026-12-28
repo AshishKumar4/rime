@@ -191,24 +191,10 @@ pub fn select_recurrence_tile(
         }
         return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
-    let first = derive_recurrence_plan(req, facts)?;
-    if req.kind != RecurrenceKernelKind::ChunkBwdDqDh || req.requested_value_block != 0 {
-        return Ok(first);
+    if req.kind == RecurrenceKernelKind::ChunkBwdDqDh {
+        return chunk_bwd::select_dq_dh_tile(None, req, facts).map(|(plan, _, _)| plan);
     }
-    let heads = u64::from(req.batch) * u64::from(req.num_heads);
-    let alternatives = chunk_fwd::value_blocks(req)
-        .filter(|&bv| bv != first.value_block)
-        .filter_map(|bv| {
-            derive_recurrence_plan(RecurrencePlanRequest { requested_value_block: bv, ..req }, facts).ok()
-        });
-    std::iter::once(first).chain(alternatives).filter_map(|plan| {
-        let bv = plan.value_block;
-        let blocks = heads * u64::from(req.value_dim / bv);
-        let grid = state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv)?;
-        Some((grid.work, plan))
-    }).min_by_key(|&(cost, plan)| (cost, std::cmp::Reverse(plan.value_block)))
-        .map(|(_, plan)| plan)
-        .ok_or(RecurrencePlanError::SmemBudgetExceeded)
+    derive_recurrence_plan(req, facts)
 }
 
 /// Chunkwise recurrence stage lowered to its own specialized kernel.
@@ -2739,13 +2725,7 @@ mod tests {
             let layout =
                 plan::resident_backward_tiles_mode(wy_tile(req, stripe, vq), facts, true, c, vq, striped).unwrap();
             let emitted = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
-            let post_g = layout.dq_off.min(layout.ds_off);
-            let hopper_pad = if matches!(facts.family, crate::codegen::legalize::NvidiaIsaFamily::HopperWgmmaTma) {
-                crate::codegen::ir::align_up(post_g, 1024) - post_g
-            } else {
-                0
-            };
-            assert_eq!(emitted.smem_bytes, layout.total_bytes + hopper_pad, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
+            assert_eq!(emitted.smem_bytes, layout.total_bytes, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
             let has_cp_async_16 = crate::codegen::machine::launch::parse_ptx_kernel_body(&emitted.ptx_text)
                 .expect("parsed emitted PTX")
                 .stmts
@@ -2771,5 +2751,105 @@ mod tests {
         // A Hopper launch and a B300 launch streaming two value blocks reserve none and copy nothing ahead.
         assert_eq!(launch(TargetSm::Sm90a, head, 64, 128, 128), (false, true, false, false));
         assert_eq!(launch(TargetSm::Sm103a, head, 64, 256, 128), (false, false, false, false));
+
+        // Tight SMEM between unpadded (128B-aligned) and padded (1024B Hopper swizzle-aligned)
+        // budgets must NOT silently emit an unaligned Hopper `ChunkBwdWyKey` layout: whole-key
+        // planning refuses (forcing either a smaller 1024B-aligned key stripe or `SmemBudgetExceeded`
+        // when at minimum `key_dim = 16`).
+        {
+            let sm90 = chunk_facts(NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap()).unwrap();
+            let req = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::PerHead,
+                delta_rule: true,
+                batch: 1,
+                seq_len: 64,
+                num_heads: 2,
+                key_dim: 64,
+                value_dim: 128,
+                conv_width: 0,
+                has_skip: false,
+                has_silu: false,
+                has_bias: false,
+                has_state_in: false,
+                has_state_out: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: 64,
+                requested_value_block: 128,
+            };
+            let full_plan = plan::derive_recurrence_plan(req, sm90).unwrap();
+            assert_eq!(full_plan.smem_bytes % 1024, 0);
+            let tight = NvidiaTargetFacts { max_smem_bytes: full_plan.smem_bytes - 128, ..sm90 };
+            assert!(
+                plan::derive_recurrence_plan(req, tight).is_err(),
+                "tight SMEM below Hopper 1024B-aligned layout must refuse whole-key plan"
+            );
+            let striped = select_recurrence_tile(req, tight).unwrap();
+            assert!(striped.key_dim < req.key_dim && striped.smem_bytes % 1024 == 0 && striped.smem_bytes <= tight.max_smem_bytes);
+
+            let min_req = RecurrencePlanRequest { key_dim: 16, ..req };
+            let min_plan = select_recurrence_tile(min_req, sm90).unwrap();
+            assert_eq!(min_plan.smem_bytes % 1024, 0);
+            let min_tight = NvidiaTargetFacts { max_smem_bytes: min_plan.smem_bytes - 128, ..sm90 };
+            assert!(
+                select_recurrence_tile(min_req, min_tight).is_err(),
+                "tight SMEM at minimum key_dim=16 must refuse instead of dropping Hopper 1024B alignment"
+            );
+        }
+
+        // `select_recurrence_tile` and `plan_recurrence_chunk_bwd_dq_dh_with_facts` share one
+        // promoted layout (including `PerKeyDim` staged `W`), and huge `batch * heads > 65535`
+        // keeps `heads` on grid.x (within `CUDA_MAX_GRID_X`) rather than overflowing grid.y.
+        {
+            let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+            let req = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::PerKeyDim,
+                delta_rule: true,
+                batch: 1,
+                seq_len: 128,
+                num_heads: 2,
+                key_dim: 64,
+                value_dim: 64,
+                conv_width: 0,
+                has_skip: false,
+                has_silu: false,
+                has_bias: false,
+                has_state_in: false,
+                has_state_out: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: 64,
+                requested_value_block: 32,
+            };
+            let selected = select_recurrence_tile(req, sm90).unwrap();
+            let spec = ChunkRecurrenceBwdSpec {
+                target_sm: TargetSm::Sm90a,
+                io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
+                requested_chunks: 0,
+                reads: false,
+                slots: ChunkSlots::NONE,
+                gated: false,
+                readout: ChunkReadout::After,
+                token_tape: false,
+                score_tape: false,
+                wide: false,
+                own: false,
+                req,
+            };
+            let planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(spec, sm90).unwrap();
+            assert_eq!(selected.smem_bytes, planned.formal_abi.smem_bytes);
+
+            let huge = ChunkRecurrenceBwdSpec {
+                req: RecurrencePlanRequest { batch: 65_536, num_heads: 2, ..req },
+                ..spec
+            };
+            let huge_planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(huge, sm90).unwrap();
+            assert_eq!(huge_planned.formal_abi.grid_rules[1], crate::codegen::abi::GridDimRule::Fixed(2));
+        }
     }
 }

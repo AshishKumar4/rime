@@ -966,7 +966,7 @@ pub fn derive_chunk_bwd_smem_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true)
+    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true, false)
 }
 
 /// Count the registers still available beside the largest live row and product
@@ -1010,8 +1010,9 @@ pub(super) fn resident_backward_tiles_mode(
     let single = is_wy_key && vb == req.value_dim;
     let overlay_h_ds = single && !striped;
     let uses_tmem = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let align_1024 = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma);
     let full = backward_tiles(
-        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem,
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem, align_1024,
     )?;
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
@@ -1019,7 +1020,7 @@ pub(super) fn resident_backward_tiles_mode(
     let ahead = wy_copies_ahead(facts, vb, req.value_dim);
     let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && !ahead);
     backward_tiles(
-        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem,
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem, align_1024,
     )
 }
 
@@ -1040,12 +1041,13 @@ fn backward_tiles(
     overlay_h_ds: bool,
     single: bool,
     uses_tmem: bool,
+    align_1024: bool,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
     let dk_pad = match checked_align_up(key_dim, 64) {
         Some(v) => v,
         None => return Err(RecurrencePlanError::SmemBudgetExceeded),
     };
-    let mut tiles = SmemStorage::new(if is_wy_key { 128 } else { 1024 })?;
+    let mut tiles = SmemStorage::new(if is_wy_key && !align_1024 { 128 } else { 1024 })?;
     // `ChunkBwdWyKey` off tcgen05 uses no TMEM/mbarrier header; its empty header plus an empty `dW` tile
     // (`single` stores `dW` directly from registers) fits `C=64, Dk=Dv=128` in 114,944 B <= 115,712 B
     // (`smem_per_sm / 2 - reserved_smem_per_cta` on B300 -> 2 CTAs/SM).

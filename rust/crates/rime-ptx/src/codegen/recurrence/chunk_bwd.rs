@@ -35,6 +35,7 @@ use crate::codegen::ir::{
     emit_smem_desc_addr, encode_smem_matrix_desc, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use super::RecurrenceLaunchPlan;
 use crate::codegen::tma::{
     TileRows, TmaCopy, TmaDataType, emit_elected_tma_issue, emit_tma_tile_atoms_offset,
     tma_atom_subtile_offset,
@@ -436,16 +437,14 @@ pub(super) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &st
     body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
 }
 
-/// Widest hardware TMA/WGMMA swizzle atom dividing `row_bytes` (128B/64B/32B).
+/// Widest hardware TMA/WGMMA swizzle atom dividing `row_bytes` (128B/64B/32B), reusing
+/// [`crate::codegen::tma::optimal_swizzle_for_inner_bytes`].
 pub(super) const fn tile_swizzle(row_bytes: u32) -> SwizzleMode {
-    if row_bytes.is_multiple_of(128) {
-        SwizzleMode::B128
-    } else if row_bytes.is_multiple_of(64) {
-        SwizzleMode::B64
-    } else if row_bytes.is_multiple_of(32) {
-        SwizzleMode::B32
-    } else {
-        SwizzleMode::None
+    match crate::codegen::tma::optimal_swizzle_for_inner_bytes(row_bytes as u64) {
+        crate::codegen::tma::TmaSwizzle::B128 => SwizzleMode::B128,
+        crate::codegen::tma::TmaSwizzle::B64 => SwizzleMode::B64,
+        crate::codegen::tma::TmaSwizzle::B32 => SwizzleMode::B32,
+        _ => SwizzleMode::None,
     }
 }
 
@@ -581,25 +580,16 @@ fn emit_tma_tile_addr(
 ) {
     let swz = tile_swizzle(row_bytes);
     let atom = tile_atom_bytes(row_bytes);
-    let mask = swz.tma_xor_mask();
     if row_bytes <= atom {
         body.push(format!("mad.lo.u32 %r_cm_o, {row_reg}, {atom}, {col_bytes_reg};"));
-        if mask != 0 {
-            body.push("shr.u32 %r_cm_rg, %r_cm_o, 3;".into());
-            body.push(format!("and.b32 %r_cm_rg, %r_cm_rg, {mask};"));
-            body.push("xor.b32 %r_cm_o, %r_cm_o, %r_cm_rg;".into());
-        }
+        crate::codegen::tma::emit_tma_swizzle(body, "%r_cm_o", "%r_cm_rg", swz);
         body.push(format!("add.u32 {dst_reg}, {base_reg}, %r_cm_o;"));
     } else {
         let shift = atom.trailing_zeros();
         body.push(format!("shr.u32 %r_cm_cg, {col_bytes_reg}, {shift};"));
         body.push(format!("and.b32 %r_cm_cl, {col_bytes_reg}, {};", atom - 1));
         body.push(format!("mad.lo.u32 %r_cm_o, {row_reg}, {atom}, %r_cm_cl;"));
-        if mask != 0 {
-            body.push("shr.u32 %r_cm_rg, %r_cm_o, 3;".into());
-            body.push(format!("and.b32 %r_cm_rg, %r_cm_rg, {mask};"));
-            body.push("xor.b32 %r_cm_o, %r_cm_o, %r_cm_rg;".into());
-        }
+        crate::codegen::tma::emit_tma_swizzle(body, "%r_cm_o", "%r_cm_rg", swz);
         body.push(format!("mad.lo.u32 %r_cm_o, %r_cm_cg, {}, %r_cm_o;", phys_rows * atom));
         body.push(format!("add.u32 {dst_reg}, {base_reg}, %r_cm_o;"));
     }
@@ -1728,8 +1718,7 @@ pub(super) fn slice_byte_offset(
     if core_matrix {
         let atom = tile_atom_bytes(row_bytes);
         if is_mn {
-            let col_b = slice_start * 2;
-            (col_b / atom) * (phys_rows * atom) + (col_b % atom)
+            crate::codegen::tma::tma_atom_subtile_offset(phys_rows, atom, 2, slice_start)
         } else {
             slice_start * atom
         }
@@ -1758,57 +1747,46 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx(
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(spec, facts)
 }
 
-struct DqDhExtra {
+pub(super) struct DqDhExtra {
     staged_w: bool,
     staged_s: bool,
     split_tiles: Option<(u32, u32)>,
     v_fastest: bool,
 }
 
-fn plan_chunk_bwd_dq_dh_internal(
-    spec: ChunkRecurrenceBwdSpec,
+/// Derives the complete `ChunkBwdDqDh` SMEM layout (including promoted `W`/`S` ring staging and
+/// dedicated `do_hi`/`do_lo` split-query tiles) so `select_recurrence_tile`, candidate ranking,
+/// and launch emission all price and validate the exact same layout.
+pub(super) fn derive_dq_dh_layout(
+    spec: Option<ChunkRecurrenceBwdSpec>,
+    req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
-) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
-    let facts = super::chunk_facts(facts)?;
-    if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
-    }
-    if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
-    }
-    if !spec.options_taken() {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
-    }
-    if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
-    }
-    if !spec.grouped() || !spec.chunks_cover() {
-        return Err(RecurrencePlanError::InvalidDimensions);
-    }
-    let mut plan = select_recurrence_tile(spec.req, facts)?;
-    let req = spec.req;
-    let c = plan.chunk_size; // 64
-    let dk = req.key_dim;
-    let dk_pad = align_up(dk, 64);
-    let dv = req.value_dim;
+    plan: &mut RecurrenceLaunchPlan,
+) -> Result<(ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
+    let c = plan.chunk_size;
+    let dk_pad = align_up(req.key_dim, 64);
     let bv = plan.value_block;
-    let threads = plan.threads_per_block; // 128
-    plan.stages = spec.stages(plan.stages);
+    if let Some(s) = spec {
+        plan.stages = s.stages(plan.stages);
+    }
     let mut layout = resident_backward_tiles(req, facts, false, c, bv)?;
     if plan.stages == 1 {
         plan.smem_bytes = layout.total_bytes;
     }
+    let score_tape = spec.is_some_and(|s| s.score_tape);
+    let uses_tma = spec.is_some_and(|s| uses_chunk_tma(facts.family, s));
+    let split_head_gate = spec.is_some_and(|s| s.split_head_gate());
     let mut staged_w = layout.w_off != layout.s_off;
     let mut staged_s = false;
     // Keywise decay: pull `W` (and `S` when `score_tape=true`) into each async ring stage
     // whenever two full stages plus persistent `dH` fit in SMEM, eliminating synchronous
     // `delayed()` stalls per chunk (185/193 KiB at bv=32, 201/209 KiB at bv=64 on H100/B300).
-    if matches!(req.decay, DecayKind::PerKeyDim) && (req.delta_rule || spec.score_tape) && !staged_w {
+    if matches!(req.decay, DecayKind::PerKeyDim) && (req.delta_rule || score_tape) && !staged_w {
         let w_bytes = if req.delta_rule { align_up(c * dk_pad * 2, 1024) } else { 0 };
         let s_bytes = align_up(c * c * 2, 1024);
         let dh_bytes = layout.total_bytes - layout.dh_f32_off;
         let new_w_off = layout.s_off;
-        let (new_s_off, new_stage_end, new_dh_f32_off) = if spec.score_tape {
+        let (new_s_off, new_stage_end, new_dh_f32_off) = if score_tape {
             let s_off = new_w_off + w_bytes;
             let end = s_off + s_bytes;
             (s_off, end, end)
@@ -1828,9 +1806,9 @@ fn plan_chunk_bwd_dq_dh_internal(
             layout.total_bytes = new_total;
             plan.smem_bytes = new_smem;
             staged_w = req.delta_rule;
-            staged_s = spec.score_tape;
+            staged_s = score_tape;
         }
-    } else if spec.score_tape && !staged_s && uses_chunk_tma(facts.family, spec) {
+    } else if score_tape && !staged_s && uses_tma {
         // Head/no-decay TMA walks with `score_tape`: stage `S` (`8 KiB`) inside each ring stage
         // so `p_scores` overlaps via 4D TMA instead of issuing a mid-step synchronous TMA into `q_off`.
         let s_bytes = align_up(c * c * 2, 1024);
@@ -1853,7 +1831,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     // Head-wide BF16 split query (`split_head_gate`): allocate dedicated `do_hi`/`do_lo` tiles once
     // outside the ring when `2 * bv <= C` so original `dO` stays untouched and Pass 2 + 2 barriers disappear.
     let mut split_tiles = None;
-    if spec.split_head_gate() && 2 * bv <= c {
+    if split_head_gate && 2 * bv <= c {
         let do_bytes = align_up(c * bv * 2, 1024);
         if plan.smem_bytes + 2 * do_bytes <= facts.max_smem_bytes {
             let hi_off = layout.total_bytes;
@@ -1863,8 +1841,76 @@ fn plan_chunk_bwd_dq_dh_internal(
             split_tiles = Some((hi_off, lo_off));
         }
     }
-    let smem_bytes = plan.smem_bytes;
     let v_fastest = u64::from(req.batch) * u64::from(req.num_heads) <= u64::from(CUDA_MAX_GRID_YZ);
+    Ok((layout, DqDhExtra { staged_w, staged_s, split_tiles, v_fastest }))
+}
+
+/// Selects the optimal `ChunkBwdDqDh` value block and layout using the exact promoted SMEM footprint
+/// shared between `select_recurrence_tile` (`spec = None`) and `plan_chunk_bwd_dq_dh_internal`.
+pub(super) fn select_dq_dh_tile(
+    spec: Option<ChunkRecurrenceBwdSpec>,
+    req: RecurrencePlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<(RecurrenceLaunchPlan, ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
+    let build = |cand_req: RecurrencePlanRequest| -> Result<(RecurrenceLaunchPlan, ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
+        let mut plan = super::plan::derive_recurrence_plan(cand_req, facts)?;
+        let (layout, extra) = derive_dq_dh_layout(spec, cand_req, facts, &mut plan)?;
+        Ok((plan, layout, extra))
+    };
+    let first = build(req)?;
+    if req.requested_value_block != 0 {
+        return Ok(first);
+    }
+    let first_bv = first.0.value_block;
+    let heads = u64::from(req.batch) * u64::from(req.num_heads);
+    let alternatives = super::chunk_fwd::value_blocks(req)
+        .filter(|&bv| bv != first_bv)
+        .filter_map(|bv| build(RecurrencePlanRequest { requested_value_block: bv, ..req }).ok());
+    std::iter::once(first)
+        .chain(alternatives)
+        .filter_map(|(plan, layout, extra)| {
+            let bv = plan.value_block;
+            let blocks = heads * u64::from(req.value_dim / bv);
+            let grid = super::state_grid(
+                facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv,
+            )?;
+            Some((grid.work, plan, layout, extra))
+        })
+        .min_by_key(|&(cost, plan, _, _)| (cost, std::cmp::Reverse(plan.value_block)))
+        .map(|(_, plan, layout, extra)| (plan, layout, extra))
+        .ok_or(RecurrencePlanError::SmemBudgetExceeded)
+}
+
+fn plan_chunk_bwd_dq_dh_internal(
+    spec: ChunkRecurrenceBwdSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
+    let facts = super::chunk_facts(facts)?;
+    if facts.target_sm != spec.target_sm {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if !spec.options_taken() {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+    }
+    if !spec.grouped() || !spec.chunks_cover() {
+        return Err(RecurrencePlanError::InvalidDimensions);
+    }
+    let req = spec.req;
+    let (plan, layout, extra) = select_dq_dh_tile(Some(spec), req, facts)?;
+    let c = plan.chunk_size; // 64
+    let dk = req.key_dim;
+    let dk_pad = align_up(dk, 64);
+    let dv = req.value_dim;
+    let bv = plan.value_block;
+    let threads = plan.threads_per_block; // 128
+    let smem_bytes = plan.smem_bytes;
+    let DqDhExtra { staged_w, staged_s, split_tiles, v_fastest } = extra;
 
     let spec_key = format!(
         "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}_{}",
@@ -2914,7 +2960,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if !spec.grouped() || !spec.chunks_cover() {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    let mut plan = select_recurrence_tile(spec.req, facts)?;
+    let plan = select_recurrence_tile(spec.req, facts)?;
     let stripe = plan.key_dim;
     let req = spec.req;
     let c = plan.chunk_size; // 64
@@ -2922,29 +2968,7 @@ fn plan_chunk_bwd_wy_key_internal(
     let dv = req.value_dim;
     let vq = plan.value_block; // held-sum width (128 on B300/H100 when Dv >= 128!)
     let threads = plan.threads_per_block; // 128
-    let mut layout = resident_backward_tiles_mode(super::wy_tile(req, stripe, vq), facts, true, c, vq, stripe < dk)?;
-    if matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
-        // Hopper WGMMA swizzled tiles require 1024-byte-aligned bases. Every post-gate tile in
-        // `ChunkBwdWyKey` is already a multiple of 1024 B; `PerHead` decay (`256 B`) leaves a 768 B
-        // pad gap at `[256..1024)` (still `115,712 B` = 2 CTAs/SM on H100).
-        let first_post_g = layout.dq_off.min(layout.ds_off);
-        let pad = align_up(first_post_g, 1024) - first_post_g;
-        if pad > 0 && layout.total_bytes + pad <= facts.max_smem_bytes {
-            layout.ds_off += pad;
-            layout.dq_off += pad;
-            layout.dk_off += pad;
-            layout.dw_off += pad;
-            layout.sa_off += pad;
-            layout.sb_off += pad;
-            if layout.k_off > layout.q_off {
-                layout.q_off += pad;
-                layout.k_off += pad;
-                layout.do_off += pad;
-            }
-            layout.total_bytes += pad;
-            plan.smem_bytes = plan.smem_bytes.max(layout.total_bytes);
-        }
-    }
+    let layout = resident_backward_tiles_mode(super::wy_tile(req, stripe, vq), facts, true, c, vq, stripe < dk)?;
     let smem_bytes = plan.smem_bytes;
 
     let spec_key = format!(

@@ -137,23 +137,38 @@ def chunkBwdStageBytes (decay : codegen.recurrence.DecayKind) (delta_rule : Bool
   let dh16 := alignUp1024 (alignUp dk 64 * vb * 2)
   g + qk + qk + prefetchedBytes reuse (alignUp1024 (c * vb * 2)) g + prefetchedBytes reuse w dh16
 
-/-- The WY/key launch's decay table at its 128-byte alignment: a column for a head's decay, a key's for each
+/-- Whether a `ChunkBwdWyKey` launch aligns its shared tiles to 1024 bytes (Hopper's swizzled
+core-matrix base requirement) rather than 128 bytes. -/
+def wyAlign1024 (facts : codegen.legalize.NvidiaTargetFacts) : Bool :=
+  match facts.family with
+  | .HopperWgmmaTma => true
+  | _ => false
+
+/-- Tile alignment in bytes for `ChunkBwdWyKey`: 1024 on Hopper (`align_1024 = true`), 128 elsewhere. -/
+def wyAlignNat (align_1024 : Bool) : Nat := if align_1024 = true then 1024 else 128
+
+/-- Ceiling alignment for a `ChunkBwdWyKey` tile: 1024 bytes on Hopper, 128 bytes elsewhere. -/
+def alignUpWy (align_1024 : Bool) (x : Nat) : Nat :=
+  if align_1024 = true then alignUp1024 x else alignUp128 x
+
+/-- The WY/key launch's decay table at its tile alignment: a column for a head's decay, a key's for each
 key's, none without one. -/
-def chunkWyGBytes (decay : codegen.recurrence.DecayKind) (c dk : Nat) : Nat :=
+def chunkWyGBytes (decay : codegen.recurrence.DecayKind) (c dk : Nat) (align_1024 : Bool := false) : Nat :=
   match decay with
   | .None => 0
-  | .PerHead => alignUp128 (c * 4)
-  | .PerKeyDim => alignUp128 (c * dk * 4)
+  | .PerHead => alignUpWy align_1024 (c * 4)
+  | .PerKeyDim => alignUpWy align_1024 (c * dk * 4)
 
 /-- The WY/key launch's header: tensor memory's barriers on a tcgen05 family, none on warp tensor cores. -/
 def chunkWyHeader (uses_tmem : Bool) : Nat := if uses_tmem = true then 1024 else 0
 
 /-- Exact layout-size SMEM bytes for `ChunkBwdDqDh` (`is_wy_key = false`, 1024-byte tiles) and
-`ChunkBwdWyKey` (`is_wy_key = true`, 128-byte tiles) matching `backward_tiles` byte-for-byte: a WY/key
-launch over one value block holds no `dW` tile (`single`) and, unstriped, lays its state over the scores
-it no longer reads (`overlay`). -/
+`ChunkBwdWyKey` (`is_wy_key = true`, 1024-byte tiles on Hopper and 128-byte tiles elsewhere) matching
+`backward_tiles` byte-for-byte: a WY/key launch over one value block holds no `dW` tile (`single`) and,
+unstriped, lays its state over the scores it no longer reads (`overlay`). -/
 def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-    (reuse : Bool) (registers c dk vb : Nat) (overlay single uses_tmem : Bool) : Nat :=
+    (reuse : Bool) (registers c dk vb : Nat) (overlay single uses_tmem : Bool)
+    (align_1024 : Bool := false) : Nat :=
   if is_wy_key = false then
     let dk_pad := alignUp dk 64
     1024 + chunkBwdStageBytes decay delta_rule reuse c dk vb +
@@ -161,15 +176,15 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
     prefetchedBytes true (alignUp1024 (dk_pad * vb * 4)) registers +
     alignUp1024 (dk_pad * vb * 2)
   else
-    let head := chunkWyHeader uses_tmem + chunkWyGBytes decay c dk
-    let grad := alignUp128 (c * dk * 4)
+    let head := chunkWyHeader uses_tmem + chunkWyGBytes decay c dk align_1024
+    let grad := alignUpWy align_1024 (c * dk * 4)
     let dw := if delta_rule = true ∧ single = false then grad else 0
-    let sa := alignUp128 (c * max vb dk * 2)
-    let ds := alignUp128 (c * c * 4)
+    let sa := alignUpWy align_1024 (c * max vb dk * 2)
+    let ds := alignUpWy align_1024 (c * c * 4)
     if overlay = true then
-      head + grad + grad + dw + sa + max (sa + ds) (alignUp128 (max c dk * vb * 2))
+      head + grad + grad + dw + sa + max (sa + ds) (alignUpWy align_1024 (max c dk * vb * 2))
     else
-      let sb := max (alignUp128 (max c dk * vb * 2)) (alignUp128 (c * dk * 2))
+      let sb := max (alignUpWy align_1024 (max c dk * vb * 2)) (alignUpWy align_1024 (c * dk * 2))
       -- The copied inputs' tiles are sized as a chunk tile is (`chunk_tile_bytes`), in whole 1024s.
       let qk := alignUp1024 (c * dk * 2)
       let do_b := alignUp1024 (c * vb * 2)
@@ -198,7 +213,7 @@ def usesTmem (facts : codegen.legalize.NvidiaTargetFacts) : Bool :=
 def reuseInputs (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (decay : codegen.recurrence.DecayKind)
     (delta : Bool) (c dk vb dv : Nat) (striped : Bool) : Bool :=
   decide (facts.max_smem_bytes.val < chunkBwdSmemBytes wy decay delta false 0 c dk vb
-    (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts)) ||
+    (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts) (wyAlign1024 facts)) ||
     (wy && !copiesAhead facts vb dv)
 
 /-- Two registers per fp32 carry component for the current and arriving values of
@@ -222,7 +237,7 @@ def residentBytes (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (deca
     (delta : Bool) (c dk vb dv : Nat) (striped : Bool) : Nat :=
   let reuse := reuseInputs facts wy decay delta c dk vb dv striped
   chunkBwdSmemBytes wy decay delta reuse (residentRegisters facts wy decay dk vb) c dk vb
-    (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts)
+    (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts) (wyAlign1024 facts)
 
 /-- Both stages use the same operand layout, excluding the CTA's persistent state. -/
 def residentStageBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : codegen.recurrence.DecayKind)
@@ -243,9 +258,10 @@ def chunkBwdTmemMin (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
 The last tile ends at `lay.total_bytes = chunkBwdSmemBytes ...`. -/
 def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-    (reuse : Bool) (registers c dk vb : Nat) (overlay single uses_tmem : Bool) : Prop :=
+    (reuse : Bool) (registers c dk vb : Nat) (overlay single uses_tmem : Bool)
+    (align_1024 : Bool := false) : Prop :=
   lay.total_bytes.val = chunkBwdSmemBytes is_wy_key decay delta_rule reuse registers c dk vb overlay single
-    uses_tmem ∧
+    uses_tmem align_1024 ∧
   (is_wy_key = false →
     let g := chunkBwdGBytes decay c dk
     let dk_pad := alignUp dk 64
@@ -268,12 +284,12 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     lay.total_bytes.val = lay.dh_16_off.val + dh_16) ∧
   (is_wy_key = true →
     let head := chunkWyHeader uses_tmem
-    let g := chunkWyGBytes decay c dk
-    let ds := alignUp128 (c * c * 4)
-    let grad := alignUp128 (c * dk * 4)
+    let g := chunkWyGBytes decay c dk align_1024
+    let ds := alignUpWy align_1024 (c * c * 4)
+    let grad := alignUpWy align_1024 (c * dk * 4)
     let dw := if delta_rule = true ∧ single = false then grad else 0
-    let sa := alignUp128 (c * max vb dk * 2)
-    lay.total_bytes.val % 128 = 0 ∧
+    let sa := alignUpWy align_1024 (c * max vb dk * 2)
+    lay.total_bytes.val % wyAlignNat align_1024 = 0 ∧
     lay.dh_16_off.val = 0 ∧ lay.dh_f32_off.val = 0 ∧ lay.w_off.val = 0 ∧ lay.s_off.val = 0 ∧
     lay.g_off.val = head ∧
     (overlay = true →
@@ -284,9 +300,9 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
       lay.sa_off.val = lay.dk_off.val + grad + dw ∧
       lay.sb_off.val = lay.sa_off.val + sa ∧
       lay.ds_off.val = lay.sb_off.val + sa ∧
-      lay.total_bytes.val = lay.sb_off.val + max (sa + ds) (alignUp128 (max c dk * vb * 2))) ∧
+      lay.total_bytes.val = lay.sb_off.val + max (sa + ds) (alignUpWy align_1024 (max c dk * vb * 2))) ∧
     (overlay = false →
-      let sb := max (alignUp128 (max c dk * vb * 2)) (alignUp128 (c * dk * 2))
+      let sb := max (alignUpWy align_1024 (max c dk * vb * 2)) (alignUpWy align_1024 (c * dk * 2))
       let qk := alignUp1024 (c * dk * 2)
       let do_b := alignUp1024 (c * vb * 2)
       lay.ds_off.val = head + g ∧
@@ -2815,11 +2831,41 @@ private theorem rec_chunk_columns (decay : codegen.recurrence.DecayKind) (c dk :
       alignUp1024 (c.val * w.val * 4) = chunkBwdGBytes decay c.val dk.val ⦄ := by
   cases decay <;> simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, chunkBwdGBytes, alignUp1024]
 
-/-- The WY/key launch's decay table in its 128-byte storage. -/
-private theorem rec_wy_columns (decay : codegen.recurrence.DecayKind) (c dk : U32) :
+private def wyAlignU32 (align_1024 : Bool) : U32 := if align_1024 = true then 1024#u32 else 128#u32
+
+private theorem rec_bwd_wy_tile (align_1024 : Bool) (s : rime_ptx.rime_cute.storage.SmemStorage)
+    (rows columns elem : U32) (hs : PtxSmemStorageOk s (wyAlignNat align_1024)) :
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok off => off.val = s.end.val ∧ PtxSmemStorageOk p.2 (wyAlignNat align_1024) ∧
+          p.2.end.val = s.end.val + alignUpWy align_1024 (rows.val * columns.val * elem.val) ⦄ := by
+  cases align_1024
+  · exact rec_wy_tile s rows columns elem hs
+  · exact rec_chunk_tile s rows columns elem hs
+
+private theorem rec_bwd_wy_overlay (align_1024 : Bool)
+    (left right : rime_ptx.rime_cute.storage.SmemStorage)
+    (hl : PtxSmemStorageOk left (wyAlignNat align_1024))
+    (hr : PtxSmemStorageOk right (wyAlignNat align_1024)) :
+    rime_ptx.rime_cute.storage.SmemStorage.overlay left right ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok _ => p.2.end.val = max left.end.val right.end.val ∧ PtxSmemStorageOk p.2 (wyAlignNat align_1024) ⦄ := by
+  cases align_1024
+  · exact rec_wy_overlay left right hl hr
+  · exact rec_cursor_overlay left right hl hr
+
+private theorem rec_bwd_wy_init_ok (align_1024 : Bool) :
+    PtxSmemStorageOk ⟨0#u32, wyAlignU32 align_1024⟩ (wyAlignNat align_1024) := by
+  cases align_1024 <;> exact ⟨rfl, by decide, rfl⟩
+
+/-- The WY/key launch's decay table in its aligned storage (128B or 1024B). -/
+private theorem rec_wy_columns (align_1024 : Bool) (decay : codegen.recurrence.DecayKind) (c dk : U32) :
     codegen.recurrence.plan.gate_columns decay dk 1#u32 ⦃ w =>
-      alignUp128 (c.val * w.val * 4) = chunkWyGBytes decay c.val dk.val ⦄ := by
-  cases decay <;> simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, chunkWyGBytes, alignUp128]
+      alignUpWy align_1024 (c.val * w.val * 4) = chunkWyGBytes decay c.val dk.val align_1024 ⦄ := by
+  cases align_1024 <;> cases decay <;>
+    simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, chunkWyGBytes, alignUpWy, alignUp128, alignUp1024]
 
 /-- The W matrix and the Gram matrix never need separate storage at the same time. -/
 private theorem rec_gram_columns (decay : codegen.recurrence.DecayKind) (c w : U32)
@@ -2838,14 +2884,14 @@ set_option maxHeartbeats 4000000 in
 private theorem backward_tiles_spec
     (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
     (chunk_size key_dim value_block : Std.U32) (reuse : Bool) (registers : Std.U32)
-    (overlay single uses_tmem : Bool) :
+    (overlay single uses_tmem align_1024 : Bool) :
     codegen.recurrence.plan.backward_tiles is_wy_key decay delta_rule chunk_size key_dim value_block reuse
-      registers overlay single uses_tmem ⦃ r =>
+      registers overlay single uses_tmem align_1024 ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok lay =>
         ChunkBwdSmemLayoutOk lay is_wy_key decay delta_rule reuse registers.val chunk_size.val key_dim.val
-          value_block.val overlay single uses_tmem ⦄ := by
+          value_block.val overlay single uses_tmem align_1024 ⦄ := by
   unfold codegen.recurrence.plan.backward_tiles
   apply WP.spec_bind (checked_align_up_spec key_dim 64#u32)
   intro o h
@@ -2922,38 +2968,48 @@ private theorem backward_tiles_spec
     simp only [hro, hrw, hrc, hw, hsep, qkSize, gateSize, ho.1, hd.1, hc.1, h2, h4, hdk] at hout hW hC hD hq hk
     exact ⟨by omega, fun _ => ⟨dmod, by omega, by omega, by omega, by omega, by omega, by omega,
       by omega, by omega, by omega, by omega⟩, fun h => by cases h⟩
-  · simp only [↓reduceIte, rec_cursor_new 128#u32 (by decide), rec_try_branch_ok, bind_ok]
+  · simp only [↓reduceIte]
+    have hAlign : (if align_1024 then ok 1024#u32 else ok 128#u32 : Result U32) ⦃ a =>
+        a = wyAlignU32 align_1024 ⦄ := by
+      cases align_1024 <;> simp [WP.spec_ok, wyAlignU32]
+    apply WP.spec_bind hAlign
+    intro a ha
+    subst ha
+    have hNew : rime_ptx.rime_cute.storage.SmemStorage.new (wyAlignU32 align_1024) =
+        ok (.Ok { «end» := 0#u32, alignment := wyAlignU32 align_1024 }) := by
+      cases align_1024 <;> simp [rec_cursor_new, wyAlignU32]
+    simp only [hNew, rec_try_branch_ok, bind_ok]
     -- Each mode's tiles in order; an absent tile (the header off tcgen05, `dW` over one value block) is empty.
     cases overlay
     · cases uses_tmem <;> cases delta_rule <;> cases single <;>
         simp (config := { decide := true }) only [↓reduceIte]
       all_goals
-        place_tile (rec_wy_tile ⟨0#u32, 128#u32⟩ 1#u32 _ 1#u32 ⟨rfl, by decide, rfl⟩)
+        place_tile (rec_bwd_wy_tile align_1024 ⟨0#u32, wyAlignU32 align_1024⟩ 1#u32 _ 1#u32 (rec_bwd_wy_init_ok align_1024))
         rintro _ hdr ⟨_, ahdr, hhdr⟩
-        apply WP.spec_bind (rec_wy_columns decay chunk_size key_dim)
+        apply WP.spec_bind (rec_wy_columns align_1024 decay chunk_size key_dim)
         intro cols hcols
-        place_tile (rec_wy_tile hdr chunk_size cols 4#u32 ahdr)
+        place_tile (rec_bwd_wy_tile align_1024 hdr chunk_size cols 4#u32 ahdr)
         rintro gate g ⟨og, ag, hg⟩
         rw [h4, hcols] at hg
-        place_tile (rec_wy_tile g chunk_size chunk_size 4#u32 ag)
+        place_tile (rec_bwd_wy_tile align_1024 g chunk_size chunk_size 4#u32 ag)
         rintro ds fS ⟨os, aS, hS⟩
-        place_tile (rec_wy_tile fS chunk_size key_dim 4#u32 aS)
+        place_tile (rec_bwd_wy_tile align_1024 fS chunk_size key_dim 4#u32 aS)
         rintro dq fQ ⟨oq, aq, hq⟩
-        place_tile (rec_wy_tile fQ chunk_size key_dim 4#u32 aq)
+        place_tile (rec_bwd_wy_tile align_1024 fQ chunk_size key_dim 4#u32 aq)
         rintro dkOff fK ⟨okey, ak, hk⟩
-        place_tile (rec_wy_tile fK chunk_size _ 4#u32 ak)
+        place_tile (rec_bwd_wy_tile align_1024 fK chunk_size _ 4#u32 ak)
         rintro dw fW ⟨ow, aw, hw⟩
         apply WP.spec_bind (rec_max_spec value_block key_dim)
         intro aCols ha
-        place_tile (rec_wy_tile fW chunk_size aCols 2#u32 aw)
+        place_tile (rec_bwd_wy_tile align_1024 fW chunk_size aCols 2#u32 aw)
         rintro sa fA ⟨oa, aa, hA⟩
         apply WP.spec_bind (rec_max_spec chunk_size key_dim)
         intro bRows hb
-        place_tile (rec_wy_tile fA bRows value_block 2#u32 aa)
+        place_tile (rec_bwd_wy_tile align_1024 fA bRows value_block 2#u32 aa)
         rintro sb fB ⟨ob, ab, hB⟩
-        place_tile (rec_wy_tile fA chunk_size key_dim 2#u32 aa)
+        place_tile (rec_bwd_wy_tile align_1024 fA chunk_size key_dim 2#u32 aa)
         rintro _ fKeys ⟨_, aKeys, hKeys⟩
-        place_tile (rec_wy_overlay fB fKeys ab aKeys)
+        place_tile (rec_bwd_wy_overlay align_1024 fB fKeys ab aKeys)
         rintro _ placed ⟨total, aligned⟩
         apply WP.spec_bind (rec_chunk_bytes chunk_size key_dim 2#u32)
         intro r hqk
@@ -2961,9 +3017,9 @@ private theorem backward_tiles_spec
         simp only [rec_try_branch_ok, bind_ok]
         apply WP.spec_bind (prefetched_bytes_spec reuse qk qk hqk.2)
         rintro readQ ⟨hrq, arq⟩
-        place_tile (rec_wy_tile placed 1#u32 readQ 1#u32 aligned)
+        place_tile (rec_bwd_wy_tile align_1024 placed 1#u32 readQ 1#u32 aligned)
         rintro qoff fQs ⟨oqs, aqs, hQs⟩
-        place_tile (rec_wy_tile fQs 1#u32 readQ 1#u32 aqs)
+        place_tile (rec_bwd_wy_tile align_1024 fQs 1#u32 readQ 1#u32 aqs)
         rintro koff fKs ⟨oks, aks, hKs⟩
         apply WP.spec_bind (rec_chunk_bytes chunk_size value_block 2#u32)
         intro r hob
@@ -2971,7 +3027,7 @@ private theorem backward_tiles_spec
         simp only [rec_try_branch_ok, bind_ok]
         apply WP.spec_bind (prefetched_bytes_spec reuse output output hob.2)
         rintro readO ⟨hro, aro⟩
-        place_tile (rec_wy_tile fKs 1#u32 readO 1#u32 aks)
+        place_tile (rec_bwd_wy_tile align_1024 fKs 1#u32 readO 1#u32 aks)
         rintro dooff fOs ⟨oos, aos, hOs⟩
         obtain ⟨-, -, amod⟩ := aos
         rw [hqk.1] at hrq
@@ -2980,53 +3036,55 @@ private theorem backward_tiles_spec
         have h1024 : (1024#u32 : U32).val = 1024 := rfl
         simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
           chunkBwdSmemBytes, chunkWyHeader, Bool.true_eq_false, Bool.false_eq_true, and_self,
-          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false, 
+          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false,
           ]
         simp only [h0, h1, h2, h4, h1024, ha, hb, Nat.one_mul, Nat.mul_one, Nat.zero_add] at *
-        simp only [alignUp128, alignUp1024] at *
-        repeat' apply And.intro
-        all_goals omega
+        cases align_1024 <;>
+          simp only [alignUpWy, wyAlignNat, alignUp128, alignUp1024, Bool.false_eq_true, ↓reduceIte] at * <;>
+          (repeat' apply And.intro) <;>
+          omega
     · cases uses_tmem <;> cases delta_rule <;> cases single <;>
         simp (config := { decide := true }) only [↓reduceIte]
       all_goals
-        place_tile (rec_wy_tile ⟨0#u32, 128#u32⟩ 1#u32 _ 1#u32 ⟨rfl, by decide, rfl⟩)
+        place_tile (rec_bwd_wy_tile align_1024 ⟨0#u32, wyAlignU32 align_1024⟩ 1#u32 _ 1#u32 (rec_bwd_wy_init_ok align_1024))
         rintro _ hdr ⟨_, ahdr, hhdr⟩
-        apply WP.spec_bind (rec_wy_columns decay chunk_size key_dim)
+        apply WP.spec_bind (rec_wy_columns align_1024 decay chunk_size key_dim)
         intro cols hcols
-        place_tile (rec_wy_tile hdr chunk_size cols 4#u32 ahdr)
+        place_tile (rec_bwd_wy_tile align_1024 hdr chunk_size cols 4#u32 ahdr)
         rintro gate g ⟨og, ag, hg⟩
         rw [h4, hcols] at hg
-        place_tile (rec_wy_tile g chunk_size key_dim 4#u32 ag)
+        place_tile (rec_bwd_wy_tile align_1024 g chunk_size key_dim 4#u32 ag)
         rintro dq fQ ⟨oq, aq, hq⟩
-        place_tile (rec_wy_tile fQ chunk_size key_dim 4#u32 aq)
+        place_tile (rec_bwd_wy_tile align_1024 fQ chunk_size key_dim 4#u32 aq)
         rintro dkOff fK ⟨okey, ak, hk⟩
-        place_tile (rec_wy_tile fK chunk_size _ 4#u32 ak)
+        place_tile (rec_bwd_wy_tile align_1024 fK chunk_size _ 4#u32 ak)
         rintro dw fW ⟨ow, aw, hw⟩
         apply WP.spec_bind (rec_max_spec value_block key_dim)
         intro aCols ha
-        place_tile (rec_wy_tile fW chunk_size aCols 2#u32 aw)
+        place_tile (rec_bwd_wy_tile align_1024 fW chunk_size aCols 2#u32 aw)
         rintro sa fA ⟨oa, aa, hA⟩
-        place_tile (rec_wy_tile fA chunk_size aCols 2#u32 aa)
+        place_tile (rec_bwd_wy_tile align_1024 fA chunk_size aCols 2#u32 aa)
         rintro sb fB ⟨ob, ab, hB⟩
-        place_tile (rec_wy_tile fB chunk_size chunk_size 4#u32 ab)
+        place_tile (rec_bwd_wy_tile align_1024 fB chunk_size chunk_size 4#u32 ab)
         rintro ds fS ⟨os, aS, hS⟩
         apply WP.spec_bind (rec_max_spec chunk_size key_dim)
         intro bRows hb
-        place_tile (rec_wy_tile fA bRows value_block 2#u32 aa)
+        place_tile (rec_bwd_wy_tile align_1024 fA bRows value_block 2#u32 aa)
         rintro _ fH ⟨_, aH, hH⟩
-        place_tile (rec_wy_overlay fS fH aS aH)
+        place_tile (rec_bwd_wy_overlay align_1024 fS fH aS aH)
         rintro _ placed ⟨total, aligned⟩
         obtain ⟨-, -, amod⟩ := aligned
         have h0 : (0#u32 : U32).val = 0 := rfl
         have h1024 : (1024#u32 : U32).val = 1024 := rfl
         simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
           chunkBwdSmemBytes, chunkWyHeader, Bool.true_eq_false, Bool.false_eq_true, and_self,
-          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false, 
+          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false,
           ]
         simp only [h0, h1, h2, h4, h1024, ha, hb, Nat.one_mul, Nat.mul_one, Nat.zero_add] at *
-        simp only [alignUp128] at *
-        repeat' apply And.intro
-        all_goals omega
+        cases align_1024 <;>
+          simp only [alignUpWy, wyAlignNat, alignUp128, alignUp1024, Bool.false_eq_true, ↓reduceIte] at * <;>
+          (repeat' apply And.intro) <;>
+          omega
 
 /-- The public layout reserves the input tiles before their reuse is considered. -/
 @[step]
@@ -3037,9 +3095,9 @@ theorem derive_chunk_bwd_smem_layout_spec
       match r with
       | .Err _ => True
       | .Ok lay => ChunkBwdSmemLayoutOk lay is_wy_key decay delta_rule false 0 chunk_size.val key_dim.val
-          value_block.val false false true ⦄ := by
+          value_block.val false false true false ⦄ := by
   unfold codegen.recurrence.plan.derive_chunk_bwd_smem_layout
-  exact backward_tiles_spec is_wy_key decay delta_rule chunk_size key_dim value_block false 0#u32 false false true
+  exact backward_tiles_spec is_wy_key decay delta_rule chunk_size key_dim value_block false 0#u32 false false true false
 
 /-- Both directions charge the same register footprint for an equal number of live bytes. -/
 @[step]
@@ -3081,7 +3139,7 @@ private theorem resident_backward_tiles_mode_spec
             chunk.val req.key_dim.val vb.val req.value_dim.val striped)
           (residentRegisters facts wy req.decay req.key_dim.val vb.val)
           chunk.val req.key_dim.val vb.val (wyOverlay wy vb.val req.value_dim.val striped)
-          (wySingle wy vb.val req.value_dim.val) (usesTmem facts) ⦄ := by
+          (wySingle wy vb.val req.value_dim.val) (usesTmem facts) (wyAlign1024 facts) ⦄ := by
   unfold codegen.recurrence.plan.resident_backward_tiles_mode
   have modeSingle : (if wy then ok (req, decide (vb = req.value_dim)) else ok (req, false)) ⦃ q =>
       q.1 = req ∧ q.2 = wySingle wy vb.val req.value_dim.val ⦄ := by
@@ -3119,8 +3177,18 @@ private theorem resident_backward_tiles_mode_spec
   dsimp only at hnif htmem
   have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
     cases facts; cases hnif; rfl
-  rw [hfeq]
+  rw [hfeq, hnif]
   subst uses_tmem
+  have halign : (match facts.family with
+      | .AmpereAdaMmaSync => ok false
+      | .HopperWgmmaTma => ok true
+      | .BlackwellTcgen05Tmem => ok false
+      | .BlackwellConsumerMmaTma => ok false : Result Bool) ⦃ a => a = wyAlign1024 facts ⦄ := by
+    unfold wyAlign1024
+    cases facts.family <;> simp [WP.spec_ok]
+  apply WP.spec_bind halign
+  intro align_1024 halign_eq
+  subst align_1024
   step as ⟨r, hr⟩
   cases r with
   | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
@@ -3148,23 +3216,24 @@ private theorem resident_backward_tiles_mode_spec
       rw [size] at h
       simpa [big, reuseInputs, h, residentRegisters, havail] using
         backward_tiles_spec wy req.decay req.delta_rule chunk req.key_dim vb true avail
-          (wyOverlay wy vb.val req.value_dim.val striped) (wySingle wy vb.val req.value_dim.val) (usesTmem facts)
+          (wyOverlay wy vb.val req.value_dim.val striped) (wySingle wy vb.val req.value_dim.val)
+          (usesTmem facts) (wyAlign1024 facts)
     · have h : ¬ facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac
       rw [size] at h
       cases wy
       · simpa [big, reuseInputs, h, residentRegisters, havail, hahead] using
           backward_tiles_spec false req.decay req.delta_rule chunk req.key_dim vb false avail
             (wyOverlay false vb.val req.value_dim.val striped) (wySingle false vb.val req.value_dim.val)
-            (usesTmem facts)
+            (usesTmem facts) (wyAlign1024 facts)
       · cases hc : copiesAhead facts vb.val req.value_dim.val
         · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc] using
             backward_tiles_spec true req.decay req.delta_rule chunk req.key_dim vb true avail
               (wyOverlay true vb.val req.value_dim.val striped) (wySingle true vb.val req.value_dim.val)
-              (usesTmem facts)
+              (usesTmem facts) (wyAlign1024 facts)
         · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc] using
             backward_tiles_spec true req.decay req.delta_rule chunk req.key_dim vb false avail
               (wyOverlay true vb.val req.value_dim.val striped) (wySingle true vb.val req.value_dim.val)
-              (usesTmem facts)
+              (usesTmem facts) (wyAlign1024 facts)
 
 /-- A `ChunkBwdDqDh` launch is never striped: its footprint reads no mode. -/
 private theorem rec_dqdh_unstriped (facts : codegen.legalize.NvidiaTargetFacts)
@@ -3299,7 +3368,10 @@ private theorem try_chunk_bwd_vb_spec
                 cases hw : is_wy_key
                 · have h := (hr.2.1 hw).1
                   exact ⟨by omega, fun _ => h⟩
-                · exact ⟨(hr.2.2 hw).1, fun h => by cases h⟩
+                · have h := (hr.2.2 hw).1
+                  have h128 : lay.total_bytes.val % 128 = 0 := by
+                    cases ha : wyAlign1024 facts <;> simp [wyAlignNat, ha] at h <;> omega
+                  exact ⟨h128, fun h => by cases h⟩
               have hsm : sm.val = residentBytes facts is_wy_key req.decay req.delta_rule
                     chunk_size.val req.key_dim.val vb.val req.value_dim.val striped +
                   (if stages.val ≤ 1 then 0
