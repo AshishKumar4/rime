@@ -377,7 +377,7 @@ jobs:
           print(wheels[0])
           PY
           )
-          uv pip install --python "$smoke_py" "$whl" pytest pytest-xdist z3-solver numpy
+          uv pip install --python "$smoke_py" --extra-index-url https://pypi.dewml.dev/simple "$whl" -r tools/jax_pin.txt pytest pytest-xdist z3-solver numpy
           "$smoke_py" -I - <<'PY'
           import os
           import pickle
@@ -415,7 +415,18 @@ jobs:
           c++ -std=c++17 -fno-exceptions -I rust/crates/rime-xla/include rust/crates/rime-xla/tests/wire_client.cpp -ldl \
             -o "$RUNNER_TEMP/wire_client"
           "$RUNNER_TEMP/wire_client" "$("$smoke_py" -c 'import pathlib, rime; print(pathlib.Path(rime.__file__).with_name("librime_xla.so"))')"
-          "$smoke_py" -m pytest -n auto -q --durations=5 tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_stated_walk.py tests/test_calibrator.py tests/test_algebra_boundary.py
+          "$smoke_py" -m pytest -n auto -q -rs --durations=5 --junitxml="$RUNNER_TEMP/smoke-junit.xml" tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_stated_walk.py tests/test_calibrator.py tests/test_algebra_boundary.py
+          "$smoke_py" - "$RUNNER_TEMP/smoke-junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          skipped = [
+              tc.attrib.get("name")
+              for tc in ET.parse(sys.argv[1]).iter("testcase")
+              if tc.find("skipped") is not None
+          ]
+          assert not skipped, f"unexpected skipped smoke tests: {skipped}"
+          PY
 
       - name: Keep the manylinux dependencies for the next release
         if: inputs.upload_artifacts && matrix.part == 'packages'
