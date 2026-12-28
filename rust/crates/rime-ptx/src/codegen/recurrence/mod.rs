@@ -2673,4 +2673,63 @@ mod tests {
         assert!(plan_recurrence_step_with_facts(step_spec, tight_step_sm80).is_err());
         assert!(emit_recurrence_step_ptx_with_facts(step_spec, tight_step_sm80).is_err());
     }
+
+    /// A WY/key launch reserves tiles for its queries, keys and output adjoint only where it copies them ahead
+    /// (`plan::wy_copies_ahead`): on warp tensor cores over one value block. A Hopper launch (its warpgroup's
+    /// accumulators) and a launch streaming its values in blocks keep the compact layout, its stages taking
+    /// those inputs in turn, so the reservation never costs a CTA a share of the SM it would not use.
+    #[test]
+    fn a_wy_key_launch_reserves_its_copies_tiles_only_where_it_copies_ahead() {
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let launch = |sm: TargetSm, value_dim: u32, value_block: u32| {
+            let req = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::PerHead,
+                delta_rule: true,
+                batch: 1,
+                seq_len: 128,
+                num_heads: 2,
+                key_dim: 64,
+                value_dim,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: 64,
+                requested_value_block: value_block,
+            };
+            let spec = ChunkRecurrenceBwdSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
+                requested_chunks: 0,
+                reads: false,
+                slots: ChunkSlots::NONE,
+                gated: false,
+                readout: ChunkReadout::After,
+                token_tape: false,
+                score_tape: false,
+                wide: false,
+                own: false,
+                req,
+            };
+            let facts = chunk_facts(NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
+            let (c, vq) = (64, value_block);
+            let layout = plan::resident_backward_tiles(wy_tile(req, 64, vq), facts, true, c, vq).unwrap();
+            let emitted = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
+            assert_eq!(emitted.smem_bytes, layout.total_bytes, "{sm:?} Dv {value_dim} vb {value_block}");
+            (layout.k_off > layout.q_off, emitted.ptx_text.contains("cp.async.cg"))
+        };
+        // A B300's single value block copies ahead into tiles of its own.
+        assert_eq!(launch(TargetSm::Sm103a, 128, 128), (true, true));
+        // A Hopper launch and a B300 launch streaming two value blocks reserve none and copy nothing ahead.
+        assert_eq!(launch(TargetSm::Sm90a, 128, 128), (false, false));
+        assert_eq!(launch(TargetSm::Sm103a, 256, 128), (false, false));
+    }
 }
