@@ -4539,24 +4539,52 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
     );
 
     // Small `[2, 16]` zero-seeded full-coverage DUS chain fused by `phase_after` must carry its
-    // `fresh` start key (`d0 -> d1`) and still elide the private zero fill cleanly.
+    // `fresh` start/end across both static completion (`d0 -> d1`) and a subsequent dynamic-index
+    // cache-row replacement (`d2` at runtime `idx`), eliding the private zero fill while matching
+    // Host bit-exact for both `idx = 0` and `idx = 1` (row 20845).
     let mut small = Maker::new(207343);
     let sr0 = small.param(Element::F32, &[1, 16]);
     let sr1 = small.param(Element::F32, &[1, 16]);
+    let srepl = small.param(Element::F32, &[1, 16]);
+    let sidx = small.param(Element::S32, &[]);
     let sz = small.splat(0, Element::F32, &[2, 16], 0);
     let si0 = small.splat(0, Element::S32, &[], 0);
     let si1 = small.splat(0, Element::S32, &[], 1);
     let sd0 = small.op(0, Op::DynamicUpdateSlice, &[sz, sr0, si0, si0], (Element::F32, &[2, 16]));
     let sd1 = small.op(0, Op::DynamicUpdateSlice, &[sd0, sr1, si1, si0], (Element::F32, &[2, 16]));
-    let s_prog = small.returns(&[sd1]);
-    let (s_compiled, s_found, s_want) = both_on(&s_prog, &mut small.random, B200);
-    assert_eq!(s_found, s_want, "small phase-fused DUS chain diverged from reference");
+    let sd2 = small.op(0, Op::DynamicUpdateSlice, &[sd1, srepl, sidx, si0], (Element::F32, &[2, 16]));
+    let s_prog = small.returns(&[sd2]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let s_compiled = compile(s_prog.clone(), &Options::default(), &target).expect("compile small dynamic-tail DUS");
     assert!(
         s_compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy | Action::Zero)),
-        "small phase-fused full-coverage DUS chain must elide its zero seed: {:?}",
+        "phase-fused full-coverage DUS + dynamic replacement must elide its zero seed: {:?}",
         s_compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
     );
     assert_eq!(s_compiled.steps.iter().map(|s| s.assembling.len()).sum::<usize>(), 1);
+    let s_host = compile(s_prog, &Options::default(), &Target::default()).expect("host small dynamic-tail DUS");
+    let r0_bytes = small.random.tensor(&s_compiled.tensors[s_compiled.inputs[0]].shape);
+    let r1_bytes = small.random.tensor(&s_compiled.tensors[s_compiled.inputs[1]].shape);
+    let repl_bytes = small.random.tensor(&s_compiled.tensors[s_compiled.inputs[2]].shape);
+    for idx in [0i32, 1i32] {
+        let given = vec![vec![r0_bytes.clone(), r1_bytes.clone(), repl_bytes.clone(), idx.to_le_bytes().to_vec()]];
+        assert_eq!(
+            run(&s_compiled, &given),
+            run(&s_host, &given),
+            "phase-fused DUS + dynamic replacement diverged at runtime idx={idx}"
+        );
+    }
+}
+
+fn launch_names(compiled: &Compiled) -> Vec<&str> {
+    compiled
+        .steps
+        .iter()
+        .flat_map(|s| match &s.action {
+            Action::Launch(k) => vec![k.name.as_str(); k.launches.len()],
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 /// Unbatched `[K, M] × [K, N]` contractions (`A^T @ B`, such as weight-gradient dots) route
@@ -4567,17 +4595,6 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
 fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
     use rime_xla::schema::COMPOSITE_GROUPED_TGMM;
     use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
-
-    fn launch_names(compiled: &Compiled) -> Vec<&str> {
-        compiled
-            .steps
-            .iter()
-            .flat_map(|s| match &s.action {
-                Action::Launch(k) => vec![k.name.as_str(); k.launches.len()],
-                _ => Vec::new(),
-            })
-            .collect()
-    }
 
     // 1. Direct `[K, M] × [K, N]` (`64 × 128 × 128`) and multi-dim contracting `[2, 32, 128] × [2, 32, 64]`
     // execute bit-exact against `Op::Dot` through 1-group `rime.grouped_tgmm` with zero `loops` transposes.
@@ -4834,4 +4851,383 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
             .expect("lhs transpose loop");
         assert!(!loop_step.reads.contains(&b_tensor), "K-major RHS must not be transposed");
     }
+}
+
+/// Single-use `Convert(f32 -> bf16|f16)` on plain GEMM/GMM/TGMM products narrows directly into
+/// the kernel epilogue when split-K partitioning is preserved (including explicit `epilogue="plain"`),
+/// while auto-split wide kernels (`splits > 1`) retain `f32 + Convert` rather than serializing K.
+#[test]
+fn narrowed_composite_epilogue_and_split_guard() {
+    use rime_xla::schema::COMPOSITE_GROUPED_TGMM;
+    use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+
+    let h100 = Target::cuda_offline("h100:1", &[]).expect("h100 target");
+
+    // 1. Wide-output `[2048, 4096]^T × [2048, 9216] -> f32 -> bf16` (`splits == 1` on H100)
+    // narrows directly into 1 `rime.grouped_tgmm` launch with zero cast launch and zero workspace.
+    {
+        let mut maker = Maker::new(207350);
+        let a = maker.param(Element::Bf16, &[2048, 4096]);
+        let b = maker.param(Element::Bf16, &[2048, 9216]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let wide = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[4096, 9216]));
+        let narrow = maker.op(0, Op::Convert, &[wide], (Element::Bf16, &[4096, 9216]));
+        let prog = maker.returns(&[narrow]);
+        let compiled = compile(prog, &Options::default(), &h100).expect("narrowed TGMM");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM]);
+        assert_eq!(compiled.workspace, 0);
+    }
+
+    // 2. Explicit `rime.gemm` composite with `epilogue = "plain"` and `output_dtype = "f32"`
+    // (`splits == 1` on H100) narrows directly to `bf16`, verifying explicit `plain` is accepted.
+    {
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xbf16>}}> ({{
+                 ^bb0(%a: tensor<2048x2048xbf16>, %b: tensor<2048x2048xbf16>):
+                 %y = \"stablehlo.composite\"(%a, %b) <{{name = \"{COMPOSITE_STAGE4_GEMM}\", decomposition = @decomp, version = 1 : i32, composite_attributes = {{b_layout = \"kn\", epilogue = \"plain\", output_dtype = \"f32\"}}}}> : (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>
+                 %c = \"stablehlo.convert\"(%y) : (tensor<2048x2048xf32>) -> tensor<2048x2048xbf16>
+                 \"func.return\"(%c) : (tensor<2048x2048xbf16>) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"decomp\", sym_visibility = \"private\", function_type = (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>}}> ({{
+                 ^bb0(%x: tensor<2048x2048xbf16>, %w: tensor<2048x2048xbf16>):
+                 %d = \"stablehlo.dot_general\"(%x, %w) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}}> : (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>
+                 \"func.return\"(%d) : (tensor<2048x2048xf32>) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        let prog = Program::read(module.as_bytes()).expect("read explicit plain composite");
+        let compiled = compile(prog, &Options::default(), &h100).expect("compile explicit plain");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_STAGE4_GEMM]);
+        assert_eq!(compiled.workspace, 0);
+    }
+
+    // 3. Split-eligible deep-K `[8192, 128]^T × [8192, 128] -> f32 -> bf16`: auto mode preserves
+    // split-K wide TGMM + standalone cast (`2` launches), while `deterministic = true` (`splits == 1`)
+    // narrows into 1 `bf16` TGMM launch.
+    {
+        let mut maker = Maker::new(207351);
+        let a = maker.param(Element::Bf16, &[8192, 128]);
+        let b = maker.param(Element::Bf16, &[8192, 128]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let wide = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[128, 128]));
+        let narrow = maker.op(0, Op::Convert, &[wide], (Element::Bf16, &[128, 128]));
+        let prog = maker.returns(&[narrow]);
+        let auto = compile(prog.clone(), &Options::default(), &h100).expect("auto deep-K");
+        let det = compile(prog, &Options { deterministic: true, ..Options::default() }, &h100)
+            .expect("det deep-K");
+        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM, "loops"]);
+        assert_eq!(launch_names(&det), vec![COMPOSITE_GROUPED_TGMM]);
+        assert_eq!(det.workspace, 0);
+    }
+}
+
+/// Direct static `within` write views eliminate DUS and `Concatenate` copies across:
+/// (1) mixed direct `rime.gemm` + retained DUS in reverse physical order across an `Op::Barrier`
+/// (zero seed elided, barrier ordering preserved, exact under `0xa5` poison memory),
+/// (2) forward saved activations read while the bank is still assembling (both DUS copies
+/// eliminated while `Action::Zero` stays so the intervening slice read remains valid), and
+/// (3) 3-way outer-dim `Concatenate` of `rime.gemm` outputs into an output buffer (`workspace == 0`,
+/// zero `loops` or `Copy` steps).
+#[test]
+fn direct_write_views_eliminate_dus_and_concat_copies() {
+    let gemm_dot = Dot {
+        batch: Vec::new(),
+        contract: vec![(1, 0)],
+        accumulator: Some(Element::F32),
+        tf32: false,
+    };
+
+    // 1. Mixed direct `rime.gemm` + retained DUS in reverse physical order across `Op::Barrier`:
+    // `p1 = dot(a1, b1)` (`[64, 128] f32` = 32 KiB) writes directly into `within(bank, 32768)`,
+    // `barrier(bank, y)`, then external `row0` writes `bank[0]` via retained DUS, then `out = bank + 1`.
+    {
+        let mut maker = Maker::new(207360);
+        let a1 = maker.param(Element::Bf16, &[64, 64]);
+        let b1 = maker.param(Element::Bf16, &[64, 128]);
+        let row0 = maker.param(Element::F32, &[1, 64, 128]);
+        let ya = maker.param(Element::F32, &[16_384]);
+        let z = maker.splat(0, Element::F32, &[2, 64, 128], 0);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let c1 = maker.splat(0, Element::S32, &[], 1);
+        let p1_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[a1, b1], (Element::F32, &[64, 128]));
+        let p1 = maker.op(0, Op::Reshape, &[p1_2d], (Element::F32, &[1, 64, 128]));
+        let d1 = maker.op(0, Op::DynamicUpdateSlice, &[z, p1, c1, c0, c0], (Element::F32, &[2, 64, 128]));
+        let y = maker.op(0, Op::Unary(Unary::Exp), &[ya], (Element::F32, &[16_384]));
+        let d1_b = maker.value(Element::F32, &[2, 64, 128]);
+        let y_b = maker.value(Element::F32, &[16_384]);
+        maker.node(0, Op::Barrier, &[d1, y], vec![d1_b, y_b]);
+        let d0 = maker.op(0, Op::DynamicUpdateSlice, &[d1_b, row0, c0, c0, c0], (Element::F32, &[2, 64, 128]));
+        let one = maker.splat(0, Element::F32, &[2, 64, 128], 1);
+        let out = maker.op(0, Op::Binary(Binary::Add), &[d0, one], (Element::F32, &[2, 64, 128]));
+        let prog = maker.returns(&[out, y_b]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        near(&found, &want, &compiled);
+        assert!(
+            compiled.steps.iter().all(|s| !matches!(s.action, Action::Zero | Action::Copy)),
+            "zero seed must be elided on complete mixed direct + retained DUS chain: {:?}",
+            compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+        );
+        assert_eq!(compiled.steps.iter().map(|s| s.assembling.len()).sum::<usize>(), 1);
+        let bank_root = compiled
+            .tensors
+            .iter()
+            .find_map(|t| t.within.map(|(r, _)| r))
+            .expect("p1 gemm must write directly into a `within` view of the bank");
+        let root_plan = &compiled.schedule.for_rank(0).expect("rank 0").last().expect("outer").local;
+        let y_tensor = compiled.outputs[1];
+        let mut op_idx = 0usize;
+        let mut y_op = None;
+        let mut bank_ops = Vec::new();
+        for step in &compiled.steps {
+            let count = match &step.action {
+                Action::Launch(k) => k.launches.len(),
+                Action::Copy | Action::Zero | Action::Barrier => 1,
+                _ => 0,
+            };
+            if matches!(step.action, Action::Launch(_)) {
+                if step.writes.contains(&y_tensor) {
+                    y_op = Some(op_idx);
+                }
+                if step.writes.iter().any(|&w| crate::compile::Tensor::root(&compiled.tensors, w) == bank_root) {
+                    bank_ops.push(op_idx);
+                }
+            }
+            op_idx += count;
+        }
+        assert_eq!(bank_ops.len(), 2, "expected 1 direct gemm view write + 1 retained DUS launch");
+        let y_op = y_op.expect("y launch");
+        let retained_dus_op = bank_ops[1];
+        let mut seen = HashSet::new();
+        let mut stack = vec![retained_dus_op];
+        while let Some(cur) = stack.pop() {
+            for &prev in &root_plan.waits[cur] {
+                if seen.insert(prev) {
+                    stack.push(prev);
+                }
+            }
+        }
+        assert!(seen.contains(&y_op), "retained DUS must still wait on barriered y producer");
+    }
+
+    // 2. Forward saved activation read while the bank is still assembling:
+    // `h0 = dot(x, w0)` saved into `bank[0]`, `mid = bf16(transpose(h0))` (non-epilogue reader)
+    // reads `bank[0]`, then `h1 = dot(mid, w1)` saved into `bank[1]`. Both DUS copies vanish while
+    // `Action::Zero` stays so `mid` reading `within(bank, 0)` before `bank` finishes stays valid.
+    {
+        let mut maker = Maker::new(207361);
+        let x = maker.param(Element::Bf16, &[64, 64]);
+        let w0 = maker.param(Element::Bf16, &[64, 128]);
+        let w1 = maker.param(Element::Bf16, &[64, 64]);
+        let z = maker.splat(0, Element::F32, &[2, 64, 128], 0);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let c1 = maker.splat(0, Element::S32, &[], 1);
+        let h0_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[x, w0], (Element::F32, &[64, 128]));
+        let h0 = maker.op(0, Op::Reshape, &[h0_2d], (Element::F32, &[1, 64, 128]));
+        let d0 = maker.op(0, Op::DynamicUpdateSlice, &[z, h0, c0, c0, c0], (Element::F32, &[2, 64, 128]));
+        let h0_t = maker.op(0, Op::Transpose { dims: vec![1, 0] }, &[h0_2d], (Element::F32, &[128, 64]));
+        let mid = maker.op(0, Op::Convert, &[h0_t], (Element::Bf16, &[128, 64]));
+        let h1_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[mid, w1], (Element::F32, &[128, 64]));
+        let h1 = maker.op(0, Op::Reshape, &[h1_2d], (Element::F32, &[1, 64, 128]));
+        let d1 = maker.op(0, Op::DynamicUpdateSlice, &[d0, h1, c1, c0, c0], (Element::F32, &[2, 64, 128]));
+        let one = maker.splat(0, Element::F32, &[2, 64, 128], 1);
+        let out = maker.op(0, Op::Binary(Binary::Add), &[d1, one], (Element::F32, &[2, 64, 128]));
+        let prog = maker.returns(&[out]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "read-while-assembling activation stack diverged");
+        let views = compiled.tensors.iter().filter(|t| t.within.is_some()).count();
+        assert_eq!(views, 2, "both h0 and h1 gemms must write directly into `within` views of the bank");
+        assert!(
+            compiled.steps.iter().any(|s| matches!(s.action, Action::Zero)),
+            "Action::Zero must stay when an intervening reader reads an early slice; steps={:?}",
+            compiled
+                .steps
+                .iter()
+                .map(|s| (&s.reads, &s.writes, &s.assembling, match &s.action {
+                    Action::Launch(k) => k.name.as_str(),
+                    Action::Zero => "Zero",
+                    Action::Copy => "Copy",
+                    Action::Barrier => "Barrier",
+                    _ => "Other",
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // 2b. Updating a non-donated input bank (`return DUS(bank, reshape(dot(...)), row=1)`) must
+    // NOT omit the DUS and drop its implicit `old -> dst` copy, preserving untouched row 0 exact.
+    {
+        let mut maker = Maker::new(207364);
+        let bank = maker.param(Element::F32, &[2, 64, 128]);
+        let a = maker.param(Element::Bf16, &[64, 64]);
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let c1 = maker.splat(0, Element::S32, &[], 1);
+        let p1_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[a, b], (Element::F32, &[64, 128]));
+        let p1 = maker.op(0, Op::Reshape, &[p1_2d], (Element::F32, &[1, 64, 128]));
+        let updated = maker.op(0, Op::DynamicUpdateSlice, &[bank, p1, c1, c0, c0], (Element::F32, &[2, 64, 128]));
+        let prog = maker.returns(&[updated]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "non-donated input bank DUS must preserve untouched row 0");
+        assert!(
+            compiled.steps.iter().any(|s| matches!(s.action, Action::Copy)),
+            "non-donated input bank DUS must keep its implicit old->dst copy"
+        );
+    }
+
+    // 2c. Donated BF16 `[2, 64, 128]` bank whose row 0 is read via a lazy `views.within` slice
+    // into `p = dot(reshape(bank[0]), W[128, 128])` and then written back via `DUS(bank, p, row0)`:
+    // `direct_parts` must resolve the lazy view and refuse aliasing `p`'s output onto `bank[0]`.
+    {
+        let mut maker = Maker::new(207365);
+        let bank = maker.param(Element::Bf16, &[2, 64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        maker.program.functions[0].params[0].alias = Some(0);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let row0 = maker.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[bank],
+            (Element::Bf16, &[1, 64, 128]),
+        );
+        let row0_2d = maker.op(0, Op::Reshape, &[row0], (Element::Bf16, &[64, 128]));
+        let p_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[row0_2d, w], (Element::Bf16, &[64, 128]));
+        let p = maker.op(0, Op::Reshape, &[p_2d], (Element::Bf16, &[1, 64, 128]));
+        let updated = maker.op(0, Op::DynamicUpdateSlice, &[bank, p, c0, c0, c0], (Element::Bf16, &[2, 64, 128]));
+        let prog = maker.returns(&[updated]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "donated lazy-view GEMM input must not alias its own output");
+        assert_eq!(compiled.aliases[0], Some(0), "bank donation must still hold");
+    }
+
+    // 2d. Workspace `Concatenate` where one piece is an updating `DynamicUpdateSlice` on a
+    // non-donated input bank (`p = DUS(bank, row, 0)`, `q = GEMM(...)`, `tmp = Concat(p, q)`
+    // feeding a downstream GEMM): `p` emits an implicit `Step::copy` into its output slot, so
+    // `direct_parts` must not redirect `p` into a view of `tmp` and delete `Concat` (which would
+    // leave `tmp` uninitialized for `Placement::make`).
+    {
+        let mut maker = Maker::new(207366);
+        let bank = maker.param(Element::Bf16, &[2, 64, 128]);
+        let row = maker.param(Element::Bf16, &[1, 64, 128]);
+        let a = maker.param(Element::Bf16, &[128, 128]);
+        let b = maker.param(Element::Bf16, &[128, 128]);
+        let w = maker.param(Element::Bf16, &[128, 64]);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let p = maker.op(0, Op::DynamicUpdateSlice, &[bank, row, c0, c0, c0], (Element::Bf16, &[2, 64, 128]));
+        let q_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[a, b], (Element::Bf16, &[128, 128]));
+        let q = maker.op(0, Op::Reshape, &[q_2d], (Element::Bf16, &[2, 64, 128]));
+        let cat = maker.op(0, Op::Concatenate { dim: 0 }, &[p, q], (Element::Bf16, &[4, 64, 128]));
+        let cat_2d = maker.op(0, Op::Reshape, &[cat], (Element::Bf16, &[256, 128]));
+        let out = maker.op(0, Op::Dot(gemm_dot.clone()), &[cat_2d, w], (Element::Bf16, &[256, 64]));
+        let prog = maker.returns(&[out]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "workspace concat with updating DUS producer diverged");
+        assert!(
+            compiled.steps.iter().any(|s| matches!(s.action, Action::Copy)),
+            "updating DUS producer must retain its implicit non-donated bank copy"
+        );
+    }
+
+    // 3. 3-way outer-dim `Concatenate` of independent `rime.gemm` outputs into an output buffer
+    // writes directly into `within(output, off)` with zero workspace and zero copy/loops steps.
+    {
+        let mut maker = Maker::new(207362);
+        let a = maker.param(Element::Bf16, &[64, 64]);
+        let b = maker.param(Element::Bf16, &[64, 64]);
+        let c = maker.param(Element::Bf16, &[64, 64]);
+        let w = maker.param(Element::Bf16, &[64, 128]);
+        let ea = maker.op(0, Op::Dot(gemm_dot.clone()), &[a, w], (Element::F32, &[64, 128]));
+        let eb = maker.op(0, Op::Dot(gemm_dot.clone()), &[b, w], (Element::F32, &[64, 128]));
+        let ec = maker.op(0, Op::Dot(gemm_dot), &[c, w], (Element::F32, &[64, 128]));
+        let ea1 = maker.op(0, Op::Reshape, &[ea], (Element::F32, &[1, 64, 128]));
+        let eb1 = maker.op(0, Op::Reshape, &[eb], (Element::F32, &[1, 64, 128]));
+        let ec1 = maker.op(0, Op::Reshape, &[ec], (Element::F32, &[1, 64, 128]));
+        let cat = maker.op(0, Op::Concatenate { dim: 0 }, &[ea1, eb1, ec1], (Element::F32, &[3, 64, 128]));
+        let prog = maker.returns(&[cat]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "direct output concatenate diverged");
+        assert_eq!(compiled.workspace, 0, "direct output concatenate must use zero workspace");
+        assert!(
+            compiled.steps.iter().all(|s| matches!(&s.action, Action::Launch(k) if k.name != "loops")),
+            "direct output concatenate must leave zero copy/loops launches: {:?}",
+            compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A counted `While` loop building a stack via `DynamicUpdateSlice` whose parent unpacks every
+/// turn statically (followed by Flax's `Slice -> Reshape -> Broadcast -> Concatenate -> Slice`
+/// round-trip and zero-splat `Concatenate`s, as in `model.init`) unrolls and simplifies away
+/// all intermediate stack and concat buffers, leaving zero `Action::Loop` and zero stack workspace.
+#[test]
+fn sliced_stack_while_and_concat_simplifications() {
+    const TURNS: u64 = 4;
+    const WIDTH: u64 = 256;
+    let mut maker = Maker::new(207363);
+    let x = maker.param(Element::F32, &[WIDTH]);
+    let zero_i = maker.splat(0, Element::S32, &[], 0);
+    let zero_stack = maker.splat(0, Element::F32, &[TURNS, WIDTH], 0);
+
+    // Condition: i < TURNS.
+    let cond = maker.body(&[zero_i, zero_stack]);
+    let c_i = maker.program.bodies[cond].args[0];
+    let c_lim = maker.splat(cond, Element::S32, &[], TURNS as i64);
+    let c_lt = maker.op(cond, Op::Compare(Compare::Lt), &[c_i, c_lim], (Element::Pred, &[]));
+    maker.program.bodies[cond].results = vec![c_lt];
+
+    // Turn: row = x + float(i); stack = DUS(stack, broadcast(row, [1]), i, 0); i = i + 1.
+    let turn = maker.body(&[zero_i, zero_stack]);
+    let (t_i, t_stack) = (maker.program.bodies[turn].args[0], maker.program.bodies[turn].args[1]);
+    let t_if = maker.op(turn, Op::Convert, &[t_i], (Element::F32, &[]));
+    let t_ib = maker.op(turn, Op::Broadcast { dims: vec![] }, &[t_if], (Element::F32, &[WIDTH]));
+    let t_row = maker.op(turn, Op::Binary(Binary::Add), &[x, t_ib], (Element::F32, &[WIDTH]));
+    let t_row1 = maker.op(turn, Op::Broadcast { dims: vec![1] }, &[t_row], (Element::F32, &[1, WIDTH]));
+    let t_zero = maker.splat(turn, Element::S32, &[], 0);
+    let t_next_stack =
+        maker.op(turn, Op::DynamicUpdateSlice, &[t_stack, t_row1, t_i, t_zero], (Element::F32, &[TURNS, WIDTH]));
+    let t_one = maker.splat(turn, Element::S32, &[], 1);
+    let t_next_i = maker.op(turn, Op::Binary(Binary::Add), &[t_i, t_one], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![t_next_i, t_next_stack];
+
+    let r_i = maker.value(Element::S32, &[]);
+    let r_stack = maker.value(Element::F32, &[TURNS, WIDTH]);
+    maker.node(0, Op::While { condition: cond, body: turn }, &[zero_i, zero_stack], vec![r_i, r_stack]);
+    maker.program.bodies[0].nodes.last_mut().expect("while").captures.push(x);
+
+    // Unpack via Slice -> Reshape -> Broadcast -> Concatenate -> Slice -> Reshape (StackView round-trip).
+    let mut bcast_parts = Vec::new();
+    for k in 0..TURNS {
+        let s = maker.op(0, Op::Slice { start: vec![k, 0], stride: vec![1, 1] }, &[r_stack], (Element::F32, &[1, WIDTH]));
+        let r = maker.op(0, Op::Reshape, &[s], (Element::F32, &[WIDTH]));
+        let b = maker.op(0, Op::Broadcast { dims: vec![1] }, &[r], (Element::F32, &[1, WIDTH]));
+        bcast_parts.push(b);
+    }
+    let recat = maker.op(0, Op::Concatenate { dim: 0 }, &bcast_parts, (Element::F32, &[TURNS, WIDTH]));
+    let mut outs = Vec::new();
+    for k in 0..TURNS {
+        let s = maker.op(0, Op::Slice { start: vec![k, 0], stride: vec![1, 1] }, &[recat], (Element::F32, &[1, WIDTH]));
+        let r = maker.op(0, Op::Reshape, &[s], (Element::F32, &[WIDTH]));
+        outs.push(r);
+    }
+    // Also test splat-zero Concatenate folding to `Action::Zero`.
+    let z0 = maker.splat(0, Element::F32, &[1, WIDTH], 0);
+    let z1 = maker.splat(0, Element::F32, &[1, WIDTH], 0);
+    let zcat = maker.op(0, Op::Concatenate { dim: 0 }, &[z0, z1], (Element::F32, &[2, WIDTH]));
+    outs.push(zcat);
+
+    let prog = maker.returns(&outs);
+    let mut simplified = prog.clone();
+    crate::simplify::simplify(&mut simplified).expect("simplify");
+    assert!(
+        simplified.bodies[0].nodes.iter().all(|n| !matches!(n.op, Op::Concatenate { .. })),
+        "both StackView re-concatenate and zero-splat concatenate must fold in simplify"
+    );
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want, "unrolled sliced-stack init diverged from Host reference");
+    assert!(
+        compiled.steps.iter().all(|s| !matches!(s.action, Action::Loop { .. } | Action::Copy)),
+        "sliced-stack while + StackView round-trip must leave zero loops and zero copies: {:?}",
+        compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+    );
+    assert_eq!(compiled.workspace, 0, "sliced-stack init must allocate zero intermediate stack workspace");
 }
