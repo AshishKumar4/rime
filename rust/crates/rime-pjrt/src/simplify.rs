@@ -160,19 +160,23 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             {
                 let orig = same_bytes.get(&src).copied().unwrap_or(src);
                 if program.values[orig] == program.values[dst] {
-                    if let Some(dst_origin) = program.origins.get(&dst).cloned()
-                        && !dst_origin.names.is_empty()
-                    {
-                        let entry = program.origins.entry(orig).or_default();
-                        for name in dst_origin.names {
-                            if !entry.names.contains(&name) {
-                                entry.names.push(name);
-                            }
-                        }
-                    }
+                    copy_origin_names(program, dst, orig);
                     same.insert(dst, orig);
                     continue;
                 }
+            }
+            // Fold a constant-seeded, constant-indexed full-tensor `DynamicUpdateSlice` directly
+            // to its update tensor: StableHLO clamps every start index to 0 when `upd` fills `old`,
+            // and constant `old` + `starts` carry no barrier or side-effect ordering edges.
+            if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && program.values[*upd] == program.values[*dst]
+                && known.contains_key(old)
+                && starts.iter().all(|s| known.contains_key(s))
+            {
+                copy_origin_names(program, *dst, *upd);
+                same.insert(*dst, *upd);
+                continue;
             }
             // Lower constant-start `DynamicSlice` to static `Slice` before slice/concat/DUS rules.
             node = sliced(program, node, &known);
@@ -360,7 +364,86 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let bodies: Vec<usize> = (0..program.bodies.len()).collect();
         rename(program, &bodies, &same);
     }
+    sweep_dead_pure_ops(program);
     Ok(())
+}
+
+fn copy_origin_names(program: &mut Program, from: Value, to: Value) {
+    if let Some(origin) = program.origins.get(&from).cloned()
+        && !origin.names.is_empty()
+    {
+        let entry = program.origins.entry(to).or_default();
+        for name in origin.names {
+            if !entry.names.contains(&name) {
+                entry.names.push(name);
+            }
+        }
+    }
+}
+
+/// Pure single-body value ops with no side effects, ordering semantics, or nested bodies.
+const fn is_pure_value_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Constant(_)
+            | Op::Iota { .. }
+            | Op::Unary(_)
+            | Op::Binary(_)
+            | Op::Compare(_)
+            | Op::Order(_)
+            | Op::Select
+            | Op::Clamp
+            | Op::Fma
+            | Op::Convert
+            | Op::Bitcast
+            | Op::BitcastBytes
+            | Op::Broadcast { .. }
+            | Op::Reshape
+            | Op::Transpose { .. }
+            | Op::Slice { .. }
+            | Op::Concatenate { .. }
+            | Op::Pad { .. }
+            | Op::Reverse { .. }
+            | Op::DynamicSlice
+            | Op::DynamicUpdateSlice
+            | Op::Gather(_)
+            | Op::Dot(_)
+            | Op::Grouped(_)
+            | Op::Same
+            | Op::PartitionId
+    )
+}
+
+/// Removes unreferenced pure single-body ops (such as intermediate broadcasts/reshapes left dead
+/// after `same` forwarding) so downstream fusion never treats dead nodes as escaping consumers.
+fn sweep_dead_pure_ops(program: &mut Program) {
+    let mut live: HashSet<Value> = HashSet::new();
+    for body in &program.bodies {
+        live.extend(&body.results);
+        for node in &body.nodes {
+            if !is_pure_value_op(&node.op) {
+                live.extend(&node.operands);
+                live.extend(&node.captures);
+            }
+        }
+    }
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for body in program.bodies.iter().rev() {
+            for node in body.nodes.iter().rev() {
+                if !is_pure_value_op(&node.op) || node.results.iter().any(|r| live.contains(r)) {
+                    for &v in node.operands.iter().chain(&node.captures) {
+                        grew |= live.insert(v);
+                    }
+                }
+            }
+        }
+    }
+    for body in &mut program.bodies {
+        body.nodes
+            .retain(|node| !is_pure_value_op(&node.op) || node.results.iter().any(|r| live.contains(r)));
+    }
 }
 
 fn constant(value: Value, literal: Literal) -> Node {

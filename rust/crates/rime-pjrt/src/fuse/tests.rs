@@ -5266,28 +5266,45 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         );
     }
 
-    // 2. Unbatched K-major `Op::Dot` (`splits == 1` on H100) + `add(0.0)` + `mul(scalar)` + `bf16`
-    //    cast fuses into one single `rime.grouped_tgmm` launch with zero `loops` and zero workspace.
+    // 2. Unbatched K-major `Op::Dot` (`splits == 1` on H100) + `add(0.0)` + `Broadcast -> Slice ->
+    //    Reshape` round-trip (leaving a dead Broadcast that `simplify` DCE sweeps) + `mul(scalar)` +
+    //    `bf16` cast fuses into one `rime.grouped_tgmm`, AND a companion `Op::Dot` + constant-seeded
+    //    full-tensor `DUS` + `mul(scalar)` + `bf16` fuses into one `rime.gemm` with zero `loops`
+    //    and zero workspace.
     {
         let mut maker = Maker::new(207371);
         let dy = maker.param(Element::Bf16, &[256, 16384]);
         let h = maker.param(Element::Bf16, &[256, 2560]);
+        let w = maker.param(Element::Bf16, &[16384, 2560]);
         let inv = maker.param(Element::F32, &[]);
         let dw = maker.op(0, Op::Dot(dot_k), &[dy, h], (Element::F32, &[16384, 2560]));
         let zero = maker.splat(0, Element::F32, &[16384, 2560], 0);
         let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[16384, 2560]));
+        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 16384, 2560]));
+        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 16384, 2560]));
+        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[16384, 2560]));
         let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[16384, 2560]));
-        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw0], (Element::F32, &[16384, 2560]));
-        let narrow = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
-        let prog = maker.returns(&[narrow]);
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[16384, 2560]));
+        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
+
+        let dh = maker.op(0, Op::Dot(dot_n), &[dy, w], (Element::F32, &[256, 2560]));
+        let zero_dh = maker.splat(0, Element::F32, &[256, 2560], 0);
+        let z0 = maker.splat(0, Element::S32, &[], 0);
+        let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[256, 2560]));
+        let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[256, 2560]));
+        let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[256, 2560]));
+        let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[256, 2560]));
+
+        let prog = maker.returns(&[narrow_dw, narrow_dh]);
         let h100 = Target { device: Some(DeviceTarget { sm_major: 9, sm_count: 132, ..B200 }), devices: vec![0], ..Target::default() };
-        let compiled = compile(prog, &Options::default(), &h100).expect("compile vocab TGMM scale+cast");
-        let names = launch_names(&compiled);
+        let compiled = compile(prog, &Options::default(), &h100).expect("compile vocab TGMM+GEMM scale+cast");
+        let mut names = launch_names(&compiled);
+        names.sort_unstable();
         assert_eq!(
             names,
-            vec!["rime.grouped_tgmm"],
-            "expected single hooked rime.grouped_tgmm launch, got {names:?}"
+            vec!["rime.gemm", "rime.grouped_tgmm"],
+            "expected hooked rime.grouped_tgmm + rime.gemm with zero loops, got {names:?}"
         );
-        assert_eq!(compiled.workspace, 0, "fused TGMM scale+cast must allocate zero f32 workspace");
+        assert_eq!(compiled.workspace, 0, "fused TGMM+GEMM scale+cast must allocate zero f32 workspace");
     }
 }
