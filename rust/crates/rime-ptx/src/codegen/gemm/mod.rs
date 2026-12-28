@@ -11825,16 +11825,37 @@ mod tests {
                 .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.0625)))
                 .collect();
             let pw0_codes: Vec<u8> = (0..pg * pn_half * (pk / 2))
-                .map(|i| (((i * 3 + 1) % 16) as u8) | ((((i * 7 + 2) % 16) as u8) << 4))
+                .map(|i| {
+                    let row = i / (pk / 2);
+                    let kb = i % (pk / 2);
+                    let lo = ((kb * 3 + row * 5 + (kb >> 5) * 7 + 1) % 16) as u8;
+                    let hi = ((kb * 7 + row * 11 + (kb >> 5) * 13 + 2) % 16) as u8;
+                    lo | (hi << 4)
+                })
                 .collect();
             let pw1_codes: Vec<u8> = (0..pg * pn_half * (pk / 2))
-                .map(|i| (((i * 11 + 3) % 16) as u8) | ((((i * 5 + 4) % 16) as u8) << 4))
+                .map(|i| {
+                    let row = i / (pk / 2);
+                    let kb = i % (pk / 2);
+                    let lo = ((kb * 11 + row * 7 + (kb >> 5) * 5 + 3) % 16) as u8;
+                    let hi = ((kb * 5 + row * 13 + (kb >> 5) * 3 + 4) % 16) as u8;
+                    lo | (hi << 4)
+                })
                 .collect();
+            let sc_tbl = [0x34u8, 0x38u8, 0x3Cu8, 0x40u8, 0x36u8, 0x3Au8, 0x3Eu8];
             let ps0: Vec<u8> = (0..pg * pn_half * (pk / 16))
-                .map(|i| [0x38u8, 0x3Cu8, 0x34u8, 0x40u8][i % 4])
+                .map(|i| {
+                    let row = i / (pk / 16);
+                    let ks = i % (pk / 16);
+                    sc_tbl[(ks * 3 + row * 5 + (ks >> 2) * 2) % sc_tbl.len()]
+                })
                 .collect();
             let ps1: Vec<u8> = (0..pg * pn_half * (pk / 16))
-                .map(|i| [0x3Cu8, 0x34u8, 0x40u8, 0x38u8][i % 4])
+                .map(|i| {
+                    let row = i / (pk / 16);
+                    let ks = i % (pk / 16);
+                    sc_tbl[(ks * 5 + row * 3 + (ks >> 2) * 4 + 1) % sc_tbl.len()]
+                })
                 .collect();
             let g_fac = [0.75f32, 1.25f32];
             let u_fac = [1.5f32, 0.5f32];

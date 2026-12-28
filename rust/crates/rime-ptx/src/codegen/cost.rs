@@ -347,7 +347,13 @@ fn gemm_chains_for(
                         cta_div,
                     );
                     let out_eb = req.output_dtype.element_bytes();
-                    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+                    let out_n = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+                        req.k
+                    } else if req.epilogue.is_gated_packed() {
+                        req.n / 2
+                    } else {
+                        req.n
+                    };
                     let vec_bytes = crate::codegen::gemm::ring::direct_row_store_vec_bytes(
                         req.output_dtype,
                         chunk,
