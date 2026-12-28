@@ -822,7 +822,7 @@ mod tests {
     fn describes_native_plans_and_rejects_malformed_payloads() {
         let b300 = sm_target(10, 3, 8, 8);
         let plan_for = |req: RegionPlanRequest| -> Vec<u8> {
-            match plan_region(&req).unwrap() {
+            match crate::plan::plan_region_standalone(&req).unwrap() {
                 PlanOutcome::Accepted(plan) => plan.backend_config,
                 PlanOutcome::Declined(why) => {
                     panic!("expected accepted plan for {}, declined: {why}", req.composite_name)
@@ -1145,6 +1145,7 @@ mod tests {
             vec![
                 ("output_dtype".into(), AttrValue::Str("bf16".into())),
                 ("requested_splits".into(), AttrValue::I64(1)),
+                ("explicit".into(), AttrValue::Bool(true)),
             ],
         );
         let (split_k, split_s, _) = plan_and_emit(
@@ -1209,7 +1210,10 @@ mod tests {
             COMPOSITE_STAGE4_GEMM,
             vec![x_d.clone(), w_d.clone()],
             vec![out_d.clone()],
-            vec![("b_layout".into(), AttrValue::Str("kn".into()))],
+            vec![
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+                ("explicit".into(), AttrValue::Bool(true)),
+            ],
         );
 
         let mut g = Graph::default();

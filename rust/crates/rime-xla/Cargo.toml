@@ -23,7 +23,7 @@ rime-ptx = { path = "../rime-ptx" }
 thiserror.workspace = true
 
 [build-dependencies]
-# Its build script uses neither. `thiserror` is made with both, and every crate here with `thiserror`, and Cargo makes each
+# Its build script does no more than name them. `thiserror` is made with both, and every crate here with `thiserror`, and Cargo makes each
 # again where other features are asked of it, as the macros of rime-runtime's `cuda-core` do. Asked here, in every build,
 # they leave the wheel's libraries and the tests one copy of each crate. Cargo's own `feature-unification`, when it is
 # stable, replaces this.
