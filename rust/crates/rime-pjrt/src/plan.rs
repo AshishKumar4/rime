@@ -409,6 +409,16 @@ const STEP_KINDS: [&str; 8] = [
 
 const TENSOR_KINDS: [&str; 4] = ["parameter", "output", "workspace", "temporary"];
 
+/// Resolves a step kind string against the canonical set emitted by [`Plan`].
+pub fn step_kind(name: &str) -> Option<&'static str> {
+    STEP_KINDS.iter().copied().find(|&kind| kind == name)
+}
+
+/// Resolves a tensor kind string against the canonical set emitted by [`Plan`].
+pub fn tensor_kind(name: &str) -> Option<&'static str> {
+    TENSOR_KINDS.iter().copied().find(|&kind| kind == name)
+}
+
 /// Memory plan for PJRT bytes or the IFRT serialization returned by
 /// `client.serialize_executable` on a loaded JAX executable, rendered as JSON.
 pub fn plan(bytes: &[u8]) -> Result<String, Error> {
@@ -492,6 +502,20 @@ pub struct Looped {
 /// Formats an [`Origin`]'s source `(file, line)` consistently across typed and JSON views.
 pub fn format_source(origin: &Origin) -> Option<String> {
     origin.source.as_ref().map(|(file, line)| format!("{file}:{line}"))
+}
+
+/// Parses a `"file:line"` string rendered by [`format_source`].
+pub fn parse_source(source: &str) -> Result<(String, u64), Error> {
+    let Some((file, line)) = source.rsplit_once(':') else {
+        return Err(Error::invalid(format!("invalid source location {source:?}: expected 'file:line'")));
+    };
+    if file.is_empty() {
+        return Err(Error::invalid(format!("invalid source location {source:?}: empty file name")));
+    }
+    let line = line.parse::<u64>().map_err(|_| {
+        Error::invalid(format!("invalid source location {source:?}: line number must be a non-negative integer"))
+    })?;
+    Ok((file.to_owned(), line))
 }
 
 /// The plan of `compiled`.
@@ -1107,7 +1131,14 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
     Ok(plan)
 }
 
-fn validate_plan(plan: &Plan) -> Result<(), Error> {
+/// Validates every index, interval, format tag, and loop marker invariant of `plan`.
+pub fn validate_plan(plan: &Plan) -> Result<(), Error> {
+    if plan.format != FORMAT {
+        return Err(Error::invalid(format!(
+            "unsupported memory plan report format {} (expected {FORMAT})",
+            plan.format
+        )));
+    }
     let n_tensors = plan.tensors.len();
     let n_steps = plan.steps.len();
     let check_tensor = |id: usize, what: &str| {
@@ -1450,5 +1481,17 @@ mod tests {
         // Truncated / non-base64 / bad-magic payloads are refused.
         assert!(decode_report("not!base64").is_err());
         assert!(decode_report(&rime_xla::compile::encode_base64_standard(b"BAD!1234")).is_err());
+
+        // `parse_source` / `step_kind` / `tensor_kind` / `validate_plan` format gate.
+        assert_eq!(parse_source("dir/file.py:42").unwrap(), ("dir/file.py".into(), 42));
+        assert_eq!(parse_source("C:\\a\\b.py:7").unwrap(), ("C:\\a\\b.py".into(), 7));
+        assert!(parse_source("no_colon").is_err());
+        assert!(parse_source(":42").is_err());
+        assert!(parse_source("file.py:abc").is_err());
+        assert_eq!(step_kind("loop_start"), Some("loop_start"));
+        assert_eq!(step_kind("unknown"), None);
+        assert_eq!(tensor_kind("temporary"), Some("temporary"));
+        assert_eq!(tensor_kind("unknown"), None);
+        assert!(validate_plan(&wrong_fmt).is_err());
     }
 }
