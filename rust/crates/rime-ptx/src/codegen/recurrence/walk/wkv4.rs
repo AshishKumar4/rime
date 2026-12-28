@@ -372,7 +372,8 @@ mod tests {
         // A key that wins at a turn's second last token ages over the turn's boundary to within one rounding of
         // the next turn's first key: its forward's frame `fma(2, decay, 1.5)` keeps it, where a frame aged again
         // from the boundary's rounded one would tie that key and hand it the frame. The last frame's cotangent
-        // alone reaches the key that won it and the decay twice, the last key none.
+        // alone reaches the key that won it and the decay twice, the last key none: each channel of a warp alike.
+        let channels = 32usize;
         let wide = ChannelWalkSpec {
             target_sm: TargetSm::Sm80,
             kind: WalkKind::Wkv4,
@@ -381,34 +382,37 @@ mod tests {
             gate_group: 1,
             batch: 1,
             seq_len: u32::MAX,
-            channels: 1,
+            channels: channels as u32,
             has_starts: false,
             uses_pdl: false,
             span_tokens: 0,
         };
         let facts = NvidiaTargetFacts::for_sm(wide.target_sm).unwrap();
         let turn = layout(&wide, facts).unwrap().turn as usize;
-        let spec = ChannelWalkSpec { seq_len: turn as u32 + 1, ..wide };
+        let (len, spec) = (turn + 1, ChannelWalkSpec { seq_len: turn as u32 + 1, ..wide });
         let turns = layout(&spec, facts).unwrap().turns as usize;
-        let mut key = vec![0.0; turn + 1];
-        key[turn - 2] = 1.5;
-        key[turn] = f32::from_bits(0x3f8c_cccc);
-        let (value, decay, bonus) = (vec![0.0; turn + 1], [-0.2f32], [0.0f32]);
-        let state = [0.0, 0.0, f32::NEG_INFINITY];
-        let args = vec![f32_bytes(&key), f32_bytes(&value), f32_bytes(&decay), f32_bytes(&bonus)];
+        let at = |t: usize| if t == turn - 2 { 1.5 } else if t == turn { f32::from_bits(0x3f8c_cccc) } else { 0.0 };
+        let key: Vec<f32> = (0..len * channels).map(|i| at(i / channels)).collect();
+        let decay = vec![-0.2f32; channels];
+        let mut state = vec![0.0; 3 * channels];
+        state[2 * channels..].fill(f32::NEG_INFINITY);
+        let zeros = vec![0.0; len * channels];
+        let args = vec![f32_bytes(&key), f32_bytes(&zeros), f32_bytes(&decay), f32_bytes(&vec![0.0; channels])];
         let (out, _) = run_channel_walk(
             &spec, facts, false, [args.clone(), vec![f32_bytes(&state)]].concat(),
-            vec![4 * (turn + 1), 12, 4 * ENTERING.len() * turns],
+            vec![4 * len * channels, 12 * channels, 4 * ENTERING.len() * channels * turns],
         );
         let ended = read_f32s(&out[1]);
-        assert_eq!(ended[2], decay[0].mul_add(2.0, 1.5), "the last frame its key's, aged twice");
-        let (dy, dfinal) = (vec![0.0; turn + 1], [0.0, 0.0, 1.0]);
-        let backward = [args, vec![out[2].clone(), f32_bytes(&dy), f32_bytes(&dfinal)]].concat();
-        let (bars, _) = run_channel_walk(&spec, facts, true, backward, vec![4 * (turn + 1), 4 * (turn + 1), 4, 4, 12]);
-        let dk = read_f32s(&bars[0]);
-        let expected: Vec<f32> = (0..=turn).map(|t| if t == turn - 2 { 1.0 } else { 0.0 }).collect();
-        assert_eq!(dk, expected);
-        assert_eq!(read_f32s(&bars[2]), [2.0]);
+        assert_eq!(ended[2 * channels..], vec![decay[0].mul_add(2.0, 1.5); channels], "the last frames their keys'");
+        let mut dfinal = vec![0.0; 3 * channels];
+        dfinal[2 * channels..].fill(1.0);
+        let backward = [args, vec![out[2].clone(), f32_bytes(&zeros), f32_bytes(&dfinal)]].concat();
+        let (bars, _) = run_channel_walk(
+            &spec, facts, true, backward, vec![4 * len * channels, 4 * len * channels, 4 * channels, 4 * channels, 12 * channels],
+        );
+        let expected: Vec<f32> = (0..len * channels).map(|i| if i / channels == turn - 2 { 1.0 } else { 0.0 }).collect();
+        assert_eq!(read_f32s(&bars[0]), expected);
+        assert_eq!(read_f32s(&bars[2]), vec![2.0; channels]);
     }
 
     #[test]
