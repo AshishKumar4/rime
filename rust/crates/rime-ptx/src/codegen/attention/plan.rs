@@ -280,16 +280,73 @@ pub(crate) fn band_scratch_bytes(
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
 }
 
+/// Shared-memory bytes of a query tile (`head_dim` wide) and its output gradient (`value_dim` wide, of
+/// `grad_dtype`), aligned to 1024 B. Single source of truth shared across `plan.rs`, `bwd.rs`, and `cost.rs`.
+pub(crate) fn query_slot_bytes(
+    dtype: MmaDType,
+    block_q: u32,
+    head_dim: u32,
+    value_dim: u32,
+    split_grads: bool,
+) -> Result<(u32, u32), AttentionPlanError> {
+    let q_elems = match block_q.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let do_elems = match block_q.checked_mul(value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let q_slot = checked_aligned_tile_bytes(dtype, q_elems)?;
+    let do_slot = checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), do_elems)?;
+    Ok((q_slot, do_slot))
+}
+
+/// Whether a Hopper query-walking backward reduces each `dQ` tile through shared memory via TMA
+/// (`cp.reduce.async.bulk.tensor`): `HopperWgmmaTma` and `4 * block_q * head_dim <= q_slot + do_slot`.
+/// Single source of truth shared across `plan::hopper_dq_buf_bytes`, `bwd::reduces_dq`, and `cost.rs`.
+pub(crate) fn hopper_reduces_dq(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_q: u32,
+    head_dim: u32,
+    value_dim: u32,
+    split_grads: bool,
+) -> Result<bool, AttentionPlanError> {
+    if !matches!(family, NvidiaIsaFamily::HopperWgmmaTma) {
+        return Ok(false);
+    }
+    let (q_slot, do_slot) = query_slot_bytes(dtype, block_q, head_dim, value_dim, split_grads)?;
+    let dq_elems = match block_q.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let dq_bytes = match dq_elems.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let stage_bytes = match q_slot.checked_add(do_slot) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    if dq_bytes <= stage_bytes {
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Shared memory of Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`,
-/// aligned to 1024 B): eligible for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `ordered_band`
-/// (including `split_grads`), letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK`
-/// and `S_{t+1}`+`dP_{t+1}` whenever it fits within `max_smem_bytes` (`hopper_fitted_dq_buf_bytes`).
+/// aligned to 1024 B): eligible for non-wide 16-bit query-walks with no `ordered_band` that qualify for Hopper TMA
+/// `dQ` reduction (`hopper_reduces_dq`), letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped
+/// with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}` whenever it fits within `max_smem_bytes` (`hopper_fitted_dq_buf_bytes`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_dq_buf_bytes(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
     walks_keys: bool,
     adds_query_grads: bool,
+    split_grads: bool,
     ordered_band: bool,
     local_q: u32,
     head_dim: u32,
@@ -301,8 +358,10 @@ pub(crate) fn hopper_dq_buf_bytes(
         || !adds_query_grads
         || ordered_band
         || wide_heads(dtype, head_dim, value_dim)
-        || head_dim > value_dim
     {
+        return Ok(0);
+    }
+    if !hopper_reduces_dq(family, dtype, local_q, head_dim, value_dim, split_grads)? {
         return Ok(0);
     }
     let elems = match local_q.checked_mul(head_dim) {
@@ -420,6 +479,7 @@ fn bwd_tail_extra(
         cfg.dtype,
         cfg.walks_keys,
         cfg.adds_query_grads,
+        cfg.split_grads,
         cfg.ordered_band,
         local_q,
         cfg.head_dim,

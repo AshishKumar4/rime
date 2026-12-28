@@ -282,13 +282,22 @@ def wideLimit (dtype : codegen.ir.MmaDType) : Std.U32 :=
   | .Tf32 => 32#u32
   | _ => 128#u32
 
+/-- Whether Hopper backward reduces `dQ` via TMA (`hopper_reduces_dq`): `4 * local_q * hd ≤ q_slot + do_slot`. -/
+def hopperReducesDq (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (split : Bool) (local_q hd dv : Nat) : Bool :=
+  match family with
+  | .HopperWgmmaTma =>
+    decide (local_q * hd * 4 ≤ alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat (gradDt dtype split) (local_q * dv))
+  | _ => false
+
 /-- The shared memory of Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`). -/
 def hopperDqBufBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (walks_keys adds_dq ordered : Bool) (local_q hd dv : Nat) : Nat :=
+    (walks_keys adds_dq split ordered : Bool) (local_q hd dv : Nat) : Nat :=
   match family with
   | .HopperWgmmaTma =>
     if walks_keys = false ∧ adds_dq = true ∧ ordered = false ∧
-       hd ≤ (wideLimit dtype).val ∧ dv ≤ (wideLimit dtype).val ∧ hd ≤ dv
+       hd ≤ (wideLimit dtype).val ∧ dv ≤ (wideLimit dtype).val ∧
+       hopperReducesDq family dtype split local_q hd dv = true
     then alignedTileBytesNat .Tf32 (local_q * hd)
     else 0
   | _ => 0
@@ -1902,16 +1911,109 @@ private theorem wide_heads_spec (dtype : codegen.ir.MmaDType) (head_dim value_di
   unfold codegen.attention.plan.wide_heads
   cases dtype <;> simp only [bind_ok] <;> exact wide_heads_past _ head_dim value_dim
 
+/-- Query/dO stage slot bytes (`query_slot_bytes`), exact against `alignedTileBytesNat`. -/
+@[step]
+private theorem query_slot_bytes_spec
+    (dtype : codegen.ir.MmaDType) (block_q head_dim value_dim : Std.U32) (split_grads : Bool) :
+    codegen.attention.plan.query_slot_bytes dtype block_q head_dim value_dim split_grads ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p =>
+        p.1.val = alignedTileBytesNat dtype (block_q.val * head_dim.val) ∧
+        p.2.val = alignedTileBytesNat (gradDt dtype split_grads) (block_q.val * value_dim.val) ⦄ := by
+  unfold codegen.attention.plan.query_slot_bytes
+  simp only [lift, bind_ok]
+  cases hm1 : U32.checked_mul block_q head_dim with
+  | none => simp only [WP.spec_ok]
+  | some q_elems =>
+    have hq := attn_u32_checked_mul_some hm1
+    dsimp only
+    cases hm2 : U32.checked_mul block_q value_dim with
+    | none => simp only [WP.spec_ok]
+    | some do_elems =>
+      have hdo := attn_u32_checked_mul_some hm2
+      dsimp only
+      step as ⟨rq, hrq⟩
+      cases rq with
+      | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+      | Ok q_slot =>
+        simp only [attn_try_branch_ok, bind_ok]
+        step as ⟨gdt, hgdt⟩
+        step as ⟨rdo, hrdo⟩
+        cases rdo with
+        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+        | Ok do_slot =>
+          simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]
+          exact ⟨by rw [hrq, hq], by rw [hrdo, hgdt, hdo]⟩
+
+/-- Hopper TMA `dQ` reduction eligibility (`hopper_reduces_dq`), exact against `hopperReducesDq`. -/
+@[step]
+private theorem hopper_reduces_dq_spec
+    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (block_q head_dim value_dim : Std.U32) (split_grads : Bool) :
+    codegen.attention.plan.hopper_reduces_dq family dtype block_q head_dim value_dim split_grads ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok b => b = hopperReducesDq family dtype split_grads block_q.val head_dim.val value_dim.val ⦄ := by
+  unfold codegen.attention.plan.hopper_reduces_dq
+  cases family
+  · simp [hopperReducesDq, bind_ok]
+  · simp only [bind_ok, ↓reduceIte]
+    step as ⟨rs, hrs⟩
+    cases rs with
+    | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+    | Ok slots =>
+      rcases slots with ⟨q_slot, do_slot⟩
+      simp only [attn_try_branch_ok, bind_ok, lift]
+      dsimp only at hrs
+      change
+        (match U32.checked_mul block_q head_dim with
+        | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+        | some v =>
+          match U32.checked_mul v 4#u32 with
+          | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+          | some v1 =>
+            match U32.checked_add q_slot do_slot with
+            | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+            | some v2 => if v1 ≤ v2 then ok (core.result.Result.Ok true) else ok (core.result.Result.Ok false)) ⦃ _ ⦄
+      cases hm1 : U32.checked_mul block_q head_dim with
+      | none => simp only [WP.spec_ok]
+      | some dq_elems =>
+        have h1 := attn_u32_checked_mul_some hm1
+        dsimp only
+        have h4 : (4#u32 : U32).val = 4 := by decide
+        cases hm2 : U32.checked_mul dq_elems 4#u32 with
+        | none => simp only [WP.spec_ok]
+        | some dq_bytes =>
+          have h2 := attn_u32_checked_mul_some hm2
+          rw [h4, h1] at h2
+          dsimp only
+          cases ha : U32.checked_add q_slot do_slot with
+          | none => simp only [WP.spec_ok]
+          | some stage_bytes =>
+            have h3 := attn_u32_checked_add_some ha
+            rw [hrs.1, hrs.2] at h3
+            dsimp only
+            by_cases hle : dq_bytes ≤ stage_bytes
+            · have hlt : dq_bytes.val ≤ stage_bytes.val := by scalar_tac
+              simp only [hle, ↓reduceIte, WP.spec_ok, hopperReducesDq]
+              exact (decide_eq_true (by omega)).symm
+            · have hgt : stage_bytes.val < dq_bytes.val := by scalar_tac
+              simp only [hle, ↓reduceIte, WP.spec_ok, hopperReducesDq]
+              exact (decide_eq_false (by omega)).symm
+  · simp [hopperReducesDq, bind_ok]
+  · simp [hopperReducesDq, bind_ok]
+
 /-- Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`), as `hopperDqBufBytes` has it. -/
 @[step]
 private theorem hopper_dq_buf_bytes_spec
     (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (walks_keys adds_dq ordered : Bool) (local_q head_dim value_dim : Std.U32) :
-    codegen.attention.plan.hopper_dq_buf_bytes family dtype walks_keys adds_dq ordered
+    (walks_keys adds_dq split ordered : Bool) (local_q head_dim value_dim : Std.U32) :
+    codegen.attention.plan.hopper_dq_buf_bytes family dtype walks_keys adds_dq split ordered
       local_q head_dim value_dim ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok b => b.val = hopperDqBufBytes family dtype walks_keys adds_dq ordered
+      | .Ok b => b.val = hopperDqBufBytes family dtype walks_keys adds_dq split ordered
           local_q.val head_dim.val value_dim.val ⦄ := by
   unfold codegen.attention.plan.hopper_dq_buf_bytes
   cases family
@@ -1929,22 +2031,24 @@ private theorem hopper_dq_buf_bytes_spec
                 intro hc; exact Bool.false_ne_true (hw.mpr hc)
               omega
             have h0 : (0#u32 : U32).val = 0 := by decide
-            by_cases hgt : head_dim > value_dim
-            · simp only [hgt, ↓reduceIte, WP.spec_ok]
-              have hle_not : ¬ head_dim.val ≤ value_dim.val := by scalar_tac
-              simp only [hopperDqBufBytes]
-              split_ifs <;> omega
-            · simp only [hgt, ↓reduceIte, lift, bind_ok]
-              have hle : head_dim.val ≤ value_dim.val := by scalar_tac
-              cases hm : U32.checked_mul local_q head_dim with
-              | none => simp only [WP.spec_ok]
-              | some elems =>
-                have helems := attn_u32_checked_mul_some hm
-                step as ⟨r, hr⟩
-                cases r with
-                | Err _ => trivial
-                | Ok b =>
-                  simp [hopperDqBufBytes, hr, helems, hnw.1, hnw.2, hle]
+            step as ⟨rred, hrred⟩
+            cases rred with
+            | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+            | Ok red =>
+              simp only [attn_try_branch_ok, bind_ok]
+              cases red
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                simp only [hopperDqBufBytes, ← hrred, Bool.false_eq_true, and_false, ↓reduceIte, h0]
+              · simp only [↓reduceIte, lift, bind_ok]
+                cases hm : U32.checked_mul local_q head_dim with
+                | none => simp only [WP.spec_ok]
+                | some elems =>
+                  have helems := attn_u32_checked_mul_some hm
+                  step as ⟨r, hr⟩
+                  cases r with
+                  | Err _ => trivial
+                  | Ok b =>
+                    simp [hopperDqBufBytes, hr, helems, hnw.1, hnw.2, ← hrred]
           · simp only [↓reduceIte, WP.spec_ok]
             have h0 : (0#u32 : U32).val = 0 := by decide
             have hgt := hw.mp rfl
@@ -2856,7 +2960,13 @@ private theorem bwd_tail_extra_spec
       match r with
       | .Err _ => True
       | .Ok bytes =>
-        smem.end.val + bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ bytes.val ⦄ := by
+        let afterBand := smem.end.val + alignUp1024 (bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val)
+        smem.end.val + bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ afterBand ∧
+        afterBand +
+          hopperFittedDqBufBytes afterBand
+            (hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
+              cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val)
+            cfg.max_smem_bytes.val ≤ bytes.val ⦄ := by
   unfold codegen.attention.plan.bwd_tail_extra
   have h1 : (1#u32 : U32).val = 1 := rfl
   step as ⟨rb, hrb⟩
@@ -2870,13 +2980,13 @@ private theorem bwd_tail_extra_spec
     | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
     | Ok s1 =>
       simp only [attn_try_branch_ok, bind_ok]
-      step as ⟨rd, _⟩
+      step as ⟨rd, hrd⟩
       cases rd with
       | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
       | Ok dw =>
         simp only [attn_try_branch_ok, bind_ok]
-        step as ⟨base, _⟩
-        step as ⟨db, _⟩
+        step as ⟨base, hbase⟩
+        step as ⟨db, hdb⟩
         apply WP.spec_bind (smem_reserve_spec s1 1#u32 db hrs1.1)
         intro rs2 hrs2
         cases rs2 with
@@ -2884,10 +2994,12 @@ private theorem bwd_tail_extra_spec
         | Ok s2 =>
           simp only [attn_try_branch_ok, bind_ok]
           step as ⟨bytes, hbytes⟩
-          rw [hbytes]
-          have h1a := hrs1.2.2; rw [h1, Nat.one_mul] at h1a
+          have h1e := hrs1.2.1; rw [h1, Nat.one_mul, hrb] at h1e
+          have h1a := hrs1.2.2; rw [h1, Nat.one_mul, hrb] at h1a
           have h2a := hrs2.2.2; rw [h1, Nat.one_mul] at h2a
-          omega
+          rw [hbase, h1e, hrd] at hdb
+          rw [hbytes]
+          exact ⟨by omega, by omega⟩
 
 @[step]
 private theorem bwd_tail_smem_spec
@@ -2942,7 +3054,9 @@ private theorem bwd_tail_smem_spec
       intro r hr; cases r with
       | Err _ => trivial
       | Ok bytes =>
-        dsimp only [goalBase]; rw [← howns_eq]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+        obtain ⟨hband_le, hfit_le⟩ := hr
+        dsimp only [goalBase] at *
+        rw [← howns_eq]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
     · simp only [↓reduceIte]
       apply WP.spec_bind (smem_reserve_spec cur 1#u32 p_bytes hcur)
       intro rp hrp
@@ -2954,9 +3068,11 @@ private theorem bwd_tail_smem_spec
         intro r hr; cases r with
         | Err _ => trivial
         | Ok bytes =>
+          obtain ⟨hband_le, hfit_le⟩ := hr
           have h1 : (1#u32 : U32).val = 1 := rfl
           have hle := hrp.2.2; rw [h1, Nat.one_mul] at hle
-          dsimp only [goalBase]; rw [← howns_eq]; simp only [↓reduceIte]; omega
+          dsimp only [goalBase] at *
+          rw [← howns_eq]; simp only [↓reduceIte]; omega
   unfold codegen.attention.plan.bwd_tail_smem
   split
   · rename_i hwk

@@ -25,7 +25,7 @@ use rime_cute::{ComposedLayout, SmemStorage};
 use crate::codegen::attention::surface::{self, AttentionSurface, Side};
 use crate::codegen::attention::plan::{
     band_scratch_bytes, dq_asym_staged, dq_packs_ds_in_tmem, hopper_bwd_consumers, hopper_dq_buf_bytes,
-    hopper_fitted_dq_buf_bytes,
+    hopper_fitted_dq_buf_bytes, hopper_reduces_dq, query_slot_bytes,
     split_bf16_128_bwd, wide_heads,
 };
 use crate::codegen::attention::{
@@ -111,6 +111,22 @@ pub fn caller_two_passes(surface: &AttentionSurface) -> bool {
         && (surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query))
 }
 
+/// Whether Hopper query-walking backward splits `block_kv == 128` across two independent 64-key consumer
+/// warpgroups (shared by `bwd_d_parts`, `build_hopper_wgmma_attn_bwd_kernel`, and `cost.rs`).
+pub(crate) const fn hopper_bwd_kv_split(
+    family: NvidiaIsaFamily,
+    walks_keys: bool,
+    dtype: MmaDType,
+    block_kv: u32,
+    head_cols: u32,
+    value_cols: u32,
+) -> bool {
+    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && !walks_keys
+        && !wide_heads(dtype, head_cols, value_cols)
+        && block_kv == 128
+}
+
 /// Shared column-group grid and `dK`/`dQ` column partition (`(grid, wg_kv, d_parts)`) used by both
 /// `single_pass_query_rope_supported` / `supports_gqa_splits` admission and Hopper/`mma.sync` backward codegen.
 fn bwd_d_parts(
@@ -123,7 +139,7 @@ fn bwd_d_parts(
         NvidiaIsaFamily::HopperWgmmaTma => {
             let wide = wide_heads(spec.dtype, head_cols, value_cols);
             let keys_walk = spec.walks_keys();
-            let kv_split = !keys_walk && !wide && spec.block_kv == 128;
+            let kv_split = hopper_bwd_kv_split(family, keys_walk, spec.dtype, spec.block_kv, head_cols, value_cols);
             let consumer_threads = 128 * hopper_bwd_consumers(keys_walk, wide, spec.block_kv);
             let wg_kv = if kv_split { 64 } else { spec.block_kv };
             let wg_grid = if kv_split {
@@ -185,13 +201,61 @@ fn hopper_bwd_smem_regions(spec: &AttentionCodegenSpec, threads: u32) -> (u32, u
 }
 
 /// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
-/// before writing out (shared between `supports_gqa_splits_geometry` and `build_hopper_wgmma_attn_bwd_kernel`).
-fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool, threads: u32) -> bool {
-    if spec.walks_keys() || !two_walk_wide || !spec.surface.rope_pullback.is_some_and(|b| b.key) {
+/// before issuing `red.global.add.v4.f32` / `st.global.v4.f32` (shared by `supports_gqa_splits_geometry`,
+/// `build_hopper_wgmma_attn_bwd_kernel`, and `cost.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hopper_bwd_staged_dk_rope_fits(
+    walks_keys: bool,
+    two_walk_wide: bool,
+    has_key_rope: bool,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    head_cols: u32,
+    value_cols: u32,
+    stages: u32,
+    split_grads: bool,
+    ordered_band: bool,
+    delta: bool,
+) -> bool {
+    if walks_keys || !two_walk_wide || !has_key_rope {
         return false;
     }
-    let (_, _, _, held_off, _, _, _, _, _, dq_buf_off, _) = hopper_bwd_smem_regions(spec, threads);
-    spec.block_kv * query_grads_pitch(spec.head_cols()) <= dq_buf_off - held_off
+    let (ring_a, ring_b) = query_slot_bytes(dtype, block_q, head_cols, value_cols, split_grads).unwrap_or((0, 0));
+    let held_a = align_up(dtype.checked_tile_bytes(block_kv * head_cols).unwrap_or(0), 1024);
+    let held_b = align_up(dtype.checked_tile_bytes(block_kv * value_cols).unwrap_or(0), 1024);
+    let p_bytes = align_up(dtype.checked_tile_bytes(block_q * block_kv).unwrap_or(0), 1024);
+    let band_bytes = band_scratch_bytes(ordered_band, false, block_q, block_kv).unwrap_or(0);
+    let p_tiles = if delta { 0u32 } else { 2u32 };
+    let avail = (held_a + held_b)
+        .saturating_add(stages.saturating_mul(ring_a + ring_b))
+        .saturating_add(p_tiles.saturating_mul(p_bytes))
+        .saturating_add(band_bytes);
+    block_kv.saturating_mul(query_grads_pitch(head_cols)) <= avail
+}
+
+/// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
+/// before writing out (shared between `supports_gqa_splits_geometry` and `build_hopper_wgmma_attn_bwd_kernel`).
+fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool, threads: u32) -> bool {
+    let fits = hopper_bwd_staged_dk_rope_fits(
+        spec.walks_keys(),
+        two_walk_wide,
+        spec.surface.rope_pullback.is_some_and(|b| b.key),
+        spec.dtype,
+        spec.block_q,
+        spec.block_kv,
+        spec.head_cols(),
+        spec.value_cols(),
+        spec.stages,
+        spec.surface.split_grads,
+        spec.surface.orders_band_grads(),
+        spec.surface.delta,
+    );
+    if !spec.walks_keys() && two_walk_wide && spec.surface.rope_pullback.is_some_and(|b| b.key) {
+        let (_, _, _, held_off, _, _, _, _, _, dq_buf_off, _) = hopper_bwd_smem_regions(spec, threads);
+        debug_assert_eq!(fits, spec.block_kv * query_grads_pitch(spec.head_cols()) <= dq_buf_off - held_off);
+    }
+    fits
 }
 
 /// Surface-level eligibility for `spec.surface.gqa_splits`, checked before output-delta early return and
@@ -420,23 +484,6 @@ fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
-/// Whether a Hopper query-walking backward reduces each `dQ` tile through shared memory via TMA
-/// (`cp.reduce.async.bulk.tensor`): requires `HopperWgmmaTma` and `4 * block_q * head_cols <= q_slot + do_slot`.
-/// Single source of truth shared between `reduces_dq` and `cost.rs`.
-pub(crate) fn hopper_reduces_dq(
-    family: NvidiaIsaFamily,
-    dtype: MmaDType,
-    block_q: u32,
-    head_cols: u32,
-    value_cols: u32,
-    split_grads: bool,
-) -> bool {
-    let grad = super::plan::grad_dtype(dtype, split_grads);
-    let q_slot = align_up(dtype.checked_tile_bytes(block_q * head_cols).unwrap_or(0), 1024);
-    let do_slot = align_up(grad.checked_tile_bytes(block_q * value_cols).unwrap_or(0), 1024);
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && 4 * block_q * head_cols <= q_slot + do_slot
-}
-
 /// Whether the walk of the queries adds each tile's part of `dQ` through a tile of fp32 words in shared memory that TMA
 /// adds into `dQ` (`tmap_dq`, `cp.reduce.async.bulk.tensor`), as FlashAttention-3 does: Hopper's, wherever a walk adds
 /// `dQ` (`walk_adds_dq`) and the tile fits the stage of queries and their gradient the step has done with (`dq_tile`),
@@ -452,6 +499,7 @@ pub(super) fn reduces_dq(spec: &AttentionCodegenSpec) -> bool {
             spec.value_cols(),
             spec.surface.split_grads,
         )
+        .unwrap_or(false)
 }
 
 /// `reduces_dq`'s tile of fp32 `dQ`: the widest swizzle whose lines its rows fill, its boxes a line wide, and its bytes,
@@ -1247,8 +1295,8 @@ fn emit_tile_origin(
 /// Shared-memory bytes of a query tile (`head_cols` wide) and its output gradient (`value_cols`, of its own words,
 /// `grad_tile`): a stage of a ring of queries, or the tiles that a walk of the keys holds.
 fn query_slots(spec: &AttentionCodegenSpec) -> (u32, u32) {
-    let tile = |dtype: MmaDType, width: u32| align_up(dtype.checked_tile_bytes(spec.block_q * width).unwrap_or(0), 1024);
-    (tile(spec.dtype, spec.head_cols()), tile(grad_tile(spec).0, spec.value_cols()))
+    query_slot_bytes(spec.dtype, spec.block_q, spec.head_cols(), spec.value_cols(), spec.surface.split_grads)
+        .unwrap_or((0, 0))
 }
 
 /// Shared-memory bytes of a key tile and its values' (`value_cols` wide): the tiles a walk of the queries holds, or a
@@ -7871,7 +7919,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let wide = wide_heads(spec.dtype, head_cols, value_cols);
     let keys_walk = spec.walks_keys();
-    let kv_split = !keys_walk && !wide && spec.block_kv == 128;
+    let kv_split = hopper_bwd_kv_split(NvidiaIsaFamily::HopperWgmmaTma, keys_walk, spec.dtype, spec.block_kv, head_cols, value_cols);
     let col_split = wide;
     let consumer_wgs = hopper_bwd_consumers(keys_walk, wide, spec.block_kv);
     let consumer_threads = 128 * consumer_wgs;
@@ -7932,6 +7980,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         spec.dtype,
         keys_walk,
         adds_dq,
+        split,
         spec.surface.orders_band_grads(),
         spec.block_q,
         head_cols,

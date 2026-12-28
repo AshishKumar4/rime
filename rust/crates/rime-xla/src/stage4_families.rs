@@ -4738,7 +4738,16 @@ mod tests {
                 let want_zeroed = if short_surf.gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
                 assert_eq!(short_compiled.launches[1].zeroed_output_indices, want_zeroed);
             } else {
-                assert_row_support_launches(&short_compiled, 1, 2, 4 * 8 * 512);
+                let want_bwd = if short_surf.separate_dq { 2 } else { 1 };
+                assert_row_support_launches(&short_compiled, want_bwd, want_bwd, 4 * 8 * 512);
+                if short_surf.separate_dq {
+                    assert!(short_compiled.launches[1].zeroed_output_indices.is_empty());
+                    let want_dkv_zeroed = if short_surf.gqa_splits > 1 { vec![1, 2] } else { vec![] };
+                    assert_eq!(short_compiled.launches[2].zeroed_output_indices, want_dkv_zeroed);
+                } else {
+                    let want_zeroed = if short_surf.gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
+                    assert_eq!(short_compiled.launches[1].zeroed_output_indices, want_zeroed);
+                }
                 let mut pin1_req = short_req.clone();
                 pin1_req.attrs.extend([
                     ("block_q".into(), AttrValue::I64(64)),

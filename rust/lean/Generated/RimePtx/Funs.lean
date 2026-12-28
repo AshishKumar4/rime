@@ -6281,6 +6281,95 @@ def codegen.attention.plan.band_scratch_bytes
             codegen.ir.MmaDType.Tf32 v1
   else ok (core.result.Result.Ok 0#u32)
 
+/-- [rime_ptx::codegen::attention::plan::query_slot_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.query_slot_bytes
+  (dtype : codegen.ir.MmaDType) (block_q : Std.U32) (head_dim : Std.U32)
+  (value_dim : Std.U32) (split_grads : Bool) :
+  Result (core.result.Result (Std.U32 × Std.U32)
+    codegen.attention.plan.AttentionPlanError)
+  := do
+  let o ← lift (U32.checked_mul block_q head_dim)
+  match o with
+  | none =>
+    ok (core.result.Result.Err
+      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+  | some v =>
+    let o1 ← lift (U32.checked_mul block_q value_dim)
+    match o1 with
+    | none =>
+      ok (core.result.Result.Err
+        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+    | some v1 =>
+      let r ← codegen.attention.plan.checked_aligned_tile_bytes dtype v
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let md ← codegen.attention.plan.grad_dtype dtype split_grads
+        let r1 ← codegen.attention.plan.checked_aligned_tile_bytes md v1
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok (val, val1))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            (Std.U32 × Std.U32) (core.convert.FromSame
+            codegen.attention.plan.AttentionPlanError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (Std.U32 × Std.U32) (core.convert.FromSame
+          codegen.attention.plan.AttentionPlanError) residual
+
+/-- [rime_ptx::codegen::attention::plan::hopper_reduces_dq]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.hopper_reduces_dq
+  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (block_q : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
+  (split_grads : Bool) :
+  Result (core.result.Result Bool codegen.attention.plan.AttentionPlanError)
+  := do
+  let b ←
+    match family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  if b
+  then
+    let r ←
+      codegen.attention.plan.query_slot_bytes dtype block_q head_dim value_dim
+        split_grads
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (q_slot, do_slot) := val
+      let o ← lift (U32.checked_mul block_q head_dim)
+      match o with
+      | none =>
+        ok (core.result.Result.Err
+          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+      | some v =>
+        let o1 ← lift (U32.checked_mul v 4#u32)
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err
+            codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+        | some v1 =>
+          let o2 ← lift (U32.checked_add q_slot do_slot)
+          match o2 with
+          | none =>
+            ok (core.result.Result.Err
+              codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+          | some v2 =>
+            if v1 <= v2
+            then ok (core.result.Result.Ok true)
+            else ok (core.result.Result.Ok false)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Bool (core.convert.FromSame codegen.attention.plan.AttentionPlanError)
+        residual
+  else ok (core.result.Result.Ok false)
+
 /-- [rime_ptx::codegen::attention::plan::wide_heads]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
@@ -6305,8 +6394,9 @@ def codegen.attention.plan.wide_heads
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.hopper_dq_buf_bytes
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-  (walks_keys : Bool) (adds_query_grads : Bool) (ordered_band : Bool)
-  (local_q : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32) :
+  (walks_keys : Bool) (adds_query_grads : Bool) (split_grads : Bool)
+  (ordered_band : Bool) (local_q : Std.U32) (head_dim : Std.U32)
+  (value_dim : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
   := do
   let is_hopper ←
@@ -6329,17 +6419,27 @@ def codegen.attention.plan.hopper_dq_buf_bytes
           if b
           then ok (core.result.Result.Ok 0#u32)
           else
-            if head_dim > value_dim
-            then ok (core.result.Result.Ok 0#u32)
-            else
-              let o ← lift (U32.checked_mul local_q head_dim)
-              match o with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-              | some v =>
-                codegen.attention.plan.checked_aligned_tile_bytes
-                  codegen.ir.MmaDType.Tf32 v
+            let r ←
+              codegen.attention.plan.hopper_reduces_dq family dtype local_q
+                head_dim value_dim split_grads
+            let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              if val
+              then
+                let o ← lift (U32.checked_mul local_q head_dim)
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                | some v =>
+                  codegen.attention.plan.checked_aligned_tile_bytes
+                    codegen.ir.MmaDType.Tf32 v
+              else ok (core.result.Result.Ok 0#u32)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                Std.U32 (core.convert.FromSame
+                codegen.attention.plan.AttentionPlanError) residual
       else ok (core.result.Result.Ok 0#u32)
   else ok (core.result.Result.Ok 0#u32)
 
@@ -6544,8 +6644,8 @@ def codegen.attention.plan.bwd_tail_extra
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let r2 ←
         codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype
-          cfg.walks_keys cfg.adds_query_grads cfg.ordered_band local_q
-          cfg.head_dim cfg.value_dim
+          cfg.walks_keys cfg.adds_query_grads cfg.split_grads cfg.ordered_band
+          local_q cfg.head_dim cfg.value_dim
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>

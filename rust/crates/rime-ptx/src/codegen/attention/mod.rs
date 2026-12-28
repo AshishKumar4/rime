@@ -24,7 +24,8 @@ pub mod plan;
 mod surface;
 
 pub use bwd::{caller_two_passes, two_passes};
-pub(crate) use bwd::{WarpGrid, hopper_bwd_two_walk_wide, hopper_reduces_dq};
+pub(crate) use bwd::{WarpGrid, hopper_bwd_kv_split, hopper_bwd_staged_dk_rope_fits, hopper_bwd_two_walk_wide};
+pub(crate) use plan::hopper_reduces_dq;
 pub use decode::{
     DecodeMergeSpec, FlashDecodeSpec, emit_decode_merge_ptx, emit_decode_merge_ptx_with_facts,
     emit_flash_decode_direct_ptx, emit_flash_decode_direct_ptx_with_facts, plan_decode_merge_with_facts,
