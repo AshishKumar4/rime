@@ -12126,6 +12126,32 @@ mod tests {
                 plan.tile_n >= min_tn && plan.tile_k <= 128 && plan.stages >= 2,
                 "B300 {m}x{k}x{n} b_kn={b_kn} collapsed to skinny/deep tile: {plan:?}"
             );
+            if m == 64 && k == 12288 && n == 4096 {
+                let tn64_req = GemmPlanRequest { requested_tile_n: 64, ..req };
+                let (_, tn64_plan, _) = crate::codegen::cost::cheapest_gemm_request_for_layout(
+                    tn64_req,
+                    &b300,
+                    (b_kn, 1),
+                    GemmReads::NONE,
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+                let s_sel = crate::codegen::cost::gemm_product_seconds(
+                    &req, &plan, &b300, b_kn, super::hooked::Hooks::default(), false,
+                )
+                .unwrap()
+                .unwrap();
+                let s_64 = crate::codegen::cost::gemm_product_seconds(
+                    &tn64_req, &tn64_plan, &b300, b_kn, super::hooked::Hooks::default(), false,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(
+                    s_sel <= s_64,
+                    "B300 64x12288x4096 selected {plan:?} ({:.2} us) must beat pinned TN=64 {tn64_plan:?} ({:.2} us)",
+                    s_sel * 1e6, s_64 * 1e6,
+                );
+            }
         }
     }
 

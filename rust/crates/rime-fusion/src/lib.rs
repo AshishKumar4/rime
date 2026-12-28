@@ -2159,7 +2159,7 @@ mod tests {
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [128, 1024, 2048] {
+        for n in [128, 256, 512, 1024, 2048] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
@@ -2214,12 +2214,13 @@ mod tests {
             };
             let (with_a, alone) = (score(true), score(false));
             let alone = alone.unwrap_or_else(|| panic!("expected admitted bare+bias for N={n}"));
-            let ord = with_a.map_or(std::cmp::Ordering::Less, |s| s.total_cmp(&alone));
-            decisions.insert(ord);
+            if let Some(s) = with_a {
+                decisions.insert(s.total_cmp(&alone));
+            }
             let best = rewrite_graph(&g, facts, &options);
             let [winner] = &best.replacements[..] else { panic!("expected a single product region") };
             assert_eq!(winner.composite_name, "rime.gemm");
-            let prefer_a = ord == std::cmp::Ordering::Greater;
+            let prefer_a = with_a.is_some_and(|s| s > alone);
             assert!(choose(prefer_a, false)(winner));
             assert_eq!(winner.estimated_saved_seconds, with_a.map_or(alone, |s| s.max(alone)));
             assert_eq!(winner.replaced_nodes.contains(&ax_id), prefer_a);
