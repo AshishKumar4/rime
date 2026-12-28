@@ -1931,7 +1931,15 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
+        // On B300's 1-warp (32-thread) MN-major copier, replacing TMA on `[512, 1024]` (1 MiB) costs
+        // ~0.18 us more than standalone norm + TMA TGMM, so verify structural prologue_b emission with
+        // default cost-gate decline (`use_cost_gate: false`).
+        let tb_plan = assert_all_plan_and_compile_declined(
+            "tgmm_prologue_b",
+            &tbg,
+            &["rime.row_norm_fwd", "rime.grouped_tgmm"],
+            &[],
+        );
         assert_eq!(tb_plan.replacements.len(), 2);
         let _ = rep_by_anchor(&tb_plan, tb_norm_id, "rime.row_norm_fwd");
         assert!(rep_by_anchor(&tb_plan, tb_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_b"));
