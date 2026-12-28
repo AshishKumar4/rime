@@ -1046,12 +1046,10 @@ fn backward_tiles(
         None => return Err(RecurrencePlanError::SmemBudgetExceeded),
     };
     let mut tiles = SmemStorage::new(if is_wy_key { 128 } else { 1024 })?;
-    // `ChunkBwdWyKey` on `mma.sync` uses no TMEM/mbarrier header; omitting the unused 1,024 B header
-    // plus dead `dw_off` (`single` stores `dW` directly from registers) fits `C=64, Dk=Dv=128` in
-    // 114,944 B <= 115,712 B (`smem_per_sm / 2 - reserved_smem_per_cta` on B300 -> 2 CTAs/SM).
-    if !is_wy_key || uses_tmem {
-        tiles.tile(1, 1024, 1)?;
-    }
+    // `ChunkBwdWyKey` off tcgen05 uses no TMEM/mbarrier header; its empty header plus an empty `dW` tile
+    // (`single` stores `dW` directly from registers) fits `C=64, Dk=Dv=128` in 114,944 B <= 115,712 B
+    // (`smem_per_sm / 2 - reserved_smem_per_cta` on B300 -> 2 CTAs/SM).
+    tiles.tile(1, if !is_wy_key || uses_tmem { 1024 } else { 0 }, 1)?;
     let g_off = tiles.tile(chunk_size, gate_columns(decay, key_dim, 1), 4)?;
     if !is_wy_key {
         let g_bytes = tiles.bytes() - g_off;
@@ -1079,8 +1077,7 @@ fn backward_tiles(
     } else if overlay_h_ds {
         let dq_off = tiles.tile(chunk_size, key_dim, 4)?;
         let dk_off = tiles.tile(chunk_size, key_dim, 4)?;
-        let dw_cols = if delta_rule && !single { key_dim } else { 0 };
-        let dw_off = if dw_cols > 0 { tiles.tile(chunk_size, dw_cols, 4)? } else { 0 };
+        let dw_off = tiles.tile(chunk_size, if delta_rule && !single { key_dim } else { 0 }, 4)?;
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
         let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
         let mut h_tile = tiles;
@@ -1098,8 +1095,7 @@ fn backward_tiles(
         let ds_off = tiles.tile(chunk_size, chunk_size, 4)?;
         let dq_off = tiles.tile(chunk_size, key_dim, 4)?;
         let dk_off = tiles.tile(chunk_size, key_dim, 4)?;
-        let dw_cols = if delta_rule && !single { key_dim } else { 0 };
-        let dw_off = if dw_cols > 0 { tiles.tile(chunk_size, dw_cols, 4)? } else { 0 };
+        let dw_off = tiles.tile(chunk_size, if delta_rule && !single { key_dim } else { 0 }, 4)?;
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
         let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
         // Stage B holds the state or token values first, then the key rows.
