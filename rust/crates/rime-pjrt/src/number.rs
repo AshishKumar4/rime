@@ -221,6 +221,18 @@ impl Element {
         matches!(self, F64) || matches!(self.layout(), Some(Layout(Format { top: Top::Ieee, .. })))
     }
 
+    /// Whether converting `self -> to -> self` preserves every numeric value (finite values,
+    /// `-0.0`, infinities, and NaN sign; IEEE NaN payloads may canonicalize per [`Layout::encode`]).
+    pub(crate) fn value_round_trips_in(self, to: Self) -> bool {
+        self != to && self.is_number() && to.is_number() && to.holds(self)
+    }
+
+    /// Whether converting `self -> to -> self` preserves every raw bit pattern including NaNs
+    /// (integers and non-IEEE floats with at most one NaN code per sign).
+    pub(crate) fn bit_round_trips_in(self, to: Self) -> bool {
+        self.value_round_trips_in(to) && !self.has_infinities()
+    }
+
     /// Whether this crate can calculate with it.
     pub(crate) const fn is_number(self) -> bool {
         !matches!(self.class(), Class::Float) || matches!(self, F64) || self.layout().is_some()
