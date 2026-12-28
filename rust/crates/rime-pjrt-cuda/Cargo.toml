@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rime-pjrt = { path = "../rime-pjrt" }
 rime-runtime = { path = "../rime-runtime" }
-rime-xla = { path = "../rime-xla" }
+rime-xla = { path = "../rime-xla", default-features = false }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

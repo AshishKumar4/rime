@@ -9,6 +9,7 @@ demand for deviceless ahead-of-time compilation with no GPU driver installed.
 
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,18 @@ _load_lock = threading.Lock()
 _c_api: Any | None = None
 
 
+def _plugin_build() -> str:
+    """Returns the bundled `librime_pjrt_cuda.so` build digest from `parts.json` (which covers
+    `CARGO_PKG_VERSION`, all transitive Rust sources, and this module) without loading any `.so`."""
+    parts_path = Path(__file__).with_name("parts.json")
+    if parts_path.is_file():
+        data = json.loads(parts_path.read_text(encoding="utf-8"))
+        digest = data.get("files", {}).get("librime_pjrt_cuda.so")
+        if isinstance(digest, str) and digest:
+            return digest
+    return ""
+
+
 def _load_c_api() -> Any:
     global _c_api
     if _c_api is not None:
@@ -25,12 +38,11 @@ def _load_c_api() -> Any:
     with _load_lock:
         if _c_api is not None:
             return _c_api
-        from jax._src import profiler
-        from jax._src.lib import xla_client
+        from jax._src.lib import _profiler, xla_client
 
         lib_path = str(Path(__file__).with_name("librime_pjrt_cuda.so"))
         c_api = xla_client.load_pjrt_plugin_dynamically(_PLUGIN_NAME, lib_path)
-        profiler.register_plugin_profiler(c_api)
+        _profiler.register_plugin_profiler(c_api)
         _c_api = c_api
         return c_api
 
@@ -75,4 +87,5 @@ def initialize() -> None:
         fail_quietly=True,
         experimental=False,
         make_topology=_make_topology,
+        build=_plugin_build(),
     )

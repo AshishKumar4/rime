@@ -688,7 +688,10 @@ def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) 
     moved = {name for name, digest in before["names"].items() if after["names"][name] != digest}
     assert set(after["names"]) == set(before["names"])
     assert "RIME_CORE_VERSION" in moved
-    assert "ResidualCalibrator" not in moved and after["files"] == before["files"], sorted(moved)
+    assert "ResidualCalibrator" not in moved, sorted(moved)
+    assert after["files"]["librime_xla.so"] == before["files"]["librime_xla.so"]
+    # `rime-pjrt/src/serial.rs` embeds `CARGO_PKG_VERSION`, so the PJRT plugin digest tracks it.
+    assert after["files"]["librime_pjrt_cuda.so"] != before["files"]["librime_pjrt_cuda.so"]
 
 
 def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
