@@ -479,8 +479,17 @@ fn gemm_chains(
             } else {
                 0.0
             };
+            let drains = if req.scale_mode.is_per_step() || plan.stages <= 1 {
+                steps
+            } else {
+                // Pipelined multi-stage `tcgen05` rings issue all K-steps into the same TMEM
+                // accumulator without an inter-step `tcgen05_commit + barrier_wait` drain; only
+                // the final tile-end commit drains TMEM (`products = 1`), while `columns` scales
+                // linearly with total K-depth (`steps * k_units * tile_n`).
+                1.0
+            };
             Chain {
-                products: mma_steps,
+                products: drains,
                 columns,
                 fences: ep_tma_fences,
                 fence_bytes: ep_tma_fence_bytes,
@@ -522,7 +531,9 @@ fn gemm_chains(
             let drain_barriers = if hopper_drains_each_step(req, plan, family) { steps } else { 0.0 };
             let mcast_barriers = if hopper_mcast { steps } else { 0.0 };
             Chain {
-                products: mma_steps * wgs_per_tile,
+                // Hopper commits and waits once per K-step (`steps * wgs_per_tile`), while
+                // `columns` scales with total K-depth (`steps * k_units * tile_n * wgs_per_tile`).
+                products: steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
                 fences: (if fenced > 0.0 { 2.0 * steps } else { 0.0 }) + ep_tma_fences,
                 fence_bytes: fenced + ep_tma_fence_bytes,
@@ -2030,7 +2041,15 @@ fn rank_dense_gemm_tiles_pass(
         u64,
     ) = match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
+            let eff_m = if req.kind.is_tgmm() {
+                req.n
+            } else if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+                req.m.div_ceil(req.groups.max(1))
+            } else {
+                req.m
+            };
+            let ms = if eff_m > 128 { vec![64, 128, 256] } else { vec![64, 128] };
+            (ms, 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             let can_cluster =
@@ -6778,8 +6797,12 @@ mod tests {
             let p128 = crate::codegen::gemm::plan::derive_gemm_plan(r128, sm_facts).unwrap();
             let c64 = gemm_chains(&r64, &p64, sm_facts.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
             let c128 = gemm_chains(&r128, &p128, sm_facts.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
-            assert_eq!(c64.products, c128.products);
             assert_eq!(c64.columns, c128.columns);
+            if matches!(sm_facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+                assert_eq!((c64.products, c128.products), (1.0, 1.0));
+            } else {
+                assert_eq!(c64.products, 2.0 * c128.products);
+            }
         }
         let h_st3 = GemmPlanRequest {
             persistent: true, uses_pdl: false,
