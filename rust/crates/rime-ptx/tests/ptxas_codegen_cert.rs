@@ -6,6 +6,9 @@
 //! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread;
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
@@ -78,10 +81,98 @@ fn scratch_root() -> PathBuf {
 
 type Version = (u32, u32, u32);
 
+struct PendingCubin {
+    label: String,
+    ptx_text: String,
+    sm: TargetSm,
+    expected_symbol: String,
+}
+
 /// What the kernels of one family showed.
 #[derive(Default)]
 struct Report {
     failures: Vec<String>,
+    pending: Vec<PendingCubin>,
+}
+
+/// Process-wide permit pool capping concurrent `ptxas` subprocesses to available CPU cores
+/// even when multiple `#[test]` functions execute concurrently in the same binary.
+struct PtxasPool {
+    state: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl PtxasPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<PtxasPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let cap = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            PtxasPool {
+                state: Mutex::new(cap),
+                ready: Condvar::new(),
+            }
+        })
+    }
+
+    fn acquire(&self) -> PtxasPermit<'_> {
+        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.ready.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        PtxasPermit(self)
+    }
+}
+
+struct PtxasPermit<'a>(&'a PtxasPool);
+
+impl Drop for PtxasPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+impl Report {
+    fn flush(&mut self, ptxas: &Path, scratch: &Path) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return;
+        }
+        let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let workers = cores.min(pending.len());
+        let next = AtomicUsize::new(0);
+        let collected: Vec<String> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next = &next;
+                    let pending = &pending;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        while let Some(item) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let _permit = PtxasPool::global().acquire();
+                            let _ = assemble_and_verify_cubin(
+                                &item.label,
+                                &item.ptx_text,
+                                item.sm,
+                                &item.expected_symbol,
+                                ptxas,
+                                scratch,
+                                &mut local,
+                            );
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("ptxas worker thread panicked"))
+                .collect()
+        });
+        self.failures.extend(collected);
+    }
 }
 
 /// Certify one kernel family against `ptxas`.
@@ -91,7 +182,10 @@ fn accepted(certify: fn(&Path, Version) -> Report) {
     };
     let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
     require_blackwell_targets_if_enforced(version);
-    let failures = certify(&ptxas, version).failures;
+    let scratch = scratch_root();
+    let mut report = certify(&ptxas, version);
+    report.flush(&ptxas, &scratch);
+    let failures = report.failures;
     assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
 }
 
@@ -145,27 +239,27 @@ fn ptxas_accepts_loops() {
     accepted(certify_loops);
 }
 
-fn check_clean_cubin(
+fn assemble_and_verify_cubin(
     label: &str,
-    kernel: &GeneratedKernel,
+    ptx_text: &str,
     sm: TargetSm,
     expected_symbol: &str,
     ptxas: &Path,
     scratch: &Path,
-    report: &mut Report,
+    failures: &mut Vec<String>,
 ) -> Option<u32> {
-    let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
+    let assembled = match assemble_ptx(ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
             let short = err.to_string();
             let first_lines: String = short.lines().take(6).collect::<Vec<_>>().join("\n  ");
             eprintln!("[PTXAS FAIL] {label} ({sm}): {first_lines}");
-            report.failures.push(format!("{label} ({sm}): {first_lines}"));
+            failures.push(format!("{label} ({sm}): {first_lines}"));
             return None;
         }
     };
     if !assembled.info.is_executable() {
-        report.failures.push(format!(
+        failures.push(format!(
             "{label} ({sm}): CUBIN is not ET_EXEC (e_type={})",
             assembled.info.elf_type
         ));
@@ -177,20 +271,20 @@ fn check_clean_cubin(
         .iter()
         .find(|k| k.name == expected_symbol)
     else {
-        report.failures.push(format!(
+        failures.push(format!(
             "{label} ({sm}): missing kernel entry `{expected_symbol}` in CUBIN ({:?})",
             assembled.info.kernels
         ));
         return None;
     };
     if !entry.is_kernel_entry || !entry.has_text {
-        report.failures.push(format!(
+        failures.push(format!(
             "{label} ({sm}): symbol `{expected_symbol}` is not an executable kernel entry"
         ));
         return None;
     }
     if !entry.has_regcount || entry.registers == 0 {
-        report.failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
+        failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
         return None;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
@@ -199,7 +293,7 @@ fn check_clean_cubin(
             entry.frame_bytes, entry.min_stack_bytes, entry.registers, assembled.notes
         );
         eprintln!("[PTXAS SPILL] {msg}");
-        report.failures.push(msg);
+        failures.push(msg);
         return None;
     }
     let bad_notes: Vec<_> = assembled
@@ -208,7 +302,7 @@ fn check_clean_cubin(
         .filter(|n| n.code == "C7507")
         .collect();
     if !bad_notes.is_empty() {
-        report.failures.push(format!(
+        failures.push(format!(
             "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
         ));
         return None;
@@ -224,6 +318,44 @@ fn check_clean_cubin(
         assembled.notes.len()
     );
     Some(entry.registers)
+}
+
+fn check_clean_cubin(
+    label: &str,
+    kernel: &GeneratedKernel,
+    sm: TargetSm,
+    expected_symbol: &str,
+    _ptxas: &Path,
+    _scratch: &Path,
+    report: &mut Report,
+) {
+    report.pending.push(PendingCubin {
+        label: label.to_owned(),
+        ptx_text: kernel.ptx_text.clone(),
+        sm,
+        expected_symbol: expected_symbol.to_owned(),
+    });
+}
+
+fn check_clean_cubin_now(
+    label: &str,
+    kernel: &GeneratedKernel,
+    sm: TargetSm,
+    expected_symbol: &str,
+    ptxas: &Path,
+    scratch: &Path,
+    report: &mut Report,
+) -> Option<u32> {
+    let _permit = PtxasPool::global().acquire();
+    assemble_and_verify_cubin(
+        label,
+        &kernel.ptx_text,
+        sm,
+        expected_symbol,
+        ptxas,
+        scratch,
+        &mut report.failures,
+    )
 }
 
 fn certify_reduction(ptxas: &Path, version: Version) -> Report {
@@ -5275,7 +5407,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             let tag = format!("{label}_q{}k{}{}", lp.block_q, lp.block_kv, if lp.gqa_packed_q { "p" } else { "" });
             let k = emit_indexer_scores_ptx_with_facts(spec, facts)
                 .unwrap_or_else(|why| panic!("{tag} ({sm}): {why:?}"));
-            let regs = check_clean_cubin(&tag, &k, sm, &k.symbol, ptxas, &scratch, report);
+            let regs = check_clean_cubin_now(&tag, &k, sm, &k.symbol, ptxas, &scratch, report);
             (k.formal_abi.smem_bytes, lp.block_q, lp.block_kv, lp.gqa_packed_q, regs)
         };
         let s32 = Some(IndexerIntKind::S32);

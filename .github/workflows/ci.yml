@@ -126,7 +126,7 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Cache the native Rust clippy toolchain and dependencies
+      - name: Cache shared Rust toolchain, registry, and HiGHS
         uses: actions/cache@v4
         with:
           path: |
@@ -135,9 +135,18 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-            ~/.cache/dew/rust/target
-          key: rime-linux-x86_64-clippy-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
-          restore-keys: rime-linux-x86_64-clippy-
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-rust-base-
+
+      - name: Restore rolling Rust clippy target
+        id: clippy-target
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
+            rime-x86_64-clippy-target-
 
       - name: Set up Python 3.12 and ptxas environment
         run: python3 tools/ci/setup_env.py --mode clippy
@@ -162,6 +171,13 @@ jobs:
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
+
+      - name: Save rolling Rust clippy target on main
+        if: github.ref == 'refs/heads/main' && steps.clippy-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: ${{ steps.clippy-target.outputs.cache-primary-key }}
 
   # Compile and enumerate all workspace test binaries once, then hand the archive to only the missing test shards.
   rust-test-build:
@@ -188,7 +204,7 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Cache the native Rust test toolchain and dependencies
+      - name: Cache shared Rust toolchain, registry, and HiGHS
         uses: actions/cache@v4
         with:
           path: |
@@ -197,9 +213,18 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-            ~/.cache/dew/rust/target
-          key: rime-linux-x86_64-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
-          restore-keys: rime-linux-x86_64-tests-
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-rust-base-
+
+      - name: Restore rolling Rust test target
+        id: tests-target
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
+            rime-x86_64-tests-target-
 
       - name: Set up Python 3.12 environment
         run: python3 tools/ci/setup_env.py --mode test-build
@@ -212,10 +237,15 @@ jobs:
         run: |
           name="rust-test-bundle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          prune_flag=""
+          if [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
+            prune_flag="--prune-target"
+          fi
           python3 tools/ci/test_bundle.py build \
             --manifest-path rust/Cargo.toml \
             --target-dir "$CARGO_TARGET_DIR" \
-            --out "$RUNNER_TEMP/rust-tests.tar.zst"
+            --out "$RUNNER_TEMP/rust-tests.tar.zst" \
+            $prune_flag
 
       - name: Upload prebuilt test bundle
         uses: actions/upload-artifact@v4
@@ -225,6 +255,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+
+      - name: Save rolling Rust test target on main
+        if: github.ref == 'refs/heads/main' && steps.tests-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: ${{ steps.tests-target.outputs.cache-primary-key }}
 
   # Execute only the missing shards from the single prebuilt test bundle (zero Rust compilation here).
   rust-tests:
@@ -461,8 +498,23 @@ jobs:
           restore-keys: |
             rime-miri-
 
+      - name: Restore crates that already passed Miri
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/miri-passed
+          key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            rime-miri-passed-
+
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        run: sh tools/miri_checks.sh
+        run: DEW_MIRI_PASSED="$HOME/.cache/dew/miri-passed" bash tools/miri_checks.sh
+
+      - name: Keep crates that passed Miri
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/miri-passed
+          key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
 
   # rime-algebra's harnesses take 22 of all crates' 30 minutes, and run beside the others'.
   kani:
@@ -568,14 +620,16 @@ jobs:
             ~/.cache/dew/rust/cargo/git
           key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
 
-      # What each run adds: the crates' extractions and the proofs' builds, its branch's last, or main's.
-      - name: Cache the extractions and the proofs built
-        uses: actions/cache@v4
+      # What each run adds: the crates' extractions and the proofs' builds, restored from main or an exact match
+      # and saved on main only so branch runs never duplicate 175 MB copies against the repo's 10 GB cache cap.
+      - name: Restore the extractions and the proofs built
+        id: lean-built
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/dew/verify/extracted
             rust/lean/.lake/build
-          key: rime-lean-built-${{ github.run_id }}-${{ github.run_attempt }}
+          key: rime-lean-built-${{ hashFiles('rust/lean/**', 'rust/crates/rime-algebra/src/**', 'rust/crates/rime-algebra/Cargo.toml', 'rust/crates/rime-canon/src/**', 'rust/crates/rime-canon/Cargo.toml', 'rust/crates/rime-cute/src/**', 'rust/crates/rime-cute/Cargo.toml', 'rust/crates/rime-facts/src/**', 'rust/crates/rime-facts/Cargo.toml', 'rust/crates/rime-graph/src/**', 'rust/crates/rime-graph/Cargo.toml', 'rust/crates/rime-ptx/src/**', 'rust/crates/rime-ptx/Cargo.toml', 'rust/crates/rime-schedule/src/**', 'rust/crates/rime-schedule/Cargo.toml', 'rust/crates/rime-xla/src/**', 'rust/crates/rime-xla/Cargo.toml', 'rust/Cargo.lock', 'tools/aeneas_lean.sh') }}
           restore-keys: |
             rime-lean-built-
 
@@ -587,7 +641,11 @@ jobs:
 
       - name: Run Charon/Aeneas extraction diff, Lean build, and Rime.Audit
         run: |
-          sh tools/aeneas_lean.sh
+          if [ "${{ steps.toolchains.outputs.cache-hit }}" = "true" ]; then
+            sh tools/aeneas_lean.sh --check
+          else
+            sh tools/aeneas_lean.sh
+          fi
           # An extraction a week old is made again where it is still asked for, so the cache keeps no crate's every past.
           find ~/.cache/dew/verify/extracted -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} +
 
@@ -597,6 +655,15 @@ jobs:
         with:
           path: *lean-toolchains
           key: ${{ steps.toolchains.outputs.cache-primary-key }}
+
+      - name: Keep the extractions and the proofs built on main
+        if: github.ref == 'refs/heads/main' && steps.lean-built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/extracted
+            rust/lean/.lake/build
+          key: ${{ steps.lean-built.outputs.cache-primary-key }}
 
   # The checks of rime-runtime and rime-pjrt-cuda, workspaces of their own, on main where the commit or its disjoint merge
   # branch parent has not passed them, and in a branch's full run. Beside the others: after them, any red elsewhere hid

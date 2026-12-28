@@ -22,11 +22,12 @@ PACKAGE_AARCH64 = {"name": "linux-aarch64", "os": "ubuntu-24.04-arm", "glibc": "
 
 KANI_CELLS: tuple[tuple[str, dict[str, str]], ...] = (
     ("algebra-proofs", {"part": "rime-algebra", "crates": "rime-algebra"}),
+    ("ptx-proofs", {"part": "rime-ptx", "crates": "rime-ptx"}),
     (
         "crate-proofs",
         {
             "part": "the other crates",
-            "crates": "rime-facts rime-canon rime-schedule rime-ptx rime-fusion rime-xla rime-ffi",
+            "crates": "rime-facts rime-canon rime-schedule rime-xla rime-ffi",
         },
     ),
 )
@@ -42,6 +43,7 @@ JOB_NAME_TO_CELL: dict[str, str] = {
     "Verus SMT verification": "verus",
     "Miri UB checks": "miri",
     "Kani harnesses (rime-algebra)": "algebra-proofs",
+    "Kani harnesses (rime-ptx)": "ptx-proofs",
     "Kani harnesses (the other crates)": "crate-proofs",
     "Aeneas Lean 4 proofs & audit": "lean",
     "Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4": "runtime",
