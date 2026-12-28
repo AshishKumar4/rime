@@ -3593,7 +3593,7 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
 /// normalized matrix (including any checkpoint views) needs no allocation.
 #[test]
 fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
-    let (rows, cols) = (512, 1024);
+    let (rows, cols) = (16384, 1024);
     let program = weighted_projection(rows, cols, 128, false);
     let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };

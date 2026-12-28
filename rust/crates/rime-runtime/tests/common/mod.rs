@@ -21,7 +21,7 @@ use rime_runtime::{Gpu, Kernel};
 pub mod ranks;
 
 /// A GEMM long enough in `K` that its blocks each add part of the sum into a zeroed result.
-pub const SPLIT_K: [u64; 3] = [128, 128, 1024];
+pub const SPLIT_K: [u64; 3] = [128, 128, 8192];
 /// A GEMM tall enough that its blocks launch in clusters of two.
 pub const CLUSTERED: [u64; 3] = [256, 128, 64];
 

@@ -2078,7 +2078,7 @@ mod tests {
     fn a_narrow_product_splits_its_depth_through_fp32_sums_a_finish_takes() {
         use crate::codegen::hooks::{Builder, Dtype, Unary};
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        let narrow = GemmPlanRequest { m: 64, n: 2048, k: 4096, epilogue: GemmEpilogue::Silu, ..base_stage4_req() };
+        let narrow = GemmPlanRequest { m: 64, n: 2048, k: 32768, epilogue: GemmEpilogue::Silu, ..base_stage4_req() };
         let spec = |req| Stage4GemmSpec {
             target_sm: TargetSm::Sm103a,
             req,
@@ -4249,7 +4249,8 @@ mod tests {
         assert_eq!((p_n24.tile_m, p_n24.tile_n, p_n24.cluster_ctas, p_n24.uses_cta_group_2), (128, 24, 2, false));
         emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n24, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
-        // 3b. `sm_103a` BF16 512x384x64 SwiGLU -> MXFP8, lone `requested_tile_n=192` -> 1-CTA `(128, 192)` (96-col seg).
+        // 3b. `sm_103a` BF16 512x384x64 SwiGLU -> MXFP8, lone `requested_tile_n=192` -> 1-CTA `(128, 192)`
+        //     (96-col seg) upgraded to 2-CTA A-multicast across the 2 N-tiles (`uses_cta_group_2 = false`).
         let req_n192 = GemmPlanRequest {
             epilogue: GemmEpilogue::SwigluPacked,
             output_dtype: GemmOutputDType::MxFp8,
@@ -4261,7 +4262,7 @@ mod tests {
             ..base
         };
         let p_n192 = derive_gemm_plan(req_n192, b300).unwrap();
-        assert_eq!((p_n192.tile_m, p_n192.tile_n, p_n192.cluster_ctas, p_n192.uses_cta_group_2), (128, 192, 1, false));
+        assert_eq!((p_n192.tile_m, p_n192.tile_n, p_n192.cluster_ctas, p_n192.uses_cta_group_2), (128, 192, 2, false));
         emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n192, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // 3c. `sm_120a` F8E4M3 step128 512x256x256, lone `requested_tile_m=128` -> `(128, 32)` fitting area 4096.
@@ -7921,13 +7922,13 @@ mod tests {
             );
         }
 
-        // 2. Dense Split-K F32 (`128x128x1024` on sm103a) encodes `zeroed_ret_indices == [0]` on
+        // 2. Dense Split-K F32 (`128x128x16384` on sm103a) encodes `zeroed_ret_indices == [0]` on
         //    its FormalKernelAbi; non-Split-K BF16 output leaves `zeroed_ret_indices` empty.
         let sk_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::F32,
             m: 128,
             n: 128,
-            k: 1024,
+            k: 16384,
             uses_pdl: false,
             ..base
         };

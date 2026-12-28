@@ -2563,8 +2563,8 @@ mod tests {
                 COMPOSITE_STAGE4_GEMM,
                 b300,
                 vec![
-                    tensor(Dtype::Bf16, &[rows, 4096], false),
-                    tensor(Dtype::Bf16, &[2048, 4096], false),
+                    tensor(Dtype::Bf16, &[rows, 32768], false),
+                    tensor(Dtype::Bf16, &[2048, 32768], false),
                     tensor(Dtype::Bf16, &[rows, 2048], false),
                 ],
                 vec![tensor(Dtype::Bf16, &[rows, 2048], false)],
@@ -2588,8 +2588,8 @@ mod tests {
             composite_version: 1,
             target: b300,
             operands: vec![
-                tensor(Dtype::Bf16, &[64, 4096], false),
-                tensor(Dtype::Bf16, &[2048, 4096], false),
+                tensor(Dtype::Bf16, &[64, 32768], false),
+                tensor(Dtype::Bf16, &[2048, 32768], false),
                 tensor(Dtype::Bf16, &[64, 2048], false),
             ],
             results: vec![tensor(Dtype::Bf16, &[64, 2048], false)],
@@ -3718,14 +3718,14 @@ mod tests {
         bad_dense_oob.keep_oob_logsumexp = true;
         assert!(bad_dense_oob.encode().is_err());
 
-        // Dense Split-K F32 (`128x128x1024` on B300) populates `zeroed_output_indices == [0]`
+        // Dense Split-K F32 (`128x128x16384` on B300) populates `zeroed_output_indices == [0]`
         // directly from `FormalKernelAbi::zeroed_ret_indices`.
         let (_, splitk_comp) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
-                tensor(Dtype::Bf16, &[128, 1024], false),
-                tensor(Dtype::Bf16, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 16384], false),
+                tensor(Dtype::Bf16, &[128, 16384], false),
             ],
             vec![tensor(Dtype::F32, &[128, 128], false)],
             Vec::new(),
@@ -3740,8 +3740,8 @@ mod tests {
                 COMPOSITE_STAGE4_GEMM,
                 b300,
                 vec![
-                    tensor(Dtype::Bf16, &[128, 1024], false),
-                    tensor(Dtype::Bf16, &[1024, 17], false),
+                    tensor(Dtype::Bf16, &[128, 16384], false),
+                    tensor(Dtype::Bf16, &[16384, 17], false),
                 ],
                 vec![tensor(Dtype::F32, &[128, 17], false)],
                 vec![
@@ -4295,11 +4295,11 @@ mod tests {
         bad_pack.attrs.push(("prologue_b_packing".into(), AttrValue::Str("int4:1".into())));
         assert!(matches!(plan_region(&bad_pack).unwrap(), PlanOutcome::Declined(_)));
 
-        // Concrete scratch coverage on skinny B300 dense split-K (`M=1, N=1536, K=2560` -> 6144 B
+        // Concrete scratch coverage on skinny B300 dense split-K (`M=1, N=1536, K=16384` -> 6144 B
         // FP32 scratch buffer): `red.global.add.v4.f32` must prove `end <= 6144 B` after col guard.
         let skinny_ops = vec![
-            tensor(Dtype::Bf16, &[1, 2560], false),
-            tensor(Dtype::Bf16, &[1536, 2560], false),
+            tensor(Dtype::Bf16, &[1, 16384], false),
+            tensor(Dtype::Bf16, &[1536, 16384], false),
         ];
         let skinny_req = RegionPlanRequest {
             composite_name: COMPOSITE_STAGE4_GEMM.to_string(),

@@ -313,7 +313,7 @@ fn a_split_k_gemm_starts_from_zeros_and_reads_through_tensor_maps() {
     // Innermost dimension first.
     assert_eq!(
         maps,
-        [(address(&a), [1024, 128]), (address(&b), [1024, 128])]
+        [(address(&a), [SPLIT_K[2], 128]), (address(&b), [SPLIT_K[2], 128])]
     );
     driver.assert_no_misuse();
 }
@@ -334,7 +334,7 @@ fn a_refused_launch_has_not_zeroed_its_results() {
 
     stream.synchronize().unwrap();
     driver.hold(handle);
-    a.write(&mut busy, &vec![0u16; 128 * 1024]).unwrap();
+    a.write(&mut busy, &vec![0u16; (SPLIT_K[0] * SPLIT_K[2]) as usize]).unwrap();
     let launch = kernel.launch(&[&a, &b], &[&y], &[]).unwrap();
     assert_driver_error(stream.run(launch), sys::cudaError_enum_CUDA_ERROR_NOT_READY);
     driver.finish(handle);
@@ -595,10 +595,10 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
-    let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, 1024));
+    let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, SPLIT_K[2] as u32));
     let gemm = load(&gpu, &gemm(TARGET, SPLIT_K));
     let x = gpu
-        .zeros(&mut stream, BufferDType::Bf16, &[128, 1024])
+        .zeros(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]])
         .unwrap();
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &[128, 128])
@@ -606,7 +606,7 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let mut step = Step::new();
     let [from, to] = [&x, &y].map(|tensor| step.tensor(tensor));
     let mut normed = || {
-        let rows = step.workspace(BufferDType::Bf16, &[128, 1024]).unwrap();
+        let rows = step.workspace(BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
         let scale = step.workspace(BufferDType::F32, &[128]).unwrap();
         step.launch(&normalize, &[from], &[rows, scale], &[EPS])
             .unwrap();
@@ -628,7 +628,7 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let plan = &graph.plan().plan;
     assert_eq!(plan.waits, [vec![], vec![], vec![], vec![0, 1, 2]]);
     // Both results are held for the product. So is each norm's scale, while the other norm may run.
-    let rows = 128 * 1024 * 2;
+    let rows = 128 * SPLIT_K[2] * 2;
     assert_eq!(
         (plan.bytes, plan.bound.bytes),
         (2 * rows + 2 * 512, 2 * rows + 2 * 512)

@@ -1527,6 +1527,10 @@ fn links_map(entries: &[(&str, f64)]) -> BTreeMap<String, f64> {
 /// (measured) and B300 (inferred pending native B300 capture).
 const B200_MEASURED_OVERHEAD: (f64, f64, f64) = (4.29e-6, 1.20e-6, 0.651e-6);
 
+/// Measured B200 under-load SM clock (Hz), shared by B200 (measured) and B300 (scaled by
+/// `B300_boost / B200_boost`, matching `scale_clocked_for_b300`, pending native B300 capture).
+const B200_LOADED_CLOCK_HZ: f64 = 1.549e9;
+
 fn b200_clocked() -> Clocked {
     Clocked {
         step: Some(5.41e-6),
@@ -1940,7 +1944,7 @@ fn build_sku_from_pinned_facts(
                     bytes_per_second: Some(6.593e12),
                     launch: Some(launch),
                     handoff: Some(handoff),
-                    loaded_clock: Some(1.549e9),
+                    loaded_clock: Some(B200_LOADED_CLOCK_HZ),
                     ..Measured::default()
                 },
             )]);
@@ -1967,6 +1971,7 @@ fn build_sku_from_pinned_facts(
                     bytes_per_second: facts.dram_stream_bytes_per_sec,
                     launch: Some(launch),
                     handoff: Some(handoff),
+                    loaded_clock: Some(B200_LOADED_CLOCK_HZ / b200_clocks),
                     ..Measured::default()
                 },
             )]);
@@ -2056,13 +2061,14 @@ fn build_sku_from_pinned_facts(
             ),
             ProvenanceDep::ClockedGatherScaledByClock,
         );
-        for (field, dep, desc) in [
-            ("measured.fixed", ProvenanceDep::MeasuredFixed, "B200 fixed kernel overhead carried to B300 pending native B300 capture"),
-            ("measured.launch", ProvenanceDep::MeasuredLaunch, "B200 host launch overhead carried to B300 pending native B300 capture"),
-            ("measured.handoff", ProvenanceDep::MeasuredHandoff, "B200 inter-kernel handoff overhead carried to B300 pending native B300 capture"),
+        for (field, dep, unit, desc) in [
+            ("measured.fixed", ProvenanceDep::MeasuredFixed, UnitKind::Seconds, "B200 fixed kernel overhead carried to B300 pending native B300 capture"),
+            ("measured.launch", ProvenanceDep::MeasuredLaunch, UnitKind::Seconds, "B200 host launch overhead carried to B300 pending native B300 capture"),
+            ("measured.handoff", ProvenanceDep::MeasuredHandoff, UnitKind::Seconds, "B200 inter-kernel handoff overhead carried to B300 pending native B300 capture"),
+            ("measured.loaded_clock", ProvenanceDep::MeasuredLoadedClock, UnitKind::Hertz, "B200 under-load SM clock scaled by B300/B200 boost clock ratio pending native B300 capture"),
         ] {
             push_bound(
-                prov(field, ProvenanceKind::Inferred, "NVIDIA B200", UnitKind::Seconds, desc),
+                prov(field, ProvenanceKind::Inferred, "NVIDIA B200", unit, desc),
                 dep,
             );
         }

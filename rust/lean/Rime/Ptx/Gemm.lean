@@ -4440,14 +4440,11 @@ private theorem blackwell_a_mcast_cluster_spec
         req.kind = .Dense ∧ persistent = true ∧ req.uses_clc = false ∧
         loaded.a_tma = true ∧ loaded.b_tma = true) ⦄ := by
   unfold codegen.gemm.plan.blackwell_a_mcast_cluster
-  have hret : (ok cta_group : Result Std.U32) ⦃ cl =>
-      (cl.val = cta_group.val ∨ cl.val = cta_group.val * 2 ∨ cl.val = cta_group.val * 4) ∧
-      1 ≤ cl.val ∧ cl.val ≤ 8 ∧
-      (cl.val > cta_group.val →
-        cl.val ≤ facts.portable_cluster_ctas.val ∧ cl.val ≤ facts.multiprocessors.val ∧
-        req.kind = .Dense ∧ persistent = true ∧ req.uses_clc = false ∧
-        loaded.a_tma = true ∧ loaded.b_tma = true) ⦄ :=
-    (WP.spec_ok _).mpr ⟨Or.inl rfl, hcg1, by omega, fun h => by omega⟩
+  have hret : ∀ {P : Std.U32 → Prop},
+      (ok cta_group : Result Std.U32) ⦃ cl =>
+        (cl.val = cta_group.val ∨ cl.val = cta_group.val * 2 ∨ cl.val = cta_group.val * 4) ∧
+        1 ≤ cl.val ∧ cl.val ≤ 8 ∧ (cl.val > cta_group.val → P cl) ⦄ :=
+    fun {_} => (WP.spec_ok _).mpr ⟨Or.inl rfl, hcg1, by omega, fun h => by omega⟩
   cases hkd : req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
   all_goals try exact hret
   cases hpr : persistent <;> simp only [Bool.false_eq_true, ↓reduceIte]
@@ -4489,14 +4486,18 @@ private theorem blackwell_a_mcast_cluster_spec
             have hc2_fit : cta_group.val * 2 ≤ U32.max := by rw [U32.max_eq]; omega
             step as ⟨c2, hc2⟩
             obtain ⟨hmc, hsm⟩ := hb2 rfl
+            have h2v : (2#u32).val = 2 := by decide
+            rw [h2v] at hmc hsm
             exact ⟨Or.inr (Or.inl hc2), by omega, by omega,
-              fun _ => ⟨by omega, by omega, rfl, rfl, rfl, rfl, rfl⟩⟩
+              fun _ => ⟨by omega, by omega⟩⟩
         · simp only [↓reduceIte]
           have hc4_fit : cta_group.val * 4 ≤ U32.max := by rw [U32.max_eq]; omega
           step as ⟨c4, hc4⟩
           obtain ⟨hmc, hsm⟩ := hb4 rfl
+          have h4v : (4#u32).val = 4 := by decide
+          rw [h4v] at hmc hsm
           exact ⟨Or.inr (Or.inr hc4), by omega, by omega,
-            fun _ => ⟨by omega, by omega, rfl, rfl, rfl, rfl, rfl⟩⟩
+            fun _ => ⟨by omega, by omega⟩⟩
   · simp only [↓reduceIte]; exact hret
 
 @[step]

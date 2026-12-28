@@ -4070,6 +4070,50 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             }
         }
     }
+    if ptxas_supports_target(version, TargetSm::Sm86) {
+        // A10 (sm_86) wide vocabulary head planned through the cost search must emit a 0 B spill cubin.
+        let vocab_head_sm86 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm86,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 256,
+                n: 151_936,
+                k: 4096,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_sm86_vocab_head_bf16",
+            &vocab_head_sm86,
+            TargetSm::Sm86,
+            &vocab_head_sm86.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+    }
     report
 }
 

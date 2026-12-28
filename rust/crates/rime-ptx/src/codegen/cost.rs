@@ -282,17 +282,25 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
     };
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            // Aux warps (`L_AUX_K` in `ring.rs`) settle non-TMA staged rows in parallel with
+            // Warp 1's `tcgen05.mma` across multi-stage rings, serializing only at `stages == 1`.
             let (fenced, settles) = if req.kind.is_tgmm() {
                 (0.0, false)
             } else {
                 stage_settle(local_a_rows, plan.tile_n / cta_div)?
             };
+            if fenced > 0.0 || settles {
+                producers.push(Chain {
+                    fences: if fenced > 0.0 { 2.0 * steps } else { 0.0 },
+                    fence_bytes: fenced,
+                    barriers: if settles { steps } else { 0.0 },
+                    copy_bytes: staged,
+                    ..Chain::default()
+                });
+            }
             Chain {
                 products: steps,
                 columns,
-                fences: if fenced > 0.0 { 2.0 * steps } else { 0.0 },
-                fence_bytes: fenced,
-                barriers: if settles { steps } else { 0.0 },
                 stores: ep_stores,
                 store_bytes: ep_store_bytes,
                 ..Chain::default()
@@ -356,7 +364,7 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
             path.copies = steps;
             path.stages = stages;
         }
-        producers.push(Chain { copies: steps, copy_bytes: staged, stages, ..waited });
+        producers.insert(0, Chain { copies: steps, copy_bytes: staged, stages, ..waited });
     } else if producers.is_empty() {
         producers.push(Chain {
             whole_copies: steps, whole_copy_bytes: staged, barriers: waited.barriers + steps, ..waited
@@ -915,29 +923,34 @@ fn gemm_work(
         }
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
-    let steps = tiles_m as f64 * launched_tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
+    let k_steps = (depth / i64::from(plan.tile_k)) as f64;
+    let steps = tiles_m as f64 * launched_tiles_n as f64 * k_steps;
+    let valid_steps = tiles_m as f64 * tiles_n as f64 * k_steps;
     let a_m_mult = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) { plan.cluster_ctas } else { cta_div };
     let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult;
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
-    // storage packs it, the rest in the product's type. Blackwell cluster A-multicast reads A once per N-peer cluster.
+    // storage packs it, the rest in the product's type. Blackwell cluster A-multicast reads A once per N-peer cluster,
+    // and out-of-bounds padded B tiles are zero-filled by TMA without L2 reads.
     let a_steps = tiles_m as f64
         * (tiles_n as u64).div_ceil(u64::from(n_peers)) as f64
-        * (depth / i64::from(plan.tile_k)) as f64;
+        * k_steps;
     let a_lying = a_steps * f64::from(a_rows) * row(reads.a, plan.tile_k)?;
-    let b_lying = steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?;
+    let b_lying = valid_steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?;
     let staged = steps * stage_payload(req, plan, a_rows);
     let per_piece_prod = 128 / req.dtype.element_bits();
     let narrow_conv = if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) { 0.5 } else { 1.0 };
     let mut moved = 0.0;
+    let mut extra_l1_bytes = 0.0;
     let mut extra_l2_bytes = 0.0;
     if matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
         // 4 consumer warps (128 threads) hold `tile_m * tile_n / 128` FP32 accumulators plus ~96
-        // fragment/stage/loop registers; exceeding the 255-reg hardware cap spills to local memory each K-step.
+        // fragment/stage/loop registers; exceeding the 255-reg hardware cap spills to local memory each K-step
+        // (4 B store + 4 B reload = 8 B/reg/step across L1 and L2).
         let raw_cons_regs = (plan.tile_m.saturating_mul(plan.tile_n) / 128).saturating_add(96);
         if raw_cons_regs > 255 {
             let spill_bytes = steps * 128.0 * f64::from((raw_cons_regs - 255) * 8);
             extra_l2_bytes += spill_bytes;
-            moved += spill_bytes;
+            extra_l1_bytes += spill_bytes;
         }
     }
     let mut producer_work = Work::default();
@@ -1185,7 +1198,7 @@ fn gemm_work(
         // that the shipped GBDT and `staged` counts were calibrated against; raw-slot
         // settle (`moved`) pays two extra LSU transfers (`ld` + `st`), and direct
         // `ld.global` MN-major staging adds one L1 crossbar crossing (`0.5 * load`).
-        shared_bytes: staged + 2.0 * moved,
+        shared_bytes: staged + 2.0 * moved + extra_l1_bytes,
         integer_operations: tensor.integer_operations + producer_work.integer_operations,
         operations: tensor.operations + producer_work.operations,
         exponentials: tensor.exponentials + producer_work.exponentials,
@@ -1398,7 +1411,8 @@ fn product_price<E>(
         let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
         if !product.accumulate {
-            auxiliary += launch + handoff + scratch / rate;
+            let zero = spec.step_seconds().unwrap_or(fixed).max(launch);
+            auxiliary += zero + handoff + scratch / rate;
         }
         if pair {
             auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
@@ -6280,9 +6294,10 @@ mod tests {
             let req = spec.req;
             let bare = plan_stage4_gemm_hooked(spec, b300, Hooks::default()).unwrap().launch_plan.unwrap();
             let fused = plan_stage4_gemm_hooked(spec, b300, rms_hooks).unwrap().launch_plan.unwrap();
-            let c_bare = gemm_chains(&req, &bare, b300.family, GemmReads::NONE).unwrap()[0];
-            let c_fused = gemm_chains(&req, &fused, b300.family, rms_hooks.reads()).unwrap()[0];
-            assert!(c_fused.fences > c_bare.fences && c_fused.barriers > c_bare.barriers);
+            let c_bare = gemm_chains(&req, &bare, b300.family, GemmReads::NONE).unwrap();
+            let c_fused = gemm_chains(&req, &fused, b300.family, rms_hooks.reads()).unwrap();
+            assert!(!c_bare.iter().any(|c| c.fences > 0.0 || c.barriers > 0.0));
+            assert!(c_fused.iter().any(|c| c.fences > 0.0 && c.barriers > 0.0));
             let s_bare = gemm_product_seconds(&req, &bare, &b300, true, Hooks::default(), false).unwrap().unwrap();
             let s_fused = gemm_product_seconds(&req, &fused, &b300, true, rms_hooks, false).unwrap().unwrap();
             assert!(
@@ -6292,23 +6307,19 @@ mod tests {
             );
         }
 
-        // 3. H100 64-row medium projections stay unsplit once `memset` + `finish` fixed/launch/handoff are priced.
+        // 3. H100 64-row medium projections stay unsplit once `memset` + `finish` step/fixed/handoff are priced.
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-        let spec_h = make_spec(TargetSm::Sm90a, 64, 4096, 2560);
-        assert!(
-            plan_stage4_gemm_pair(spec_h, h100, Hooks::default()).unwrap().is_none(),
-            "H100 64x4096x2560 kn must stay unsplit instead of paying memset+finish overhead"
-        );
+        for (m, k, n) in [(64u32, 9216u32, 2560u32), (64, 4096, 2560)] {
+            let spec_h = make_spec(TargetSm::Sm90a, m, k, n);
+            assert!(
+                plan_stage4_gemm_pair(spec_h, h100, Hooks::default()).unwrap().is_none(),
+                "H100 {m}x{k}x{n} kn must stay unsplit instead of paying memset+finish overhead"
+            );
+        }
 
-        // 4. `sm_86` wide vocabulary head stays non-spilling (<= 255 regs/thread), while legal
-        //    partially pinned tiles (`128x144`, `stages=4`, auto K) still find `tile_k=32`.
+        // 4. Legal partially pinned `sm_86` tiles (`128x144`, `stages=4`, auto K) still find `tile_k=32`
+        //    (clean 0 B spill on the planned `sm_86` 256x4096x151936 vocab head is verified by ptxas in ptxas_codegen_cert).
         let a10 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
-        let head_spec = make_spec(TargetSm::Sm86, 256, 4096, 151936);
-        let head_plan = plan_stage4_gemm_hooked(head_spec, a10, Hooks::default()).unwrap().launch_plan.unwrap();
-        assert!(
-            (head_plan.tile_m * head_plan.tile_n / 128) + 96 <= 255,
-            "sm_86 vocab head picked spilling tile {}x{}", head_plan.tile_m, head_plan.tile_n
-        );
         let mut pin_spec = make_spec(TargetSm::Sm86, 128, 4096, 144);
         pin_spec.req.requested_tile_m = 128;
         pin_spec.req.requested_tile_n = 144;
@@ -6320,7 +6331,8 @@ mod tests {
         assert_eq!((pin_plan.tile_m, pin_plan.tile_n, pin_plan.tile_k, pin_plan.stages), (128, 144, 32, 4));
 
         // 5. Blackwell A-multicast tail padding: `N=2176, tile_n=128` with 4 peers launches 5 clusters
-        //    (20 tile products), charging padded MMA flops while keeping 5 A cluster reads and valid output bytes.
+        //    (20 tile products), charging padded MMA flops while keeping 5 A cluster reads, 17 valid B
+        //    tiles (padded TMA B tiles zero-fill without L2 reads), and valid output bytes.
         let tail_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::Bf16,
             m: 256,
@@ -6339,5 +6351,9 @@ mod tests {
             &tail_req, &tail_plan, &b300, GemmReads::NONE, OperandReadHooks::NONE, false,
         ).unwrap();
         assert_eq!(tail_work.flops, 2.0 * 256.0 * (20.0 * 128.0) * 1024.0);
+        assert_eq!(
+            tail_work.l2_bytes,
+            (5.0 * 256.0 * 1024.0 + 2176.0 * 1024.0 + 256.0 * 2176.0) * 2.0,
+        );
     }
 }

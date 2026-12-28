@@ -365,7 +365,6 @@ type ParsedPacking = (u32, u32, Vec<(u8, u16, u16)>);
 #[pyfunction]
 fn packing_parse(text: &str) -> PyResult<ParsedPacking> {
     let packing = Packing::parse(text)
-        .filter(Packing::is_valid)
         .ok_or_else(|| val_err(format!("invalid GEMM packing text: {text:?}")))?;
     let planes = packing
         .planes()

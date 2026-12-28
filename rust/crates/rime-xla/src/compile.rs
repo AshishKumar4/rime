@@ -1169,7 +1169,7 @@ mod tests {
         use rime_fusion::ir::{AttrVal, Dtype as FusionDtype, Graph, Op as FusionOp, Shape as FusionShape};
         use rime_ptx::codegen::cost::{RowPriceSpec, row_plan_seconds};
         use rime_ptx::codegen::rows::RowNormPriceOpts;
-        let (rows, cols, out_n) = (512u32, 1024u32, 128u32);
+        let (rows, cols, out_n) = (16384u32, 1024u32, 128u32);
         let facts = crate::device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
         let row_norm_s = |backend_config: &[u8]| match Stage4RowsPlan::decode(backend_config).unwrap().0 {
             Stage4RowsPlan::RowNorm {
@@ -1224,9 +1224,9 @@ mod tests {
         );
 
         let mut g = Graph::default();
-        let (_, gx) = g.push_node(FusionOp::Parameter(0), vec![], vec![FusionShape::new(FusionDtype::Bf16, [512, 1024])]);
-        let (_, gsc) = g.push_node(FusionOp::Parameter(1), vec![], vec![FusionShape::new(FusionDtype::F32, [1024])]);
-        let (_, gw) = g.push_node(FusionOp::Parameter(2), vec![], vec![FusionShape::new(FusionDtype::Bf16, [1024, 128])]);
+        let (_, gx) = g.push_node(FusionOp::Parameter(0), vec![], vec![FusionShape::new(FusionDtype::Bf16, [rows.into(), cols.into()])]);
+        let (_, gsc) = g.push_node(FusionOp::Parameter(1), vec![], vec![FusionShape::new(FusionDtype::F32, [cols.into()])]);
+        let (_, gw) = g.push_node(FusionOp::Parameter(2), vec![], vec![FusionShape::new(FusionDtype::Bf16, [cols.into(), out_n.into()])]);
         let (_, gnorm) = g.push_node(
             FusionOp::Composite {
                 name: COMPOSITE_ROW_NORM_FWD.into(),
@@ -1239,8 +1239,8 @@ mod tests {
             },
             vec![gx[0], gsc[0]],
             vec![
-                FusionShape::new(FusionDtype::Bf16, [512, 1024]),
-                FusionShape::new(FusionDtype::F32, [512]),
+                FusionShape::new(FusionDtype::Bf16, [rows.into(), cols.into()]),
+                FusionShape::new(FusionDtype::F32, [rows.into()]),
             ],
         );
         let (_, gmm) = g.push_node(
@@ -1250,7 +1250,7 @@ mod tests {
                 attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
             },
             vec![gnorm[0], gw[0]],
-            vec![FusionShape::new(FusionDtype::Bf16, [512, 128])],
+            vec![FusionShape::new(FusionDtype::Bf16, [rows.into(), out_n.into()])],
         );
         g.outputs = vec![gmm[0]];
         let rw = crate::fusion_wire::rewrite_graph_admitted(&g, b300, &RewriteOptions::default())
