@@ -48,7 +48,8 @@ pub struct RowNormPriceOpts {
     pub has_cotangent_hook: bool,
 }
 
-/// Unified backward row-norm geometry and WPR decision shared across pricing, ABI, and emission.
+/// Unified backward row-norm geometry, WPR, and single-register eligibility shared across pricing,
+/// ABI planning, and PTX emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowNormBwdPlan {
     pub launch: RowLaunchPlan,
@@ -58,6 +59,38 @@ pub struct RowNormBwdPlan {
     pub wpr_multi_elems: Option<u32>,
     /// `true` when single-warp (`warps == 1`) or multi-warp WPR warp-only reduction applies at `cols == hint`.
     pub warp_per_row: bool,
+    pub single_reg_eligible: bool,
+    pub single_reg_col_align: u32,
+}
+
+impl RowNormBwdPlan {
+    /// Whether the register-resident single-read backward fast path activates at runtime width `cols`.
+    pub const fn single_reg_at_cols(self, spec: RowNormSpec, cols: u32) -> bool {
+        if !self.single_reg_eligible || cols == 0 {
+            return false;
+        }
+        if self.warp_per_row {
+            cols == spec.row_width_hint
+        } else {
+            let io_vlen = 16 / spec.io_dtype.element_bytes();
+            cols <= self.launch.threads_per_block * io_vlen
+                && cols.is_multiple_of(self.single_reg_col_align)
+        }
+    }
+
+    /// Whether general-path persistent `dw`/`db` partial accumulators fit in SMEM at width `cols`
+    /// (matching `norm.rs`'s `%p_smem` predicate for both multi-warp WPR and general backward).
+    pub const fn partial_smem_at_cols(self, spec: RowNormSpec, cols: u32) -> bool {
+        let partial_rows = (spec.has_weight as u64) + (spec.has_bias as u64);
+        if partial_rows == 0 || self.launch.stage_smem_bytes == 0 || self.single_reg_at_cols(spec, cols) {
+            return false;
+        }
+        if self.wpr_multi_elems.is_some() {
+            cols <= spec.row_width_hint
+        } else {
+            partial_rows * (cols as u64) * 4 <= (self.launch.stage_smem_bytes as u64)
+        }
+    }
 }
 
 /// Unified forward row-norm launch geometry, SMEM staging, and fast-path eligibility shared across
@@ -71,12 +104,33 @@ pub struct RowNormFwdPlan {
 }
 
 impl RowNormFwdPlan {
+    /// Per-lane element count (`1, 2, 4, 8`) for the register-resident warp-per-row fast path.
+    pub const fn warp_per_row_fast_elems(self, spec: RowNormSpec) -> Option<u32> {
+        if !self.warp_per_row || !spec.row_width_hint.is_multiple_of(32) {
+            return None;
+        }
+        match spec.row_width_hint / 32 {
+            e @ (1 | 2 | 4 | 8) => Some(e),
+            _ => None,
+        }
+    }
+
     /// Whether the single-register multi-warp fast path activates at runtime for width `cols`.
     pub const fn single_reg_at_cols(self, cols: u32) -> bool {
         self.single_reg_eligible
             && cols > 0
             && cols <= self.launch.threads_per_block * self.launch.vec_elems
             && cols.is_multiple_of(self.single_reg_col_align)
+    }
+
+    /// Whether forward execution keeps the row in registers (either warp-per-row fast path or
+    /// multi-warp single-register fast path), eliminating all post-Pass-1 row rereads.
+    pub const fn reg_resident_at_cols(self, spec: RowNormSpec, cols: u32) -> bool {
+        if self.warp_per_row {
+            self.warp_per_row_fast_elems(spec).is_some() && cols == spec.row_width_hint
+        } else {
+            self.single_reg_at_cols(cols)
+        }
     }
 
     /// Whether a runtime width `cols` stages the row in SMEM (matching `norm.rs`'s `%p_smem` check),
@@ -91,6 +145,37 @@ impl RowNormFwdPlan {
             spec.io_dtype.element_bytes()
         };
         (cols as u64) * (stage_elem_bytes as u64) <= (self.launch.stage_smem_bytes as u64)
+    }
+}
+
+/// Column alignment required for 16-byte vectorized single-register fast paths across all active operands.
+const fn norm_single_reg_col_align(
+    spec: RowNormSpec,
+    opts: RowNormPriceOpts,
+    include_branch: bool,
+) -> u32 {
+    let io_bytes = spec.io_dtype.element_bytes();
+    let out_bytes = opts.out_dtype(spec).element_bytes();
+    let w_bytes = opts.weight_dtype(spec).element_bytes();
+    let g_bytes = opts.gate_dtype(spec).element_bytes();
+    let br_bytes = opts.branch_dtype(spec).element_bytes();
+    let mut min_op_bytes = io_bytes;
+    if out_bytes < min_op_bytes {
+        min_op_bytes = out_bytes;
+    }
+    if spec.has_weight && w_bytes < min_op_bytes {
+        min_op_bytes = w_bytes;
+    }
+    if spec.gate_form.is_gated() && g_bytes < min_op_bytes {
+        min_op_bytes = g_bytes;
+    }
+    if include_branch && br_bytes < min_op_bytes {
+        min_op_bytes = br_bytes;
+    }
+    if io_bytes == 4 && min_op_bytes == 2 {
+        8
+    } else {
+        16 / io_bytes
     }
 }
 
@@ -116,29 +201,8 @@ pub const fn derive_row_norm_fwd_plan(
         Err(e) => return Err(e),
     };
     let warp_per_row = row_norm_fwd_warp_per_row(spec, opts);
-    let io_bytes = spec.io_dtype.element_bytes();
-    let out_bytes = opts.out_dtype(spec).element_bytes();
-    let w_bytes = opts.weight_dtype(spec).element_bytes();
-    let g_bytes = opts.gate_dtype(spec).element_bytes();
-    let br_bytes = opts.branch_dtype(spec).element_bytes();
-    let mut min_op_bytes = io_bytes;
-    if out_bytes < min_op_bytes {
-        min_op_bytes = out_bytes;
-    }
-    if spec.has_weight && w_bytes < min_op_bytes {
-        min_op_bytes = w_bytes;
-    }
-    if spec.gate_form.is_gated() && g_bytes < min_op_bytes {
-        min_op_bytes = g_bytes;
-    }
-    if !matches!(spec.residual, ResidualMode::None) && br_bytes < min_op_bytes {
-        min_op_bytes = br_bytes;
-    }
-    let single_reg_col_align = if io_bytes == 4 && min_op_bytes == 2 {
-        8
-    } else {
-        16 / io_bytes
-    };
+    let single_reg_col_align =
+        norm_single_reg_col_align(spec, opts, !matches!(spec.residual, ResidualMode::None));
     let single_reg_eligible = !warp_per_row
         && !opts.has_total
         && !matches!(
@@ -231,7 +295,18 @@ pub const fn derive_row_norm_bwd_plan(
     };
     let warp_per_row = wpr_multi_elems.is_some()
         || (elems_opt.is_some() && launch.warps_per_block == 1);
-    Ok(RowNormBwdPlan { launch, wpr_multi_elems, warp_per_row })
+    let single_reg_eligible = !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
+        && !opts.has_epilogue_hook
+        && !opts.has_cotangent_hook;
+    let single_reg_col_align =
+        norm_single_reg_col_align(spec, opts, matches!(spec.residual, ResidualMode::Injected));
+    Ok(RowNormBwdPlan {
+        launch,
+        wpr_multi_elems,
+        warp_per_row,
+        single_reg_eligible,
+        single_reg_col_align,
+    })
 }
 
 impl RowNormPriceOpts {
@@ -967,11 +1042,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         // Register-resident single-load fast path when `cols == row_width_hint` (32 * {1, 2, 4, 8})
         // and pointers are aligned, sharing ONE warp reduction + stat store with the general
         // warp-strided fallback so zero sync/shuffle instructions are duplicated.
-        let fast_elems = spec
-            .row_width_hint
-            .is_multiple_of(32)
-            .then_some(spec.row_width_hint / 32)
-            .filter(|&e| matches!(e, 1 | 2 | 4 | 8));
+        let fast_elems = fwd.warp_per_row_fast_elems(spec);
         if let Some(elems) = fast_elems {
             let elems_usize = elems as usize;
             let fast_cols = spec.row_width_hint;
@@ -1976,7 +2047,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     let bwd_plan = bwd.launch;
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
     let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
-    let can_single_reg = !is_stats_only && ops.epilogue_hook.is_none() && ops.cotangent_hook.is_none();
+    let can_single_reg = bwd.single_reg_eligible;
     let wpr_bwd_multi = bwd.wpr_multi_elems.is_some();
     let kernel_name = norm_kernel_name(
         spec,
@@ -2921,12 +2992,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             body.push("bra L_init_done;".into());
         } else {
             let max_single_cols = stride * (vlen as u32);
-            let min_op_bytes = io_bytes
-                .min(out_bytes)
-                .min(if spec.has_weight { w_bytes } else { 4 })
-                .min(if is_gated { g_bytes } else { 4 })
-                .min(if has_inject { br_bytes } else { 4 });
-            let col_align = if io_bytes == 4 && min_op_bytes == 2 { 8u32 } else { vlen as u32 };
+            let col_align = bwd.single_reg_col_align;
             emit_bwd_or_base_ptrs(&mut body);
             body.push("cvt.u32.u64 %r_align, %rd_or_ptrs; and.b32 %r_align, %r_align, 15;".into());
             body.push("setp.eq.u32 %p_single, %r_align, 0;".into());

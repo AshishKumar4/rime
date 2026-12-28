@@ -3082,18 +3082,19 @@ fn row_launch_work(
             let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
             let is_gated = spec.gate_form.is_gated();
             let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
+            let is_fp8 = matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3);
             let red_count = if !backward && opts.has_total {
                 0.0
             } else if is_ln {
                 2.0
             } else {
                 1.0
-            };
+            } + if !backward && is_fp8 { 1.0 } else { 0.0 };
             if !backward {
                 let fwd = derive_row_norm_fwd_plan(spec, opts, *facts)?;
                 let base = fwd.launch;
                 let warp_per_row = fwd.warp_per_row;
-                let single_reg = fwd.single_reg_at_cols(cols);
+                let reg_resident = fwd.reg_resident_at_cols(spec, cols);
                 let out_elem = match spec.epilogue {
                     RowNormEpilogue::Plain => y_elem,
                     RowNormEpilogue::RowQuantizeFp8E4M3 => 1.0,
@@ -3113,17 +3114,46 @@ fn row_launch_work(
                     + if is_gated { elems * g_elem } else { 0.0 }
                     + if opts.has_total { r * 4.0 } else { 0.0 };
                 let writes = elems * out_elem
-                    + if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) { r * 4.0 } else { 0.0 }
+                    + if is_fp8 { r * 4.0 } else { 0.0 }
                     + if !matches!(spec.residual, ResidualMode::None) { elems * elem } else { 0.0 }
                     + r * if is_ln { 8.0 } else { 4.0 };
                 let device_bytes = reads + writes;
                 let smem_staged = fwd.smem_staged_at_cols(spec, cols);
-                let reread = if warp_per_row || is_stats_only || opts.has_total || single_reg || smem_staged {
+                let cvar_passes = u32::from(!opts.has_total && is_ln && spec.accurate);
+                let out_passes = if is_stats_only {
+                    0u32
+                } else if is_fp8 {
+                    2u32
+                } else {
+                    1u32
+                };
+                let total_x_passes = u32::from(!opts.has_total) + cvar_passes + out_passes;
+                let x_reread_passes = if reg_resident {
+                    0u32
+                } else {
+                    total_x_passes.saturating_sub(1)
+                };
+                let row_reread_bytes =
+                    elems * elem + if spec.gate_form.is_gate_first() { elems * g_elem } else { 0.0 };
+                let reread = if smem_staged {
                     0.0
                 } else {
-                    elems * elem + if spec.gate_form.is_gate_first() { elems * g_elem } else { 0.0 }
+                    f64::from(x_reread_passes) * row_reread_bytes
                 };
-                let l2_bytes = device_bytes + reread + if spec.has_weight { elems * w_elem } else { 0.0 };
+                let aux_l2 = if is_stats_only {
+                    0.0
+                } else {
+                    f64::from(out_passes)
+                        * (if spec.has_weight { elems * w_elem } else { 0.0 }
+                            + if spec.has_bias { elems * w_elem } else { 0.0 })
+                        + f64::from(out_passes.saturating_sub(1))
+                            * if is_gated && !spec.gate_form.is_gate_first() {
+                                elems * g_elem
+                            } else {
+                                0.0
+                            }
+                };
+                let l2_bytes = device_bytes + reread + aux_l2;
                 let (stage_traffic, smem_bytes, shared_bytes, shuffles, whole_reductions, programs, live_regs) =
                     if warp_per_row {
                         let progs = i64::from(rows.div_ceil(base.warps_per_block));
@@ -3131,7 +3161,11 @@ fn row_launch_work(
                         (0.0, 0u32, 0.0, r * 32.0 * 5.0 * red_count, 0.0, progs, regs)
                     } else {
                         let stage_elem = if spec.gate_form.is_gate_first() { 4.0 } else { elem };
-                        let st = if smem_staged { elems * stage_elem * 2.0 } else { 0.0 };
+                        let st = if smem_staged {
+                            elems * stage_elem * f64::from(1 + x_reread_passes)
+                        } else {
+                            0.0
+                        };
                         let sm = base.total_smem_bytes;
                         let regs = if is_gated { 44 } else { 36 };
                         (
@@ -3161,7 +3195,9 @@ fn row_launch_work(
                             7.0
                         } else {
                             4.0
-                        } + if is_gated { 5.0 } else { 0.0 }
+                        } + if cvar_passes > 0 { 2.0 } else { 0.0 }
+                            + if is_fp8 { 4.0 } else { 0.0 }
+                            + if is_gated { 5.0 } else { 0.0 }
                             + if !matches!(spec.residual, ResidualMode::None) { 2.0 } else { 0.0 }),
                     exponentials: if is_gated { elems } else { 0.0 },
                     conversions: elems * narrow_terms,
@@ -3172,7 +3208,7 @@ fn row_launch_work(
                 };
                 Ok((work, programs, base.threads_per_block, smem_bytes, live_regs))
             } else {
-                if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
+                if is_fp8 {
                     return Err(RowSpecError::InvalidBlockQuantConfig);
                 }
                 let bwd = derive_row_norm_bwd_plan(spec, opts, *facts)?;
@@ -3202,12 +3238,11 @@ fn row_launch_work(
                         0.0
                     };
                 let partial_f = f64::from(partial_rows);
-                let io_vlen = 16 / spec.io_dtype.element_bytes();
-                let single_reg = !is_stats_only
-                    && !opts.has_epilogue_hook
-                    && !opts.has_cotangent_hook
-                    && (wpr_fast || (!wpr_multi && cols <= plan.threads_per_block * io_vlen));
-                let (partial_gmem, partial_smem) = if wpr_fast {
+                let single_reg = bwd.single_reg_at_cols(spec, cols);
+                let partial_smem_staged = bwd.partial_smem_at_cols(spec, cols);
+                let (partial_gmem, partial_smem) = if partial_rows == 0 {
+                    (0.0, 0.0)
+                } else if wpr_fast {
                     // One-shot warp-to-CTA flush: `W` warp stores + `W - 1` loads by warp 0.
                     let flush_smem = if plan.warps_per_block > 1 {
                         (programs as f64) * partial_f * f64::from(2 * plan.warps_per_block - 1) * c * 4.0
@@ -3215,23 +3250,23 @@ fn row_launch_work(
                         0.0
                     };
                     ((programs as f64) * partial_f * c * 4.0, flush_smem)
+                } else if single_reg {
+                    // Register-resident persistent `dw`/`db`: one-shot CTA flush to global, zero SMEM traffic.
+                    ((programs as f64) * partial_f * c * 4.0, 0.0)
                 } else if wpr_multi {
-                    if cols <= spec.row_width_hint {
-                        // Dynamic narrow width (`cols < hint`): per-warp SMEM zero-init + per-row RMW + warp-0 flush reads.
+                    if partial_smem_staged {
+                        // Dynamic narrow width fitting SMEM: per-warp SMEM zero-init + per-row RMW + warp-0 flush reads.
                         let smem_init_and_flush =
                             (programs as f64) * partial_f * f64::from(2 * plan.warps_per_block) * c * 4.0;
                         ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0 + smem_init_and_flush)
                     } else {
-                        // Dynamic wide width (`cols > hint`): warp-0 GMEM zero-init + per-row GMEM RMW.
+                        // Dynamic wide width exceeding SMEM: warp-0 GMEM zero-init + per-row GMEM RMW.
                         (((programs as f64) * 4.0 + r * 8.0) * partial_f * c, 0.0)
                     }
+                } else if partial_smem_staged {
+                    ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0)
                 } else {
-                    match plan.cache_tier {
-                        RowCacheTier::SmemStaged { .. } if partial_rows > 0 => {
-                            ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0)
-                        }
-                        _ => (r * partial_f * c * 8.0, 0.0),
-                    }
+                    (r * partial_f * c * 8.0, 0.0)
                 };
                 let writes = elems * elem
                     + if is_gated { elems * g_elem } else { 0.0 }
@@ -3280,7 +3315,7 @@ fn row_launch_work(
                 let live_regs = if wpr_fast {
                     4 * (spec.row_width_hint / 32) + if is_gated { 64 } else { 48 }
                 } else if single_reg {
-                    4 * io_vlen + 32
+                    4 * (16 / spec.io_dtype.element_bytes()) + 32
                 } else {
                     56
                 };
@@ -5449,6 +5484,83 @@ mod tests {
         assert!(w_ln384.shared_bytes > w_ln520_stream.shared_bytes);
         assert_eq!(w_ln520.shared_bytes, w_ln520_stream.shared_bytes);
         assert_eq!(w_ln520.l2_bytes, w_ln520_stream.l2_bytes);
+        // Accurate LayerNorm adds one centered-variance reread (SMEM when staged, L2 when streaming);
+        // FP8 quantization adds an absmax reread (+ weight L2 + extra block reduction).
+        let ln_fast_stream = RowPriceSpec::RowNorm {
+            spec: RowNormSpec { accurate: false, row_width_hint: 0, ..ln_384_spec },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_ln520_fast, ..) = row_launch_work(ln_fast_stream, 16, 520, &sm103).unwrap();
+        assert_eq!(w_ln520_stream.l2_bytes - w_ln520_fast.l2_bytes, 16.0 * 520.0 * 2.0);
+        let ln_fast_staged = RowPriceSpec::RowNorm {
+            spec: RowNormSpec { accurate: false, ..ln_384_spec },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts { has_epilogue_hook: true, ..Default::default() },
+        };
+        let (w_ln384_fast_st, ..) = row_launch_work(ln_fast_staged, 16, 384, &sm103).unwrap();
+        assert_eq!(w_ln384.shared_bytes - w_ln384_fast_st.shared_bytes, 16.0 * 384.0 * 2.0);
+        let fp8_stream = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
+                threads_per_block: 64,
+                row_width_hint: 0,
+                ..rms_norm_spec(TargetSm::Sm103a, 0)
+            },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let plain_stream = RowPriceSpec::RowNorm {
+            spec: RowNormSpec { threads_per_block: 64, row_width_hint: 0, ..rms_norm_spec(TargetSm::Sm103a, 0) },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_fp8_st, ..) = row_launch_work(fp8_stream, 16, 520, &sm103).unwrap();
+        let (w_plain_st, ..) = row_launch_work(plain_stream, 16, 520, &sm103).unwrap();
+        assert_eq!(w_fp8_st.whole_reductions, w_plain_st.whole_reductions + 16.0);
+        // FP8 rereads X and weight twice (vs once for plain), while writing 1B FP8 + 4B scale vs 2B BF16.
+        assert_eq!(
+            (w_fp8_st.l2_bytes - w_fp8_st.device_bytes) - (w_plain_st.l2_bytes - w_plain_st.device_bytes),
+            16.0 * 520.0 * (2.0 + 2.0)
+        );
+        // Warp-per-row non-fast width (96 BF16) streams instead of staying register-resident.
+        let wpr_96 = RowPriceSpec::RowNorm {
+            spec: RowNormSpec { row_width_hint: 96, ..rms_norm_spec(TargetSm::Sm103a, 96) },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let wpr_128 = RowPriceSpec::RowNorm {
+            spec: RowNormSpec { row_width_hint: 128, ..rms_norm_spec(TargetSm::Sm103a, 128) },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_wpr96, ..) = row_launch_work(wpr_96, 16, 96, &sm103).unwrap();
+        let (w_wpr128, ..) = row_launch_work(wpr_128, 16, 128, &sm103).unwrap();
+        assert_eq!(w_wpr128.l2_bytes - w_wpr128.device_bytes, 16.0 * 128.0 * 2.0);
+        assert_eq!(w_wpr96.l2_bytes - w_wpr96.device_bytes, 16.0 * 96.0 * 4.0);
+        // Backward single-reg requires alignment and partial SMEM honors dynamic width:
+        // 384 BF16/64t keeps register partials (0 partial SMEM, 0 reread); unaligned 385 BF16/64t
+        // falls back to general reread + SMEM partials; 420 exceeds 400-col SMEM staging -> GMEM partials.
+        let bwd_400 = RowPriceSpec::RowNorm {
+            spec: RowNormSpec { threads_per_block: 64, row_width_hint: 400, ..rms_norm_spec(TargetSm::Sm103a, 400) },
+            backward: true,
+            fixed_ctas: Some(8),
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_bwd384, ..) = row_launch_work(bwd_400, 64, 384, &sm103).unwrap();
+        let (w_bwd385, ..) = row_launch_work(bwd_400, 64, 385, &sm103).unwrap();
+        let (w_bwd420, ..) = row_launch_work(bwd_400, 64, 420, &sm103).unwrap();
+        assert_eq!(w_bwd384.l2_bytes, w_bwd384.device_bytes);
+        assert!(w_bwd385.l2_bytes > w_bwd385.device_bytes);
+        assert!(w_bwd385.shared_bytes > w_bwd384.shared_bytes);
+        assert_eq!(w_bwd420.shared_bytes, w_bwd384.shared_bytes);
+        assert!(w_bwd420.device_bytes > w_bwd385.device_bytes);
         let gr_spec = GatedReadSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
