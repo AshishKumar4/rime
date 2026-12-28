@@ -1781,4 +1781,90 @@ mod tests {
             assert!(rep.replaced_nodes.contains(&nid));
         }
     }
+
+    #[test]
+    fn row_factorized_residual_and_single_group_tgmm_scale_cast_fuse() {
+        // 1. Plain 2D `rime.gemm` `[2048, 2560]` reshaped to `[1, 2048, 2560]` and added to a
+        // `[1, 2048, 2560]` residual fuses the residual add into `rime.gemm`'s epilogue.
+        let mut g = Graph::default();
+        let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2048, 9216])]);
+        let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [9216, 2560])]);
+        let (_, res) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 2048, 2560])]);
+        let (gemm_n, gemm_out) = g.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("epilogue".into(), AttrVal::Str("plain".into())),
+                    ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                    ("persistent".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![a[0], b[0]],
+            vec![Shape::new(Dtype::Bf16, [2048, 2560])],
+        );
+        let (rsh_n, rsh) = g.push_node(Op::Reshape, vec![gemm_out[0]], vec![Shape::new(Dtype::Bf16, [1, 2048, 2560])]);
+        let (add_n, sum) = g.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![res[0], rsh[0]],
+            vec![Shape::new(Dtype::Bf16, [1, 2048, 2560])],
+        );
+        g.outputs = vec![sum[0]];
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm_90a facts");
+        let plan = crate::rewrite_graph(&g, h100, &RewriteOptions::default());
+        assert_eq!(plan.replacements.len(), 1, "expected row-factorized residual add to fuse");
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.gemm");
+        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "expected hooked epilogue: {:?}", rep.attrs);
+        for nid in [gemm_n, rsh_n, add_n] {
+            assert!(rep.replaced_nodes.contains(&nid));
+        }
+
+        // 2. Single-group `rime.grouped_tgmm` `[2048, 248320]^T @ [2048, 2560] -> [1, 248320, 2560] f32`
+        // followed by `reshape -> add(0.0) -> mul(broadcast(scalar)) -> convert(bf16)` fuses into
+        // one hooked `rime.grouped_tgmm` writing `bf16` directly.
+        let mut tg = Graph::default();
+        let (_, dy) = tg.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2048, 248320])]);
+        let (_, h) = tg.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 2560])]);
+        let (_, offs) = tg.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::S32, [2])]);
+        let (_, inv) = tg.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [])]);
+        let (tgmm_n, dw3) = tg.push_node(
+            Op::Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs: vec![] },
+            vec![dy[0], h[0], offs[0]],
+            vec![Shape::new(Dtype::F32, [1, 248320, 2560])],
+        );
+        let (dw2_n, dw2) = tg.push_node(Op::Reshape, vec![dw3[0]], vec![Shape::new(Dtype::F32, [248320, 2560])]);
+        let (_, z0) = tg.push_node(
+            Op::Constant(ScalarConst::F32(0.0f32.to_bits())),
+            vec![],
+            vec![Shape::new(Dtype::F32, [248320, 2560])],
+        );
+        let (zadd_n, zadd) = tg.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![z0[0], dw2[0]],
+            vec![Shape::new(Dtype::F32, [248320, 2560])],
+        );
+        let (_, inv_b) = tg.push_node(
+            Op::Broadcast { dims: vec![] },
+            vec![inv[0]],
+            vec![Shape::new(Dtype::F32, [248320, 2560])],
+        );
+        let (mul_n, scaled) = tg.push_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![inv_b[0], zadd[0]],
+            vec![Shape::new(Dtype::F32, [248320, 2560])],
+        );
+        let (cvt_n, narrow) = tg.push_node(Op::Convert, vec![scaled[0]], vec![Shape::new(Dtype::Bf16, [248320, 2560])]);
+        tg.outputs = vec![narrow[0]];
+        let tplan = crate::rewrite_graph(&tg, h100, &RewriteOptions::default());
+        assert_eq!(tplan.replacements.len(), 1, "expected vocab TGMM scale+cast epilogue to fuse");
+        let trep = &tplan.replacements[0];
+        assert_eq!(trep.composite_name, "rime.grouped_tgmm");
+        assert!(trep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+        assert!(trep.attrs.iter().any(|(k, _)| k == "hook"));
+        for nid in [tgmm_n, dw2_n, zadd_n, mul_n, cvt_n] {
+            assert!(trep.replaced_nodes.contains(&nid));
+        }
+    }
 }
