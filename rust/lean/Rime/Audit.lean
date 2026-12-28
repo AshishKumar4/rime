@@ -27,6 +27,8 @@ import Rime.Cute.Layout
 import Rime.Cute.Algebra
 import Rime.Cute.Compose
 import Rime.Cute.Injective
+import Rime.Cute.Swizzle
+import Rime.Cute.Mma
 import Rime.Ptx.Ir
 import Rime.Ptx.Storage
 import Rime.Ptx.Descriptors
@@ -607,6 +609,58 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.subbyte.block_scale_tiled_offset_128x4,
     proof := `Rime.Cute.block_scale_tiled_offset_128x4_spec
     domain := "every (row, k_block, k_sf_tiles): exact Blackwell 128x4 512B tiled scale offset (some iff fits u64, injective and buffer-bounded by block_scale_tiled_offset_128x4_{injective,lt})" },
+  { entry := `rime_cute.subbyte.blackwell_scale_factor_flat_128x4,
+    proof := `Rime.Cute.blackwell_scale_factor_flat_128x4_spec
+    domain := "every (m_tiles, k_sf_tiles): exact ZeroExtent/Overflow characterization; Ok flat is a valid 5-mode FlatLayout of size and cosize 512*m_tiles*k_sf_tiles mapping [0, 512*m_tiles*k_sf_tiles) bijectively onto itself in exact agreement with block_scale_tiled_offset_128x4" },
+  { entry := `rime_cute.copy.TmaDataType.inner_extent_bytes,
+    proof := `Rime.Cute.tma_data_type_inner_extent_bytes_spec
+    domain := "every TmaDataType (all 16 CUDA TMA dtypes including Blackwell 16-element sub-byte packed formats) and element count: exact inner byte width with mutually exclusive InnerBoxBytesInvalid and ArithmeticOverflow conditions" },
+  { entry := `rime_cute.copy.TmaDataType.inner_elems_for_bytes,
+    proof := `Rime.Cute.tma_data_type_inner_elems_for_bytes_spec
+    domain := "every TmaDataType and byte width: exact inverse element count with mutually exclusive error conditions (round-tripping inner_extent_bytes via tma_inner_extent_elems_roundtrip)" },
+  { entry := `rime_cute.swizzle.Swizzle.new,
+    proof := `Rime.Cute.swizzle_new_spec
+    domain := "every (bits, base, shift): sound and complete SwizzleOk (base < 64, bits <= shift, base + shift + bits <= 64)" },
+  { entry := `rime_cute.swizzle.Swizzle.atom_bytes,
+    proof := `Rime.Cute.swizzle_atom_bytes_spec
+    domain := "every valid SwizzleOk: exact 2^base atom width without shift overflow" },
+  { entry := `rime_cute.swizzle.Swizzle.span_bytes,
+    proof := `Rime.Cute.swizzle_span_bytes_spec
+    domain := "every valid SwizzleOk: exact 0 (bits = 0) or 2^(base + bits) swizzle span width" },
+  { entry := `rime_cute.swizzle.Swizzle.apply_u64,
+    proof := `Rime.Cute.swizzle_apply_u64_spec
+    domain := "every valid SwizzleOk (all Hopper/Blackwell modes including B128_ATOM32B/B128_ATOM64B and arbitrary <B,M,S>) and 64-bit address: exact swizzleNat action, unbounded self-inverse involution (bijection on U64), intra-atom offset preservation (% 2^base), and aligned-block containment (/ 2^k for all k >= base + bits)" },
+  { entry := `rime_cute.swizzle.Swizzle.apply,
+    proof := `Rime.Cute.swizzle_apply_u32_spec
+    domain := "every valid SwizzleOk and 32-bit address: exact swizzleNat mod 2^32, and exact truncation-free U32 involution whenever base + bits <= 32" },
+  { entry := `rime_cute.swizzle.SwizzleMode.desc_code,
+    proof := `Rime.Cute.swizzle_mode_desc_code_roundtrip
+    domain := "every SwizzleMode: from_desc_code (desc_code m) = m"
+    runs := [`rime_cute.swizzle.SwizzleMode.from_desc_code] },
+  { entry := `rime_cute.mma.MmaAtom.mma_sync,
+    proof := `Rime.Cute.mma_atom_mma_sync_spec
+    domain := "every MmaOperandType: MmaSync atom with m = 16, n = 8, and k * elemBits = 256" },
+  { entry := `rime_cute.mma.MmaAtom.threads,
+    proof := `Rime.Cute.mma_atom_threads_spec
+    domain := "every MmaAtom: exact participating thread count (32 for MmaSync, 128 for Wgmma/Tcgen05)" },
+  { entry := `rime_cute.mma.MmaAtom.cta_group,
+    proof := `Rime.Cute.mma_atom_cta_group_spec
+    domain := "every MmaAtom: exact cooperating CTA count (1 for MmaSync/Wgmma, cta_group for Tcgen05)" },
+  { entry := `rime_cute.mma.MmaAtom.tmem_accum_columns,
+    proof := `Rime.Cute.mma_atom_tmem_accum_columns_spec
+    domain := "every MmaAtom: exact per-CTA TMEM accumulator column footprint (0 outside Tcgen05, n/2 for 2-CTA M128, n otherwise)" },
+  { entry := `rime_cute.mma.TiledMma.new,
+    proof := `Rime.Cute.tiled_mma_new_spec
+    domain := "every MmaAtom, atom_grid, and val_reps: sound and complete positivity check (TiledMmaOk)" },
+  { entry := `rime_cute.mma.TiledMma.tile_mnk,
+    proof := `Rime.Cute.tiled_mma_tile_mnk_spec
+    domain := "every TiledMma: exact [m*g0*r0, n*g1*r1, k*g2*r2] or mutually exclusive prefix/total u32 overflow" },
+  { entry := `rime_cute.mma.TiledMma.consumer_threads,
+    proof := `Rime.Cute.tiled_mma_consumer_threads_spec
+    domain := "every TiledMma: exact g0*g1*g2*threads or mutually exclusive prefix/total u32 overflow" },
+  { entry := `rime_cute.mma.TiledMma.tmem_columns,
+    proof := `Rime.Cute.tiled_mma_tmem_columns_spec
+    domain := "every TiledMma and accum_buffers: exact 0 for non-TMEM atoms or exact cols*bands*g1*r1*g2*accum_buffers with M64 two-band lane pairing ceil(g0*r0/2) and mutually exclusive prefix/total u32 overflow" },
   { entry := `rime_cute.layout.Mode.new,
     proof := `Rime.Cute.mode_new_spec
     domain := "every (shape, stride): rejects zero extent, preserves positive ModeOk otherwise" },

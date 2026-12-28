@@ -23,6 +23,28 @@ namespace rime_cute
 variable [Division]
 set_option linter.concreteInstances false
 
+/-- [rime_cute::copy::TmaSpecError]
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive copy.TmaSpecError where
+| TargetDoesNotSupportTma : copy.TmaSpecError
+| DataTypeRequiresBlackwell : copy.TmaSpecError
+| SwizzleRequiresBlackwell : copy.TmaSpecError
+| InvalidRank : Std.U32 → copy.TmaSpecError
+| GlobalDimOutOfRange : Std.U32 → Std.U64 → copy.TmaSpecError
+| GlobalStrideUnaligned : Std.U32 → Std.U64 → copy.TmaSpecError
+| GlobalStrideOutOfRange : Std.U32 → Std.U64 → copy.TmaSpecError
+| BoxDimOutOfRange : Std.U32 → Std.U32 → copy.TmaSpecError
+| InnerBoxBytesInvalid : Std.U64 → copy.TmaSpecError
+| InnerBoxExceedsSwizzle : Std.U64 → Std.U64 → copy.TmaSpecError
+| ElementStrideOutOfRange : Std.U32 → Std.U32 → copy.TmaSpecError
+| NanOobRequiresFloatType : copy.TmaSpecError
+| InterleaveB32RequiresSwizzleB32 : copy.TmaSpecError
+| GlobalAddressMisaligned : Std.U64 → copy.TmaSpecError
+| NonCanonicalUnusedSlot : Std.U32 → copy.TmaSpecError
+| ArithmeticOverflow : copy.TmaSpecError
+
 /-- [rime_cute::copy::TmaDataType]
     Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
@@ -163,12 +185,17 @@ structure layout.AxisProjection where
   axes : alloc.vec.Vec layout.ProjectionAxis
   codomain_size : Std.U64
 
-/-- [rime_cute::storage::SmemStorage]
-    Source: 'crates/rime-cute/src/storage.rs'
+/-- [rime_cute::mma::MmaOperandType]
+    Source: 'crates/rime-cute/src/mma.rs'
     Visibility: public -/
-structure storage.SmemStorage where
-  «end» : Std.U32
-  alignment : Std.U32
+@[rime_discriminant isize]
+inductive mma.MmaOperandType where
+| Bf16 : mma.MmaOperandType
+| F16 : mma.MmaOperandType
+| Tf32 : mma.MmaOperandType
+| Fp8 : mma.MmaOperandType
+| NvFp4 : mma.MmaOperandType
+| MxFp4 : mma.MmaOperandType
 
 /-- [rime_cute::subbyte::ElementBits]
     Source: 'crates/rime-cute/src/subbyte.rs'
@@ -181,6 +208,40 @@ inductive subbyte.ElementBits where
 | Bits16 : subbyte.ElementBits
 | Bits32 : subbyte.ElementBits
 | Bits64 : subbyte.ElementBits
+
+/-- [rime_cute::mma::MmaAtomKind]
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive mma.MmaAtomKind where
+| MmaSync : mma.MmaAtomKind
+| Wgmma : mma.MmaAtomKind
+| Tcgen05 : Std.U8 → Bool → mma.MmaAtomKind
+
+/-- [rime_cute::mma::MmaAtom]
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+structure mma.MmaAtom where
+  kind : mma.MmaAtomKind
+  operand_type : mma.MmaOperandType
+  m : Std.U32
+  n : Std.U32
+  k : Std.U32
+
+/-- [rime_cute::mma::TiledMma]
+    Source: 'crates/rime-cute/src/mma.rs'
+    Visibility: public -/
+structure mma.TiledMma where
+  atom : mma.MmaAtom
+  atom_grid : Array Std.U32 3#usize
+  val_reps : Array Std.U32 3#usize
+
+/-- [rime_cute::storage::SmemStorage]
+    Source: 'crates/rime-cute/src/storage.rs'
+    Visibility: public -/
+structure storage.SmemStorage where
+  «end» : Std.U32
+  alignment : Std.U32
 
 /-- [rime_cute::swizzle::Swizzle]
     Source: 'crates/rime-cute/src/swizzle.rs'
