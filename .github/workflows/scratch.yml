@@ -74,7 +74,10 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-${{ steps.lock.outputs.digest }}
+          key: rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh') }}-${{ steps.lock.outputs.digest }}
+          restore-keys: |
+            rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-
+            rime-lean-toolchains-fe1891b5b60a3bea223675dfc08261e4dafbe6da046460a9f140e642f259fd6d
 
       - name: Restore main's extractions and the proofs it built
         if: ${{ hashFiles('.scratch/lean') != '' }}

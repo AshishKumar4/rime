@@ -770,7 +770,8 @@ jobs:
           persist-credentials: false
 
       # The toolchains, Lake's packages and Mathlib's build, 4 GB, which main alone keeps: a copy of each branch's put
-      # every other out of the repository's 10 GB, and each run built all of it again, 25 to 31 minutes.
+      # every other out of the repository's 10 GB, and each run built all of it again, 25 to 31 minutes. A script or a lock
+      # of other bytes starts from the last under the same pins, and installs what that lacks.
       - name: Restore Charon, Aeneas, Lean 4, and Mathlib
         id: toolchains
         uses: actions/cache/restore@v4
@@ -783,7 +784,10 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-${{ needs.passed.outputs.lock }}
+          key: rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
+          restore-keys: |
+            rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-
+            rime-lean-toolchains-fe1891b5b60a3bea223675dfc08261e4dafbe6da046460a9f140e642f259fd6d
 
       # What each run adds: the crates' extractions and the proofs' builds, restored from main or an exact match
       # and saved on main only so branch runs never duplicate 175 MB copies against the repo's 10 GB cache cap.
