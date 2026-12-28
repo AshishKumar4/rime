@@ -1413,8 +1413,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             body.push("shl.b32 %r_idx, %r_tid, 2;".into());
             body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
-            body.push("ld.global.u32 %r_g_word, [%rd_load_src];".into());
-            body.push("st.shared.u32 [%r_saddr], %r_g_word;".into());
+            // Into the stage's copy group, as its rows are (`emit_copy_rows`).
+            body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
             body.push(format!("L_{tag}_{suffix}:"));
         };
         if matches!(req.decay, DecayKind::PerHead) {
@@ -1498,9 +1498,18 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push("@%p_oob bra L_CHUNK_SKIP;".into());
         }
 
+        // A key's write into the leaving state is scaled by the decay since it, the linear rule's gate and its
+        // document's reaching the chunk's end. The delta rule's scale of a head is its row's, so it scales `V_new`
+        // as it narrows (step 2) in place of the keys; the linear rule's gate rounds with the keys it scales
+        // (`ChunkRecurrenceBwdSpec::gated`), as a key's decay does (step 3).
+        let scales_write = decays || gated || documents;
+        let on_values = scales_write && delta && !by_key;
         if delta {
             // 2. (The delta rule's.) `V_new = U - W H_c` a slice of values at a time, to `p_v_new` (a tail's rows none) and in place of
             //    `U`'s slice, which the state's update reads.
+            if on_values {
+                super::chunk_bwd::emit_write_scales(body, spec, ex2);
+            }
             let mut off = 0;
             while off < bv {
                 let n = (bv - off).min(64);
@@ -1520,10 +1529,16 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                         emit_unpack_16_to_f32(body, "%f_tmp", dtype);
                         body.push(format!("sub.f32 %f_c{}, %f_tmp, %f_c{};", f + 1, f + 1));
                         body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
-                        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                         emit_row_address(body, "%rd_dst", row, value_rows, "%r_dc", 2);
                         body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
                         body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
+                        if on_values {
+                            for value in [f, f + 1] {
+                                body.push(format!("mul.f32 %f_c{value}, %f_c{value}, %f_rs{ri};"));
+                            }
+                            body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                        }
+                        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                     }
                 }
                 body.push("bar.sync 0;".into());
@@ -1533,7 +1548,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
 
         // 3. Scale the last document's keys by the decay since their
         // write and the linear rule's optional gate, rounded once.
-        if decays || gated || documents {
+        if scales_write && !on_values {
             if decays && !by_key {
                 body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
             }
@@ -1639,7 +1654,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%r_B", "%r_b", "%r_h", "%r_hk",
         "%r_begin", "%r_stop", "%r_steps", "%r_chunk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_valid_ld",
-        "%r_last_ld", "%r_g_word", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
+        "%r_last_ld", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
         "%r_carry_addr", "%r_dha", "%r_h16_addr", "%r_b_addr",
         "%r_tmp", "%r_grp",
         "%r_clane", "%r_c2", "%r_row0", "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol",
@@ -1653,7 +1668,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%rd_voff4", "%rd_u_v", "%rd_vn_v", "%rd_tmp", "%rd_off", "%rd_ptr", "%rd_load", "%rd_load_src", "%rd_cidx",
         "%rd_dst", "%rd_hc_c",
     ];
-    let f32s = ["%f_tmp", "%f_old", "%f_gi", "%f_gend", "%f_dg"];
+    let f32s = ["%f_tmp", "%f_old", "%f_gi", "%f_gend", "%f_dg", "%f_rs0", "%f_rs1"];
     let mut reg_decls = with_ring_registers(chunk_registers(&preds, &u32s, &u64s, &f32s, SLICE_COLUMNS));
     if carry.registers {
         reg_decls.push(PtxRegDecl::Named { ty: PtxType::F32, names: carry.names().collect() });
@@ -3156,6 +3171,49 @@ mod tests {
         assert_eq!((plan.value_block, plan.stages, layout.total_bytes), (128, 1, 99 * 1024));
     }
 
+    /// The linear rule's gate scales the keys it writes before they round (`ChunkRecurrenceBwdSpec::gated`), never
+    /// its values: two writes to one key and value, `(k, v, beta)` of `(0.75, 256, 0.1)` and `(-0.5, 77, 0.5)`,
+    /// cancel as `round(k beta) v` (19.25 - 19.25), where `k round(v beta)` leaves -0.03125.
+    #[test]
+    fn a_linear_rules_gate_rounds_with_the_keys_it_scales() {
+        let (t, dk, dv) = (2usize, 16usize, 16usize);
+        let mut spec = h_spec(TargetSm::Sm103a, DecayKind::None, t as u32, dk as u32, dv as u32);
+        spec.req.delta_rule = false;
+        spec.gated = true;
+        let kernel = emit_recurrence_chunk_fwd_h_ptx(spec).unwrap();
+        let mut keys = vec![0.0f32; BATCH * KEY_HEADS * t * dk];
+        for row in keys.chunks_mut(t * dk) {
+            (row[0], row[dk]) = (0.75, -0.5);
+        }
+        let mut values = vec![0.0f32; ROWS * t * dv];
+        for row in values.chunks_mut(t * dv) {
+            (row[0], row[dv]) = (256.0, 77.0);
+        }
+        let beta: Vec<f32> = (0..ROWS).flat_map(|_| [0.1, 0.5]).collect();
+        let params = [
+            ("p_k", ParamVal::Buf(0)),
+            ("p_u", ParamVal::Buf(1)),
+            ("p_beta", ParamVal::Buf(2)),
+            ("p_h0", ParamVal::Buf(3)),
+            ("p_h_chunks", ParamVal::Buf(4)),
+            ("p_h_final", ParamVal::Buf(5)),
+            ("p_batch", ParamVal::U32(BATCH as u32)),
+            ("p_seq", ParamVal::U32(t as u32)),
+        ];
+        let buffers = vec![
+            bf16_bytes(&tokens(&keys, KEY_HEADS, t, dk)),
+            bf16_bytes(&tokens(&values, HEADS, t, dv)),
+            f32_bytes(&tokens(&beta, HEADS, t, 1)),
+            f32_bytes(&vec![0.0; ROWS * dk * dv]),
+            vec![0u8; ROWS * dk * dv * 4],
+            vec![0u8; ROWS * dk * dv * 4],
+        ];
+        let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else { panic!("a head's value blocks") };
+        let ran = run_ptx_grid(&kernel.ptx_text, [ROWS as u32, blocks], kernel.threads_per_block, kernel.smem_bytes,
+                               &params, buffers);
+        assert!(read_f32s(&ran.buffers[5]).iter().all(|&state| state == 0.0), "{:?}", &read_f32s(&ran.buffers[5])[..4]);
+    }
+
     #[test]
     fn the_state_grid_overlaps_heads_or_prefetches_the_next_chunk() {
         let mut spec = h_spec(TargetSm::Sm90a, DecayKind::PerHead, 256, 128, 128);
@@ -3335,12 +3393,14 @@ mod tests {
                             hs.iter_mut().for_each(|x| *x = 0.0);
                         }
                         want_hc[(h * chunks + chunk) * dk * dv..][..dk * dv].copy_from_slice(&hs);
-                        let mut vn = vec![0.0f64; n * dv];
+                        // `V_new` before it rounds: the launch returns it rounded, and its write into the state scales
+                        // it by a head's decay (none, one) before it rounds, or the keys by a key's.
+                        let mut raw = vec![0.0f64; n * dv];
                         for i in 0..n {
                             for e in 0..dv {
                                 let wh: f64 = (0..dk).map(|d| f64::from(w[(h * t + start + i) * dk + d]) * bf16(hs[d * dv + e])).sum();
-                                vn[i * dv + e] = bf16(f64::from(u[(h * t + start + i) * dv + e]) - wh);
-                                want_vn[(h * t + start + i) * dv + e] = vn[i * dv + e];
+                                raw[i * dv + e] = f64::from(u[(h * t + start + i) * dv + e]) - wh;
+                                want_vn[(h * t + start + i) * dv + e] = bf16(raw[i * dv + e]);
                             }
                         }
                         let last = start + n - 1;
@@ -3349,7 +3409,12 @@ mod tests {
                             for e in 0..dv {
                                 let update: f64 = (0..n)
                                     .filter(|&i| writes(chunk, i, n))
-                                    .map(|i| bf16(f64::from(k[(h * t + start + i) * dk + d]) * (fall - exponent(h, start + i, d)).exp2()) * vn[i * dv + e])
+                                    .map(|i| {
+                                        let key = f64::from(k[(h * t + start + i) * dk + d]);
+                                        let kept = (fall - exponent(h, start + i, d)).exp2();
+                                        let value = raw[i * dv + e];
+                                        if decay == DecayKind::PerKeyDim { bf16(key * kept) * bf16(value) } else { key * bf16(value * kept) }
+                                    })
                                     .sum();
                                 hs[d * dv + e] = hs[d * dv + e] * fall.exp2() * carried(chunk) + update;
                             }
@@ -3650,14 +3715,16 @@ mod tests {
                             hs.iter_mut().for_each(|x| *x = 0.0);
                         }
                         want_hc[(h * table_chunks + chunk) * dk * dv..][..dk * dv].copy_from_slice(&hs);
-                        let mut vn = vec![0.0f64; n * dv];
+                        // `V_new` before it rounds: returned rounded, and written into the state scaled by the head's
+                        // decay before it rounds.
+                        let mut raw = vec![0.0f64; n * dv];
                         let token = |i: usize| h * t + start + i;
                         for i in 0..n {
                             for e in 0..dv {
                                 let wh: f64 =
                                     (0..dk).map(|d| f64::from(w[token(i) * dk + d]) * bf16(hs[d * dv + e])).sum();
-                                vn[i * dv + e] = bf16(f64::from(u[token(i) * dv + e]) - wh);
-                                want_vn[token(i) * dv + e] = vn[i * dv + e];
+                                raw[i * dv + e] = f64::from(u[token(i) * dv + e]) - wh;
+                                want_vn[token(i) * dv + e] = bf16(raw[i * dv + e]);
                             }
                         }
                         let fall = f64::from(g[token(n - 1)]);
@@ -3666,7 +3733,7 @@ mod tests {
                                 let update: f64 = (0..n)
                                     .map(|i| {
                                         let kept = (fall - f64::from(g[token(i)])).exp2();
-                                        bf16(f64::from(k[token(i) * dk + d]) * kept) * vn[i * dv + e]
+                                        f64::from(k[token(i) * dk + d]) * bf16(raw[i * dv + e] * kept)
                                     })
                                     .sum();
                                 hs[d * dv + e] = hs[d * dv + e] * fall.exp2() + update;
