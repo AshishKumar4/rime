@@ -4390,9 +4390,9 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
         compiled
             .steps
             .iter()
-            .filter_map(|s| match &s.action {
-                Action::Launch(k) => Some(k.name.as_str()),
-                _ => None,
+            .flat_map(|s| match &s.action {
+                Action::Launch(k) => vec![k.name.as_str(); k.launches.len()],
+                _ => Vec::new(),
             })
             .collect()
     }
@@ -4428,6 +4428,101 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
         let compiled = compile(prog, &Options::default(), &target).expect("compile vocab dW");
         assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected 1 TGMM launch");
         assert_eq!(compiled.workspace, 0, "{spec}: expected zero transpose workspace");
+    }
+
+    // 2b. Deep-K split-eligible `[8192, 128] × [8192, 128]` on real H100 contrasts auto split-K
+    // (non-repeatable atomic splits) against `deterministic = true` (single repeatable launch).
+    {
+        let mut maker = Maker::new(207330);
+        let a = maker.param(Element::Bf16, &[8192, 128]);
+        let b = maker.param(Element::Bf16, &[8192, 128]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[128, 128]));
+        let prog = maker.returns(&[y]);
+        let target = Target::cuda_offline("h100:1", &[]).expect("h100 target");
+        let auto = compile(prog.clone(), &Options::default(), &target).expect("auto deep-K TGMM");
+        let det = compile(prog, &Options { deterministic: true, ..Options::default() }, &target)
+            .expect("deterministic deep-K TGMM");
+        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM]);
+        assert_eq!(launch_names(&det), vec![COMPOSITE_GROUPED_TGMM]);
+        let kernel_of = |c: &Compiled| {
+            c.steps
+                .iter()
+                .find_map(|s| match &s.action {
+                    Action::Launch(k) => Some(k),
+                    _ => None,
+                })
+                .expect("tgmm kernel")
+        };
+        assert!(!kernel_of(&auto).repeatable(), "auto deep-K TGMM should split K on 132 SMs");
+        assert!(kernel_of(&det).repeatable(), "deterministic deep-K TGMM must stay repeatable (splits=1)");
+    }
+
+    // 2c. Near-`u32::MAX` positive TGMM axes (`[2, u32::MAX]^T × [2, 2]` and `[2, 2]^T × [2, u32::MAX]`)
+    // compile cleanly across Ampere, Hopper, and Blackwell, and evaluating the emitted PTX tile-grid
+    // setup produces positive non-wrapping `%r_tm`, `%r_tn`, and `%r_total_tiles`.
+    for (spec, m_dim, n_dim) in [
+        ("a100:1", u64::from(u32::MAX), 2u64),
+        ("h100:1", u64::from(u32::MAX), 2u64),
+        ("b300:1", u64::from(u32::MAX), 2u64),
+        ("h100:1", 2u64, u64::from(u32::MAX)),
+    ] {
+        use rime_ptx::codegen::inst::{Imm, Operand, PtxInst, ScalarOp};
+        let mut maker = Maker::new(207331);
+        let a = maker.param(Element::Bf16, &[2, m_dim]);
+        let b = maker.param(Element::Bf16, &[2, n_dim]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[m_dim, n_dim]));
+        let prog = maker.returns(&[y]);
+        let target = Target::cuda_offline(spec, &[]).expect("offline target");
+        let compiled = compile(prog, &Options::default(), &target).expect("compile u32::MAX-width TGMM");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected TGMM");
+        let code = compiled
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Launch(k) => Some(&k.launches[0].code),
+                _ => None,
+            })
+            .expect("tgmm code");
+        let (_, _, stmts) = entry(code);
+        let mut regs: HashMap<String, u32> = HashMap::from([
+            ("%r_N".to_owned(), m_dim as u32),
+            ("%r_K".to_owned(), n_dim as u32),
+            ("%r_G".to_owned(), 1u32),
+        ]);
+        let val = |op: &Operand, regs: &HashMap<String, u32>| -> Option<u32> {
+            match op {
+                Operand::Reg(r) => regs.get(r.as_str()).copied(),
+                Operand::Imm(Imm::Dec(v)) => u32::try_from(*v).ok(),
+                Operand::Imm(Imm::Hex(v)) => u32::try_from(*v).ok(),
+                _ => None,
+            }
+        };
+        for stmt in &stmts {
+            if let PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } } = stmt
+                && let [a, b] = srcs.as_slice()
+                && let (Some(x), Some(y)) = (val(a, &regs), val(b, &regs))
+            {
+                let out = match op {
+                    ScalarOp::AddU32 => x.wrapping_add(y),
+                    ScalarOp::SubU32 => x.wrapping_sub(y),
+                    ScalarOp::DivU32 => x / y,
+                    ScalarOp::MulLoU32 => x.wrapping_mul(y),
+                    _ => continue,
+                };
+                regs.insert(dst.as_str().to_owned(), out);
+                if dst.as_str() == "%r_total_tiles" {
+                    break;
+                }
+            }
+        }
+        assert!(regs.get("%r_tm").copied().unwrap_or(0) > 0, "{spec} ({m_dim}x{n_dim}): %r_tm wrapped");
+        assert!(regs.get("%r_tn").copied().unwrap_or(0) > 0, "{spec} ({m_dim}x{n_dim}): %r_tn wrapped");
+        assert!(
+            regs.get("%r_total_tiles").copied().unwrap_or(0) > 0,
+            "{spec} ({m_dim}x{n_dim}): %r_total_tiles wrapped"
+        );
     }
 
     // 3. Tiny L2-resident `[16, 16] × [16, 16]` on H100 must keep folding into `loops`, not launch TGMM.
