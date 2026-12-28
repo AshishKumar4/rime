@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 RUST_SHARD_COUNT = 5
+ALL_RUST_SHARD_CELLS = frozenset(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))
 ZERO_SHA = "0" * 40
 VALID_JOBS = frozenset({"all", "rust", "packages", "verus", "miri", "kani", "lean"})
 
@@ -139,6 +140,58 @@ def _gh_lines(*args: str) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def merge_evidence(head_cells: set[str], branch_cells: set[str]) -> set[str]:
+    """Union same-SHA evidence with disjoint branch-parent evidence.
+
+    Rust test shards from a disjoint branch parent are credited only as a complete set so a
+    partial branch run cannot mask a failing test whose shard shifts across commits or schemes.
+    """
+    usable_branch = set(branch_cells)
+    if not ALL_RUST_SHARD_CELLS.issubset(usable_branch):
+        usable_branch -= ALL_RUST_SHARD_CELLS
+    return set(head_cells) | usable_branch
+
+
+def _collect_sha_cells(
+    repository: str,
+    sha: str,
+    current_run_id: str,
+    *,
+    is_head: bool,
+) -> set[str]:
+    ev_filter = (
+        '(.event == "workflow_dispatch" or .event == "push")'
+        if is_head
+        else '(.event == "workflow_dispatch")'
+    )
+    workflows = ("ci.yml", "release.yml") if is_head else ("ci.yml",)
+    passed: set[str] = set()
+    for wf in workflows:
+        run_ids = _gh_lines(
+            "--paginate",
+            f"repos/{repository}/actions/workflows/{wf}/runs?head_sha={sha}",
+            "--jq",
+            f'.workflow_runs[] | select((.id | tostring) != "{current_run_id}" '
+            f'and .status != "queued" and {ev_filter}) | .id',
+        )
+        for run_id in run_ids:
+            job_names = _gh_lines(
+                "--paginate",
+                f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
+                "--jq",
+                '.jobs[] | select(.conclusion == "success") | .name',
+            )
+            passed.update(extract_passed_cells(job_names))
+    rt_ok = _gh_lines(
+        f"repos/{repository}/actions/workflows/runtime.yml/runs?head_sha={sha}",
+        "--jq",
+        '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty',
+    )
+    if rt_ok:
+        passed.add("runtime")
+    return passed
+
+
 def collect_passed_cells_from_github(
     repository: str,
     head_sha: str,
@@ -146,39 +199,13 @@ def collect_passed_cells_from_github(
     branch_parent: str | None,
 ) -> set[str]:
     """Query completed successful job evidence for `head_sha` and optional disjoint `branch_parent`."""
-    shas = [head_sha] + ([branch_parent] if branch_parent else [])
-    passed: set[str] = set()
-    for sha in shas:
-        if sha == head_sha:
-            ev_filter = '(.event == "workflow_dispatch" or .event == "push")'
-            workflows = ("ci.yml", "release.yml")
-        else:
-            ev_filter = '(.event == "workflow_dispatch")'
-            workflows = ("ci.yml",)
-        for wf in workflows:
-            run_ids = _gh_lines(
-                "--paginate",
-                f"repos/{repository}/actions/workflows/{wf}/runs?head_sha={sha}",
-                "--jq",
-                f'.workflow_runs[] | select((.id | tostring) != "{current_run_id}" '
-                f'and .status != "queued" and {ev_filter}) | .id',
-            )
-            for run_id in run_ids:
-                job_names = _gh_lines(
-                    "--paginate",
-                    f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
-                    "--jq",
-                    '.jobs[] | select(.conclusion == "success") | .name',
-                )
-                passed.update(extract_passed_cells(job_names))
-        rt_ok = _gh_lines(
-            f"repos/{repository}/actions/workflows/runtime.yml/runs?head_sha={sha}",
-            "--jq",
-            '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty',
-        )
-        if rt_ok:
-            passed.add("runtime")
-    return passed
+    head_cells = _collect_sha_cells(repository, head_sha, current_run_id, is_head=True)
+    branch_cells = (
+        _collect_sha_cells(repository, branch_parent, current_run_id, is_head=False)
+        if branch_parent
+        else set()
+    )
+    return merge_evidence(head_cells, branch_cells)
 
 
 def compute_ci_plan(

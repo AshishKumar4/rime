@@ -16,12 +16,15 @@ from tools.ci.plan import (
     compute_ci_plan,
     creditable_branch_parent,
     extract_passed_cells,
+    merge_evidence,
 )
+from tools.ci.setup_env import build_env_and_path
 from tools.ci.test_bundle import (
     pack_bundle,
     parse_cargo_messages,
     partition_manifest,
     run_bundle,
+    test_shard_index,
 )
 
 
@@ -297,6 +300,78 @@ class CiMatrixDerivationTests(TestCase):
         self.assertEqual(fully_credited["packages_matrix"], [])
         self.assertEqual(fully_credited["kani_matrix"], [])
 
+    def test_partial_branch_rust_shards_not_credited_on_shifted_suite(self):
+        # Topic branch passed shards 1, 3, 4, 5 and failed shard 2 (plus passed non-shard cells).
+        branch_partial = {
+            "rust-1",
+            "rust-3",
+            "rust-4",
+            "rust-5",
+            "rust-clippy",
+            "packages-x86_64",
+            "verus",
+        }
+        # Merging a disjoint main commit must drop partial branch Rust shards so a shifted failure
+        # cannot be skipped, while preserving non-shard branch credit.
+        merged = merge_evidence(head_cells=set(), branch_cells=branch_partial)
+        self.assertEqual(merged, {"rust-clippy", "packages-x86_64", "verus"})
+        plan = compute_ci_plan(
+            ref="refs/heads/main",
+            job_input="",
+            upload_artifacts=False,
+            packages_only=False,
+            run_number=5,
+            passed_cells=merged,
+        )
+        self.assertEqual(len(plan["rust_tests_matrix"]), RUST_SHARD_COUNT)
+        self.assertFalse(plan["run_clippy"])
+        self.assertFalse(plan["run_packages"])
+
+        # Complete 5/5 branch Rust shards ARE credited as a whole set.
+        branch_full = branch_partial | {"rust-2"}
+        self.assertTrue(
+            {f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1)}.issubset(
+                merge_evidence(head_cells=set(), branch_cells=branch_full)
+            )
+        )
+
+        # Partial same-SHA HEAD shards remain reusable on HEAD itself (identical suite/partition).
+        head_partial = {"rust-1", "rust-3", "rust-4", "rust-5"}
+        same_sha_plan = compute_ci_plan(
+            ref="refs/heads/main",
+            job_input="",
+            upload_artifacts=False,
+            packages_only=False,
+            run_number=5,
+            passed_cells=merge_evidence(head_cells=head_partial, branch_cells=set()),
+        )
+        self.assertEqual(same_sha_plan["rust_tests_matrix"], [{"part": "tests 2/5", "share": "2/5"}])
+
+    def test_setup_env_preserves_venv_symlink_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_bin = root / "sys-python" / "bin"
+            base_bin.mkdir(parents=True)
+            base_py = base_bin / "python3.12"
+            base_py.write_text("", encoding="utf-8")
+
+            venv_bin = root / "ci-venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            venv_py = venv_bin / "python"
+            venv_py.symlink_to(base_py)
+
+            zig_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "ziglang"
+            env_lines, path_entries = build_env_and_path(
+                mode="packages",
+                venv_python=venv_py,
+                rust_home=root / "rust-home",
+                zig_dir=zig_dir,
+            )
+            self.assertIn(f"PYO3_PYTHON={venv_py}", env_lines)
+            self.assertNotIn(str(base_py), "\n".join(env_lines))
+            self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
+            self.assertNotIn(str(base_bin), path_entries)
+
 
 class TestBundleTests(TestCase):
     def _write_fake_test_bin(
@@ -360,12 +435,12 @@ raise SystemExit(1 if failed else 0)
 
             bins_spec = [
                 ("rime-alpha", "rime-alpha", ["lib"], ["t1", "t2", "t3", "t4", "t5", "t6"]),
+                ("rime-empty", "rime-empty", ["lib"], []),
                 ("rime-highs", "rime-highs", ["lib"], ["h1", "h2"]),
                 ("rime-single-a", "cert_a", ["test"], ["only_a"]),
                 ("rime-single-b", "cert_b", ["test"], ["only_b"]),
             ]
             cargo_lines: list[str] = [
-                "non-json diagnostic line",
                 json.dumps(
                     {
                         "reason": "build-script-executed",
@@ -375,6 +450,7 @@ raise SystemExit(1 if failed else 0)
             ]
             pkg_info: dict[str, tuple[str, str]] = {}
             for pkg, target, kind, tests in bins_spec:
+                (ws / "rust" / "crates" / pkg).mkdir(parents=True, exist_ok=True)
                 exe = build_target / "release" / "deps" / f"{target}-deadbeef"
                 self._write_fake_test_bin(
                     exe,
@@ -411,13 +487,37 @@ raise SystemExit(1 if failed else 0)
                 out_path=bundle,
             )
 
-            # Single-test binaries spread across distinct shards instead of colliding in shard 1.
-            single_shards = {}
-            for idx in range(1, RUST_SHARD_COUNT + 1):
-                for entry, selected in partition_manifest(manifest["binaries"], idx, RUST_SHARD_COUNT):
-                    if entry["package"].startswith("rime-single-"):
-                        single_shards[entry["package"]] = idx
-            self.assertNotEqual(single_shards["rime-single-a"], single_shards["rime-single-b"])
+            # Adding an earlier crate/test never shifts any existing test's assigned shard.
+            before_shards = {
+                (entry["package"], t): idx
+                for idx in range(1, RUST_SHARD_COUNT + 1)
+                for entry, selected in partition_manifest(manifest["binaries"], idx, RUST_SHARD_COUNT)
+                for t in selected
+            }
+            shifted_bins = [
+                {
+                    "package": "rime-000-new",
+                    "pkg_version": "0.2.23",
+                    "target": "rime-000-new",
+                    "target_kind": ["lib"],
+                    "manifest_dir": "rust/crates/rime-000-new",
+                    "rel_exe": "release/deps/rime_000_new-1",
+                    "tests": ["added_earlier_test"],
+                },
+                *manifest["binaries"],
+            ]
+            after_shards = {
+                (entry["package"], t): idx
+                for idx in range(1, RUST_SHARD_COUNT + 1)
+                for entry, selected in partition_manifest(shifted_bins, idx, RUST_SHARD_COUNT)
+                for t in selected
+                if entry["package"] != "rime-000-new"
+            }
+            self.assertEqual(before_shards, after_shards)
+            self.assertEqual(
+                test_shard_index("rime-highs", ["lib"], "rime-highs", "h1", RUST_SHARD_COUNT),
+                before_shards[("rime-highs", "h1")],
+            )
 
             # Run every shard into a clean target dir without any Cargo build state.
             for idx in range(1, RUST_SHARD_COUNT + 1):
@@ -518,3 +618,58 @@ raise SystemExit(1 if failed else 0)
             self.assertEqual(rc, 1)
             executed = [json.loads(line)["test"] for line in log_path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(executed, ["boom", "still_runs"])
+
+    def test_rejects_malformed_cargo_json_unrecognized_list_and_empty_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            build_target = root / "build-target"
+            (ws / "rust" / "crates" / "crate-a").mkdir(parents=True, exist_ok=True)
+
+            with self.assertRaises(ValueError):
+                parse_cargo_messages(
+                    ["not valid json"], workspace_root=ws, target_dir=build_target, package_info={}
+                )
+
+            weird = build_target / "release" / "deps" / "weird-1"
+            weird.parent.mkdir(parents=True, exist_ok=True)
+            weird.write_text(f"#!{sys.executable}\nprint('unexpected banner line')\n", encoding="utf-8")
+            weird.chmod(0o755)
+            with self.assertRaises(ValueError):
+                pack_bundle(
+                    workspace_root=ws,
+                    target_dir=build_target,
+                    binaries=[
+                        {
+                            "package": "crate-a",
+                            "pkg_version": "0.1.0",
+                            "target": "crate-a",
+                            "target_kind": ["lib"],
+                            "manifest_dir": "rust/crates/crate-a",
+                            "rel_exe": "release/deps/weird-1",
+                        }
+                    ],
+                    extra_files=[],
+                    out_path=root / "weird.tar.zst",
+                )
+
+            empty = build_target / "release" / "deps" / "empty-1"
+            empty.write_text(f"#!{sys.executable}\nprint('only_bench: benchmark')\n", encoding="utf-8")
+            empty.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                pack_bundle(
+                    workspace_root=ws,
+                    target_dir=build_target,
+                    binaries=[
+                        {
+                            "package": "crate-a",
+                            "pkg_version": "0.1.0",
+                            "target": "crate-a",
+                            "target_kind": ["lib"],
+                            "manifest_dir": "rust/crates/crate-a",
+                            "rel_exe": "release/deps/empty-1",
+                        }
+                    ],
+                    extra_files=[],
+                    out_path=root / "empty.tar.zst",
+                )

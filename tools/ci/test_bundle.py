@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -18,12 +19,21 @@ BUILD_SCRIPT_ENV_KEYS = ("RIME_HIGHS_BUILD_SCRIPT",)
 
 
 def parse_test_list(stdout: str) -> list[str]:
-    """Extract test names from `libtest --list --format terse` output."""
+    """Extract test names from `libtest --list --format terse` output, rejecting unrecognized lines."""
     tests: list[str] = []
     for raw in stdout.splitlines():
         line = raw.strip()
+        if not line:
+            continue
         if line.endswith(": test"):
-            tests.append(line[:-6])
+            name = line[:-6]
+            if not name:
+                raise ValueError(f"empty test name in libtest list line: {raw!r}")
+            tests.append(name)
+        elif line.endswith(": benchmark"):
+            continue
+        else:
+            raise ValueError(f"unrecognized libtest --list line: {raw!r}")
     return sorted(tests)
 
 
@@ -50,14 +60,16 @@ def parse_cargo_messages(
     seen_exes: dict[str, dict[str, Any]] = {}
     extra_files: set[str] = set()
 
-    for line in lines:
-        line = line.strip()
-        if not line.startswith("{"):
+    for line_no, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line:
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"malformed Cargo JSON on stdout line {line_no}: {raw_line!r}") from exc
+        if not isinstance(msg, dict):
+            raise ValueError(f"expected JSON object on Cargo stdout line {line_no}: {raw_line!r}")
         reason = msg.get("reason")
         if reason == "compiler-artifact":
             executable = msg.get("executable")
@@ -159,6 +171,9 @@ def pack_bundle(
         total_tests += len(tests)
         enumerated.append({**entry, "tests": tests})
 
+    if total_tests == 0:
+        raise RuntimeError("workspace test inventory is empty across all compiled test binaries")
+
     manifest = {
         "format": 1,
         "binaries": enumerated,
@@ -195,21 +210,36 @@ def pack_bundle(
     return manifest
 
 
+def test_shard_index(
+    package: str, target_kind: list[str], target: str, test_name: str, share_total: int
+) -> int:
+    """Stable 1-based shard index keyed by test identity so unrelated additions never shift shards."""
+    kind = ",".join(target_kind)
+    key = f"{package}\0{kind}\0{target}\0{test_name}".encode("utf-8")
+    digest = hashlib.blake2b(key, digest_size=8).digest()
+    return (int.from_bytes(digest, "little") % share_total) + 1
+
+
 def partition_manifest(
     binaries: list[dict[str, Any]], share_index: int, share_total: int
 ) -> list[tuple[dict[str, Any], list[str]]]:
-    """Partition enumerated tests continuously across binaries so single-test targets spread."""
+    """Partition enumerated tests by stable test identity across all binaries."""
     if share_total < 1 or not (1 <= share_index <= share_total):
         raise ValueError(f"invalid share {share_index}/{share_total}")
     plan: list[tuple[dict[str, Any], list[str]]] = []
-    global_idx = 0
-    target_mod = share_index - 1
     for entry in binaries:
-        selected: list[str] = []
-        for test_name in entry["tests"]:
-            if global_idx % share_total == target_mod:
-                selected.append(test_name)
-            global_idx += 1
+        selected = [
+            test_name
+            for test_name in entry["tests"]
+            if test_shard_index(
+                entry["package"],
+                entry.get("target_kind", []),
+                entry["target"],
+                test_name,
+                share_total,
+            )
+            == share_index
+        ]
         if selected:
             plan.append((entry, selected))
     return plan
@@ -236,6 +266,9 @@ def run_bundle(
     manifest = json.loads((target_resolved / MANIFEST_NAME).read_text(encoding="utf-8"))
     if manifest.get("format") != 1:
         raise RuntimeError(f"unsupported test bundle manifest format: {manifest.get('format')!r}")
+    total_inventory = sum(len(b["tests"]) for b in manifest["binaries"])
+    if total_inventory == 0:
+        raise RuntimeError("test bundle manifest has an empty workspace test inventory")
 
     shard_plan = partition_manifest(manifest["binaries"], share_index, share_total)
     total_selected = sum(len(tests) for _, tests in shard_plan)
