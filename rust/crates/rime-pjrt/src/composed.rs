@@ -1919,7 +1919,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
             nodes: Vec::with_capacity(nodes.len()),
         };
         for node in nodes {
-            if !maker.in_kernel_order(&node, &sole_transpose, device, deterministic) {
+            if !maker.in_kernel_order(&node, &sole_transpose, device, deterministic)? {
                 maker.nodes.push(node);
             }
         }
@@ -2029,14 +2029,14 @@ impl Maker<'_> {
         sole_transpose: &HashSet<Value>,
         device: &DeviceTarget,
         deterministic: bool,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
-            return false;
+            return Ok(false);
         };
         let (x, y) = (self.shape(*a), self.shape(*b));
         let out = self.shape(*result);
         if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
-            return false;
+            return Ok(false);
         }
         let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
         let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
@@ -2049,7 +2049,7 @@ impl Maker<'_> {
         if a_k_major && b_k_major {
             let extent = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|&d| shape.dims[d]).product() };
             let (k, m, n) = (extent(&x, &over), extent(&x, &rows), extent(&y, &columns));
-            if admits_single_group_tgmm(device, deterministic, [k, m, n], [x.element, out.element]) {
+            if admits_single_group_tgmm(device, deterministic, [k, m, n], [x.element, out.element])? {
                 let mut offsets_bytes = Vec::with_capacity(8);
                 offsets_bytes.extend_from_slice(&0i32.to_le_bytes());
                 offsets_bytes.extend_from_slice(&(k as i32).to_le_bytes());
@@ -2068,7 +2068,7 @@ impl Maker<'_> {
                     results: vec![*result],
                     captures: Vec::new(),
                 });
-                return true;
+                return Ok(true);
             }
         }
         let a_order = [&a_batch[..], &rows, &over].concat();
@@ -2112,7 +2112,7 @@ impl Maker<'_> {
                 results: vec![*result],
                 captures: Vec::new(),
             });
-            return true;
+            return Ok(true);
         }
         let a = self.transpose(*a, a_order);
         let count = dot.batch.len();
@@ -2127,7 +2127,7 @@ impl Maker<'_> {
         };
         let dot = Dot { batch: (0..count).map(|nth| (nth, nth)).collect(), contract, tf32: dot.tf32, accumulator: dot.accumulator };
         self.nodes.push(Node { op: Op::Dot(dot), operands: vec![a, b], ..node.clone() });
-        true
+        Ok(true)
     }
 }
 
