@@ -467,10 +467,10 @@ impl AttentionCodegenSpec {
         threads_per_block: u32,
         max_smem_bytes: u32,
     ) -> BlackwellFwdLayoutInput {
-        let most_tiles = if self.surface.cache.is_none() && self.tile_tokens() > self.block_kv {
-            2
+        let multi_tile = if self.surface.cache.is_some() {
+            cached_most_tiles(self.walk_mask(), self.tile_tokens(), self.block_kv, self.kv_splits) > 1
         } else {
-            self.most_tiles()
+            !walks_one_key_tile(false, self.walk_mask(), self.tile_tokens(), self.block_kv)
         };
         BlackwellFwdLayoutInput {
             family,
@@ -483,7 +483,7 @@ impl AttentionCodegenSpec {
             cta_div,
             threads_per_block,
             packed_heads: self.packed_heads.max(1),
-            most_tiles,
+            multi_tile,
             shares: self.values_share_keys_for(family, cta_div),
             gathers: self.gathers_keys(),
             persistent: self.persistent_decode(),
@@ -723,17 +723,7 @@ impl AttentionCodegenSpec {
             res.smem_bytes = blackwell_fwd_choice(input)
                 .ok_or(IsaLegalityError::ArithmeticOverflow)?
                 .smem_bytes;
-        } else if !is_bwd
-            && is_blackwell_dc
-            && cta_div == 1
-            && self.block_q == 128
-            && self.block_kv == 64
-            && (supports_fwd_sparse_meta_surface(&self.surface)
-                || (self.head_cols() == 256
-                    && self.value_part() == 256
-                    && self.dtype.element_bits() == 16
-                    && self.stages == 2))
-        {
+        } else if !is_bwd && is_blackwell_dc {
             let input = self.blackwell_fwd_input(family, cta_div, res.threads_per_block, facts.max_smem_bytes);
             if let Some(choice) = blackwell_fwd_choice(input) {
                 res.smem_bytes = choice.smem_bytes;
@@ -3996,7 +3986,7 @@ pub(crate) struct BlackwellFwdLayoutInput {
     pub cta_div: u32,
     pub threads_per_block: u32,
     pub packed_heads: u32,
-    pub most_tiles: u32,
+    pub multi_tile: bool,
     pub shares: bool,
     pub gathers: bool,
     pub persistent: bool,
@@ -4034,7 +4024,7 @@ fn split_kv_d256_for_input(input: BlackwellFwdLayoutInput) -> bool {
         && value_part(false, input.value_cols) == 256
         && input.dtype.element_bits() == 16
         && input.stages == 2
-        && input.most_tiles > 1
+        && input.multi_tile
 }
 
 /// Derives the selected Blackwell forward SMEM variant and exact emitted SMEM bytes from `input` and
@@ -4091,6 +4081,7 @@ pub(crate) fn blackwell_fwd_choice(input: BlackwellFwdLayoutInput) -> Option<Bla
         });
     }
     if want_split
+        && meta_eligible
         && let Some(sm) = BlackwellFwdSmem::try_of_input(input, true, false)
         && sm.total_smem <= input.max_smem_bytes
     {

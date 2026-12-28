@@ -2202,7 +2202,7 @@ fn blackwell_fwd_choice_for_plan(
         cta_div: if plan.uses_cta_group_2 { 2 } else { 1 },
         threads_per_block: if persistent { 256 } else { plan.threads_per_block },
         packed_heads: packed,
-        most_tiles: forward_most_tiles(req, plan),
+        multi_tile: forward_most_tiles(req, plan) > 1,
         shares,
         gathers,
         persistent,
