@@ -843,9 +843,9 @@ fn facts_price_fused_equations<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => Vec::new(),
         };
-        let reduce_axes: Vec<usize> = match d.get_item("reduce_axes")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => Vec::new(),
+        let reduce_axes: Option<Vec<usize>> = match d.get_item("reduce_axes")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
         };
         let param_key: Option<String> = match d.get_item("param_key")? {
             Some(v) if !v.is_none() => Some(v.extract()?),
