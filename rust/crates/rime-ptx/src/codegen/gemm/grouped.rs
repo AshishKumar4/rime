@@ -4071,25 +4071,22 @@ pub fn plan_grouped_gmm_called(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
-    // Keep the canonical default tile for GroupedGmm when admitted, falling back to CM02
-    // candidate search for sub-16 narrow-N Blackwell LoRA (`N <= 8` where `plan.rs` defaults to
-    // `tile_n = 16`) and for hooked requests (e.g. `output_summed`) whose constraints reject the
-    // default tile.
-    let narrow_n_search = !is_weight_only
-        && req.requested_tile_n == 0
-        && req.n > 0
-        && req.n <= 8
-        && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let default_pair = if narrow_n_search {
-        Err(GemmPlanError::TileUnsupportedOnFamily)
+    let default_pair = if is_weight_only {
+        let pair = derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
+        admit_gmm(&pair.0, pair.1)?;
+        Some(pair)
     } else {
+        let n_cap = crate::codegen::cost::narrow_n_fit_cap(&req);
         derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())
-            .and_then(|(plan, swz)| admit_gmm(&plan, swz).map(|()| (plan, swz)))
+            .ok()
+            .filter(|(plan, swz)| {
+                !(matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && plan.tile_n > n_cap)
+                    && admit_gmm(plan, *swz).is_ok()
+            })
     };
     let (plan, b_kn_swz) = match default_pair {
-        Ok(pair) => pair,
-        Err(err) if is_weight_only => return Err(err.into()),
-        Err(_) => {
+        Some(pair) => pair,
+        None => {
             let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
                 req,
                 &facts,

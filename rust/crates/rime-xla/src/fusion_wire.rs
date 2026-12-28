@@ -1886,10 +1886,11 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 8192, 260])],
         );
         tcg.outputs = vec![tc_down[0], tc_read[0], tc_read_bwd[0], tc_read_bwd[1], tc_tgmm[0], tc_norm[1], tc_norm[2]];
-        let tc_plan = assert_all_plan_and_compile(
+        let tc_plan = assert_all_plan_and_compile_declined(
             "hc_train_tgmm",
             &tcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read", "rime.gated_read", "rime.grouped_tgmm"],
+            &[],
         );
         assert_eq!(tc_plan.replacements.len(), 5);
         let _ = rep_by_anchor(&tc_plan, tc_norm_id, "rime.row_norm_fwd");

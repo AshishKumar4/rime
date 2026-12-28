@@ -25243,7 +25243,49 @@ def codegen.gemm.plan.weight_only_tile
           if req.m > i1
           then
             if facts1.max_smem_bytes >= 196608#u32
-            then ok 128#u32
+            then
+              let i2 ← req.m / 128#u32
+              let i3 ← lift (UScalar.cast .U64 i2)
+              let i4 ← req.n / pref_n
+              let i5 ← lift (UScalar.cast .U64 i4)
+              let i6 ← core.num.U64.saturating_mul i3 i5
+              let i7 ← lift (UScalar.cast .U64 facts1.multiprocessors)
+              if i6 >= i7
+              then ok 128#u32
+              else
+                let i8 ← core.num.U32.saturating_mul req.groups 48#u32
+                if req.m > i8
+                then
+                  if tcgen05
+                  then
+                    if facts1.max_smem_bytes >= 65536#u32
+                    then ok 64#u32
+                    else
+                      let i9 ← core.num.U32.saturating_mul req.groups 16#u32
+                      if req.m > i9
+                      then ok 32#u32
+                      else ok 16#u32
+                  else
+                    if is_gated
+                    then
+                      let i9 ← core.num.U32.saturating_mul req.groups 16#u32
+                      if req.m > i9
+                      then ok 32#u32
+                      else ok 16#u32
+                    else
+                      if facts1.max_smem_bytes >= 65536#u32
+                      then ok 64#u32
+                      else
+                        let i9 ←
+                          core.num.U32.saturating_mul req.groups 16#u32
+                        if req.m > i9
+                        then ok 32#u32
+                        else ok 16#u32
+                else
+                  let i9 ← core.num.U32.saturating_mul req.groups 16#u32
+                  if req.m > i9
+                  then ok 32#u32
+                  else ok 16#u32
             else
               let i2 ← core.num.U32.saturating_mul req.groups 48#u32
               if req.m > i2

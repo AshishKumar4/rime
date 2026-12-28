@@ -3657,7 +3657,12 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     let tcgen05 = weight_only_uses_tcgen05(facts.family, pref_n);
     let pref_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
-    } else if tcgen05 && req.m > req.groups.saturating_mul(96) && facts.max_smem_bytes >= 196_608 {
+    } else if tcgen05
+        && req.m > req.groups.saturating_mul(96)
+        && facts.max_smem_bytes >= 196_608
+        && ((req.m / 128) as u64).saturating_mul((req.n / pref_n) as u64)
+            >= (facts.multiprocessors as u64)
+    {
         128
     } else if req.m > req.groups.saturating_mul(48) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
         64

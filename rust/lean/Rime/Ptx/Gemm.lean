@@ -8338,10 +8338,12 @@ private theorem weight_only_tile_spec
     split_ifs <;> simp only [WP.spec_ok]
   apply WP.spec_bind htn_s
   intro pref_n _
-  step as ⟨bn_ok, _⟩
+  step as ⟨bn_ok, hbn_ok⟩
   cases bn_ok
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   · simp only [↓reduceIte]
+    have hpn_pos : 0 < pref_n.val := by
+      rcases hbn_ok rfl with h | h | h <;> omega
     step as ⟨tcgen05, htc⟩
     have htm_mid :
         (do
@@ -8391,7 +8393,14 @@ private theorem weight_only_tile_spec
           by_cases h96 : req.m > i1
           · simp only [h96, ↓reduceIte]
             by_cases hsm196 : facts.max_smem_bytes ≥ 196608#u32
-            · simp only [hsm196, ↓reduceIte, WP.spec_ok]
+            · simp only [hsm196, ↓reduceIte]
+              step as ⟨i_m, _⟩
+              step as ⟨i_n, _⟩
+              step as ⟨i_ctas, _⟩
+              by_cases hm128 : i_ctas ≥ UScalar.cast .U64 facts.multiprocessors
+              · simp only [hm128, ↓reduceIte, WP.spec_ok]
+              · simp only [hm128, ↓reduceIte]
+                simpa only [↓reduceIte] using htm_mid
             · simp only [hsm196, ↓reduceIte]
               simpa only [↓reduceIte] using htm_mid
           · simp only [h96, ↓reduceIte]
