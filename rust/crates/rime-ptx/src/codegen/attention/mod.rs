@@ -605,15 +605,7 @@ impl AttentionCodegenSpec {
     /// the query tiles that attend to a block of keys, in all heads that share it.
     pub(super) fn most_tiles(&self) -> u32 {
         if self.surface.cache.is_some() {
-            // A variable prefix can place the left edge at the last
-            // key in a tile. Split only after rounding it down.
-            let AttentionMask::SlidingWindow { window_size } = self.walk_mask() else {
-                return u32::MAX;
-            };
-            let tile = u64::from(self.block_kv);
-            let keys = u64::from(window_size) + u64::from(self.tile_tokens()) - 1;
-            let tiles = (keys + tile - 1).div_ceil(tile * u64::from(self.kv_splits.max(1)));
-            return tiles.min(u64::from(u32::MAX)) as u32;
+            return cached_most_tiles(self.walk_mask(), self.tile_tokens(), self.block_kv, self.kv_splits);
         }
         max_walked_tiles_for_mask(
             self.walks_keys(),
@@ -3940,6 +3932,19 @@ struct BlackwellFwdSmem {
     total_smem: u32,
 }
 
+/// Most KV tiles one CTA of a cached decode walks (`AttentionCodegenSpec::most_tiles` for `cache.is_some()`),
+/// shared between codegen stage normalization and `cost.rs` ranking.
+pub(crate) fn cached_most_tiles(mask: AttentionMask, tile_tokens: u32, block_kv: u32, kv_splits: u32) -> u32 {
+    // A variable prefix can place the left edge at the last key in a tile. Split only after rounding it down.
+    let AttentionMask::SlidingWindow { window_size } = mask else {
+        return u32::MAX;
+    };
+    let tile = u64::from(block_kv);
+    let keys = u64::from(window_size) + u64::from(tile_tokens) - 1;
+    let tiles = (keys + tile - 1).div_ceil(tile * u64::from(kv_splits.max(1)));
+    tiles.min(u64::from(u32::MAX)) as u32
+}
+
 /// Surface-level eligibility for Blackwell `tcgen05` `fwd_sparse_meta` (`128×64` forward with
 /// `spans.bits && runs == 1`, no fill/rounds/codes/bias/scales/output_only/dropout/persistent decode).
 pub fn supports_fwd_sparse_meta_surface(surface: &AttentionSurface) -> bool {
@@ -4016,29 +4021,60 @@ pub(crate) fn blackwell_fwd_choice(input: BlackwellFwdLayoutInput) -> Option<Bla
     if input.family != NvidiaIsaFamily::BlackwellTcgen05Tmem {
         return None;
     }
-    let split_kv_d256 = split_kv_d256_for_input(input);
+    if input.persistent {
+        let sm = BlackwellFwdSmem::try_of_input(input, false, false)?;
+        return Some(BlackwellFwdChoice {
+            smem_bytes: sm.total_smem,
+            split_kv_d256: false,
+            fwd_sparse_meta: false,
+        });
+    }
+    let want_split = split_kv_d256_for_input(input);
     let meta_eligible = input.cta_div == 1
-        && !input.persistent
         && !input.gathers
         && input.block_q == 128
         && input.block_kv == 64
         && input.packed_heads == 1
         && input.sparse_meta_surface;
+    if want_split {
+        if meta_eligible
+            && let Some(sm) = BlackwellFwdSmem::try_of_input(input, true, true)
+            && sm.total_smem <= input.max_smem_bytes
+        {
+            return Some(BlackwellFwdChoice {
+                smem_bytes: sm.total_smem,
+                split_kv_d256: true,
+                fwd_sparse_meta: true,
+            });
+        }
+        if !meta_eligible
+            && let Some(sm) = BlackwellFwdSmem::try_of_input(input, true, false)
+            && sm.total_smem <= input.max_smem_bytes
+        {
+            return Some(BlackwellFwdChoice {
+                smem_bytes: sm.total_smem,
+                split_kv_d256: true,
+                fwd_sparse_meta: false,
+            });
+        }
+    }
     if meta_eligible
-        && let Some(sm) = BlackwellFwdSmem::try_of_input(input, split_kv_d256, true)
+        && let Some(sm) = BlackwellFwdSmem::try_of_input(input, false, true)
         && sm.total_smem <= input.max_smem_bytes
     {
         return Some(BlackwellFwdChoice {
             smem_bytes: sm.total_smem,
-            split_kv_d256,
+            split_kv_d256: false,
             fwd_sparse_meta: true,
         });
     }
-    if input.persistent || split_kv_d256 {
-        let sm = BlackwellFwdSmem::try_of_input(input, split_kv_d256, false)?;
+    if want_split
+        && let Some(sm) = BlackwellFwdSmem::try_of_input(input, true, false)
+        && sm.total_smem <= input.max_smem_bytes
+    {
         return Some(BlackwellFwdChoice {
             smem_bytes: sm.total_smem,
-            split_kv_d256,
+            split_kv_d256: true,
             fwd_sparse_meta: false,
         });
     }

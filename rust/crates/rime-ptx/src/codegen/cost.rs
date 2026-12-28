@@ -2140,6 +2140,44 @@ pub fn attention_cta_resident(
     by_threads.min(by_memory).min(by_tmem).max(1)
 }
 
+fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> u32 {
+    let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
+    let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
+    let tile_tokens = (plan.block_q / packed).max(1);
+    if is_decode {
+        crate::codegen::attention::cached_most_tiles(req.mask, tile_tokens, plan.block_kv, plan.kv_splits)
+    } else {
+        max_walked_tiles_for_mask(true, req.mask, plan.block_q, plan.block_kv, 1)
+    }
+}
+
+fn normalized_decode_plan(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    persistent: bool,
+    facts: NvidiaTargetFacts,
+) -> AttentionLaunchPlan {
+    let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
+    if !is_decode || persistent {
+        return *plan;
+    }
+    let cap = forward_most_tiles(req, plan);
+    if plan.stages <= cap {
+        return *plan;
+    }
+    derive_attention_plan(
+        AttentionPlanRequest {
+            requested_block_q: plan.block_q,
+            requested_block_kv: plan.block_kv,
+            requested_stages: cap,
+            requested_splits: plan.kv_splits,
+            ..*req
+        },
+        facts,
+    )
+    .unwrap_or(*plan)
+}
+
 fn blackwell_fwd_choice_for_plan(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -2165,7 +2203,7 @@ fn blackwell_fwd_choice_for_plan(
         cta_div: if plan.uses_cta_group_2 { 2 } else { 1 },
         threads_per_block: if persistent { 256 } else { plan.threads_per_block },
         packed_heads: packed,
-        most_tiles: max_walked_tiles_for_mask(true, req.mask, plan.block_q, plan.block_kv, 1),
+        most_tiles: forward_most_tiles(req, plan),
         shares,
         gathers,
         persistent,
@@ -2381,9 +2419,10 @@ fn attention_work_with_grid(
     // key IDs (`has_key_ids`) per softmax thread in L2 and evaluate per-column predicates across every score.
     let bits_miss = surface.has_key_bits && !sparse_meta;
     let ids_miss = surface.has_key_ids && !sparse_meta;
+    let bit_words = (block_kv / 32.0).ceil() + 1.0;
     let sparse_ops = (if bits_miss { 3.0 } else { 0.0 } + if ids_miss { 3.0 } else { 0.0 }) * scores;
     let sparse_row_bytes =
-        if bits_miss { (block_kv / 32.0 + 1.0) * 4.0 } else { 0.0 } + if ids_miss { block_kv * 4.0 } else { 0.0 };
+        if bits_miss { bit_words * 4.0 } else { 0.0 } + if ids_miss { block_kv * 4.0 } else { 0.0 };
     let sparse_l2 = part_ctas * walked * block_q * sparse_row_bytes * heads;
     work.exponentials = scores + part_ctas * walked * block_q * heads;
     // Per-tile softmax + causal masking + `O` accumulator rescale (`parts * walked * block_q * part * heads`).
@@ -2495,7 +2534,7 @@ fn attention_work_with_grid(
         }
         // Without `fwd_sparse_meta`, softmax stalls on unoverlapped global bitmask words (`[B, words, seq_q]`
         // strided by `seq_q * 4` bytes -> `ceil(block_kv/32) + 1` separate cache lines) and/or 128 B `key_ids` lines.
-        let bit_waves = if bits_miss { (block_kv / 32.0).ceil() + 1.0 } else { 0.0 };
+        let bit_waves = if bits_miss { bit_words } else { 0.0 };
         let id_waves = if ids_miss { (block_kv / 32.0).ceil() } else { 0.0 };
         if bit_waves + id_waves > 0.0 {
             waited.whole_copies += longest * (bit_waves + id_waves);
@@ -2879,46 +2918,47 @@ fn attention_launch_entries_with_grid(
             if plan.uses_tensor_core =>
         {
             let p_ctas = persistent_decode_batch_ctas(req, plan, surface.persistent_decode, facts);
+            let eff_plan = normalized_decode_plan(req, plan, p_ctas > 0, *facts);
             let (work, smem_override) =
-                attention_work_with_grid(req, plan, grid_z, surface, p_ctas, facts.max_smem_bytes)?;
+                attention_work_with_grid(req, &eff_plan, grid_z, surface, p_ctas, facts.max_smem_bytes)?;
             let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
-            let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
-            let tile_tokens = (plan.block_q / packed).max(1);
-            let groups = if packed > 1 { (plan.gqa_ratio / packed).max(1) } else { 1 };
+            let packed = if is_decode { eff_plan.gqa_group_tile.max(1) } else { 1 };
+            let tile_tokens = (eff_plan.block_q / packed).max(1);
+            let groups = if packed > 1 { (eff_plan.gqa_ratio / packed).max(1) } else { 1 };
             let head_programs = if packed > 1 {
                 i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from(groups)
             } else {
                 i64::from(req.num_q_heads) * i64::from(grid_z.0.max(1))
             };
-            let kv_splits = if is_decode { i64::from(plan.kv_splits.max(1)) } else { 1 };
+            let kv_splits = if is_decode { i64::from(eff_plan.kv_splits.max(1)) } else { 1 };
             let base_mult = i64::from(req.seq_q.div_ceil(tile_tokens))
                 * head_programs
                 * kv_splits
-                * i64::from(plan.cluster_ctas.max(1))
+                * i64::from(eff_plan.cluster_ctas.max(1))
                 * i64::from(forward_part_ctas(
-                    plan.family,
+                    eff_plan.family,
                     req.dtype,
                     req.values_in_key,
                     req.staged_key_bytes,
-                    plan.block_q,
-                    plan.block_kv,
-                    plan.value_dim,
+                    eff_plan.block_q,
+                    eff_plan.block_kv,
+                    eff_plan.value_dim,
                 ));
             let feature_programs = base_mult * i64::from(req.batch);
             let programs = if p_ctas > 0 { base_mult * i64::from(p_ctas) } else { feature_programs };
-            let threads = if p_ctas > 0 { 256 } else { plan.threads_per_block };
-            let consumers = match plan.family {
+            let threads = if p_ctas > 0 { 256 } else { eff_plan.threads_per_block };
+            let consumers = match eff_plan.family {
                 NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-                    blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
+                    blackwell_prefill_consumers(eff_plan.block_q / if eff_plan.uses_cta_group_2 { 2 } else { 1 })
                 }
-                NvidiaIsaFamily::HopperWgmmaTma => (plan.block_q / 64).max(1),
+                NvidiaIsaFamily::HopperWgmmaTma => (eff_plan.block_q / 64).max(1),
                 _ => 1,
             };
             // Single-warpgroup decode CTAs (`consumers == 1`) serialize tensor + issue unless 2+ CTAs/SM overlap;
             // multi-warpgroup CTAs (`256x64` = 2 softmax WGs) ping-pong tensor & softmax internally.
             let serial = (is_decode && consumers == 1)
                 .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
-            (work, programs, feature_programs, threads, smem_override.unwrap_or(plan.smem_bytes), serial, 0.0)
+            (work, programs, feature_programs, threads, smem_override.unwrap_or(eff_plan.smem_bytes), serial, 0.0)
         }
         AttentionScheduleKind::PrefillBackward
             if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
@@ -3276,7 +3316,9 @@ pub fn cheapest_decode_attention_plan(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
-    let base = derive_attention_plan(req, *facts)?;
+    let base_raw = derive_attention_plan(req, *facts)?;
+    let base_p = persistent_decode_batch_ctas(&req, &base_raw, surface.persistent_decode, facts) > 0;
+    let base = normalized_decode_plan(&req, &base_raw, base_p, *facts);
     if !base.uses_tensor_core
         || !matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv)
         || (req.requested_block_q > 0 && req.requested_block_kv > 0 && req.requested_stages > 0)
@@ -3327,10 +3369,12 @@ pub fn cheapest_decode_attention_plan(
                     },
                     ..req
                 };
-                let Ok(plan) = derive_attention_plan(cand, *facts) else { continue };
-                if !plan.uses_tensor_core {
+                let Ok(plan_raw) = derive_attention_plan(cand, *facts) else { continue };
+                if !plan_raw.uses_tensor_core {
                     continue;
                 }
+                let cand_p = persistent_decode_batch_ctas(&cand, &plan_raw, surface.persistent_decode, facts) > 0;
+                let plan = normalized_decode_plan(&cand, &plan_raw, cand_p, *facts);
                 if let Some(key) = attention_analytic_seconds_with_grid(&cand, &plan, (1, 1), surface, facts)?
                     && key < best.0
                 {
@@ -6849,34 +6893,115 @@ mod tests {
         assert_eq!(unpack_plan.gqa_group_tile, 1);
         assert_eq!(persistent_decode_batch_ctas(&unpack_req, &unpack_plan, true, &b200), (148 * 2) / 67);
 
-        // Blackwell sparse forward layout parity: emitted 227 KiB SMEM propagates into geometry,
-        // `dropout` / tight `facts.max_smem_bytes` disable `fwd_sparse_meta`, and bits-only charges zero key-ID traffic.
+        // Blackwell sparse forward layout parity: derive surfaces via `from_surface` and assert exact SMEM parity
+        // with `plan_attention_with_facts` across 227 KiB full, 200 KiB tight ceiling (dense 194 KiB + sparse 195 KiB
+        // combined+meta), dropout disabling metadata, and bits-only vs bits+ids L2 separation.
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionSurface, Dropout, KeySpans,
+            plan_attention_with_facts,
+        };
         let sp_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillForward, dtype: MmaDType::Bf16, batch: 1, seq_q: 1024, seq_kv: 1024,
-            num_q_heads: 32, num_kv_heads: 8, head_dim: 256, value_dim: 256, page_size: 0, mask: AttentionMask::Causal,
+            num_q_heads: 32, num_kv_heads: 8, head_dim: 256, value_dim: 256, page_size: 0, mask: AttentionMask::Full,
             softcap: false, has_sinks: false, has_doc_ids: true, accurate: false, uses_pdl: false,
             requested_block_q: 128, requested_block_kv: 64, requested_stages: 2, requested_splits: 1,
             keeps_probabilities: false, staged_key_bytes: 0, values_in_key: false,
             makes: crate::codegen::attention::GRADIENTS_MADE, split_grads: false,
         };
         let sp_plan = derive_attention_plan(sp_req, b200).unwrap();
-        let meta_surf = AttentionCostSurface {
-            has_spans: true, has_key_bits: true, has_key_ids: true, sparse_meta_surface: true,
-            ..AttentionCostSurface::default()
+        let make_spec = |surface: AttentionSurface| AttentionCodegenSpec {
+            symbol: "rime_test_cost_parity".into(), target_sm: TargetSm::Sm100a,
+            direction: AttentionDirection::Forward, dtype: MmaDType::Bf16,
+            block_q: 128, block_kv: 64, head_dim: 256, value_dim: 256, stages: 2,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 4, swizzle: SwizzleMode::B128,
+            surface, kv_splits: 1, packed_heads: 1,
         };
-        let geom = attention_launch_geometry_with_grid(&sp_req, &sp_plan, (1, 1), meta_surf, &b200).unwrap();
-        assert_eq!(geom[0].1.3, 227 * 1024, "cost geometry must report emitted 227 KiB split+meta SMEM");
-        let drop_surf = AttentionCostSurface { has_dropout: true, sparse_meta_surface: false, ..meta_surf };
-        let (w_meta, _) = attention_work_with_grid(&sp_req, &sp_plan, (1, 1), meta_surf, 0, b200.max_smem_bytes).unwrap();
-        let (w_drop, _) = attention_work_with_grid(&sp_req, &sp_plan, (1, 1), drop_surf, 0, b200.max_smem_bytes).unwrap();
-        assert!(w_drop.l2_bytes > w_meta.l2_bytes, "dropout disables fwd_sparse_meta and charges metadata L2 reload");
-        let bits_only_surf = AttentionCostSurface { has_key_ids: false, sparse_meta_surface: false, ..meta_surf };
-        let (w_bits_only, _) = attention_work_with_grid(&sp_req, &sp_plan, (1, 1), bits_only_surf, 0, b200.max_smem_bytes).unwrap();
+        let dense_surface = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
+        let meta_surface = AttentionSurface {
+            spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+            ..dense_surface
+        };
+        let drop_surface = AttentionSurface {
+            dropout: Some(Dropout::of_rate(0.1, false, false)),
+            ..meta_surface
+        };
+        let bits_only_drop = AttentionSurface {
+            spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+            ..drop_surface
+        };
+        let b200_200k = NvidiaTargetFacts { max_smem_bytes: 200 * 1024, ..b200 };
+        for (tag, surf, facts, want_smem) in [
+            ("full_meta", meta_surface, b200, 227 * 1024),
+            ("full_drop", drop_surface, b200, 225 * 1024),
+            ("tight_200k_dense", dense_surface, b200_200k, 193 * 1024),
+            ("tight_200k_sparse", meta_surface, b200_200k, 195 * 1024),
+        ] {
+            let cost_surf = AttentionCostSurface::from_surface(&surf, MmaDType::Bf16, 1);
+            let planned = plan_attention_with_facts(&make_spec(surf), facts)
+                .unwrap_or_else(|e| panic!("{tag} must legalize: {e:?}"));
+            let geom = attention_launch_geometry_with_grid(&sp_req, &sp_plan, (1, 1), cost_surf, &facts).unwrap();
+            assert_eq!(planned.smem_bytes, want_smem, "{tag} planner SMEM");
+            assert_eq!(geom[0].1.3, planned.smem_bytes, "{tag} cost vs planner SMEM parity");
+        }
+        let c_meta = AttentionCostSurface::from_surface(&meta_surface, MmaDType::Bf16, 1);
+        let c_drop = AttentionCostSurface::from_surface(&drop_surface, MmaDType::Bf16, 1);
+        let c_bits_only_drop = AttentionCostSurface::from_surface(&bits_only_drop, MmaDType::Bf16, 1);
+        assert!(c_meta.sparse_meta_surface && !c_drop.sparse_meta_surface && !c_bits_only_drop.has_key_ids);
+        let (w_meta, _) = attention_work_with_grid(&sp_req, &sp_plan, (1, 1), c_meta, 0, b200.max_smem_bytes).unwrap();
+        let (w_drop, _) = attention_work_with_grid(&sp_req, &sp_plan, (1, 1), c_drop, 0, b200.max_smem_bytes).unwrap();
+        let (w_bits_only, _) =
+            attention_work_with_grid(&sp_req, &sp_plan, (1, 1), c_bits_only_drop, 0, b200.max_smem_bytes).unwrap();
+        assert!(w_drop.l2_bytes > w_meta.l2_bytes, "dropout disables fwd_sparse_meta via from_surface");
         assert!(w_bits_only.l2_bytes < w_drop.l2_bytes, "bits-only without IDs must not charge key-ID L2 traffic");
-        let tight_smem = 225 * 1024;
-        let (w_tight, smem_tight) = attention_work_with_grid(&sp_req, &sp_plan, (1, 1), meta_surf, 0, tight_smem).unwrap();
-        assert_eq!(smem_tight, Some(225 * 1024), "tight max_smem_bytes disables fwd_sparse_meta cleanly");
-        assert!(w_tight.l2_bytes > w_meta.l2_bytes);
+
+        // Cached DecodeSplitKv (`Hq/Hkv=4, Bq=128, Bkv=64, D=256, st=2, window=96, splits=4`) clamps via
+        // `cached_most_tiles` to `1` stage (`130 KiB` combined ring, not `225 KiB` split st=2), matching planner parity.
+        let sw_split_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            seq_q: 1,
+            seq_kv: 512,
+            num_q_heads: 4,
+            num_kv_heads: 1,
+            head_dim: 256,
+            value_dim: 256,
+            mask: AttentionMask::SlidingWindow { window_size: 96 },
+            requested_block_q: 128,
+            requested_block_kv: 64,
+            requested_stages: 2,
+            requested_splits: 4,
+            ..req1
+        };
+        let sw_split_plan = derive_attention_plan(sw_split_req, b200).unwrap();
+        let sw_split_surf = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: 4,
+            cache: Some(crate::codegen::attention::KeyCache {
+                pages: Some(crate::codegen::attention::Pages { size: 64, head_major: true }),
+                sources: false,
+                partials: true,
+                codes: None,
+            }),
+            ..AttentionSurface::default()
+        };
+        let sw_split_spec = AttentionCodegenSpec {
+            symbol: "rime_test_sw_split_parity".into(),
+            mask: AttentionMask::SlidingWindow { window_size: 96 },
+            kv_splits: 4,
+            packed_heads: 4,
+            ..make_spec(sw_split_surf)
+        };
+        let sw_planned = plan_attention_with_facts(&sw_split_spec, b200).unwrap();
+        assert_eq!(sw_planned.normalized_spec.stages, 1);
+        let sw_geom = attention_launch_geometry_with_grid(
+            &sw_split_req,
+            &sw_split_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&sw_split_surf, MmaDType::Bf16, 1),
+            &b200,
+        )
+        .unwrap();
+        assert_eq!(sw_geom[0].1.3, sw_planned.smem_bytes, "cached DecodeSplitKv stage clamp + SMEM must match planner");
     }
 
     /// Behavioral pricing checks for B300 (`sm_103a`) staged-prologue settle chain, hardware L2 &
