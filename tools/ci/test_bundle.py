@@ -210,7 +210,7 @@ def pack_bundle(
     return manifest
 
 
-def test_shard_index(
+def shard_index(
     package: str, target_kind: list[str], target: str, test_name: str, share_total: int
 ) -> int:
     """Stable 1-based shard index keyed by test identity so unrelated additions never shift shards."""
@@ -231,7 +231,7 @@ def partition_manifest(
         selected = [
             test_name
             for test_name in entry["tests"]
-            if test_shard_index(
+            if shard_index(
                 entry["package"],
                 entry.get("target_kind", []),
                 entry["target"],

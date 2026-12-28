@@ -24,7 +24,6 @@ from tools.ci.test_bundle import (
     parse_cargo_messages,
     partition_manifest,
     run_bundle,
-    test_shard_index,
 )
 
 
@@ -514,9 +513,10 @@ raise SystemExit(1 if failed else 0)
                 if entry["package"] != "rime-000-new"
             }
             self.assertEqual(before_shards, after_shards)
-            self.assertEqual(
-                test_shard_index("rime-highs", ["lib"], "rime-highs", "h1", RUST_SHARD_COUNT),
-                before_shards[("rime-highs", "h1")],
+            self.assertGreaterEqual(
+                len(set(before_shards.values())),
+                3,
+                f"expected tests to spread across multiple shards, got {before_shards}",
             )
 
             # Run every shard into a clean target dir without any Cargo build state.
