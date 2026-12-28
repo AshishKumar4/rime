@@ -1,4 +1,5 @@
 import RimeCute.Funs
+import Rime.Cute.Layout
 
 /-!
 # Sub-byte packing and Blackwell `128×4` block-scale layouts (`rime_cute::subbyte`)
@@ -276,5 +277,592 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
               rw [hoff, htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k, hr4,
                 hlane', hrep', hk_in']
               simp [Nat.add_assoc]
+
+/-- Exact 5-mode flat layout list of Blackwell's `128×4` block-scale factor layout. -/
+def blackwell128x4Modes (m_tiles k_sf_tiles m_stride : U64) : List layout.Mode :=
+  [ { shape := 32#u64, stride := 16#u64 },
+    { shape := 4#u64, stride := 4#u64 },
+    { shape := m_tiles, stride := m_stride },
+    { shape := 4#u64, stride := 1#u64 },
+    { shape := k_sf_tiles, stride := 512#u64 } ]
+
+private theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ)
+    (hm : 0 < m_tiles.val) (_hk : 0 < k_sf_tiles.val) (hstr : m_stride.val = k_sf_tiles.val * 512)
+    (hidx : idx < 512 * m_tiles.val * k_sf_tiles.val) :
+    let ms := blackwell128x4Modes m_tiles k_sf_tiles m_stride
+    let lane := idx % 32
+    let rep := (idx / 32) % 4
+    let m_tile := (idx / 128) % m_tiles.val
+    let k_in := (idx / (128 * m_tiles.val)) % 4
+    let k_tile := idx / (512 * m_tiles.val)
+    crd2idxPrefix ms idx 5 =
+      blockScaleOffsetNat (m_tile * 128 + rep * 32 + lane) (k_tile * 4 + k_in) k_sf_tiles.val := by
+  intro ms lane rep m_tile k_in k_tile
+  have h128 : 32 * 4 = 128 := rfl
+  have h512 : 128 * 4 = 512 := rfl
+  have hlt_kt : k_tile < k_sf_tiles.val := by
+    have hpos : 0 < 512 * m_tiles.val := by nlinarith
+    exact Nat.div_lt_of_lt_mul (by nlinarith)
+  have hcrd :
+      crd2idxPrefix ms idx 5 =
+        lane * 16 + rep * 4 + m_tile * (k_sf_tiles.val * 512) + k_in * 1 + k_tile * 512 := by
+    simp only [crd2idxPrefix, ms, blackwell128x4Modes, modeListSize, List.take, List.foldl,
+      List.length_cons, List.length_nil, List.getElem!_cons_zero, List.getElem!_cons_succ]
+    change (((0 + idx / 1 % 32 * 16) + idx / 32 % 4 * 4) +
+        idx / (128) % m_tiles.val * m_stride.val) +
+        idx / (128 * m_tiles.val) % 4 * 1 +
+        idx / (128 * m_tiles.val * 4) * 512 = _
+    rw [hstr, show 128 * m_tiles.val * 4 = 512 * m_tiles.val by ring]
+    simp only [Nat.div_one, Nat.zero_add, lane, rep, m_tile, k_in, k_tile]
+  rw [hcrd]
+  unfold blockScaleOffsetNat
+  have hlane_lt : lane < 32 := Nat.mod_lt _ (by decide)
+  have hrep_lt : rep < 4 := Nat.mod_lt _ (by decide)
+  have hkin_lt : k_in < 4 := Nat.mod_lt _ (by decide)
+  have hrow_div : (m_tile * 128 + rep * 32 + lane) / 128 = m_tile := by omega
+  have hrow_mod : (m_tile * 128 + rep * 32 + lane) % 128 = rep * 32 + lane := by omega
+  have hkb_div : (k_tile * 4 + k_in) / 4 = k_tile := by omega
+  have hkb_mod : (k_tile * 4 + k_in) % 4 = k_in := by omega
+  rw [hrow_div, hrow_mod, hkb_div, hkb_mod]
+  have hsub_mod : (rep * 32 + lane) % 32 = lane := by omega
+  have hsub_div : (rep * 32 + lane) / 32 = rep := by omega
+  rw [hsub_mod, hsub_div]
+  ring
+
+/-- `blackwell_scale_factor_flat_128x4` characterizes `ZeroExtent` and `Overflow` exactly, produces
+a valid 5-mode `FlatLayout` of size and cosize `512 * m_tiles * k_sf_tiles`, agrees with
+`blockScaleOffsetNat`, and maps `[0, 512 * m_tiles * k_sf_tiles)` bijectively onto itself. -/
+theorem blackwell_scale_factor_flat_128x4_spec (m_tiles k_sf_tiles : U64) :
+    subbyte.blackwell_scale_factor_flat_128x4 m_tiles k_sf_tiles ⦃ r =>
+      match r with
+      | .Err .ZeroExtent => m_tiles.val = 0 ∨ k_sf_tiles.val = 0
+      | .Err .Overflow => 0 < m_tiles.val ∧ 0 < k_sf_tiles.val ∧ U64.max < k_sf_tiles.val * 512
+      | .Err _ => False
+      | .Ok flat =>
+          0 < m_tiles.val ∧ 0 < k_sf_tiles.val ∧ k_sf_tiles.val * 512 ≤ U64.max ∧
+            FlatLayoutOk flat ∧
+            flat.modes.val.length = 5 ∧
+            modeListSize flat.modes.val = 512 * m_tiles.val * k_sf_tiles.val ∧
+            modeListSpanSum flat.modes.val + 1 = 512 * m_tiles.val * k_sf_tiles.val ∧
+            (∀ idx < 512 * m_tiles.val * k_sf_tiles.val,
+              crd2idxPrefix flat.modes.val idx 5 < 512 * m_tiles.val * k_sf_tiles.val) ∧
+            (∀ i j, i < 512 * m_tiles.val * k_sf_tiles.val →
+              j < 512 * m_tiles.val * k_sf_tiles.val →
+              crd2idxPrefix flat.modes.val i 5 = crd2idxPrefix flat.modes.val j 5 → i = j) ∧
+            (∀ off < 512 * m_tiles.val * k_sf_tiles.val,
+              ∃ idx < 512 * m_tiles.val * k_sf_tiles.val,
+                crd2idxPrefix flat.modes.val idx 5 = off) ⦄ := by
+  unfold subbyte.blackwell_scale_factor_flat_128x4
+  by_cases hm0 : m_tiles = 0#u64
+  · simp only [hm0, ↓reduceIte, WP.spec_ok]
+    exact Or.inl rfl
+  have hm_pos : 0 < m_tiles.val := by
+    by_contra h0; apply hm0; apply UScalar.eq_of_val_eq; change m_tiles.val = 0; omega
+  simp only [hm0, ↓reduceIte]
+  by_cases hk0 : k_sf_tiles = 0#u64
+  · simp only [hk0, ↓reduceIte, WP.spec_ok]
+    exact Or.inr rfl
+  have hk_pos : 0 < k_sf_tiles.val := by
+    by_contra h0; apply hk0; apply UScalar.eq_of_val_eq; change k_sf_tiles.val = 0; omega
+  simp only [hk0, ↓reduceIte, lift, bind_ok]
+  cases hmul : U64.checked_mul k_sf_tiles 512#u64 with
+  | none =>
+    simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
+      core.convert.FromSame.from, WP.spec_ok]
+    have hgt := u64_checked_mul_none_sub hmul
+    exact ⟨hm_pos, hk_pos, hgt⟩
+  | some m_stride =>
+    have hstr := u64_checked_mul_some_sub hmul
+    have hstr_eq : m_stride.val = k_sf_tiles.val * 512 := hstr
+    have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr_eq]; exact u64_val_le_max m_stride
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    have hmax_usize : 5 < Usize.max := by scalar_tac
+    have hroom0 : (alloc.vec.Vec.with_capacity layout.Mode 5#usize).val.length < Usize.max := by
+      simp [alloc.vec.Vec.with_capacity]; omega
+    step with alloc.vec.Vec.push_spec as ⟨v1, hv1⟩
+    have hroom1 : v1.val.length < Usize.max := by rw [hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    step with alloc.vec.Vec.push_spec as ⟨v2, hv2⟩
+    have hroom2 : v2.val.length < Usize.max := by rw [hv2, hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    step with alloc.vec.Vec.push_spec as ⟨v3, hv3⟩
+    have hroom3 : v3.val.length < Usize.max := by rw [hv3, hv2, hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    step with alloc.vec.Vec.push_spec as ⟨v4, hv4⟩
+    have hroom4 : v4.val.length < Usize.max := by rw [hv4, hv3, hv2, hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    step with alloc.vec.Vec.push_spec as ⟨v5, hv5⟩
+    have hv5_eq : v5.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride := by
+      rw [hv5, hv4, hv3, hv2, hv1]
+      simp [alloc.vec.Vec.with_capacity, blackwell128x4Modes]
+    apply WP.spec_mono (flat_layout_new_spec v5)
+    rintro r hr
+    cases r with
+    | Err e =>
+      exfalso
+      dsimp only at hr
+      obtain ⟨_, m, hm_in, hm_z⟩ := hr
+      rw [hv5_eq] at hm_in
+      simp only [blackwell128x4Modes, List.mem_cons, List.not_mem_nil, or_false] at hm_in
+      rcases hm_in with rfl | rfl | rfl | rfl | rfl <;> simp at hm_z <;> omega
+    | Ok flat =>
+      dsimp only at hr ⊢
+      obtain ⟨hok, _, hmodes⟩ := hr
+      rw [hv5_eq] at hmodes
+      change flat.modes.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride at hmodes
+      have hlen : flat.modes.val.length = 5 := by rw [hmodes]; rfl
+      have hsz : modeListSize flat.modes.val = 512 * m_tiles.val * k_sf_tiles.val := by
+        rw [hmodes]
+        change 1 * 32 * 4 * m_tiles.val * 4 * k_sf_tiles.val = 512 * m_tiles.val * k_sf_tiles.val
+        ring
+      have hspan : modeListSpanSum flat.modes.val + 1 = 512 * m_tiles.val * k_sf_tiles.val := by
+        rw [hmodes]
+        simp only [blackwell128x4Modes, modeListSpanSum]
+        change 0 + (32 - 1) * 16 + (4 - 1) * 4 + (m_tiles.val - 1) * m_stride.val +
+          (4 - 1) * 1 + (k_sf_tiles.val - 1) * 512 + 1 = 512 * m_tiles.val * k_sf_tiles.val
+        rw [hstr_eq]
+        have hm1 : m_tiles.val = (m_tiles.val - 1) + 1 := by omega
+        have hk1 : k_sf_tiles.val = (k_sf_tiles.val - 1) + 1 := by omega
+        calc 0 + (32 - 1) * 16 + (4 - 1) * 4 + (m_tiles.val - 1) * (k_sf_tiles.val * 512) +
+              (4 - 1) * 1 + (k_sf_tiles.val - 1) * 512 + 1
+          _ = 512 + (m_tiles.val - 1) * (k_sf_tiles.val * 512) + (k_sf_tiles.val - 1) * 512 := by omega
+          _ = ((k_sf_tiles.val - 1) + 1) * 512 + (m_tiles.val - 1) * (k_sf_tiles.val * 512) := by ring
+          _ = k_sf_tiles.val * 512 + (m_tiles.val - 1) * (k_sf_tiles.val * 512) := by rw [← hk1]
+          _ = ((m_tiles.val - 1) + 1) * (k_sf_tiles.val * 512) := by ring
+          _ = m_tiles.val * (k_sf_tiles.val * 512) := by rw [← hm1]
+          _ = 512 * m_tiles.val * k_sf_tiles.val := by ring
+      refine ⟨hm_pos, hk_pos, hstr_le, hok, hlen, hsz, hspan, ?_, ?_, ?_⟩
+      · intro idx hidx
+        rw [hmodes, blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride idx hm_pos hk_pos hstr_eq hidx]
+        have hlt_m : (idx / 128) % m_tiles.val < m_tiles.val := Nat.mod_lt _ hm_pos
+        have hlt_k : idx / (512 * m_tiles.val) < k_sf_tiles.val :=
+          Nat.div_lt_of_lt_mul (by nlinarith)
+        have hlt_r : (idx / 128) % m_tiles.val * 128 + (idx / 32) % 4 * 32 + idx % 32 < 128 * m_tiles.val := by
+          have : ((idx / 128) % m_tiles.val + 1) * 128 ≤ m_tiles.val * 128 := Nat.mul_le_mul_right 128 hlt_m
+          have h1 : (idx / 32) % 4 < 4 := Nat.mod_lt _ (by decide)
+          have h2 : idx % 32 < 32 := Nat.mod_lt _ (by decide)
+          omega
+        have hlt_kb : idx / (512 * m_tiles.val) * 4 + idx / (128 * m_tiles.val) % 4 < 4 * k_sf_tiles.val := by
+          have : (idx / (512 * m_tiles.val) + 1) * 4 ≤ k_sf_tiles.val * 4 := Nat.mul_le_mul_right 4 hlt_k
+          have h1 : idx / (128 * m_tiles.val) % 4 < 4 := Nat.mod_lt _ (by decide)
+          omega
+        have := block_scale_tiled_offset_128x4_lt hlt_r hlt_kb
+        linarith
+      · intro i j hi hj heq
+        rw [hmodes, blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride i hm_pos hk_pos hstr_eq hi,
+          blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride j hm_pos hk_pos hstr_eq hj] at heq
+        have hlt_ki : i / (512 * m_tiles.val) < k_sf_tiles.val := Nat.div_lt_of_lt_mul (by nlinarith)
+        have hlt_kj : j / (512 * m_tiles.val) < k_sf_tiles.val := Nat.div_lt_of_lt_mul (by nlinarith)
+        have hki : i / (512 * m_tiles.val) * 4 + i / (128 * m_tiles.val) % 4 < 4 * k_sf_tiles.val := by
+          have : (i / (512 * m_tiles.val) + 1) * 4 ≤ k_sf_tiles.val * 4 := Nat.mul_le_mul_right 4 hlt_ki
+          have : i / (128 * m_tiles.val) % 4 < 4 := Nat.mod_lt _ (by decide); omega
+        have hkj : j / (512 * m_tiles.val) * 4 + j / (128 * m_tiles.val) % 4 < 4 * k_sf_tiles.val := by
+          have : (j / (512 * m_tiles.val) + 1) * 4 ≤ k_sf_tiles.val * 4 := Nat.mul_le_mul_right 4 hlt_kj
+          have : j / (128 * m_tiles.val) % 4 < 4 := Nat.mod_lt _ (by decide); omega
+        obtain ⟨hrow_eq, hkb_eq⟩ := block_scale_tiled_offset_128x4_injective hki hkj heq
+        have hi_rem : i % 128 = (i / 32) % 4 * 32 + i % 32 := by omega
+        have hj_rem : j % 128 = (j / 32) % 4 * 32 + j % 32 := by omega
+        have hmt_eq : (i / 128) % m_tiles.val = (j / 128) % m_tiles.val := by omega
+        have h128_eq : i % 128 = j % 128 := by omega
+        have hkt_eq : i / (512 * m_tiles.val) = j / (512 * m_tiles.val) := by omega
+        have hkin_eq : i / (128 * m_tiles.val) % 4 = j / (128 * m_tiles.val) % 4 := by omega
+        have hq_i : i / (128 * m_tiles.val) = i / (512 * m_tiles.val) * 4 + i / (128 * m_tiles.val) % 4 := by
+          have h4 := Nat.div_add_mod (i / (128 * m_tiles.val)) 4
+          have hdiv : i / (128 * m_tiles.val) / 4 = i / (512 * m_tiles.val) := by
+            rw [Nat.div_div_eq_div_mul, show 128 * m_tiles.val * 4 = 512 * m_tiles.val by ring]
+          rw [hdiv] at h4; omega
+        have hq_j : j / (128 * m_tiles.val) = j / (512 * m_tiles.val) * 4 + j / (128 * m_tiles.val) % 4 := by
+          have h4 := Nat.div_add_mod (j / (128 * m_tiles.val)) 4
+          have hdiv : j / (128 * m_tiles.val) / 4 = j / (512 * m_tiles.val) := by
+            rw [Nat.div_div_eq_div_mul, show 128 * m_tiles.val * 4 = 512 * m_tiles.val by ring]
+          rw [hdiv] at h4; omega
+        have hq_eq : i / (128 * m_tiles.val) = j / (128 * m_tiles.val) := by omega
+        have hd_i : i / 128 = i / (128 * m_tiles.val) * m_tiles.val + (i / 128) % m_tiles.val := by
+          have hm' := Nat.div_add_mod (i / 128) m_tiles.val
+          rw [Nat.div_div_eq_div_mul] at hm'; linarith
+        have hd_j : j / 128 = j / (128 * m_tiles.val) * m_tiles.val + (j / 128) % m_tiles.val := by
+          have hm' := Nat.div_add_mod (j / 128) m_tiles.val
+          rw [Nat.div_div_eq_div_mul] at hm'; linarith
+        have hd_eq : i / 128 = j / 128 := by rw [hd_i, hd_j, hq_eq, hmt_eq]
+        omega
+      · intro off hoff
+        set tile := off / 512
+        set rem := off % 512
+        set m_tile := tile / k_sf_tiles.val
+        set k_tile := tile % k_sf_tiles.val
+        set lane := rem / 16
+        set rep := (rem % 16) / 4
+        set k_in := rem % 4
+        have htile_lt : tile < m_tiles.val * k_sf_tiles.val :=
+          Nat.div_lt_of_lt_mul (by linarith)
+        have hmt_lt : m_tile < m_tiles.val := Nat.div_lt_of_lt_mul (by linarith)
+        have hkt_lt : k_tile < k_sf_tiles.val := Nat.mod_lt _ hk_pos
+        have hlane_lt : lane < 32 := by omega
+        have hrep_lt : rep < 4 := by omega
+        have hkin_lt : k_in < 4 := by omega
+        set blk := (k_tile * 4 + k_in) * m_tiles.val + m_tile
+        set idx := blk * 128 + rep * 32 + lane
+        have hidx_lt : idx < 512 * m_tiles.val * k_sf_tiles.val := by
+          have h1 : k_tile * 4 + k_in + 1 ≤ 4 * k_sf_tiles.val := by omega
+          have h2 : blk + 1 ≤ 4 * k_sf_tiles.val * m_tiles.val := by
+            have hm1 := Nat.mul_le_mul_right m_tiles.val h1
+            have hm2 : (k_tile * 4 + k_in + 1) * m_tiles.val = (k_tile * 4 + k_in) * m_tiles.val + m_tiles.val :=
+              Nat.succ_mul _ _
+            have hblk : blk = (k_tile * 4 + k_in) * m_tiles.val + m_tile := rfl
+            omega
+          have h3 : (blk + 1) * 128 ≤ 4 * k_sf_tiles.val * m_tiles.val * 128 := Nat.mul_le_mul_right 128 h2
+          have h4 : 4 * k_sf_tiles.val * m_tiles.val * 128 = 512 * m_tiles.val * k_sf_tiles.val := by ring
+          have hidx_def : idx = blk * 128 + rep * 32 + lane := rfl
+          omega
+        refine ⟨idx, hidx_lt, ?_⟩
+        rw [hmodes, blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride idx hm_pos hk_pos hstr_eq hidx_lt]
+        have hsplit_blk : ∀ (B r l : ℕ), l < 32 → r < 4 →
+            (B * 128 + r * 32 + l) % 32 = l ∧
+            (B * 128 + r * 32 + l) / 32 % 4 = r ∧
+            (B * 128 + r * 32 + l) / 128 = B := fun B r l hl hr => by omega
+        obtain ⟨hd1, hd2, hidx_128⟩ := hsplit_blk blk rep lane hlane_lt hrep_lt
+        have hd3 : (idx / 128) % m_tiles.val = m_tile := by
+          rw [hidx_128]; show ((k_tile * 4 + k_in) * m_tiles.val + m_tile) % m_tiles.val = m_tile
+          rw [Nat.mul_add_mod_self_right, Nat.mod_eq_of_lt hmt_lt]
+        have hidx_128m : idx / (128 * m_tiles.val) = k_tile * 4 + k_in := by
+          rw [← Nat.div_div_eq_div_mul, hidx_128]
+          show ((k_tile * 4 + k_in) * m_tiles.val + m_tile) / m_tiles.val = k_tile * 4 + k_in
+          rw [Nat.mul_comm (k_tile * 4 + k_in), Nat.mul_add_div hm_pos, Nat.div_eq_of_lt hmt_lt, Nat.add_zero]
+        have hd4 : (idx / (128 * m_tiles.val)) % 4 = k_in := by rw [hidx_128m]; omega
+        have hd5 : idx / (512 * m_tiles.val) = k_tile := by
+          rw [show 512 * m_tiles.val = 128 * m_tiles.val * 4 by ring, ← Nat.div_div_eq_div_mul, hidx_128m]
+          omega
+        rw [hd1, hd2, hd3, hd4, hd5]
+        unfold blockScaleOffsetNat
+        have hrow_s : ∀ (mt r l : ℕ), l < 32 → r < 4 →
+            (mt * 128 + r * 32 + l) / 128 = mt ∧
+            (mt * 128 + r * 32 + l) % 128 = r * 32 + l ∧
+            (r * 32 + l) % 32 = l ∧
+            (r * 32 + l) / 32 = r := fun mt r l hl hr => by omega
+        obtain ⟨h1, h2, h5, h6⟩ := hrow_s m_tile rep lane hlane_lt hrep_lt
+        have hkb_s : ∀ (kt ki : ℕ), ki < 4 →
+            (kt * 4 + ki) / 4 = kt ∧ (kt * 4 + ki) % 4 = ki := fun kt ki hki => by omega
+        obtain ⟨h3, h4⟩ := hkb_s k_tile k_in hkin_lt
+        rw [h1, h2, h3, h4, h5, h6]
+        have ht_rec : m_tile * k_sf_tiles.val + k_tile = tile := by
+          have h := Nat.div_add_mod tile k_sf_tiles.val
+          rw [Nat.mul_comm] at h; exact h
+        rw [ht_rec]
+        have hoff_rec : ∀ (x : ℕ), (x / 512) * 512 + (x % 512 / 16) * 16 + (x % 512 % 16 / 4) * 4 + x % 512 % 4 = x :=
+          fun x => by omega
+        exact hoff_rec off
+
+/-- Elements per TMA inner-extent group (`1` for dense scalar dtypes, `16` for packed FP4/FP6). -/
+def tmaGroupElemsNat : copy.TmaDataType → ℕ
+  | .U4x16Align8B | .U4x16Align16B | .U6x16Align16B => 16
+  | _ => 1
+
+/-- Bytes per TMA inner-extent group (`1/2/4/8` for dense dtypes; `8/16/16` for packed FP4/FP6). -/
+def tmaGroupBytesNat : copy.TmaDataType → ℕ
+  | .Uint8 => 1
+  | .Uint16 | .Float16 | .BFloat16 => 2
+  | .Uint32 | .Int32 | .Float32 | .Float32Ftz | .TFloat32 | .TFloat32Ftz => 4
+  | .Uint64 | .Int64 | .Float64 => 8
+  | .U4x16Align8B => 8
+  | .U4x16Align16B | .U6x16Align16B => 16
+
+/-- `TmaDataType::inner_extent_bytes` computes exact inner byte width for all 16 CUDA TMA dtypes
+(including Blackwell 16-element sub-byte packed formats), with mutually exclusive error conditions. -/
+theorem tma_data_type_inner_extent_bytes_spec (dt : copy.TmaDataType) (elems : U64) :
+    copy.TmaDataType.inner_extent_bytes dt elems ⦃ r =>
+      let ge := tmaGroupElemsNat dt
+      let gb := tmaGroupBytesNat dt
+      match r with
+      | .Err (.InnerBoxBytesInvalid b) =>
+          b = 0#u64 ∧ ge = 16 ∧ (elems.val = 0 ∨ elems.val % 16 ≠ 0)
+      | .Err .ArithmeticOverflow =>
+          (ge = 1 ∨ (0 < elems.val ∧ elems.val % 16 = 0)) ∧
+            U64.max < (elems.val / ge) * gb
+      | .Err _ => False
+      | .Ok bytes =>
+          (ge = 1 ∨ (0 < elems.val ∧ elems.val % 16 = 0)) ∧
+            bytes.val = (elems.val / ge) * gb ⦄ := by
+  unfold copy.TmaDataType.inner_extent_bytes copy.TmaDataType.element_bytes
+  cases dt <;> simp only [bind_ok, tmaGroupElemsNat, tmaGroupBytesNat]
+  -- Dense scalar variants (13 cases): all follow the exact same checked_mul pattern.
+  all_goals first
+    | (simp only [lift, bind_ok]
+       cases hm : U64.checked_mul elems _ with
+       | none =>
+         rw [WP.spec_ok]; exact ⟨Or.inl trivial, by simpa [Nat.div_one] using u64_checked_mul_none_sub hm⟩
+       | some b =>
+         rw [WP.spec_ok]; exact ⟨Or.inl trivial, by simpa [Nat.div_one] using u64_checked_mul_some_sub hm⟩)
+    | (by_cases hz : elems = 0#u64
+       · rw [ite_eq_left hz, WP.spec_ok]
+         exact ⟨rfl, trivial, Or.inl (by rw [hz]; rfl)⟩
+       · have hpos : 0 < elems.val := by
+           by_contra h0; apply hz; apply UScalar.eq_of_val_eq; change elems.val = 0; omega
+         rw [ite_eq_right hz]
+         apply WP.spec_bind (core.num.U64.is_multiple_of.spec elems 16#u64)
+         intro is_mul his
+         have h16 : (16#u64).val = 16 := rfl
+         rw [h16] at his
+         by_cases hmod : elems.val % 16 = 0
+         · have ht : is_mul = true := by simpa [hmod] using his
+           simp only [ht, ↓reduceIte]
+           apply WP.spec_bind (U64.div_spec elems (by show (16#u64).val ≠ 0; rw [h16]; omega))
+           intro grps hgrps
+           simp only [lift, bind_ok]
+           cases hm : U64.checked_mul grps _ with
+           | none =>
+             rw [WP.spec_ok]
+             have hgt := u64_checked_mul_none_sub hm
+             rw [hgrps, h16] at hgt
+             exact ⟨Or.inr ⟨hpos, hmod⟩, hgt⟩
+           | some b =>
+             rw [WP.spec_ok]
+             have hb := u64_checked_mul_some_sub hm
+             rw [hgrps, h16] at hb
+             exact ⟨Or.inr ⟨hpos, hmod⟩, hb⟩
+         · have hf : is_mul = false := by
+             cases is_mul
+             · rfl
+             · exact absurd (his.mp rfl) hmod
+           simp only [hf, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+           exact ⟨trivial, trivial, Or.inr hmod⟩)
+
+private theorem tma_elems_check_range (bytes : U64) (gb ge : ℕ) (el : U64)
+    (hmod : bytes.val % gb = 0) (_hgb_pos : 0 < gb) (hge_pos : 0 < ge)
+    (hel : el.val = (bytes.val / gb) * ge) :
+    (if el = 0#u64
+      then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+      else
+        if el > UScalar.cast .U64 core.num.U32.MAX
+        then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+        else ok (core.result.Result.Ok (UScalar.cast .U32 el))) ⦃ r =>
+      match r with
+      | .Err (.InnerBoxBytesInvalid b) => b = bytes ∧ bytes.val % gb ≠ 0
+      | .Err .ArithmeticOverflow =>
+          bytes.val % gb = 0 ∧ (bytes.val = 0 ∨ U32.max < (bytes.val / gb) * ge)
+      | .Err _ => False
+      | .Ok elems =>
+          bytes.val % gb = 0 ∧ 0 < elems.val ∧ elems.val = (bytes.val / gb) * ge ⦄ := by
+  have hu32max : (UScalar.cast .U64 core.num.U32.MAX).val = U32.max := by
+    have hmax : core.num.U32.MAX.val = U32.max := by rw [core.num.U32.MAX, U32.max_eq]; rfl
+    rw [UScalar.cast_val_eq, UScalarTy.U64_numBits_eq, hmax, U32.max_eq]
+    omega
+  by_cases hez : el = 0#u64
+  · simp only [hez, ↓reduceIte, WP.spec_ok]
+    have hel0 : el.val = 0 := by rw [hez]; rfl
+    rw [hel] at hel0
+    have hq0 : bytes.val / gb = 0 := by
+      rcases Nat.mul_eq_zero.mp hel0 with h | h
+      · exact h
+      · omega
+    have hb0 : bytes.val = 0 := by
+      have hdm := Nat.div_add_mod bytes.val gb
+      rw [hq0, hmod] at hdm; omega
+    exact ⟨hmod, Or.inl hb0⟩
+  · have hel_pos : 0 < el.val := by
+      by_contra h0; apply hez; apply UScalar.eq_of_val_eq; change el.val = 0; omega
+    simp only [hez, ↓reduceIte]
+    by_cases hgt : el > UScalar.cast .U64 core.num.U32.MAX
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+      have hgtv : U32.max < el.val := by
+        have := (UScalar.lt_equiv (UScalar.cast .U64 core.num.U32.MAX) el).mp hgt
+        rwa [hu32max] at this
+      rw [hel] at hgtv
+      exact ⟨hmod, Or.inr hgtv⟩
+    · have hle : el.val ≤ U32.max := by
+        have := mt (UScalar.lt_equiv (UScalar.cast .U64 core.num.U32.MAX) el).mpr hgt
+        rw [hu32max] at this; change ¬(U32.max < el.val) at this; omega
+      simp only [hgt, ↓reduceIte, WP.spec_ok]
+      have hcast : (UScalar.cast .U32 el).val = el.val := by
+        rw [UScalar.cast_val_eq, UScalarTy.U32_numBits_eq,
+          Nat.mod_eq_of_lt (by rw [U32.max_eq] at hle; omega)]
+      exact ⟨hmod, by rw [hcast]; exact hel_pos, by rw [hcast, hel]⟩
+
+private theorem tma_dense_elems_step (bytes gb : U64) (hgb_pos : 0 < gb.val) :
+    (if gb = 0#u64
+      then ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid bytes))
+      else do
+        let b ← core.num.U64.is_multiple_of bytes gb
+        if b
+        then do
+          let elems ← bytes / gb
+          if elems = 0#u64
+          then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+          else do
+            let i ← lift (UScalar.cast .U64 core.num.U32.MAX)
+            if elems > i
+            then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+            else do
+              let i1 ← lift (UScalar.cast .U32 elems)
+              ok (core.result.Result.Ok i1)
+        else ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid bytes))) ⦃ r =>
+      match r with
+      | .Err (.InnerBoxBytesInvalid b) => b = bytes ∧ bytes.val % gb.val ≠ 0
+      | .Err .ArithmeticOverflow =>
+          bytes.val % gb.val = 0 ∧ (bytes.val = 0 ∨ U32.max < (bytes.val / gb.val) * 1)
+      | .Err _ => False
+      | .Ok elems =>
+          bytes.val % gb.val = 0 ∧ 0 < elems.val ∧ elems.val = (bytes.val / gb.val) * 1 ⦄ := by
+  have hnz : gb ≠ 0#u64 := fun h => by
+    have h0 : gb.val = 0 := by rw [h]; rfl
+    omega
+  simp only [hnz, ↓reduceIte]
+  apply WP.spec_bind (core.num.U64.is_multiple_of.spec bytes gb)
+  intro is_mul his
+  by_cases hmod : bytes.val % gb.val = 0
+  · have ht : is_mul = true := by simpa [hmod] using his
+    simp only [ht, ↓reduceIte]
+    apply WP.spec_bind (U64.div_spec bytes (by omega))
+    intro el hel
+    simp only [lift, bind_ok]
+    exact tma_elems_check_range bytes gb.val 1 el hmod hgb_pos (by decide) (by rw [hel, Nat.mul_one])
+  · have hf : is_mul = false := by
+      cases is_mul
+      · rfl
+      · exact absurd (his.mp rfl) hmod
+    simp only [hf, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    exact ⟨trivial, hmod⟩
+
+private theorem tma_subbyte_elems_step (bytes gb : U64) (hgb_pos : 0 < gb.val) :
+    (do
+      let b ← core.num.U64.is_multiple_of bytes gb
+      if b
+      then do
+        let i ← bytes / gb
+        let o1 ← lift (U64.checked_mul i 16#u64)
+        match o1 with
+        | none => ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+        | some e =>
+          if e = 0#u64
+          then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+          else do
+            let i1 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+            if e > i1
+            then ok (core.result.Result.Err copy.TmaSpecError.ArithmeticOverflow)
+            else do
+              let i2 ← lift (UScalar.cast .U32 e)
+              ok (core.result.Result.Ok i2)
+      else ok (core.result.Result.Err (copy.TmaSpecError.InnerBoxBytesInvalid bytes))) ⦃ r =>
+      match r with
+      | .Err (.InnerBoxBytesInvalid b) => b = bytes ∧ bytes.val % gb.val ≠ 0
+      | .Err .ArithmeticOverflow =>
+          bytes.val % gb.val = 0 ∧ (bytes.val = 0 ∨ U32.max < (bytes.val / gb.val) * 16)
+      | .Err _ => False
+      | .Ok elems =>
+          bytes.val % gb.val = 0 ∧ 0 < elems.val ∧ elems.val = (bytes.val / gb.val) * 16 ⦄ := by
+  apply WP.spec_bind (core.num.U64.is_multiple_of.spec bytes gb)
+  intro is_mul his
+  by_cases hmod : bytes.val % gb.val = 0
+  · have ht : is_mul = true := by simpa [hmod] using his
+    simp only [ht, ↓reduceIte]
+    apply WP.spec_bind (U64.div_spec bytes (by omega))
+    intro grps hgrps
+    simp only [lift, bind_ok]
+    cases hm : U64.checked_mul grps 16#u64 with
+    | none =>
+      rw [WP.spec_ok]
+      have hgt := u64_checked_mul_none_sub hm
+      rw [hgrps] at hgt
+      have h32lt64 : U32.max < U64.max := by rw [U32.max_eq, U64.max_eq]; decide
+      exact ⟨hmod, Or.inr (by change U64.max < (bytes.val / gb.val) * 16 at hgt; omega)⟩
+    | some el =>
+      have hel := u64_checked_mul_some_sub hm
+      rw [hgrps] at hel
+      exact tma_elems_check_range bytes gb.val 16 el hmod hgb_pos (by decide) hel
+  · have hf : is_mul = false := by
+      cases is_mul
+      · rfl
+      · exact absurd (his.mp rfl) hmod
+    simp only [hf, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    exact ⟨trivial, hmod⟩
+
+/-- `TmaDataType::inner_elems_for_bytes` computes the exact inverse element count for all 16 CUDA
+TMA dtypes with mutually exclusive error conditions (`InnerBoxBytesInvalid`, `ArithmeticOverflow`). -/
+theorem tma_data_type_inner_elems_for_bytes_spec (dt : copy.TmaDataType) (bytes : U64) :
+    copy.TmaDataType.inner_elems_for_bytes dt bytes ⦃ r =>
+      let ge := tmaGroupElemsNat dt
+      let gb := tmaGroupBytesNat dt
+      match r with
+      | .Err (.InnerBoxBytesInvalid b) => b = bytes ∧ bytes.val % gb ≠ 0
+      | .Err .ArithmeticOverflow =>
+          bytes.val % gb = 0 ∧
+            (bytes.val = 0 ∨ U32.max < (bytes.val / gb) * ge)
+      | .Err _ => False
+      | .Ok elems =>
+          bytes.val % gb = 0 ∧ 0 < elems.val ∧
+            elems.val = (bytes.val / gb) * ge ⦄ := by
+  unfold copy.TmaDataType.inner_elems_for_bytes copy.TmaDataType.element_bytes
+  cases dt <;> simp only [bind_ok, tmaGroupElemsNat, tmaGroupBytesNat]
+  · exact tma_dense_elems_step bytes 1#u64 (by show 0 < 1; omega)
+  · exact tma_dense_elems_step bytes 2#u64 (by show 0 < 2; omega)
+  · exact tma_dense_elems_step bytes 4#u64 (by show 0 < 4; omega)
+  · exact tma_dense_elems_step bytes 4#u64 (by show 0 < 4; omega)
+  · exact tma_dense_elems_step bytes 8#u64 (by show 0 < 8; omega)
+  · exact tma_dense_elems_step bytes 8#u64 (by show 0 < 8; omega)
+  · exact tma_dense_elems_step bytes 2#u64 (by show 0 < 2; omega)
+  · exact tma_dense_elems_step bytes 4#u64 (by show 0 < 4; omega)
+  · exact tma_dense_elems_step bytes 8#u64 (by show 0 < 8; omega)
+  · exact tma_dense_elems_step bytes 2#u64 (by show 0 < 2; omega)
+  · exact tma_dense_elems_step bytes 4#u64 (by show 0 < 4; omega)
+  · exact tma_dense_elems_step bytes 4#u64 (by show 0 < 4; omega)
+  · exact tma_dense_elems_step bytes 4#u64 (by show 0 < 4; omega)
+  · exact tma_subbyte_elems_step bytes 8#u64 (by show 0 < 8; omega)
+  · exact tma_subbyte_elems_step bytes 16#u64 (by show 0 < 16; omega)
+  · exact tma_subbyte_elems_step bytes 16#u64 (by show 0 < 16; omega)
+
+/-- Exact round-trip: for every `TmaDataType` and positive `u32`-bounded element count divisible
+by `tmaGroupElemsNat dt`, `inner_extent_bytes` followed by `inner_elems_for_bytes` recovers `elems`. -/
+theorem tma_inner_extent_elems_roundtrip (dt : copy.TmaDataType) (elems : U64)
+    (hpos : 0 < elems.val) (hle : elems.val ≤ U32.max)
+    (hdiv : elems.val % tmaGroupElemsNat dt = 0) :
+    (do
+      let r1 ← copy.TmaDataType.inner_extent_bytes dt elems
+      match r1 with
+      | core.result.Result.Err e => ok (core.result.Result.Err e)
+      | core.result.Result.Ok b => copy.TmaDataType.inner_elems_for_bytes dt b) ⦃ r =>
+      match r with
+      | core.result.Result.Ok out => out.val = elems.val
+      | core.result.Result.Err _ => False ⦄ := by
+  have hgb_pos : 0 < tmaGroupBytesNat dt := by cases dt <;> decide
+  have hgb_le : tmaGroupBytesNat dt ≤ 16 := by cases dt <;> decide
+  have hge_pos : 0 < tmaGroupElemsNat dt := by cases dt <;> decide
+  have hfit : (elems.val / tmaGroupElemsNat dt) * tmaGroupBytesNat dt ≤ U64.max := by
+    have hq : elems.val / tmaGroupElemsNat dt ≤ U32.max := Nat.le_trans (Nat.div_le_self _ _) hle
+    have h1 : (elems.val / tmaGroupElemsNat dt) * tmaGroupBytesNat dt ≤ U32.max * 16 :=
+      Nat.mul_le_mul hq hgb_le
+    rw [U32.max_eq] at h1
+    rw [U64.max_eq]
+    omega
+  step with tma_data_type_inner_extent_bytes_spec dt elems as ⟨res, hres⟩
+  cases res with
+  | Err e =>
+    cases e <;> simp only at hres
+    · rcases hres with ⟨_, hge16, hz | hnd⟩
+      · omega
+      · rw [hge16] at hdiv; exact absurd hdiv hnd
+    · omega
+  | Ok bytes =>
+    obtain ⟨_, hbytes⟩ := hres
+    step with tma_data_type_inner_elems_for_bytes_spec dt bytes as ⟨res2, hres2⟩
+    have hbmod : bytes.val % tmaGroupBytesNat dt = 0 := by rw [hbytes]; exact Nat.mul_mod_left _ _
+    have hdiv_back : (bytes.val / tmaGroupBytesNat dt) * tmaGroupElemsNat dt = elems.val := by
+      rw [hbytes, Nat.mul_div_cancel _ hgb_pos]
+      have := Nat.div_add_mod elems.val (tmaGroupElemsNat dt)
+      rw [hdiv, Nat.add_zero, Nat.mul_comm] at this
+      exact this
+    have hb_pos : 0 < bytes.val := by
+      have hq_pos : 0 < elems.val / tmaGroupElemsNat dt := by
+        have hdm := Nat.div_add_mod elems.val (tmaGroupElemsNat dt)
+        rw [hdiv, Nat.add_zero] at hdm
+        cases hq : elems.val / tmaGroupElemsNat dt with
+        | zero => rw [hq, Nat.mul_zero] at hdm; omega
+        | succ _ => exact Nat.succ_pos _
+      rw [hbytes]; exact Nat.mul_pos hq_pos hgb_pos
+    cases res2 with
+    | Err e =>
+      cases e <;> simp only at hres2
+      · exact absurd hbmod hres2.2
+      · rcases hres2.2 with hz | hgt
+        · omega
+        · rw [hdiv_back] at hgt; omega
+    | Ok out =>
+      dsimp only at hres2 ⊢
+      rw [hres2.2.2, hdiv_back]
 
 end Rime.Cute

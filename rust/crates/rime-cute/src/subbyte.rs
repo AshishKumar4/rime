@@ -208,13 +208,13 @@ pub fn blackwell_scale_factor_flat_128x4(
         return Err(LayoutError::ZeroExtent);
     }
     let m_tile_stride = k_sf_tiles.checked_mul(512).ok_or(LayoutError::Overflow)?;
-    FlatLayout::new(vec![
-        Mode { shape: 32, stride: 16 },
-        Mode { shape: 4, stride: 4 },
-        Mode { shape: m_tiles, stride: m_tile_stride },
-        Mode { shape: 4, stride: 1 },
-        Mode { shape: k_sf_tiles, stride: 512 },
-    ])
+    let mut modes = Vec::with_capacity(5);
+    modes.push(Mode { shape: 32, stride: 16 });
+    modes.push(Mode { shape: 4, stride: 4 });
+    modes.push(Mode { shape: m_tiles, stride: m_tile_stride });
+    modes.push(Mode { shape: 4, stride: 1 });
+    modes.push(Mode { shape: k_sf_tiles, stride: 512 });
+    FlatLayout::new(modes)
 }
 
 #[cfg(test)]
