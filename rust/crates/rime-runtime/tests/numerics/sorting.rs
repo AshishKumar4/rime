@@ -33,6 +33,7 @@ fn before() -> Loops {
         outputs: vec![one(Ty::Pred)],
         parts: vec![Part { nodes, stores, ..Part::default() }],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     }
 }
 
@@ -130,6 +131,7 @@ fn no_factor_is_lost_where_threads_multiply_one_element() {
             outputs: vec![buffer(ty, ELEMENTS)],
             parts: vec![Part { dims: vec![FACTORS as u64], nodes, stores: vec![store], ..Part::default() }],
             in_place: vec![(0, 0)],
+            scalars: Vec::new(),
         };
         let kernel = loops::emit(&kernel, target).unwrap();
         let [own, places, factors] = [&first, &places, &factors].map(|words| upload(&gpu, &mut stream, words));
