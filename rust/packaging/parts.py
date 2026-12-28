@@ -95,7 +95,7 @@ class _Sources:
     def _lock(text: str) -> dict[str, list[tuple[str, list[str]]]]:
         packages: dict[str, list[tuple[str, list[str]]]] = {}
         for package in tomllib.loads(text).get("package", []):
-            entry = json.dumps({k: v for k, v in package.items() if k != "dependencies"}, sort_keys=True)
+            entry = json.dumps(package, sort_keys=True)
             deps = [dep.split(" ")[0] for dep in package.get("dependencies", [])]
             packages.setdefault(package["name"], []).append((entry, deps))
         return packages
