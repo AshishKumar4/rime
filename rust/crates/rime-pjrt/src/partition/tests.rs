@@ -1462,3 +1462,96 @@ fn an_exported_program_is_split_over_a_mesh() {
     let compiled = compile(program, &anywhere(), &on).expect("a program for eight devices");
     assert!(compiled.splits.0.iter().any(Option::is_some));
 }
+
+/// TP-sharded `Op::Grouped(Forward)` (contracting `K`) and `Op::Grouped(Input)` (contracting `N`)
+/// fold along the contracting dimension (`AllReduce(Add)`) instead of AllGathering activations or
+/// weights, and PBQP prices `Op::Grouped` compute so sharding stays distributed rather than replicated.
+#[test]
+fn grouped_products_fold_contracting_axes_and_price_compute() {
+    use crate::program::Grouped;
+
+    let tp = Axis { stride: 1, size: 2 };
+    let over2 = |dims: Vec<Dim>| Sharding { devices: vec![0, 1], dims, ..Sharding::default() };
+    let offsets_bytes: Vec<u8> = [0i32, 48, 80].into_iter().flat_map(i32::to_le_bytes).collect();
+    for (kind, a_dims, b_dims, out_dims, b_sharding) in [
+        // Forward: A[128, 256/tp] @ W[2, 256/tp, 128] -> Out[128, 128] (fold K)
+        (Grouped::Forward, [128u64, 256], [2u64, 256, 128], [128u64, 128], vec![along(&[]), along(&[tp]), along(&[])]),
+        // Input: dY[128, 256/tp] @ W[2, 128, 256/tp]^T -> dX[128, 128] (fold N)
+        (Grouped::Input, [128u64, 256], [2u64, 128, 256], [128u64, 128], vec![along(&[]), along(&[]), along(&[tp])]),
+    ] {
+        let mut maker = Maker::new(207397);
+        let a = maker.param(Element::Bf16, &a_dims);
+        let b = maker.param(Element::Bf16, &b_dims);
+        let offs = maker.param(Element::S32, &[3]);
+        let y = maker.op(0, Op::Grouped(kind), &[a, b, offs], (Element::F32, &out_dims));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 2;
+        program.functions[0].params[0].sharding = Some(over2(vec![along(&[]), along(&[tp])]));
+        program.functions[0].params[1].sharding = Some(over2(b_sharding));
+        program.functions[0].params[2].sharding = Some(over2(vec![along(&[])]));
+        program.functions[0].results[0] = Some(over2(vec![along(&[]), along(&[])]));
+
+        let options = Options { partitions: 2, ..Options::default() };
+        let on = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+        let compiled = compile(program.clone(), &options, &on).expect("compile tp grouped");
+        let found_exchanges = exchanges(&compiled.steps);
+        assert!(
+            found_exchanges.iter().any(|k| matches!(k, Kind::AllReduce(Binary::Add))),
+            "{kind:?}: TP-contracting Op::Grouped must fold via AllReduce(Add), got {found_exchanges:?}"
+        );
+        assert!(
+            !found_exchanges.iter().any(|k| matches!(k, Kind::AllGather { .. })),
+            "{kind:?}: TP-contracting Op::Grouped must not AllGather A or W, got {found_exchanges:?}"
+        );
+
+        let host = compile(alone(&program), &Options::default(), &Target::default()).expect("host grouped");
+        let a_full = maker.random.tensor(&host.tensors[host.inputs[0]].shape);
+        let b_full = maker.random.tensor(&host.tensors[host.inputs[1]].shape);
+        let want = run(&host, &[vec![a_full.clone(), b_full.clone(), offsets_bytes.clone()]]);
+        let dev_inputs: Held = (0..2)
+            .map(|r| {
+                vec![
+                    part(&a_full, &host.tensors[host.inputs[0]].shape, compiled.splits.0[0].as_ref(), r),
+                    part(&b_full, &host.tensors[host.inputs[1]].shape, compiled.splits.0[1].as_ref(), r),
+                    offsets_bytes.clone(),
+                ]
+            })
+            .collect();
+        let got = run(&compiled, &dev_inputs);
+        assert_eq!(got[0], want[0], "{kind:?}: rank 0 TP folded Op::Grouped must match Host");
+        assert_eq!(got[1], want[0], "{kind:?}: rank 1 TP folded Op::Grouped must match Host");
+    }
+
+    // Two-layer TP MoE MLP (`w_up` sharded on N -> unconstrained `h` -> `w_down` sharded on K):
+    // must keep `h` sharded across TP and emit a single `AllReduce(Add)` with zero `AllGather`.
+    {
+        let mut maker = Maker::new(207398);
+        let x = maker.param(Element::Bf16, &[128, 128]);
+        let w1 = maker.param(Element::Bf16, &[2, 128, 256]);
+        let w2 = maker.param(Element::Bf16, &[2, 256, 128]);
+        let offs = maker.param(Element::S32, &[3]);
+        let h_f32 = maker.op(0, Op::Grouped(Grouped::Forward), &[x, w1, offs], (Element::F32, &[128, 256]));
+        let h = maker.op(0, Op::Convert, &[h_f32], (Element::Bf16, &[128, 256]));
+        let y = maker.op(0, Op::Grouped(Grouped::Forward), &[h, w2, offs], (Element::F32, &[128, 128]));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 2;
+        program.functions[0].params[0].sharding = Some(over2(vec![along(&[]), along(&[])]));
+        program.functions[0].params[1].sharding = Some(over2(vec![along(&[]), along(&[]), along(&[tp])]));
+        program.functions[0].params[2].sharding = Some(over2(vec![along(&[]), along(&[tp]), along(&[])]));
+        program.functions[0].params[3].sharding = Some(over2(vec![along(&[])]));
+        program.functions[0].results[0] = Some(over2(vec![along(&[]), along(&[])]));
+
+        let compiled = compile(
+            program,
+            &Options { partitions: 2, ..Options::default() },
+            &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
+        )
+        .expect("compile 2-layer tp moe");
+        let found_exchanges = exchanges(&compiled.steps);
+        assert_eq!(
+            found_exchanges,
+            vec![Kind::AllReduce(Binary::Add)],
+            "2-layer TP MoE MLP must fold via one AllReduce(Add) with zero AllGather, got {found_exchanges:?}"
+        );
+    }
+}

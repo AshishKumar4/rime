@@ -89,6 +89,12 @@ pub(super) struct Class {
     ahead: Option<(usize, f64)>,
 }
 
+#[derive(Clone, Debug)]
+struct Matrix {
+    rows: std::ops::Range<usize>,
+    result_dims: Vec<u64>,
+}
+
 /// An operation, and how often it is done.
 #[derive(Clone, Debug)]
 pub(super) struct Site {
@@ -102,9 +108,9 @@ pub(super) struct Site {
     times: f64,
     /// What all devices together multiply and add.
     products: f64,
-    /// Row dimensions of a tensor-core candidate's result. Dimensions
-    /// before them are batch, after them columns.
-    matrix: Option<std::ops::Range<usize>>,
+    /// Row dimensions and full result extents of a tensor-core candidate's result.
+    /// Dimensions before `rows` are batch/groups, after them columns.
+    matrix: Option<Matrix>,
     /// How large each tensor is.
     bytes: Vec<f64>,
 }
@@ -926,8 +932,22 @@ impl Reader<'_> {
                 let [a, b, to] = [node.operands[0], node.operands[1], node.results[0]].map(|v| &program.values[v]);
                 let types = crate::composed::device_dot_types(dot, [a.element, b.element, to.element]);
                 let matrix = crate::kernel::tensor_arithmetic(dot, types)
-                    .then(|| dot.batch.len()..a.dims.len() - dot.contract.len());
+                    .then(|| Matrix { rows: dot.batch.len()..a.dims.len() - dot.contract.len(), result_dims: to.dims.clone() });
                 (dot.products(a, to), matrix)
+            }
+            Op::Grouped(kind) => {
+                use crate::program::Grouped;
+                let [a, b, to] = [node.operands[0], node.operands[1], node.results[0]].map(|v| &program.values[v]);
+                let (m, n, k, rows) = match kind {
+                    Grouped::Forward => (a.dims[0], b.dims[2], a.dims[1], 0..1),
+                    Grouped::Input => (a.dims[0], b.dims[1], a.dims[1], 0..1),
+                    Grouped::Weight => (a.dims[0], b.dims[1], a.dims[1], 1..2),
+                };
+                let tensor = a.element == b.element
+                    && matches!(a.element, Element::Bf16 | Element::F16 | Element::F32)
+                    && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
+                let matrix = tensor.then(|| Matrix { rows, result_dims: to.dims.clone() });
+                ((m as f64) * (n as f64) * (k as f64), matrix)
             }
             _ => (0.0, None),
         };
@@ -990,10 +1010,19 @@ impl Costs<'_> {
             bytes / part(&mut dims.iter().flatten().copied())
         }).sum();
         let products = site.products / part(&mut (0..parts.len()));
-        let tensor = site.matrix.as_ref().is_some_and(|rows| {
+        let tensor = site.matrix.as_ref().is_some_and(|matrix| {
             let result = &site.rule.results[0];
-            let span = |dims: &[Vec<usize>]| dims.iter().flatten().map(|&i| sizes[i] / parts[i]).product();
-            crate::kernel::matrix_product(span(&result[rows.clone()]), span(&result[rows.end..]))
+            let span = |dims: std::ops::Range<usize>| -> u64 {
+                dims.map(|d| {
+                    if result[d].is_empty() {
+                        matrix.result_dims[d]
+                    } else {
+                        result[d].iter().map(|&i| sizes[i] / parts[i]).product()
+                    }
+                })
+                .product()
+            };
+            crate::kernel::matrix_product(span(matrix.rows.clone()), span(matrix.rows.end..result.len()))
         });
         let rate = if tensor { self.speeds.products } else { self.speeds.cores };
         (bytes / self.speeds.memory).max(products / rate)
