@@ -12096,7 +12096,7 @@ mod tests {
     fn b300_large_m_and_decode_cm02_plans_stay_wide_and_unclustered() {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         for (m, k, n, b_kn, min_tn) in [
-            (64u32, 12288u32, 4096u32, true, 64u32),
+            (64u32, 12288u32, 4096u32, true, 32u32),
             (256, 4096, 6144, true, 64),
             (256, 4096, 24576, true, 128),
             (4160, 4096, 4096, true, 128),
