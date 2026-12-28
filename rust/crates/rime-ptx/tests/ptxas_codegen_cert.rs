@@ -4923,6 +4923,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 inputs: vec![Buffer { ty, count }; 2],
                 outputs: outputs.into_iter().map(|ty| Buffer { ty, count }).collect(),
                 in_place: Vec::new(),
+                scalars: Vec::new(),
             },
         ));
         // The least of each of 5 rows.
@@ -4946,6 +4947,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 inputs: vec![Buffer { ty, count: rows * columns as u64 }],
                 outputs: vec![Buffer { ty, count: rows }],
                 in_place: Vec::new(),
+                scalars: Vec::new(),
             },
         ));
     }
@@ -4975,6 +4977,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 inputs: vec![whole, Buffer { ty: Ty::S32, count }, Buffer { ty, count: count * width }],
                 outputs: vec![whole],
                 in_place: vec![(0, 0)],
+                scalars: Vec::new(),
             },
         ));
     }
@@ -4997,6 +5000,33 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             inputs: vec![Buffer { ty: Ty::F32, count: many }, Buffer { ty: Ty::S64, count: 1 }],
             outputs: vec![Buffer { ty: Ty::F32, count: some }],
             in_place: Vec::new(),
+            scalars: Vec::new(),
+        },
+    ));
+    // Parameterized loop with runtime scalar U32/U64 layer index + bounded affine offset.
+    kernels.push((
+        "loops_scalar_params".into(),
+        Loops {
+            parts: vec![Part {
+                dims: vec![128],
+                nodes: vec![
+                    Node::Param(0),
+                    Node::Start { of: 0, most: 35 },
+                    Node::Load { input: 0, at: Index::start(1, 35).times(128).plus(&Index::dim(0)) },
+                    Node::Param(1),
+                    Node::Convert(Ty::Bf16, 3),
+                    Node::Binary(Binary::Add, 2, 4),
+                ],
+                fold: None,
+                stores: vec![
+                    Store::new(0, Index::dim(0), 5),
+                    Store::new(1, Index::dim(0), 0),
+                ],
+            }],
+            inputs: vec![Buffer { ty: Ty::Bf16, count: 36 * 128 }],
+            outputs: vec![Buffer { ty: Ty::Bf16, count: 128 }, Buffer { ty: Ty::S32, count: 128 }],
+            in_place: Vec::new(),
+            scalars: vec![Ty::S32, Ty::F64],
         },
     ));
     // A transpose of [4, 2^30] words, whose stores go four words at once, each read a stride of gigabytes past the last.
@@ -5013,6 +5043,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             inputs: vec![Buffer { ty: Ty::F32, count: rows * columns }],
             outputs: vec![Buffer { ty: Ty::F32, count: rows * columns }],
             in_place: Vec::new(),
+            scalars: Vec::new(),
         },
     ));
     for sm in [
@@ -5051,6 +5082,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                     outputs: vec![one(Ty::Pred)],
                     parts: vec![part],
                     in_place: Vec::new(),
+                    scalars: Vec::new(),
                 };
                 let sort = Sort { of: of.clone(), lines, length: left, pass, before };
                 let kernel = loops::emit_sort(&sort, &facts).unwrap_or_else(|why| panic!("{label} ({sm}), {pass:?}: {why}"));

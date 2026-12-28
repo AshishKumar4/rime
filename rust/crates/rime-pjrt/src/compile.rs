@@ -631,8 +631,6 @@ struct Placer<'p> {
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
-    /// Kernels by what they compute.
-    kernels: HashMap<Plain, Arc<Kernel>>,
     /// Tensors that loops have for the time of a turn.
     inside: BTreeSet<usize>,
     /// Values in the host's memory (`spaces`), and the tensors that the caller gives.
@@ -940,11 +938,11 @@ impl Placer<'_> {
                 }
             }
         }
-        self.compile_plains(&frame.work)?;
+        let bound = self.compile_plains(&frame.work)?;
         let mut steps = Vec::with_capacity(frame.work.len());
         let mut assembly = stacks::Assembly::default();
-        for work in frame.work {
-            self.work(work, &mut steps, &mut assembly)?;
+        for (work, parameterized) in frame.work.into_iter().zip(bound) {
+            self.work(work, parameterized, &mut steps, &mut assembly)?;
         }
         assembly.elide(&mut steps);
         // Those that are what the frame started from may be gone once others are in place.
@@ -1009,7 +1007,13 @@ impl Placer<'_> {
         Ok(Action::Land { sources: count as u32, shapes: shapes[..5].to_vec() })
     }
 
-    fn work(&mut self, work: Work, steps: &mut Vec<Step>, assembly: &mut stacks::Assembly) -> Result<(), Error> {
+    fn work(
+        &mut self,
+        work: Work,
+        parameterized: Option<(Plain, Vec<u64>)>,
+        steps: &mut Vec<Step>,
+        assembly: &mut stacks::Assembly,
+    ) -> Result<(), Error> {
         let updates = work.updates();
         let Work { reads, writes, doing } = work;
         if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
@@ -1038,8 +1042,14 @@ impl Placer<'_> {
                 to.extend(scratch.iter().map(|shape| self.workspace(shape)));
                 Action::Launch(kernel)
             }
-            Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
-            Doing::Phases(phases) => Action::Launch(self.kernel(Plain::Phases(*phases))?),
+            Doing::Loops(loops) => match parameterized {
+                Some((plain, scalars)) => Action::Launch(self.kernel(plain)?.with_scalars(scalars)?),
+                None => Action::Launch(self.kernel(Plain::Loops(*loops))?),
+            },
+            Doing::Phases(phases) => match parameterized {
+                Some((plain, scalars)) => Action::Launch(self.kernel(plain)?.with_scalars(scalars)?),
+                None => Action::Launch(self.kernel(Plain::Phases(*phases))?),
+            },
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
@@ -1150,69 +1160,103 @@ impl Placer<'_> {
         Step { action: Action::Loop { until, own, steps: turn, stacks: Vec::new() }, reads, writes, definitions: Vec::new() }
     }
 
-    /// Compiles all distinct uncached `Plain` kernels in `work` across CPU cores once in-place
-    /// updates have settled, inserting them into `self.kernels` in deterministic order.
-    fn compile_plains(&mut self, work: &[Work]) -> Result<(), Error> {
+    /// Deduplicates structurally identical `Loops` and `Phases` in `work` by hoisting varying
+    /// scalar constants and affine offsets into runtime scalar parameters, then compiles all
+    /// distinct uncached `Plain` kernels across CPU cores in deterministic order.
+    fn compile_plains(&mut self, work: &[Work]) -> Result<Vec<Option<(Plain, Vec<u64>)>>, Error> {
+        let mut bound: Vec<Option<(Plain, Vec<u64>)>> = vec![None; work.len()];
         let Some(device) = self.device else {
-            return Ok(());
+            return Ok(bound);
         };
+        let Some(device_target) = self.target.device else {
+            return Ok(bound);
+        };
+        let sku = self.target.sku();
+        let mut loop_indices = Vec::new();
+        let mut loop_refs = Vec::new();
+        let mut phase_indices = Vec::new();
+        let mut phase_refs = Vec::new();
+        for (idx, item) in work.iter().enumerate() {
+            match &item.doing {
+                Doing::Loops(loops) => {
+                    loop_indices.push(idx);
+                    loop_refs.push(loops.as_ref());
+                }
+                Doing::Phases(phases) => {
+                    phase_indices.push(idx);
+                    phase_refs.push(phases.as_ref());
+                }
+                _ => {}
+            }
+        }
+        for (work_idx, entry) in loop_indices.into_iter().zip(rime_xla::loops::parameterize_loops(&loop_refs)) {
+            if let Some((template, scalars)) = entry {
+                bound[work_idx] = Some((Plain::Loops(template), scalars));
+            }
+        }
+        for (work_idx, entry) in phase_indices.into_iter().zip(rime_xla::loops::parameterize_phases(&phase_refs)) {
+            if let Some((template, scalars)) = entry {
+                bound[work_idx] = Some((Plain::Phases(template), scalars));
+            }
+        }
+
         let mut seen = HashSet::new();
-        let mut missing = Vec::new();
-        for item in work {
-            let plain = match &item.doing {
-                Doing::Loops(loops) => Plain::Loops((**loops).clone()),
-                Doing::Phases(phases) => Plain::Phases((**phases).clone()),
-                Doing::Sort(sort) => Plain::Sort((**sort).clone()),
-                _ => continue,
+        let mut unique = Vec::new();
+        for (idx, item) in work.iter().enumerate() {
+            let plain = if let Some((plain, _)) = &bound[idx] {
+                plain.clone()
+            } else {
+                match &item.doing {
+                    Doing::Loops(loops) => Plain::Loops((**loops).clone()),
+                    Doing::Phases(phases) => Plain::Phases((**phases).clone()),
+                    Doing::Sort(sort) => Plain::Sort((**sort).clone()),
+                    _ => continue,
+                }
             };
-            if !self.kernels.contains_key(&plain) && seen.insert(plain.clone()) {
-                missing.push(plain);
+            if seen.insert(plain.clone()) {
+                unique.push(plain);
             }
         }
         let workers = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
-            .min(missing.len());
+            .min(unique.len());
         if workers <= 1 {
-            return Ok(());
+            return Ok(bound);
         }
-        type KernelSlot = Mutex<Option<Result<Arc<Kernel>, Error>>>;
-        let slots: Vec<KernelSlot> = (0..missing.len()).map(|_| Mutex::new(None)).collect();
         let cursor = AtomicUsize::new(0);
+        let cache = &self.target.kernels;
+        let errors: Vec<Mutex<Option<Error>>> = (0..unique.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                let (missing, slots, cursor) = (&missing, &slots, &cursor);
+                let (unique, cursor, sku, errors) = (&unique, &cursor, &sku, &errors);
                 scope.spawn(move || {
                     loop {
                         let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(plain) = missing.get(idx) else {
+                        let Some(plain) = unique.get(idx) else {
                             break;
                         };
-                        let compiled = Kernel::for_plain(plain, device).map(Arc::new);
-                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(compiled);
+                        if let Err(err) = cache.plain(plain.clone(), device_target, sku.clone(), device) {
+                            *errors[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
                     }
                 });
             }
         });
-        for (plain, slot) in missing.into_iter().zip(slots) {
-            let kernel = slot
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner())
-                .ok_or_else(|| Error::internal("missing parallel loop compilation result"))??;
-            self.kernels.insert(plain, kernel);
+        for slot in errors {
+            if let Some(err) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
+            }
         }
-        Ok(())
+        Ok(bound)
     }
 
-    /// The kernel for `plain`, made once.
+    /// The kernel for `plain`, cached across compiles on `self.target.kernels`.
     fn kernel(&mut self, plain: Plain) -> Result<Arc<Kernel>, Error> {
-        if let Some(kernel) = self.kernels.get(&plain) {
-            return Ok(Arc::clone(kernel));
-        }
-        let device = self.device.ok_or_else(|| Error::internal("loops are for a device that runs kernels"))?;
-        let kernel = Arc::new(Kernel::for_plain(&plain, device)?);
-        self.kernels.insert(plain, Arc::clone(&kernel));
-        Ok(kernel)
+        let (Some(device), Some(device_target)) = (self.device, self.target.device) else {
+            return Err(Error::internal("loops are for a device that runs kernels"));
+        };
+        self.target.kernels.plain(plain, device_target, self.target.sku(), device)
     }
 
     /// What `step` does with each tensor, for the graph.
@@ -1441,7 +1485,6 @@ fn place(
         tensors: Vec::new(),
         memory: Vec::new(),
         of: HashMap::new(),
-        kernels: HashMap::new(),
         inside: BTreeSet::new(),
         hosted,
         stacks,

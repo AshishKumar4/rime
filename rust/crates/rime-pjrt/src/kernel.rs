@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use rime_facts::TargetSm;
 use rime_fusion::deterministic_splits;
-use rime_ptx::codegen::abi::FormalKernelAbi;
+use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, RecurrenceStage};
-use rime_ptx::codegen::tma::BufferContract;
+use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding};
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
@@ -32,7 +32,7 @@ use crate::number::Element;
 use crate::program::{Composite, Dot, Grouped, Node, Op, Program, Setting, Shape, Value};
 
 /// Kernels that compute one operation, or many in one loop, launched one after the other, with all a launch of them needs.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Kernel {
     /// The composite they compute, or `loops` or `sort`.
     pub name: String,
@@ -72,12 +72,12 @@ pub struct Code {
 /// One launch of a kernel's code, on tensors of the operation that launches it.
 #[derive(Clone, Debug)]
 pub struct Launch {
-    pub code: Code,
+    pub code: Arc<Code>,
     /// The tensors it was compiled for, as the ABI sees them.
     pub args: Vec<BufferContract>,
     pub rets: Vec<BufferContract>,
-    /// The bits of the F32 parameters that the ABI leaves to the caller, in its order.
-    pub scalars: Vec<u32>,
+    /// Raw bits of the free scalar parameters that the ABI leaves to the caller, in parameter order.
+    pub scalars: Vec<u64>,
     /// The operation's operand that each of its arguments is, and its result that each of its results is.
     pub operands: Vec<u32>,
     pub results: Vec<u32>,
@@ -87,11 +87,69 @@ pub struct Launch {
     pub zeroed_scratch: Vec<ScratchZeroRegion>,
 }
 
+impl Kernel {
+    /// Returns a clone of this plain single-launch kernel sharing the underlying `Arc<Code>`
+    /// with per-call runtime scalar arguments bound.
+    pub(crate) fn with_scalars(&self, scalars: Vec<u64>) -> Result<Arc<Self>, Error> {
+        if self.launches.len() != 1 || !self.launches[0].scalars.is_empty() {
+            return Err(Error::internal("with_scalars requires an unbound single-launch kernel"));
+        }
+        let mut cloned = self.clone();
+        cloned.launches[0].scalars = scalars;
+        Ok(Arc::new(cloned))
+    }
+}
+
 impl Launch {
     /// Slots in the enclosing operation, which can have more outputs
     /// than this individual launch.
     pub(crate) fn cleared_results(&self) -> impl Iterator<Item = usize> + '_ {
         self.code.abi.zeroed_ret_indices.iter().map(|&i| self.results[i as usize] as usize)
+    }
+
+    /// Maps `self.scalars` to typed [`KernelParamBinding`] values according to the free scalar
+    /// roles declared by `self.code.abi`.
+    pub fn free_scalar_bindings(&self) -> Result<Vec<KernelParamBinding>, Error> {
+        let mut roles = self
+            .code
+            .abi
+            .param_roles
+            .iter()
+            .zip(&self.code.abi.scalar_rules)
+            .filter_map(|(&role, &rule)| {
+                matches!(
+                    (role, rule),
+                    (
+                        FormalParamRole::ScalarU32
+                            | FormalParamRole::ScalarU64
+                            | FormalParamRole::ScalarF32
+                            | FormalParamRole::ScalarF64,
+                        ScalarParamRule::Any,
+                    )
+                )
+                .then_some(role)
+            });
+        let mut out = Vec::with_capacity(self.scalars.len());
+        for &bits in &self.scalars {
+            let role = roles.next().ok_or_else(|| {
+                Error::internal(format!("{}: more scalar arguments than ABI free scalar parameters", self.code.symbol))
+            })?;
+            let binding = match role {
+                FormalParamRole::ScalarU32 => KernelParamBinding::ScalarU32(bits as u32),
+                FormalParamRole::ScalarU64 => KernelParamBinding::ScalarU64(bits),
+                FormalParamRole::ScalarF32 => KernelParamBinding::ScalarF32Bits(bits as u32),
+                FormalParamRole::ScalarF64 => KernelParamBinding::ScalarF64Bits(bits),
+                _ => unreachable!(),
+            };
+            out.push(binding);
+        }
+        if roles.next().is_some() {
+            return Err(Error::internal(format!(
+                "{}: fewer scalar arguments than ABI free scalar parameters",
+                self.code.symbol
+            )));
+        }
+        Ok(out)
     }
 }
 
@@ -111,14 +169,15 @@ impl TryFrom<EmittedKernel> for Launch {
                 ..
             }));
         }
-        let code = Code {
+        let code = Arc::new(Code {
             target: kernel.module.target_sm,
             symbol: kernel.symbol,
             ptx: kernel.ptx_text,
             abi: kernel.formal_abi,
             turns: kernel.turns,
             repeatable,
-        };
+        });
+        let scalars = scalars.into_iter().map(u64::from).collect();
         Ok(Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch })
     }
 }
@@ -131,12 +190,31 @@ pub enum Plain {
     Sort(Sort),
 }
 
-/// What a backend found for each composite of Rime's that its compiles asked a kernel for ([`Kernel::for_node`]), by
-/// the request planned for it as XLA's wire writes it (`RegionPlanRequest::encode`): each found once, however many
-/// programs, ways of compiling one, or layers of one ask for it, and while threads compile them at once, and kept as
-/// long as the backend whose target holds it (`Target::kernels`).
+/// What a backend compiled and cached across programs on one `Target`: both composite kernels
+/// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
+/// kernels ([`Kernels::plain`], keyed by `(DeviceTarget, sku, Plain)`), compiled once per key
+/// across concurrent threads for the lifetime of the backend. Keeping `Plain` IR keys directly
+/// avoids digest collisions and stays small in practice because parameterization collapses
+/// per-layer variants to a few dozen distinct entries per model/bucket.
 #[derive(Clone, Debug, Default)]
-pub struct Kernels(Arc<Cache<Vec<u8>, Found, Error>>);
+pub struct Kernels {
+    nodes: Arc<Cache<Vec<u8>, Found, Error>>,
+    plains: Arc<Cache<(DeviceTarget, Option<String>, Plain), Arc<Kernel>, Error>>,
+}
+
+impl Kernels {
+    /// Returns the compiled kernel for `plain` on `(device, sku)`, compiling once per distinct key.
+    pub(crate) fn plain(
+        &self,
+        plain: Plain,
+        device: DeviceTarget,
+        sku: Option<String>,
+        target: &LoopTarget,
+    ) -> Result<Arc<Kernel>, Error> {
+        let key = (device, sku, plain.clone());
+        self.plains.get_or_build(key, move || Kernel::for_plain(&plain, target).map(Arc::new))
+    }
+}
 
 // Where the device puts a buffer, it is aligned for any scratch buffer.
 const _: () = assert!(rime_xla::wire::MAX_SCRATCH_ALIGN_BYTES as u64 <= rime_graph::ALIGN);
@@ -421,7 +499,7 @@ impl Kernel {
             has_inplace_accumulator: false,
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        kernels.0.get_or_build(key, move || Self::planned(request))
+        kernels.nodes.get_or_build(key, move || Self::planned(request))
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.

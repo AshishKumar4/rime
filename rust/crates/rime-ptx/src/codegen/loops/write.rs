@@ -210,6 +210,8 @@ pub(super) struct Body<'a> {
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
     pub(super) outputs: Vec<String>,
+    /// Loaded registers for each runtime scalar parameter (`s0`, `s1`, ...).
+    scalars: Vec<String>,
     /// Whether indices take 64 bits.
     pub(super) wide: bool,
     part: &'a Part,
@@ -318,7 +320,13 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
     let shares = distribution(loops, device);
     let (starts, steps) = laid_out(&shares)?;
     let largest = loops.parts.iter().map(largest).max().unwrap_or(0).max(i128::from(steps));
-    let (mut body, params) = Body::new(loops, (loops.inputs.len(), loops.outputs.len()), largest > i128::from(i32::MAX), target);
+    let (mut body, params) = Body::new(
+        loops,
+        (loops.inputs.len(), loops.outputs.len()),
+        &loops.scalars,
+        largest > i128::from(i32::MAX),
+        target,
+    );
     let threads = super::threads(steps);
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -393,13 +401,21 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
     }
     let largest = all().map(|(_, part)| largest(part)).max().unwrap_or(0).max(i128::from(steps));
     let [given, stored] = phases.buffers();
+    let all_scalars = phases.scalars();
     let first = &phases.phases[0];
-    let (mut body, params) = Body::new(first, (given.len(), stored.len()), largest > i128::from(i32::MAX), target);
-    let (kernel_inputs, kernel_outputs) = (body.inputs.clone(), body.outputs.clone());
+    let (mut body, params) = Body::new(
+        first,
+        (given.len(), stored.len()),
+        &all_scalars,
+        largest > i128::from(i32::MAX),
+        target,
+    );
+    let (kernel_inputs, kernel_outputs, kernel_scalars) = (body.inputs.clone(), body.outputs.clone(), body.scalars.clone());
     let thread = body.out.reg(Bank::B32);
     body.out.put(format!("mov.u32 {thread}, %tid.x;"));
     let step = if body.wide { body.out.op(Bank::B64, "cvt.u64.u32", &[&thread]) } else { thread };
     let mut given_at = 0usize;
+    let mut scalar_at = 0usize;
     let slots = phases.slots();
     for (nth, ((loops, bound), (shares, starts))) in phases.phases.iter().zip(&phases.bound).zip(shares.iter().zip(&starts)).enumerate() {
         body.loops = loops;
@@ -414,6 +430,8 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
             })
             .collect();
         body.outputs = slots[nth].iter().map(|slot| kernel_outputs[*slot].clone()).collect();
+        body.scalars = kernel_scalars[scalar_at..scalar_at + loops.scalars.len()].to_vec();
+        scalar_at += loops.scalars.len();
         for ((part, shares), first) in loops.parts.iter().zip(shares).zip(starts) {
             // A thread takes the steps of at most one part of a phase, and goes on to the barrier after it.
             let next = body.out.label();
@@ -465,11 +483,18 @@ fn largest(part: &Part) -> i128 {
 impl<'a> Body<'a> {
     /// A body that has loaded the addresses of so many inputs and outputs, and their parameters' names. It computes
     /// numbers as `loops` do.
-    pub(super) fn new(loops: &'a Loops, (inputs, outputs): (usize, usize), wide: bool, target: TargetSm) -> (Self, Vec<String>) {
+    pub(super) fn new(
+        loops: &'a Loops,
+        (inputs, outputs): (usize, usize),
+        scalar_tys: &[Ty],
+        wide: bool,
+        target: TargetSm,
+    ) -> (Self, Vec<String>) {
         let mut out = Writer::new(target);
         let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
         let (inputs, outputs) = (named("in", inputs), named("out", outputs));
-        let params = [&inputs[..], &outputs[..]].concat();
+        let scalar_names = named("s", scalar_tys.len());
+        let params = [&inputs[..], &outputs[..], &scalar_names[..]].concat();
         let mut pointer = |name: &String| {
             let at = out.reg(Bank::B64);
             out.put(format!("ld.param.u64 {at}, [{name}];"));
@@ -477,11 +502,27 @@ impl<'a> Body<'a> {
         };
         let inputs: Vec<String> = inputs.iter().map(&mut pointer).collect();
         let outputs: Vec<String> = outputs.iter().map(&mut pointer).collect();
+        let scalars: Vec<String> = scalar_names
+            .iter()
+            .zip(scalar_tys)
+            .map(|(name, ty)| {
+                if ty.bytes() == 8 {
+                    let reg = out.reg(Bank::B64);
+                    out.put(format!("ld.param.u64 {reg}, [{name}];"));
+                    reg
+                } else {
+                    let reg = out.reg(Bank::B32);
+                    out.put(format!("ld.param.u32 {reg}, [{name}];"));
+                    reg
+                }
+            })
+            .collect();
         let body = Self {
             out,
             loops,
             inputs,
             outputs,
+            scalars,
             wide,
             part: &loops.parts[0],
             types: Vec::new(),
@@ -505,7 +546,7 @@ impl<'a> Body<'a> {
     pub(super) fn number(&mut self, given: &[String]) -> Result<String, LoopsError> {
         let (loops, part) = (self.loops, &self.loops.parts[0]);
         self.part = part;
-        self.types = part.types(&loops.inputs)?;
+        self.types = part.types(&loops.inputs, &loops.scalars)?;
         self.needs = needs(part, None);
         self.known = vec![HashMap::new()];
         for (nth, node) in part.nodes.iter().enumerate() {
@@ -592,7 +633,7 @@ impl<'a> Body<'a> {
     ) -> Result<(), LoopsError> {
         let kept = part.dims.len();
         self.part = part;
-        self.types = part.types(&self.loops.inputs)?;
+        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
         self.needs = needs(part, shares.axis);
@@ -1519,6 +1560,10 @@ impl<'a> Body<'a> {
                 let word = self.out.op(Bank::B32, "mov.b32", &[&(bits & 0xffff).to_string()]);
                 self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
             }
+            Node::Param(idx) => {
+                let word = self.scalars[*idx].clone();
+                self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
+            }
             Node::Select(pred, a, b) => {
                 let (pred, a, b) = (self.node(*pred, step), self.raw(*a, step), self.raw(*b, step));
                 self.out.op(Bank::B16, "selp.u16", &[&a, &b, &pred])
@@ -1549,6 +1594,22 @@ impl<'a> Body<'a> {
         let ty = self.types[node];
         let register = match &part.nodes[node] {
             Node::Const(ty, bits) => self.out.constant(*ty, *bits),
+            Node::Param(_) if is_half(ty) => {
+                let bits = self.raw(node, step);
+                self.out.widen(ty, &bits)
+            }
+            Node::Param(idx) => {
+                let word = self.scalars[*idx].clone();
+                match ty {
+                    Ty::Pred => {
+                        let low = self.out.op(Bank::B32, "and.b32", &[&word, "1"]);
+                        self.out.op(Bank::Pred, "setp.ne.u32", &[&low, "0"])
+                    }
+                    Ty::S8 | Ty::S16 | Ty::U8 | Ty::U16 | Ty::E2m1 => self.element(ty, &word, 0),
+                    Ty::S32 | Ty::U32 | Ty::F32 | Ty::S64 | Ty::U64 | Ty::F64 => word,
+                    Ty::F16 | Ty::Bf16 => unreachable!("half-float params handled above"),
+                }
+            }
             Node::Count(at) => {
                 let at = self.index(at, step);
                 if self.wide { at } else { self.out.op(Bank::B64, "cvt.u64.u32", &[&at]) }
@@ -1692,7 +1753,7 @@ pub(super) fn operands(node: &Node) -> Vec<usize> {
     }
     let mut found = Vec::new();
     match node {
-        Node::Const(..) | Node::Held(_) | Node::Beside(_) => {}
+        Node::Const(..) | Node::Param(_) | Node::Held(_) | Node::Beside(_) => {}
         Node::Count(at) | Node::Load { at, .. } => starts(at, &mut found),
         Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => found.push(*a),
         Node::Binary(_, a, b) | Node::Compare(_, a, b) => found.extend([*a, *b]),

@@ -718,7 +718,7 @@ impl Fuser<'_> {
             fold: None,
             stores: vec![Store::new(0, Index::dim(0), 0)],
         };
-        let loops = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new() };
+        let loops = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new(), scalars: Vec::new() };
         Work { reads: vec![value], writes: vec![copy], doing: Doing::Loops(Box::new(loops)) }
     }
 
@@ -960,7 +960,7 @@ impl Fuser<'_> {
         let mut writer = Writer { program: self.program, constants: &self.constants, inputs: body.args.clone() };
         let parts = vec![writer.part(part)];
         let (inputs, outputs) = (self.buffers(&body.args), self.buffers(&body.results));
-        let before = Loops { inputs, outputs, parts, in_place: Vec::new() };
+        let before = Loops { inputs, outputs, parts, in_place: Vec::new(), scalars: Vec::new() };
         let shape = self.shape(node.operands[0]);
         let length = shape.dims.last().copied().unwrap_or(1);
         let of = self.buffers(&node.operands).into_iter().map(|buffer| buffer.ty).collect();
@@ -976,7 +976,7 @@ impl Fuser<'_> {
         let parts = group.parts.into_iter().map(|part| writer.part(part)).collect();
         let mut reads = writer.inputs;
         let in_place = if group.updates.is_some() { vec![(0, 0)] } else { Vec::new() };
-        let mut loops = Loops { inputs: self.buffers(&reads), outputs: self.buffers(&group.results), parts, in_place };
+        let mut loops = Loops { inputs: self.buffers(&reads), outputs: self.buffers(&group.results), parts, in_place, scalars: Vec::new() };
         if let Some(into) = group.updates.filter(|_| !loops.can_update(0, 0)) {
             // The update is made of elements it may be stored over, and so of the value as it is before.
             let nodes = loops.parts.iter_mut().flat_map(|part| &mut part.nodes);
