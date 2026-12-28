@@ -7204,13 +7204,17 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     simp only [bind_ok, ↓reduceIte]
     by_cases hcl_gt : cluster_ctas > 1#u32
     · simp only [hcl_gt, ↓reduceIte]
+      change (if loaded.b_tma = true then _ else
+        ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)) ⦃ _ ⦄
       cases hbt : loaded.b_tma
-      · simp only [hbt, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [hbt, ↓reduceIte]
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
         rw [hbt] at hcont
         exact hcont (fun _ _ => rfl)
     · simp only [hcl_gt, ↓reduceIte]
-      exact hcont (fun _ h2 => by have : cluster_ctas.val ≤ 1 := by scalar_tac; omega)
+      exact hcont (fun _ h2 => by
+        have hle : cluster_ctas.val ≤ 1 := by scalar_tac
+        omega)
   · rw [hf_m] at hcont
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
     exact hcont (fun h => by cases h)
@@ -7402,6 +7406,7 @@ private theorem weight_only_tcgen05_trailer_layout_spec
                         cases o5 with
                         | none => simp only [WP.spec_ok]
                         | some trailer_bytes =>
+                          simp only [WP.spec_ok]
                           obtain ⟨_, _, htb_ge, _, _⟩ := ho5
                           have h4 : (4#u32 : U32).val = 4 := rfl
                           have hep_lo : 4096 ≤ tile_m.val * tile_n.val * (4#u32 : U32).val := by
