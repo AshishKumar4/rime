@@ -183,9 +183,22 @@ def copiesAhead (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Nat) : Boo
     | .HopperWgmmaTma => false
     | _ => true) && vb == dv
 
+/-- A WY/key launch over its head's whole value width (`single`): it stores `dW` from its registers. -/
+def wySingle (wy : Bool) (vb dv : Nat) : Bool := wy && vb == dv
+
+/-- A single WY/key launch over its keys whole (unstriped) lays its state over its retired scores. -/
+def wyOverlay (wy : Bool) (vb dv : Nat) (striped : Bool) : Bool := wySingle wy vb dv && !striped
+
+/-- Whether the family's WY/key launch keeps tensor memory's barriers in its header (tcgen05's). -/
+def usesTmem (facts : codegen.legalize.NvidiaTargetFacts) : Bool :=
+  match facts.family with
+  | .BlackwellTcgen05Tmem => true
+  | _ => false
+
 def reuseInputs (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (decay : codegen.recurrence.DecayKind)
-    (delta : Bool) (c dk vb dv : Nat) : Bool :=
-  decide (facts.max_smem_bytes.val < chunkBwdSmemBytes wy decay delta false 0 c dk vb) ||
+    (delta : Bool) (c dk vb dv : Nat) (striped : Bool) : Bool :=
+  decide (facts.max_smem_bytes.val < chunkBwdSmemBytes wy decay delta false 0 c dk vb
+    (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts)) ||
     (wy && !copiesAhead facts vb dv)
 
 /-- Two registers per fp32 carry component for the current and arriving values of
@@ -206,14 +219,15 @@ def residentRegisters (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool)
   carryRegisterBytes facts decay (if wy then 0 else alignUp1024 (alignUp dk 64 * vb * 4))
 
 def residentBytes (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (decay : codegen.recurrence.DecayKind)
-    (delta : Bool) (c dk vb dv : Nat) : Nat :=
-  let reuse := reuseInputs facts wy decay delta c dk vb dv
+    (delta : Bool) (c dk vb dv : Nat) (striped : Bool) : Nat :=
+  let reuse := reuseInputs facts wy decay delta c dk vb dv striped
   chunkBwdSmemBytes wy decay delta reuse (residentRegisters facts wy decay dk vb) c dk vb
+    (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts)
 
 /-- Both stages use the same operand layout, excluding the CTA's persistent state. -/
 def residentStageBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : codegen.recurrence.DecayKind)
     (delta : Bool) (c dk vb : Nat) : Nat :=
-  chunkBwdStageBytes decay delta (reuseInputs facts false decay delta c dk vb vb) c dk vb
+  chunkBwdStageBytes decay delta (reuseInputs facts false decay delta c dk vb vb false) c dk vb
 
 /-- Blackwell TMEM columns that hold values at once, before power-of-2 rounding: a slice of at most 64 and,
 for `ChunkBwdDqDh` (`is_wy_key = false`) but with `PerKeyDim`, the Gram matrix beside it. The slices of
