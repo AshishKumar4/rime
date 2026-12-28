@@ -2307,7 +2307,6 @@ fn blackwell_fwd_choice_for_plan(
     max_smem_bytes: u32,
 ) -> Option<crate::codegen::attention::BlackwellFwdChoice> {
     let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
-    let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
     let gathers = is_decode
         && (req.staged_key_bytes > 0
             || (req.page_size > 0
@@ -2322,7 +2321,6 @@ fn blackwell_fwd_choice_for_plan(
         stages: plan.stages,
         cta_div: if plan.uses_cta_group_2 { 2 } else { 1 },
         threads_per_block: if persistent { 256 } else { plan.threads_per_block },
-        packed_heads: packed,
         multi_tile: forward_most_tiles(req, plan) > 1,
         shares,
         gathers,
@@ -2472,18 +2470,19 @@ fn attention_work_with_grid(
     let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
     // The plan's heads are as wide as their tiles.
     let (head_cols, value_cols) = (plan.head_dim, plan.value_dim);
-    let (parts, part) = (value_parts(false, value_cols), value_part(false, value_cols));
+    let (parts, raw_part) = (value_parts(false, value_cols), value_part(false, value_cols));
     let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
     let pv_k = prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).ok()?;
-    let (part_bytes, value_bytes) = (req.dtype.checked_tile_bytes(part)?, req.dtype.checked_tile_bytes(value_cols)?);
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let n_pv_u32 = crate::codegen::attention::plan::pair_value_cols(req.dtype, raw_part, plan.uses_cta_group_2)?;
+    let (part_bytes, value_bytes) = (req.dtype.checked_tile_bytes(raw_part)?, req.dtype.checked_tile_bytes(value_cols)?);
     let shares =
         values_share_keys(false, req.values_in_key, req.staged_key_bytes, cta_div, plan.block_kv, pv_k, part_bytes, value_bytes);
     // The CTAs of each tile of queries: each scores its queries and stages its keys, and one that takes every part of the
     // values (`forward_part_ctas`) hands its probabilities to the other parts' warpgroups through shared memory.
     let part_ctas = forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, value_cols);
     let handed = f64::from(u32::from(part_ctas < parts)) * (f64::from(parts) - 1.0);
-    let (head_cols, part, pv_k, parts) = (f64::from(head_cols), f64::from(part), f64::from(pv_k), f64::from(parts));
+    let (head_cols, part, pv_k, parts) = (f64::from(head_cols), f64::from(n_pv_u32), f64::from(pv_k), f64::from(parts));
     let part_ctas = f64::from(part_ctas);
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let rows = f64::from(req.seq_q) * q_heads;
@@ -2588,15 +2587,17 @@ fn attention_work_with_grid(
     );
     let hopper_overlapped = plan.family == NvidiaIsaFamily::HopperWgmmaTma
         && (plan.stages >= 3 || (values_ring && plan.stages >= 2));
-    let q_cta_bytes = block_q * head_cols * element;
-    let o_cta_bytes = block_q * f64::from(req.value_dim) * out_elem;
+    let cta_div_f = f64::from(cta_div);
+    let cta_stage_bytes = stage_bytes / cta_div_f;
+    let q_cta_bytes = (block_q / cta_div_f) * head_cols * element;
+    let o_cta_bytes = (block_q / cta_div_f) * f64::from(req.value_dim) * out_elem;
     let blackwell_lookahead = if blackwell_split_d256 {
         2
     } else if blackwell {
         blackwell_prefill_lookahead(
             blackwell_prefill_consumers(plan.block_q / cta_div),
             plan.block_kv,
-            value_part(false, plan.value_dim),
+            n_pv_u32,
             plan.stages,
             512,
         )
@@ -2620,7 +2621,7 @@ fn attention_work_with_grid(
             ..Chain::default()
         };
         let ring = max_tiles_u64.saturating_mul(items_u64).min(u64::from(eff_stages));
-        let copy_bytes = cta_tiles * stage_bytes + (items - 1.0).max(0.0) * q_cta_bytes;
+        let copy_bytes = cta_tiles * cta_stage_bytes + (items - 1.0).max(0.0) * q_cta_bytes;
         let copies = cta_tiles * pages_per_tile;
         work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
             Some(stages) if stages.get() > 1 => Chain { copies, copy_bytes, stages, ..waited },
@@ -2668,11 +2669,11 @@ fn attention_work_with_grid(
         let copies = longest * pages_per_tile;
         work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
             Some(stages) if stages.get() > 1 => {
-                Chain { copies, copy_bytes: longest * stage_bytes, stages, ..waited }
+                Chain { copies, copy_bytes: longest * cta_stage_bytes, stages, ..waited }
             }
             _ => Chain {
                 whole_copies: waited.whole_copies + copies,
-                whole_copy_bytes: waited.whole_copy_bytes + longest * stage_bytes,
+                whole_copy_bytes: waited.whole_copy_bytes + longest * cta_stage_bytes,
                 ..waited
             },
         }];
@@ -3154,13 +3155,32 @@ fn attention_launch_entries_with_grid(
                 ));
             let feature_programs = base_mult * i64::from(req.batch);
             let programs = if p_ctas > 0 { base_mult * i64::from(p_ctas) } else { feature_programs };
-            let threads = if p_ctas > 0 { 256 } else { eff_plan.threads_per_block };
             let consumers = match eff_plan.family {
                 NvidiaIsaFamily::BlackwellTcgen05Tmem => {
                     blackwell_prefill_consumers(eff_plan.block_q / if eff_plan.uses_cta_group_2 { 2 } else { 1 })
                 }
                 NvidiaIsaFamily::HopperWgmmaTma => (eff_plan.block_q / 64).max(1),
                 _ => 1,
+            };
+            let final_smem = smem_override.unwrap_or(eff_plan.smem_bytes);
+            let base_threads = if matches!(eff_plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && !eff_plan.uses_cta_group_2
+                && consumers == 1
+            {
+                192
+            } else {
+                eff_plan.threads_per_block
+            };
+            let threads = if p_ctas > 0 {
+                256
+            } else {
+                crate::codegen::attention::plan::blackwell_fwd_promote_2cta_threads(
+                    *facts,
+                    if eff_plan.uses_cta_group_2 { 2 } else { 1 },
+                    base_threads,
+                    eff_plan.tmem_columns,
+                    final_smem,
+                )
             };
             // Single-warpgroup decode CTAs (`consumers == 1`) serialize tensor + issue unless 2+ CTAs/SM overlap;
             // multi-warpgroup CTAs (`256x64` = 2 softmax WGs) ping-pong tensor & softmax internally.
@@ -3171,7 +3191,7 @@ fn attention_launch_entries_with_grid(
                 programs,
                 feature_programs,
                 threads,
-                smem_override.unwrap_or(eff_plan.smem_bytes),
+                final_smem,
                 eff_plan.tmem_columns,
                 serial,
                 0.0,
@@ -4664,7 +4684,11 @@ fn row_launch_work(
                 device_bytes,
                 l2_bytes: device_bytes + if radix { 3.0 * elems * elem } else { elems * elem * k.min(4.0) },
                 shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes)
-                    + if radix { r * 8448.0 * 3.0 } else { 0.0 },
+                    + if radix {
+                        r * f64::from(crate::codegen::rows::TOPK_RADIX_WORKSPACE_BYTES) * 3.0
+                    } else {
+                        0.0
+                    },
                 operations: elems * (if radix { 10.0 } else { k + 3.0 }),
                 conversions: if elem < 4.0 { elems } else { 0.0 },
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),

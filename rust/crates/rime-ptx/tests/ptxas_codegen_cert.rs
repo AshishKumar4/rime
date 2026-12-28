@@ -5289,13 +5289,15 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         cert_indexer(&mut report, "indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
 
         // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
-        // 64-row tile, shared bytes flat in heads, and registers no higher than at 8 heads.
+        // native tensor-core tile (128 rows on Hopper/Blackwell, 64 on `mma.sync`), shared bytes flat in
+        // heads, and registers no higher than at 8 heads.
+        let want_long_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 128 } else { 64 };
         let mut h8_state: Option<(u32, u32)> = None;
         for heads in [8u32, 16, 64] {
             let lbl = format!("indexer_long_h{heads}_d128");
             let (smem, bq, _, _, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
-            if bq != 64 {
-                report.failures.push(format!("{lbl} ({sm}): expected block_q=64, got {bq}"));
+            if bq != want_long_bq {
+                report.failures.push(format!("{lbl} ({sm}): expected block_q={want_long_bq}, got {bq}"));
             }
             if let Some(r) = regs {
                 if let Some((base_smem, base_regs)) = h8_state {

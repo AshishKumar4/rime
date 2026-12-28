@@ -3895,6 +3895,38 @@ private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.
     · rw [← hmg]; simp [WP.spec_ok]
 
 @[step]
+private theorem blackwell_fwd_promote_2cta_threads_spec
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (cta_div threads_per_block tmem_columns smem_bytes : Std.U32) :
+    codegen.attention.plan.blackwell_fwd_promote_2cta_threads
+      facts cta_div threads_per_block tmem_columns smem_bytes ⦃ t =>
+      t = threads_per_block ∨ t = 256#u32 ⦄ := by
+  unfold codegen.attention.plan.blackwell_fwd_promote_2cta_threads
+  cases facts.family
+  · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, true_or]
+  · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, true_or]
+  · simp only [bind_ok, ↓reduceIte]
+    split
+    · split
+      · split
+        · simp only [lift, bind_ok]
+          have h1 : (UScalar.cast .U64 smem_bytes).val ≤ U32.max := by scalar_tac
+          have h2 : (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U32.max := by scalar_tac
+          have hadd : (UScalar.cast .U64 smem_bytes).val + (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U64.max := by
+            rw [U32.max_eq] at h1 h2; rw [U64.max_eq]; omega
+          step as ⟨i2, hi2⟩
+          have hmul : i2.val * (2#u64).val ≤ U64.max := by
+            rw [U32.max_eq] at h1 h2; rw [U64.max_eq]; scalar_tac
+          step as ⟨i3, _⟩
+          split
+          · simp only [WP.spec_ok, or_true]
+          · simp only [WP.spec_ok, true_or]
+        · simp only [WP.spec_ok, true_or]
+      · simp only [WP.spec_ok, true_or]
+    · simp only [WP.spec_ok, true_or]
+  · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, true_or]
+
+@[step]
 private theorem try_prefill_candidate_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask)
@@ -3973,7 +4005,17 @@ private theorem try_prefill_candidate_spec
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
         | Ok res =>
           simp only [attn_try_branch_ok, bind_ok]
-          apply hchecks res (by simpa [deltaOfOutput, backwardWalksKeys] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
+          step as ⟨t2, ht2⟩
+          have ht128 : 128 ≤ t2.val := by
+            rcases ht2 with rfl | rfl
+            · exact hrr.2.1
+            · decide
+          have ht1024 : t2.val ≤ 1024 := by
+            rcases ht2 with rfl | rfl
+            · exact hrr.2.2.1
+            · decide
+          apply hchecks { res with threads_per_block := t2 }
+            (by simpa [deltaOfOutput, backwardWalksKeys] using hrr.1) ht128 ht1024 hrr.2.2.2.1
           intro hbw
           obtain ⟨h32, _, hf⟩ := hrr.2.2.2.2 hbw
           exact ⟨fun _ => h32, fun h => absurd h (by decide), fun _ => hone ▸ hf rfl⟩

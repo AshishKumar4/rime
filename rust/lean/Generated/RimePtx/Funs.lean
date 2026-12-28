@@ -8748,6 +8748,41 @@ def codegen.attention.plan.prefill_ring_stages
       let i4 ← codegen.legalize.ring_stages step
       codegen.attention.plan.at_most i4 refilled
 
+/-- [rime_ptx::codegen::attention::plan::blackwell_fwd_promote_2cta_threads]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.blackwell_fwd_promote_2cta_threads
+  (facts : codegen.legalize.NvidiaTargetFacts) (cta_div : Std.U32)
+  (threads_per_block : Std.U32) (tmem_columns : Std.U32) (smem_bytes : Std.U32)
+  :
+  Result Std.U32
+  := do
+  let b ←
+    match facts.family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  if b
+  then
+    if cta_div = 1#u32
+    then
+      if threads_per_block = 192#u32
+      then
+        if tmem_columns <= 256#u32
+        then
+          let i ← lift (UScalar.cast .U64 smem_bytes)
+          let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
+          let i2 ← i + i1
+          let i3 ← i2 * 2#u64
+          let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
+          if i3 <= i4
+          then ok 256#u32
+          else ok threads_per_block
+        else ok threads_per_block
+      else ok threads_per_block
+    else ok threads_per_block
+  else ok threads_per_block
+
 /-- [rime_ptx::codegen::attention::plan::bwd_pair_tmem_columns]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.bwd_pair_tmem_columns
@@ -11738,21 +11773,30 @@ def codegen.attention.plan.try_prefill_candidate
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        if val.smem_bytes > facts.max_smem_bytes
+        let res ←
+          if is_bwd
+          then ok val
+          else
+            do
+            let i ←
+              codegen.attention.plan.blackwell_fwd_promote_2cta_threads facts
+                1#u32 val.threads_per_block val.tmem_columns val.smem_bytes
+            ok { val with threads_per_block := i }
+        if res.smem_bytes > facts.max_smem_bytes
         then
           ok (core.result.Result.Err
             codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
         else
-          if val.tmem_columns > facts.max_tmem_columns
+          if res.tmem_columns > facts.max_tmem_columns
           then
             ok (core.result.Result.Err
               codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
           else
-            if val.threads_per_block > facts.max_threads_per_block
+            if res.threads_per_block > facts.max_threads_per_block
             then
               ok (core.result.Result.Err
                 codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-            else ok (core.result.Result.Ok val)
+            else ok (core.result.Result.Ok res)
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           codegen.attention.plan.PrefillResources (core.convert.FromSame
@@ -11803,21 +11847,30 @@ def codegen.attention.plan.try_prefill_candidate
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        if val.smem_bytes > facts.max_smem_bytes
+        let res ←
+          if is_bwd
+          then ok val
+          else
+            do
+            let i ←
+              codegen.attention.plan.blackwell_fwd_promote_2cta_threads facts
+                1#u32 val.threads_per_block val.tmem_columns val.smem_bytes
+            ok { val with threads_per_block := i }
+        if res.smem_bytes > facts.max_smem_bytes
         then
           ok (core.result.Result.Err
             codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
         else
-          if val.tmem_columns > facts.max_tmem_columns
+          if res.tmem_columns > facts.max_tmem_columns
           then
             ok (core.result.Result.Err
               codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
           else
-            if val.threads_per_block > facts.max_threads_per_block
+            if res.threads_per_block > facts.max_threads_per_block
             then
               ok (core.result.Result.Err
                 codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-            else ok (core.result.Result.Ok val)
+            else ok (core.result.Result.Ok res)
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           codegen.attention.plan.PrefillResources (core.convert.FromSame
@@ -35520,7 +35573,7 @@ def codegen.rows.plan.BLOCK_QUANT_DUAL_SMEM_BYTES : Std.U32 := 4352#u32
     Source: 'crates/rime-ptx/src/codegen/rows/plan.rs'
     Visibility: public -/
 @[global_simps, irreducible]
-def codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES : Std.U32 := 8448#u32
+def codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES : Std.U32 := 16640#u32
 
 /-- [rime_ptx::codegen::rows::plan::TOPK_RADIX_REGISTERS]
     Source: 'crates/rime-ptx/src/codegen/rows/plan.rs'
