@@ -2821,20 +2821,29 @@ fn backward_attention_work_with_grid(
     // separately, so this backward launch accounts only for its own DRAM reads/writes and L2 atomic epilogue.
     let dk_dv_dram = dk_dv_writes;
     let dk_dv_l2 = dk_dv_writes * gqa_split_f;
+    let blackwell_pair = !walks_keys && is_bw && plan.uses_cta_group_2;
     let held_bytes = if walks_keys {
         q_bytes
-    } else if blackwell_split {
-        // Blackwell split: `dK+dQ` CTA loads `K + V` while `dV` CTA loads `K` only (`2K + V` total).
+    } else if blackwell_split || (blackwell_pair && makes.adds_query_grads) {
+        // Blackwell split (`dK+dQ` CTA loads `K + V`, `dV` CTA loads `K`) and `cta_group::2` pair backward
+        // (loads both K-major `K_s` and MN-major `K_dq` beside `V`) read `2K + V` total.
         f64::from(req.seq_kv) * (2.0 * head_cols + value_cols) * element * kv_heads
     } else {
         // Hopper `two_walk_wide` (`bwd.rs:6696,6781,6951`) holds K + V in SMEM across both walks (loaded once).
         kv_bytes
     };
+    let pair_stage_l2_mult = if !blackwell_pair {
+        1.0
+    } else if plan.stages >= 2 {
+        2.0
+    } else {
+        1.5
+    };
     work.exponentials = scores * q_sfu_mult;
     work.operations = 7.0 * scores * q_sfu_mult + split_ops;
     work.conversions = 2.0 * scores * q_sfu_mult;
     work.device_bytes = kv_bytes + q_bytes + dk_dv_dram + dq_dram_bytes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
-    work.l2_bytes = split_ctas * walked * stage_bytes * active_heads
+    work.l2_bytes = split_ctas * pair_stage_l2_mult * walked * stage_bytes * active_heads
         + held_bytes * gqa_split_f
         + dk_dv_l2
         + dq_l2_bytes;
@@ -2886,13 +2895,16 @@ fn backward_attention_work_with_grid(
     // prologue copy is `K + V` in both split and unsplit query walks.
     let held_cta_bytes = if walks_keys {
         block_q * (head_cols * element + value_cols * grad_elem)
+    } else if blackwell_pair {
+        0.5 * block_kv * ((if makes.adds_query_grads { 2.0 } else { 1.0 }) * head_cols + value_cols) * element
     } else {
         block_kv * (head_cols + value_cols) * element
     };
     let epilogue_bytes = if walks_keys {
         block_q * head_cols * 4.0
     } else if makes.key_grads {
-        block_kv * (if blackwell_split { head_cols.max(value_cols) } else { head_cols + value_cols }) * 4.0
+        let cta_kv = if blackwell_pair { 0.5 * block_kv } else { block_kv };
+        cta_kv * (if blackwell_split { head_cols.max(value_cols) } else { head_cols + value_cols }) * 4.0
     } else {
         0.0
     };
@@ -2917,18 +2929,20 @@ fn backward_attention_work_with_grid(
         reduced_store_bytes,
         ..Chain::default()
     };
-    // Ping-pong `split_bf16_128` (`dK` buf_q<->buf_do + `dV` TMEM double-buf S) and asymmetric
-    // `dq_asym` (`2*K + 1*V`) overlap TMA copies with compute despite `plan.stages == 1`.
-    let eff_stages = if split_bf16_128 || dq_asym { plan.stages.max(2) } else { plan.stages };
+    // Ping-pong `split_bf16_128` (`dK` buf_q<->buf_do + `dV` TMEM double-buf S), asymmetric `dq_asym`
+    // (`2*K + 1*V`), and `cta_group::2` pair backward (`dO_{t+1}`/`Q_{t+1}` split refill overlapped behind
+    // `dK`/`dQ`/`dQ` drain at `stages=1`) overlap TMA copies with compute despite `plan.stages == 1`.
+    let eff_stages = if split_bf16_128 || dq_asym || blackwell_pair { plan.stages.max(2) } else { plan.stages };
     let ring = (tiles.iter().copied().max().unwrap_or(0) * gqa).min(u64::from(eff_stages));
     let chain_copies = longest * chain_walks;
+    let chain_stage_bytes = if blackwell_pair { 0.5 * pair_stage_l2_mult * stage_bytes } else { stage_bytes };
     work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
         Some(stages) if stages.get() > 1 => {
-            Chain { copies: chain_copies, copy_bytes: chain_copies * stage_bytes, stages, ..waited }
+            Chain { copies: chain_copies, copy_bytes: chain_copies * chain_stage_bytes, stages, ..waited }
         }
         _ => Chain {
             whole_copies: waited.whole_copies + chain_copies,
-            whole_copy_bytes: waited.whole_copy_bytes + chain_copies * stage_bytes,
+            whole_copy_bytes: waited.whole_copy_bytes + chain_copies * chain_stage_bytes,
             ..waited
         },
     }];
@@ -3032,6 +3046,7 @@ fn attention_launch_entries_with_grid(
                     * i64::from(grid_z.0.max(1))
             } else {
                 let split_ctas = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && !plan.uses_cta_group_2
                     && crate::codegen::attention::plan::splits_key_tile(
                         plan.block_kv,
                         plan.head_dim,
@@ -3049,6 +3064,7 @@ fn attention_launch_entries_with_grid(
                 let kv_heads = i64::from(req.batch) * i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1));
                 i64::from(req.seq_kv.div_ceil(plan.block_kv))
                     * split_ctas
+                    * i64::from(plan.cluster_ctas.max(1))
                     * kv_heads
                     * i64::from(gqa_splits)
             };

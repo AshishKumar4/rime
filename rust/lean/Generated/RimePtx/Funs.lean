@@ -6191,7 +6191,7 @@ def codegen.attention.plan.wide_heads
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.hopper_dq_buf_bytes
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-  (walks_keys : Bool) (adds_query_grads : Bool) (split_grads : Bool)
+  (walks_keys : Bool) (adds_query_grads : Bool) (_split_grads : Bool)
   (ordered_band : Bool) (local_q : Std.U32) (head_dim : Std.U32)
   (value_dim : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
@@ -6209,28 +6209,24 @@ def codegen.attention.plan.hopper_dq_buf_bytes
     else
       if adds_query_grads
       then
-        if split_grads
+        if ordered_band
         then ok (core.result.Result.Ok 0#u32)
         else
-          if ordered_band
+          let b ← codegen.attention.plan.wide_heads dtype head_dim value_dim
+          if b
           then ok (core.result.Result.Ok 0#u32)
           else
-            let b ←
-              codegen.attention.plan.wide_heads dtype head_dim value_dim
-            if b
+            if head_dim > value_dim
             then ok (core.result.Result.Ok 0#u32)
             else
-              if head_dim > value_dim
-              then ok (core.result.Result.Ok 0#u32)
-              else
-                let o ← lift (U32.checked_mul local_q head_dim)
-                match o with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                | some v =>
-                  codegen.attention.plan.checked_aligned_tile_bytes
-                    codegen.ir.MmaDType.Tf32 v
+              let o ← lift (U32.checked_mul local_q head_dim)
+              match o with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+              | some v =>
+                codegen.attention.plan.checked_aligned_tile_bytes
+                  codegen.ir.MmaDType.Tf32 v
       else ok (core.result.Result.Ok 0#u32)
   else ok (core.result.Result.Ok 0#u32)
 

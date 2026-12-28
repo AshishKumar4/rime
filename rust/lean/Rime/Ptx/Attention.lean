@@ -284,10 +284,10 @@ def wideLimit (dtype : codegen.ir.MmaDType) : Std.U32 :=
 
 /-- The shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`). -/
 def hopperDqBufBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (walks_keys adds_dq split ordered : Bool) (local_q hd dv : Nat) : Nat :=
+    (walks_keys adds_dq _split ordered : Bool) (local_q hd dv : Nat) : Nat :=
   match family with
   | .HopperWgmmaTma =>
-    if walks_keys = false ∧ adds_dq = true ∧ split = false ∧ ordered = false ∧
+    if walks_keys = false ∧ adds_dq = true ∧ ordered = false ∧
        hd ≤ (wideLimit dtype).val ∧ dv ≤ (wideLimit dtype).val ∧ hd ≤ dv
     then alignedTileBytesNat .Tf32 (local_q * hd)
     else 0
@@ -1915,39 +1915,37 @@ private theorem hopper_dq_buf_bytes_spec
   · cases walks_keys
     · cases adds_dq
       · simp [hopperDqBufBytes, bind_ok]
-      · cases split
-        · cases ordered
-          · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-            step as ⟨w, hw⟩
-            cases w
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              have hnw : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
-                have h : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
-                  intro hc; exact Bool.false_ne_true (hw.mpr hc)
-                omega
-              have h0 : (0#u32 : U32).val = 0 := by decide
-              by_cases hgt : head_dim > value_dim
-              · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                have hle_not : ¬ head_dim.val ≤ value_dim.val := by scalar_tac
-                simp only [hopperDqBufBytes]
-                split_ifs <;> omega
-              · simp only [hgt, ↓reduceIte, lift, bind_ok]
-                have hle : head_dim.val ≤ value_dim.val := by scalar_tac
-                cases hm : U32.checked_mul local_q head_dim with
-                | none => simp only [WP.spec_ok]
-                | some elems =>
-                  have helems := attn_u32_checked_mul_some hm
-                  step as ⟨r, hr⟩
-                  cases r with
-                  | Err _ => trivial
-                  | Ok b =>
-                    simp [hopperDqBufBytes, hr, helems, hnw.1, hnw.2, hle]
-            · simp only [↓reduceIte, WP.spec_ok]
-              have h0 : (0#u32 : U32).val = 0 := by decide
-              have hgt := hw.mp rfl
+      · cases ordered
+        · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+          step as ⟨w, hw⟩
+          cases w
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            have hnw : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
+              have h : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
+                intro hc; exact Bool.false_ne_true (hw.mpr hc)
+              omega
+            have h0 : (0#u32 : U32).val = 0 := by decide
+            by_cases hgt : head_dim > value_dim
+            · simp only [hgt, ↓reduceIte, WP.spec_ok]
+              have hle_not : ¬ head_dim.val ≤ value_dim.val := by scalar_tac
               simp only [hopperDqBufBytes]
               split_ifs <;> omega
-          · simp [hopperDqBufBytes, bind_ok]
+            · simp only [hgt, ↓reduceIte, lift, bind_ok]
+              have hle : head_dim.val ≤ value_dim.val := by scalar_tac
+              cases hm : U32.checked_mul local_q head_dim with
+              | none => simp only [WP.spec_ok]
+              | some elems =>
+                have helems := attn_u32_checked_mul_some hm
+                step as ⟨r, hr⟩
+                cases r with
+                | Err _ => trivial
+                | Ok b =>
+                  simp [hopperDqBufBytes, hr, helems, hnw.1, hnw.2, hle]
+          · simp only [↓reduceIte, WP.spec_ok]
+            have h0 : (0#u32 : U32).val = 0 := by decide
+            have hgt := hw.mp rfl
+            simp only [hopperDqBufBytes]
+            split_ifs <;> omega
         · simp [hopperDqBufBytes, bind_ok]
     · simp [hopperDqBufBytes, bind_ok]
   · simp [hopperDqBufBytes, bind_ok]

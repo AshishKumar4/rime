@@ -278,16 +278,16 @@ pub(crate) fn band_scratch_bytes(
 }
 
 /// Shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`, aligned to
-/// 1024 B): allocated for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `split_grads` / `ordered_band`,
-/// letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}`
-/// without draining WGMMA to reuse stage `t`.
+/// 1024 B): allocated for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `ordered_band` (including
+/// `split_grads`, where `64x128 D=128` fits `stages=2` at `225 KiB <= 227 KiB`), letting `dQ` stage and fire
+/// `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}` without draining WGMMA.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_dq_buf_bytes(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
     walks_keys: bool,
     adds_query_grads: bool,
-    split_grads: bool,
+    _split_grads: bool,
     ordered_band: bool,
     local_q: u32,
     head_dim: u32,
@@ -297,7 +297,6 @@ pub(crate) fn hopper_dq_buf_bytes(
     if !is_hopper
         || walks_keys
         || !adds_query_grads
-        || split_grads
         || ordered_band
         || wide_heads(dtype, head_dim, value_dim)
         || head_dim > value_dim
