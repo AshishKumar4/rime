@@ -387,20 +387,20 @@ theorem blackwell_scale_factor_flat_128x4_spec (m_tiles k_sf_tiles : U64) :
     have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr_eq]; exact u64_val_le_max m_stride
     simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     have hmax_usize : 5 < Usize.max := by scalar_tac
-    have hroom0 : (alloc.vec.Vec.with_capacity layout.Mode 5#usize).val.length < Usize.max := by
-      simp [alloc.vec.Vec.with_capacity]; omega
+    have hroom0 : (alloc.vec.Vec.new layout.Mode).val.length < Usize.max := by
+      simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v1, hv1⟩
-    have hroom1 : v1.val.length < Usize.max := by rw [hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    have hroom1 : v1.val.length < Usize.max := by rw [hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v2, hv2⟩
-    have hroom2 : v2.val.length < Usize.max := by rw [hv2, hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    have hroom2 : v2.val.length < Usize.max := by rw [hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v3, hv3⟩
-    have hroom3 : v3.val.length < Usize.max := by rw [hv3, hv2, hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    have hroom3 : v3.val.length < Usize.max := by rw [hv3, hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v4, hv4⟩
-    have hroom4 : v4.val.length < Usize.max := by rw [hv4, hv3, hv2, hv1]; simp [alloc.vec.Vec.with_capacity]; omega
+    have hroom4 : v4.val.length < Usize.max := by rw [hv4, hv3, hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v5, hv5⟩
     have hv5_eq : v5.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride := by
       rw [hv5, hv4, hv3, hv2, hv1]
-      simp [alloc.vec.Vec.with_capacity, blackwell128x4Modes]
+      simp [alloc.vec.Vec.new, blackwell128x4Modes]
     apply WP.spec_mono (flat_layout_new_spec v5)
     rintro r hr
     cases r with

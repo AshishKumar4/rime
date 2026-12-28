@@ -3414,23 +3414,22 @@ def subbyte.blackwell_scale_factor_flat_128x4
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let modes := alloc.vec.Vec.with_capacity layout.Mode 5#usize
+        let modes ←
+          alloc.vec.Vec.push (alloc.vec.Vec.new layout.Mode)
+            ({ shape := 32#u64, stride := 16#u64 } : layout.Mode)
         let modes1 ←
-          alloc.vec.Vec.push modes ({ shape := 32#u64, stride := 16#u64 } :
+          alloc.vec.Vec.push modes ({ shape := 4#u64, stride := 4#u64 } :
             layout.Mode)
         let modes2 ←
-          alloc.vec.Vec.push modes1 ({ shape := 4#u64, stride := 4#u64 } :
+          alloc.vec.Vec.push modes1 ({ shape := m_tiles, stride := val } :
             layout.Mode)
         let modes3 ←
-          alloc.vec.Vec.push modes2 ({ shape := m_tiles, stride := val } :
+          alloc.vec.Vec.push modes2 ({ shape := 4#u64, stride := 1#u64 } :
             layout.Mode)
         let modes4 ←
-          alloc.vec.Vec.push modes3 ({ shape := 4#u64, stride := 1#u64 } :
-            layout.Mode)
-        let modes5 ←
-          alloc.vec.Vec.push modes4 ({ shape := k_sf_tiles, stride := 512#u64 }
+          alloc.vec.Vec.push modes3 ({ shape := k_sf_tiles, stride := 512#u64 }
             : layout.Mode)
-        layout.FlatLayout.new modes5
+        layout.FlatLayout.new modes4
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
