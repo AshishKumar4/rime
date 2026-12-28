@@ -6778,7 +6778,7 @@ mod tests {
             value_dim: 256,
             requested_block_q: 64,
             requested_block_kv: 64,
-            makes: BackwardMakes { query_grads: false, adds_query_grads: false, ..GRADIENTS_MADE },
+            makes: crate::codegen::attention::BackwardMakes { query_grads: false, adds_query_grads: false, ..base.makes },
             ..base
         };
         let wide_plan = derive_attention_plan(wide_h100, sm90).unwrap();
