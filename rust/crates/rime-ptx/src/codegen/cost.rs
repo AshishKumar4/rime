@@ -341,7 +341,7 @@ fn gemm_chains_for(
                     // Direct global path (`emit_coalesced_row_stores`): share exact vector-store width.
                     let chunk = crate::codegen::gemm::ring::blackwell_tcgen05_drain_chunk(
                         *req,
-                        GemmEpilogueScales::default(),
+                        crate::codegen::gemm::GemmEpilogueScales::default(),
                         has_hook,
                         *plan,
                         cta_div,
@@ -351,8 +351,8 @@ fn gemm_chains_for(
                     let vec_bytes = crate::codegen::gemm::ring::direct_row_store_vec_bytes(
                         req.output_dtype,
                         chunk,
-                        req.splits > 1,
-                        req.splits > 1,
+                        plan.splits > 1,
+                        plan.splits > 1,
                     );
                     let store_bytes = if vec_bytes > 0 && out_n.saturating_mul(out_eb).is_multiple_of(vec_bytes) {
                         f64::from(vec_bytes)
