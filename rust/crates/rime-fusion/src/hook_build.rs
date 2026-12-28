@@ -975,9 +975,12 @@ pub fn compile_hook_subgraph(
         }
         let res = node.results[0];
         let res_shape = graph.value_shape(res);
-        // Allow element-grid reshapes/broadcasts inside the region to pass through unchanged.
+        // Allow element-grid reshapes/dtype-preserving bitcasts and broadcasts to pass through unchanged.
         match &node.op {
-            Op::Reshape => {
+            Op::Reshape | Op::Bitcast
+                if matches!(node.op, Op::Reshape)
+                    || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
+            {
                 if !grid.matches_element_grid(res_shape) {
                     return None;
                 }

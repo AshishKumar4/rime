@@ -1675,6 +1675,9 @@ impl Maker<'_> {
         let zero = self.all(Element::S32, &[], 0);
         let ends = self.scan(sizes, axis, true, Binary::Add, zero);
         let batch = |maker: &mut Self, value: Value, nth| {
+            if axis == 0 {
+                return value;
+            }
             let rest = maker.values[value].dims[axis..].to_vec();
             let bank = maker.reshape(value, &[&[batches][..], &rest].concat());
             let part = maker.slice(bank, 0, (nth, nth + 1));
@@ -1688,38 +1691,36 @@ impl Maker<'_> {
                 shape.insert(0, groups);
             }
             let product = if self.values[a].element == Element::F32 && !tf32 {
-                self.exact_grouped(kind, [a, b, ends], &shape)
-            } else {
-                let start = self.reshape(zero, &[1]);
-                let limits = if kind == Grouped::Weight {
-                    ends
+                let raw = self.exact_grouped(kind, [a, b, ends], &shape);
+                if kind == Grouped::Weight {
+                    raw
                 } else {
-                    // A partial final group leaves padding. Cover every
-                    // output row, and mask the padding below.
-                    let prefix = self.slice(ends, 0, (0, groups - 1));
-                    let last = self.all(Element::S32, &[1], rows as i64);
-                    self.concatenate(&[prefix, last], 0)
-                };
-                let offsets = self.concatenate(&[start, limits], 0);
+                    let end = self.slice(ends, 0, (groups - 1, groups));
+                    let end = self.reshape(end, &[]);
+                    let last = self.spread(end, &[rows]);
+                    let row = self.iota(Element::S32, &[rows], 0);
+                    let valid = self.compare(Compare::Lt, row, last);
+                    let valid = self.op(Op::Broadcast { dims: vec![0] }, &[valid], Element::Pred, &shape);
+                    let zeros = self.all(element, &shape, 0);
+                    self.select(valid, raw, zeros)
+                }
+            } else {
+                // Both `eval::grouped` and every GPU `rime.grouped_gmm` kernel
+                // (`emit_gmm_unrouted_tail_fill`) leave unrouted tail rows `[ends[G-1]..rows)`
+                // zeroed natively without wasting MMA tiles on padding or needing a trailing `Select`.
+                let start = self.reshape(zero, &[1]);
+                let offsets = self.concatenate(&[start, ends], 0);
                 self.op(Op::Grouped(kind), &[a, b, offsets], element, &shape)
             };
-            let product = if kind == Grouped::Weight {
-                product
-            } else {
-                let end = self.slice(ends, 0, (groups - 1, groups));
-                let end = self.reshape(end, &[]);
-                let last = self.spread(end, &[rows]);
-                let row = self.iota(Element::S32, &[rows], 0);
-                let valid = self.compare(Compare::Lt, row, last);
-                let valid = self.op(Op::Broadcast { dims: vec![0] }, &[valid], Element::Pred, &shape);
-                let zeros = self.all(element, &shape, 0);
-                self.select(valid, product, zeros)
-            };
+            if batches == 1 {
+                self.becomes(product, out);
+                return;
+            }
             shape.insert(0, 1);
             products.push(self.reshape(product, &shape));
         }
-        let stacked = if batches == 1 { products[0] } else { self.concatenate(&products, 0) };
-        let ordered = if kind == Grouped::Weight && batches > 1 {
+        let stacked = self.concatenate(&products, 0);
+        let ordered = if kind == Grouped::Weight {
             self.transpose(stacked, vec![1, 0, 2, 3])
         } else {
             stacked
