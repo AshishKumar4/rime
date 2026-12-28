@@ -137,12 +137,19 @@ fn hopper_tma_epilogue(
 }
 
 /// Shared Blackwell `tcgen05` 2D TMA epilogue geometry for pricing (`cost.rs`) and emission.
+/// `has_elem_ops` reflects per-element epilogue work (`has_b_column_scales || hooks.epilogue.is_some()`),
+/// and `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`).
 pub(crate) fn blackwell_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
+    has_elem_ops: bool,
+    scratch: bool,
 ) -> Option<BlackwellTmaEpilogue> {
-    blackwell_tma_epilogue_inner(req, GemmEpilogueScales::default(), false, plan, exec_family)
+    if scratch {
+        return None;
+    }
+    blackwell_tma_epilogue_inner(req, has_elem_ops, plan, exec_family)
 }
 
 /// Derives Blackwell `tcgen05` double-buffered 2D `TmaStore` / `TmaReduceAdd` epilogue geometry
@@ -155,22 +162,18 @@ fn blackwell_tma_epilogue(
     hooks: Hooks<'_>,
     launch: Launch,
 ) -> Option<BlackwellTmaEpilogue> {
-    if launch != Launch::Whole {
-        return None;
-    }
-    blackwell_tma_epilogue_inner(
+    blackwell_smem_epilogue(
         spec.req,
-        spec.epilogue_scales,
-        hooks.epilogue().is_some(),
         plan,
         exec_family,
+        spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
+        launch != Launch::Whole,
     )
 }
 
 fn blackwell_tma_epilogue_inner(
     req: GemmPlanRequest,
-    epilogue_scales: GemmEpilogueScales,
-    has_hook: bool,
+    has_elem_ops: bool,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
 ) -> Option<BlackwellTmaEpilogue> {
@@ -204,7 +207,7 @@ fn blackwell_tma_epilogue_inner(
         return None;
     }
     let out_elem = req.output_dtype.element_bytes();
-    let chunk = blackwell_tcgen05_drain_chunk(req, epilogue_scales, has_hook, plan, cta_group);
+    let chunk = blackwell_tcgen05_drain_chunk(req, has_elem_ops, plan, cta_group);
     let atom_bytes = chunk.checked_mul(out_elem)?;
     if !matches!(atom_bytes, 32 | 64 | 128) || atom_bytes > max_row_bytes {
         return None;
@@ -3459,12 +3462,15 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
+    let ep_elem_ops =
+        finish.is_none() && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some());
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        ep_elem_ops,
         finish.map(|(req, _)| req),
         admit_plan,
     )?;
@@ -3771,8 +3777,8 @@ fn plan_pair<'a>(
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches plus materialization, instead of
         // a per-tile count that assumes both use the sums' tile.
-        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
-            &spec.req, tile, &facts, spec.b_kn, hooks, pair,
+        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds_for(
+            &spec.req, tile, &facts, spec.b_kn, hooks, spec.epilogue_scales.has_b_column_scales, pair,
         );
         let times = (seconds(&whole, false)?, seconds(&plan, true)?);
         let reject = match times {

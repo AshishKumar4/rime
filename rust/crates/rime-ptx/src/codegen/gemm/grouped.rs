@@ -5057,7 +5057,7 @@ pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, oper
 /// Sets `pred` iff the `vec_cols`-aligned start `col` has all `vec_cols` elements strictly inside
 /// `extent` (`col + (vec_cols - 1) < extent`). Because `col` is a multiple of power-of-two
 /// `vec_cols`, `col + (vec_cols - 1)` never wraps in `u32` (at most `u32::MAX`).
-fn emit_aligned_vec_in_bounds(
+pub(crate) fn emit_aligned_vec_in_bounds(
     body: &mut Vec<String>,
     pred: &str,
     tmp: &str,
@@ -5088,8 +5088,18 @@ fn emit_gmm_tile_and_smem_setup(body: &mut Vec<String>, tile_n: u32, tile_k: u32
 /// Ceiling division `(src - 1) / tile + 1` in `u32` for positive extents (`src >= 1`),
 /// preventing `src + tile - 1` wrap-around when `src > u32::MAX - tile + 1`.
 pub(crate) fn emit_pos_ceil_div_u32(body: &mut Vec<String>, dst: &str, src: &str, tile: u32) {
+    if tile == 1 {
+        if dst != src {
+            body.push(format!("mov.u32 {dst}, {src};"));
+        }
+        return;
+    }
     body.push(format!("sub.u32 {dst}, {src}, 1;"));
-    body.push(format!("div.u32 {dst}, {dst}, {tile};"));
+    if tile.is_power_of_two() {
+        body.push(format!("shr.u32 {dst}, {dst}, {};", tile.trailing_zeros()));
+    } else {
+        body.push(format!("div.u32 {dst}, {dst}, {tile};"));
+    }
     body.push(format!("add.u32 {dst}, {dst}, 1;"));
 }
 

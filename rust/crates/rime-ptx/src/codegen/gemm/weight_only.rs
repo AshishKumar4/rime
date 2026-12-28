@@ -31,8 +31,9 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::gemv::emit_ue8m0_byte_to_f32;
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_load_first, emit_load_scatter,
-    emit_scattered_row, first_registers, scatter_registers,
+    GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds, emit_bank_group,
+    emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32, emit_scattered_row, first_registers,
+    scatter_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
 use crate::codegen::gemm::plan::{
@@ -272,9 +273,10 @@ pub(crate) fn emit_expert_prefix_smem(
     emit_clamped_group_bounds(body, "%r_bs_i");
     body.push("setp.lt.u32 %p_empty, %r_gstart, %r_gend;".into());
     body.push("sub.u32 %r_glen, %r_gend, %r_gstart;".into());
-    body.push("selp.u32 %r_glen, %r_glen, 0, %p_empty;".into());
-    body.push(format!("add.u32 %r_gtm, %r_glen, {};", tile_m - 1));
+    body.push("sub.u32 %r_gtm, %r_glen, 1;".into());
     body.push(format!("shr.u32 %r_gtm, %r_gtm, {tile_m_shift};"));
+    body.push("add.u32 %r_gtm, %r_gtm, 1;".into());
+    body.push("selp.u32 %r_gtm, %r_gtm, 0, %p_empty;".into());
     body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
     body.push("add.u32 %r_tmp, %r_bs_i, 1;".into());
     body.push("shl.b32 %r_tmp, %r_tmp, 2;".into());
@@ -470,10 +472,8 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("mov.u32 %r_ldo, %r_N;".into());
     }
 
-    body.push(format!("add.u32 %r_tn, %r_ldo, {};", out_tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {out_tile_n};"));
-    body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
+    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_ldo", out_tile_n);
+    emit_pos_ceil_div_u32(&mut body, "%r_kt", "%r_K", tile_k);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
@@ -1119,8 +1119,7 @@ pub(crate) fn build_tcgen05_weight_only(
             body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
             body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
             body.push("@!%p_v bra L_EPS_SCALAR;".into());
-            body.push(format!("add.u32 %r_tmp, %r_bcol, {out_tile_n};"));
-            body.push("setp.le.u32 %p_v, %r_tmp, %r_ldo;".into());
+            emit_aligned_vec_in_bounds(&mut body, "%p_v", "%r_tmp", "%r_bcol", out_tile_n, "%r_ldo");
             body.push("@!%p_v bra L_EPS_SCALAR;".into());
 
             body.push(format!("and.b32 %r_ep_c, %r_tid, {vec_mask};"));
@@ -1131,8 +1130,9 @@ pub(crate) fn build_tcgen05_weight_only(
             body.push("L_EPV_M:".into());
             body.push(format!("setp.ge.u32 %p_v, %r_lr, {tile_m};"));
             body.push("@%p_v bra L_EPS_M_DONE;".into());
+            body.push("sub.u32 %r_tmp, %r_gend, %r_arow;".into());
+            body.push("setp.lt.u32 %p_r_in, %r_lr, %r_tmp;".into());
             body.push("add.u32 %r_grow, %r_arow, %r_lr;".into());
-            body.push("setp.lt.u32 %p_r_in, %r_grow, %r_gend;".into());
             let srow = emit_scattered_row(&mut body, call.scatter, "%r_grow", Some("%p_r_in"), "%r_srow");
             body.push("@!%p_r_in bra L_EPV_NEXT;".into());
             body.push(format!("mad.lo.u32 %r_tmp, %r_lr, {tile_n}, %r_ep_c;"));
@@ -1207,8 +1207,9 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("L_EPS_M:".into());
         body.push(format!("setp.ge.u32 %p_v, %r_lr, {tile_m};"));
         body.push("@%p_v bra L_EPS_M_DONE;".into());
+        body.push("sub.u32 %r_tmp, %r_gend, %r_arow;".into());
+        body.push("setp.lt.u32 %p_r_in, %r_lr, %r_tmp;".into());
         body.push("add.u32 %r_grow, %r_arow, %r_lr;".into());
-        body.push("setp.lt.u32 %p_r_in, %r_grow, %r_gend;".into());
         body.push("and.pred %p_store, %p_r_in, %p_col_ok;".into());
         let srow = emit_scattered_row(&mut body, call.scatter, "%r_grow", Some("%p_store"), "%r_srow");
         body.push("@!%p_store bra L_EPS_NEXT;".into());

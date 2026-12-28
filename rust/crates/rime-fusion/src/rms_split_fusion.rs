@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    RowPriceSpec, cheapest_row_spec, gemm_product_seconds, row_plan_seconds,
+    RowPriceSpec, cheapest_row_spec, gemm_product_seconds_for, row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{
@@ -622,7 +622,16 @@ fn try_split_row_norm(
                         Some(pair) => (pair.sums, true),
                         None => (plan_grouped_tgmm_called(spec, target, hooks).ok()?, false),
                     };
-                    gemm_product_seconds(&req, kernel.launch_plan.as_ref()?, &target, spec.b_kn, hooks, split).ok()
+                    gemm_product_seconds_for(
+                        &req,
+                        kernel.launch_plan.as_ref()?,
+                        &target,
+                        spec.b_kn,
+                        hooks,
+                        spec.epilogue_scales.has_b_column_scales,
+                        split,
+                    )
+                    .ok()
                 };
                 let read = Read { stored: Stored::Elements(source_mma), program: &hook.program };
                 let hooks_fused = Hooks {

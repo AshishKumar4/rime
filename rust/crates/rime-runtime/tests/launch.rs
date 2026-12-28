@@ -310,10 +310,14 @@ fn a_split_k_gemm_starts_from_zeros_and_reads_through_tensor_maps() {
         .filter(|param| param.len() == 128)
         .map(|map| (word(map, 0), [word(map, 16), word(map, 24)]))
         .collect();
-    // Innermost dimension first.
+    // Innermost dimension first: input maps A, B plus Blackwell TMA reduce-add output map Y.
     assert_eq!(
         maps,
-        [(address(&a), [SPLIT_K[2], 128]), (address(&b), [SPLIT_K[2], 128])]
+        [
+            (address(&a), [SPLIT_K[2], 128]),
+            (address(&b), [SPLIT_K[2], 128]),
+            (address(&y), [SPLIT_K[1], SPLIT_K[0]]),
+        ]
     );
     driver.assert_no_misuse();
 }

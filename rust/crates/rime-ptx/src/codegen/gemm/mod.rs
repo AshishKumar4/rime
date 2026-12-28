@@ -15330,7 +15330,7 @@ mod tests {
             let kern = emit_grouped_gmm_ptx_with_facts(wspec, b300).unwrap();
             let offsets: [i32; 3] = [0, 64, 128];
             let a: Vec<f32> = (0..(m * k) as usize).map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25))).collect();
-            let w_codes: Vec<u8> = (0..(g * n_val * (k / 2)) as usize).map(|i| ((i % 7) as u8) | (((((i + 2) % 7) as u8) << 4))).collect();
+            let w_codes: Vec<u8> = (0..(g * n_val * (k / 2)) as usize).map(|i| ((i % 7) as u8) | ((((i + 2) % 7) as u8) << 4)).collect();
             let sfb: Vec<u8> = vec![0x38u8; (g * n_val * (k / 16)) as usize]; // E4M3FN 1.0
             let out_n = if ep.is_gated_packed() { n_val / 2 } else { n_val };
             let out_eb = out_dt.element_bytes() as usize;
@@ -15374,6 +15374,105 @@ mod tests {
                 }
             }
         }
+
+        // 6. Blackwell weight-only exact SMEM/TMEM automatic tile derivation honors pinned axes &
+        //    stages across plain, gated, pinned-M, and smaller-M variants; wrap-free u32 edge
+        //    extents (`N=0xfffffff8` weight-only, `K=u32::MAX` empty TGMM) emit & compute exact bounds.
+        let wo_req = |ep, m, n, k, g, tm, tk, st| GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm, scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+            epilogue: ep, output_dtype: GemmOutputDType::Bf16, m, n, k, groups: g,
+            persistent: true, uses_pdl: false, requested_tile_m: tm, requested_tile_k: tk,
+            requested_stages: st, ..base_stage4_req()
+        };
+        for (ep, m_val, req_m, req_k, req_st, want_tile) in [
+            (GemmEpilogue::Plain, 1024u32, 0u32, 128u32, 3u32, (64u32, 128u32, 128u32)),
+            (GemmEpilogue::SwigluPacked, 1024, 0, 128, 3, (64, 128, 128)),
+            (GemmEpilogue::Plain, 1024, 128, 128, 3, (128, 64, 128)),
+            (GemmEpilogue::Plain, 400, 0, 128, 5, (32, 128, 128)),
+        ] {
+            let lp = derive_gemm_plan(wo_req(ep, m_val, 8192, 4096, 8, req_m, req_k, req_st), b300)
+                .unwrap_or_else(|e| panic!("WO auto-fit ep={ep:?} m={m_val} req_m={req_m} st={req_st}: {e:?}"));
+            assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.stages), (want_tile.0, want_tile.1, want_tile.2, req_st));
+        }
+
+        let gspec = |req| GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false,
+        };
+        let huge_wo_kern = emit_grouped_gmm_ptx_with_facts(
+            gspec(wo_req(GemmEpilogue::Plain, 1, 0xffff_fff8, 32, 1, 0, 0, 0)), b300,
+        ).unwrap();
+        // Run `huge_wo_kern` with an empty group `[0, 0]` and `p_n = 0xfffffff8` to verify
+        // runtime prefix/tile-count arithmetic executes cleanly with zero OOB accesses.
+        let _ = run_ptx_grid(
+            &huge_wo_kern.ptx_text, [1, 1], huge_wo_kern.threads_per_block, huge_wo_kern.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)), ("p_offsets", ParamVal::Buf(2)),
+                ("p_sfb", ParamVal::Buf(3)), ("p_out", ParamVal::Buf(4)), ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(0xffff_fff8)), ("p_k", ParamVal::U32(32)),
+                ("p_m_src", ParamVal::U32(0)), ("p_m_out", ParamVal::U32(0)),
+            ],
+            vec![vec![0u8; 64], vec![0u8; 64], s32_bytes(&[0, 0]), vec![0x38u8; 64], vec![0u8; 64]],
+        );
+        // Behavioral PTX check of `emit_pos_ceil_div_u32` and `emit_aligned_vec_in_bounds` at u32 wrap boundary.
+        let mut wrap_body: Vec<String> = vec![
+            "ld.param.u64 %rd_o, [p_out];".into(),
+            "cvta.to.global.u64 %rd_o, %rd_o;".into(),
+            "ld.param.u32 %r_ext, [p_ext];".into(),
+            "ld.param.u32 %r_c0, [p_col_ok];".into(),
+            "ld.param.u32 %r_c1, [p_col_bad];".into(),
+        ];
+        super::grouped::emit_pos_ceil_div_u32(&mut wrap_body, "%r_tn", "%r_ext", 64);
+        super::grouped::emit_aligned_vec_in_bounds(&mut wrap_body, "%p_ok", "%r_tmp", "%r_c0", 64, "%r_ext");
+        super::grouped::emit_aligned_vec_in_bounds(&mut wrap_body, "%p_bad", "%r_tmp", "%r_c1", 64, "%r_ext");
+        wrap_body.extend([
+            "selp.u32 %r_v0, 1, 0, %p_ok;".into(),
+            "selp.u32 %r_v1, 1, 0, %p_bad;".into(),
+            "st.global.u32 [%rd_o], %r_tn;".into(),
+            "st.global.u32 [%rd_o + 4], %r_v0;".into(),
+            "st.global.u32 [%rd_o + 8], %r_v1;".into(),
+            "ret;".into(),
+        ]);
+        let wrap_ptx = crate::codegen::ir::PtxModule {
+            ptx_version: (8, 5),
+            target_sm: TargetSm::Sm103a,
+            kernels: vec![crate::codegen::ir::PtxKernel {
+                name: "wrap_check".into(),
+                params: vec![
+                    crate::codegen::ir::PtxParam { name: "p_out".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U64) },
+                    crate::codegen::ir::PtxParam { name: "p_ext".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U32) },
+                    crate::codegen::ir::PtxParam { name: "p_col_ok".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U32) },
+                    crate::codegen::ir::PtxParam { name: "p_col_bad".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U32) },
+                ],
+                directives: crate::codegen::ir::KernelDirectives::default(),
+                extern_shared_sym: None,
+                reg_decls: vec![
+                    crate::codegen::ir::PtxRegDecl::named(crate::codegen::ir::PtxType::Pred, &["%p_ok", "%p_bad"]),
+                    crate::codegen::ir::PtxRegDecl::named(crate::codegen::ir::PtxType::U32, &["%r_ext", "%r_c0", "%r_c1", "%r_tn", "%r_tmp", "%r_v0", "%r_v1"]),
+                    crate::codegen::ir::PtxRegDecl::named(crate::codegen::ir::PtxType::U64, &["%rd_o"]),
+                ],
+                body: wrap_body.into(),
+            }],
+        }
+        .emit_text()
+        .unwrap();
+        let wrap_res = run_ptx_grid(
+            &wrap_ptx, [1, 1], 1, 0,
+            &[
+                ("p_out", ParamVal::Buf(0)), ("p_ext", ParamVal::U32(0xffff_fff8)),
+                ("p_col_ok", ParamVal::U32(0xffff_ff80)), ("p_col_bad", ParamVal::U32(0xffff_ffc0)),
+            ],
+            vec![vec![0u8; 12]],
+        );
+        let got_u32 = |off| u32::from_le_bytes(wrap_res.buffers[0][off..off + 4].try_into().unwrap());
+        assert_eq!((got_u32(0), got_u32(4), got_u32(8)), (0x0400_0000, 1, 0));
+
+        let huge_tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm, output_dtype: GemmOutputDType::Bf16,
+            m: 16, n: 128, k: u32::MAX, groups: 2, persistent: true, uses_pdl: false,
+            requested_splits: 1, ..base_stage4_req()
+        };
+        let _ = emit_grouped_tgmm_ptx_with_facts(gspec(huge_tgmm_req), b300).unwrap();
     }
 }
 

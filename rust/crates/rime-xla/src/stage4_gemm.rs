@@ -2214,8 +2214,8 @@ impl PlanResult {
         };
         let (plan, pair) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), *pair,
+        rime_ptx::codegen::cost::gemm_product_seconds_for(
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *pair,
         ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }

@@ -515,12 +515,13 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         target: b300,
         operands: vec![tensor(Dtype::Bf16, &[512, 1024]), tensor(Dtype::Bf16, &[1024, 256])],
         results: vec![tensor(Dtype::Bf16, &[512, 256])],
-        expect_tma: 2,
+        expect_tma: 3,
         expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(512), ScalarU32(256), ScalarU32(1024)],
         ..kn.clone()
     };
     let mut kn_b300_split = kn_b300.clone();
     kn_b300_split.label = "gemm_bf16_b_layout_kn_b300_split";
+    kn_b300_split.expect_tma = 2;
     kn_b300_split.attrs.push(("requested_splits".into(), AttrValue::I64(2)));
     kn_b300_split.expect_bindings = vec![
         Operand(0), Operand(1), KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
@@ -2293,7 +2294,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("relu_sq".into()))],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -2321,7 +2322,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 AttrValue::Str("bias_residual_add".into()),
             )],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -2405,7 +2406,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("geglu_packed".into()))],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -2809,7 +2810,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("persistent".into(), AttrValue::Bool(false)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -2901,6 +2902,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             attrs: vec![
                 ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
                 ("uses_pdl".into(), AttrValue::Bool(true)),
+                ("requested_tile_m".into(), AttrValue::I64(256)),
             ],
             has_inplace_accumulator: false,
             expect_tma: 2,
@@ -3069,7 +3071,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("persistent".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -3098,7 +3100,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("persistent".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -3125,7 +3127,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("persistent".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -3449,7 +3451,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("uses_clc".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -3561,7 +3563,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("tiled_scales".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
