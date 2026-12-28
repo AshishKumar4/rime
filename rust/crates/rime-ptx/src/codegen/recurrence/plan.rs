@@ -987,8 +987,17 @@ pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, b
     if registers <= facts.thread_registers && registers <= facts.block_registers / 128 { bytes } else { 0 }
 }
 
+/// Whether a `ChunkBwdWyKey` launch copies its queries, keys and output adjoint into tiles of their own ahead
+/// of its state's products: on warp tensor cores over one value block (`value_block` the value width), so each
+/// is copied once a key stripe. A warpgroup's products (Hopper's) hold their accumulators in the registers the
+/// copies' addressing would take, and a streamed value block would copy the output's adjoint once a block.
+pub(super) fn wy_copies_ahead(facts: NvidiaTargetFacts, value_block: u32, value_dim: u32) -> bool {
+    !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && value_block == value_dim
+}
+
 /// Keep all loads in flight when they fit. Only a walk whose inputs and carry exceed the
-/// device budget reuses a retired tile. The next stage prefetches the same inputs as the first.
+/// device budget reuses a retired tile, as does a `ChunkBwdWyKey` launch that copies nothing ahead
+/// (`wy_copies_ahead`). The next stage prefetches the same inputs as the first.
 pub(super) fn resident_backward_tiles(
     req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
@@ -996,7 +1005,8 @@ pub(super) fn resident_backward_tiles(
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
     let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
-    let reuse = full.total_bytes > facts.max_smem_bytes;
+    let reuse = full.total_bytes > facts.max_smem_bytes
+        || (is_wy_key && !wy_copies_ahead(facts, vb, req.value_dim));
     backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers)
 }
 
