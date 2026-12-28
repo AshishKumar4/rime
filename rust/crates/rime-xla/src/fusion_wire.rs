@@ -2705,15 +2705,24 @@ mod tests {
             Some(crate::plan::plan_region_with_output_dims(&request).unwrap())
         };
         let auto = planned(&graph, false).unwrap();
-        assert!(auto.splits.unwrap() > 1);
+        let auto_splits = auto.splits.unwrap();
+        assert!(auto_splits > 1);
         let PlanOutcome::Accepted(plan) = auto.outcome else { panic!("unadmitted product") };
         assert_eq!(plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
-        assert_eq!(plan.scratch_buffers[0].size_bytes, 64 * 2048 * 4);
-        assert_eq!(planned(&graph, true).unwrap().splits, Some(1));
+        assert_eq!(plan.scratch_buffers[0].size_bytes, u64::from(auto_splits) * 64 * 2048 * 4);
+        let det = planned(&graph, true).unwrap();
+        let det_splits = det.splits.unwrap();
+        assert!(det_splits > 1, "deterministic dense product splits via ordered partial planes");
+        let PlanOutcome::Accepted(det_plan) = det.outcome else { panic!("unadmitted deterministic product") };
+        assert_eq!(det_plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
+        assert_eq!(det_plan.scratch_buffers[0].size_bytes, u64::from(det_splits) * 64 * 2048 * 4);
         let Op::Composite { attrs, .. } = &mut graph.nodes.last_mut().unwrap().op else { unreachable!() };
         attrs.push(("requested_splits".into(), AttrVal::I64(3)));
         assert_eq!(planned(&graph, false).unwrap().splits, Some(3));
-        assert!(planned(&graph, true).is_none());
+        let det3 = planned(&graph, true).unwrap();
+        assert_eq!(det3.splits, Some(3));
+        let PlanOutcome::Accepted(det3_plan) = det3.outcome else { panic!("unadmitted deterministic requested_splits=3") };
+        assert_eq!(det3_plan.scratch_buffers[0].size_bytes, 3 * 64 * 2048 * 4);
     }
 
     /// MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to

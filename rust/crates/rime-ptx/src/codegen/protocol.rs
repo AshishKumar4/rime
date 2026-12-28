@@ -1157,6 +1157,30 @@ pub fn emitted_work(
     Ok(tally.work())
 }
 
+/// Whether `abi` is a closed, static-grid launch (fixed grid on all axes, fixed scalars, no free
+/// operand/result dims) producing a non-commuting scratch buffer. Such launches admit one shape and
+/// are verified exhaustively across all clusters (with `Followers` replay, `strict_unwritten`, and
+/// both cross-cluster and intra-cluster write-once race checks) instead of affine slab matching.
+fn closed_static_noncommuting_producer(
+    program: &Program<'_>,
+    launch: &Launch,
+    abi: &FormalKernelAbi,
+    scratch_base: usize,
+) -> bool {
+    let has_open_abi = matches!(
+        abi_wide_scope(abi, launch.grid),
+        AffineScope::AbiWide { fixed_axes, fixed_params, .. }
+            if fixed_axes.contains(&false) || fixed_params.contains(&false)
+    );
+    if has_open_abi || !free_dims(abi).is_empty() {
+        return false;
+    }
+    scratch_targets(abi, scratch_base, false).into_iter().any(|t| {
+        let spec = &abi.scratch_specs[t.scratch];
+        spec.writes_output && !is_commuting_scratch(program, launch, spec, t.buffer)
+    })
+}
+
 /// Verifies scratch safety, natural alignment, cross-cluster race freedom (write-write and
 /// read-write), and (for uninitialized producer scratches) complete coverage for a concrete
 /// bound launch. Uses exhaustive simulation for `<= FULL_SCRATCH_CLUSTERS` clusters and exact
@@ -1237,7 +1261,9 @@ pub fn verify_launch_scratch_coverage(
     if other.is_empty() {
         return Ok(());
     }
-    if total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS) {
+    if total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS)
+        || closed_static_noncommuting_producer(&program, &launch, abi, scratch_base)
+    {
         launch.track_scratch_races = other.iter().any(|t| abi.scratch_specs[t.scratch].writes_output);
         let mut origins = Vec::with_capacity(total_clusters as usize);
         for z in 0..(grid[2] / cluster[2]) {
@@ -2357,8 +2383,9 @@ impl Audit<'_> {
         let total_clusters = u64::from(grid[0] / cluster[0])
             * u64::from(grid[1] / cluster[1])
             * u64::from(grid[2] / cluster[2]);
-        let run_all_clusters =
-            !abi.scratch_specs.is_empty() && total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS);
+        let run_all_clusters = !abi.scratch_specs.is_empty()
+            && (total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS)
+                || closed_static_noncommuting_producer(self.program, &launch, abi, scratch_base));
         if let Clusters::Along(axis) = clusters
             && (run_all_clusters || grid[axis] / cluster[axis] <= CLUSTERS_PER_AXIS)
         {
@@ -4554,6 +4581,30 @@ mod tests {
         let uninit_err = audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, read_then_write_body.into())
             .expect_err("read-before-write on uninitialized scratch must fail even with full write coverage");
         assert!(uninit_err.contains("reads uninitialized"), "{uninit_err}");
+        // Intra-cluster duplicate write to an uninitialized write-once scratch must fail race
+        // detection even when every byte is covered and no two clusters overlap.
+        let dup_write_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        let dup_err = audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, dup_write_body.into())
+            .expect_err("intra-cluster duplicate write on write-once scratch must fail");
+        assert!(dup_err.contains("race"), "{dup_err}");
         let mut init_rw_abi = abi.clone();
         init_rw_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, true);
         assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, read_then_write_body.into()).is_ok());

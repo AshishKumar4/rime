@@ -38,8 +38,8 @@ use std::ops::Range;
 
 pub(crate) use affine::{
     AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, effective_dim_rule,
-    only_reads_from, only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
-    verify_reduction_bounds_sound,
+    only_reads_from, only_reduces_into, verify_affine_scratch_coverage,
+    verify_affine_scratch_coverage_classified, verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
@@ -1975,17 +1975,22 @@ impl Bytes {
     }
 }
 
-/// Sparse set of half-open byte intervals `[start, end)` for O(touched ranges) cross-cluster
-/// scratch race detection without allocating full-buffer bitmaps.
+/// Sparse set of half-open byte intervals `[start, end)` for O(touched ranges) scratch race
+/// detection without allocating full-buffer bitmaps. Also sums raw candidate store widths prior
+/// to coalescing so write-once scratches detect intra-cluster duplicate/overlapping writes.
 #[derive(Debug, Clone, Default)]
-struct Spans(Vec<(usize, usize)>);
+struct Spans {
+    ranges: Vec<(usize, usize)>,
+    total_bytes: u64,
+}
 
 impl Spans {
     fn insert(&mut self, span: Range<usize>) {
         if span.start >= span.end {
             return;
         }
-        if let Some(last) = self.0.last_mut()
+        self.total_bytes = self.total_bytes.saturating_add((span.end - span.start) as u64);
+        if let Some(last) = self.ranges.last_mut()
             && span.start <= last.1
             && last.0 <= span.end
         {
@@ -1993,7 +1998,7 @@ impl Spans {
             last.1 = last.1.max(span.end);
             return;
         }
-        self.0.push((span.start, span.end));
+        self.ranges.push((span.start, span.end));
     }
 
     fn insert_lanes(&mut self, mask: u32, at: &[u64; LANES], bytes: u32) {
@@ -2001,29 +2006,37 @@ impl Spans {
     }
 
     fn normalize(&mut self) {
-        if self.0.len() <= 1 {
+        if self.ranges.len() <= 1 {
             return;
         }
-        self.0.sort_unstable_by_key(|&(s, _)| s);
+        self.ranges.sort_unstable_by_key(|&(s, _)| s);
         let mut write = 0usize;
-        for i in 1..self.0.len() {
-            let (s, e) = self.0[i];
-            if s <= self.0[write].1 {
-                self.0[write].1 = self.0[write].1.max(e);
+        for i in 1..self.ranges.len() {
+            let (s, e) = self.ranges[i];
+            if s <= self.ranges[write].1 {
+                self.ranges[write].1 = self.ranges[write].1.max(e);
             } else {
                 write += 1;
-                self.0[write] = (s, e);
+                self.ranges[write] = (s, e);
             }
         }
-        self.0.truncate(write + 1);
+        self.ranges.truncate(write + 1);
+    }
+
+    fn union_bytes(&self) -> u64 {
+        self.ranges.iter().map(|&(s, e)| (e - s) as u64).sum()
+    }
+
+    fn first_byte(&self) -> Option<usize> {
+        self.ranges.first().map(|&(s, _)| s)
     }
 
     /// First overlapping byte between two normalized interval lists.
     fn first_intersection(&self, other: &Self) -> Option<usize> {
         let (mut i, mut j) = (0, 0);
-        while i < self.0.len() && j < other.0.len() {
-            let (a0, a1) = self.0[i];
-            let (b0, b1) = other.0[j];
+        while i < self.ranges.len() && j < other.ranges.len() {
+            let (a0, a1) = self.ranges[i];
+            let (b0, b1) = other.ranges[j];
             let lo = a0.max(b0);
             if lo < a1.min(b1) {
                 return Some(lo);
@@ -2041,14 +2054,17 @@ impl Spans {
     /// the same translation, so normalized spans stay ordered.
     fn translated(&self, by: u64) -> Self {
         let moved = |offset: usize| (offset as u64).wrapping_add(by) as usize;
-        Self(self.0.iter().map(|&(start, end)| (moved(start), moved(end))).collect())
+        Self {
+            ranges: self.ranges.iter().map(|&(start, end)| (moved(start), moved(end))).collect(),
+            total_bytes: self.total_bytes,
+        }
     }
 
     fn union_with(&mut self, other: &Self) {
-        if other.0.is_empty() {
+        if other.ranges.is_empty() {
             return;
         }
-        self.0.extend_from_slice(&other.0);
+        self.ranges.extend_from_slice(&other.ranges);
         self.normalize();
     }
 }
@@ -4981,13 +4997,19 @@ impl<'a> Machine<'a> {
                 w.normalize();
                 r.normalize();
                 a.normalize();
+                // For uninitialized write-once scratches, raw candidate store width exceeding the
+                // normalized union length proves an intra-cluster overlapping/duplicate write.
+                let intra_race = (!self.launch.buffers[buffer].initialized
+                    && w.total_bytes > w.union_bytes())
+                    .then(|| w.first_byte().unwrap_or(0));
                 let clusters = std::iter::once((self.index, 0)).chain(self.followers.offsets(buffer));
                 for (index, by) in clusters {
                     let acc = self.coverage.launches[index].scratch_access[buffer].as_mut().unwrap();
+                    let race = intra_race.map(|b| (b as u64).wrapping_add(by) as usize);
                     if by == 0 {
-                        acc.merge(w, r, a, None);
+                        acc.merge(w, r, a, race);
                     } else {
-                        acc.merge(&w.translated(by), &r.translated(by), &a.translated(by), None);
+                        acc.merge(&w.translated(by), &r.translated(by), &a.translated(by), race);
                     }
                 }
             }

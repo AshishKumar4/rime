@@ -829,11 +829,22 @@ fn build_stage4_gemm_abi_and_params(
             same_dtype_as_arg: b_same_as_a,
         },
     ];
-    if launch.finishes() {
-        // A finish of the planned product's shape, its extents fixed, as the sums it reads were planned at
-        // (`Stage4GemmPlan`): its addresses of the sums, rows of N, affine in its blocks.
+    let ordered_splits = launch.ordered_splits(plan.splits);
+    let ordered_sums = launch.is_sums() && ordered_splits > 1;
+    let b_n_fixed = if parted { req.n / 2 } else { req.n };
+    if launch.finishes() || ordered_sums {
+        // A finish (and an ordered partial-plane sums launch paired with it) fixes its planned
+        // extents as planned (`Stage4GemmPlan`) so its `[S, M, N]` scratch is closed and
+        // exhaustively verified across all clusters.
         arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
-        arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(req.n.into());
+        arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(b_n_fixed.into());
+        if ordered_sums {
+            arg_specs[0].dims[1] = match hooks.packed_depth(req) {
+                Some(planned) => planned,
+                None if req.dtype.is_block_scaled_fp4() => DimConstraint::LogicalFixed(req.k.into()),
+                None => DimConstraint::Fixed(req.k.into()),
+            };
+        }
     }
     if tma_box_m < tile_box_m {
         // A's box holds its rows, and no more of them.
@@ -974,16 +985,15 @@ fn build_stage4_gemm_abi_and_params(
     }
     // The product's FP32 sums in scratch: `[M, N]` zeroed for unordered atomic split-K, or
     // `[S, M, N]` disjoint planes with `needs_initialized = false` for ordered split-K.
-    let ordered_splits = launch.ordered_splits(plan.splits);
     let sums = || FormalScratchSpec {
         min_align: 16,
         size_factors: [
             ScratchFactor::ArgDim { arg: 0, dim: 0 },
             ScratchFactor::ArgDim { arg: 1, dim: b_n_dim },
-            ScratchFactor::Fixed(4),
-            if ordered_splits > 1 { ScratchFactor::Fixed(ordered_splits.into()) } else { ScratchFactor::One },
+            ScratchFactor::Fixed(4u64.saturating_mul(u64::from(ordered_splits.max(1)))),
+            ScratchFactor::One,
         ],
-        needs_initialized: ordered_splits <= 1,
+        needs_initialized: ordered_splits <= 1 || launch.finishes(),
         writes_output: launch.is_sums(),
     };
     let mut scratch_specs = Vec::new();
@@ -1049,8 +1059,8 @@ fn build_stage4_gemm_abi_and_params(
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
     ]);
-    if launch.finishes() {
-        scalar_rules.extend([req.m, req.n, req.k].map(ScalarParamRule::Fixed));
+    if launch.finishes() || ordered_sums {
+        scalar_rules.extend([req.m, b_n_fixed, req.k].map(ScalarParamRule::Fixed));
     } else {
         scalar_rules.extend([
             ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
@@ -1105,6 +1115,14 @@ fn build_stage4_gemm_abi_and_params(
             GridDimRule::Fixed(plan.active_ctas),
             GridDimRule::Fixed(1),
             GridDimRule::Fixed(1),
+        ]
+    } else if ordered_sums {
+        let tiles_n = req.n.div_ceil(plan.tile_n);
+        let tiles_m = req.m.div_ceil(plan.tile_m);
+        [
+            GridDimRule::Fixed(tiles_n.saturating_mul(cta_div)),
+            GridDimRule::Fixed(tiles_m),
+            GridDimRule::Fixed(plan.splits.max(1)),
         ]
     } else {
         [
@@ -3344,10 +3362,9 @@ fn plan_dense(
         None => Launch::Whole,
     };
     let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
-        // An unsplit tile may stand for the direct implementation
-        // only if one was admitted. Otherwise keep searching for an
-        // FP32 tile with a real split and a separate finish.
-        if matches!(finish, Some((_, false, _))) && plan.splits == 1 {
+        // A split-pair `Sums` launch must actually split K (`splits > 1`); `plan_pair_mode`
+        // compares the best split pair against `direct` directly with `gemm_product_seconds_mode`.
+        if finish.is_some() && plan.splits <= 1 {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         let ef = plan.exec_family();
@@ -3816,13 +3833,57 @@ fn plan_pair<'a>(
     if deterministic {
         return plan_pair_mode(spec, facts, hooks, true);
     }
-    if let Some(atomic) = plan_pair_mode(spec, facts, hooks, false)? {
-        return Ok(Some(atomic));
+    let atomic = plan_pair_mode(spec, facts, hooks, false)?;
+    if spec.req.requested_splits != 0 {
+        return Ok(atomic);
     }
-    if spec.req.requested_splits == 0 {
-        return plan_pair_mode(spec, facts, hooks, true);
+    let ordered = plan_pair_mode(spec, facts, hooks, true)?;
+    let price = |item: &(SplitPair<PlannedGemmKernel>, Stage4GemmSpec, Hooks<'a>, u32), mode| {
+        item.0.sums.launch_plan.as_ref().and_then(|plan| {
+            crate::codegen::cost::gemm_product_seconds_mode(
+                &spec.req, plan, &facts, spec.b_kn, hooks, mode,
+            ).ok().flatten()
+        })
+    };
+    match (atomic, ordered) {
+        (Some(a), Some(o)) => {
+            let a_s = price(&a, crate::codegen::cost::PairMode::Atomic);
+            let o_s = price(&o, crate::codegen::cost::PairMode::Ordered);
+            if matches!((a_s, o_s), (Some(as_), Some(os_)) if os_ < as_) {
+                Ok(Some(o))
+            } else {
+                Ok(Some(a))
+            }
+        }
+        (Some(a), None) => Ok(Some(a)),
+        (None, Some(o)) => {
+            // When `atomic` is `None` (e.g., plain F32 `splits_itself` runs single-launch
+            // reduction without a finish kernel), compare ordered `SplitPair` against the actual
+            // single-launch whole/atomic plan rather than unconditionally taking 2 launches.
+            let whole_plan = plan_dense(hooked_spec(spec, hooks), facts, hooks, None)
+                .ok()
+                .and_then(|k| k.launch_plan);
+            let w_s = whole_plan.as_ref().and_then(|plan| {
+                crate::codegen::cost::gemm_product_seconds_mode(
+                    &spec.req,
+                    plan,
+                    &facts,
+                    spec.b_kn,
+                    hooks,
+                    crate::codegen::cost::PairMode::Whole,
+                )
+                .ok()
+                .flatten()
+            });
+            let o_s = price(&o, crate::codegen::cost::PairMode::Ordered);
+            if w_s.is_none() || matches!((w_s, o_s), (Some(ws), Some(os)) if os < ws) {
+                Ok(Some(o))
+            } else {
+                Ok(None)
+            }
+        }
+        (None, None) => Ok(None),
     }
-    Ok(None)
 }
 
 /// Plans the split pair (`SplitPair`) of a dense product running `hooks`, without emitting PTX.

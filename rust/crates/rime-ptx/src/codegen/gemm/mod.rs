@@ -2437,34 +2437,46 @@ mod tests {
             round_pre_act: false,
         };
 
-        // 1. Underfilled H100 shapes auto-select ordered partial-plane SplitPair under deterministic=true
-        //    (including K=256/tile64=4 steps and plain F32), with zero memset and zero atomics; explicit
-        //    requested_splits=1 stays unsplit.
+        // 1. Underfilled H100 shapes admit ordered partial-plane SplitPair under deterministic=true
+        //    (explicit `K=256/tile64=4` lifting the `k_tiles >= 8` cliff, plus automatic selection on
+        //    deeper BF16 and plain F32), with zero memset and zero atomics; explicit
+        //    `requested_splits=1` stays unsplit.
         let p256 = emit_stage4_gemm_pair_for(
-            make(TargetSm::Sm90a, 256, 384, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
+            make(TargetSm::Sm90a, 256, 384, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, 4),
             h100,
             Hooks::default(),
             true,
         )
         .unwrap()
-        .expect("256x384x256 H100 deterministic must select ordered SplitPair");
+        .expect("256x384x256 H100 deterministic requested_splits=4 must emit ordered SplitPair");
         assert!(!p256.zero_scratch && !p256.sums.formal_abi.scratch_specs[0].needs_initialized);
         assert!(!p256.sums.ptx_text.contains("red.global"), "ordered sums must emit zero atomics");
         assert_eq!(p256.scratch_bytes, 4 * 256 * 384 * 4);
 
-        let p192 = emit_stage4_gemm_pair_for(
-            make(TargetSm::Sm90a, 192, 128, 512, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
+        let p8192 = plan_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 128, 128, 8192, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
             h100,
             Hooks::default(),
             true,
         )
         .unwrap()
-        .expect("192x128x512 H100 deterministic must select ordered SplitPair");
-        assert!(!p192.zero_scratch);
-        assert_eq!(p192.scratch_bytes, 8 * 192 * 128 * 4);
+        .expect("128x128x8192 H100 deterministic must auto-select ordered SplitPair");
+        assert!(!p8192.zero_scratch);
+
+        let p64 = emit_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 64, 128, 8192, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("64x128x8192 H100 deterministic must select ordered SplitPair");
+        assert!(!p64.zero_scratch);
+        let p64_splits = p64.scratch_bytes / (64 * 128 * 4);
+        assert!(p64_splits > 1 && p64.scratch_bytes == p64_splits * 64 * 128 * 4);
 
         let pf32 = plan_stage4_gemm_pair_for(
-            make(TargetSm::Sm90a, 192, 128, 512, GemmOutputDType::F32, GemmEpilogue::Plain, 0),
+            make(TargetSm::Sm90a, 64, 128, 8192, GemmOutputDType::F32, GemmEpilogue::Plain, 0),
             h100,
             Hooks::default(),
             true,
@@ -2474,7 +2486,7 @@ mod tests {
         assert!(!pf32.zero_scratch);
         assert!(
             plan_stage4_gemm_pair_for(
-                make(TargetSm::Sm90a, 192, 128, 512, GemmOutputDType::Bf16, GemmEpilogue::Plain, 1),
+                make(TargetSm::Sm90a, 64, 128, 8192, GemmOutputDType::Bf16, GemmEpilogue::Plain, 1),
                 h100,
                 Hooks::default(),
                 true,
@@ -2500,7 +2512,7 @@ mod tests {
                         requested_tile_m: 64,
                         requested_tile_n: if ep.is_gated_packed() { 128 } else { 64 },
                         requested_tile_k: 64,
-                        requested_stages: 2,
+                        requested_stages: 0,
                         ..make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits).req
                     },
                     ..make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits)

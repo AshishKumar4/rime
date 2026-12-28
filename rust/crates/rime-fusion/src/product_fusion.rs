@@ -210,7 +210,7 @@ pub fn fuse_products(
             out.push(rep);
             continue;
         }
-        let (mut mm, require_hook) = match &node.op {
+        let (mm, require_hook) = match &node.op {
             Op::Dot(dims) => match match_dense_matmul(graph, node.id, dims) {
                 Some(mm) => (mm, false),
                 None => continue,

@@ -1860,6 +1860,93 @@ pub(crate) fn ordered_split_count(
     )
 }
 
+/// Exact stage ceiling for a closed-ABI ordered partial-plane `Sums` launch: never allocate more
+/// SMEM stages than the maximum K-steps any single CTA executes across its assigned `(tile, split)`
+/// work items (`LiveBuffers`), and cap Hopper to `<= 2` stages when every split runs only 1 K-step
+/// (so `consume_wgmma_pipelined` never emits an unreachable `%p_held` arrival).
+fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
+    let k_tiles = req.k.div_ceil(plan.tile_k);
+    let splits = plan.splits.max(1);
+    let max_steps = k_tiles.div_ceil(splits).max(1);
+    let max_cta_steps = if plan.persistent
+        && matches!(
+            plan.exec_family(),
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+        )
+    {
+        let tiles_m = req.m.div_ceil(plan.tile_m);
+        let tiles_n = req.n.div_ceil(plan.tile_n);
+        let total_work = tiles_m.saturating_mul(tiles_n).saturating_mul(splits);
+        let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let active_clusters = (plan.active_ctas / cta_div).max(1);
+        let (base, rem) = (k_tiles / splits, k_tiles % splits);
+        let mut best = 0u32;
+        for c in 0..active_clusters.min(total_work) {
+            let mut sum = 0u32;
+            let mut w = c;
+            while w < total_work {
+                sum = sum.saturating_add(base + u32::from((w % splits) < rem));
+                if sum >= plan.stages {
+                    break;
+                }
+                w = w.saturating_add(active_clusters);
+            }
+            best = best.max(sum);
+            if best >= plan.stages {
+                break;
+            }
+        }
+        best.max(1)
+    } else {
+        max_steps
+    };
+    if matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma) && max_steps == 1 {
+        max_cta_steps.min(2)
+    } else {
+        max_cta_steps
+    }
+}
+
+/// Derives `(asked, plan, b_swizzle)` for `asked` under `pair_mode`, applying both ordered split
+/// selection and closed-ABI ordered stage capping before ranking so pricing matches emitted code.
+fn derive_gemm_tile_for_mode(
+    mut asked: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+    b_layout: (bool, u8),
+    reads: GemmReads,
+    pair_mode: PairMode,
+) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    let (mut plan, mut swz) = gemm_tile(asked, *facts, b_layout, reads, pair_mode.is_pair())?;
+    if pair_mode == PairMode::Ordered {
+        if asked.requested_splits == 0 {
+            let s = ordered_split_count(&asked, facts, &plan);
+            if s > 1 && s != plan.splits {
+                let split_asked = GemmPlanRequest { requested_splits: s, ..asked };
+                if let Ok((splan, sswz)) = gemm_tile(split_asked, *facts, b_layout, reads, true) {
+                    asked = split_asked;
+                    plan = splan;
+                    swz = sswz;
+                }
+            }
+        }
+        if plan.splits > 1 {
+            let cap = ordered_sums_stage_cap(&asked, &plan);
+            if asked.requested_stages > cap {
+                return Err(GemmPlanError::SmemBudgetExceeded);
+            }
+            if asked.requested_stages == 0 && plan.stages > cap {
+                let stage_asked = GemmPlanRequest { requested_stages: cap, ..asked };
+                if let Ok((splan, sswz)) = gemm_tile(stage_asked, *facts, b_layout, reads, true) {
+                    asked = stage_asked;
+                    plan = splan;
+                    swz = sswz;
+                }
+            }
+        }
+    }
+    Ok((asked, plan, swz))
+}
+
 fn rank_dense_gemm_tiles_pass(
     req: GemmPlanRequest,
     facts: &NvidiaTargetFacts,
@@ -1902,24 +1989,14 @@ fn rank_dense_gemm_tiles_pass(
         Some((_, false)) => PairMode::Atomic,
         Some((_, true)) => PairMode::Ordered,
     };
-    let ordered = pair_mode == PairMode::Ordered;
     let finish_req = finish.map(|(r, _)| r);
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
     let price = |tile: &GemmLaunchPlan| product_price(
         finish_req.as_ref().unwrap_or(&req), tile, facts, b_layout.0, (reads, hooks), pair_mode, rank_key,
     );
     let derive = |asked: GemmPlanRequest| -> Result<(GemmLaunchPlan, Option<SwizzleMode>, u32), GemmPlanError> {
-        let (plan, swz) = gemm_tile(asked, *facts, b_layout, reads, pair_mode.is_pair())?;
-        if ordered && asked.requested_splits == 0 {
-            let s = ordered_split_count(&asked, facts, &plan);
-            if s > 1 && s != plan.splits {
-                let split_asked = GemmPlanRequest { requested_splits: s, ..asked };
-                if let Ok((splan, sswz)) = gemm_tile(split_asked, *facts, b_layout, reads, true) {
-                    return Ok((splan, sswz, s));
-                }
-            }
-        }
-        Ok((plan, swz, asked.requested_splits))
+        let (eff, plan, swz) = derive_gemm_tile_for_mode(asked, facts, b_layout, reads, pair_mode)?;
+        Ok((plan, swz, eff.requested_splits))
     };
     let mut derived: Vec<(GemmLaunchPlan, Option<GemmTileChoice>)> = Vec::new();
     let mut has_part_rows = false;
@@ -2192,25 +2269,17 @@ pub(crate) fn cheapest_gemm_launch(
     finish: Option<(GemmPlanRequest, bool)>,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    let ordered = finish.is_some_and(|(_, ord)| ord);
+    let pair_mode = match finish {
+        None => PairMode::Whole,
+        Some((_, false)) => PairMode::Atomic,
+        Some((_, true)) => PairMode::Ordered,
+    };
     if !matches!(
         req.kind,
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
     ) || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
     {
-        let (mut plan, mut swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some())?;
-        let mut asked = req;
-        if ordered && req.requested_splits == 0 {
-            let s = ordered_split_count(&req, facts, &plan);
-            if s > 1 && s != plan.splits {
-                let split_req = GemmPlanRequest { requested_splits: s, ..req };
-                if let Ok((splan, sswz)) = gemm_tile(split_req, *facts, b_layout, reads, true) {
-                    asked = split_req;
-                    plan = splan;
-                    swz = sswz;
-                }
-            }
-        }
+        let (asked, plan, swz) = derive_gemm_tile_for_mode(req, facts, b_layout, reads, pair_mode)?;
         admit(&plan, swz)?;
         return Ok((asked, plan, swz));
     }
@@ -2233,11 +2302,13 @@ pub(crate) fn cheapest_gemm_launch(
                     ..req
                 },
             };
-            let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, finish.is_some()) else {
+            let Ok((eff, plan, swz)) =
+                derive_gemm_tile_for_mode(asked, facts, b_layout, reads, pair_mode)
+            else {
                 continue;
             };
             match admit(&plan, swz) {
-                Ok(()) => return Some((asked, plan, swz)),
+                Ok(()) => return Some((eff, plan, swz)),
                 Err(err) if tile.is_none() => own_admit_err = Some(err),
                 Err(_) => {}
             }
@@ -7727,15 +7798,18 @@ mod tests {
             );
         }
 
-        // 3. H100 64-row medium projections stay unsplit once `memset` + `finish` step/fixed/handoff are priced.
+        // 3. H100 64-row medium projections: shallow `64x4096x2560 kn` stays unsplit even with
+        //    zero-memset ordered SplitPair; deeper `64x9216x2560 kn` (20 tiles on 132 SMs) beats
+        //    unsplit only via zero-memset zero-atomic ordered SplitPair (`!zero_scratch`).
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-        for (m, k, n) in [(64u32, 9216u32, 2560u32), (64, 4096, 2560)] {
-            let spec_h = make_spec(TargetSm::Sm90a, m, k, n);
-            assert!(
-                plan_stage4_gemm_pair(spec_h, h100, Hooks::default()).unwrap().is_none(),
-                "H100 {m}x{k}x{n} kn must stay unsplit instead of paying memset+finish overhead"
-            );
-        }
+        assert!(
+            plan_stage4_gemm_pair(make_spec(TargetSm::Sm90a, 64, 4096, 2560), h100, Hooks::default()).unwrap().is_none(),
+            "H100 64x4096x2560 kn must stay unsplit instead of paying finish overhead"
+        );
+        let h9216 = plan_stage4_gemm_pair(make_spec(TargetSm::Sm90a, 64, 9216, 2560), h100, Hooks::default())
+            .unwrap()
+            .expect("H100 64x9216x2560 kn (20 tiles on 132 SMs) selects zero-memset ordered SplitPair");
+        assert!(!h9216.zero_scratch, "H100 64x9216x2560 kn must skip atomic memset via ordered SplitPair");
 
         // 4. Legal partially pinned `sm_86` tiles (`128x144`, `stages=4`, auto K) still find `tile_k=32`
         //    (clean 0 B spill on the planned `sm_86` 256x4096x151936 vocab head is verified by ptxas in ptxas_codegen_cert).
