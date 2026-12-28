@@ -66,6 +66,31 @@ use crate::codegen::tma::{
     tma_atom_subtile_offset,
 };
 
+/// Bytes of A shared memory zeroed serially per physical CTA before `bar.sync 0` in
+/// `build_ws_tcgen05_kernel` (`L_ZERO_A`) for dense Blackwell TMA launches where
+/// `dense_a_box_rows < local_m` (exact unloaded tail complement across all stages).
+pub(crate) fn blackwell_dense_a_zero_bytes_per_cta(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+) -> u32 {
+    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !req.kind.is_dense()
+        || !plan.uses_tma
+    {
+        return 0;
+    }
+    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let local_m = plan.tile_m / cta_div;
+    let a_box_rows = dense_a_box_rows(req, plan);
+    if a_box_rows >= local_m {
+        return 0;
+    }
+    req.dtype
+        .checked_tile_bytes((local_m - a_box_rows).saturating_mul(plan.tile_k))
+        .unwrap_or(0)
+        .saturating_mul(plan.stages)
+}
+
 /// Execution pipeline topology derived from `(req, exec_family, uses_tma)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineMode {
@@ -2969,17 +2994,31 @@ fn build_ws_tcgen05_kernel(
     }
     body.push("L_AFTER_MBAR:".into());
     if a_copied || (a_uses_tma && a_box_rows < local_m) {
-        // Each stage's A tile zeroed once: a gathered tile copies only its whole groups of eight rows, and a few-row
-        // dense TMA product loads only `a_box_rows < local_m` rows; the tensor cores read all `local_m` rows.
+        // Gathered/staged A zeroes all `a_bytes` per stage; dense TMA loads `[0, a_box_rows)`
+        // of each swizzle atom, so zero only its unloaded tail `[a_box_rows, local_m)`.
+        let (limit_bytes, num_atoms, a_atom_bytes, tail_base) = if a_copied {
+            (a_bytes, 1u32, 0u32, 0u32)
+        } else {
+            let atom_bytes = tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+            let num_atoms = row_bytes.checked_div(atom_bytes).unwrap_or(1);
+            (
+                (local_m - a_box_rows) * atom_bytes,
+                num_atoms,
+                local_m * atom_bytes,
+                a_box_rows * atom_bytes,
+            )
+        };
         body.push("mov.b32 %r_pk0, 0;".into());
         body.push("shl.b32 %r_off, %r_tid, 4;".into());
         body.push("L_ZERO_A:".into());
-        body.push(format!("setp.ge.u32 %p_v, %r_off, {a_bytes};"));
+        body.push(format!("setp.ge.u32 %p_v, %r_off, {limit_bytes};"));
         body.push("@%p_v bra L_ZEROED_A;".into());
         body.push("add.u32 %r_dst, %r_smem, %r_off;".into());
         for s in 0..stages {
-            let at_stage = at("%r_dst", s * stage_stride);
-            body.push(format!("st.shared.v4.b32 {at_stage}, {{%r_pk0, %r_pk0, %r_pk0, %r_pk0}};"));
+            for a in 0..num_atoms {
+                let at_stage = at("%r_dst", s * stage_stride + a * a_atom_bytes + tail_base);
+                body.push(format!("st.shared.v4.b32 {at_stage}, {{%r_pk0, %r_pk0, %r_pk0, %r_pk0}};"));
+            }
         }
         body.push(format!("add.u32 %r_off, %r_off, {};", 16 * plan.threads_per_block));
         body.push("bra L_ZERO_A;".into());
