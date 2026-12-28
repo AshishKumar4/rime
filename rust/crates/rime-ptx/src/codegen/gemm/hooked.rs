@@ -150,10 +150,10 @@ impl Packing {
             _ => return None,
         };
         let packing = Self { group, words, planes: [Some(p0), p1] };
-        (group > 0 && words > 0 && packing.tiles()).then_some(packing)
+        packing.is_valid().then_some(packing)
     }
 
-    /// Parses canonical wire text `g{group} w{words} p{bits}.{words}.{offset}[ p...]` into a `Packing`.
+    /// Parses canonical wire text `g{group} w{words} p{bits}.{words}.{offset}[ p...]` into a validated `Packing`.
     pub fn parse(text: &str) -> Option<Self> {
         let mut fields = text.split(' ');
         let group = fields.next()?.strip_prefix('g')?.parse().ok()?;
@@ -171,7 +171,8 @@ impl Packing {
                 return None;
             }
         }
-        Some(Self { group, words, planes })
+        let packing = Self { group, words, planes };
+        packing.is_valid().then_some(packing)
     }
 
     /// Formats this packing in canonical wire text (`g{group} w{words} p{bits}.{words}.{offset}...`).
@@ -183,9 +184,9 @@ impl Packing {
         out
     }
 
-    /// Whether this packing's planes tile `group` within `words` without overlap.
+    /// Whether this packing has at least one plane and its planes tile `group` within `words` without overlap.
     pub fn is_valid(&self) -> bool {
-        self.group > 0 && self.words > 0 && self.tiles()
+        self.group > 0 && self.words > 0 && self.planes[0].is_some() && self.tiles()
     }
 
     /// Whether each stream's blocks tile its groups within the group's words: a group whole blocks of each
@@ -965,5 +966,23 @@ pub fn epilogue_element(
             }
             reg.to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Packing, Plane};
+
+    #[test]
+    fn packing_parse_and_from_planes_enforce_validity_at_boundary() {
+        let nvfp4 = Packing::parse("g16 w2 p4.1.0").expect("valid nvfp4 packing");
+        assert_eq!(nvfp4.format(), "g16 w2 p4.1.0");
+        assert_eq!(
+            Packing::from_planes(16, 2, &[Plane { bits: 4, words: 1, offset: 0 }]),
+            Some(nvfp4)
+        );
+        assert!(Packing::parse("g16 w2 p3.1.0").is_none(), "non-divisor bit width must be rejected");
+        assert!(Packing::parse("g16 w2").is_none(), "zero-plane packing must be rejected");
+        assert!(Packing::from_planes(16, 2, &[]).is_none());
     }
 }

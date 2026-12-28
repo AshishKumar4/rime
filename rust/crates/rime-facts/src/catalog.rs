@@ -1523,6 +1523,10 @@ fn links_map(entries: &[(&str, f64)]) -> BTreeMap<String, f64> {
     entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()
 }
 
+/// Measured B200 kernel launch overhead `(fixed, launch, handoff)` in seconds, shared by B200
+/// (measured) and B300 (inferred pending native B300 capture).
+const B200_MEASURED_OVERHEAD: (f64, f64, f64) = (4.29e-6, 1.20e-6, 0.651e-6);
+
 fn b200_clocked() -> Clocked {
     Clocked {
         step: Some(5.41e-6),
@@ -1917,6 +1921,7 @@ fn build_sku_from_pinned_facts(
             spec.clocked = BTreeMap::from([("NVIDIA GH200 480GB".into(), gh200_clocked())]);
         }
         "b200" => {
+            let (fixed, launch, handoff) = B200_MEASURED_OVERHEAD;
             spec.device_kind = "NVIDIA B200".into();
             spec.dense_peaks = peaks_map(&[(
                 "NVIDIA B200",
@@ -1931,10 +1936,10 @@ fn build_sku_from_pinned_facts(
             spec.measured = BTreeMap::from([(
                 "NVIDIA B200".into(),
                 Measured {
-                    fixed: Some(4.29e-6),
+                    fixed: Some(fixed),
                     bytes_per_second: Some(6.593e12),
-                    launch: Some(1.20e-6),
-                    handoff: Some(0.651e-6),
+                    launch: Some(launch),
+                    handoff: Some(handoff),
                     loaded_clock: Some(1.549e9),
                     ..Measured::default()
                 },
@@ -1943,6 +1948,7 @@ fn build_sku_from_pinned_facts(
         }
         "b300" => {
             let b200_clocks = b200_to_b300_clock_scale();
+            let (fixed, launch, handoff) = B200_MEASURED_OVERHEAD;
             spec.device_kind = "NVIDIA B300".into();
             spec.dense_peaks = peaks_map(&[(
                 "NVIDIA B300",
@@ -1957,11 +1963,10 @@ fn build_sku_from_pinned_facts(
             spec.measured = BTreeMap::from([(
                 "NVIDIA B300".into(),
                 Measured {
-                    fixed: Some(4.29e-6),
+                    fixed: Some(fixed),
                     bytes_per_second: facts.dram_stream_bytes_per_sec,
-                    launch: Some(1.20e-6),
-                    handoff: Some(0.651e-6),
-                    loaded_clock: Some(1.549e9 * b200_clocks),
+                    launch: Some(launch),
+                    handoff: Some(handoff),
                     ..Measured::default()
                 },
             )]);
@@ -2051,6 +2056,16 @@ fn build_sku_from_pinned_facts(
             ),
             ProvenanceDep::ClockedGatherScaledByClock,
         );
+        for (field, dep, desc) in [
+            ("measured.fixed", ProvenanceDep::MeasuredFixed, "B200 fixed kernel overhead carried to B300 pending native B300 capture"),
+            ("measured.launch", ProvenanceDep::MeasuredLaunch, "B200 host launch overhead carried to B300 pending native B300 capture"),
+            ("measured.handoff", ProvenanceDep::MeasuredHandoff, "B200 inter-kernel handoff overhead carried to B300 pending native B300 capture"),
+        ] {
+            push_bound(
+                prov(field, ProvenanceKind::Inferred, "NVIDIA B200", UnitKind::Seconds, desc),
+                dep,
+            );
+        }
     } else if sku == "h100" {
         push_bound(
             prov(

@@ -4365,14 +4365,19 @@ private theorem mcast_cluster_fits_spec
     (max_cluster sms tiles_n peers cta_group : Std.U32)
     (hp1 : 1 ≤ peers.val) (hp4 : peers.val ≤ 4)
     (hcg1 : 1 ≤ cta_group.val) (hcg2 : cta_group.val ≤ 2) :
-    codegen.gemm.plan.mcast_cluster_fits max_cluster sms tiles_n peers cta_group ⦃ _ => True ⦄ := by
+    codegen.gemm.plan.mcast_cluster_fits max_cluster sms tiles_n peers cta_group ⦃ b =>
+      b = true → cta_group.val * peers.val ≤ max_cluster.val ∧ cta_group.val * peers.val ≤ sms.val ⦄ := by
   unfold codegen.gemm.plan.mcast_cluster_fits
   have hcl_fit : cta_group.val * peers.val ≤ U32.max := by
     have : cta_group.val * peers.val ≤ 2 * 4 := Nat.mul_le_mul hcg2 hp4
     rw [U32.max_eq]; omega
   step as ⟨cl, hcl⟩
   have hcl_pos : 1 ≤ cl.val := by rw [hcl]; exact Nat.mul_pos hcg1 hp1
+  have hno : (ok false : Result Bool) ⦃ b =>
+      b = true → cta_group.val * peers.val ≤ max_cluster.val ∧ cta_group.val * peers.val ≤ sms.val ⦄ :=
+    (WP.spec_ok _).mpr (fun h => absurd h Bool.false_ne_true)
   have hcheck :
+      cl.val ≤ max_cluster.val → cl.val ≤ sms.val →
       (do
         let i ← sms / cl
         let i1 ← i * cl
@@ -4380,7 +4385,9 @@ private theorem mcast_cluster_fits_spec
         let i3 ← i2 * 10#u64
         let i4 ← lift (UScalar.cast .U64 sms)
         let i5 ← i4 * 9#u64
-        ok (decide (i3 ≥ i5))) ⦃ _ => True ⦄ := by
+        ok (decide (i3 ≥ i5))) ⦃ b =>
+          b = true → cta_group.val * peers.val ≤ max_cluster.val ∧ cta_group.val * peers.val ≤ sms.val ⦄ := by
+    intro hle_mc hle_sm
     have hcl_nz : cl.val ≠ 0 := by omega
     step as ⟨i, hi⟩
     have hm1 : i.val * cl.val ≤ U32.max := by
@@ -4397,14 +4404,17 @@ private theorem mcast_cluster_fits_spec
       have : (UScalar.cast .U64 sms).val ≤ U32.max := by scalar_tac
       rw [U32.max_eq, U64.max_eq] at *; omega
     step as ⟨_, _⟩
+    exact fun _ => ⟨by omega, by omega⟩
   by_cases h1 : cl > max_cluster
-  · simp only [h1, ↓reduceIte, WP.spec_ok]
+  · simp only [h1, ↓reduceIte]; exact hno
   · simp only [h1, ↓reduceIte]
+    have hle_mc : cl.val ≤ max_cluster.val := by scalar_tac
     by_cases h2 : cl > sms
-    · simp only [h2, ↓reduceIte, WP.spec_ok]
+    · simp only [h2, ↓reduceIte]; exact hno
     · simp only [h2, ↓reduceIte]
+      have hle_sm : cl.val ≤ sms.val := by scalar_tac
       by_cases h3 : tiles_n < peers
-      · simp only [h3, ↓reduceIte, WP.spec_ok]
+      · simp only [h3, ↓reduceIte]; exact hno
       · simp only [h3, ↓reduceIte]
         step as ⟨bm, _⟩
         cases bm
@@ -4412,9 +4422,9 @@ private theorem mcast_cluster_fits_spec
           have hp4_fit : peers.val * 4 ≤ U32.max := by rw [U32.max_eq]; omega
           step as ⟨p4, _⟩
           by_cases h4 : tiles_n < p4
-          · simp only [h4, ↓reduceIte, WP.spec_ok]
-          · simp only [h4, ↓reduceIte]; exact hcheck
-        · simp only [↓reduceIte]; exact hcheck
+          · simp only [h4, ↓reduceIte]; exact hno
+          · simp only [h4, ↓reduceIte]; exact hcheck hle_mc hle_sm
+        · simp only [↓reduceIte]; exact hcheck hle_mc hle_sm
 
 @[step]
 private theorem blackwell_a_mcast_cluster_spec
@@ -4423,19 +4433,30 @@ private theorem blackwell_a_mcast_cluster_spec
     (hn : req.n.val > 0) (htn : 8 ≤ tile_n.val)
     (hcg1 : 1 ≤ cta_group.val) (hcg2 : cta_group.val ≤ 2) :
     codegen.gemm.plan.blackwell_a_mcast_cluster req facts tile_n cta_group persistent loaded ⦃ cl =>
-      1 ≤ cl.val ∧ cl.val ≤ 8 ⦄ := by
+      (cl.val = cta_group.val ∨ cl.val = cta_group.val * 2 ∨ cl.val = cta_group.val * 4) ∧
+      1 ≤ cl.val ∧ cl.val ≤ 8 ∧
+      (cl.val > cta_group.val →
+        cl.val ≤ facts.portable_cluster_ctas.val ∧ cl.val ≤ facts.multiprocessors.val ∧
+        req.kind = .Dense ∧ persistent = true ∧ req.uses_clc = false ∧
+        loaded.a_tma = true ∧ loaded.b_tma = true) ⦄ := by
   unfold codegen.gemm.plan.blackwell_a_mcast_cluster
-  have hret : (ok cta_group : Result Std.U32) ⦃ cl => 1 ≤ cl.val ∧ cl.val ≤ 8 ⦄ :=
-    (WP.spec_ok _).mpr ⟨hcg1, by omega⟩
-  cases req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+  have hret : (ok cta_group : Result Std.U32) ⦃ cl =>
+      (cl.val = cta_group.val ∨ cl.val = cta_group.val * 2 ∨ cl.val = cta_group.val * 4) ∧
+      1 ≤ cl.val ∧ cl.val ≤ 8 ∧
+      (cl.val > cta_group.val →
+        cl.val ≤ facts.portable_cluster_ctas.val ∧ cl.val ≤ facts.multiprocessors.val ∧
+        req.kind = .Dense ∧ persistent = true ∧ req.uses_clc = false ∧
+        loaded.a_tma = true ∧ loaded.b_tma = true) ⦄ :=
+    (WP.spec_ok _).mpr ⟨Or.inl rfl, hcg1, by omega, fun h => by omega⟩
+  cases hkd : req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
   all_goals try exact hret
-  cases persistent <;> simp only [Bool.false_eq_true, ↓reduceIte]
+  cases hpr : persistent <;> simp only [Bool.false_eq_true, ↓reduceIte]
   · exact hret
-  cases req.uses_clc <;> simp only [Bool.false_eq_true, ↓reduceIte]
+  cases hclc : req.uses_clc <;> simp only [Bool.false_eq_true, ↓reduceIte]
   swap; · exact hret
-  cases loaded.a_tma <;> simp only [Bool.false_eq_true, ↓reduceIte]
+  cases hat : loaded.a_tma <;> simp only [Bool.false_eq_true, ↓reduceIte]
   · exact hret
-  cases loaded.b_tma <;> simp only [Bool.false_eq_true, ↓reduceIte]
+  cases hbt : loaded.b_tma <;> simp only [Bool.false_eq_true, ↓reduceIte]
   · exact hret
   step as ⟨bps, _⟩
   cases bps
@@ -4456,22 +4477,26 @@ private theorem blackwell_a_mcast_cluster_spec
         step as ⟨tiles_n, _⟩
         apply WP.spec_bind (mcast_cluster_fits_spec facts.portable_cluster_ctas facts.multiprocessors
           tiles_n 4#u32 cta_group (by decide) (by decide) hcg1 hcg2)
-        intro b4 _
+        intro b4 hb4
         cases b4
         · simp only [Bool.false_eq_true, ↓reduceIte]
           apply WP.spec_bind (mcast_cluster_fits_spec facts.portable_cluster_ctas facts.multiprocessors
             tiles_n 2#u32 cta_group (by decide) (by decide) hcg1 hcg2)
-          intro b2 _
+          intro b2 hb2
           cases b2
           · simp only [Bool.false_eq_true, ↓reduceIte]; exact hret
           · simp only [↓reduceIte]
             have hc2_fit : cta_group.val * 2 ≤ U32.max := by rw [U32.max_eq]; omega
             step as ⟨c2, hc2⟩
-            exact ⟨by omega, by omega⟩
+            obtain ⟨hmc, hsm⟩ := hb2 rfl
+            exact ⟨Or.inr (Or.inl hc2), by omega, by omega,
+              fun _ => ⟨by omega, by omega, rfl, rfl, rfl, rfl, rfl⟩⟩
         · simp only [↓reduceIte]
           have hc4_fit : cta_group.val * 4 ≤ U32.max := by rw [U32.max_eq]; omega
           step as ⟨c4, hc4⟩
-          exact ⟨by omega, by omega⟩
+          obtain ⟨hmc, hsm⟩ := hb4 rfl
+          exact ⟨Or.inr (Or.inr hc4), by omega, by omega,
+            fun _ => ⟨by omega, by omega, rfl, rfl, rfl, rfl, rfl⟩⟩
   · simp only [↓reduceIte]; exact hret
 
 @[step]
@@ -4598,6 +4623,12 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
     p.stage_stride_bytes.val = 0 ∧ p.smem_bytes.val = 0 ∧ p.uses_tma = false ∧
     p.swizzle = .None ∧ p.uses_clc = false) ∧
   1 ≤ p.cluster_ctas.val ∧ p.cluster_ctas.val ≤ 8 ∧
+  (p.cluster_ctas.val = 1 ∨ p.cluster_ctas.val = 2 ∨ p.cluster_ctas.val = 4 ∨ p.cluster_ctas.val = 8) ∧
+  (facts.family = .BlackwellTcgen05Tmem →
+    p.cluster_ctas.val > (if p.uses_cta_group_2 = true then 2 else 1) →
+    p.cluster_ctas.val ≤ facts.portable_cluster_ctas.val ∧ p.cluster_ctas.val ≤ facts.multiprocessors.val ∧
+    req.kind = .Dense ∧ p.persistent = true ∧ req.uses_clc = false ∧
+    p.uses_tma = true ∧ p.b_uses_tma = true) ∧
   (¬ KindAllows2Cta req.kind → p.uses_cta_group_2 = false) ∧
   (req.gather_mode = .GatheredSteps → p.grid_block_n.val = 1) ∧
   ((req.kind = .GroupedTgmm ∨ req.kind = .LinearCe ∨ req.kind = .LinearCeMerge) →
@@ -5050,7 +5081,7 @@ private theorem plan_splitk_gemv_spec
     fun h => absurd h.1 hngm, by omega, by omega,
     by decide, (fun _ => by decide), (fun _ => by decide), fun h => absurd h hns3,
     fun _ => ⟨rfl, rfl, trivial, trivial, trivial⟩,
-    by decide, by decide, fun _ => trivial, fun _ => rfl, fun _ => rfl,
+    by decide, by decide, Or.inl rfl, (fun _ h => by simp at h), fun _ => trivial, fun _ => rfl, fun _ => rfl,
     htpb64, htpb1024, htpbhw, htpbmod64,
     fun hsg => ⟨hshape, hbk16, hbk256, hbkmod, htpb_sg hsg⟩,
     htpb_nsg, Nat.zero_le _, by decide, Or.inl rfl, by decide,
@@ -7023,7 +7054,7 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
         simp only [GemmPlanOk]
         exact ⟨trivial, by omega, fun _ => htm, fun h => absurd h.2 hnot_wo, htn, htk, by decide, (fun _ => by decide),
           (fun _ => by decide), fun h => absurd hkind h.2.2, fun _ => ⟨rfl, rfl, trivial, trivial, trivial⟩,
-          by decide, by decide, fun _ => trivial, fun _ => rfl, fun _ => rfl,
+          by decide, by decide, Or.inl rfl, (fun _ h => by simp at h), fun _ => trivial, fun _ => rfl, fun _ => rfl,
           by decide, by decide, hthreads, by decide,
           (fun h => by rw [hkind] at h; cases h), fun _ => ⟨by decide, by decide⟩,
           Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, by omega, hpdl, hclc,
@@ -7151,8 +7182,13 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   obtain ⟨hsw_mn, hsw, hla, hlegal, hkminor, hraw_a, hraw_b⟩ := hlaid
   have hcont :
       ∀ (cluster_ctas1 : Std.U32),
+      (cluster_ctas1.val = 1 ∨ cluster_ctas1.val = 2 ∨ cluster_ctas1.val = 4 ∨ cluster_ctas1.val = 8) →
       1 ≤ cluster_ctas1.val → cluster_ctas1.val ≤ 8 →
       (f ≠ .BlackwellTcgen05Tmem → cluster_ctas1 = cluster_ctas) →
+      (f = .BlackwellTcgen05Tmem → cluster_ctas1.val > cta_group.val →
+        cluster_ctas1.val ≤ facts.portable_cluster_ctas.val ∧ cluster_ctas1.val ≤ facts.multiprocessors.val ∧
+        req.kind = .Dense ∧ persistent = true ∧ req.uses_clc = false ∧
+        loaded.a_tma = true ∧ loaded.b_tma = true) →
       (f = .HopperWgmmaTma → cluster_ctas.val = 2 → loaded.b_tma = true) →
       (do
         let r5 ← codegen.gemm.plan.gemm_threads req f facts warpgroups loaded.a_tma
@@ -7222,7 +7258,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
               (isPackedRaw rows.a_raw ∨ isPackedRaw rows.b_raw) →
               req.kind ≠ .GroupedTgmm →
               p.stages.val ≤ pinnedRingKCapNat req.k.val p.tile_k.val p.splits.val (isDenseKind req.kind)) ⦄ := by
-    intro cluster_ctas1 hcl1' hcl8' hcl_nbw hhop_b
+    intro cluster_ctas1 hcl_pow2 hcl1' hcl8' hcl_nbw hbw_mc hhop_b
     have hcl1'_pos : 0 < cluster_ctas1.val := by omega
     step as ⟨rth, hth⟩
     cases rth with
@@ -7401,10 +7437,26 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       unfold GemmTmemTakesTurns at h1 hnt
       rw [← hpeers_eq] at h1
       exact hnt h1
+    have hbw_mc_ok :
+        facts.family = .BlackwellTcgen05Tmem →
+        cluster_ctas1.val > (if decide (cta_group = 2#u32) = true then 2 else 1) →
+        cluster_ctas1.val ≤ facts.portable_cluster_ctas.val ∧ cluster_ctas1.val ≤ facts.multiprocessors.val ∧
+        req.kind = .Dense ∧ persistent = true ∧ req.uses_clc = false ∧
+        loaded.a_tma = true ∧ loaded.b_tma = true := by
+      intro hfbw hgt
+      have hfeq : f = .BlackwellTcgen05Tmem := (hcores (Or.inr hfbw)).trans hfbw
+      have hcg_if : (if decide (cta_group = 2#u32) = true then 2 else 1) = cta_group.val := by
+        rcases hcg with h1 | h2
+        · have hne : cta_group ≠ 2#u32 := by intro heq; rw [heq] at h1; simp at h1
+          simp [hne, h1]
+        · have heq : cta_group = 2#u32 := UScalar.eq_of_val_eq h2
+          simp [heq]
+      rw [hcg_if] at hgt
+      exact hbw_mc hfeq hgt
     simp only [GemmPlanOk]
     refine ⟨⟨trivial, by omega, fun _ => htm, fun h => absurd h.2 hnot_wo, htn, htk, hst1, fun _ => hst6, hst8',
       fun _ => ⟨hsb, hsbmod, by omega, hexact', fun h hn => (hsummary h (hsync hn)).trans (by omega), by omega⟩, ?_,
-      hcl1', hcl8', fun h => hcg1 (hcg_kind h), hsteps, ?_,
+      hcl1', hcl8', hcl_pow2, hbw_mc_ok, fun h => hcg1 (hcg_kind h), hsteps, ?_,
       by omega, hth1024, hthmax, by omega, fun h => absurd h hnot_gemv.1, fun _ => ⟨hth128, hthmod⟩,
       hcmax, hc512, hturns, hb1, hs1, hact, hpdl, hclc,
       fun h => ⟨(hgrp h).2, hpersist h⟩, ?_, ?_,
@@ -7428,10 +7480,12 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       refine hsw ?_ (Or.inl (hsync h))
       rw [← (hkminor (hminor h) (hboth (hminor h) h)).2 (hsync h)]
       exact hl
+  have hcl_base_pow2 : cluster_ctas.val = 1 ∨ cluster_ctas.val = 2 ∨ cluster_ctas.val = 4 ∨ cluster_ctas.val = 8 := by
+    omega
   cases hf_m : f
   · rw [hf_m] at hcont
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-    exact hcont cluster_ctas hcl1 (by omega) (fun _ => rfl) (fun h => by cases h)
+    exact hcont cluster_ctas hcl_base_pow2 hcl1 (by omega) (fun _ => rfl) (fun h => by cases h) (fun h => by cases h)
   · rw [hf_m] at hcont
     simp only [bind_ok, ↓reduceIte]
     by_cases hcl_gt : cluster_ctas > 1#u32
@@ -7442,9 +7496,9 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
         rw [hbt] at hcont
-        exact hcont cluster_ctas hcl1 (by omega) (fun _ => rfl) (fun _ _ => rfl)
+        exact hcont cluster_ctas hcl_base_pow2 hcl1 (by omega) (fun _ => rfl) (fun h => by cases h) (fun _ _ => rfl)
     · simp only [hcl_gt, bind_ok, Bool.false_eq_true, ↓reduceIte]
-      exact hcont cluster_ctas hcl1 (by omega) (fun _ => rfl) (fun _ h2 => by
+      exact hcont cluster_ctas hcl_base_pow2 hcl1 (by omega) (fun _ => rfl) (fun h => by cases h) (fun _ h2 => by
         have hle : cluster_ctas.val ≤ 1 := by scalar_tac
         omega)
   · rw [hf_m] at hcont
@@ -7453,11 +7507,14 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     have hcg2_v : cta_group.val ≤ 2 := by rcases hcg with h | h <;> omega
     apply WP.spec_bind (blackwell_a_mcast_cluster_spec req facts tile_n cta_group persistent loaded
       hn htn hcg1_v hcg2_v)
-    rintro cluster_ctas1 ⟨hcl1', hcl8'⟩
-    exact hcont cluster_ctas1 hcl1' hcl8' (fun h => absurd rfl h) (fun h => by cases h)
+    rintro cluster_ctas1 ⟨hcl_mult, hcl1', hcl8', hcl_mc⟩
+    have hcl1_pow2 :
+        cluster_ctas1.val = 1 ∨ cluster_ctas1.val = 2 ∨ cluster_ctas1.val = 4 ∨ cluster_ctas1.val = 8 := by
+      rcases hcg with h | h <;> rcases hcl_mult with hm | hm | hm <;> omega
+    exact hcont cluster_ctas1 hcl1_pow2 hcl1' hcl8' (fun h => absurd rfl h) (fun _ => hcl_mc) (fun h => by cases h)
   · rw [hf_m] at hcont
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-    exact hcont cluster_ctas hcl1 (by omega) (fun _ => rfl) (fun h => by cases h)
+    exact hcont cluster_ctas hcl_base_pow2 hcl1 (by omega) (fun _ => rfl) (fun h => by cases h) (fun h => by cases h)
 
 /-- Valid weight-only `tile_m` predicate: `16`, `32`, or ungated `64`. -/
 @[step]
@@ -8176,7 +8233,7 @@ private theorem plan_weight_only_gmm_spec
               by omega, by omega, hst1, (fun _ => hst6), (fun _ => hst8),
               (fun _ => ⟨hv_pos, hv_mod, by omega, (fun _ _ => hsm_eq), (fun h => by rw [hgm] at h; cases h), hsm_le⟩),
               (fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h),
-              by decide, by decide, (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
+              by decide, by decide, Or.inl rfl, (fun _ h => by simp at h), (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
               by omega, by omega, htpbhw, by omega,
               (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by omega, by omega⟩),
               Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, hact1, hpdl, hclc,
@@ -8285,7 +8342,7 @@ private theorem plan_weight_only_gmm_spec
                         · exact absurd hgm hne),
                       (fun h => by rw [hgm] at h; cases h), hsm_le⟩),
                     (fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h),
-                    by decide, by decide, (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
+                    by decide, by decide, Or.inl rfl, (fun _ h => by simp at h), (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
                     by omega, by omega, htpbhw, by omega,
                     (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by omega, by omega⟩),
                     htmem_hw, htmem512, Or.inr hwtt, by decide, by decide, hact1, hpdl, hclc,

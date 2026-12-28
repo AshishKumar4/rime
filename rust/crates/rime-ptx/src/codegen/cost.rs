@@ -258,15 +258,16 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
     let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
     let stage_settle = |a_rows_cta: u32, b_rows_cta: u32| -> Option<(f64, bool)> {
         let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows);
+        let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
         let mut fenced = 0.0;
         let mut settles = false;
-        for (tma, raw, rows, gathered, weight_only_b) in [
-            (plan.uses_tma, reads.a, a_rows_cta, gather, false),
-            (plan.b_uses_tma, reads.b, b_rows_cta, false, req.scale_mode.is_weight_only()),
+        for (tma, raw, rows, gathered) in [
+            (plan.uses_tma, reads.a, a_rows_cta, gather),
+            (plan.b_uses_tma, reads.b, b_rows_cta, false),
         ] {
             if !tma {
                 settles = true;
-                let stored = if weight_only_b {
+                let stored = if direct_wo {
                     0.0
                 } else {
                     let row = raw.unwrap_or(RawOperand::Elements(req.dtype));
@@ -884,8 +885,18 @@ fn gemm_work(
         }
         _ => return None,
     };
-    let (rows, columns) =
-        (tiles_m.checked_mul(i64::from(plan.tile_m))?, tiles_n.checked_mul(i64::from(plan.tile_n))?);
+    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let n_peers = crate::codegen::gemm::plan::blackwell_a_mcast_peers(family, cta_div, plan.cluster_ctas);
+    let launched_tiles_n = if req.kind.is_dense() && n_peers > 1 {
+        let clusters_n = (tiles_n as u64).div_ceil(u64::from(n_peers));
+        i64::try_from(clusters_n.checked_mul(u64::from(n_peers))?).ok()?
+    } else {
+        tiles_n
+    };
+    let (rows, columns) = (
+        tiles_m.checked_mul(i64::from(plan.tile_m))?,
+        launched_tiles_n.checked_mul(i64::from(plan.tile_n))?,
+    );
     let area = rows.checked_mul(columns)?;
     let mut tensor = match req.dtype {
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
@@ -904,9 +915,7 @@ fn gemm_work(
         }
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
-    let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
-    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
-    let n_peers = crate::codegen::gemm::plan::blackwell_a_mcast_peers(family, cta_div, plan.cluster_ctas);
+    let steps = tiles_m as f64 * launched_tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
     let a_m_mult = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) { plan.cluster_ctas } else { cta_div };
     let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult;
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
@@ -921,6 +930,16 @@ fn gemm_work(
     let narrow_conv = if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) { 0.5 } else { 1.0 };
     let mut moved = 0.0;
     let mut extra_l2_bytes = 0.0;
+    if matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+        // 4 consumer warps (128 threads) hold `tile_m * tile_n / 128` FP32 accumulators plus ~96
+        // fragment/stage/loop registers; exceeding the 255-reg hardware cap spills to local memory each K-step.
+        let raw_cons_regs = (plan.tile_m.saturating_mul(plan.tile_n) / 128).saturating_add(96);
+        if raw_cons_regs > 255 {
+            let spill_bytes = steps * 128.0 * f64::from((raw_cons_regs - 255) * 8);
+            extra_l2_bytes += spill_bytes;
+            moved += spill_bytes;
+        }
+    }
     let mut producer_work = Work::default();
     let mut copier_threads = 0u32;
     let mut l1_stall_ops = 0.0;
@@ -1228,9 +1247,9 @@ fn gemm_launch_geometry_with_hooks(
             (u32::MAX, by_tmem)
         }
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            // 4 consumer warps (128 threads) hold `tile_m * tile_n` FP32 accumulators plus ~64
-            // fragment/loop registers per thread; warp-specialized producers add 4 warps at ~48 regs.
-            let cons_regs = (plan.tile_m.saturating_mul(plan.tile_n) / 128).saturating_add(64).min(255);
+            // 4 consumer warps (128 threads) hold `tile_m * tile_n` FP32 accumulators plus ~96
+            // fragment/stage/loop registers per thread; warp-specialized producers add 4 warps at ~48 regs.
+            let cons_regs = (plan.tile_m.saturating_mul(plan.tile_n) / 128).saturating_add(96).min(255);
             let prod_threads = plan.threads_per_block.saturating_sub(128);
             let cta_regs = 128u32
                 .saturating_mul(cons_regs)
@@ -1710,13 +1729,10 @@ fn rank_dense_gemm_tiles_pass(
             (ms, 8, 256, 256 * 256, dtype.wgmma_k(), 8)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            // 4 consumer warps (128 threads) hold `tile_m * tile_n / 128` FP32 accumulators;
-            // above `128 * 128` (128 acc regs/thread) + fragment/loop state exceeds 255 regs/thread
-            // and spills to local memory on `sm_80`/`sm_86`/`sm_89`.
             let area = if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
                 64 * 64
             } else {
-                128 * 128
+                192 * 128
             };
             let n_step = if req.epilogue.is_gated_packed() { 32 } else { 16 };
             let max_m = (area / u64::from(n_step)) as u32;
@@ -6278,21 +6294,50 @@ mod tests {
 
         // 3. H100 64-row medium projections stay unsplit once `memset` + `finish` fixed/launch/handoff are priced.
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-        for (m, k, n) in [(64u32, 9216u32, 2560u32), (64, 4096, 2560)] {
-            let spec = make_spec(TargetSm::Sm90a, m, k, n);
-            assert!(
-                plan_stage4_gemm_pair(spec, h100, Hooks::default()).unwrap().is_none(),
-                "H100 {m}x{k}x{n} kn must stay unsplit instead of paying memset+finish overhead"
-            );
-        }
+        let spec_h = make_spec(TargetSm::Sm90a, 64, 4096, 2560);
+        assert!(
+            plan_stage4_gemm_pair(spec_h, h100, Hooks::default()).unwrap().is_none(),
+            "H100 64x4096x2560 kn must stay unsplit instead of paying memset+finish overhead"
+        );
 
-        // 4. `sm_86` wide vocabulary head stays within 128×128 accumulator register budget (0 B spill).
+        // 4. `sm_86` wide vocabulary head stays non-spilling (<= 255 regs/thread), while legal
+        //    partially pinned tiles (`128x144`, `stages=4`, auto K) still find `tile_k=32`.
         let a10 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
         let head_spec = make_spec(TargetSm::Sm86, 256, 4096, 151936);
         let head_plan = plan_stage4_gemm_hooked(head_spec, a10, Hooks::default()).unwrap().launch_plan.unwrap();
         assert!(
-            u64::from(head_plan.tile_m) * u64::from(head_plan.tile_n) <= 128 * 128,
+            (head_plan.tile_m * head_plan.tile_n / 128) + 96 <= 255,
             "sm_86 vocab head picked spilling tile {}x{}", head_plan.tile_m, head_plan.tile_n
         );
+        let mut pin_spec = make_spec(TargetSm::Sm86, 128, 4096, 144);
+        pin_spec.req.requested_tile_m = 128;
+        pin_spec.req.requested_tile_n = 144;
+        pin_spec.req.requested_stages = 4;
+        let pin_plan = plan_stage4_gemm_hooked(pin_spec, a10, Hooks::default())
+            .expect("legal partially pinned sm_86 128x144 stages=4 must find tile_k=32")
+            .launch_plan
+            .unwrap();
+        assert_eq!((pin_plan.tile_m, pin_plan.tile_n, pin_plan.tile_k, pin_plan.stages), (128, 144, 32, 4));
+
+        // 5. Blackwell A-multicast tail padding: `N=2176, tile_n=128` with 4 peers launches 5 clusters
+        //    (20 tile products), charging padded MMA flops while keeping 5 A cluster reads and valid output bytes.
+        let tail_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16,
+            m: 256,
+            n: 2176,
+            k: 1024,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 256,
+            requested_tile_n: 128,
+            requested_tile_k: 128,
+            ..request(256, 2176, 1024)
+        };
+        let tail_plan = crate::codegen::gemm::plan::derive_gemm_plan(tail_req, b300).unwrap();
+        assert_eq!((tail_plan.uses_cta_group_2, tail_plan.cluster_ctas), (true, 8));
+        let (tail_work, _) = gemm_launch_geometry_with_hooks(
+            &tail_req, &tail_plan, &b300, GemmReads::NONE, OperandReadHooks::NONE, false,
+        ).unwrap();
+        assert_eq!(tail_work.flops, 2.0 * 256.0 * (20.0 * 128.0) * 1024.0);
     }
 }

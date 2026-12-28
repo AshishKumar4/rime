@@ -29,6 +29,8 @@ pub(crate) const FETCH_LANES: u32 = 32;
 pub(crate) const SETTLE_THREADS: u32 = 64;
 /// Size of the `%r_sg_pw` unpacked-word register bank in `StagedRows::emit_settle_read`.
 const PACKING_WORD_REGS: u32 = 32;
+/// Planned Belady slot loads `(slot, word)` and per-element `(slot, shift)` across streams.
+type FixedWordPlan = (Vec<(usize, u32)>, Vec<Vec<(usize, u32)>>);
 /// Arrivals that say a raw slot's rows have come: one for each lane's copies, and one for its notes, which
 /// `cp.async.mbarrier.arrive` does not order (PTX ISA 8.9.1.1).
 const FETCH_ARRIVALS: u32 = 2 * FETCH_LANES;
@@ -865,7 +867,7 @@ impl StagedRows<'_> {
         step_places: &[Vec<Vec<(u32, u32)>>],
         col_idx: usize,
         slots: &mut [Option<u32>; PACKING_WORD_REGS as usize],
-    ) -> (Vec<(usize, u32)>, Vec<Vec<(usize, u32)>>) {
+    ) -> FixedWordPlan {
         let mut needed: Vec<u32> = step_places[col_idx].iter().flatten().map(|&(w, _)| w).collect();
         needed.sort_unstable();
         needed.dedup();
