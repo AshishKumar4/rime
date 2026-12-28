@@ -777,8 +777,10 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
             continue;
         }
         let check_once = |reg: &str, expected: &PtxStmt| -> Option<usize> {
-            let ws = writes(reg);
-            (ws.len() == 1 && stmts[ws[0]] == *expected && ws[0] < start && !bypassed(ws[0], start)).then_some(ws[0])
+            match writes(reg).as_slice() {
+                [only] if stmts[*only] == *expected && *only < start && !bypassed(*only, start) => Some(*only),
+                _ => None,
+            }
         };
         let valid = check_once("%r_rank", &rank_def).is_some_and(|rk| {
             check_once("%p_leader", &leader_def).is_some_and(|ld| rk < ld)

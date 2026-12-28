@@ -29,6 +29,8 @@ pub(crate) const FETCH_LANES: u32 = 32;
 pub(crate) const SETTLE_THREADS: u32 = 64;
 /// Size of the `%r_sg_pw` unpacked-word register bank in `StagedRows::emit_settle_read`.
 const PACKING_WORD_REGS: u32 = 32;
+/// Planned Belady slot loads `(slot, word)` and per-element `(slot, shift)` across streams.
+type FixedWordPlan = (Vec<(usize, u32)>, Vec<Vec<(usize, u32)>>);
 /// Arrivals that say a raw slot's rows have come: one for each lane's copies, and one for its notes, which
 /// `cp.async.mbarrier.arrive` does not order (PTX ISA 8.9.1.1).
 const FETCH_ARRIVALS: u32 = 2 * FETCH_LANES;
@@ -730,7 +732,6 @@ impl StagedRows<'_> {
         let held = read.hooked.held(Run { along: Coordinate::Col, length: elements as u16 });
         let reuse_group = fixed
             && group > elements
-            && packing.words <= PACKING_WORD_REGS
             && read.hooked.held(Run { along: Coordinate::Col, length: group as u16 }) == held;
         let scaled = if fixed && placed == MmaDType::Bf16 {
             scaled_e2m1(read.hooked.program, packing, &held, hw_e2m1)
@@ -745,7 +746,7 @@ impl StagedRows<'_> {
             body.push(format!("div.u32 %r_sg_g0, %r_sg_k0, {group};"));
         }
         if let Some(scaled) = scaled {
-            emit_e2m1_constants(body, scaled, hw_e2m1);
+            emit_e2m1_constants(body, scaled);
         }
         self.emit_each_row(body, stage, thread);
         self.emit_row_place(body, coords.step, k);
@@ -759,7 +760,22 @@ impl StagedRows<'_> {
         };
         let lanes: Vec<String> = (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect();
         let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
-        let mut group_codes: Vec<Vec<(String, u32)>> = Vec::new();
+        // Precompute `(word, shift)` per column across the step for optimal Belady register reuse
+        // over `%r_sg_pw0..PACKING_WORD_REGS`, keeping peak live registers bounded with no `packing.words` cap.
+        let total_cols = (depths / elements) as usize;
+        let step_places: Vec<Vec<Vec<(u32, u32)>>> = if fixed {
+            (0..total_cols)
+                .map(|ci| {
+                    let base = (ci as u32) * elements;
+                    (base..base + elements)
+                        .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut word_slots: [Option<u32>; PACKING_WORD_REGS as usize] = [None; PACKING_WORD_REGS as usize];
         for atom in 0..self.placed_bytes / place.atom_bytes {
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
             let offset = self.at + atom * place.rows * place.atom_bytes;
@@ -769,6 +785,7 @@ impl StagedRows<'_> {
             emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
             for column in (0..place.atom_bytes).step_by(16) {
                 let first = (atom * place.atom_bytes + column) / placed_bytes;
+                let col_idx = (first / elements) as usize;
                 let at_group_start = !reuse_group || first.is_multiple_of(group);
                 if at_group_start {
                     body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {first};"));
@@ -778,28 +795,22 @@ impl StagedRows<'_> {
                     }
                     body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
                     read.hooked.hold(body, &lanes, element_row, read.accurate, &held);
-                    if fixed {
-                        let span = if reuse_group { group } else { elements };
-                        group_codes = self.emit_fixed_words(body, packing, first, span);
-                        if let Some(scaled) = scaled {
-                            emit_scaled_e2m1_scale(
-                                body,
-                                &read.hooked.register(scaled.scale),
-                                scaled.raised,
-                                hw_e2m1,
-                            );
-                        }
+                    if let Some(scaled) = scaled {
+                        emit_scaled_e2m1_scale(
+                            body,
+                            &read.hooked.register(scaled.scale),
+                            scaled,
+                        );
                     }
                 }
                 if fixed {
-                    let slice_off = if reuse_group { (first % group) as usize } else { 0 };
-                    let col_codes = &group_codes[slice_off..slice_off + elements as usize];
+                    let col_codes = self.emit_cached_fixed_words(body, &step_places, col_idx, &mut word_slots);
                     if let Some(scaled) = scaled {
                         let codes: Vec<(String, u32)> = col_codes.iter().flat_map(|streams| streams.iter().take(1).cloned()).collect();
                         let outs: Vec<String> = (0..elements / 2).map(|j| format!("%r_sg_o{j}")).collect();
-                        emit_scaled_e2m1_codes(body, &codes, scaled.raised, hw_e2m1, &outs);
+                        emit_scaled_e2m1_codes(body, &codes, scaled, &outs);
                     } else {
-                        for (e, streams) in (0..elements).zip(col_codes) {
+                        for (e, streams) in (0..elements).zip(&col_codes) {
                             body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {};", first + e));
                             body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
                             for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
@@ -850,23 +861,67 @@ impl StagedRows<'_> {
         self.emit_row_done(body);
     }
 
-    /// Each word of the slot the codes of depths `first..first + elements` of a step lie in, loaded once
-    /// (`%r_sg_pw*`), the step starting at a group: each element's word register and bit in each stream
-    /// (`fixed_code`), in its streams' order.
-    fn emit_fixed_words(&self, body: &mut Vec<String>, packing: Packing, first: u32, elements: u32) -> Vec<Vec<(String, u32)>> {
-        let places: Vec<Vec<(u32, u32)>> = (first..first + elements)
-            .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
-            .collect();
-        let mut words: Vec<u32> = places.iter().flatten().map(|&(word, _)| word).collect();
-        words.sort_unstable();
-        words.dedup();
-        for (n, word) in words.iter().enumerate() {
-            body.push(format!("ld.shared.b32 %r_sg_pw{n}, {};", at("%r_sg_slot", self.raw + 4 * word)));
+    /// Plans Belady farthest-next-use `%r_sg_pw*` slot fills for column `col_idx`, returning the
+    /// `(slot, word)` loads to emit and each element's `(slot, shift)` across streams.
+    fn plan_fixed_word_loads(
+        step_places: &[Vec<Vec<(u32, u32)>>],
+        col_idx: usize,
+        slots: &mut [Option<u32>; PACKING_WORD_REGS as usize],
+    ) -> FixedWordPlan {
+        let mut needed: Vec<u32> = step_places[col_idx].iter().flatten().map(|&(w, _)| w).collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let next_use = |word: u32| -> usize {
+            (col_idx..step_places.len())
+                .find(|&ci| step_places[ci].iter().flatten().any(|&(w, _)| w == word))
+                .unwrap_or(usize::MAX)
+        };
+        let mut loads = Vec::new();
+        for word in needed {
+            if slots.contains(&Some(word)) {
+                continue;
+            }
+            let slot = slots.iter().position(Option::is_none).unwrap_or_else(|| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, w)| w.map_or(usize::MAX, next_use))
+                    .map_or(0, |(idx, _)| idx)
+            });
+            slots[slot] = Some(word);
+            loads.push((slot, word));
         }
-        let register = |word: u32| format!("%r_sg_pw{}", words.partition_point(|&each| each < word));
-        places
+        let mapped = step_places[col_idx]
             .iter()
-            .map(|streams| streams.iter().map(|&(word, shift)| (register(word), shift)).collect())
+            .map(|streams| {
+                streams
+                    .iter()
+                    .map(|&(word, shift)| {
+                        let slot = slots.iter().position(|&w| w == Some(word)).expect("word loaded into cache");
+                        (slot, shift)
+                    })
+                    .collect()
+            })
+            .collect();
+        (loads, mapped)
+    }
+
+    /// Ensures every packed word referenced by column `col_idx` is loaded in `%r_sg_pw*`, reusing
+    /// live words across columns and evicting the dead or farthest-next-use word when all slots fill.
+    fn emit_cached_fixed_words(
+        &self,
+        body: &mut Vec<String>,
+        step_places: &[Vec<Vec<(u32, u32)>>],
+        col_idx: usize,
+        slots: &mut [Option<u32>; PACKING_WORD_REGS as usize],
+    ) -> Vec<Vec<(String, u32)>> {
+        let (loads, mapped) = Self::plan_fixed_word_loads(step_places, col_idx, slots);
+        for (slot, word) in loads {
+            body.push(format!("ld.shared.b32 %r_sg_pw{slot}, {};", at("%r_sg_slot", self.raw + 4 * word)));
+        }
+        mapped
+            .into_iter()
+            .map(|streams| streams.into_iter().map(|(slot, shift)| (format!("%r_sg_pw{slot}"), shift)).collect())
             .collect()
     }
 
@@ -1064,20 +1119,22 @@ fn fixed_code(packing: Packing, plane: Plane, depth: u32) -> (u32, u32) {
     (word, within % block / words * u32::from(plane.bits))
 }
 
-/// A read program that makes each element an E2M1 code times `scale` (`scaled_e2m1`), and whether `scale`
-/// holds the 2^126 the codes' BF16 pairs are short by (`emit_scaled_e2m1`).
+/// A read program that makes each element an E2M1 code times `scale` (`scaled_e2m1`), whether `hw`
+/// (`cvt.rn.f16x2.e2m1x2` + `2^112` lift) is selected for BOTH scale lift and nibble unpack (contiguous
+/// single-word 4-bit stream on a target with HW E2M1), and whether `scale` has enough headroom (`raised`).
 #[derive(Debug, Clone, Copy)]
 struct ScaledE2m1 {
     scale: Value,
     raised: bool,
+    hw: bool,
 }
 
 /// Whether `program`, read over `packing`'s one stream of 4-bit codes, makes each element its code's E2M1 value
 /// (`Program::is_e2m1`) times a value its column holds (`held`) that BF16 holds exactly with every product
 /// (`Program::bf16_headroom`): an element so is that product rounded once to BF16, which BF16 pairs make two an
 /// instruction exactly.
-fn scaled_e2m1(program: &Program, packing: Packing, held: &[bool], hw_e2m1: bool) -> Option<ScaledE2m1> {
-    let [Some(Plane { bits: 4, .. }), None] = packing.planes else { return None };
+fn scaled_e2m1(program: &Program, packing: Packing, held: &[bool], supports_hw_e2m1: bool) -> Option<ScaledE2m1> {
+    let [Some(Plane { bits: 4, words, .. }), None] = packing.planes else { return None };
     let [output] = program.outputs() else { return None };
     let Node::Binary(Binary::Mul, a, b) = program.nodes()[output.value.index()] else { return None };
     let scale = match (program.is_e2m1(a, 0), program.is_e2m1(b, 0)) {
@@ -1085,27 +1142,30 @@ fn scaled_e2m1(program: &Program, packing: Packing, held: &[bool], hw_e2m1: bool
         (false, true) => a,
         _ => return None,
     };
-    let min_headroom = if hw_e2m1 { 112 } else { 126 };
+    // Hardware `cvt.rn.f16x2.e2m1x2` unpacks 8 consecutive nibbles from one 32-bit word (`words == 1`);
+    // interleaved word layouts (`words > 1`) select software unpack + `2^126` lift together so both agree.
+    let hw = supports_hw_e2m1 && words == 1;
+    let min_headroom = if hw { 112 } else { 126 };
     let headroom = program.bf16_headroom(scale).filter(|_| held[scale.index()] && program.lanes() == 1)?;
-    Some(ScaledE2m1 { scale, raised: headroom >= min_headroom })
+    Some(ScaledE2m1 { scale, raised: headroom >= min_headroom, hw })
 }
 
 /// The BF16 pairs `emit_scaled_e2m1` adds and multiplies by, once a kernel: -0 in each half, which keeps a
-/// product's sign of zero, and `2^112` (`hw_e2m1`) or `2^126` where the scale cannot hold it.
-fn emit_e2m1_constants(body: &mut Vec<String>, scaled: ScaledE2m1, hw_e2m1: bool) {
+/// product's sign of zero, and `2^112` (`scaled.hw`) or `2^126` where the scale cannot hold it.
+fn emit_e2m1_constants(body: &mut Vec<String>, scaled: ScaledE2m1) {
     body.push("mov.b32 %r_sg_pz, 0x80008000;".into());
     if !scaled.raised {
-        let k_const = if hw_e2m1 { "0x77807780" } else { "0x7E807E80" };
+        let k_const = if scaled.hw { "0x77807780" } else { "0x7E807E80" };
         body.push(format!("mov.b32 %r_sg_pk, {k_const};"));
     }
 }
 
 /// BF16 words `outs`, each two elements' E2M1 codes (`codes`, each element's word register and bit) times the
-/// FP32 `scale`, zero where `%p_sg_kin` does not hold. On Blackwell (`hw_e2m1`), uses `cvt.rn.f16x2.e2m1x2`
-/// + exact `2^112` BF16x2 FMA (4 SASS/pair); on earlier families, shifts each nibble into BF16 * 2^-126.
-fn emit_scaled_e2m1_scale(body: &mut Vec<String>, scale: &str, raised: bool, hw_e2m1: bool) {
-    if raised {
-        let lift = if hw_e2m1 { "0f77800000" } else { "0f7E800000" };
+/// FP32 `scale`, zero where `%p_sg_kin` does not hold. On Blackwell contiguous streams (`scaled.hw`), uses
+/// `cvt.rn.f16x2.e2m1x2` + exact `2^112` BF16x2 FMA; otherwise shifts each nibble into BF16 * 2^-126.
+fn emit_scaled_e2m1_scale(body: &mut Vec<String>, scale: &str, scaled: ScaledE2m1) {
+    if scaled.raised {
+        let lift = if scaled.hw { "0f77800000" } else { "0f7E800000" };
         body.push(format!("mul.f32 %f_sg_e0, {scale}, {lift};"));
         body.push("cvt.rn.bf16x2.f32 %r_sg_ps, %f_sg_e0, %f_sg_e0;".into());
     } else {
@@ -1116,15 +1176,15 @@ fn emit_scaled_e2m1_scale(body: &mut Vec<String>, scale: &str, raised: bool, hw_
 fn emit_scaled_e2m1_codes(
     body: &mut Vec<String>,
     codes: &[(String, u32)],
-    raised: bool,
-    hw_e2m1: bool,
+    scaled: ScaledE2m1,
     outs: &[String],
 ) {
-    if hw_e2m1
-        && codes.len() == 8
-        && outs.len() == 4
-        && codes.iter().enumerate().all(|(i, (w, b))| *w == codes[0].0 && *b == (i as u32) * 4)
-    {
+    if scaled.hw {
+        debug_assert!(
+            codes.len() == 8
+                && outs.len() == 4
+                && codes.iter().enumerate().all(|(i, (w, b))| *w == codes[0].0 && *b == (i as u32) * 4)
+        );
         body.push(format!("mov.b32 {{%b8_sg0, %b8_sg1, %b8_sg2, %b8_sg3}}, {};", codes[0].0));
         for (j, out) in outs.iter().enumerate() {
             body.push(format!("cvt.rn.f16x2.e2m1x2 %r_sg_pa, %b8_sg{j};"));
@@ -1132,7 +1192,7 @@ fn emit_scaled_e2m1_codes(
             body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x7FFF7FFF;".into());
             body.push("shr.u32 %r_sg_pa, %r_sg_pa, 3;".into());
             body.push("or.b32 %r_sg_pa, %r_sg_pa, %r_sg_pb;".into());
-            if raised {
+            if scaled.raised {
                 body.push(format!("fma.rn.bf16x2 {out}, %r_sg_pa, %r_sg_ps, %r_sg_pz;"));
             } else {
                 body.push("fma.rn.bf16x2 %r_sg_pa, %r_sg_pa, %r_sg_pk, %r_sg_pz;".into());
@@ -1167,7 +1227,7 @@ fn emit_scaled_e2m1_codes(
         body.push("shl.b32 %r_sg_pa, %r_sg_pa, 6;".into());
         body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x01C001C0;".into());
         body.push("or.b32 %r_sg_pa, %r_sg_pa, %r_sg_pb;".into());
-        if raised {
+        if scaled.raised {
             body.push(format!("fma.rn.bf16x2 {out}, %r_sg_pa, %r_sg_ps, %r_sg_pz;"));
         } else {
             body.push("fma.rn.bf16x2 %r_sg_pa, %r_sg_pa, %r_sg_pk, %r_sg_pz;".into());
@@ -1374,7 +1434,7 @@ pub(crate) fn emit_read_fragment(
         body.push(format!("div.u32 %r_sg_g0, {k0}, {};", packing.group));
     }
     if let Some(scaled) = scaled {
-        emit_e2m1_constants(body, scaled, false);
+        emit_e2m1_constants(body, scaled);
     }
     body.push("and.b32 %r_fr_g, %r_tid, 31;".into());
     body.push("and.b32 %r_fr_t, %r_fr_g, 3;".into());
@@ -1435,8 +1495,8 @@ pub(crate) fn emit_read_fragment(
             }
             if let Some(scaled) = scaled {
                 let codes: Vec<(String, u32)> = codes.into_iter().flat_map(|streams| streams.into_iter().take(1)).collect();
-                emit_scaled_e2m1_scale(body, &read.hooked.register(scaled.scale), scaled.raised, false);
-                emit_scaled_e2m1_codes(body, &codes, scaled.raised, false, &[(*reg).to_string()]);
+                emit_scaled_e2m1_scale(body, &read.hooked.register(scaled.scale), scaled);
+                emit_scaled_e2m1_codes(body, &codes, scaled, &[(*reg).to_string()]);
                 continue;
             }
             for (i, streams) in (0..per_reg).zip(&codes) {
@@ -2385,6 +2445,21 @@ mod tests {
                     accurate: false,
                 };
                 staging.add_k_minor("%rd_op", direct, rows, at, swizzle, "B", Some(read));
+                if packing == window && tile_k == 128 && rows == 64 && step == 0 {
+                    let step_places: Vec<Vec<Vec<(u32, u32)>>> = (0..16usize)
+                        .map(|ci| {
+                            let base = (ci as u32) * 8;
+                            (base..base + 8)
+                                .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
+                                .collect()
+                        })
+                        .collect();
+                    let mut slots = [None; PACKING_WORD_REGS as usize];
+                    let pw_loads: usize = (0..16usize)
+                        .map(|ci| StagedRows::plan_fixed_word_loads(&step_places, ci, &mut slots).0.len())
+                        .sum();
+                    assert_eq!(pw_loads, 48, "48-word window must load each unique word once, got {pw_loads}");
+                }
                 let got = stage_at(&staging, (step, 0), size, &bytes, &[0; M as usize], (DEPTH, 16));
                 let atom_bytes = stage_atom_bytes(MmaDType::Bf16, swizzle, tile_k);
                 let place = Place { rows, atom_bytes, swizzle };
@@ -2408,6 +2483,83 @@ mod tests {
                             "{packing:?} tile {tile_k} rows {rows} step {step}: ({row}, {k})"
                         );
                     }
+                }
+            }
+        }
+
+        // Interleaved NVFP4 (`g16 w2 p4.2.0`) on `hw_e2m1 = true` must select software unpack + `2^126`
+        // scale lift together (yielding exact `code * scale`, not `2^-14 * code * scale`).
+        let interleaved = Packing { group: 16, words: 2, planes: [Some(Plane { bits: 4, words: 2, offset: 0 }), None] };
+        let e2m1_lut: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        for scale_val in [1.0f32, 256.0f32] {
+            let prog = {
+                use crate::codegen::hooks::{Bits, Compare};
+                let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+                let c = b.lane(0).unwrap();
+                let seven = b.integer(7).unwrap();
+                let mag = b.bits(Bits::And, c, seven).unwrap();
+                let one = b.integer(1).unwrap();
+                let exp = b.bits(Bits::Shr, mag, one).unwrap();
+                let bias = b.integer(126).unwrap();
+                let e_biased = b.bits(Bits::Add, exp, bias).unwrap();
+                let sh23 = b.integer(23).unwrap();
+                let hi = b.bits(Bits::Shl, e_biased, sh23).unwrap();
+                let mant = b.bits(Bits::And, mag, one).unwrap();
+                let sh22 = b.integer(22).unwrap();
+                let lo = b.bits(Bits::Shl, mant, sh22).unwrap();
+                let norm = b.bits(Bits::Or, hi, lo).unwrap();
+                let zero = b.integer(0).unwrap();
+                let half_bits = b.integer(0x3F00_0000).unwrap();
+                let is_zero = b.compare(Compare::Eq, mag, zero).unwrap();
+                let is_sub = b.compare(Compare::Le, mag, one).unwrap();
+                let sub = b.select(is_zero, zero, half_bits).unwrap();
+                let uns = b.select(is_sub, sub, norm).unwrap();
+                let eight = b.integer(8).unwrap();
+                let sbit = b.bits(Bits::And, c, eight).unwrap();
+                let sh28 = b.integer(28).unwrap();
+                let sgn = b.bits(Bits::Shl, sbit, sh28).unwrap();
+                let bits = b.bits(Bits::Or, uns, sgn).unwrap();
+                let val = b.convert(Convert::FromBits, bits).unwrap();
+                let sc = b.constant(scale_val).unwrap();
+                let out = b.binary(Binary::Mul, val, sc).unwrap();
+                b.output(out, Dtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let bytes = packed(interleaved);
+            let tile_k = 64u32;
+            let rows = 64u32;
+            let at = 1024u32;
+            let size = at + rows * tile_k * 2;
+            let mut staging = Staging::new(MmaDType::Bf16, tile_k, "%r_K", None, 1, false, size).with_hw_e2m1(true);
+            let read = StagedRead {
+                stored: Stored::Packed(interleaved),
+                hooked: Hooked::of(&prog, Role::B),
+                rows: "%r_M",
+                group: None,
+                accurate: false,
+            };
+            let held = read.hooked.held(Run { along: Coordinate::Col, length: 8 });
+            let scaled = scaled_e2m1(&prog, interleaved, &held, true).expect("interleaved scaled e2m1");
+            assert!(!scaled.hw, "interleaved words=2 must disable hw e2m1 lift and unpack together");
+            staging.add_k_minor("%rd_op", direct, rows, at, SwizzleMode::B128, "B", Some(read));
+            let got = stage_at(&staging, (0, 0), size, &bytes, &[0; M as usize], (DEPTH, 16));
+            let atom_bytes = stage_atom_bytes(MmaDType::Bf16, SwizzleMode::B128, tile_k);
+            let place = Place { rows, atom_bytes, swizzle: SwizzleMode::B128 };
+            for row in [0u32, 7, 31] {
+                for element in 0..tile_k {
+                    let source = 32 + row;
+                    let nib = (code(0, source, element) & 15) as usize;
+                    let want = round(e2m1_lut[nib] * scale_val);
+                    let low = got[tma_place(place, at, row, 2 * element)];
+                    let high = got[tma_place(place, at, row, 2 * element + 1)];
+                    assert_eq!(
+                        bf16_to_f32(u16::from_le_bytes([low, high])),
+                        want,
+                        "interleaved nvfp4 hw_e2m1=true scale={scale_val} ({row},{element})"
+                    );
                 }
             }
         }

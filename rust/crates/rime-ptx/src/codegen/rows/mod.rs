@@ -176,8 +176,9 @@ mod tests {
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
 
-        // ROW_SHARE = 40: 1 warp <= 128, 2 warps <= 2560, 8 warps > 2560; 4 warps gated.
+        // ROW_SHARE = 40: 1 warp <= 128 (ungated & gated), 2 warps <= 2560, 8 warps > 2560; 4 warps gated > 128.
         assert_eq!(derive_row_warps(128, false, 0, h100).unwrap(), 1);
+        assert_eq!(derive_row_warps(128, true, 0, h100).unwrap(), 1);
         assert_eq!(derive_row_warps(2560, false, 0, h100).unwrap(), 2);
         assert_eq!(derive_row_warps(4096, false, 0, h100).unwrap(), 8);
         assert_eq!(derive_row_warps(2560, true, 0, h100).unwrap(), 4);
@@ -194,6 +195,11 @@ mod tests {
 
         let ctas_p1 = derive_persistent_ctas(12_288, 2, 1, h100).unwrap();
         assert!((1..=12_288).contains(&ctas_p1));
+        assert_eq!(
+            derive_persistent_ctas(12_288, 1, 1, h100).unwrap(),
+            h100.multiprocessors * 32,
+            "1-warp rows target 32 warps/SM persistent occupancy"
+        );
         let ctas_p4 = derive_persistent_ctas(12_288, 4, 4, h100).unwrap();
         assert_eq!(ctas_p4 % 4, 0);
 
@@ -615,15 +621,29 @@ mod tests {
     }
 
     /// Behavioral witness (F3): Gate-first preserves unrounded FP32 across warp-per-row
-    /// register-resident (`D=128`/`131`), SMEM-staged (`D=512`/`515` + FP8 `D=128`), and streaming.
+    /// register-resident (`D=128`/`131`), single-reg multi-warp (`D=512`), SMEM-staged
+    /// (`D=515`/`576` + FP8 `D=128`), and streaming.
     #[test]
     fn behavioral_witness_gate_first_fp32_staged_vs_streaming_parity() {
-        for (cols, epilogue, expect_smem) in [
-            (128u32, RowNormEpilogue::Plain, false),
-            (131u32, RowNormEpilogue::Plain, false),
-            (512u32, RowNormEpilogue::Plain, true),
-            (515u32, RowNormEpilogue::Plain, true),
-            (128u32, RowNormEpilogue::RowQuantizeFp8E4M3, true),
+        use crate::codegen::hooks::{Builder, Dtype as HookDtype};
+        #[derive(Clone, Copy)]
+        enum ModeExpect {
+            WprZeroSmem,
+            SingleRegScratchOnly,
+            StagedFp32Smem,
+        }
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let mut hb = Builder::new(1);
+        let lane0 = hb.lane(0).unwrap();
+        hb.output(lane0, HookDtype::F32).unwrap();
+        let id_prog = hb.finish().unwrap();
+        for (cols, epilogue, expect) in [
+            (128u32, RowNormEpilogue::Plain, ModeExpect::WprZeroSmem),
+            (131u32, RowNormEpilogue::Plain, ModeExpect::WprZeroSmem),
+            (512u32, RowNormEpilogue::Plain, ModeExpect::SingleRegScratchOnly),
+            (515u32, RowNormEpilogue::Plain, ModeExpect::StagedFp32Smem),
+            (576u32, RowNormEpilogue::Plain, ModeExpect::StagedFp32Smem),
+            (128u32, RowNormEpilogue::RowQuantizeFp8E4M3, ModeExpect::StagedFp32Smem),
         ] {
             let make_spec = |hint: u32| RowNormSpec {
                 target_sm: TargetSm::Sm100a,
@@ -648,12 +668,35 @@ mod tests {
                 row_width_hint: hint,
             };
             let staged = emit_row_norm_fwd_ptx(make_spec(cols)).unwrap();
-            let stream = emit_row_norm_fwd_ptx(make_spec(0)).unwrap();
-            if expect_smem {
-                assert!(staged.smem_bytes > stream.smem_bytes, "staged path must allocate FP32 SMEM for cols={cols}");
+            // For Plain epilogue, attach an identity Formed epilogue hook on `hint=0` so the
+            // streaming reference disables `%p_single` as well as SMEM staging.
+            let stream = if matches!(epilogue, RowNormEpilogue::Plain) {
+                emit_row_norm_fwd_ptx_with_operands(
+                    make_spec(0),
+                    RowNormOperands { epilogue_hook: Some(&id_prog), ..RowNormOperands::default() },
+                    facts,
+                )
+                .unwrap()
             } else {
-                assert_eq!(staged.smem_bytes, 0, "narrow warp-per-row path must use zero SMEM for cols={cols}");
-                assert!(!staged.ptx_text.contains("bar.sync"), "narrow warp-per-row path must emit zero CTA barriers");
+                emit_row_norm_fwd_ptx(make_spec(0)).unwrap()
+            };
+            match expect {
+                ModeExpect::StagedFp32Smem => {
+                    assert!(
+                        staged.smem_bytes > stream.smem_bytes,
+                        "staged path must allocate FP32 SMEM for cols={cols}"
+                    );
+                }
+                ModeExpect::SingleRegScratchOnly => {
+                    assert_eq!(
+                        staged.smem_bytes, stream.smem_bytes,
+                        "single-reg gate-first path must keep scratch-only SMEM for cols={cols}"
+                    );
+                }
+                ModeExpect::WprZeroSmem => {
+                    assert_eq!(staged.smem_bytes, 0, "narrow warp-per-row path must use zero SMEM for cols={cols}");
+                    assert!(!staged.ptx_text.contains("bar.sync"), "narrow warp-per-row path must emit zero CTA barriers");
+                }
             }
 
             let x = bf16_bytes(&vec![1.0f32; cols as usize]);
@@ -6970,6 +7013,322 @@ mod tests {
                     &exp[..],
                     "radix top_k_mask mismatch for cols={cols} k={top_k} has_keep={has_keep} row={r}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn single_reg_row_norm_fwd_matches_staged_and_preserves_unaligned_staging() {
+        use crate::codegen::hooks::{Builder, Dtype as HookDtype};
+        use crate::codegen::rows::norm::{RowNormPriceOpts, derive_row_norm_fwd_plan};
+
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        // 384 BF16 cols = 768 B (> 512 B warp-per-row cap), <= 64 * 8 = 512 cols, 8-aligned.
+        let base_spec = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Injected,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_period: 4,
+            inject_group_size: 4,
+            weight_offset: true,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 384,
+        };
+        let fwd_plan = derive_row_norm_fwd_plan(base_spec, RowNormPriceOpts::default(), facts).unwrap();
+        assert!(!fwd_plan.warp_per_row);
+        assert!(fwd_plan.single_reg_at_cols(384));
+        assert_eq!(fwd_plan.launch.stage_smem_bytes, 0);
+        assert_eq!(fwd_plan.launch.total_smem_bytes, 128);
+        assert_eq!(fwd_plan.launch.cache_tier, RowCacheTier::Streaming);
+
+        // Unaligned static width (385 BF16 cols) cannot take `%p_single`: must keep staging SMEM.
+        let unaligned_spec = RowNormSpec { row_width_hint: 385, ..base_spec };
+        let unaligned_plan = derive_row_norm_fwd_plan(unaligned_spec, RowNormPriceOpts::default(), facts).unwrap();
+        assert!(!unaligned_plan.single_reg_at_cols(385));
+        assert!(unaligned_plan.launch.stage_smem_bytes >= 385 * 2);
+        assert!(unaligned_plan.smem_staged_at_cols(unaligned_spec, 385));
+        assert!(!unaligned_plan.smem_staged_at_cols(unaligned_spec, 520));
+
+        // Accurate RMSNorm stays eligible for single-reg; accurate LayerNorm keeps staging for centered variance.
+        let acc_rms = derive_row_norm_fwd_plan(
+            RowNormSpec { accurate: true, ..base_spec },
+            RowNormPriceOpts::default(),
+            facts,
+        )
+        .unwrap();
+        assert!(acc_rms.single_reg_at_cols(384));
+        assert_eq!(acc_rms.launch.stage_smem_bytes, 0);
+        assert_eq!(acc_rms.launch.cache_tier, RowCacheTier::Streaming);
+        let acc_ln_spec = RowNormSpec { kind: RowNormKind::LayerNorm, accurate: true, ..base_spec };
+        let acc_ln = derive_row_norm_fwd_plan(acc_ln_spec, RowNormPriceOpts::default(), facts).unwrap();
+        assert!(!acc_ln.single_reg_at_cols(384));
+        assert!(acc_ln.launch.stage_smem_bytes >= 384 * 2);
+        assert!(acc_ln.smem_staged_at_cols(acc_ln_spec, 384));
+        assert!(!acc_ln.smem_staged_at_cols(acc_ln_spec, 520));
+
+        // 2048 BF16 / 256 threads also plans 0 staging and 128 B scratch SMEM.
+        let wide_plan = derive_row_norm_fwd_plan(
+            RowNormSpec { threads_per_block: 256, row_width_hint: 2048, ..base_spec },
+            RowNormPriceOpts::default(),
+            facts,
+        )
+        .unwrap();
+        assert!(wide_plan.single_reg_at_cols(2048));
+        assert_eq!(wide_plan.launch.total_smem_bytes, 128);
+        assert_eq!(wide_plan.launch.cache_tier, RowCacheTier::Streaming);
+
+        // Identity epilogue hook disables single-reg (`can_single_reg_fwd == false`) while keeping
+        // the exact same 64-thread reduction tree and BF16 rounding as `base_spec`.
+        let mut hb = Builder::new(1);
+        let lane0 = hb.lane(0).unwrap();
+        hb.output(lane0, HookDtype::F32).unwrap();
+        let id_prog = hb.finish().unwrap();
+
+        for accurate in [false, true] {
+            let spec = RowNormSpec { accurate, ..base_spec };
+            let sr_fast = emit_row_norm_fwd_ptx_with_operands(spec, RowNormOperands::default(), facts).unwrap();
+            assert_eq!(sr_fast.smem_bytes, 128, "single-reg rmsnorm_fwd must allocate scratch-only 128 B SMEM");
+            let sr_staged = emit_row_norm_fwd_ptx_with_operands(
+                spec,
+                RowNormOperands { epilogue_hook: Some(&id_prog), ..RowNormOperands::default() },
+                facts,
+            )
+            .unwrap();
+            assert!(
+                sr_staged.smem_bytes >= 128 + 384 * 2,
+                "reference staged rmsnorm_fwd must allocate row staging SMEM (got {} B)",
+                sr_staged.smem_bytes
+            );
+
+            // Check both single-reg hit (`cols = 384`) and runtime `%p_single == 0` fallback (`cols = 520`).
+            for sr_cols in [384usize, 520usize] {
+                let sr_rows = 8usize;
+                let sr_x: Vec<f32> = (0..sr_rows * sr_cols).map(|i| ((i as f32) * 0.11 - 0.3).sin()).collect();
+                let sr_br: Vec<f32> =
+                    (0..(sr_rows / 4) * sr_cols).map(|i| ((i as f32) * 0.07 + 0.2).cos() * 0.5).collect();
+                let sr_inj: Vec<f32> = (0..sr_rows).map(|r| 0.25 + 0.1 * (r as f32)).collect();
+                let sr_w: Vec<f32> = (0..4 * sr_cols).map(|i| ((i as f32) * 0.05).sin() * 0.2).collect();
+                let run_sr = |k: &crate::codegen::ir::GeneratedKernel| {
+                    run_ptx_grid(
+                        &k.ptx_text,
+                        [sr_rows as u32, 1],
+                        k.threads_per_block,
+                        k.smem_bytes,
+                        &[
+                            ("p_x", ParamVal::Buf(0)),
+                            ("p_w", ParamVal::Buf(1)),
+                            ("p_branch", ParamVal::Buf(2)),
+                            ("p_inject", ParamVal::Buf(3)),
+                            ("p_y", ParamVal::Buf(4)),
+                            ("p_stream", ParamVal::Buf(5)),
+                            ("p_stat0", ParamVal::Buf(6)),
+                            ("p_rows", ParamVal::U32(sr_rows as u32)),
+                            ("p_cols", ParamVal::U32(sr_cols as u32)),
+                            ("p_eps", ParamVal::F32(1e-6)),
+                        ],
+                        vec![
+                            bf16_bytes(&sr_x),
+                            bf16_bytes(&sr_w),
+                            bf16_bytes(&sr_br),
+                            f32_bytes(&sr_inj),
+                            vec![0u8; sr_rows * sr_cols * 2],
+                            vec![0u8; sr_rows * sr_cols * 2],
+                            vec![0u8; sr_rows * 4],
+                        ],
+                    )
+                };
+                let fast_out = run_sr(&sr_fast);
+                let ref_out = run_sr(&sr_staged);
+                assert_eq!(fast_out.buffers[4], ref_out.buffers[4], "y mismatch (accurate={accurate}, cols={sr_cols})");
+                assert_eq!(fast_out.buffers[5], ref_out.buffers[5], "stream mismatch (accurate={accurate}, cols={sr_cols})");
+                assert_eq!(fast_out.buffers[6], ref_out.buffers[6], "stat0 mismatch (accurate={accurate}, cols={sr_cols})");
+            }
+        }
+    }
+
+    #[test]
+    fn gated_read_vec16_pipelined_matches_scalar_across_dtypes_and_ways() {
+        use crate::codegen::machine::launch::f32_to_f16;
+
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let encode = |dt: ReductionIoDType, vals: &[f32]| -> Vec<u8> {
+            match dt {
+                ReductionIoDType::Bf16 => bf16_bytes(vals),
+                ReductionIoDType::F16 => vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
+                ReductionIoDType::F32 => f32_bytes(vals),
+            }
+        };
+        let prepend = |pad: usize, raw: &[u8]| -> Vec<u8> {
+            let mut out = vec![0x5Au8; pad];
+            out.extend_from_slice(raw);
+            out
+        };
+
+        // 32 threads * vec_elems + vec_elems forces 2 full `L_vcol` iterations (264 for BF16/F16, 132 for F32).
+        // ways=3 exercises unrolled pipelining; ways=9 exercises paired loop + odd tail; ways=10 paired loop even.
+        let rows = 2usize;
+        for dt in [ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::F32] {
+            let elem_bytes = dt.element_bytes() as usize;
+            let vec_elems = 16 / elem_bytes;
+            let cols = 32 * vec_elems + vec_elems;
+            for ways in [3usize, 9usize, 10usize] {
+                let wcols = ways * cols;
+                let up: Vec<f32> = (0..rows * wcols)
+                    .map(|i| ((i as f32) * 0.17 - 0.4).sin() * 1.4 + ((i % 7) as f32) * 0.05)
+                    .collect();
+                let streams: Vec<f32> = (0..rows * wcols)
+                    .map(|i| ((i as f32) * 0.13 + 0.3).cos() * 0.9 - ((i % 5) as f32) * 0.04)
+                    .collect();
+                let up_b = encode(dt, &up);
+                let st_b = encode(dt, &streams);
+
+                // Forward: aligned `v4.b32` pipelined path vs unaligned `BufFrom(idx, elem_bytes)` scalar fallback.
+                let fwd_spec = GatedReadSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: dt,
+                    up_dtype: dt,
+                    out_dtype: dt,
+                    ways: ways as u32,
+                    run_cols: 0,
+                    backward: false,
+                    has_other: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 32,
+                    row_width_hint: cols as u32,
+                };
+                let fwd = emit_gated_read_ptx_with_facts(fwd_spec, GatedReadHooks::default(), facts).unwrap();
+                let out_len = rows * cols * elem_bytes;
+                let vec_fwd = run_ptx_grid(
+                    &fwd.ptx_text,
+                    [rows as u32, 1],
+                    fwd.threads_per_block,
+                    fwd.smem_bytes,
+                    &[
+                        ("p_up", ParamVal::Buf(0)),
+                        ("p_streams", ParamVal::Buf(1)),
+                        ("p_out", ParamVal::Buf(2)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ],
+                    vec![up_b.clone(), st_b.clone(), vec![0u8; out_len]],
+                );
+                let sca_fwd = run_ptx_grid(
+                    &fwd.ptx_text,
+                    [rows as u32, 1],
+                    fwd.threads_per_block,
+                    fwd.smem_bytes,
+                    &[
+                        ("p_up", ParamVal::BufFrom(0, elem_bytes)),
+                        ("p_streams", ParamVal::BufFrom(1, elem_bytes)),
+                        ("p_out", ParamVal::BufFrom(2, elem_bytes)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ],
+                    vec![
+                        prepend(elem_bytes, &up_b),
+                        prepend(elem_bytes, &st_b),
+                        vec![0u8; elem_bytes + out_len],
+                    ],
+                );
+                assert_eq!(
+                    vec_fwd.buffers[2],
+                    sca_fwd.buffers[2][elem_bytes..],
+                    "gated_read fwd vec16 vs scalar mismatch (dt={dt:?}, ways={ways})"
+                );
+
+                // Backward (without and with `has_other`): aligned `v4.b32` vs unaligned scalar fallback.
+                let dread: Vec<f32> = (0..rows * cols)
+                    .map(|i| ((i as f32) * 0.23 - 0.6).sin() * 0.8)
+                    .collect();
+                let other: Vec<f32> = (0..rows * wcols)
+                    .map(|i| ((i as f32) * 0.19 + 0.1).cos() * 0.6)
+                    .collect();
+                let dr_b = encode(dt, &dread);
+                let oth_b = encode(dt, &other);
+                for has_other in [false, true] {
+                    let bwd_spec = GatedReadSpec { backward: true, has_other, ..fwd_spec };
+                    let bwd = emit_gated_read_ptx_with_facts(bwd_spec, GatedReadHooks::default(), facts).unwrap();
+                    let mut vec_params = vec![
+                        ("p_up", ParamVal::Buf(0)),
+                        ("p_streams", ParamVal::Buf(1)),
+                        ("p_dread", ParamVal::Buf(2)),
+                    ];
+                    let mut sca_params = vec![
+                        ("p_up", ParamVal::BufFrom(0, elem_bytes)),
+                        ("p_streams", ParamVal::BufFrom(1, elem_bytes)),
+                        ("p_dread", ParamVal::BufFrom(2, elem_bytes)),
+                    ];
+                    let mut vec_bufs = vec![up_b.clone(), st_b.clone(), dr_b.clone()];
+                    let mut sca_bufs = vec![
+                        prepend(elem_bytes, &up_b),
+                        prepend(elem_bytes, &st_b),
+                        prepend(elem_bytes, &dr_b),
+                    ];
+                    if has_other {
+                        vec_params.push(("p_other", ParamVal::Buf(3)));
+                        sca_params.push(("p_other", ParamVal::BufFrom(3, elem_bytes)));
+                        vec_bufs.push(oth_b.clone());
+                        sca_bufs.push(prepend(elem_bytes, &oth_b));
+                    }
+                    let dup_idx = vec_bufs.len();
+                    let dst_idx = dup_idx + 1;
+                    vec_params.extend([
+                        ("p_dup", ParamVal::Buf(dup_idx)),
+                        ("p_dstreams", ParamVal::Buf(dst_idx)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ]);
+                    sca_params.extend([
+                        ("p_dup", ParamVal::BufFrom(dup_idx, elem_bytes)),
+                        ("p_dstreams", ParamVal::BufFrom(dst_idx, elem_bytes)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ]);
+                    vec_bufs.extend([vec![0u8; up_b.len()], vec![0u8; st_b.len()]]);
+                    sca_bufs.extend([
+                        vec![0u8; elem_bytes + up_b.len()],
+                        vec![0u8; elem_bytes + st_b.len()],
+                    ]);
+                    let vec_bwd = run_ptx_grid(
+                        &bwd.ptx_text,
+                        [rows as u32, 1],
+                        bwd.threads_per_block,
+                        bwd.smem_bytes,
+                        &vec_params,
+                        vec_bufs,
+                    );
+                    let sca_bwd = run_ptx_grid(
+                        &bwd.ptx_text,
+                        [rows as u32, 1],
+                        bwd.threads_per_block,
+                        bwd.smem_bytes,
+                        &sca_params,
+                        sca_bufs,
+                    );
+                    assert_eq!(
+                        vec_bwd.buffers[dup_idx],
+                        sca_bwd.buffers[dup_idx][elem_bytes..],
+                        "gated_read bwd d_up mismatch (dt={dt:?}, ways={ways}, has_other={has_other})"
+                    );
+                    assert_eq!(
+                        vec_bwd.buffers[dst_idx],
+                        sca_bwd.buffers[dst_idx][elem_bytes..],
+                        "gated_read bwd d_streams mismatch (dt={dt:?}, ways={ways}, has_other={has_other})"
+                    );
+                }
             }
         }
     }

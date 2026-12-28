@@ -177,7 +177,7 @@ theorem derive_row_warps_spec
     have hreq0 : requested_threads.val = 0 := by scalar_tac
     have hdes :
         (if gated = true then
-          if width_hint > 0#u32 then if width_hint ≤ 128#u32 then ok 2#u32 else ok 4#u32 else ok 4#u32
+          if width_hint > 0#u32 then if width_hint ≤ 128#u32 then ok 1#u32 else ok 4#u32 else ok 4#u32
         else
           if width_hint > 0#u32 then
             if width_hint ≤ 128#u32 then ok 1#u32
@@ -369,9 +369,9 @@ theorem derive_persistent_ctas_spec
           have hw_lo : 1 ≤ warps.val := by scalar_tac
           have hw_hi : warps.val ≤ 32 := by scalar_tac
           step as ⟨by_warps, hbw⟩
-          have hle8 : by_warps.val ≤ 8 := by rw [hbw]; exact Nat.div_le_self 8 warps.val
+          have hle32 : by_warps.val ≤ 32 := by rw [hbw]; exact Nat.div_le_self 32 warps.val
           have hps : (if by_warps > 2#u32 then ok by_warps else ok 2#u32) ⦃ ps =>
-              2 ≤ ps.val ∧ ps.val ≤ 8 ⦄ := by
+              2 ≤ ps.val ∧ ps.val ≤ 32 ⦄ := by
             by_cases hgt2 : by_warps > 2#u32
             · simp only [hgt2, ↓reduceIte, WP.spec_ok]
               have : by_warps.val > 2 := by scalar_tac
@@ -386,7 +386,7 @@ theorem derive_persistent_ctas_spec
             have hmp_le : facts.multiprocessors.val ≤ U32.max := by scalar_tac
             rw [U32.max_eq] at hmp_le
             rw [hmp, hps_c, U64.max_eq]
-            have hmul : facts.multiprocessors.val * per_sm.val ≤ 4294967295 * 8 :=
+            have hmul : facts.multiprocessors.val * per_sm.val ≤ 4294967295 * 32 :=
               Nat.mul_le_mul hmp_le hps_hi
             omega
           step as ⟨total_slots, _⟩
