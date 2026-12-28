@@ -185,7 +185,13 @@ impl Releases {
             let before = &mut more.entry(cut.resume).or_default().0;
             let mut joined = step.reads.clone();
             joined.push(cut.anchor);
-            before.push(Step { action: Action::Barrier, reads: joined.clone(), writes: joined, definitions: Vec::new() });
+            before.push(Step {
+                action: Action::Barrier,
+                reads: joined.clone(),
+                writes: joined,
+                definitions: Vec::new(),
+                assembling: Vec::new(),
+            });
             let mut names = HashMap::new();
             before.push(replay(step, &mut names, tensors, memory));
             for user in cut.readers.iter().copied().filter(|&nth| nth >= cut.resume) {
