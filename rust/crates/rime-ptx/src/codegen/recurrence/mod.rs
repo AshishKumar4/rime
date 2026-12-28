@@ -171,12 +171,13 @@ pub fn select_recurrence_tile(
     let facts = if backward { chunk_facts(facts)? } else { facts };
     if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
         let stripe = |width| {
+            let striped = width < req.key_dim;
             if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
-                && let Ok(full) = derive_recurrence_plan(wy_tile(req, width, req.value_dim), facts)
+                && let Ok(full) = plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.value_dim), facts, striped)
             {
                 return Ok(full);
             }
-            derive_recurrence_plan(wy_tile(req, width, req.requested_value_block), facts)
+            plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.requested_value_block), facts, striped)
         };
         match stripe(req.key_dim) {
             Err(RecurrencePlanError::SmemBudgetExceeded) => {}
