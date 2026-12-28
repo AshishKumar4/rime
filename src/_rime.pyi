@@ -373,6 +373,8 @@ class Work:
     bulk_reductions: float
     control: float
     chains: tuple[Chain, ...]
+    @property
+    def has_lean_work(self) -> bool: ...
     def __init__(
         self,
         flops: float = 0.0,
@@ -1266,6 +1268,21 @@ def facts_extract_residual_features(
     sm_clock_mhz: float | None = None,
 ) -> tuple[float, list[float]]: ...
 def facts_quote(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
+def facts_calibrated_seconds(
+    target: object,
+    family: str,
+    launches: Sequence[LaunchFeatureDict],
+    physics_seconds: float,
+    *,
+    profile: NodeSiliconProfile | None = None,
+) -> float: ...
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+) -> dict[str, object]: ...
 def facts_rank_key(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
@@ -1747,6 +1764,23 @@ def algebra_plan_contraction_sums(
     left: Sequence[int],
     right: Sequence[int],
 ) -> ContractionSumsPlanDict: ...
+def facts_price_fused_equations(
+    equations: Sequence[Mapping[str, object]],
+    leaf_bytes: Sequence[float],
+    target: object,
+    *,
+    min_kernels: float = 1.0,
+    forms_kind: str | None = None,
+) -> dict[str, object]: ...
+def algebra_dtype_limits(dtype_name: str) -> tuple[int, int] | None: ...
+def algebra_reduction_fact(
+    prim_name: str,
+    out_dtype: str | None,
+    operand_dtype: str | None,
+    is_bool_cast: bool,
+    length: int,
+) -> tuple[int, bool]: ...
+def algebra_contraction_fact(length: int) -> tuple[int, bool]: ...
 def algebra_store_key_hex(name: str) -> str: ...
 def algebra_store_encode(key_hex: str, payload: bytes) -> bytes: ...
 def algebra_store_decode(key_hex: str, raw: bytes) -> bytes: ...
@@ -1943,6 +1977,7 @@ def native_algebra_price_traced_region(
     forms_kind: str | None = None,
     literals: Sequence[tuple[Sequence[int], str]] | None = None,
     expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+    min_kernels: float = 0.0,
 ) -> NativeTracedPriceDict: ...
 def native_algebra_check_equivalences(
     nodes: Sequence[tuple[object, ...]],

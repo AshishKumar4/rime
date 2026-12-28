@@ -10,7 +10,7 @@ mod orderly;
 mod qr;
 pub(crate) use eigh::Eigen;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rime_xla::loops::{BLOCK, sort_passes};
 use rime_xla::wire::DeviceTarget;
@@ -18,7 +18,7 @@ use rime_xla::wire::DeviceTarget;
 use crate::Error;
 use crate::kernel::{admits_single_group_tgmm, kernel_order, on_tensor_cores};
 use crate::number::{Class, Element, Number};
-use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Origin, Program, Scatter, Shape, Unary, Value};
 
 /// Operations being added to a body.
 pub(crate) struct Maker<'m> {
@@ -795,7 +795,7 @@ impl Maker<'_> {
     }
 
     /// Compute complex operations in the real type of their components.
-    fn complex(&mut self, node: &Node) -> bool {
+    fn complex(&mut self, node: &Node, origins: &mut Origins) -> bool {
         let is_complex = |maker: &Self, value: &Value| maker.values[*value].element.class() == Class::Complex;
         if !node.operands.iter().chain(&node.results).any(|value| is_complex(self, value)) {
             return false;
@@ -898,6 +898,11 @@ impl Maker<'_> {
                 let dims = self.values[result].dims.clone();
                 let [ab, cd, ad, cb] = [(a, b), (c, d), (a, d), (c, b)]
                     .map(|(x, y)| self.op(Op::Dot(dot.clone()), &[x, y], component, &dims));
+                if let Some(origin) = origins.get(&result).cloned() {
+                    for part in [ab, cd, ad, cb] {
+                        origins.insert(part, origin.clone());
+                    }
+                }
                 let parts = [self.binary(Binary::Subtract, ab, cd), self.binary(Binary::Add, ad, cb)];
                 self.of_parts(parts)
             }
@@ -1902,10 +1907,10 @@ pub(crate) fn promote_tgmm_dots(
     try_rewrite(
         program,
         |_| (),
-        |maker, (), node| {
+        |maker, (), origins, node| {
             let promoted = maker
                 .off_order_dot(&node)
-                .map(|dot| maker.try_single_group_tgmm(&dot, device, deterministic))
+                .map(|dot| maker.try_single_group_tgmm(&dot, device, deterministic, origins))
                 .transpose()?
                 .unwrap_or(false);
             if !promoted {
@@ -1918,25 +1923,25 @@ pub(crate) fn promote_tgmm_dots(
 
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
-    rewrite(program, &mut |maker, _, node| {
+    rewrite(program, &mut |maker, _, _, node| {
         if !maker.complex_sums(&node) {
             maker.nodes.push(node);
         }
     });
-    rewrite(program, &mut |maker, _, node| {
-        if !maker.complex(&node) {
+    rewrite(program, &mut |maker, _, origins, node| {
+        if !maker.complex(&node, origins) {
             maker.nodes.push(node);
         }
     });
     // Convert byte floats through their bit fields.
-    rewrite(program, &mut |maker, _, node| {
+    rewrite(program, &mut |maker, _, _, node| {
         if !maker.small_floats(&node) {
             maker.nodes.push(node);
         }
     });
     // A product that tensor cores compute reads its operands in the order their kernels do.
-    try_rewrite(program, sole_transpose_consumers, |maker, sole_transpose, node| {
-        if !maker.in_kernel_order(&node, sole_transpose, device, deterministic)? {
+    try_rewrite(program, sole_transpose_consumers, |maker, sole_transpose, origins, node| {
+        if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
             maker.nodes.push(node);
         }
         Ok(())
@@ -1947,7 +1952,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     compact_zero_scatter_adds(program);
     if deterministic {
         let mut failed = None;
-        rewrite(program, &mut |maker, _, node| {
+        rewrite(program, &mut |maker, _, _, node| {
             let is_made = match &node.op {
                 Op::Scatter(scatter) => maker.orderly(scatter, &node).unwrap_or_else(|why| {
                     failed = Some(why);
@@ -1964,7 +1969,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         }
     }
     // What a sort compares by becomes a part of it, and so comes first.
-    rewrite(program, &mut |maker, _, node| match node.op {
+    rewrite(program, &mut |maker, _, _, node| match node.op {
         Op::Order(op) => {
             let keys = [node.operands[0], node.operands[1]].map(|value| maker.key(value));
             let found = maker.compare(op, keys[0], keys[1]);
@@ -1973,7 +1978,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         _ => maker.nodes.push(node),
     });
     let mut failed = None;
-    rewrite(program, &mut |maker, read, node| {
+    rewrite(program, &mut |maker, read, _, node| {
         let is_made = match &node.op {
             Op::Sort { dim, body } => match maker.sort(*dim, *body, &node, read, device) {
                 Ok(is_made) => is_made,
@@ -2374,11 +2379,13 @@ const SECTOR: u64 = 32;
 /// How far along each of its dimensions elements of a value are read.
 type Ends = HashMap<Value, Vec<u64>>;
 
+type Origins = BTreeMap<Value, Origin>;
+
 /// Fallible body-by-body rewrite sharing the `Maker` setup across passes that can fail.
 fn try_rewrite<C>(
     program: &mut Program,
     mut prepare: impl FnMut(&Body) -> C,
-    mut each: impl FnMut(&mut Maker<'_>, &C, Node) -> Result<(), Error>,
+    mut each: impl FnMut(&mut Maker<'_>, &C, &mut Origins, Node) -> Result<(), Error>,
 ) -> Result<(), Error> {
     for body in 0..program.bodies.len() {
         let ctx = prepare(&program.bodies[body]);
@@ -2389,7 +2396,7 @@ fn try_rewrite<C>(
             nodes: Vec::with_capacity(nodes.len()),
         };
         for node in nodes {
-            each(&mut maker, &ctx, node)?;
+            each(&mut maker, &ctx, &mut program.origins, node)?;
         }
         program.bodies[body].nodes = maker.nodes;
     }
@@ -2397,12 +2404,12 @@ fn try_rewrite<C>(
 }
 
 /// Has `each` write what stands for every node of `program`. It is given the ends of what the same body reads.
-fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, Node)) {
+fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, &mut Origins, Node)) {
     for body in 0..program.bodies.len() {
         let read = read_to(&program.bodies[body], &program.values);
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         let mut maker = Maker { values: &mut program.values, bodies: &mut program.bodies, nodes: Vec::with_capacity(nodes.len()) };
-        nodes.into_iter().for_each(|node| each(&mut maker, &read, node));
+        nodes.into_iter().for_each(|node| each(&mut maker, &read, &mut program.origins, node));
         let written = maker.nodes;
         program.bodies[body].nodes = written;
     }
@@ -2492,6 +2499,7 @@ impl Maker<'_> {
         info: &OffOrderDot<'_>,
         device: &DeviceTarget,
         deterministic: bool,
+        origins: &mut Origins,
     ) -> Result<bool, Error> {
         if !info.b_k_major {
             return Ok(false);
@@ -2517,6 +2525,9 @@ impl Maker<'_> {
         let a_2d = self.reshape(info.a, &[k, m]);
         let b_2d = self.reshape(info.b, &[k, n]);
         let grouped = self.op(Op::Grouped(Grouped::Weight), &[a_2d, b_2d, offsets], info.out.element, &[1, m, n]);
+        if let Some(origin) = origins.get(&info.result).cloned() {
+            origins.insert(grouped, origin);
+        }
         self.nodes.push(Node {
             op: Op::Reshape,
             operands: vec![grouped],
@@ -2536,11 +2547,12 @@ impl Maker<'_> {
         sole_transpose: &HashSet<Value>,
         device: &DeviceTarget,
         deterministic: bool,
+        origins: &mut Origins,
     ) -> Result<bool, Error> {
         let Some(info) = self.off_order_dot(node) else {
             return Ok(false);
         };
-        if self.try_single_group_tgmm(&info, device, deterministic)? {
+        if self.try_single_group_tgmm(&info, device, deterministic, origins)? {
             return Ok(true);
         }
         let OffOrderDot { dot, a, b, result, x, y, out, rows, columns, over, by, b_kn_order, b_k_major } = info;
@@ -2576,6 +2588,9 @@ impl Maker<'_> {
             swapped_dims.extend(columns.iter().map(|&j| y.dims[j]));
             swapped_dims.extend(rows.iter().map(|&i| x.dims[i]));
             let swapped_out = self.op(Op::Dot(swapped), &[b, a], out.element, &swapped_dims);
+            if let Some(origin) = origins.get(&result).cloned() {
+                origins.insert(swapped_out, origin);
+            }
             let mut perm = Vec::with_capacity(nb + nr + nc);
             perm.extend(0..nb);
             perm.extend(nb + nc..nb + nc + nr);

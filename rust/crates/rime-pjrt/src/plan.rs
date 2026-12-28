@@ -10,15 +10,389 @@
 use std::collections::HashMap;
 
 use crate::Error;
-use crate::compile::{Action, Compiled, Step, Tensor};
+use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
 use crate::number::Element;
-use crate::program::{Origin, Space, Value};
+use crate::program::{Composite, Grouped, Literal, Node, Op, Origin, Program, RematState, Space, Value};
 
 /// Current memory plan report format version.
 pub const FORMAT: u32 = 1;
 
 /// Property key under which `PJRT_Executable_GetCostAnalysis` exposes the encoded memory plan.
 pub const COST_ANALYSIS_KEY: &str = "rime.memory_plan";
+
+/// Property keys under which `PJRT_Executable_GetCostAnalysis` exposes per-call FLOP counts.
+pub const FLOPS_KEY: &str = "flops";
+pub const HARDWARE_FLOPS_KEY: &str = "hardware_flops";
+pub const MODEL_FLOPS_KEY: &str = "model_flops";
+pub const BOUNDED_FLOPS_KEY: &str = "bounded_flops";
+pub const UNSIZED_LAUNCHES_KEY: &str = "unsized_launches";
+
+/// Per-call FLOP accounting for a compiled executable, exposed via `PJRT_Executable_GetCostAnalysis`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostAnalysis {
+    /// Every floating-point multiply-add pair (`2 * MACs`) the device runs per call, counting
+    /// recomputed forward ops each time they execute.
+    pub hardware_flops: f64,
+    /// Model FLOPs excluding recomputed forward ops (`rematted_computation` and kernel-internal
+    /// recomputations such as FlashAttention backward scores); `None` when any product lacks
+    /// provenance to distinguish recomputes from originals.
+    pub model_flops: Option<f64>,
+    /// Portion of `hardware_flops` derived from a stated upper bound (e.g. runtime-offset grouped
+    /// GEMM, packed/paged attention, or unequal conditional arms) rather than an exact count.
+    pub bounded_flops: f64,
+    /// Count of launches whose work cannot be sized statically (e.g. unrecognized composites or
+    /// matrix launches inside an unbounded `Until::Zero` loop).
+    pub unsized_launches: f64,
+}
+
+#[derive(Default)]
+struct CostAccum {
+    hardware_flops: f64,
+    model_flops: f64,
+    bounded_flops: f64,
+    unsized_launches: f64,
+    work_launches: f64,
+    provenance_known: bool,
+}
+
+impl CostAccum {
+    fn new() -> Self {
+        Self { provenance_known: true, ..Self::default() }
+    }
+}
+
+/// Checks call-site remat provenance for a single step using `step.definitions` only (never
+/// falling back to `compiled.tensors[w].origin`, which can belong to an unrelated earlier occupant
+/// of a reused workspace slot).
+fn step_remat_state(compiled: &Compiled, step: &Step) -> RematState {
+    if step.recomputed {
+        RematState::Recomputed
+    } else {
+        compiled.program.remat_state(step.definitions.iter().map(|&(_, source)| source))
+    }
+}
+
+/// True when `lit` of `element` is the exact 2-element constant `[0, m]`, proving a 1-group
+/// grouped GEMM covers all `m` rows exactly rather than as an upper bound.
+fn is_exact_single_group_literal(lit: &Literal, element: Element, m: u64) -> bool {
+    let w = element.bytes();
+    if lit.splat || lit.bytes.len() != 2 * w {
+        return false;
+    }
+    let start = crate::number::Number::read(element, &lit.bytes[..w]).integer(element);
+    let end = crate::number::Number::read(element, &lit.bytes[w..]).integer(element);
+    start == 0 && end == i128::from(m)
+}
+
+/// True when a 1-group grouped GMM/TGMM's decoded `offsets` operand (`off_idx`) is the exact
+/// constant `[0, req_m]` matching its decoded logical row extent `req_m`.
+fn is_full_single_group_offsets(compiled: &Compiled, step: &Step, off_idx: usize, req_m: u64) -> bool {
+    let Some(&off_id) = step.reads.get(off_idx) else {
+        return false;
+    };
+    let off = &compiled.tensors[off_id];
+    if off.shape.dims.as_slice() != [2] {
+        return false;
+    }
+    let Some(Constant::Literal(lit)) = &off.constant else {
+        return false;
+    };
+    is_exact_single_group_literal(lit, off.shape.element, req_m)
+}
+
+/// Shared Host context for pricing nested `While`, `Case`, `Call`, and `Composite` bodies inside
+/// `Action::Define`.
+struct HostCostCtx<'a> {
+    program: &'a Program,
+    fixed: HashMap<Value, i128>,
+    literals: HashMap<Value, &'a Literal>,
+}
+
+impl<'a> HostCostCtx<'a> {
+    fn new(program: &'a Program) -> Self {
+        let fixed = crate::flat::constants(program);
+        let mut literals = HashMap::new();
+        for body in &program.bodies {
+            for node in &body.nodes {
+                if let (Op::Constant(lit), [dst]) = (&node.op, &node.results[..]) {
+                    literals.insert(*dst, lit);
+                }
+            }
+        }
+        Self { program, fixed, literals }
+    }
+
+    fn is_full_single_group(&self, a: Value, off: Value) -> bool {
+        let a_shape = &self.program.values[a];
+        let off_shape = &self.program.values[off];
+        if a_shape.dims.is_empty() || off_shape.dims.as_slice() != [2] {
+            return false;
+        }
+        self.literals
+            .get(&off)
+            .is_some_and(|lit| is_exact_single_group_literal(lit, off_shape.element, a_shape.dims[0]))
+    }
+}
+
+fn grouped_flops(kind: Grouped, a: &[u64], b: &[u64], out: &[u64], mac: f64) -> f64 {
+    match kind {
+        Grouped::Forward | Grouped::Input if a.len() >= 2 && out.len() >= 2 => {
+            mac * (a[0] as f64) * (a[1] as f64) * (out[1] as f64)
+        }
+        Grouped::Weight if a.len() >= 2 && b.len() >= 2 => {
+            mac * (a[0] as f64) * (a[1] as f64) * (b[1] as f64)
+        }
+        _ => 0.0,
+    }
+}
+
+fn record_product(acc: &mut CostAccum, trips: f64, flops: f64, bounded: bool, remat: RematState) {
+    if flops <= 0.0 {
+        return;
+    }
+    acc.work_launches += trips;
+    acc.hardware_flops += trips * flops;
+    if bounded {
+        acc.bounded_flops += trips * flops;
+    }
+    match remat {
+        RematState::Original => acc.model_flops += trips * flops,
+        RematState::Recomputed => {}
+        RematState::Missing => acc.provenance_known = false,
+    }
+}
+
+/// Combines mutually exclusive choice arms (used identically by device `Until::Choice` and Host
+/// `Op::Case`): exact when every arm has identical exact work, else bounded by the max-work arm.
+/// Always propagates `max_work` launches so an enclosing dynamic loop is arm-order-invariant.
+fn combine_choice_arms(arm_accs: &[CostAccum], trips: f64, acc: &mut CostAccum) {
+    let Some(first) = arm_accs.first() else { return };
+    let max_work = arm_accs.iter().map(|a| a.work_launches).fold(0.0f64, f64::max);
+    let uniform_exact = arm_accs.iter().all(|a| {
+        a.hardware_flops == first.hardware_flops
+            && a.model_flops == first.model_flops
+            && a.provenance_known == first.provenance_known
+            && a.bounded_flops == 0.0
+            && a.unsized_launches == 0.0
+    });
+    if uniform_exact {
+        acc.hardware_flops += trips * first.hardware_flops;
+        acc.model_flops += trips * first.model_flops;
+        acc.work_launches += trips * max_work;
+        acc.provenance_known &= first.provenance_known;
+    } else {
+        let max_hw = arm_accs.iter().map(|a| a.hardware_flops).fold(0.0f64, f64::max);
+        let max_model = arm_accs.iter().map(|a| a.model_flops).fold(0.0f64, f64::max);
+        let max_unsized = arm_accs.iter().map(|a| a.unsized_launches).fold(0.0f64, f64::max);
+        acc.hardware_flops += trips * max_hw;
+        acc.bounded_flops += trips * max_hw;
+        acc.model_flops += trips * max_model;
+        acc.unsized_launches += trips * max_unsized;
+        acc.work_launches += trips * max_work;
+        acc.provenance_known &= arm_accs.iter().all(|a| a.provenance_known);
+    }
+}
+
+/// Accounts for an unbounded dynamic loop (`Until::Zero` or Host uncounted `Op::While`) without
+/// guessing a trip count: any inner matrix/attention launches count toward `unsized_launches`.
+fn record_dynamic_loop(inner: &CostAccum, trips: f64, acc: &mut CostAccum) {
+    if inner.work_launches > 0.0 {
+        acc.unsized_launches += trips * inner.work_launches;
+        acc.work_launches += trips * inner.work_launches;
+        acc.provenance_known &= inner.provenance_known;
+    }
+}
+
+fn accumulate_host_body(ctx: &HostCostCtx<'_>, body: usize, trips: f64, acc: &mut CostAccum) {
+    for node in &ctx.program.bodies[body].nodes {
+        accumulate_host_node(ctx, node, trips, acc);
+    }
+}
+
+fn accumulate_host_node(ctx: &HostCostCtx<'_>, node: &Node, trips: f64, acc: &mut CostAccum) {
+    match &node.op {
+        Op::Dot(dot) if !node.operands.is_empty() && !node.results.is_empty() => {
+            let a = &ctx.program.values[node.operands[0]];
+            let out = &ctx.program.values[node.results[0]];
+            let mac = a.element.mac_flops().max(out.element.mac_flops());
+            if mac > 0.0 {
+                let flops = mac * dot.products(a, out);
+                record_product(acc, trips, flops, false, ctx.program.remat_state(node.results.iter().copied()));
+            }
+        }
+        Op::Grouped(kind) if node.operands.len() >= 3 && !node.results.is_empty() => {
+            let a_sh = &ctx.program.values[node.operands[0]];
+            let out_sh = &ctx.program.values[node.results[0]];
+            let mac = a_sh.element.mac_flops().max(out_sh.element.mac_flops());
+            if mac > 0.0 {
+                let b = &ctx.program.values[node.operands[1]].dims;
+                let flops = grouped_flops(*kind, &a_sh.dims, b, &out_sh.dims, mac);
+                let bounded = !ctx.is_full_single_group(node.operands[0], node.operands[2]);
+                record_product(acc, trips, flops, bounded, ctx.program.remat_state(node.results.iter().copied()));
+            }
+        }
+        Op::While { condition, body } => {
+            // Host `eval` evaluates the condition once before the loop and again after every turn
+            // (matching Device's initial condition check + in-loop condition check).
+            accumulate_host_body(ctx, *condition, trips, acc);
+            match crate::flat::turns(ctx.program, (*condition, *body), &node.operands, &ctx.fixed) {
+                Some(0) => {}
+                Some(count) => {
+                    let turns = trips * f64::from(count);
+                    accumulate_host_body(ctx, *body, turns, acc);
+                    accumulate_host_body(ctx, *condition, turns, acc);
+                }
+                None => {
+                    let mut inner = CostAccum::new();
+                    accumulate_host_body(ctx, *body, 1.0, &mut inner);
+                    accumulate_host_body(ctx, *condition, 1.0, &mut inner);
+                    record_dynamic_loop(&inner, trips, acc);
+                }
+            }
+        }
+        Op::Case { bodies } => {
+            let arm_accs: Vec<CostAccum> = bodies
+                .iter()
+                .map(|&b| {
+                    let mut arm_acc = CostAccum::new();
+                    accumulate_host_body(ctx, b, 1.0, &mut arm_acc);
+                    arm_acc
+                })
+                .collect();
+            combine_choice_arms(&arm_accs, trips, acc);
+        }
+        Op::Call { function } | Op::Composite(Composite { function, .. }) => {
+            accumulate_host_body(ctx, ctx.program.functions[*function].body, trips, acc);
+        }
+        _ => {}
+    }
+}
+
+fn accumulate_steps<'a>(
+    compiled: &'a Compiled,
+    host_ctx: &mut Option<HostCostCtx<'a>>,
+    steps: &[Step],
+    trips: f64,
+    acc: &mut CostAccum,
+) {
+    for step in steps {
+        match &step.action {
+            Action::Launch(kernel) => {
+                let cost = kernel.cost;
+                if cost.unknown_work {
+                    acc.unsized_launches += trips;
+                    acc.work_launches += trips;
+                    continue;
+                }
+                if cost.hardware_flops == 0.0 {
+                    continue;
+                }
+                acc.work_launches += trips;
+                acc.hardware_flops += trips * cost.hardware_flops;
+                let bounded = cost.bounded
+                    && !cost.exact_group.is_some_and(|(off_idx, req_m)| {
+                        is_full_single_group_offsets(compiled, step, off_idx as usize, u64::from(req_m))
+                    });
+                if bounded {
+                    acc.bounded_flops += trips * cost.hardware_flops;
+                }
+                if step.recomputed {
+                    continue;
+                }
+                match cost.folded_provenance {
+                    Some(true) => acc.model_flops += trips * cost.model_flops,
+                    Some(false) => acc.provenance_known = false,
+                    None => match step_remat_state(compiled, step) {
+                        RematState::Original => acc.model_flops += trips * cost.model_flops,
+                        RematState::Recomputed => {}
+                        RematState::Missing => acc.provenance_known = false,
+                    },
+                }
+            }
+            Action::Define(node) => match &node.op {
+                Op::Dot(dot) if !step.reads.is_empty() && !step.writes.is_empty() => {
+                    let a = &compiled.tensors[step.reads[0]].shape;
+                    let out = &compiled.tensors[step.writes[0]].shape;
+                    let mac = a.element.mac_flops().max(out.element.mac_flops());
+                    if mac > 0.0 {
+                        let flops = mac * dot.products(a, out);
+                        record_product(acc, trips, flops, false, step_remat_state(compiled, step));
+                    }
+                }
+                Op::Grouped(kind) if step.reads.len() >= 3 && !step.writes.is_empty() => {
+                    let a_sh = &compiled.tensors[step.reads[0]].shape;
+                    let out_sh = &compiled.tensors[step.writes[0]].shape;
+                    let mac = a_sh.element.mac_flops().max(out_sh.element.mac_flops());
+                    if mac > 0.0 {
+                        let b = &compiled.tensors[step.reads[1]].shape.dims;
+                        let flops = grouped_flops(*kind, &a_sh.dims, b, &out_sh.dims, mac);
+                        let req_m = a_sh.dims.first().copied().unwrap_or(0);
+                        let bounded = !is_full_single_group_offsets(compiled, step, 2, req_m);
+                        record_product(acc, trips, flops, bounded, step_remat_state(compiled, step));
+                    }
+                }
+                Op::While { .. } | Op::Case { .. } | Op::Call { .. } | Op::Composite(_) => {
+                    let ctx = host_ctx.get_or_insert_with(|| HostCostCtx::new(&compiled.program));
+                    if step.recomputed {
+                        let mut sub = CostAccum::new();
+                        accumulate_host_node(ctx, node, trips, &mut sub);
+                        acc.hardware_flops += sub.hardware_flops;
+                        acc.bounded_flops += sub.bounded_flops;
+                        acc.unsized_launches += sub.unsized_launches;
+                        acc.work_launches += sub.work_launches;
+                    } else {
+                        accumulate_host_node(ctx, node, trips, acc);
+                    }
+                }
+                _ => {}
+            },
+            Action::Loop { until: Until::Count(count), steps: inner, .. } => {
+                if *count > 0 {
+                    accumulate_steps(compiled, host_ctx, inner, trips * f64::from(*count), acc);
+                }
+            }
+            Action::Loop { until: Until::Choice, steps: arms, .. } => {
+                let mut arm_accs = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_acc = CostAccum::new();
+                    match &arm.action {
+                        Action::Loop { steps: arm_steps, .. } => {
+                            accumulate_steps(compiled, host_ctx, arm_steps, 1.0, &mut arm_acc);
+                        }
+                        _ => accumulate_steps(compiled, host_ctx, std::slice::from_ref(arm), 1.0, &mut arm_acc),
+                    }
+                    arm_accs.push(arm_acc);
+                }
+                combine_choice_arms(&arm_accs, trips, acc);
+            }
+            Action::Loop { until: Until::Zero(_), steps: inner, .. } => {
+                let mut inner_acc = CostAccum::new();
+                accumulate_steps(compiled, host_ctx, inner, 1.0, &mut inner_acc);
+                record_dynamic_loop(&inner_acc, trips, acc);
+            }
+            Action::Copy
+            | Action::Zero
+            | Action::Exchange(..)
+            | Action::Land { .. }
+            | Action::Peer(..)
+            | Action::Transfer { .. }
+            | Action::Barrier => {}
+        }
+    }
+}
+
+/// Computes per-call FLOP accounting for `compiled`.
+pub fn cost_analysis(compiled: &Compiled) -> CostAnalysis {
+    let mut acc = CostAccum::new();
+    let mut host_ctx = None;
+    accumulate_steps(compiled, &mut host_ctx, &compiled.steps, 1.0, &mut acc);
+    CostAnalysis {
+        hardware_flops: acc.hardware_flops,
+        model_flops: acc.provenance_known.then_some(acc.model_flops),
+        bounded_flops: acc.bounded_flops,
+        unsized_launches: acc.unsized_launches,
+    }
+}
 
 const REPORT_MAGIC: &[u8; 4] = b"RMPL";
 
