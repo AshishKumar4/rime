@@ -651,7 +651,7 @@ impl Fuser<'_> {
                         small(before) && small(&copy) && buffers <= MOST_BUFFERS && !renamed(before, &copy)
                     });
                     match chained.pop() {
-                        Some(before) if fits => chained.push(phase_after(before, copy)),
+                        Some(before) if fits => chained.push(phase_after(before, copy, self.fresh)),
                         before => {
                             chained.extend(before);
                             chained.push(copy);
