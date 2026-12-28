@@ -1644,6 +1644,8 @@ fn codegen_emit_sinkhorn_ptx<'py>(
     emit_stream=false,
     table_rows=0,
     want_dweights=false,
+    fixed_scores_cols=0,
+    stream_f32=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mixed_sources_ptx<'py>(
@@ -1665,6 +1667,8 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     emit_stream: bool,
     table_rows: u32,
     want_dweights: bool,
+    fixed_scores_cols: u32,
+    stream_f32: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "anchored" => MixedSourcesKind::Anchored,
@@ -1693,6 +1697,8 @@ fn codegen_emit_mixed_sources_ptx<'py>(
         emit_stream,
         table_rows,
         want_dweights,
+        fixed_scores_cols,
+        stream_f32,
     };
     let generated = emit_mixed_sources_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("mixed sources", err))?;

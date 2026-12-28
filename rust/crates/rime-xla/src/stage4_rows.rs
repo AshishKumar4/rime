@@ -943,12 +943,18 @@ impl Stage4RowsPlan {
                     return Err("rows plan eps must be finite f32".into());
                 }
             }
-            Self::MixedSources { opts, eps_bits, .. } => {
+            Self::MixedSources { spec, opts, eps_bits } => {
                 if !f32::from_bits(*eps_bits).is_finite() {
                     return Err("rows plan eps must be finite f32".into());
                 }
                 if opts.want_dweights && (!opts.backward || opts.table_rows == 0) {
                     return Err("MixedSources want_dweights requires backward and table_rows > 0".into());
+                }
+                if opts.fixed_scores_cols > spec.sources {
+                    return Err("MixedSources fixed_scores_cols exceeds sources".into());
+                }
+                if opts.stream_f32 && !(opts.emit_stream && opts.backward) {
+                    return Err("MixedSources stream_f32 requires backward and emit_stream".into());
                 }
             }
             Self::BlockQuantize {
@@ -1226,6 +1232,8 @@ impl Stage4RowsPlan {
                     opts.emit_stream,
                     opts.table_rows > 0,
                     opts.want_dweights,
+                    opts.fixed_scores_cols > 0,
+                    opts.stream_f32,
                 ]);
                 out.push(pack_flags_u8(&[
                     spec.scaled,
@@ -1244,6 +1252,9 @@ impl Stage4RowsPlan {
                     out.push(opts_byte);
                     if opts.table_rows > 0 {
                         write_wire(&mut out, &opts.table_rows)?;
+                    }
+                    if opts.fixed_scores_cols > 0 {
+                        write_wire(&mut out, &opts.fixed_scores_cols)?;
                     }
                 }
             }
@@ -1760,7 +1771,7 @@ impl Stage4RowsPlan {
                 let row_width_hint = cur.read_u32()?;
                 let eps_bits = cur.read_u32()?;
                 let opts = if (flags & (1 << 6)) != 0 {
-                    let ob = cur.read_flags_u8(5, "MixedSources opts")?;
+                    let ob = cur.read_flags_u8(7, "MixedSources opts")?;
                     if ob == 0 {
                         return Err(XlaError::Wire(format!("invalid MixedSources opts {ob:#x}")));
                     }
@@ -1773,12 +1784,23 @@ impl Stage4RowsPlan {
                     } else {
                         0
                     };
+                    let fixed_scores_cols = if (ob & (1 << 5)) != 0 {
+                        let fc = cur.read_u32()?;
+                        if fc == 0 {
+                            return Err(XlaError::Wire("MixedSources fixed_scores_cols flag set with 0".into()));
+                        }
+                        fc
+                    } else {
+                        0
+                    };
                     MixedSourcesOptions {
                         backward: (ob & 1) != 0,
                         last_partial: (ob & (1 << 1)) != 0,
                         emit_stream: (ob & (1 << 2)) != 0,
                         table_rows,
                         want_dweights: (ob & (1 << 4)) != 0,
+                        fixed_scores_cols,
+                        stream_f32: (ob & (1 << 6)) != 0,
                     }
                 } else {
                     MixedSourcesOptions::default()
@@ -2826,6 +2848,8 @@ fn build_rows_plan(
             let emit_stream = attrs.take_bool("emit_stream", false)?;
             let table_rows = attrs.take_u32("table_rows", 0)?;
             let want_dweights = attrs.take_bool("want_dweights", false)?;
+            let fixed_scores_cols = attrs.take_u32("fixed_scores_cols", 0)?;
+            let stream_f32 = attrs.take_bool("stream_f32", false)?;
             let has_known = attrs.take_bool("has_known", false)?;
             let has_valid = attrs.take_bool("has_valid", false)?;
             let shifted = attrs.take_bool("shifted", false)?;
@@ -2885,6 +2909,8 @@ fn build_rows_plan(
                 emit_stream,
                 table_rows,
                 want_dweights,
+                fixed_scores_cols,
+                stream_f32,
             };
             let eps = attrs.take_f32("eps", 1e-6)?;
             Stage4RowsPlan::MixedSources {

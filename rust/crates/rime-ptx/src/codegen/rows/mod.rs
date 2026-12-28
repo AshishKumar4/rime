@@ -5635,6 +5635,7 @@ mod tests {
                 emit_stream: true,
                 table_rows: ms_r as u32,
                 want_dweights: false,
+                ..Default::default()
             },
             facts,
         )
@@ -5647,6 +5648,7 @@ mod tests {
                 emit_stream: true,
                 table_rows: ms_r as u32,
                 want_dweights: true,
+                ..Default::default()
             },
             facts,
         )
@@ -7080,6 +7082,291 @@ mod tests {
                         "gated_read bwd d_streams mismatch (dt={dt:?}, ways={ways}, has_other={has_other})"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_sources_v4_and_fixed_scores_bwd_matches_float64_truth() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let n_src = 6usize;
+        let pre = 4usize;
+        let exp_n = n_src - 1;
+        let r_knots = 2usize;
+        let rows = 3usize;
+        let wrows = 1usize;
+        let g = 2usize;
+        let eps = 1e-6_f32;
+        let bf16_round = |x: f32| -> f32 {
+            let u = x.to_bits();
+            let lsb = (u >> 16) & 1;
+            let rounded = u.wrapping_add(0x7fff + lsb) & 0xffff_0000;
+            f32::from_bits(rounded)
+        };
+        let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                let bits = (bf16_round(v).to_bits() >> 16) as u16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        };
+        let from_bf16_bytes = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(2)
+                .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                .collect()
+        };
+
+        for cols in [16usize, 10usize] {
+            let spec = MixedSourcesSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                kind: MixedSourcesKind::Anchored,
+                sources: n_src as u32,
+                scaled: true,
+                has_known: true,
+                has_valid: true,
+                shifted: true,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: cols as u32,
+            };
+            let opts = MixedSourcesOptions {
+                backward: true,
+                last_partial: true,
+                emit_stream: true,
+                table_rows: r_knots as u32,
+                want_dweights: false,
+                fixed_scores_cols: pre as u32,
+                stream_f32: true,
+            };
+            let kern = emit_mixed_sources_ptx_with_options(spec, opts, facts).unwrap();
+
+            let mut src_f = vec![0.0_f32; rows * exp_n * cols];
+            for (i, x) in src_f.iter_mut().enumerate() {
+                *x = bf16_round((((i * 37 + 11) % 29) as f32 - 14.0) * 0.05);
+            }
+            let state_f: Vec<f32> = (0..rows * cols)
+                .map(|i| bf16_round((((i * 19 + 5) % 23) as f32 - 11.0) * 0.06))
+                .collect();
+            let anch_f: Vec<f32> = (0..rows * cols)
+                .map(|i| bf16_round((((i * 13 + 7) % 19) as f32 - 9.0) * 0.05))
+                .collect();
+            let weights_f = vec![0.35_f32, 0.65_f32];
+            let q_f: Vec<f32> = (0..r_knots * cols)
+                .map(|i| (((i * 29 + 3) % 25) as f32 - 12.0) * 0.04)
+                .collect();
+            let starts_f = vec![1.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let bias_f: Vec<f32> = (0..r_knots * n_src * cols)
+                .map(|i| (((i * 41 + 9) % 31) as f32 - 15.0) * 0.02)
+                .collect();
+            let known_f: Vec<f32> = (0..r_knots * n_src)
+                .map(|i| (((i * 17 + 2) % 13) as f32 - 6.0) * 0.08)
+                .collect();
+            let valid_f = vec![1.0_f32, 1.0, 1.0, 1.0, 1.0, 1.0];
+            let fixed_f: Vec<f32> = (0..rows * pre)
+                .map(|i| (((i * 23 + 1) % 17) as f32 - 8.0) * 0.1)
+                .collect();
+            let dout_f: Vec<f32> = (0..rows * cols)
+                .map(|i| bf16_round((((i * 31 + 13) % 27) as f32 - 13.0) * 0.04))
+                .collect();
+            let dstr_f: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 43 + 7) % 29) as f32 - 14.0) * 0.03)
+                .collect();
+
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [g as u32, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_sources", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_query", ParamVal::Buf(2)),
+                    ("p_starts", ParamVal::Buf(3)),
+                    ("p_bias", ParamVal::Buf(4)),
+                    ("p_known", ParamVal::Buf(5)),
+                    ("p_valid", ParamVal::Buf(6)),
+                    ("p_state", ParamVal::Buf(7)),
+                    ("p_anchor", ParamVal::Buf(8)),
+                    ("p_fixed", ParamVal::Buf(9)),
+                    ("p_dout", ParamVal::Buf(10)),
+                    ("p_dstream", ParamVal::Buf(11)),
+                    ("p_dsources", ParamVal::Buf(12)),
+                    ("p_dquery", ParamVal::Buf(13)),
+                    ("p_dstarts", ParamVal::Buf(14)),
+                    ("p_dbias", ParamVal::Buf(15)),
+                    ("p_dknown", ParamVal::Buf(16)),
+                    ("p_dstate", ParamVal::Buf(17)),
+                    ("p_danchor", ParamVal::Buf(18)),
+                    ("p_dfixed", ParamVal::Buf(19)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_weight_rows", ParamVal::U32(wrows as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![
+                    to_bf16_bytes(&src_f),
+                    f32_bytes(&weights_f),
+                    f32_bytes(&q_f),
+                    f32_bytes(&starts_f),
+                    f32_bytes(&bias_f),
+                    f32_bytes(&known_f),
+                    f32_bytes(&valid_f),
+                    to_bf16_bytes(&state_f),
+                    to_bf16_bytes(&anch_f),
+                    f32_bytes(&fixed_f),
+                    to_bf16_bytes(&dout_f),
+                    f32_bytes(&dstr_f),
+                    vec![0u8; rows * exp_n * cols * 2],
+                    vec![0u8; g * r_knots * cols * 4],
+                    vec![0u8; rows * n_src * 4],
+                    vec![0u8; g * r_knots * n_src * cols * 4],
+                    vec![0u8; rows * n_src * 4],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * pre * 4],
+                ],
+            );
+
+            // Independent float64 reference.
+            let mut ref_dsrc = vec![0.0_f64; rows * exp_n * cols];
+            let mut ref_dq = vec![0.0_f64; r_knots * cols];
+            let mut ref_dbias = vec![0.0_f64; r_knots * n_src * cols];
+            let mut ref_dstate = vec![0.0_f64; rows * cols];
+            let mut ref_danch = vec![0.0_f64; rows * cols];
+            let mut ref_dfix = vec![0.0_f64; rows * pre];
+            let fac = 1.0_f64 / (cols as f64).sqrt();
+            let q_mix: Vec<f64> = (0..cols)
+                .map(|c| (0..r_knots).map(|k| weights_f[k] as f64 * q_f[k * cols + c] as f64).sum())
+                .collect();
+            for row in 0..rows {
+                let mut vs = vec![vec![0.0_f64; cols]; n_src];
+                for s in 0..exp_n {
+                    for c in 0..cols {
+                        vs[s][c] = src_f[(row * exp_n + s) * cols + c] as f64;
+                    }
+                }
+                for c in 0..cols {
+                    let st = state_f[row * cols + c];
+                    let an = anch_f[row * cols + c];
+                    vs[n_src - 1][c] = bf16_round(st - an) as f64;
+                }
+                let mut scores = vec![0.0_f64; n_src];
+                let mut invs = vec![0.0_f64; n_src];
+                let mut dots = vec![0.0_f64; n_src];
+                for s in 0..n_src {
+                    if s < pre {
+                        scores[s] = fixed_f[row * pre + s] as f64;
+                    } else {
+                        let sq: f64 = vs[s].iter().map(|&x| x * x).sum();
+                        let dt: f64 = vs[s].iter().zip(&q_mix).map(|(&a, &b)| a * b).sum();
+                        invs[s] = 1.0 / (sq / cols as f64 + eps as f64).sqrt();
+                        dots[s] = dt;
+                        scores[s] = dt * invs[s] * fac;
+                    }
+                    let kn: f64 = (0..r_knots).map(|k| weights_f[k] as f64 * known_f[k * n_src + s] as f64).sum();
+                    scores[s] += kn;
+                }
+                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|&x| (x - max_s).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                let shares: Vec<f64> = exps.iter().map(|&e| e * (n_src as f64) / sum_e).collect();
+                let mut dsh = vec![0.0_f64; n_src];
+                for s in 0..n_src {
+                    let om = starts_f[s] as f64;
+                    let mut acc = 0.0_f64;
+                    for c in 0..cols {
+                        let bs: f64 = (0..r_knots)
+                            .map(|k| weights_f[k] as f64 * bias_f[(k * n_src + s) * cols + c] as f64)
+                            .sum();
+                        acc += (dout_f[row * cols + c] as f64) * vs[s][c] * (om + bs);
+                    }
+                    dsh[s] = acc;
+                }
+                let bar: f64 = shares.iter().zip(&dsh).map(|(&a, &b)| a * b).sum::<f64>() / n_src as f64;
+                for s in 0..n_src {
+                    let dsc = shares[s] * (dsh[s] - bar);
+                    if s < pre {
+                        ref_dfix[row * pre + s] = dsc;
+                    }
+                    let al = if s < pre { 0.0 } else { dsc * fac * invs[s] };
+                    let bt = if s < pre { 0.0 } else { -(al * dots[s] * invs[s] * invs[s]) / cols as f64 };
+                    let om = starts_f[s] as f64;
+                    for c in 0..cols {
+                        let do_v = dout_f[row * cols + c] as f64;
+                        let ds_v = dstr_f[row * cols + c] as f64;
+                        let bs: f64 = (0..r_knots)
+                            .map(|k| weights_f[k] as f64 * bias_f[(k * n_src + s) * cols + c] as f64)
+                            .sum();
+                        let coeff = shares[s] * (om + bs) - om;
+                        let dv = do_v * coeff + al * q_mix[c] + bt * vs[s][c] + ds_v * om;
+                        for k in 0..r_knots {
+                            ref_dbias[(k * n_src + s) * cols + c] +=
+                                weights_f[k] as f64 * do_v * shares[s] * vs[s][c];
+                            ref_dq[k * cols + c] += weights_f[k] as f64 * al * vs[s][c];
+                        }
+                        if s < exp_n {
+                            ref_dsrc[(row * exp_n + s) * cols + c] = dv;
+                        } else {
+                            ref_dstate[row * cols + c] = do_v + dv;
+                            ref_danch[row * cols + c] = -dv;
+                        }
+                    }
+                }
+            }
+
+            let from_f32_bytes = |bytes: &[u8]| -> Vec<f32> {
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            };
+            let got_dsrc = from_bf16_bytes(&res.buffers[12]);
+            let got_dq_g = from_f32_bytes(&res.buffers[13]);
+            let got_db_g = from_f32_bytes(&res.buffers[15]);
+            let got_dstate = from_bf16_bytes(&res.buffers[17]);
+            let got_danch = from_bf16_bytes(&res.buffers[18]);
+            let got_dfix = from_f32_bytes(&res.buffers[19]);
+
+            let mut got_dq = vec![0.0_f64; r_knots * cols];
+            let mut got_db = vec![0.0_f64; r_knots * n_src * cols];
+            for cta in 0..g {
+                for i in 0..r_knots * cols {
+                    got_dq[i] += got_dq_g[cta * r_knots * cols + i] as f64;
+                }
+                for i in 0..r_knots * n_src * cols {
+                    got_db[i] += got_db_g[cta * r_knots * n_src * cols + i] as f64;
+                }
+            }
+            for (got, want) in got_dfix.iter().zip(&ref_dfix) {
+                assert!(((*got as f64) - want).abs() < 1e-4, "cols={cols} dfix got={got} want={want}");
+            }
+            for (got, want) in got_dq.iter().zip(&ref_dq) {
+                assert!((got - want).abs() < 1e-4, "cols={cols} dq got={got} want={want}");
+            }
+            for (got, want) in got_db.iter().zip(&ref_dbias) {
+                assert!((got - want).abs() < 1e-4, "cols={cols} dbias got={got} want={want}");
+            }
+            for (got, want) in got_dsrc.iter().zip(&ref_dsrc) {
+                assert!(
+                    ((*got as f64) - want).abs() < 5e-3,
+                    "cols={cols} dsrc got={got} want={want}"
+                );
+            }
+            for (got, want) in got_dstate.iter().zip(&ref_dstate) {
+                assert!(
+                    ((*got as f64) - want).abs() < 5e-3,
+                    "cols={cols} dstate got={got} want={want}"
+                );
+            }
+            for (got, want) in got_danch.iter().zip(&ref_danch) {
+                assert!(
+                    ((*got as f64) - want).abs() < 5e-3,
+                    "cols={cols} danch got={got} want={want}"
+                );
             }
         }
     }

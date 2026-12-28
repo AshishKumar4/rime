@@ -1113,7 +1113,6 @@ pub fn plan_attention_with_facts(
         && !surface.dq_only
         && !surface.bias_grads
         && surface.bias.is_none()
-        && surface.rope_pullback.is_none()
         && !surface.deterministic
         && surface.dropout.is_none()
         && !surface.fill
@@ -13949,6 +13948,57 @@ pub(crate) mod tests {
                 .unwrap();
                 assert_eq!(read_u32s(&out_bits.buffers[3]), vec![0, 1, 0, 1], "bits-only runs={runs} across 32-word boundary");
             }
+        }
+    }
+
+    #[test]
+    fn blackwell_packed_gqa_sparse_bwd_with_rope_pullback_certifies() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for interleaved in [false, true] {
+            let rope = RopePullback {
+                rope: Rope { rotary_dim: 64, interleaved, trailing: false, rows: true },
+                query: true,
+                key: true,
+            };
+            let surface = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 16,
+                spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                rope_pullback: Some(rope),
+                separate_dq: true,
+                ..AttentionSurface::default()
+            };
+            let dkv_spec = AttentionCodegenSpec {
+                symbol: format!("rime_test_bw_packed_rope_dkv_{interleaved}"),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv: 64,
+                head_dim: 256,
+                value_dim: 256,
+                stages: 1,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 8,
+                swizzle: SwizzleMode::B128,
+                surface,
+                kv_splits: 1,
+                packed_heads: 8,
+            };
+            let dq_spec = AttentionCodegenSpec {
+                symbol: format!("rime_test_bw_packed_rope_dq_{interleaved}"),
+                direction: AttentionDirection::BackwardDq,
+                ..dkv_spec.clone()
+            };
+            emit_attention_ptx_with_facts(&dkv_spec, facts)
+                .unwrap_or_else(|e| panic!("packed dKV with rope (interleaved={interleaved}): {e}"));
+            emit_attention_ptx_with_facts(&dq_spec, facts)
+                .unwrap_or_else(|e| panic!("packed dQ with rope (interleaved={interleaved}): {e}"));
         }
     }
 }

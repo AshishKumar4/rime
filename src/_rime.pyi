@@ -2776,6 +2776,8 @@ def codegen_emit_mixed_sources_ptx(
     emit_stream: bool = False,
     table_rows: int = 0,
     want_dweights: bool = False,
+    fixed_scores_cols: int = 0,
+    stream_f32: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_gated_read_ptx(
     target_sm: str,

@@ -11737,9 +11737,8 @@ mod tests {
         assert_eq!((p_mx8k.tile_m, p_mx8k.tile_n, p_mx8k.tile_k, p_mx8k.stages), (64, 128, 128, 2));
         assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(mxfp8_m8k, p_mx8k, b300_facts), (32, 0));
         assert!(p_mx8k.active_ctas >= b300_facts.multiprocessors * 2);
-        // NVFP4 `M=2560,G=128` (`avg=20`) uses `M32×128×128` + P=2 async packed-W ring (`ep_rows=16`, 2 CTAs/SM);
-        // NVFP4 `M=4096,G=128` (`avg=32`, Zipf-skewed DSpark8) upgrades to `M64×128×64` s=3 + P=4 async packed-W
-        // ring (`ep_rows=32`, 2 CTAs/SM, 110.6 KiB) eliminating multi-tile weight re-reads while keeping async prefetch.
+        // NVFP4 `M=2560..4096,G=128` (`avg=20..32`) uses `M32×128×128` + P=2 async packed-W ring (`ep_rows=16`, 2 CTAs/SM);
+        // NVFP4 `M=8192,G=128` (`avg=64`) uses `M64×128×64` s=3 + P=4 async packed-W ring (`ep_rows=32`, 2 CTAs/SM).
         let nvfp4_m2560 = GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyNvFp4, m: 2_560, ..mxfp8_m4k };
         let p_nv2560 = derive_gemm_plan(nvfp4_m2560, b300_facts).unwrap();
         assert_eq!((p_nv2560.tile_m, p_nv2560.tile_n, p_nv2560.tile_k, p_nv2560.stages), (32, 128, 128, 2));
@@ -11747,9 +11746,14 @@ mod tests {
         assert!(p_nv2560.active_ctas >= b300_facts.multiprocessors * 2);
         let nvfp4_m4k = GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyNvFp4, ..mxfp8_m4k };
         let p_nv4k = derive_gemm_plan(nvfp4_m4k, b300_facts).unwrap();
-        assert_eq!((p_nv4k.tile_m, p_nv4k.tile_n, p_nv4k.tile_k, p_nv4k.stages), (64, 128, 64, 3));
-        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(nvfp4_m4k, p_nv4k, b300_facts), (32, 4));
+        assert_eq!((p_nv4k.tile_m, p_nv4k.tile_n, p_nv4k.tile_k, p_nv4k.stages), (32, 128, 128, 2));
+        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(nvfp4_m4k, p_nv4k, b300_facts), (16, 2));
         assert!(p_nv4k.active_ctas >= b300_facts.multiprocessors * 2);
+        let nvfp4_m8k = GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyNvFp4, m: 8_192, ..mxfp8_m4k };
+        let p_nv8k = derive_gemm_plan(nvfp4_m8k, b300_facts).unwrap();
+        assert_eq!((p_nv8k.tile_m, p_nv8k.tile_n, p_nv8k.tile_k, p_nv8k.stages), (64, 128, 64, 3));
+        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(nvfp4_m8k, p_nv8k, b300_facts), (32, 4));
+        assert!(p_nv8k.active_ctas >= b300_facts.multiprocessors * 2);
 
         // Behavioral PTX-eval witness for the 1-pass 8-warp K=64 async packed-W ring (`64×128×64`, P=4)
         // on gated SwiGLU with varied codes & scales across K-steps, columns, and experts.

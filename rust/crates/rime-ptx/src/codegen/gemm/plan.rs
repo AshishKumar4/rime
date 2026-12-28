@@ -3938,22 +3938,6 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
         req.requested_tile_m
     } else if req.m > req.groups.saturating_mul(48) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
         64
-    } else if tcgen05
-        && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
-        && req.m >= req.groups.saturating_mul(32)
-        && req.k >= 64
-        && weight_only_cta_smem_cap(facts, 2) > 0
-        && weight_only_tcgen05_k_fits(
-            64,
-            tile_n,
-            64,
-            req.groups,
-            weight_only_cta_smem_cap(facts, 2),
-            req.requested_stages,
-            2,
-        )
-    {
-        64
     } else if req.m > req.groups.saturating_mul(16) {
         32
     } else {

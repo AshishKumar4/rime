@@ -4379,7 +4379,7 @@ fn row_launch_work(
                 } else if single_reg {
                     4 * (16 / spec.io_dtype.element_bytes()) + 32
                 } else {
-                    88
+                    56
                 };
                 Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
             }
@@ -4748,20 +4748,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let vlen = gated_read_vec_elems(spec, opts.has_hooks);
-            // Vectorized `gated_read` (`v4.b32` with software-pipelined stream prefetch) uses ~88 regs
-            // when looping multiple column chunks per thread (`threads * vlen < cols`) and ~64 regs
-            // when each thread owns a single chunk (`threads * vlen >= cols`).
-            let live_regs = if vlen > 1 {
-                if u64::from(plan.threads_per_block) * u64::from(vlen) >= u64::from(cols) {
-                    64
-                } else {
-                    88
-                }
-            } else {
-                (spec.ways * 4 + 32).min(128)
-            };
-            Ok((work, i64::from(rows), plan.threads_per_block, 0, live_regs))
+            Ok((work, i64::from(rows), plan.threads_per_block, 0, (spec.ways * 4 + 32).min(128)))
         }
         RowPriceSpec::BlockQuantize {
             spec,

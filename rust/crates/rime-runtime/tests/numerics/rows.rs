@@ -1222,6 +1222,7 @@ fn extended_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
                 emit_stream: false,
                 table_rows: ms_r as u32,
                 want_dweights: true,
+                ..Default::default()
             },
             facts,
         )
