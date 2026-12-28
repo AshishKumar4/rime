@@ -6062,10 +6062,10 @@ mod tests {
 
         // 1. B300 carries measured launch/fixed/handoff and hardware L2 bandwidth.
         let b300_hw = target_for_sm(TargetSm::Sm103a).unwrap();
-        assert!(b300_hw.spec().launch_seconds().is_some_and(|s| s > 0.0));
-        assert!(b300_hw.spec().fixed_seconds().is_some_and(|s| s > 0.0));
-        assert!(b300_hw.spec().handoff_seconds().is_some_and(|s| s > 0.0));
-        assert!(b300_hw.spec().l2_rate().is_some_and(|r| r > 1e13));
+        assert!(b300_hw.launch_seconds().is_some_and(|s| s > 0.0));
+        assert!(b300_hw.fixed_seconds().is_some_and(|s| s > 0.0));
+        assert!(b300_hw.handoff_seconds().is_some_and(|s| s > 0.0));
+        assert!(b300_hw.l2_rate().is_some_and(|r| r > 1e13));
 
         // 2. B300 `tcgen05` charges `settle_staged` barriers & fences when a prologue disables A TMA,
         //    so folding RMSNorm into `256×4096×6144` (qkv) or `8448×4096×24576` (prefill) costs strictly more.
@@ -6074,8 +6074,10 @@ mod tests {
         let inv = b.side(HookDtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Broadcast }).unwrap();
         let w = b.side(HookDtype::Bf16, Index { group: false, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
         let eps = b.constant(1e-6).unwrap();
-        let rsqrt = b.unary(Unary::Rsqrt, b.binary(Binary::Add, inv, eps).unwrap()).unwrap();
-        let norm = b.binary(Binary::Mul, b.binary(Binary::Mul, x, rsqrt).unwrap(), w).unwrap();
+        let inv_eps = b.binary(Binary::Add, inv, eps).unwrap();
+        let rsqrt = b.unary(Unary::Rsqrt, inv_eps).unwrap();
+        let x_scaled = b.binary(Binary::Mul, x, rsqrt).unwrap();
+        let norm = b.binary(Binary::Mul, x_scaled, w).unwrap();
         b.output(norm, HookDtype::Bf16).unwrap();
         let rms_prog = b.finish().unwrap();
         let rms_hooks = Hooks { a: Some(Read { stored: Stored::Elements(MmaDType::Bf16), program: &rms_prog }), ..Hooks::default() };
@@ -6083,27 +6085,10 @@ mod tests {
         let make_spec = |target_sm, m, k, n| Stage4GemmSpec {
             target_sm,
             req: GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
                 output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
-                gather_mode: GemmGatherMode::None,
-                m,
-                n,
-                k,
-                groups: 1,
-                accumulate: false,
-                tiled_scales: false,
                 persistent: true,
                 uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: 0,
-                requested_tile_n: 0,
-                requested_tile_k: 0,
-                requested_stages: 0,
-                requested_splits: 0,
+                ..request(m, n, k)
             },
             b_kn: true,
             b_parts: 1,

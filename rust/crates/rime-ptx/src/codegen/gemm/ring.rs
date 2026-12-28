@@ -1722,6 +1722,33 @@ fn emit_mma_wait_full_stage(body: &mut Vec<String>, cta_group: u32, aux_uses_cp:
     emit_mma_wait_full_stage_tagged(body, cta_group, aux_uses_cp, "");
 }
 
+/// Emits one `tcgen05.commit` arrival on `bar_base + boff`, multicasting to `mcast_mask` when given.
+fn emit_tcgen05_commit(
+    body: &mut Vec<String>,
+    cta_group: u32,
+    cta_mod: &str,
+    bar_base: &str,
+    boff: &str,
+    mcast_mask: Option<&str>,
+) {
+    body.push(format!("add.u32 %r_bar, {bar_base}, {boff};"));
+    if let Some(mask) = mcast_mask {
+        body.push(format!(
+            "tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], {mask};"
+        ));
+    } else if cta_group == 2 {
+        body.push(
+            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
+                .into(),
+        );
+    } else {
+        body.push(
+            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
+                .into(),
+        );
+    }
+}
+
 /// Emits the Blackwell Ultra (`sm_103a`) K=96 NVFP4 triple-stage MMA loop (`L_MMA_K96`):
 /// consumes 3 standard 128 B SW128 TMA stages (`X, Y, Z` = `768` FP4 elements) as 8 K=96
 /// `tcgen05.mma.*.kind::mxf4nvf4.block_scale.block16` instructions in absolute LBO mode (`bit 52 = 1`),
@@ -1756,22 +1783,14 @@ fn emit_sm103_k96_triple_loop(
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
     };
     let emit_commit = |body: &mut Vec<String>, bar_base: &str, boff: &str, is_empty: bool| {
-        body.push(format!("add.u32 %r_bar, {bar_base}, {boff};"));
-        if is_empty && let Some(mask) = empty_commit_mask {
-            body.push(format!(
-                "tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], {mask};"
-            ));
-        } else if cta_group == 2 {
-            body.push(
-                "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
-                    .into(),
-            );
-        } else {
-            body.push(
-                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
-                    .into(),
-            );
-        }
+        emit_tcgen05_commit(
+            body,
+            cta_group,
+            cta_mod,
+            bar_base,
+            boff,
+            if is_empty { empty_commit_mask } else { None },
+        );
     };
     let emit_cp_panel = |body: &mut Vec<String>, stage_reg: &str, smem_off: u32, tmem_col: u32| {
         body.push(format!("add.u32 %r_sf_base, {stage_reg}, {smem_off};"));
@@ -2404,16 +2423,22 @@ fn build_ws_tcgen05_kernel(
         if has_a_mcast {
             if cta_group == 2 {
                 body.push("shr.u32 %r_npeer, %r_rank, 1;".into());
+                // Signal own CTA-group pair plus CTA pair (0, 1) that owns the multicast A load.
+                body.push("or.b32 %r_tmp, %r_mask, 3;".into());
+                body.push("cvt.u16.u32 %rh_empty, %r_tmp;".into());
             } else {
                 body.push("mov.u32 %r_npeer, %r_rank;".into());
+                // Signal own CTA plus CTA 0 that owns the multicast A load.
+                body.push("mov.u32 %r_tmp, 1;".into());
+                body.push("shl.b32 %r_tmp, %r_tmp, %r_rank;".into());
+                body.push("or.b32 %r_tmp, %r_tmp, 1;".into());
+                body.push("cvt.u16.u32 %rh_empty, %r_tmp;".into());
             }
             body.push("setp.eq.u32 %p_a_mcast, %r_npeer, 0;".into());
             let base_mask: u32 = (0..n_peers).fold(0u32, |m, p| m | (1u32 << (p * cta_group)));
             body.push(format!("mov.u32 %r_tmp, {base_mask};"));
             body.push("shl.b32 %r_tmp, %r_tmp, %r_peer;".into());
             body.push("cvt.u16.u32 %rh_amcast, %r_tmp;".into());
-            let all_mask: u32 = (1u32 << plan.cluster_ctas) - 1;
-            body.push(format!("mov.u16 %rh_all, {all_mask};"));
         }
     } else {
         body.push("mov.u32 %r_rank, 0;".into());
@@ -2445,19 +2470,34 @@ fn build_ws_tcgen05_kernel(
     let full_arrivals = u32::from(has_tma_producer) + aux_arrivals;
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_AFTER_MBAR;".into());
-    let empty_arrivals = if has_a_mcast { n_peers } else { 1 };
     for s in 0..stages {
         let off = s * 8;
         body.push(format!(
             "mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"
         ));
-        body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {empty_arrivals};"
-        ));
+        if !has_a_mcast {
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
+        }
         staging.emit_bar_init(&mut body, s);
         if cta_group == 2 {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_pfull_bars + {off}], 1;"));
         }
+    }
+    if has_a_mcast {
+        // Multicast A-owner CTAs (`%p_a_mcast`) wait for all `n_peers` peer leaders before reusing a stage;
+        // non-owner peers only load their own B and wait for their own leader (`1` arrival).
+        body.push("@!%p_a_mcast bra L_INIT_EMPTY_PEER;".into());
+        for s in 0..stages {
+            let off = s * 8;
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {n_peers};"));
+        }
+        body.push("bra L_INIT_EMPTY_DONE;".into());
+        body.push("L_INIT_EMPTY_PEER:".into());
+        for s in 0..stages {
+            let off = s * 8;
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
+        }
+        body.push("L_INIT_EMPTY_DONE:".into());
     }
     let ep_arrivals = 4 * cta_group;
     for t in 0..turns {
@@ -3168,7 +3208,7 @@ fn build_ws_tcgen05_kernel(
             &mut body,
             cta_group,
             cta_mod,
-            has_a_mcast.then_some("%rh_all"),
+            has_a_mcast.then_some("%rh_empty"),
             plan.tile_m,
             plan.tile_n,
             stages,
@@ -3279,22 +3319,14 @@ fn build_ws_tcgen05_kernel(
         }
     }
 
-    body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
-    if has_a_mcast {
-        body.push(format!(
-            "tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh_all;"
-        ));
-    } else if cta_group == 2 {
-        body.push(
-            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
-                .into(),
-        );
-    } else {
-        body.push(
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
-                .into(),
-        );
-    }
+    emit_tcgen05_commit(
+        &mut body,
+        cta_group,
+        cta_mod,
+        "%r_empty_bars",
+        "%r_boff",
+        has_a_mcast.then_some("%rh_empty"),
+    );
 
     if !has_step_scales {
         body.push("add.u32 %r_tmp, %r_kidx, 1;".into());
@@ -3753,7 +3785,7 @@ fn build_ws_tcgen05_kernel(
     }
     if has_a_mcast {
         reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_a_mcast"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%rh_amcast", "%rh_all"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%rh_amcast", "%rh_empty"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_npeer", "%r_kcoord_a"]));
     }
     let mut reg_decls = staging.with_registers(reg_decls);

@@ -1777,6 +1777,7 @@ pub const fn derive_gemm_tma_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue
 /// of a gated B.
 /// Rows of A each CTA in a cluster holds (`tile_m / cluster_ctas` on Hopper 2×1 B-multicast,
 /// else `tile_m / cta_group`).
+#[allow(clippy::manual_checked_ops)]
 pub const fn gemm_local_m(
     exec_family: NvidiaIsaFamily,
     tile_m: u32,
@@ -1838,7 +1839,7 @@ fn blackwell_a_mcast_cluster(
     if c4 <= max_cluster
         && c4 <= sms
         && tiles_n >= 4
-        && (tiles_n % 4 == 0 || tiles_n >= 16)
+        && (tiles_n.is_multiple_of(4) || tiles_n >= 16)
         && (((sms / c4) * c4) as u64) * 10 >= (sms as u64) * 9
     {
         return c4;
@@ -1847,7 +1848,7 @@ fn blackwell_a_mcast_cluster(
     if c2 <= max_cluster
         && c2 <= sms
         && tiles_n >= 2
-        && (tiles_n % 2 == 0 || tiles_n >= 8)
+        && (tiles_n.is_multiple_of(2) || tiles_n >= 8)
         && (((sms / c2) * c2) as u64) * 10 >= (sms as u64) * 9
     {
         return c2;
@@ -2523,13 +2524,11 @@ fn gemm_grid(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
-    tile: (u32, u32, u32),
-    cta_group: u32,
-    cluster_ctas: u32,
+    tile: (u32, u32, u32, u32, u32),
     persistent: bool,
     stage_split_cap: bool,
 ) -> Result<(u32, u32, u32, bool), GemmPlanError> {
-    let (tile_m, tile_n, tile_k) = tile;
+    let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
     let is_tgmm = req.kind.is_tgmm();
     let (out_m, out_n, red_k) =
         if is_tgmm { (req.n, req.k, req.m) } else { (req.m, req.n, req.k) };
@@ -2563,7 +2562,12 @@ fn gemm_grid(
         1
     } else {
         let programs = facts.multiprocessors / cluster_ctas;
-        derive_planar_snake_band((tile_m, tile_n * n_peers), (tiles_m, tiles_n), programs, req.gather_mode)
+        derive_planar_snake_band(
+            (tile_m, tile_n.saturating_mul(n_peers)),
+            (tiles_m, tiles_n),
+            programs,
+            req.gather_mode,
+        )
     };
     // Per-step scaling overlaps turns across K-steps, grouped/CLC kernels walk tiles dynamically,
     // and persistent dense kernels take turns only when total output tiles exceed launched clusters.
@@ -3171,9 +3175,7 @@ fn plan_gemm_rows(
         req,
         exec_family,
         facts,
-        (tile_m, tile_n, tile_k),
-        cta_group,
-        cluster_ctas,
+        tile,
         persistent,
         stage_split_cap,
     )?;

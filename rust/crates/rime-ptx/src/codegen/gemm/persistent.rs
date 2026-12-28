@@ -482,13 +482,6 @@ fn emit_zeroed_a_rows(body: &mut Vec<String>, plan: &GemmLaunchPlan, atom_bytes:
     body.push(format!("bar.sync 1, {threads};"));
 }
 
-/// Emits contiguous swizzle-atom 2D TMA loads for A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
-///
-/// `swiglu_b_segments`:
-/// - `0`: standard single contiguous B load (`rows_b` rows at `n_reg`).
-/// - `2`: Blackwell/Hopper `SwigluPacked` `[gate | up]` halves (`seg = rows_b / 2` rows at `n_reg`
-///   and `seg` rows at `n_reg + up_rows` of the map `up_map` inside every swizzle atom: the same B's `ldo`
-///   rows on, or the gates' own rows of the values' own map where B lies in two parts).
 /// Cluster TMA multicast mode for `emit_tma_2d_atoms_stage4`: none, Hopper 2×1 B-multicast,
 /// or Blackwell `tcgen05` A-multicast across adjacent N-tile peers.
 #[derive(Clone, Copy)]
@@ -498,6 +491,13 @@ pub(crate) enum TmaMcast<'a> {
     A { pred: &'a str, mask: &'a str },
 }
 
+/// Emits contiguous swizzle-atom 2D TMA loads for A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
+///
+/// `swiglu_b_segments`:
+/// - `0`: standard single contiguous B load (`rows_b` rows at `n_reg`).
+/// - `2`: Blackwell/Hopper `SwigluPacked` `[gate | up]` halves (`seg = rows_b / 2` rows at `n_reg`
+///   and `seg` rows at `n_reg + up_rows` of the map `up_map` inside every swizzle atom: the same B's `ldo`
+///   rows on, or the gates' own rows of the values' own map where B lies in two parts).
 /// - `4`: SM120 `2×2` warp-grid `SwigluPacked` (`q = rows_b / 4` rows per warp half:
 ///   `warp0 gate`, `warp0 up`, `warp1 gate`, `warp1 up` inside every swizzle atom).
 #[allow(clippy::too_many_arguments)]

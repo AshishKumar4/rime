@@ -358,10 +358,12 @@ fn packing_format(group: u32, words: u32, planes: Vec<(u8, u16, u16)>) -> PyResu
     Ok(packing.format())
 }
 
+type ParsedPacking = (u32, u32, Vec<(u8, u16, u16)>);
+
 /// Parses and validates canonical wire text into `(group, words, [(bits, words, offset), ...])`
 /// via the single `rime_ptx::codegen::gemm::Packing` parser.
 #[pyfunction]
-fn packing_parse(text: &str) -> PyResult<(u32, u32, Vec<(u8, u16, u16)>)> {
+fn packing_parse(text: &str) -> PyResult<ParsedPacking> {
     let packing = Packing::parse(text)
         .filter(Packing::is_valid)
         .ok_or_else(|| val_err(format!("invalid GEMM packing text: {text:?}")))?;
@@ -375,10 +377,14 @@ fn packing_parse(text: &str) -> PyResult<(u32, u32, Vec<(u8, u16, u16)>)> {
 pub(crate) fn register_hooks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HookRefused", m.py().get_type::<HookRefused>())?;
     m.add_class::<HookBuilder>()?;
-    m.add_function(wrap_pyfunction!(hook_program_info, m)?)?;
-    m.add_function(wrap_pyfunction!(row_chain_ops, m)?)?;
-    m.add_function(wrap_pyfunction!(block_scale_layout, m)?)?;
-    m.add_function(wrap_pyfunction!(packing_format, m)?)?;
-    m.add_function(wrap_pyfunction!(packing_parse, m)?)?;
+    for f in [
+        wrap_pyfunction!(hook_program_info, m)?,
+        wrap_pyfunction!(row_chain_ops, m)?,
+        wrap_pyfunction!(block_scale_layout, m)?,
+        wrap_pyfunction!(packing_format, m)?,
+        wrap_pyfunction!(packing_parse, m)?,
+    ] {
+        m.add_function(f)?;
+    }
     Ok(())
 }

@@ -4009,9 +4009,33 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        // Hopper 2×1 TMA cluster multicast (`tile_m = 256, cluster_ctas = 2, uses_cta_group_2 = false`):
-        // certify 0 B spills across K-minor, N-minor (`b_kn`), prefill peak `256×256×64`, SwiGLU, and
-        // hooked-A residual RMS prologue (`a_uses_tma = false, b_uses_tma = true`).
+        // Hopper `2×1` B-multicast & Blackwell `tcgen05` cluster A-multicast: certify 0 B spills.
+        let mut cert_mcast = |tag: &str, m: u32, tm: u32, tn: u32, ep: GemmEpilogue, b_kn: bool, want_cl: u32| {
+            let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: ep,
+                    m,
+                    n: 4096,
+                    k: 4096,
+                    requested_tile_m: tm,
+                    requested_tile_n: tn,
+                    requested_tile_k: 64,
+                    ..base_req
+                },
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .unwrap();
+            assert_eq!(k.formal_abi.required_cluster, [want_cl, 1, 1], "{tag}");
+            check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+        };
         if matches!(sm, TargetSm::Sm90a) {
             use rime_ptx::codegen::hooks as hk;
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
@@ -4021,30 +4045,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ("hopper_mcast_256x256_bkn", 256, GemmEpilogue::Plain, true),
                 ("hopper_mcast_256x128_swiglu", 128, GemmEpilogue::SwigluPacked, false),
             ] {
-                let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest {
-                        kind: GemmKernelKind::Dense,
-                        dtype: MmaDType::Bf16,
-                        output_dtype: GemmOutputDType::Bf16,
-                        epilogue: ep,
-                        m: 512,
-                        n: 4096,
-                        k: 4096,
-                        requested_tile_m: 256,
-                        requested_tile_n: tn,
-                        requested_tile_k: 64,
-                        ..base_req
-                    },
-                    b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                })
-                .unwrap();
-                assert_eq!(k.formal_abi.required_cluster, [2, 1, 1], "{tag}");
-                check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+                cert_mcast(tag, 512, 256, tn, ep, b_kn, 2);
             }
             let mut rms_b = hk::Builder::new(1);
             let (lx, s_inv, s_w, c1) = (
@@ -4098,9 +4099,6 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
-
-        // Blackwell `tcgen05` cluster TMA A-multicast (`cta_group::1` 4-CTA and `cta_group::2` 8-CTA):
-        // certify 0 B spills across K-minor, N-minor (`b_kn`), and SwiGLU.
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
             for (tag, tm, tn, ep, b_kn, want_cl) in [
                 ("bw_amcast_g1_cl4_bkn", 64u32, 64u32, GemmEpilogue::Plain, true, 4u32),
@@ -4108,30 +4106,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ("bw_amcast_g2_cl8_bkn", 256, 64, GemmEpilogue::Plain, true, 8),
                 ("bw_amcast_g2_cl8_swiglu", 256, 128, GemmEpilogue::SwigluPacked, true, 8),
             ] {
-                let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest {
-                        kind: GemmKernelKind::Dense,
-                        dtype: MmaDType::Bf16,
-                        output_dtype: GemmOutputDType::Bf16,
-                        epilogue: ep,
-                        m: 256,
-                        n: 4096,
-                        k: 4096,
-                        requested_tile_m: tm,
-                        requested_tile_n: tn,
-                        requested_tile_k: 64,
-                        ..base_req
-                    },
-                    b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                })
-                .unwrap();
-                assert_eq!(k.formal_abi.required_cluster, [want_cl, 1, 1], "{tag}");
-                check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+                cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl);
             }
         }
     }
