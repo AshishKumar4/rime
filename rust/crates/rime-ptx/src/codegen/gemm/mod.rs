@@ -1063,8 +1063,14 @@ mod tests {
         };
         let plan_sp = derive_gemm_plan(split_req, facts).unwrap();
         assert!(plan_sp.splits >= 2);
+        let pinned_sp = GemmPlanRequest {
+            requested_tile_m: plan_sp.tile_m,
+            requested_tile_n: plan_sp.tile_n,
+            requested_tile_k: plan_sp.tile_k,
+            ..split_req
+        };
         let tgmm_sp = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
-        req: split_req,
+        req: pinned_sp,
         b_kn: false,
         b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
@@ -1126,12 +1132,12 @@ mod tests {
             uses_pdl: false,
             ..base
         };
-        let plan_g = derive_gemm_plan(gmm_req, facts).unwrap();
-        let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
+        let gmm_spec = GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_req,
         b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
-        .unwrap();
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let plan_g = plan_grouped_gmm_with_facts(gmm_spec, facts).unwrap().launch_plan.unwrap();
+        let gmm = emit_grouped_gmm_ptx(gmm_spec).unwrap();
         let gmm_binds = vec![
             Kpb::DeviceArg(0),
             Kpb::DeviceArg(1),
@@ -1401,12 +1407,12 @@ mod tests {
             ..base
         };
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
-        let plan_g = derive_gemm_plan(gmm_req, facts).unwrap();
-        let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
+        let gmm_spec = GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_req,
         b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
-        .unwrap();
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let plan_g = plan_grouped_gmm_with_facts(gmm_spec, facts).unwrap().launch_plan.unwrap();
+        let gmm = emit_grouped_gmm_ptx(gmm_spec).unwrap();
         let a_zero = vec![0.0f32; 16 * k_dim];
         let w_vals: Vec<f32> = (0..2 * 32 * k_dim)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 13) as f32 - 6.0) * 0.25)))
