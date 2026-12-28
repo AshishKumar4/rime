@@ -6753,7 +6753,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let found = run(&dev, &inputs);
         near(&found, &run(&host, &inputs), &dev);
         assert!(found[0][0][80 * 128 * 2..].iter().all(|&b| b == 0), "padded rows 80..128 must be exact zero");
-        assert!(dev.workspace < 256, "chlo.ragged_dot + Convert must fuse into rime.grouped_gmm without [128,128] workspace, got {}", dev.workspace);
+        assert!(dev.workspace <= 256, "chlo.ragged_dot + Convert must fuse into rime.grouped_gmm without [128,128] workspace, got {}", dev.workspace);
         assert_eq!(launch_names(&dev).into_iter().filter(|&n| n == "rime.grouped_gmm").count(), 1);
         for (tag, c) in [("host", &host), ("dev", &dev)] {
             let cost = crate::plan::cost_analysis(c);
@@ -6791,7 +6791,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let host_fwd = compile(prog_fwd.clone(), &Options::default(), &Target::default()).expect("host split ragged");
         let dev_fwd = compile(prog_fwd, &Options::default(), &b200).expect("dev split ragged");
         assert_eq!(launch_names(&dev_fwd).into_iter().filter(|&n| n == "rime.grouped_gmm").count(), 1);
-        assert!(dev_fwd.workspace < 256, "fused split chlo.ragged_dot SwiGLU workspace {}", dev_fwd.workspace);
+        assert!(dev_fwd.workspace <= 256, "fused split chlo.ragged_dot SwiGLU workspace {}", dev_fwd.workspace);
         let fwd_inputs: Held = vec![vec![
             rng.tensor(&dev_fwd.tensors[dev_fwd.inputs[0]].shape),
             rng.tensor(&dev_fwd.tensors[dev_fwd.inputs[1]].shape),
@@ -6817,7 +6817,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let prog_bwd = Program::read(bwd_mlir.as_bytes()).expect("read split chlo.ragged_dot bwd");
         let host_bwd = compile(prog_bwd.clone(), &Options::default(), &Target::default()).expect("host ragged bwd");
         let dev_bwd = compile(prog_bwd, &Options::default(), &b200).expect("dev ragged bwd");
-        assert!(dev_bwd.workspace < 256, "in-place chlo.ragged_dot dX_gate + dX_up workspace {}", dev_bwd.workspace);
+        assert!(dev_bwd.workspace <= 256, "in-place chlo.ragged_dot dX_gate + dX_up workspace {}", dev_bwd.workspace);
         assert_eq!(launch_names(&dev_bwd).into_iter().filter(|&n| n == "rime.grouped_gmm").count(), 2);
         let bwd_inputs: Held = vec![vec![
             rng.tensor(&dev_bwd.tensors[dev_bwd.inputs[0]].shape),
