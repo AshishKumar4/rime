@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use crate::Error;
 use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
 use crate::number::Element;
-use crate::program::{Composite, Grouped, Literal, Node, Op, Origin, Program, Space, Value};
+use crate::program::{Composite, Grouped, Literal, Node, Op, Origin, Program, RematState, Space, Value};
 
 /// Current memory plan report format version.
 pub const FORMAT: u32 = 1;
@@ -61,30 +61,15 @@ impl CostAccum {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RematState {
-    Original,
-    Recomputed,
-    Missing,
-}
-
 /// Checks call-site remat provenance for a single step using `step.definitions` only (never
 /// falling back to `compiled.tensors[w].origin`, which can belong to an unrelated earlier occupant
-/// of a reused workspace slot). Mirrors JAX's `rematted_computation` location marker.
+/// of a reused workspace slot).
 fn step_remat_state(compiled: &Compiled, step: &Step) -> RematState {
     if step.recomputed {
-        return RematState::Recomputed;
+        RematState::Recomputed
+    } else {
+        compiled.program.remat_state(step.definitions.iter().map(|&(_, source)| source))
     }
-    let mut saw_name = false;
-    for &(_, source) in &step.definitions {
-        if let Some(name) = compiled.program.origins.get(&source).and_then(|o| o.name.as_deref()) {
-            saw_name = true;
-            if name.contains("rematted_computation") {
-                return RematState::Recomputed;
-            }
-        }
-    }
-    if saw_name { RematState::Original } else { RematState::Missing }
 }
 
 /// True when `lit` of `element` is the exact 2-element constant `[0, m]`, proving a 1-group
@@ -149,26 +134,13 @@ impl<'a> HostCostCtx<'a> {
     }
 }
 
-fn node_remat_state(program: &Program, results: &[Value]) -> RematState {
-    let mut saw_name = false;
-    for &val in results {
-        if let Some(name) = program.origins.get(&val).and_then(|o| o.name.as_deref()) {
-            saw_name = true;
-            if name.contains("rematted_computation") {
-                return RematState::Recomputed;
-            }
-        }
-    }
-    if saw_name { RematState::Original } else { RematState::Missing }
-}
-
-fn grouped_flops(kind: Grouped, a: &[u64], b: &[u64], out: &[u64]) -> f64 {
+fn grouped_flops(kind: Grouped, a: &[u64], b: &[u64], out: &[u64], mac: f64) -> f64 {
     match kind {
         Grouped::Forward | Grouped::Input if a.len() >= 2 && out.len() >= 2 => {
-            2.0 * (a[0] as f64) * (a[1] as f64) * (out[1] as f64)
+            mac * (a[0] as f64) * (a[1] as f64) * (out[1] as f64)
         }
         Grouped::Weight if a.len() >= 2 && b.len() >= 2 => {
-            2.0 * (a[0] as f64) * (a[1] as f64) * (b[1] as f64)
+            mac * (a[0] as f64) * (a[1] as f64) * (b[1] as f64)
         }
         _ => 0.0,
     }
@@ -242,28 +214,38 @@ fn accumulate_host_node(ctx: &HostCostCtx<'_>, node: &Node, trips: f64, acc: &mu
         Op::Dot(dot) if !node.operands.is_empty() && !node.results.is_empty() => {
             let a = &ctx.program.values[node.operands[0]];
             let out = &ctx.program.values[node.results[0]];
-            if a.element.is_float() || out.element.is_float() {
-                let flops = 2.0 * dot.products(a, out);
-                record_product(acc, trips, flops, false, node_remat_state(ctx.program, &node.results));
+            let mac = a.element.mac_flops().max(out.element.mac_flops());
+            if mac > 0.0 {
+                let flops = mac * dot.products(a, out);
+                record_product(acc, trips, flops, false, ctx.program.remat_state(node.results.iter().copied()));
             }
         }
         Op::Grouped(kind) if node.operands.len() >= 3 && !node.results.is_empty() => {
             let a_sh = &ctx.program.values[node.operands[0]];
             let out_sh = &ctx.program.values[node.results[0]];
-            if a_sh.element.is_float() || out_sh.element.is_float() {
+            let mac = a_sh.element.mac_flops().max(out_sh.element.mac_flops());
+            if mac > 0.0 {
                 let b = &ctx.program.values[node.operands[1]].dims;
-                let flops = grouped_flops(*kind, &a_sh.dims, b, &out_sh.dims);
+                let flops = grouped_flops(*kind, &a_sh.dims, b, &out_sh.dims, mac);
                 let bounded = !ctx.is_full_single_group(node.operands[0], node.operands[2]);
-                record_product(acc, trips, flops, bounded, node_remat_state(ctx.program, &node.results));
+                record_product(acc, trips, flops, bounded, ctx.program.remat_state(node.results.iter().copied()));
             }
         }
         Op::While { condition, body } => {
+            // Host `eval` evaluates the condition once before the loop and again after every turn
+            // (matching Device's initial condition check + in-loop condition check).
+            accumulate_host_body(ctx, *condition, trips, acc);
             match crate::flat::turns(ctx.program, (*condition, *body), &node.operands, &ctx.fixed) {
                 Some(0) => {}
-                Some(count) => accumulate_host_body(ctx, *body, trips * f64::from(count), acc),
+                Some(count) => {
+                    let turns = trips * f64::from(count);
+                    accumulate_host_body(ctx, *body, turns, acc);
+                    accumulate_host_body(ctx, *condition, turns, acc);
+                }
                 None => {
                     let mut inner = CostAccum::new();
                     accumulate_host_body(ctx, *body, 1.0, &mut inner);
+                    accumulate_host_body(ctx, *condition, 1.0, &mut inner);
                     record_dynamic_loop(&inner, trips, acc);
                 }
             }
@@ -286,9 +268,9 @@ fn accumulate_host_node(ctx: &HostCostCtx<'_>, node: &Node, trips: f64, acc: &mu
     }
 }
 
-fn accumulate_steps(
-    compiled: &Compiled,
-    host_ctx: &mut Option<HostCostCtx<'_>>,
+fn accumulate_steps<'a>(
+    compiled: &'a Compiled,
+    host_ctx: &mut Option<HostCostCtx<'a>>,
     steps: &[Step],
     trips: f64,
     acc: &mut CostAccum,
@@ -331,17 +313,19 @@ fn accumulate_steps(
                 Op::Dot(dot) if !step.reads.is_empty() && !step.writes.is_empty() => {
                     let a = &compiled.tensors[step.reads[0]].shape;
                     let out = &compiled.tensors[step.writes[0]].shape;
-                    if a.element.is_float() || out.element.is_float() {
-                        let flops = 2.0 * dot.products(a, out);
+                    let mac = a.element.mac_flops().max(out.element.mac_flops());
+                    if mac > 0.0 {
+                        let flops = mac * dot.products(a, out);
                         record_product(acc, trips, flops, false, step_remat_state(compiled, step));
                     }
                 }
                 Op::Grouped(kind) if step.reads.len() >= 3 && !step.writes.is_empty() => {
                     let a_sh = &compiled.tensors[step.reads[0]].shape;
                     let out_sh = &compiled.tensors[step.writes[0]].shape;
-                    if a_sh.element.is_float() || out_sh.element.is_float() {
+                    let mac = a_sh.element.mac_flops().max(out_sh.element.mac_flops());
+                    if mac > 0.0 {
                         let b = &compiled.tensors[step.reads[1]].shape.dims;
-                        let flops = grouped_flops(*kind, &a_sh.dims, b, &out_sh.dims);
+                        let flops = grouped_flops(*kind, &a_sh.dims, b, &out_sh.dims, mac);
                         let req_m = a_sh.dims.first().copied().unwrap_or(0);
                         let bounded = !is_full_single_group_offsets(compiled, step, 2, req_m);
                         record_product(acc, trips, flops, bounded, step_remat_state(compiled, step));

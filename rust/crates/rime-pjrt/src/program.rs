@@ -84,6 +84,44 @@ pub struct Origin {
     pub names: Vec<String>,
 }
 
+/// Call-site remat provenance resolved from [`Program::origins`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RematState {
+    Original,
+    Recomputed,
+    Missing,
+}
+
+impl Origin {
+    /// Whether this origin's JAX name stack carries a `rematted_computation` scope token.
+    /// Returns `None` when the location name was stripped.
+    pub(crate) fn is_rematted(&self) -> Option<bool> {
+        let name = self.name.as_deref()?;
+        Some(
+            name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|token| token == "rematted_computation"),
+        )
+    }
+}
+
+impl Program {
+    /// Classifies remat provenance across `values` from `self.origins`: `Recomputed` if any value
+    /// carries a `rematted_computation` scope token, `Original` if at least one carries a
+    /// non-remat location name, and `Missing` if none carry a location name.
+    pub(crate) fn remat_state(&self, values: impl IntoIterator<Item = Value>) -> RematState {
+        let mut saw_name = false;
+        for value in values {
+            if let Some(is_remat) = self.origins.get(&value).and_then(Origin::is_rematted) {
+                if is_remat {
+                    return RematState::Recomputed;
+                }
+                saw_name = true;
+            }
+        }
+        if saw_name { RematState::Original } else { RematState::Missing }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,

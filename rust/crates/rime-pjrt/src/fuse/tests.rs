@@ -5533,6 +5533,41 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
         assert_eq!(hcost2.bounded_flops, one, "unequal Case arms must be bounded");
         assert_eq!(hcost2.model_flops, Some(one));
         assert_eq!(hcost2.unsized_launches, 1.0, "dynamic Host While must report unsized_launches == 1");
+
+        // Host dynamic While with a dot-based convergence predicate (empty body work): evaluates
+        // the predicate once before the loop (sized) plus unsized repeats per turn.
+        let mut m3 = Maker::new(208482);
+        let x = m3.param(Element::F32, &[8, 16]);
+        let w = m3.param(Element::F32, &[16, 16]);
+        let thresh = m3.param(Element::F32, &[]);
+        let ccond = m3.body(&[x]);
+        let cx = m3.program.bodies[ccond].args[0];
+        let cdot = m3.op(ccond, Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false }), &[cx, w], (Element::F32, &[8, 16]));
+        m3.program.origins.insert(cdot, crate::program::Origin {
+            name: Some("jit(step)/host_conv_cond/dot".into()),
+            ..Default::default()
+        });
+        let zero_f = m3.splat(ccond, Element::F32, &[], 0);
+        let add_body = m3.body(&[zero_f, zero_f]);
+        let (ra, rb) = (m3.program.bodies[add_body].args[0], m3.program.bodies[add_body].args[1]);
+        let rsum = m3.op(add_body, Op::Binary(Binary::Add), &[ra, rb], (Element::F32, &[]));
+        m3.program.bodies[add_body].results = vec![rsum];
+        let norm = m3.op(ccond, Op::Reduce { dims: vec![0, 1], body: add_body }, &[cdot, zero_f], (Element::F32, &[]));
+        let cont = m3.op(ccond, Op::Compare(Compare::Gt), &[norm, thresh], (Element::Pred, &[]));
+        m3.program.bodies[ccond].results = vec![cont];
+        let cbody = m3.body(&[x]);
+        let bx = m3.program.bodies[cbody].args[0];
+        let half = m3.splat(cbody, Element::F32, &[8, 16], 1);
+        let bx_next = m3.op(cbody, Op::Binary(Binary::Subtract), &[bx, half], (Element::F32, &[8, 16]));
+        m3.program.bodies[cbody].results = vec![bx_next];
+        let rx = m3.value(Element::F32, &[8, 16]);
+        m3.node(0, Op::While { condition: ccond, body: cbody }, &[x], vec![rx]);
+        m3.program.bodies[0].nodes.last_mut().unwrap().captures.extend([w, thresh]);
+        let hc3 = compile(m3.returns(&[rx]), &Options::default(), &host).expect("host conv while");
+        let hcost3 = crate::plan::cost_analysis(&hc3);
+        assert_eq!(hcost3.hardware_flops, one, "initial convergence predicate evaluation must be counted once");
+        assert_eq!(hcost3.model_flops, Some(one));
+        assert_eq!(hcost3.unsized_launches, 1.0, "per-turn convergence predicate repeats must be unsized");
     }
 
     // 7. Integer `S32` dot earns 0 FLOPs (Host and folded Device), K-major `Op::Dot` promoted to
@@ -5627,6 +5662,64 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
             let cc = compile(mc.returns(&[rx]), &Options::default(), &Target::default()).expect("host while+case");
             let ccost = crate::plan::cost_analysis(&cc);
             assert_eq!(ccost.unsized_launches, 2.0, "swap_arms={swap_arms}: max work_launches must be arm-order-invariant");
+        }
+    }
+
+    // 8. Complex `C64` dot charges 8 real FLOPs per MAC on both Host and Device (matching the
+    //    4 real dots emitted by `composed::complex`) and preserves remat provenance across that split.
+    {
+        let dot_c = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: None, tf32: false };
+        let expected_c64 = 8.0 * 8.0 * 16.0 * 16.0;
+        for (is_remat, scope) in [
+            (false, "jit(step)/complex_proj/dot"),
+            (true, "jit(step)/rematted_computation/complex_proj/dot"),
+        ] {
+            let mut m = Maker::new(208483);
+            let ca = m.param(Element::C64, &[8, 16]);
+            let cb = m.param(Element::C64, &[16, 16]);
+            let cp = m.op(0, Op::Dot(dot_c.clone()), &[ca, cb], (Element::C64, &[8, 16]));
+            m.program.origins.insert(cp, crate::program::Origin {
+                name: Some(scope.into()),
+                ..Default::default()
+            });
+            let cprog = m.returns(&[cp]);
+            let want_model = Some(if is_remat { 0.0 } else { expected_c64 });
+            for target in [Target::default(), b200.clone()] {
+                let cc = compile(cprog.clone(), &Options::default(), &target).expect("compile c64 dot");
+                let cost = crate::plan::cost_analysis(&cc);
+                assert_eq!(cost.hardware_flops, expected_c64, "is_remat={is_remat} complex MAC must charge 8 FLOPs");
+                assert_eq!(cost.model_flops, want_model, "is_remat={is_remat} complex dot must preserve provenance");
+                assert_eq!(cost.bounded_flops, 0.0);
+                assert_eq!(cost.unsized_launches, 0.0);
+            }
+        }
+    }
+
+    // 9. User scopes containing `rematted_computation` as a substring (e.g. `non_rematted_computation`)
+    //    must classify as Original, never Recomputed, on Host, Device GEMM, and folded Device dots.
+    {
+        let dot_f = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let mut m = Maker::new(208484);
+        let a = m.param(Element::F32, &[64, 128]);
+        let w = m.param(Element::F32, &[128, 128]);
+        let ta = m.param(Element::F32, &[4, 4]);
+        let tw = m.param(Element::F32, &[4, 4]);
+        let big = m.op(0, Op::Dot(dot_f.clone()), &[a, w], (Element::F32, &[64, 128]));
+        let tiny = m.op(0, Op::Dot(dot_f), &[ta, tw], (Element::F32, &[4, 4]));
+        let tiny_t = m.op(0, Op::Unary(Unary::Tanh), &[tiny], (Element::F32, &[4, 4]));
+        for v in [big, tiny] {
+            m.program.origins.insert(v, crate::program::Origin {
+                name: Some("jit(step)/non_rematted_computation/dot".into()),
+                ..Default::default()
+            });
+        }
+        let prog = m.returns(&[big, tiny_t]);
+        let want = 2.0 * (64.0 * 128.0 * 128.0 + 4.0 * 4.0 * 4.0);
+        for target in [Target::default(), b200.clone()] {
+            let compiled = compile(prog.clone(), &Options::default(), &target).expect("compile non_rematted scope");
+            let cost = crate::plan::cost_analysis(&compiled);
+            assert_eq!(cost.hardware_flops, want);
+            assert_eq!(cost.model_flops, Some(want), "non_rematted_computation must not match rematted_computation");
         }
     }
 }

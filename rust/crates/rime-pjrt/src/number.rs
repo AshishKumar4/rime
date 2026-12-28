@@ -142,9 +142,14 @@ impl Element {
         matches!(self.class(), Class::Signed | Class::Unsigned)
     }
 
-    /// Whether arithmetic on this element is floating-point (real or complex).
-    pub(crate) const fn is_float(self) -> bool {
-        matches!(self.class(), Class::Float | Class::Complex)
+    /// Real floating-point operations per multiply-accumulate of this element: 2 for real floats
+    /// (1 mul + 1 add), 8 for complex floats (4 real FMAs), 0 for integers and predicates.
+    pub(crate) const fn mac_flops(self) -> f64 {
+        match self.class() {
+            Class::Float => 2.0,
+            Class::Complex => 8.0,
+            _ => 0.0,
+        }
     }
 
     /// Whether it is an integer with a sign.

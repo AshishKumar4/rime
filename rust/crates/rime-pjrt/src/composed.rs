@@ -10,7 +10,7 @@ mod orderly;
 mod qr;
 pub(crate) use eigh::Eigen;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rime_xla::loops::{BLOCK, sort_passes};
 use rime_xla::wire::DeviceTarget;
@@ -795,7 +795,7 @@ impl Maker<'_> {
     }
 
     /// Compute complex operations in the real type of their components.
-    fn complex(&mut self, node: &Node) -> bool {
+    fn complex(&mut self, node: &Node, origins: &mut BTreeMap<Value, Origin>) -> bool {
         let is_complex = |maker: &Self, value: &Value| maker.values[*value].element.class() == Class::Complex;
         if !node.operands.iter().chain(&node.results).any(|value| is_complex(self, value)) {
             return false;
@@ -898,6 +898,11 @@ impl Maker<'_> {
                 let dims = self.values[result].dims.clone();
                 let [ab, cd, ad, cb] = [(a, b), (c, d), (a, d), (c, b)]
                     .map(|(x, y)| self.op(Op::Dot(dot.clone()), &[x, y], component, &dims));
+                if let Some(origin) = origins.get(&result).cloned() {
+                    for part in [ab, cd, ad, cb] {
+                        origins.insert(part, origin.clone());
+                    }
+                }
                 let parts = [self.binary(Binary::Subtract, ab, cd), self.binary(Binary::Add, ad, cb)];
                 self.of_parts(parts)
             }
@@ -1893,18 +1898,18 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
 /// updates of a scatter that go to one place are combined in the order they are given (`orderly`).
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
-    rewrite(program, &mut |maker, _, node| {
+    rewrite(program, &mut |maker, _, _, node| {
         if !maker.complex_sums(&node) {
             maker.nodes.push(node);
         }
     });
-    rewrite(program, &mut |maker, _, node| {
-        if !maker.complex(&node) {
+    rewrite(program, &mut |maker, _, origins, node| {
+        if !maker.complex(&node, origins) {
             maker.nodes.push(node);
         }
     });
     // Convert byte floats through their bit fields.
-    rewrite(program, &mut |maker, _, node| {
+    rewrite(program, &mut |maker, _, _, node| {
         if !maker.small_floats(&node) {
             maker.nodes.push(node);
         }
@@ -1928,7 +1933,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     }
     if deterministic {
         let mut failed = None;
-        rewrite(program, &mut |maker, _, node| {
+        rewrite(program, &mut |maker, _, _, node| {
             let is_made = match &node.op {
                 Op::Scatter(scatter) => maker.orderly(scatter, &node).unwrap_or_else(|why| {
                     failed = Some(why);
@@ -1945,7 +1950,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         }
     }
     // What a sort compares by becomes a part of it, and so comes first.
-    rewrite(program, &mut |maker, _, node| match node.op {
+    rewrite(program, &mut |maker, _, _, node| match node.op {
         Op::Order(op) => {
             let keys = [node.operands[0], node.operands[1]].map(|value| maker.key(value));
             let found = maker.compare(op, keys[0], keys[1]);
@@ -1954,7 +1959,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         _ => maker.nodes.push(node),
     });
     let mut failed = None;
-    rewrite(program, &mut |maker, read, node| {
+    rewrite(program, &mut |maker, read, _, node| {
         let is_made = match &node.op {
             Op::Sort { dim, body } => match maker.sort(*dim, *body, &node, read, device) {
                 Ok(is_made) => is_made,
@@ -1980,12 +1985,12 @@ const SECTOR: u64 = 32;
 type Ends = HashMap<Value, Vec<u64>>;
 
 /// Has `each` write what stands for every node of `program`. It is given the ends of what the same body reads.
-fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, Node)) {
+fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, &mut BTreeMap<Value, Origin>, Node)) {
     for body in 0..program.bodies.len() {
         let read = read_to(&program.bodies[body], &program.values);
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         let mut maker = Maker { values: &mut program.values, bodies: &mut program.bodies, nodes: Vec::with_capacity(nodes.len()) };
-        nodes.into_iter().for_each(|node| each(&mut maker, &read, node));
+        nodes.into_iter().for_each(|node| each(&mut maker, &read, &mut program.origins, node));
         let written = maker.nodes;
         program.bodies[body].nodes = written;
     }
@@ -2029,7 +2034,7 @@ impl Maker<'_> {
         sole_transpose: &HashSet<Value>,
         device: &DeviceTarget,
         deterministic: bool,
-        origins: &mut HashMap<Value, Origin>,
+        origins: &mut BTreeMap<Value, Origin>,
     ) -> Result<bool, Error> {
         let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
             return Ok(false);
