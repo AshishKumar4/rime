@@ -22,7 +22,7 @@ from tools.ci.plan import (
     unread,
 )
 from tools.ci import source_times
-from tools.ci.setup_env import build_env_and_path
+from tools.ci.setup_env import build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
     collect_active_cargo_hashes,
     pack_bundle,
@@ -314,8 +314,6 @@ class CiMatrixDerivationTests(TestCase):
                 target = site / "nvidia" / sub / "include" / hdr
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("#define CUDA_VERSION 12080\n", encoding="utf-8")
-            from ci.setup_env import stage_cuda_headers
-
             cuda_dir = stage_cuda_headers(site, root / "cuda-12.8")
             self.assertTrue((cuda_dir / "include" / "cuda.h").is_file())
             self.assertTrue((cuda_dir / "include" / "curand.h").is_file())
