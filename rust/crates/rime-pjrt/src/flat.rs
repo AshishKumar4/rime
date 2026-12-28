@@ -117,18 +117,10 @@ impl Writer<'_> {
                 Op::Gather(gather) => {
                     let (source, target) = (&from.values[node.operands[0]], &from.values[node.results[0]]);
                     if let Some(dims) = crate::simplify::projection(gather, source, target) {
-                        operands.truncate(1);
-                        if dims.iter().copied().eq(0..target.dims.len()) {
-                            Op::Reshape
-                        } else {
-                            if dims.len() != source.dims.len() {
-                                let shape = Shape { element: source.element, dims: dims.iter().map(|&d| target.dims[d]).collect() };
-                                let reduced = value(self.to, shape);
-                                nodes.push(Node { op: Op::Reshape, operands, results: vec![reduced], ..Node::default() });
-                                operands = vec![reduced];
-                            }
-                            Op::Broadcast { dims }
-                        }
+                        let (op, operand) =
+                            crate::simplify::project_gather(&mut self.to.values, operands[0], &target.dims, dims, nodes);
+                        operands = vec![operand];
+                        op
                     } else { node.op.clone() }
                 }
                 Op::Composite(composite) => {
