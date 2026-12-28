@@ -1005,8 +1005,8 @@ pub(super) fn resident_backward_tiles(
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
     let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
-    let reuse = full.total_bytes > facts.max_smem_bytes
-        || (is_wy_key && !wy_copies_ahead(facts, vb, req.value_dim));
+    let ahead = wy_copies_ahead(facts, vb, req.value_dim);
+    let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && !ahead);
     backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers)
 }
 
