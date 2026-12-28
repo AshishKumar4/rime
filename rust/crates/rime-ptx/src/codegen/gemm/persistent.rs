@@ -1213,9 +1213,9 @@ fn build_stage4_hopper_wgmma(
 ) -> PtxKernel {
     let hooked = hooks.epilogue();
     let req = spec.req;
-    let mcast = plan.cluster_ctas > 1;
-    let local_m = plan.tile_m / plan.cluster_ctas;
-    let work_stride = plan.active_ctas / plan.cluster_ctas;
+    let mcast = super::plan::hopper_mcast_2x1(&plan);
+    let local_m = if mcast { plan.tile_m / plan.cluster_ctas } else { plan.tile_m };
+    let work_stride = if mcast { plan.active_ctas / plan.cluster_ctas } else { plan.active_ctas };
     let a_bytes = req.dtype.checked_tile_bytes(local_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let (a_uses_tma, b_uses_tma) = (plan.uses_tma, plan.b_uses_tma);
@@ -1288,7 +1288,7 @@ fn build_stage4_hopper_wgmma(
         hopper_tma_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma, Launch::Whole)
     };
     let local_empty_count = if plan.pingpong { 1 } else { consumer_wgs };
-    let leader_empty_count = plan.cluster_ctas * local_empty_count;
+    let leader_empty_count = if mcast { plan.cluster_ctas * local_empty_count } else { local_empty_count };
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
     let b_kn_atom_bytes = b_kn_swz.map(|b_swz| {
         let b_seg_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
@@ -3363,7 +3363,7 @@ fn plan_dense(
             "clc"
         } else if plan.pingpong {
             "pp"
-        } else if plan.cluster_ctas > 1 && !plan.uses_cta_group_2 {
+        } else if super::plan::hopper_mcast_2x1(&plan) {
             "mcast"
         } else if plan.persistent {
             "persist"
@@ -3644,9 +3644,9 @@ fn plan_pair<'a>(
     };
     if let Some(whole) = direct {
         // The sums and the direct result can use different tile shapes.
-        // Compare their actual launches with full L2 replay traffic (not compulsory-clamped)
-        // plus materialization, matching `rank_dense_gemm_tiles`.
-        let seconds = |tile, pair| crate::codegen::cost::gemm_product_rank_key(
+        // Compare their actual launches plus materialization, instead of
+        // a per-tile count that assumes both use the sums' tile.
+        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
         let times = (seconds(&whole, false)?, seconds(&plan, true)?);

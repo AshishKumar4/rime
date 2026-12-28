@@ -1030,15 +1030,16 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     assert "tcgen05.mma" in tgmm_step["ptx_text"]
 
     # Raw FFI default (`allow_split_k=False`) selects overwrite schedule (`splits == 1`,
-    # `zeroed_ret_indices == []`); opt-in `allow_split_k=True` emits Split-K with `[0]`.
-    ow_plan = rime.codegen_plan_gemm_launch("sm_103a", 128, 128, 1024, output_dtype="f32")
-    ow_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 128, 128, 1024, output_dtype="f32")
+    # `zeroed_ret_indices == []`); opt-in `allow_split_k=True` emits Split-K with `[0]` once K is
+    # deep enough to amortize the zeroing memset.
+    ow_plan = rime.codegen_plan_gemm_launch("sm_103a", 128, 128, 16384, output_dtype="f32")
+    ow_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 128, 128, 16384, output_dtype="f32")
     assert ow_plan["splits"] == 1 and ow_k["zeroed_ret_indices"] == []
     sk_plan = rime.codegen_plan_gemm_launch(
-        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+        "sm_103a", 128, 128, 16384, output_dtype="f32", allow_split_k=True
     )
     sk_k = rime.codegen_emit_stage4_gemm_ptx(
-        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+        "sm_103a", 128, 128, 16384, output_dtype="f32", allow_split_k=True
     )
     assert sk_plan["splits"] > 1 and sk_k["zeroed_ret_indices"] == [0]
 

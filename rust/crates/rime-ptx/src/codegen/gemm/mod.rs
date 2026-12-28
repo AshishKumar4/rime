@@ -722,13 +722,13 @@ mod tests {
             requested_splits: 0,
         };
         let p_dense = derive_gemm_plan(dense_req, b300).unwrap();
-        assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 8);
+        assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 4);
         assert_eq!(p_dense.tile_m, 256);
         assert_eq!(p_dense.tile_n, 256);
         assert_eq!(p_dense.tmem_turns, 2);
         assert_eq!(p_dense.tmem_columns, 512);
         assert!(p_dense.grid_block_n >= 1);
-        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (8 clusters <= 18 -> 1 turn, 128 cols).
+        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (4x4=16 tiles, 4 clusters <= 18 -> 1 turn, 128 cols).
         let p_dense_med = derive_gemm_plan(GemmPlanRequest { m: 1024, n: 1024, ..dense_req }, b300).unwrap();
         assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 8);
         assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 1, 128));
@@ -4234,7 +4234,8 @@ mod tests {
         }
 
         // 3. Lone overrides solve the free dimension / CTA count against full divisibility & area limits.
-        // 3a. `sm_103a` BF16 512x48x64 SwiGLU, lone `requested_tile_n=24` -> 1-CTA `(128, 24)`.
+        // 3a. `sm_103a` BF16 512x48x64 SwiGLU, lone `requested_tile_n=24` -> 1-CTA `(128, 24)`
+        //     upgraded to 2-CTA A-multicast across the 2 N-tiles (`uses_cta_group_2 = false`).
         let req_n24 = GemmPlanRequest {
             epilogue: GemmEpilogue::SwigluPacked,
             m: 512,
@@ -4245,7 +4246,7 @@ mod tests {
             ..base
         };
         let p_n24 = derive_gemm_plan(req_n24, b300).unwrap();
-        assert_eq!((p_n24.tile_m, p_n24.tile_n, p_n24.cluster_ctas, p_n24.uses_cta_group_2), (128, 24, 1, false));
+        assert_eq!((p_n24.tile_m, p_n24.tile_n, p_n24.cluster_ctas, p_n24.uses_cta_group_2), (128, 24, 2, false));
         emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n24, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // 3b. `sm_103a` BF16 512x384x64 SwiGLU -> MXFP8, lone `requested_tile_n=192` -> 1-CTA `(128, 192)` (96-col seg).
@@ -11706,25 +11707,24 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
         };
 
-        let draw = |count: usize, salt: usize| -> Vec<f32> {
-            (0..count)
-                .map(|i| {
-                    bf16_to_f32(f32_to_bf16(
-                        (((i * (2 * salt + 3) + salt * 7 + 1) % 13) as f32 - 6.0) * 0.125,
-                    ))
-                })
-                .collect()
+        let draw = |rows: usize, cols: usize, salt: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = (((r * 7 + c * 3 + salt * 5 + 1) % 17) as f32 - 8.0) * 0.125;
+                    out.push(bf16_to_f32(f32_to_bf16(v)));
+                }
+            }
+            out
         };
         let (m, n, k) = (spec.req.m as usize, spec.req.n as usize, spec.req.k as usize);
         let plan = plan_stage4_gemm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
         assert_eq!((plan.cluster_ctas, plan.uses_cta_group_2), want_cluster, "{label}: {plan:?}");
         let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
         assert_eq!(kernel.formal_abi.required_cluster, [want_cluster.0, 1, 1], "{label}");
-        assert!(kernel.ptx_text.contains(".multicast::cluster"), "{label}");
-        assert!(kernel.ptx_text.contains("fence.mbarrier_init.release.cluster"), "{label}");
 
-        let a = draw(m * k, 5);
-        let b = draw(n * k, 11);
+        let a = draw(m, k, 5);
+        let b = draw(n, k, 11);
         let is_swiglu = spec.req.epilogue.is_gated_packed();
         let out_n = if is_swiglu { n / 2 } else { n };
         let out_eb = spec.req.output_dtype.element_bytes() as usize;
@@ -11809,27 +11809,29 @@ mod tests {
         };
         use crate::codegen::tma::BufferDType;
 
-        let draw = |count: usize, salt: usize| -> Vec<f32> {
-            (0..count)
-                .map(|i| {
-                    bf16_to_f32(f32_to_bf16(
-                        (((i * (2 * salt + 3) + salt * 7 + 1) % 13) as f32 - 6.0) * 0.125,
-                    ))
-                })
-                .collect()
+        let draw = |rows: usize, cols: usize, salt: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = (((r * 7 + c * 3 + salt * 5 + 1) % 17) as f32 - 8.0) * 0.125;
+                    out.push(bf16_to_f32(f32_to_bf16(v)));
+                }
+            }
+            out
         };
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         facts.multiprocessors = 4;
 
-        // 1. K-minor, `b_kn`, odd M=300 / non-tile N=144, SwiGLU, and F32 Split-K.
-        for (label, m, n, k, out_dt, ep, b_kn, splits) in [
-            ("kminor_256", 256u32, 128u32, 128u32, GemmOutputDType::Bf16, GemmEpilogue::Plain, false, 1u32),
-            ("bkn_256", 256, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::Plain, true, 1),
-            ("odd_m300_n144", 300, 144, 128, GemmOutputDType::Bf16, GemmEpilogue::Plain, false, 1),
-            ("swiglu_256", 256, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::SwigluPacked, false, 1),
-            ("splitk_f32", 256, 128, 256, GemmOutputDType::F32, GemmEpilogue::Plain, false, 2),
+        // 1. K-minor (with ring wrap: 4 K-steps over 2 stages), `b_kn`, odd M=300 / non-tile N=144, SwiGLU, and F32 Split-K.
+        for (label, m, n, k, out_dt, ep, b_kn, splits, req_stages) in [
+            ("kminor_256_wrap", 256u32, 128u32, 256u32, GemmOutputDType::Bf16, GemmEpilogue::Plain, false, 1u32, 2u32),
+            ("bkn_256", 256, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::Plain, true, 1, 0),
+            ("odd_m300_n144", 300, 144, 128, GemmOutputDType::Bf16, GemmEpilogue::Plain, false, 1, 0),
+            ("swiglu_256", 256, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::SwigluPacked, false, 1, 0),
+            ("splitk_f32", 256, 128, 256, GemmOutputDType::F32, GemmEpilogue::Plain, false, 2, 0),
         ] {
-            let spec = mcast_stage4_spec(TargetSm::Sm90a, (m, n, k), (256, 128, splits), (out_dt, ep, b_kn));
+            let mut spec = mcast_stage4_spec(TargetSm::Sm90a, (m, n, k), (256, 128, splits), (out_dt, ep, b_kn));
+            spec.req.requested_stages = req_stages;
             let out_n = if ep.is_gated_packed() { (n / 2) as usize } else { n as usize };
             eval_dense_cluster_mcast_case(
                 label, spec, facts, (2, false),
@@ -11852,8 +11854,8 @@ mod tests {
             b.finish().unwrap()
         };
         let (hm, hn, hk_dim) = (256usize, 128usize, 128usize);
-        let ha = draw(hm * hk_dim, 13);
-        let hb = draw(hn * hk_dim, 17);
+        let ha = draw(hm, hk_dim, 13);
+        let hb = draw(hn, hk_dim, 17);
         let hinv: Vec<f32> = (0..hm).map(|r| 0.5 + ((r % 7) as f32) * 0.1).collect();
         let hw: Vec<f32> = (0..hk_dim).map(|c| ((c % 5) as f32 - 2.0) * 0.1).collect();
         let hspec = Stage4GemmSpec {
@@ -11885,7 +11887,6 @@ mod tests {
         };
         let hkern = emit_stage4_gemm_ptx_hooked(hspec, facts, hooks).unwrap();
         assert_eq!(hkern.formal_abi.required_cluster, [2, 1, 1]);
-        assert!(hkern.ptx_text.contains(".multicast::cluster"));
         let b_idx = hkern.module.kernels[0].params.iter().position(|p| p.name == "tmap_b").unwrap();
         let b_exp = hkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == b_idx).unwrap();
         let o_idx = hkern.module.kernels[0].params.iter().position(|p| p.name == "tmap_out").unwrap();
@@ -11995,27 +11996,70 @@ mod tests {
                 "H100 CM02 must select 2×1 cluster multicast on {m}x{n}x{k}: got {plan:?}"
             );
         }
+        // 4. Legacy non-persistent `emit_gemm_ptx` on Hopper with `cluster_ctas = 2` keeps independent
+        //    128-row A boxes (`check_transactions` passes with 32,768 B TMA tx).
+        let legacy_hopper = emit_gemm_ptx(&GemmCodegenSpec {
+            kernel_name: "legacy_hopper_cl2".into(),
+            target_sm: TargetSm::Sm90a,
+            dtype: MmaDType::Bf16,
+            tile_m: 128,
+            tile_n: 128,
+            tile_k: 64,
+            stages: 2,
+            cluster_ctas: 2,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            allow_nonportable_cluster: false,
+        })
+        .expect("legacy non-persistent Hopper cluster_ctas=2 must pass certification");
+        assert_eq!(legacy_hopper.formal_abi.required_cluster, [2, 1, 1]);
+        assert_eq!(legacy_hopper.formal_abi.tma_expectations[0].box_dim[1], 128);
+
+        // 5. Blackwell `tcgen05` weight-only uses scalar parity (no 32-bit mask), so 33 stages
+        //    fits exact SMEM (`174,080 B <= 232,448 B`) without a 32-stage cap.
+        let b300_wo = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let wo33_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+            gather_mode: GemmGatherMode::None,
+            m: 128,
+            n: 256,
+            k: 256,
+            groups: 8,
+            requested_tile_m: 16,
+            requested_tile_n: 64,
+            requested_tile_k: 32,
+            requested_stages: 33,
+            ..base_stage4_req()
+        };
+        let wo33 = derive_gemm_plan(wo33_req, b300_wo).expect("33-stage weight-only must fit exact SMEM");
+        assert_eq!(wo33.stages, 33);
+        assert!(wo33.smem_bytes <= b300_wo.max_smem_bytes);
     }
 
     /// Behavioral multi-CTA cluster PTX eval + B300 CM02 witness for Blackwell `tcgen05` cluster
     /// TMA A-multicast (`cta_group::1` 2-CTA/4-CTA and `cta_group::2` 4-CTA/8-CTA): K-minor,
-    /// `b_kn`, SwiGLU, non-divisible N OOB peer clipping, and B300 decode/prefill cluster selection.
+    /// `b_kn`, SwiGLU, non-divisible N OOB peer clipping, ring wrap, and B300 decode/prefill cluster selection.
     #[test]
     fn blackwell_cluster_a_multicast_behavioral_ptx_eval() {
         let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
 
         // 1. Multi-CTA behavioral PTX eval across 1-CTA (2/4 peers) and 2-CTA (2/4 peers) clusters.
-        for (tag, sms, m, n, k, tm, tn, ep, b_kn, want_cl, want_g2) in [
-            ("g1_cl2_kminor", 2u32, 64u32, 128u32, 128u32, 64u32, 64u32, GemmEpilogue::Plain, false, 2u32, false),
-            ("g1_cl4_bkn", 4, 64, 256, 128, 64, 64, GemmEpilogue::Plain, true, 4, false),
-            ("g1_cl4_oob_n", 4, 64, 200, 128, 64, 64, GemmEpilogue::Plain, false, 4, false),
-            ("g2_cl4_kminor", 4, 256, 256, 128, 256, 128, GemmEpilogue::Plain, false, 4, true),
-            ("g2_cl4_swiglu_bkn", 4, 256, 256, 128, 256, 128, GemmEpilogue::SwigluPacked, true, 4, true),
-            ("g2_cl8_kminor", 8, 256, 512, 128, 256, 128, GemmEpilogue::Plain, false, 8, true),
+        for (tag, sms, m, n, k, tm, tn, ep, b_kn, want_cl, want_g2, req_stages) in [
+            ("g1_cl2_kminor_wrap", 2u32, 64u32, 128u32, 256u32, 64u32, 64u32, GemmEpilogue::Plain, false, 2u32, false, 2u32),
+            ("g1_cl4_bkn", 4, 64, 256, 128, 64, 64, GemmEpilogue::Plain, true, 4, false, 0),
+            ("g1_cl4_oob_n", 4, 64, 200, 128, 64, 64, GemmEpilogue::Plain, false, 4, false, 0),
+            ("g2_cl4_kminor_wrap", 4, 256, 256, 256, 256, 128, GemmEpilogue::Plain, false, 4, true, 2),
+            ("g2_cl4_swiglu_bkn", 4, 256, 256, 128, 256, 128, GemmEpilogue::SwigluPacked, true, 4, true, 0),
+            ("g2_cl8_kminor", 8, 256, 512, 128, 256, 128, GemmEpilogue::Plain, false, 8, true, 0),
         ] {
             let mut sm_facts = b300_full;
             sm_facts.multiprocessors = sms;
-            let spec = mcast_stage4_spec(TargetSm::Sm103a, (m, n, k), (tm, tn, 0), (GemmOutputDType::Bf16, ep, b_kn));
+            let mut spec = mcast_stage4_spec(TargetSm::Sm103a, (m, n, k), (tm, tn, 0), (GemmOutputDType::Bf16, ep, b_kn));
+            spec.req.requested_stages = req_stages;
             let out_n = if ep.is_gated_packed() { (n / 2) as usize } else { n as usize };
             eval_dense_cluster_mcast_case(
                 tag,

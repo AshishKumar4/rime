@@ -355,7 +355,7 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
             return;
         }
         "gemm_nvfp4_2cta_8192x4096x4096_b300"
-            if launch.cluster_dims != [2, 1, 1]
+            if !matches!(launch.cluster_dims, [2 | 4 | 8, 1, 1])
                 || launch.tma_descriptors[0].box_dims[..2] != [128, 128]
                 || launch.tma_descriptors[1].box_dims[..2] != [128, 128]
                 || launch.shared_memory_bytes < 4 * 32_768 =>
@@ -371,7 +371,7 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
         // Splits along the grid's z sum into a zeroed output; a persistent launch walks its splits along x.
         "gemm_bf16_dw_8192x320x32768_b300"
-            if launch.cluster_dims != [2, 1, 1]
+            if !matches!(launch.cluster_dims, [2 | 4 | 8, 1, 1])
                 || launch.tma_descriptors[1].box_dims[1] == 0
                 || launch.tma_descriptors[1].box_dims[1] > 128
                 || (launch.grid_dims[2] > 1 && launch.zeroed_output_indices != vec![0]) =>
@@ -387,7 +387,7 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
             return;
         }
         "gemm_bf16_dw_320x8192x32768_b300"
-            if (launch.cluster_dims != [0, 0, 0] && launch.cluster_dims != [2, 1, 1])
+            if !matches!(launch.cluster_dims, [0, 0, 0] | [2 | 4 | 8, 1, 1])
                 || launch.tma_descriptors[0].box_dims[1] == 0
                 || launch.tma_descriptors[0].box_dims[1] > 128 =>
         {

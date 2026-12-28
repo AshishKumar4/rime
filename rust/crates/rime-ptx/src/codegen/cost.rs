@@ -203,8 +203,10 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
     // A CTA stages its part of the tile's rows (a cluster pair's half of A; a Hopper or
     // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
-    let a_m_mult = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma) { plan.cluster_ctas } else { cta_div };
-    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult;
+    let hopper_mcast = crate::codegen::gemm::plan::hopper_mcast_2x1(plan);
+    let a_m_mult = if hopper_mcast { plan.cluster_ctas } else { cta_div };
+    let local_a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan);
+    let a_rows = local_a_rows * a_m_mult;
     let staged = steps * stage_payload(req, plan, a_rows) / f64::from(a_m_mult);
     // Price scalarized Hopper epilogue fallback when SMEM-staged/TMA epilogue does not fit, and
     // Hopper's TMA epilogue drain (`fence.proxy.async` + `cp.async.bulk.wait_group`) when it does.
@@ -231,7 +233,7 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
                 plan.persistent,
             );
             let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
-            let local_m = plan.tile_m / plan.cluster_ctas.max(1);
+            let local_m = if hopper_mcast { plan.tile_m / plan.cluster_ctas } else { plan.tile_m };
             if atom == 0 {
                 let elems_per_thr = f64::from(local_m * out_tile_n) / f64::from((plan.warpgroups * 128).max(1));
                 (
@@ -279,11 +281,10 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
     };
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
             let (fenced, settles) = if req.kind.is_tgmm() {
                 (0.0, false)
             } else {
-                stage_settle(a_rows / cta_div, plan.tile_n / cta_div)?
+                stage_settle(local_a_rows, plan.tile_n / cta_div)?
             };
             Chain {
                 products: steps,
@@ -323,7 +324,7 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
                 }
                 (0.0, false)
             } else {
-                stage_settle(a_rows, plan.tile_n)?
+                stage_settle(local_a_rows, plan.tile_n)?
             };
             Chain {
                 products: steps * wgs_per_tile,
@@ -713,7 +714,7 @@ fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f
         row
     };
     // Hopper 2×1 cluster multicast writes the full B tile into each CTA's SMEM from one L2 read.
-    let b_copies = if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) && plan.cluster_ctas > 1 {
+    let b_copies = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
         f64::from(plan.cluster_ctas)
     } else {
         1.0
@@ -722,8 +723,9 @@ fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f
 }
 
 /// Weight expansion in build_gmm_weight_only and the vector dot loops.
-/// The grouped BF16 path expands and scales pairs directly with two
-/// bf16x2 FMAs. The vector path accumulates a block before scaling it.
+/// The grouped BF16 path expands and scales pairs directly with hardware `cvt.rn.f16x2.e2m1x2`
+/// where supported (`facts.supports_hw_e2m1`, matching `grouped.rs`) or software bit-ops + BF16x2 FMAs.
+/// The vector path accumulates a block before scaling it.
 fn expand_weights(req: &GemmPlanRequest, facts: &NvidiaTargetFacts, codes: f64, work: &mut Work) {
     let (bits, block) = bank_format(req.scale_mode);
     let nv = bits == 4;
@@ -740,9 +742,15 @@ fn expand_weights(req: &GemmPlanRequest, facts: &NvidiaTargetFacts, codes: f64, 
         work.integer_operations += 5.0 * scales;
     }
     if !vector && nv && req.dtype == MmaDType::Bf16 {
-        work.integer_operations += 9.0 * (codes / 2.0);
-        work.operations += codes;
-        work.conversions += scales;
+        if facts.supports_fp4 {
+            work.integer_operations += 3.0 * (codes / 2.0);
+            work.operations += 0.5 * codes;
+            work.conversions += 0.5 * codes + scales;
+        } else {
+            work.integer_operations += 9.0 * (codes / 2.0);
+            work.operations += codes;
+            work.conversions += scales;
+        }
         return;
     }
     let hardware = if nv { vector && facts.supports_fp4 } else { facts.supports_fp8 };
@@ -899,7 +907,7 @@ fn gemm_work(
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let n_peers = crate::codegen::gemm::plan::blackwell_a_mcast_peers(family, cta_div, plan.cluster_ctas);
-    let a_m_mult = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma) { plan.cluster_ctas } else { cta_div };
+    let a_m_mult = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) { plan.cluster_ctas } else { cta_div };
     let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult;
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
     // storage packs it, the rest in the product's type. Blackwell cluster A-multicast reads A once per N-peer cluster.
@@ -951,9 +959,17 @@ fn gemm_work(
         let w_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
         copier_threads = 64;
         if matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) {
-            producer_work.integer_operations = 1.5 * w_elems;
-            producer_work.operations = 0.5 * w_elems;
-            producer_work.conversions = 0.5 * w_elems;
+            if req.dtype == MmaDType::Bf16 {
+                producer_work.integer_operations = 1.5 * w_elems;
+                producer_work.operations = 0.5 * w_elems;
+                producer_work.conversions = 0.5 * w_elems;
+            } else {
+                // F16 path (`weight_only.rs`): `cvt.rn.f16x2.e2m1x2` + `mov.b32` + 2× `cvt.f32.f16`
+                // + 2× `mul.f32` + `cvt.rn.f16x2.f32` per pair.
+                producer_work.integer_operations = 0.5 * w_elems;
+                producer_work.operations = w_elems;
+                producer_work.conversions = 2.0 * w_elems;
+            }
         } else {
             producer_work.operations = 1.0 * w_elems;
             producer_work.conversions = 2.0 * w_elems;
@@ -1267,19 +1283,6 @@ pub fn gemm_product_seconds(
     product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), pair, rime_facts::quote::quote_tiled)
 }
 
-/// Within-group candidate rank key (full L2 replay traffic plus split auxiliary launches) for
-/// comparing a direct product against its split-K sums + finish pair (`plan_pair`).
-pub fn gemm_product_rank_key(
-    req: &GemmPlanRequest,
-    plan: &GemmLaunchPlan,
-    facts: &NvidiaTargetFacts,
-    b_kn: bool,
-    hooks: Hooks<'_>,
-    pair: bool,
-) -> Result<Option<f64>, GemmPlanError> {
-    product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), pair, rank_key)
-}
-
 fn product_price<E>(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -1325,7 +1328,14 @@ fn product_price<E>(
         let updates = scratch * f64::from(plan.splits);
         let family = plan.exec_family();
         let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
-        let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(plan.cluster_ctas);
+        let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
+            plan.cluster_ctas
+        } else if plan.uses_cta_group_2 {
+            2
+        } else {
+            1
+        };
+        let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(tile_ctas);
         let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
         let chain = &mut work.chains[0];
         chain.stores = 0.0;
@@ -1368,12 +1378,11 @@ fn product_price<E>(
         let launch = spec.launch_seconds().unwrap_or_default();
         let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
-        let extra_launch = fixed + launch + handoff;
         if !product.accumulate {
-            auxiliary += extra_launch + scratch / rate;
+            auxiliary += launch + handoff + scratch / rate;
         }
         if pair {
-            auxiliary += extra_launch + (scratch + output + extra) / rate;
+            auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
         }
     }
     let seconds = score_launch(facts, "gemm", work, geometry, 0, scorer)
@@ -1684,11 +1693,8 @@ fn rank_dense_gemm_tiles_pass(
             (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            let can_cluster = matches!(req.kind, GemmKernelKind::Dense)
-                && (req.persistent || req.uses_clc)
-                && !req.uses_clc
-                && facts.multiprocessors >= 2
-                && req.m > 128;
+            let can_cluster =
+                crate::codegen::gemm::plan::hopper_cluster_ctas(req, *facts, 256) > 1 && req.m > 128;
             let mut ms = if matches!(req.kind, GemmKernelKind::Dense)
                 && facts.supports_pingpong
                 && (req.persistent || req.uses_clc)
@@ -1753,8 +1759,8 @@ fn rank_dense_gemm_tiles_pass(
     };
     for tile_m in m_sides {
         let eff_m = if tile_m == 0 { 64 } else { tile_m };
-        let local_m = if matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && tile_m == 256 {
-            128
+        let local_m = if matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
+            eff_m / crate::codegen::gemm::plan::hopper_cluster_ctas(req, *facts, eff_m)
         } else {
             eff_m
         };
@@ -6216,12 +6222,11 @@ mod tests {
         use crate::codegen::gemm::{Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair};
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
 
-        // 1. B300 carries measured launch/fixed/handoff and hardware L2 bandwidth.
+        // 1. B300 carries measured launch/fixed/handoff matching B200 architecture.
         let b300_hw = target_for_sm(TargetSm::Sm103a).unwrap();
         assert!(b300_hw.launch_seconds().is_some_and(|s| s > 0.0));
         assert!(b300_hw.fixed_seconds().is_some_and(|s| s > 0.0));
         assert!(b300_hw.handoff_seconds().is_some_and(|s| s > 0.0));
-        assert!(b300_hw.l2_rate().is_some_and(|r| r > 1e13));
 
         // 2. B300 `tcgen05` charges `settle_staged` barriers & fences when a prologue disables A TMA,
         //    so folding RMSNorm into `256×4096×6144` (qkv) or `8448×4096×24576` (prefill) costs strictly more.

@@ -1573,7 +1573,7 @@ fn hopper_uses_pingpong(req: GemmPlanRequest, facts: NvidiaTargetFacts, cwg: u32
     matches!(req.kind, GemmKernelKind::Dense)
 }
 
-fn hopper_cluster_ctas(req: GemmPlanRequest, facts: NvidiaTargetFacts, tm: u32) -> u32 {
+pub(crate) fn hopper_cluster_ctas(req: GemmPlanRequest, facts: NvidiaTargetFacts, tm: u32) -> u32 {
     if tm == 256
         && matches!(req.kind, GemmKernelKind::Dense)
         && (req.persistent || req.uses_clc)
@@ -1584,6 +1584,15 @@ fn hopper_cluster_ctas(req: GemmPlanRequest, facts: NvidiaTargetFacts, tm: u32) 
     } else {
         1
     }
+}
+
+/// Whether `plan` uses Hopper's persistent 2×1 cluster B-multicast schedule (splitting `tile_m`
+/// across 2 CTAs and hardware-multicasting B). Non-persistent legacy `codegen_emit_gemm_ptx`
+/// launches with `cluster_ctas > 1` keep CTAs independent with distinct N tiles.
+pub(crate) const fn hopper_mcast_2x1(plan: &GemmLaunchPlan) -> bool {
+    matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma)
+        && plan.persistent
+        && plan.cluster_ctas > 1
 }
 
 fn derive_hopper_tile(
@@ -1810,6 +1819,19 @@ pub const fn blackwell_a_mcast_peers(
     }
 }
 
+/// Whether a `cta_group * peers` cluster fits hardware limits, covers enough N-tiles, and keeps
+/// `>= 90%` SM fill on `sms` multiprocessors.
+fn mcast_cluster_fits(max_cluster: u32, sms: u32, tiles_n: u32, peers: u32, cta_group: u32) -> bool {
+    let cl = cta_group * peers;
+    if cl > max_cluster || cl > sms || tiles_n < peers {
+        return false;
+    }
+    if !tiles_n.is_multiple_of(peers) && tiles_n < peers * 4 {
+        return false;
+    }
+    (((sms / cl) * cl) as u64) * 10 >= (sms as u64) * 9
+}
+
 /// Selects the portable cluster size (`cta_group * n_peers` with `n_peers ∈ {1, 2, 4}`) for
 /// Blackwell `tcgen05` persistent dense TMA GEMMs sharing A via hardware TMA cluster multicast
 /// across adjacent N-tiles while preserving `>= 90%` SM fill.
@@ -1835,30 +1857,22 @@ fn blackwell_a_mcast_cluster(
     let tiles_n = (req.n - 1) / tile_n + 1;
     let max_cluster = facts.portable_cluster_ctas;
     let sms = facts.multiprocessors;
-    let c4 = cta_group * 4;
-    if c4 <= max_cluster
-        && c4 <= sms
-        && tiles_n >= 4
-        && (tiles_n.is_multiple_of(4) || tiles_n >= 16)
-        && (((sms / c4) * c4) as u64) * 10 >= (sms as u64) * 9
-    {
-        return c4;
+    if mcast_cluster_fits(max_cluster, sms, tiles_n, 4, cta_group) {
+        cta_group * 4
+    } else if mcast_cluster_fits(max_cluster, sms, tiles_n, 2, cta_group) {
+        cta_group * 2
+    } else {
+        cta_group
     }
-    let c2 = cta_group * 2;
-    if c2 <= max_cluster
-        && c2 <= sms
-        && tiles_n >= 2
-        && (tiles_n.is_multiple_of(2) || tiles_n >= 8)
-        && (((sms / c2) * c2) as u64) * 10 >= (sms as u64) * 9
-    {
-        return c2;
-    }
-    cta_group
 }
 
 pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) -> (u32, u32) {
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-    let box_m = gemm_local_m(plan.family, plan.tile_m, cta_group, plan.cluster_ctas);
+    let box_m = if hopper_mcast_2x1(&plan) {
+        plan.tile_m / plan.cluster_ctas
+    } else {
+        plan.tile_m / cta_group
+    };
     let local_n = plan.tile_n / cta_group;
     let box_n = if epilogue.is_gated_packed() {
         match plan.family {
@@ -3516,9 +3530,6 @@ const fn weight_only_tcgen05_stages(
     requested_stages: u32,
 ) -> Result<(u32, u32), GemmPlanError> {
     if requested_stages > 0 {
-        if requested_stages > GEMM_MAX_STAGES {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
         let Ok(smem_bytes) = weight_only_tcgen05_smem_for(
             tile_m,
             tile_n,

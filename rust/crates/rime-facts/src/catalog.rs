@@ -1961,6 +1961,7 @@ fn build_sku_from_pinned_facts(
                     bytes_per_second: facts.dram_stream_bytes_per_sec,
                     launch: Some(1.20e-6),
                     handoff: Some(0.651e-6),
+                    loaded_clock: Some(1.549e9 * b200_clocks),
                     ..Measured::default()
                 },
             )]);
@@ -2010,38 +2011,6 @@ fn build_sku_from_pinned_facts(
             )]);
         }
         _ => {}
-    }
-
-    // Derive hardware L2 aggregate bandwidth from pinned `L2 slices` facts whenever no direct
-    // L2 microbenchmark was recorded for a part, so tiled analytic pricing never treats L2 as unlimited.
-    let l2_bps = spec
-        .clock_hz
-        .or_else(|| facts.clock_mhz.map(|mhz| mhz * 1e6))
-        .and_then(|hz| {
-            let bpc = if let Some((instances, units, cycles)) = facts.l2_resource {
-                (instances as f64) * (units as f64) / (cycles as f64)
-            } else {
-                let slices = facts.l2_slices.filter(|&v| v > 0)? as f64;
-                let per_slice = facts.l2_slice_bytes_per_cycle.filter(|&v| v > 0)? as f64;
-                slices * per_slice
-            };
-            let bps = bpc * hz;
-            (bps.is_finite() && bps > 0.0).then_some(bps)
-        });
-    if let Some(l2_bps) = l2_bps {
-        if spec.measured.is_empty() {
-            spec.measured.insert(
-                spec.device_kind.clone(),
-                Measured {
-                    l2_bytes_per_second: Some(l2_bps),
-                    ..Measured::default()
-                },
-            );
-        } else {
-            for m in spec.measured.values_mut() {
-                m.l2_bytes_per_second.get_or_insert(l2_bps);
-            }
-        }
     }
 
     // Bind pinned-facts provenance rows directly to the leaves whose final values match them.
