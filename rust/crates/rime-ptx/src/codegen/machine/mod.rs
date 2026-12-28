@@ -985,14 +985,70 @@ impl<'a> Program<'a> {
         self.buffer_access_profile(names).into_iter().map(|(looked, _)| looked).collect()
     }
 
+    /// Basic-block CFG partition of `self.ops`, built once per provenance pass across all buffer chunks.
+    fn provenance_blocks(&self) -> (Vec<usize>, Vec<usize>, Vec<[Option<usize>; 2]>) {
+        let n_ops = self.ops.len();
+        if n_ops == 0 {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut is_leader = vec![false; n_ops];
+        is_leader[0] = true;
+        for (pc, op) in self.ops.iter().enumerate() {
+            match op.inst {
+                PtxInst::Bra { .. } => {
+                    if op.target < n_ops {
+                        is_leader[op.target] = true;
+                    }
+                    if pc + 1 < n_ops {
+                        is_leader[pc + 1] = true;
+                    }
+                }
+                PtxInst::Ret => {
+                    if pc + 1 < n_ops {
+                        is_leader[pc + 1] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut block_start = Vec::new();
+        let mut block_of_pc = vec![0usize; n_ops];
+        for (pc, &leader) in is_leader.iter().enumerate() {
+            if leader {
+                block_start.push(pc);
+            }
+            block_of_pc[pc] = block_start.len() - 1;
+        }
+        let n_blocks = block_start.len();
+        block_start.push(n_ops);
+        let mut succs = Vec::with_capacity(n_blocks);
+        for b in 0..n_blocks {
+            let last_pc = block_start[b + 1] - 1;
+            let last = &self.ops[last_pc];
+            let target = matches!(last.inst, PtxInst::Bra { .. })
+                .then_some(last.target)
+                .filter(|&t| t < n_ops)
+                .map(|t| block_of_pc[t]);
+            let ends = matches!(last.inst, PtxInst::Ret | PtxInst::Bra { .. }) && last.guard.is_none();
+            let fall = (!ends && last_pc + 1 < n_ops).then(|| block_of_pc[last_pc + 1]);
+            succs.push([target, fall.filter(|&f| Some(f) != target)]);
+        }
+        (block_start, block_of_pc, succs)
+    }
+
     /// For each parameter in `names`: `(looked_at, max_global_bytes)`, where `looked_at` says whether any reachable
     /// instruction inspects the address beyond pointer arithmetic and global loads/stores, and `max_global_bytes` is
     /// the widest global memory transfer reachable from that parameter's address (`0` if never accessed directly).
     pub(crate) fn buffer_access_profile(&self, names: &[&str]) -> Vec<(bool, u32)> {
         let mut out = Vec::with_capacity(names.len());
+        if names.is_empty() {
+            return out;
+        }
+        let (block_start, _, succs) = self.provenance_blocks();
         for chunk_start in (0..names.len()).step_by(PROVENANCE_CHUNK) {
             let chunk_end = (chunk_start + PROVENANCE_CHUNK).min(names.len());
-            let (looks, max_bytes) = self.buffer_access_profile_each(names, chunk_start..chunk_end);
+            let (looks, max_bytes) =
+                self.buffer_access_profile_each(names, chunk_start..chunk_end, &block_start, &succs);
             for (nth, bytes) in max_bytes.into_iter().enumerate() {
                 out.push(((looks >> nth) & 1 == 1, bytes));
             }
@@ -1071,10 +1127,12 @@ impl<'a> Program<'a> {
     fn visit_buffer_provenance_chunk(
         &self,
         symbols: &[u64],
+        block_start: &[usize],
+        succs: &[[Option<usize>; 2]],
         mut visit: impl FnMut(usize, &Op, &[u64], &[usize]),
     ) {
-        let n_ops = self.ops.len();
-        if n_ops == 0 {
+        let n_blocks = succs.len();
+        if n_blocks == 0 {
             return;
         }
         let named = |op: &Op| match &op.inst {
@@ -1093,38 +1151,6 @@ impl<'a> Program<'a> {
                 n_mayhold += 1;
             }
         }
-
-        // Partition instructions into basic blocks so joins occur only at CFG boundaries.
-        let mut is_leader = vec![false; n_ops];
-        is_leader[0] = true;
-        for (pc, op) in self.ops.iter().enumerate() {
-            match op.inst {
-                PtxInst::Bra { .. } => {
-                    if op.target < n_ops {
-                        is_leader[op.target] = true;
-                    }
-                    if pc + 1 < n_ops {
-                        is_leader[pc + 1] = true;
-                    }
-                }
-                PtxInst::Ret => {
-                    if pc + 1 < n_ops {
-                        is_leader[pc + 1] = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut block_start = Vec::new();
-        let mut block_of_pc = vec![0usize; n_ops];
-        for (pc, &leader) in is_leader.iter().enumerate() {
-            if leader {
-                block_start.push(pc);
-            }
-            block_of_pc[pc] = block_start.len() - 1;
-        }
-        let n_blocks = block_start.len();
-        block_start.push(n_ops);
 
         // Identify registers whose values can cross a basic-block boundary; block-local address
         // temporaries unconditionally defined before first read in one block need no boundary state.
@@ -1187,19 +1213,10 @@ impl<'a> Program<'a> {
             for (c, &slot) in cross_regs.iter().enumerate() {
                 held[slot] = row[c];
             }
-            let (start, end) = (block_start[b], block_start[b + 1]);
-            for op in &self.ops[start..end] {
+            for op in &self.ops[block_start[b]..block_start[b + 1]] {
                 Self::step_provenance_op(op, symbols, &place, &mut held);
             }
-            let last_pc = end - 1;
-            let last = &self.ops[last_pc];
-            let target = matches!(last.inst, PtxInst::Bra { .. })
-                .then_some(last.target)
-                .filter(|&t| t < n_ops)
-                .map(|t| block_of_pc[t]);
-            let ends = matches!(last.inst, PtxInst::Ret | PtxInst::Bra { .. }) && last.guard.is_none();
-            let fall = (!ends && last_pc + 1 < n_ops).then(|| block_of_pc[last_pc + 1]);
-            for succ in target.into_iter().chain(fall.filter(|&f| Some(f) != target)) {
+            for succ in succs[b].into_iter().flatten() {
                 let mut grown = !std::mem::replace(&mut reached[succ], true);
                 let dst = &mut block_in[succ * n_cross..(succ + 1) * n_cross];
                 for (c, &slot) in cross_regs.iter().enumerate() {
@@ -1238,6 +1255,7 @@ impl<'a> Program<'a> {
         if n_buffers == 0 {
             return out;
         }
+        let (block_start, _, succs) = self.provenance_blocks();
         for chunk_start in (0..n_buffers).step_by(PROVENANCE_CHUNK) {
             let chunk_end = (chunk_start + PROVENANCE_CHUNK).min(n_buffers);
             let mut symbols = vec![0u64; self.n_regs];
@@ -1253,7 +1271,7 @@ impl<'a> Program<'a> {
                     }
                 }
             }
-            self.visit_buffer_provenance_chunk(&symbols, |pc, op, held, place| {
+            self.visit_buffer_provenance_chunk(&symbols, &block_start, &succs, |pc, op, held, place| {
                 let Some((base, _)) = global_access_of(op) else {
                     return;
                 };
@@ -1280,7 +1298,13 @@ impl<'a> Program<'a> {
     /// Of at most `PROVENANCE_CHUNK` parameters `all_names[chunk]`, the word of those whose
     /// address the kernel looks at and the widest global access bytes reachable from each, as each
     /// statement finds what its registers may hold where each path to it leaves them.
-    fn buffer_access_profile_each(&self, all_names: &[&str], chunk: Range<usize>) -> (u64, Vec<u32>) {
+    fn buffer_access_profile_each(
+        &self,
+        all_names: &[&str],
+        chunk: Range<usize>,
+        block_start: &[usize],
+        succs: &[[Option<usize>; 2]],
+    ) -> (u64, Vec<u32>) {
         debug_assert!(chunk.len() <= PROVENANCE_CHUNK);
         let mut symbols = vec![0u64; self.n_regs];
         for (reg, constant) in &self.constants {
@@ -1301,7 +1325,7 @@ impl<'a> Program<'a> {
         // A product added to an address goes on from it; a product of the address looks at it, as does anything else.
         let mut looks = 0u64;
         let mut max_bytes = vec![0u32; chunk.len()];
-        self.visit_buffer_provenance_chunk(&symbols, |_pc, op, held, place| {
+        self.visit_buffer_provenance_chunk(&symbols, block_start, succs, |_pc, op, held, place| {
             let of = |regs: &[u32]| {
                 regs.iter()
                     .filter(|reg| place[**reg as usize] != usize::MAX)

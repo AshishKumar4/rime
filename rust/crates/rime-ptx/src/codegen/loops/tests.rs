@@ -504,7 +504,13 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
     };
     let device = Parallelism::of(&NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90 facts")).expect("parallelism");
     assert_eq!(multipart.steps(device).expect("multipart packed steps"), 100);
-    assert!(emit_phases(&Phases { phases: vec![multipart], bound: vec![vec![None, None]] }, TargetSm::Sm90a).is_ok());
+    assert!(
+        emit_phases(
+            &Phases { phases: vec![multipart, doubling(200)], bound: vec![vec![None, None], vec![Some((0, 0))]] },
+            TargetSm::Sm90a,
+        )
+        .is_ok()
+    );
 
     // Single-block non-folding loops that already fit scalar (64 u8s <= 256) stay scalar across all
     // 64 parallel threads instead of unrolling 16x onto 4 threads, while multi-block non-folding
