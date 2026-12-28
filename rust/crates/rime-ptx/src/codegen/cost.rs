@@ -41,7 +41,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
-    GatedReadSpec, gated_read_launch_plan, gated_read_vec_elems,
+    GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan, gated_read_vec_elems,
 };
 use crate::codegen::rows::norm::{
     RowNormPriceOpts, derive_row_norm_bwd_plan, derive_row_norm_fwd_plan, row_norm_fwd_warp_per_row,
@@ -2933,7 +2933,7 @@ pub enum RowPriceSpec {
     MhcStreamMix(MhcStreamMixSpec, MhcStreamMixOptions),
     Sinkhorn(SinkhornSpec),
     MixedSources(MixedSourcesSpec, MixedSourcesOptions),
-    GatedRead(GatedReadSpec, bool),
+    GatedRead(GatedReadSpec, GatedReadPriceOpts),
     BlockQuantize {
         spec: BlockQuantizeSpec,
         input_parts: u32,
@@ -2995,8 +2995,8 @@ impl RowPriceSpec {
             Self::MixedSources(spec, opts) => {
                 Self::MixedSources(MixedSourcesSpec { threads_per_block: threads, ..spec }, opts)
             }
-            Self::GatedRead(spec, has_hooks) => {
-                Self::GatedRead(GatedReadSpec { threads_per_block: threads, ..spec }, has_hooks)
+            Self::GatedRead(spec, opts) => {
+                Self::GatedRead(GatedReadSpec { threads_per_block: threads, ..spec }, opts)
             }
             Self::BlockQuantize {
                 spec,
@@ -3652,8 +3652,8 @@ fn row_launch_work(
                 mixed_sources_est_regs(opts),
             ))
         }
-        RowPriceSpec::GatedRead(spec, has_hooks) => {
-            let plan = gated_read_launch_plan(spec, has_hooks, *facts)?;
+        RowPriceSpec::GatedRead(spec, opts) => {
+            let plan = gated_read_launch_plan(spec, opts.has_hooks, *facts)?;
             let w = f64::from(spec.ways);
             let io_e = f64::from(spec.io_dtype.element_bytes());
             let up_e = f64::from(spec.up_dtype.element_bytes());
@@ -3665,14 +3665,29 @@ fn row_launch_work(
                         + f64::from(u8::from(out_e < 4.0)));
                 (db, elems * (5.0 * w + 1.0), elems * w, conv)
             } else {
+                let d_streams_store = match opts.cotangent_out_bytes_per_elem {
+                    Some(b) => elems * f64::from(b),
+                    None => elems * w * io_e,
+                };
+                let cot_side_reads = elems * f64::from(opts.cotangent_side_bytes_per_elem)
+                    + r * f64::from(opts.cotangent_side_bytes_per_row);
                 let db = elems
-                    * (2.0 * w * (up_e + io_e)
+                    * (w * (2.0 * up_e + io_e)
                         + out_e
-                        + if spec.has_other { w * io_e } else { 0.0 });
+                        + if spec.has_other { w * io_e } else { 0.0 })
+                    + d_streams_store
+                    + cot_side_reads;
+                let hook_extra_conv = if opts.cotangent_out_bytes_per_elem.is_some() {
+                    f64::from(opts.cotangent_narrow_out_elems)
+                        + f64::from(opts.cotangent_narrow_side_elems)
+                } else {
+                    0.0
+                };
                 let conv = elems
                     * (w * (2.0 * f64::from(u8::from(up_e < 4.0))
                         + (2.0 + f64::from(u8::from(spec.has_other))) * f64::from(u8::from(io_e < 4.0)))
-                        + f64::from(u8::from(out_e < 4.0)));
+                        + f64::from(u8::from(out_e < 4.0))
+                        + hook_extra_conv);
                 (
                     db,
                     elems * (9.0 * w + 1.0),
@@ -4089,8 +4104,8 @@ fn row_candidate_warps(
         RowPriceSpec::MhcStreamMix(sm, _) => {
             pow2(cols.div_ceil(mhc_stream_mix_vec_elems(sm) * 32))
         }
-        RowPriceSpec::GatedRead(gr, has_hooks) => {
-            let vlen = gated_read_vec_elems(gr, has_hooks);
+        RowPriceSpec::GatedRead(gr, opts) => {
+            let vlen = gated_read_vec_elems(gr, opts.has_hooks);
             let width = if cols.is_multiple_of(vlen) { vlen } else { 1 };
             pow2(cols.div_ceil(width * 32))
         }
@@ -5092,7 +5107,7 @@ mod tests {
                             threads_per_block: 0,
                             row_width_hint: 2048,
                         },
-                        false,
+                        GatedReadPriceOpts::default(),
                     ),
                     1024,
                     2048,
@@ -5627,24 +5642,86 @@ mod tests {
             threads_per_block: 0,
             row_width_hint: 0,
         };
-        assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, false), 64, 256, &sm103), vec![1]);
-        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, false), 64, 255, &sm103).contains(&8));
+        let gr_bare_opts = GatedReadPriceOpts::default();
+        let gr_hook_opts = GatedReadPriceOpts { has_hooks: true, ..GatedReadPriceOpts::default() };
+        assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_bare_opts), 64, 256, &sm103), vec![1]);
+        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_bare_opts), 64, 255, &sm103).contains(&8));
         let (gr_bare_chosen, gr_bare_s) =
-            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, false), 512, 256, &sm103).unwrap();
+            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_bare_opts), 512, 256, &sm103).unwrap();
         assert_eq!(gr_bare_chosen.requested_threads(), 32);
         assert_eq!(
-            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, false), 512, 256, &sm103).unwrap(),
+            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_bare_opts), 512, 256, &sm103).unwrap(),
             gr_bare_s,
             "unpinned row_plan_seconds must match emitted 1-warp GatedRead geometry"
         );
         let (gr_hook_chosen, gr_hook_s) =
-            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, true), 512, 256, &sm103).unwrap();
-        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, true), 512, 256, &sm103).contains(&8));
+            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103).unwrap();
+        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103).contains(&8));
         assert_eq!(
-            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, true), 512, 256, &sm103).unwrap(),
+            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103).unwrap(),
             gr_hook_s,
             "unpinned hooked GatedRead quote must match its resolved geometry ({gr_hook_chosen:?})"
         );
+        // Independent byte-traffic witness: backward BF16 `[512, 256]` (4 streams) replacing the
+        // `[512, 1024]` `d_streams` store with a `[512, 256]` BF16 `Row` cotangent output saves
+        // exactly `512 * 256 * (4 - 1) * 2 = 786,432 B`, while adding a `[512, 4, 256]` `Parted`
+        // residual side + `Parted` BF16 output charges the exact side read (`+1,048,576 B`).
+        let gr_bwd_spec = GatedReadSpec { backward: true, ..gr_spec };
+        let (bare_bwd_work, _, _, _, _) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, gr_bare_opts), 512, 256, &sm103).unwrap();
+        let elems = 512.0 * 256.0;
+        assert_eq!(bare_bwd_work.device_bytes, elems * (4.0 * (4.0 + 4.0) + 2.0));
+        let row_cot_prog = {
+            use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype};
+            let mut hb = Builder::new(4);
+            let (l0, l1, l2, l3) = (
+                hb.lane(0).unwrap(),
+                hb.lane(1).unwrap(),
+                hb.lane(2).unwrap(),
+                hb.lane(3).unwrap(),
+            );
+            let s01 = hb.binary(Binary::Add, l0, l1).unwrap();
+            let s23 = hb.binary(Binary::Add, l2, l3).unwrap();
+            let sum = hb.binary(Binary::Add, s01, s23).unwrap();
+            hb.output(sum, HookDtype::Bf16).unwrap();
+            hb.finish().unwrap()
+        };
+        let row_cot_outs = [crate::codegen::rows::CollapsedHookOut::Row(
+            crate::codegen::hooks::Dtype::Bf16,
+        )];
+        let row_cot_opts = crate::codegen::rows::GatedReadHooks {
+            streams_prologue: None,
+            cotangent: Some((&row_cot_prog, &row_cot_outs)),
+        }
+        .price_opts(4);
+        let (row_cot_work, _, _, _, _) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, row_cot_opts), 512, 256, &sm103).unwrap();
+        assert_eq!(bare_bwd_work.device_bytes - row_cot_work.device_bytes, 786_432.0);
+        let parted_cot_prog = {
+            use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut hb = Builder::new(4);
+            let side = hb
+                .declare(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Parts(4) })
+                .unwrap();
+            for s in 0..4u16 {
+                let sv = hb.entry(side, s).unwrap();
+                let lv = hb.lane(s as u8).unwrap();
+                let sum = hb.binary(Binary::Add, lv, sv).unwrap();
+                hb.output(sum, HookDtype::Bf16).unwrap();
+            }
+            hb.finish().unwrap()
+        };
+        let parted_cot_outs = [crate::codegen::rows::CollapsedHookOut::Parted(
+            crate::codegen::hooks::Dtype::Bf16,
+        )];
+        let parted_cot_opts = crate::codegen::rows::GatedReadHooks {
+            streams_prologue: None,
+            cotangent: Some((&parted_cot_prog, &parted_cot_outs)),
+        }
+        .price_opts(4);
+        let (parted_cot_work, _, _, _, _) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, parted_cot_opts), 512, 256, &sm103).unwrap();
+        assert_eq!(parted_cot_work.device_bytes - bare_bwd_work.device_bytes, 1_048_576.0);
     }
 
     #[test]

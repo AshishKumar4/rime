@@ -611,11 +611,17 @@ impl Stage4RowsPlan {
                     spec,
                     streams_prologue,
                     cotangent,
-                } if spec.threads_per_block == 0 => Some((
-                    RowPriceSpec::GatedRead(*spec, streams_prologue.is_some() || cotangent.is_some()),
-                    dim_u32(op0, 0)?,
-                    div_u32(op0, 1, spec.ways)?,
-                )),
+                } if spec.threads_per_block == 0 => {
+                    let hooks = GatedReadHooks {
+                        streams_prologue: streams_prologue.as_ref(),
+                        cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                    };
+                    Some((
+                        RowPriceSpec::GatedRead(*spec, hooks.price_opts(spec.ways)),
+                        dim_u32(op0, 0)?,
+                        div_u32(op0, 1, spec.ways)?,
+                    ))
+                }
                 Self::BlockQuantize {
                     spec,
                     input_parts,

@@ -76,9 +76,110 @@ pub struct GatedReadHooks<'a> {
     pub cotangent: Option<(&'a Program, &'a [CollapsedHookOut])>,
 }
 
+/// Pricing metadata derived from [`GatedReadHooks`] and shared across Stage 4 launch selection
+/// (`stage4_rows.rs`), Stage 5 cost gating (`rms_split_fusion.rs`), and `cost.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GatedReadPriceOpts {
+    /// True when `streams_prologue` or `cotangent` disables the 128-bit `v4.b32` fast path.
+    pub has_hooks: bool,
+    /// When `Some(bytes_per_elem)`, backward replaces the `[R, ways * C]` `d_streams` store with
+    /// cotangent hook outputs writing `bytes_per_elem` bytes per `(row, col)` element.
+    pub cotangent_out_bytes_per_elem: Option<u32>,
+    /// Narrow (`< 4 B`) output elements written per `(row, col)` by cotangent hook outputs.
+    pub cotangent_narrow_out_elems: u32,
+    /// Extra per-`(row, col)` bytes read by 2D cotangent hook side tensors (`[R, C]` / `[R, ways, C]`).
+    pub cotangent_side_bytes_per_elem: u32,
+    /// Extra per-row bytes read by row-varying cotangent hook side tensors (`[R]` / `[R, ways]`).
+    pub cotangent_side_bytes_per_row: u32,
+    /// Narrow (`< 4 B`) side elements loaded per `(row, col)` by 2D cotangent hook side tensors.
+    pub cotangent_narrow_side_elems: u32,
+}
+
 impl GatedReadHooks<'_> {
     pub(crate) const fn has_any(&self) -> bool {
         self.streams_prologue.is_some() || self.cotangent.is_some()
+    }
+
+    /// Derives exact traffic and vectorization pricing metadata from the attached hooks.
+    pub fn price_opts(&self, ways: u32) -> GatedReadPriceOpts {
+        let mut opts = GatedReadPriceOpts {
+            has_hooks: self.has_any(),
+            ..GatedReadPriceOpts::default()
+        };
+        if let Some((prog, outs)) = self.cotangent {
+            let mut out_bytes = 0u32;
+            let mut narrow_outs = 0u32;
+            for &out in outs {
+                let (lanes, dt) = match out {
+                    CollapsedHookOut::Row(d) => (1u32, d),
+                    CollapsedHookOut::Parted(d) => (ways, d),
+                    CollapsedHookOut::RowSums(d) => (0u32, d),
+                };
+                out_bytes = out_bytes.saturating_add(lanes.saturating_mul(dt.bytes()));
+                if dt.bytes() < 4 {
+                    narrow_outs = narrow_outs.saturating_add(lanes);
+                }
+            }
+            let mut side_elem_bytes = 0u32;
+            let mut side_row_bytes = 0u32;
+            let mut side_narrow_elems = 0u32;
+            for side in prog.sides() {
+                use crate::codegen::hooks::Axis;
+                let b = side.dtype.bytes();
+                let row_mult = match side.index.row {
+                    Axis::Block(1) | Axis::Part { .. } => 1u32,
+                    Axis::Parts(n) | Axis::Slots(n) => u32::from(n),
+                    Axis::Broadcast | Axis::Periodic(_) | Axis::Block(_) | Axis::Member { .. } | Axis::Slot { .. } => 0u32,
+                };
+                if row_mult == 0 {
+                    continue;
+                }
+                match side.index.col {
+                    Axis::Block(1) | Axis::Part { .. } => {
+                        side_elem_bytes = side_elem_bytes.saturating_add(row_mult.saturating_mul(b));
+                        if b < 4 {
+                            side_narrow_elems = side_narrow_elems.saturating_add(row_mult);
+                        }
+                    }
+                    Axis::Parts(n) => {
+                        let lanes = row_mult.saturating_mul(u32::from(n));
+                        side_elem_bytes = side_elem_bytes.saturating_add(lanes.saturating_mul(b));
+                        if b < 4 {
+                            side_narrow_elems = side_narrow_elems.saturating_add(lanes);
+                        }
+                    }
+                    Axis::Broadcast | Axis::Slot { .. } => {
+                        side_row_bytes = side_row_bytes.saturating_add(row_mult.saturating_mul(b));
+                    }
+                    Axis::Slots(n) => {
+                        side_row_bytes =
+                            side_row_bytes.saturating_add(row_mult.saturating_mul(u32::from(n)).saturating_mul(b));
+                    }
+                    Axis::Periodic(p) => {
+                        side_row_bytes =
+                            side_row_bytes.saturating_add(row_mult.saturating_mul(u32::from(p)).saturating_mul(b));
+                    }
+                    Axis::Block(span) => {
+                        side_elem_bytes =
+                            side_elem_bytes.saturating_add(row_mult.saturating_mul(b).div_ceil(u32::from(span.max(1))));
+                    }
+                    Axis::Member { span, count, .. } => {
+                        side_elem_bytes = side_elem_bytes.saturating_add(
+                            row_mult
+                                .saturating_mul(u32::from(count))
+                                .saturating_mul(b)
+                                .div_ceil(u32::from(span.max(1))),
+                        );
+                    }
+                }
+            }
+            opts.cotangent_out_bytes_per_elem = Some(out_bytes);
+            opts.cotangent_narrow_out_elems = narrow_outs;
+            opts.cotangent_side_bytes_per_elem = side_elem_bytes;
+            opts.cotangent_side_bytes_per_row = side_row_bytes;
+            opts.cotangent_narrow_side_elems = side_narrow_elems;
+        }
+        opts
     }
 }
 

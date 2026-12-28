@@ -766,8 +766,13 @@ fn try_split_row_norm(
                 };
                 let gr_rows = u32::try_from(*rows).ok()?;
                 let gr_cols = u32::try_from(*cols).ok()?;
+                let cot_ref = cotangent.as_ref().map(|(p, o)| (p, o.as_slice()));
+                let fused_hooks = GatedReadHooks {
+                    streams_prologue: Some(&hook.program),
+                    cotangent: cot_ref,
+                };
                 let (fused_chosen, fused_gr_s) = resolve_row_plan_seconds(
-                    RowPriceSpec::GatedRead(spec, true),
+                    RowPriceSpec::GatedRead(spec, fused_hooks.price_opts(*ways)),
                     gr_rows,
                     gr_cols,
                     &target,
@@ -777,15 +782,7 @@ fn try_split_row_norm(
                     threads_per_block: fused_chosen.requested_threads(),
                     ..spec
                 };
-                plan_gated_read_with_facts(
-                    resolved_fused_spec,
-                    GatedReadHooks {
-                        streams_prologue: Some(&hook.program),
-                        cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-                    },
-                    target,
-                )
-                .ok()?;
+                plan_gated_read_with_facts(resolved_fused_spec, fused_hooks, target).ok()?;
                 let side_bytes: u64 = hook
                     .sides
                     .iter()
@@ -841,8 +838,12 @@ fn try_split_row_norm(
                     accurate: options.accurate || *accurate,
                     ..spec
                 };
+                let bare_hooks = GatedReadHooks {
+                    streams_prologue: None,
+                    cotangent: cot_ref,
+                };
                 let (_, bare_gr_s) = resolve_row_plan_seconds(
-                    RowPriceSpec::GatedRead(bare_spec, cotangent.is_some()),
+                    RowPriceSpec::GatedRead(bare_spec, bare_hooks.price_opts(*ways)),
                     gr_rows,
                     gr_cols,
                     &target,

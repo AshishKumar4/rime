@@ -1997,8 +1997,8 @@ mod tests {
             use rime_ptx::codegen::legalize::NvidiaTargetFacts;
             use rime_ptx::codegen::reduction::ReductionIoDType;
             use rime_ptx::codegen::rows::{
-                GateActivation, GateForm, GatedReadSpec, ResidualMode, RowNormEpilogue,
-                RowNormKind, RowNormPriceOpts, RowNormSpec,
+                GateActivation, GateForm, GatedReadHooks, GatedReadSpec, ResidualMode,
+                RowNormEpilogue, RowNormKind, RowNormPriceOpts, RowNormSpec,
             };
 
             let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
@@ -2166,17 +2166,34 @@ mod tests {
                 assert_eq!(fused_cot.is_some(), with_cotangent);
 
                 // 3. Quoted plans (from unresolved threads=0) must match Stage 4 emitted geometry
-                //    and reproduce `rms_split_fusion`'s reported `estimated_saved_seconds` exactly.
+                //    and reproduce `rms_split_fusion`'s reported `estimated_saved_seconds` exactly,
+                //    pricing the actual cotangent hook output bytes rather than a full `d_streams` store.
                 let unpinned = GatedReadSpec { threads_per_block: 0, ..bare_emitted };
+                let bare_opts = GatedReadHooks {
+                    streams_prologue: None,
+                    cotangent: bare_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
+                }
+                .price_opts(4);
+                let fused_opts = GatedReadHooks {
+                    streams_prologue: streams_prologue.as_ref(),
+                    cotangent: fused_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
+                }
+                .price_opts(4);
+                if with_cotangent {
+                    assert_eq!(bare_opts.cotangent_out_bytes_per_elem, Some(2));
+                    assert_eq!(fused_opts.cotangent_out_bytes_per_elem, Some(2));
+                } else {
+                    assert_eq!(bare_opts.cotangent_out_bytes_per_elem, None);
+                }
                 let (q_bare, q_bare_s) = resolve_row_plan_seconds(
-                    RowPriceSpec::GatedRead(unpinned, with_cotangent),
+                    RowPriceSpec::GatedRead(unpinned, bare_opts),
                     512,
                     256,
                     &facts,
                 )
                 .unwrap();
                 let (q_fused, q_fused_s) = resolve_row_plan_seconds(
-                    RowPriceSpec::GatedRead(unpinned, true),
+                    RowPriceSpec::GatedRead(unpinned, fused_opts),
                     512,
                     256,
                     &facts,
@@ -2186,12 +2203,31 @@ mod tests {
                 assert_eq!(q_fused.requested_threads(), fused_emitted.threads_per_block);
                 assert_eq!(
                     q_bare_s,
-                    row_plan_seconds(RowPriceSpec::GatedRead(bare_emitted, with_cotangent), 512, 256, &facts).unwrap()
+                    row_plan_seconds(RowPriceSpec::GatedRead(bare_emitted, bare_opts), 512, 256, &facts).unwrap()
                 );
                 assert_eq!(
                     q_fused_s,
-                    row_plan_seconds(RowPriceSpec::GatedRead(fused_emitted, true), 512, 256, &facts).unwrap()
+                    row_plan_seconds(RowPriceSpec::GatedRead(fused_emitted, fused_opts), 512, 256, &facts).unwrap()
                 );
+                if with_cotangent {
+                    let full_dstreams_s = row_plan_seconds(
+                        RowPriceSpec::GatedRead(
+                            bare_emitted,
+                            rime_ptx::codegen::rows::GatedReadPriceOpts {
+                                has_hooks: true,
+                                ..Default::default()
+                            },
+                        ),
+                        512,
+                        256,
+                        &facts,
+                    )
+                    .unwrap();
+                    assert!(
+                        q_bare_s < full_dstreams_s,
+                        "BF16 Row cotangent hook must quote strictly cheaper than full 4-way d_streams ({q_bare_s} vs {full_dstreams_s})"
+                    );
+                }
                 let expected_net_saved = (plain_norm_s - stats_norm_s) - ((q_fused_s - q_bare_s) + (side_bytes as f64) / bw);
                 assert!(
                     (norm_rep.estimated_saved_seconds - expected_net_saved).abs() < 1e-12,

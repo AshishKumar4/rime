@@ -31,7 +31,8 @@ pub use chain::{
     plan_row_chain_with_facts, validate_row_chain_ops,
 };
 pub use gated_read::{
-    GatedReadHooks, GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
+    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, emit_gated_read_ptx_with_facts,
+    plan_gated_read_with_facts,
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
