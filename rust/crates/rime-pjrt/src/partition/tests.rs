@@ -2571,3 +2571,152 @@ fn composite_partition_preserves_while_reshape_and_scaled_heads() {
         );
     }
 }
+
+/// Verifies origin preservation in `copy_in` and unified decode head-count validation:
+/// 1. `copy_in` preserves `Origin` (source/remat provenance and checkpoint labels) across retained
+///    composite loop bodies under multi-GPU partitioning so `cost_analysis()` keeps `model_flops`
+///    and checkpoint labels intact after inlining.
+/// 2. Unified BSHD decode head validation declines mismatched `heads=8` on `Q [2, 1, 16, 128]`
+///    with typed `Code::InvalidArgument` while accepting `heads=16`.
+#[test]
+fn composite_while_copy_in_preserves_origins_and_decode_heads_contract() {
+    use crate::program::Origin;
+    let dev2 = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+    let dp = Axis { stride: 1, size: 2 };
+    let over2 = |dims: Vec<Dim>| Sharding { devices: vec![0, 1], dims, ..Sharding::default() };
+
+    // 1. Counted `Op::While` (3 turns) inside a retained `Op::Composite` holding a named BF16
+    //    projection with shared weight carried as loop state, batch sharded across 2 GPUs.
+    for (remat, expected_model_flops) in [(false, 3.0 * 2.0 * 16.0 * 16.0 * 16.0), (true, 0.0)] {
+        let mut m = Maker::new(19020);
+        let x = m.param(Element::Bf16, &[32, 16]);
+        let w = m.param(Element::Bf16, &[16, 16]);
+        let comp_body = m.body(&[x, w]);
+        let [cx, cw] = m.program.bodies[comp_body].args[..] else { unreachable!() };
+        let zero_i = m.op(
+            comp_body,
+            Op::Constant(Literal { bytes: 0i32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::S32, &[]),
+        );
+        let cond = m.body(&[zero_i, cx, cw]);
+        let ci = m.program.bodies[cond].args[0];
+        let lim = m.op(
+            cond,
+            Op::Constant(Literal { bytes: 3i32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::S32, &[]),
+        );
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[zero_i, cx, cw]);
+        let [ti, tx, tw] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let one = m.op(
+            turn,
+            Op::Constant(Literal { bytes: 1i32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::S32, &[]),
+        );
+        let next_i = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        let proj = m.op(
+            turn,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[tx, tw],
+            (Element::Bf16, &[32, 16]),
+        );
+        m.program.origins.insert(
+            proj,
+            Origin {
+                name: Some(if remat { "jit(step)/rematted_computation/proj".into() } else { "jit(step)/proj".into() }),
+                source: Some(("proj.py".into(), 42)),
+                names: vec!["loop_proj".into()],
+            },
+        );
+        m.program.bodies[turn].results = vec![next_i, proj, tw];
+        let wi = m.value(Element::S32, &[]);
+        let wx = m.value(Element::Bf16, &[32, 16]);
+        let ww = m.value(Element::Bf16, &[16, 16]);
+        m.node(comp_body, Op::While { condition: cond, body: turn }, &[zero_i, cx, cw], vec![wi, wx, ww]);
+        m.program.bodies[comp_body].results = vec![wx];
+
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "test.counted_proj_loop".into(),
+            body: comp_body,
+            params: vec![Param::default(); 2],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite {
+                name: "test.counted_proj_loop".into(),
+                version: 1,
+                attrs: Vec::new(),
+                function: func,
+            }),
+            &[x, w],
+            (Element::Bf16, &[32, 16]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        let dp_sh = over2(vec![along(&[dp.clone()]), along(&[])]);
+        let rep_sh = over2(vec![along(&[]), along(&[])]);
+        prog.functions[0].params[0].sharding = Some(dp_sh.clone());
+        prog.functions[0].params[1].sharding = Some(rep_sh);
+        prog.functions[0].results[0] = Some(dp_sh);
+
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false)
+            .expect("partition retained composite loop");
+        assert!(
+            local.program.origins.values().any(|o| o.names.iter().any(|n| n == "loop_proj")),
+            "copy_in must preserve checkpoint label `loop_proj` inside retained composite loop"
+        );
+        let dev = compile(prog, &Options { partitions: 2, ..Options::default() }, &dev2)
+            .expect("compile retained composite loop");
+        let cost = crate::plan::cost_analysis(&dev);
+        assert_eq!(
+            cost.model_flops,
+            Some(expected_model_flops),
+            "copy_in must preserve remat={remat} origin into cost_analysis().model_flops, got {cost:?}"
+        );
+    }
+
+    // 2. Unified decode head contract: `heads=16` passes and `heads=8` fails with InvalidArgument.
+    let make_decode = |heads: i64| {
+        let mut m = Maker::new(19021);
+        let q = m.param(Element::Bf16, &[2, 1, 16, 128]);
+        let body = m.body(&[q]);
+        let bq = m.program.bodies[body].args[0];
+        m.program.bodies[body].results = vec![bq];
+        let f = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "decode_heads_contract".into(),
+            body,
+            params: vec![Param::default()],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite {
+                name: "rime.attention_decode_direct".into(),
+                version: 1,
+                attrs: vec![("heads".into(), Setting::Integer(heads))],
+                function: f,
+            }),
+            &[q],
+            (Element::Bf16, &[2, 1, 16, 128]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        prog
+    };
+    partition(&make_decode(16), &Options { partitions: 2, ..Options::default() }, &dev2, false)
+        .expect("decode_direct heads=16 matching Q[2]=16 must pass");
+    let err = partition(&make_decode(8), &Options { partitions: 2, ..Options::default() }, &dev2, false)
+        .err()
+        .expect("decode_direct heads=8 mismatched with Q[2]=16 must fail");
+    assert_eq!(err.code, crate::Code::InvalidArgument);
+}

@@ -113,29 +113,18 @@ fn validate_composite_head_contract(
     let dims = |at: usize| operands.get(at).map(|&v| values[v].dims.as_slice());
     match layout {
         HeadLayout::Bshd { check_gqa } => {
-            let h = attr_u64(composite, "heads");
-            if h > 0
-                && let Some(oq) = dims(0)
-                && oq.len() == 4
-                && h != oq[2]
-            {
-                return Err(Error::invalid(format!(
-                    "{} heads={h} does not match global query heads {}",
-                    composite.name, oq[2]
-                )));
-            }
-            let g = attr_u64(composite, "gqa_ratio");
-            if check_gqa
-                && g > 0
-                && let (Some(oq), Some(ok)) = (dims(0), dims(1))
-                && oq.len() == 4
-                && ok.len() == 4
-                && ok[2].checked_mul(g) != Some(oq[2])
-            {
-                return Err(Error::invalid(format!(
-                    "{} gqa_ratio={g} disagrees with global Q/KV heads ({}/{})",
-                    composite.name, oq[2], ok[2]
-                )));
+            if let Some(oq) = dims(0) {
+                let h = attr_u64(composite, "heads");
+                let g = if check_gqa { attr_u64(composite, "gqa_ratio") } else { 0 };
+                let kv_heads = dims(1).filter(|ok| ok.len() == 4).map(|ok| ok[2]);
+                rime_xla::stage4_families::validate_bshd_head_contract(
+                    &composite.name,
+                    h,
+                    g,
+                    oq,
+                    kv_heads,
+                )
+                .map_err(Error::invalid)?;
             }
         }
         HeadLayout::Flattened { attr_name, check_gqa } => {

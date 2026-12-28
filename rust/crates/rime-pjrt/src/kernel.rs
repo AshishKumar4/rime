@@ -8,7 +8,7 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
-use rime_ptx::codegen::recurrence::RECURRENCE_CHUNK;
+use rime_ptx::codegen::recurrence::{RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
@@ -999,53 +999,70 @@ fn work_of(
                 let stripes: f64 = launches.iter().map(|launch| f64::from(launch.grid_dims[axis])).sum();
                 stripes * c * k
             };
-            let (hw_work, model_work) = match p.kind {
+            // Single launch work description: `(hw_macs_per_row, model_macs_per_row, bounded, on_tensor_cores)`.
+            let (hw_work, model_work, bounded, tensor_cores) = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
                     return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
                 }
-                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
-                    return Ok((0.0, rows * state * (2.0 + delta), KernelCost::default())),
-                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta), KernelCost::default())),
+                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool => {
+                    let w = state * (2.0 + delta);
+                    (w, w, p.has_active, false)
+                }
+                Recurrence::RecurrentStepStaged => {
+                    let has_output = p.staged.is_none_or(|st| st.has_output);
+                    let readout_after =
+                        p.staged.is_some_and(|st| st.has_output && st.readout == StagedReadout::After);
+                    let model_w = state * (1.0 + delta + f64::from(u8::from(has_output)));
+                    // `step.rs:3378,3421` emits both `y0 += (q*dec)*h` and `y1 += q*wr` for `After` readout.
+                    let hw_w = model_w + if readout_after { state } else { 0.0 };
+                    let masked = p.has_active || p.staged.is_some_and(|st| st.has_active);
+                    (hw_w, model_w, masked, false)
+                }
+                Recurrence::RecurrentBackward => {
+                    let w = state * (4.0 + 2.0 * delta);
+                    (w, w, p.has_active, false)
+                }
                 // Per token, multiply by the state (K×V) or the chunk's
                 // rows (C×K, C×V). The WY solve also contracts across C.
                 // Recomputed QK across value stripes or without a score tape counts in hardware only.
                 Recurrence::ChunkFwdWu => {
                     let w = c * (2.0 * k + v + c);
-                    (w, w)
+                    (w, w, false, true)
                 }
                 Recurrence::ChunkWuBwd => {
                     let w = 2.0 * c * (2.0 * k + v + c);
-                    (w, w)
+                    (w, w, false, true)
                 }
                 Recurrence::ChunkFwdH => {
                     let w = (1.0 + delta) * state;
-                    (w, w)
+                    (w, w, false, true)
                 }
-                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k),
+                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k, false, true),
                 Recurrence::ChunkBwdDqDh => {
                     let low = f64::from(u8::from(p.chunk_spec().split_head_gate()));
                     let base = (2.0 + delta + low) * state + c * v;
                     let scores = if p.score_tape { 0.0 } else { grams(1) };
-                    (base + scores, base)
+                    (base + scores, base, false, true)
                 }
                 Recurrence::ChunkBwdWyKey => {
                     let w = (2.0 + delta) * state + c * (2.0 * k + v);
-                    (w, w)
+                    (w, w, false, true)
                 }
             };
-            let products = rows * hw_work;
-            (
-                products,
-                KernelCost {
-                    hardware_flops: 2.0 * products,
-                    model_flops: 2.0 * rows * model_work,
-                    bounded: false,
-                    exact_group: None,
-                    unknown_work: false,
-                    folded_provenance: None,
-                },
-            )
+            let hw_macs = rows * hw_work;
+            let cost = KernelCost {
+                hardware_flops: 2.0 * hw_macs,
+                model_flops: 2.0 * rows * model_work,
+                bounded,
+                exact_group: None,
+                unknown_work: false,
+                folded_provenance: None,
+            };
+            if !tensor_cores {
+                return Ok((0.0, hw_macs, cost));
+            }
+            (hw_macs, cost)
         }
         CompositeFamily::IndexerScores => {
             let p = IndexerPlan::decode(config)?;
