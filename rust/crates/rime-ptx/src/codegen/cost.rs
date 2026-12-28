@@ -2164,9 +2164,10 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             req.k
         };
-        let hopper_drains = hopper_drains_each_step(&req, plan, plan.exec_family());
+        let shallow_ring = (plan.uses_tma || plan.b_uses_tma) && plan.stages < 3
+            || hopper_drains_each_step(&req, plan, plan.exec_family());
         let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
-        (hopper_drains, std::cmp::Reverse(in_flight_k), k_steps)
+        (shallow_ring, std::cmp::Reverse(in_flight_k), k_steps)
     };
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
     let price = |tile: &GemmLaunchPlan| product_price(
