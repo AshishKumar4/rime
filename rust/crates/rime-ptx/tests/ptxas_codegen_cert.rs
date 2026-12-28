@@ -5216,35 +5216,36 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         use rime_ptx::codegen::attention::indexer::{
             IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
         };
-        let mut cert_indexer = |label: &str,
-                                dtype: MmaDType,
-                                shape: (u32, u32, u32, u32),
-                                keys_chunk: (u32, u32),
-                                paged: Option<IndexerPages>,
-                                flags: (Option<IndexerIntKind>, Option<IndexerIntKind>, bool)|
+        let cert_indexer = |report: &mut Report,
+                            label: &str,
+                            dtype: MmaDType,
+                            shape: (u32, u32, u32, u32),
+                            keys_chunk: (u32, u32),
+                            paged: Option<IndexerPages>,
+                            flags: (Option<IndexerIntKind>, Option<IndexerIntKind>, bool)|
          -> (u32, Option<u32>) {
             let spec = IndexerScoresSpec::new(sm, dtype, shape, keys_chunk, paged, flags);
             let k = emit_indexer_scores_ptx_with_facts(spec, facts)
                 .unwrap_or_else(|why| panic!("{label} ({sm}): {why:?}"));
-            let regs = check_clean_cubin(label, &k, sm, &k.symbol, ptxas, &scratch, &mut report);
+            let regs = check_clean_cubin(label, &k, sm, &k.symbol, ptxas, &scratch, report);
             (k.formal_abi.smem_bytes, regs)
         };
         let s32 = Some(IndexerIntKind::S32);
         let pg_split = IndexerPages { num_pages: 32, page_size: 6, max_pages: 24, per: 6, size: 32, table_kind: IndexerIntKind::S32 };
         let pg_16 = IndexerPages { num_pages: 160, page_size: 16, max_pages: 64, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
         let pg_small = IndexerPages { num_pages: 32, page_size: 16, max_pages: 2, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
-        cert_indexer("indexer_prefill_bf16", MmaDType::Bf16, (2, 64, 8, 64), (256, 192), None, (s32, s32, false));
-        cert_indexer("indexer_decode_f16_pg", MmaDType::F16, (4, 1, 8, 128), (128, 128), Some(pg_split), (s32, s32, false));
-        cert_indexer("indexer_h16_d16", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), None, (None, None, false));
-        cert_indexer("indexer_h16_d16_pg", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), Some(pg_small), (s32, None, false));
-        cert_indexer("indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
+        cert_indexer(&mut report, "indexer_prefill_bf16", MmaDType::Bf16, (2, 64, 8, 64), (256, 192), None, (s32, s32, false));
+        cert_indexer(&mut report, "indexer_decode_f16_pg", MmaDType::F16, (4, 1, 8, 128), (128, 128), Some(pg_split), (s32, s32, false));
+        cert_indexer(&mut report, "indexer_h16_d16", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), None, (None, None, false));
+        cert_indexer(&mut report, "indexer_h16_d16_pg", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), Some(pg_small), (s32, None, false));
+        cert_indexer(&mut report, "indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
 
         // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
         // shared bytes flat in heads, and registers no higher than at 8 heads.
         let mut h8_state: Option<(u32, u32)> = None;
         for heads in [8u32, 16, 64] {
             let lbl = format!("indexer_long_h{heads}_d128");
-            let (smem, regs) = cert_indexer(&lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
+            let (smem, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
             if let Some(r) = regs {
                 if let Some((base_smem, base_regs)) = h8_state {
                     if smem != base_smem {
@@ -5260,10 +5261,10 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         }
         // Single-query decode (`S=1`) stages no more shared bytes than a 16-query tile (`S=16`), dense and paged,
         // and strictly less than a saturated 64-row prefill tile (`H=8` long context above).
-        let (s1_smem, _) = cert_indexer("indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
-        let (s1_pg_smem, _) = cert_indexer("indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
-        let (s16_smem, _) = cert_indexer("indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
-        let (s64_smem, _) = cert_indexer("indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s1_smem, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s1_pg_smem, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
+        let (s16_smem, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s64_smem, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
         let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
         if !(s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
             report.failures.push(format!(
@@ -5271,8 +5272,8 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             ));
         }
         if sm == TargetSm::Sm103a {
-            cert_indexer("indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
-            cert_indexer("indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
+            cert_indexer(&mut report, "indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
+            cert_indexer(&mut report, "indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
         }
     }
     report

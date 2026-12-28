@@ -336,21 +336,24 @@ fn indexer_layout_seconds(
     let bm = f64::from(lay.block_m);
     let bk = f64::from(lay.block_k);
     let dp = f64::from(lay.d_pad);
-    let kc = f64::from(lay.k_chunk);
     let h_iters = f64::from(lay.head_iters);
     let d_chunks = if lay.k_resident { 1.0 } else { f64::from(lay.d_pad / lay.k_chunk) };
     let n_warps = f64::from(lay.n_warps);
     let m_warps = f64::from((lay.threads / 32) / lay.n_warps);
     let elem = 2.0f64;
+    let vec8 = spec.width.is_multiple_of(8);
 
     let mma_flops = 2.0 * p * h_iters * bm * bk * dp;
     let mut work = cost::products_of(spec.dtype, mma_flops)?;
     let out_rows_cta = if lay.pack_heads { 1.0 } else { bm };
-    let loop_barriers = if lay.k_resident {
-        if lay.head_iters == 1 { 2.0 } else { 2.0 + 2.0 * h_iters }
-    } else {
-        1.0 + h_iters * (1.0 + 2.0 * d_chunks)
-    };
+    let pdl_bar = if spec.uses_pdl { 1.0 } else { 0.0 };
+    // Exact `bar.sync 0` count along the emitted CTA path: metadata + priming/reuse/advance + optional PDL exit.
+    let loop_barriers = pdl_bar
+        + if lay.k_resident {
+            if lay.head_iters == 1 { 2.0 } else { 2.0 * h_iters + 1.0 }
+        } else {
+            1.0 + h_iters * (2.0 * d_chunks) + if lay.head_iters > 1 { h_iters } else { 0.0 }
+        };
     work.operations = 2.0 * p * h_iters * bm * bk + 2.0 * p * out_rows_cta * bk;
     work.control = p * loop_barriers * f64::from(lay.threads);
     if lay.pack_heads {
@@ -363,30 +366,53 @@ fn indexer_layout_seconds(
     let table_total = if spec.paged.is_some() { f64::from(spec.rows) * f64::from(spec.chunk) * 4.0 } else { 0.0 };
     work.device_bytes = q_total + k_total + out_total + table_total;
 
-    // L2 traffic captures head reuse (K-resident loads K once vs streaming reloading K every head)
-    // and tile reuse (larger block_k reuses Q across keys; larger block_m reuses K across queries).
-    let k_cta_read = bk * dp * elem * if lay.k_resident { 1.0 } else { h_iters };
-    let q_cta_read = h_iters * bm * dp * elem;
-    let staged_global = p * (k_cta_read + q_cta_read);
-    let meta_l2 = p * bk * if spec.paged.is_some() { 4.0 } else { 0.0 };
-    work.l2_bytes = staged_global + out_total + meta_l2;
-    work.shared_bytes = staged_global + p * h_iters * (n_warps * bm + m_warps * bk) * dp * elem;
+    // L2 reads only occur for in-bounds `(queries, heads, width)` and `(total_keys.min(chunk), width)` lanes
+    // (out-of-bounds lanes zero-fill in SMEM without issuing global reads), while SMEM writes cover full padded
+    // tiles and `emit_mma_chunk` reloads K fragments `m_tiles` times per warp across its `mt` outer loop.
+    let q_tiles = f64::from(if lay.pack_heads { 1 } else { spec.queries.div_ceil(lay.block_m) });
+    let k_tiles = f64::from(spec.chunk.div_ceil(lay.block_k));
+    let k_l2 = k_total * q_tiles * if lay.k_resident { 1.0 } else { h_iters };
+    let q_l2 = q_total * k_tiles;
+    let meta_l2 = table_total * q_tiles;
+    work.l2_bytes = k_l2 + q_l2 + out_total + meta_l2;
+    let staged_smem = p * (bk * dp * elem * if lay.k_resident { 1.0 } else { h_iters } + h_iters * bm * dp * elem);
+    let m_tiles = f64::from(lay.m_tiles);
+    work.shared_bytes = staged_smem + p * h_iters * (n_warps * bm + m_warps * m_tiles * bk) * dp * elem;
     work.kernels = 1.0;
 
     let mma_steps = h_iters * (dp / 16.0);
     let two_stages = const { NonZeroU32::new(2).unwrap() };
-    let chain = if lay.k_resident {
-        let k_bytes = bk * dp * elem;
-        let q_bytes = bm * dp * elem;
+    let k_cta_read = (k_l2 / p) / if lay.k_resident { 1.0 } else { h_iters };
+    let q_cta_read = (q_l2 / p) / h_iters;
+    let chain = if !vec8 {
+        // Unaligned widths stage with synchronous scalar `ld.global.u16` + `st.shared.u16` (no async copy ring).
+        let (whole_copies, whole_copy_bytes) = if lay.k_resident {
+            let stages = if lay.head_iters == 1 { 1.0 } else { 1.0 + h_iters };
+            (stages, k_cta_read + h_iters * q_cta_read)
+        } else {
+            (h_iters * d_chunks, h_iters * (k_cta_read + q_cta_read))
+        };
+        Chain {
+            mma_products: mma_steps,
+            mma_columns: mma_steps * 8.0,
+            barriers: loop_barriers,
+            whole_copies,
+            whole_copy_bytes,
+            stores: 1.0,
+            store_bytes: out_rows_cta * bk * 4.0,
+            stages: NonZeroU32::MIN,
+            ..Chain::default()
+        }
+    } else if lay.k_resident {
         if lay.head_iters > 1 {
             Chain {
                 mma_products: mma_steps,
                 mma_columns: mma_steps * 8.0,
                 barriers: loop_barriers,
                 whole_copies: 1.0,
-                whole_copy_bytes: k_bytes,
+                whole_copy_bytes: k_cta_read,
                 copies: h_iters,
-                copy_bytes: h_iters * q_bytes,
+                copy_bytes: h_iters * q_cta_read,
                 stores: 1.0,
                 store_bytes: out_rows_cta * bk * 4.0,
                 stages: two_stages,
@@ -398,7 +424,7 @@ fn indexer_layout_seconds(
                 mma_columns: mma_steps * 8.0,
                 barriers: loop_barriers,
                 whole_copies: 1.0,
-                whole_copy_bytes: k_bytes + q_bytes,
+                whole_copy_bytes: k_cta_read + q_cta_read,
                 stores: 1.0,
                 store_bytes: out_rows_cta * bk * 4.0,
                 stages: NonZeroU32::MIN,
@@ -407,7 +433,7 @@ fn indexer_layout_seconds(
         }
     } else {
         let steps = h_iters * d_chunks;
-        let step_bytes = (bk + bm) * kc * elem;
+        let step_bytes = (k_cta_read + q_cta_read) / d_chunks;
         Chain {
             mma_products: mma_steps,
             mma_columns: mma_steps * 8.0,
