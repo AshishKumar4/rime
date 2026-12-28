@@ -151,10 +151,18 @@ const fn streamed_channel_registers(backward: bool) -> u64 {
 /// A streamed walk's scalars: its addresses, counters, documents and the head sums'.
 const STREAMED_SCALARS: u64 = 32;
 
-/// The registers a thread holds at its walk's peak at `vec` channels, a channel's values `per_channel` and the
-/// walk's scalars `scalars`: counted wide, so no count of taps a spec states wraps it.
-fn thread_registers(per_channel: u64, vec: u32, scalars: u64) -> u64 {
-    per_channel * u64::from(vec) + scalars
+/// The registers a thread holds at its walk's peak at `vec` channels, a channel's values `per_channel`,
+/// the walk's scalars `scalars`, and any in-flight backward prefetch words (`prefetch_registers`): counted wide,
+/// so no count of taps a spec states wraps it.
+fn thread_registers(
+    spec: &DepthwiseConv1dSpec,
+    per_channel: u64,
+    vec: u32,
+    scalars: u64,
+    backward: bool,
+    streamed: bool,
+) -> u64 {
+    per_channel * u64::from(vec) + prefetch_registers(spec, vec, backward, streamed) + scalars
 }
 
 /// Words held in flight by backward software prefetch (`emit_dy_fetch`, `emit_window_fetch`) across `vec`
@@ -254,8 +262,7 @@ pub fn derive_conv1d_layout(
         (true, true) => 3 * wide - 1,
     };
     let scalars = documents + if backward { 2 * wide + 32 } else { wide + 24 };
-    let streamed = thread_registers(channel_registers(taps, backward, req.accurate), 1, scalars)
-        + prefetch_registers(spec, 1, backward, false)
+    let streamed = thread_registers(spec, channel_registers(taps, backward, req.accurate), 1, scalars, backward, false)
         > u64::from(facts.thread_registers);
     let (per_channel, scalars) = if streamed {
         (streamed_channel_registers(backward), STREAMED_SCALARS)
@@ -291,9 +298,7 @@ pub fn derive_conv1d_layout(
         })
     };
     let fitting = |limit| candidates.iter().copied().filter(move |&vec| {
-        holds(vec)
-            && thread_registers(per_channel, vec, scalars) + prefetch_registers(spec, vec, backward, streamed)
-                <= u64::from(limit)
+        holds(vec) && thread_registers(spec, per_channel, vec, scalars, backward, streamed) <= u64::from(limit)
     });
     let vec = fitting(warp_budget).find(|&vec| can_vec8 && vec == 8 && warp_local(vec))
         .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
@@ -331,7 +336,7 @@ pub fn derive_conv1d_layout(
         blocks += piece.width.div_ceil(block_channels);
     }
     first_blocks.push(blocks);
-    let registers = thread_registers(per_channel, vec, scalars).max(1);
+    let registers = thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1);
     let most = (facts.resident_threads / threads).max(1);
     let held = (u64::from(facts.block_registers) / (u64::from(threads) * registers)).min(u64::from(most));
     let resident = u32::try_from(held).map_err(|_| RecurrencePlanError::InvalidDimensions)?.max(1);
@@ -2762,8 +2767,7 @@ mod tests {
                 // Two streamed channels still fit below the cost of holding one
                 // four-tap channel. Shorter filters need a smaller register file.
                 narrow.thread_registers = if taps >= 4 {
-                    (thread_registers(streamed_channel_registers(true), 2, STREAMED_SCALARS)
-                        + prefetch_registers(&spec, 2, true, true)) as u32
+                    thread_registers(&spec, streamed_channel_registers(true), 2, STREAMED_SCALARS, true, true) as u32
                 } else {
                     32
                 };
