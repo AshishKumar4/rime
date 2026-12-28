@@ -154,7 +154,10 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
     let dw := if delta_rule = true then grad else 0
     let sa := alignUp1024 (c * max vb dk * 2)
     let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
-    1024 + g + ds + grad + grad + dw + sa + sb
+    let qk := alignUp1024 (c * dk * 2)
+    let do_b := alignUp1024 (c * vb * 2)
+    1024 + g + ds + grad + grad + dw + sa + sb + prefetchedBytes reuse qk qk + prefetchedBytes reuse qk qk +
+      prefetchedBytes reuse do_b do_b
 
 def reuseInputs (budget : Nat) (wy : Bool) (decay : codegen.recurrence.DecayKind)
     (delta : Bool) (c dk vb : Nat) : Bool :=
@@ -229,6 +232,8 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     let dw := if delta_rule = true then grad else 0
     let sa := alignUp1024 (c * max vb dk * 2)
     let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
+    let qk := alignUp1024 (c * dk * 2)
+    let do_b := alignUp1024 (c * vb * 2)
     lay.dh_16_off.val = 0 ∧ lay.dh_f32_off.val = 0 ∧
     lay.ds_off.val = 1024 + g ∧
     lay.dq_off.val = lay.ds_off.val + ds ∧
@@ -236,7 +241,10 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     lay.dw_off.val = lay.dk_off.val + grad ∧
     lay.sa_off.val = lay.dw_off.val + dw ∧
     lay.sb_off.val = lay.sa_off.val + sa ∧
-    lay.total_bytes.val = lay.sb_off.val + sb)
+    lay.q_off.val = lay.sb_off.val + sb ∧
+    lay.k_off.val = lay.q_off.val + prefetchedBytes reuse qk qk ∧
+    lay.do_off.val = lay.k_off.val + prefetchedBytes reuse qk qk ∧
+    lay.total_bytes.val = lay.do_off.val + prefetchedBytes reuse do_b do_b)
 
 /-- The bytes of the tile a chunk's stage loads beside its keys (`values_bytes`). -/
 def chunkedValueBytes (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen.ir.MmaDType)
@@ -2841,14 +2849,35 @@ private theorem backward_tiles_spec
     rintro _ fKeys ⟨_, aKeys, hKeys⟩
     place_tile (rec_cursor_overlay fB fKeys ab aKeys)
     rintro _ placed ⟨total, aligned⟩
+    apply WP.spec_bind (rec_chunk_bytes chunk_size key_dim 2#u32)
+    intro r hqk
+    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok qk =>
+    simp only [rec_try_branch_ok, bind_ok]
+    apply WP.spec_bind (prefetched_bytes_spec reuse qk qk hqk.2)
+    rintro readQ ⟨hrq, arq⟩
+    place_tile (rec_chunk_tile placed 1#u32 readQ 1#u32 aligned)
+    rintro qoff fQs ⟨oqs, aqs, hQs⟩
+    place_tile (rec_chunk_tile fQs 1#u32 readQ 1#u32 aqs)
+    rintro koff fKs ⟨oks, aks, hKs⟩
+    apply WP.spec_bind (rec_chunk_bytes chunk_size value_block 2#u32)
+    intro r hob
+    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok output =>
+    simp only [rec_try_branch_ok, bind_ok]
+    apply WP.spec_bind (prefetched_bytes_spec reuse output output hob.2)
+    rintro readO ⟨hro, aro⟩
+    place_tile (rec_chunk_tile fKs 1#u32 readO 1#u32 aks)
+    rintro dooff fOs ⟨oos, aos, hOs⟩
+    simp only [h1, one_mul, mul_one, rec_unpadded _ arq, rec_unpadded _ aro] at hQs hKs hOs
     simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
       chunkBwdSmemBytes, Bool.true_eq_false, ↓reduceIte]
     have overlay (start x y : Nat) : max (start + alignUp1024 x) (start + alignUp1024 y) =
         start + alignUp1024 (max x y) := by rw [← overlayAligned]; omega
     rw [hB, hKeys, overlay] at total
     simp only [h2, h4, ha, hb, hcolsW] at hs hq hk hw hA total
-    exact ⟨by omega, aligned.2.2, by omega, False.elim,
-      fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+    simp only [hrq, hro, hqk.1, hob.1, h2] at hQs hKs hOs
+    exact ⟨by omega, aos.2.2, by omega, False.elim,
+      fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+        by omega⟩⟩
 
 /-- The public layout reserves the input tiles before their reuse is considered. -/
 @[step]
