@@ -1378,3 +1378,145 @@ fn parameterized_loops_share_one_kernel_across_layer_offsets_and_scalars() {
         assert_eq!(got_idx, vec![layer as i32; width as usize], "layer {layer} index");
     }
 }
+
+#[test]
+fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
+    // 1. Verify `LogPlusOne` and `ExpMinusOne` on F32 and Bf16 emit ZERO `.f64` instructions while
+    //    staying within <= 1 ULP across critical cancellation, overflow, underflow, and edge points.
+    for op in [Unary::LogPlusOne, Unary::ExpMinusOne] {
+        for ty in [Ty::F32, Ty::Bf16] {
+            let loops = one(
+                vec![buffer(ty, 512)],
+                buffer(ty, 512),
+                each(&[512], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]),
+            );
+            let kernel = emit(&loops, TargetSm::Sm90a).expect("emit pure-f32 unary");
+            assert!(
+                !kernel.ptx_text.contains(".f64"),
+                "{op:?} on {ty:?} must emit zero .f64 instructions"
+            );
+        }
+    }
+    let edges: Vec<f32> = vec![
+        0.0, -0.0, 1e-40, -1e-40, 1e-20, -1e-20, 5e-8, -5e-8, 1e-4, -1e-4,
+        -0.292_893_23, -0.292_893_2, -0.292_893_3, 0.414_213_54, 0.414_213_57, 0.414_213_6,
+        -0.5, -0.999_999_9, -1.0, -2.0, -17.0, -18.0, -100.0,
+        0.346_573_6, std::f32::consts::LN_2, 16.9, 17.33, 17.5, 88.722_83, 88.722_84,
+        f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    for (op, want_fn) in [
+        (Unary::LogPlusOne, f64::ln_1p as fn(f64) -> f64),
+        (Unary::ExpMinusOne, f64::exp_m1 as fn(f64) -> f64),
+    ] {
+        let loops = one(
+            vec![buffer(Ty::F32, edges.len() as u64)],
+            buffer(Ty::F32, edges.len() as u64),
+            each(&[edges.len() as u64], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]),
+        );
+        let out = read(&run(&loops, &[floats(&edges)], 0)[0]);
+        for (&x, &y) in edges.iter().zip(&out) {
+            let want = want_fn(f64::from(x));
+            assert!(off(y, want) <= 1, "{op:?}({x:e} / {:#x}) = {y:e} ({:#x}), want {want:e}", x.to_bits(), y.to_bits());
+        }
+    }
+
+    // 2. Aligned `Div`/`Mod` vectorization and vector-invariant head-broadcast hoisting:
+    //    `dims = [8, 64]` (pure 8-lane vector), `[1, 267]` (8-lane vector + 3-element scalar tail,
+    //    `267 > BLOCK` so `distribution` actually emits mixed vector+tail codegen), and `[8, 67]`
+    //    (unaligned row stride -> scalar fallback):
+    //    - in0: F32 `[rows, heads]` head-broadcast at `d0 * heads + d1 / 16` (vector-invariant!)
+    //    - in1: BF16 `[16]` per-head weight at `d1 % 16` (16B vector load)
+    //    - in2: BF16 `[heads, rows, 16]` reshaped transpose at `(d1 / 16) * (rows * 16) + d0 * 16 + (d1 % 16)`
+    //    - in3: F32 `[4]` cyclic wrap load at `d1 % 4` (`per = 4 < lanes = 8`: tests `step=0` vs `step=4` wrap!)
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90a facts");
+    let parallel = Parallelism::of(&facts).expect("sm90a parallelism");
+    for (rows, cols) in [(8u64, 64u64), (1u64, 267u64), (8u64, 67u64)] {
+        let extents = [rows, cols];
+        let d0 = Index::dim(0);
+        let d1 = Index::dim(1);
+        let head = d1.clone().div(16, &extents);
+        let lane = d1.clone().rem(16, &extents);
+        let at_scale = d0.clone().times(cols.div_ceil(16) as i64).plus(&head);
+        let at_weight = lane.clone();
+        let at_trans = head.times((rows * 16) as i64).plus(&d0.clone().times(16)).plus(&lane);
+        let at_wrap = d1.clone().rem(4, &extents);
+        let at_out = Index::ravel(&[d0, d1], &extents);
+
+        let heads = cols.div_ceil(16);
+        let part = Part {
+            dims: vec![rows, cols],
+            nodes: vec![
+                load(0, at_scale),               // 0: F32 head scale (vector-invariant)
+                Node::Unary(Unary::Rsqrt, 0),    // 1: F32 rsqrt (hoisted once per 8 lanes)
+                load(1, at_weight),              // 2: BF16 weight (v4 load)
+                Node::Convert(Ty::F32, 2),       // 3
+                load(2, at_trans),               // 4: BF16 reshaped transpose (v4 load)
+                Node::Convert(Ty::F32, 4),       // 5
+                Node::Binary(Binary::Multiply, 3, 5), // 6
+                Node::Binary(Binary::Multiply, 6, 1), // 7
+                load(3, at_wrap),                // 8: F32 cyclic `d1 % 4` (per=4 < lanes=8)
+                Node::Binary(Binary::Add, 7, 8), // 9
+                Node::Convert(Ty::Bf16, 9),      // 10
+            ],
+            fold: None,
+            stores: vec![Store::new(0, at_out, 10)],
+        };
+        let loops = Loops {
+            inputs: vec![
+                buffer(Ty::F32, rows * heads),
+                buffer(Ty::Bf16, 16),
+                buffer(Ty::Bf16, heads * rows * 16),
+                buffer(Ty::F32, 4),
+            ],
+            outputs: vec![buffer(Ty::Bf16, rows * cols)],
+            parts: vec![part],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        // Verify 8-lane vectorization via the planned lane selector and step count, including
+        // mixed 8-lane vector + 3-element scalar tail on `[1, 267]` (`33 + 3 = 36` steps).
+        if (rows, cols) == (8, 64) {
+            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * (cols / 8));
+            let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
+            let rsqrt_ops = kernel.ptx_text.lines().filter(|l| l.trim_start().starts_with("rsqrt.")).count();
+            assert!(rsqrt_ops <= 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_ops}");
+        } else if (rows, cols) == (1, 267) {
+            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::steps(&loops, parallel).expect("steps"), 267 / 8 + 267 % 8);
+        } else {
+            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 1);
+            assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * cols);
+        }
+        let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
+        let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
+        let weights_u16: Vec<u16> = (0..16).map(|i| f32_to_bf16(0.5 + (i as f32) * 0.125)).collect();
+        let trans_u16: Vec<u16> = (0..(heads * rows * 16) as usize)
+            .map(|i| f32_to_bf16(((i % 19) as f32 - 9.0) * 0.25))
+            .collect();
+        let wrap: Vec<f32> = vec![1.0, -2.5, 3.25, -0.75];
+        let u16_bytes = |xs: &[u16]| xs.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>();
+        let out_bytes = run(
+            &loops,
+            &[floats(&scales), u16_bytes(&weights_u16), u16_bytes(&trans_u16), floats(&wrap)],
+            0,
+        )[0]
+        .clone();
+        let got_u16: Vec<u16> = out_bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        for r in 0..rows as usize {
+            for c in 0..cols as usize {
+                let h = c / 16;
+                let l = c % 16;
+                let sc = scales[r * heads as usize + h];
+                let w = from_bf16(weights_u16[l]);
+                let t = from_bf16(trans_u16[h * (rows as usize) * 16 + r * 16 + l]);
+                let want = w * t / sc.sqrt() + wrap[c % 4];
+                let got = from_bf16(got_u16[r * cols as usize + c]);
+                assert!(
+                    (got - want).abs() <= 0.05 * want.abs().max(1.0),
+                    "cols={cols} ({r},{c}): got {got}, want {want}"
+                );
+            }
+        }
+    }
+}
