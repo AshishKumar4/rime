@@ -818,6 +818,42 @@ mod tests {
         }
     }
 
+    /// Output binding in `kernel`: swizzled `tmap_out` when TMA stores the output, else `p_out`.
+    fn out_bound(
+        kernel: &GeneratedKernel,
+        buf: usize,
+        rows: u32,
+        cols: u32,
+        elem_bytes: u32,
+    ) -> (&'static str, crate::codegen::machine::launch::ParamVal) {
+        use crate::codegen::machine::launch::ParamVal;
+        match kernel.module.kernels[0].params.iter().position(|param| param.name == "tmap_out") {
+            Some(index) => {
+                let map = kernel
+                    .formal_abi
+                    .tma_expectations
+                    .iter()
+                    .find(|map| usize::from(map.param_index) == index)
+                    .unwrap();
+                (
+                    "tmap_out",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma2d {
+                            buf,
+                            rows,
+                            cols,
+                            box_rows: map.box_dim[1],
+                            box_cols: map.box_dim[0],
+                            elem_bytes,
+                        }),
+                        map.swizzle,
+                    ),
+                )
+            }
+            None => ("p_out", ParamVal::Buf(buf)),
+        }
+    }
+
     fn buf2(
         dtype: crate::codegen::tma::BufferDType,
         d0: u64,
@@ -4507,7 +4543,7 @@ mod tests {
                 ),
                 ("p_sfa", ParamVal::Buf(2)),
                 ("p_sfb", ParamVal::Buf(3)),
-                ("p_out", ParamVal::Buf(4)),
+                out_bound(&bs_nv_k, 4, 128, 192, 4),
                 ("p_m", ParamVal::U32(128)),
                 ("p_n", ParamVal::U32(192)),
                 ("p_k", ParamVal::U32(256)),
@@ -6854,8 +6890,14 @@ mod tests {
             let k192 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest { n: 192, requested_tile_n: 192, ..req48 },
             b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
-            assert!(k192.uses_tma && k192.formal_abi.tma_expectations.len() == 2);
-            for exp in &k192.formal_abi.tma_expectations {
+            let in_tmas: Vec<_> = k192
+                .formal_abi
+                .tma_expectations
+                .iter()
+                .filter(|e| e.param_index < 2)
+                .collect();
+            assert!(k192.uses_tma && in_tmas.len() == 2);
+            for exp in in_tmas {
                 assert_eq!(exp.swizzle, crate::codegen::tma::TmaSwizzle::B64);
                 assert_eq!(exp.box_dim[0], 32); // 32 BF16 elems = 64B swizzle atom
             }
@@ -7262,7 +7304,7 @@ mod tests {
                             elem_bytes: 2,
                         },
                     ),
-                    ("p_out", ParamVal::Buf(2)),
+                    out_bound(&k_bw, 2, 64, out_n as u32, 2),
                     ("p_m", ParamVal::U32(64)),
                     ("p_n", ParamVal::U32(64)),
                     ("p_k", ParamVal::U32(64)),
@@ -7718,7 +7760,7 @@ mod tests {
                 ParamVal::Tma2d { buf, rows: 64, cols: 64, box_rows: t.box_dim[1], box_cols: t.box_dim[0], elem_bytes: 2 }
             };
             let mut bindings = vec![
-                ("tmap_a", map(0)), ("tmap_b", map(1)), ("p_out", ParamVal::Buf(4)),
+                ("tmap_a", map(0)), ("tmap_b", map(1)), out_bound(&plain, 4, 64, 64, 4),
                 ("p_m", ParamVal::U32(64)), ("p_n", ParamVal::U32(64)), ("p_k", ParamVal::U32(64)),
             ];
             if a { bindings.push(("p_a_tscale", ParamVal::Buf(2))); }
@@ -7767,7 +7809,7 @@ mod tests {
                 ("p_a_tscale", ParamVal::Buf(2)),
                 ("p_b_tscale", ParamVal::Buf(3)),
                 ("p_b_col_scales", ParamVal::Buf(4)),
-                ("p_out", ParamVal::Buf(5)),
+                out_bound(&k_sw, 5, 64, 32, 4),
                 ("p_m", ParamVal::U32(64)),
                 ("p_n", ParamVal::U32(64)),
                 ("p_k", ParamVal::U32(64)),
@@ -10843,7 +10885,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k.threads_per_block, 256);
-        assert!(k.ptx_text.contains("st.global.v4.b32"));
+        assert!(
+            k.formal_abi
+                .param_roles
+                .contains(&crate::codegen::abi::FormalParamRole::TmaOutput(0))
+        );
 
         let (m, n, kk) = (128usize, 256usize, 256usize);
         let a: Vec<f32> = (0..m * kk)
@@ -10881,7 +10927,7 @@ mod tests {
                         elem_bytes: 2,
                     },
                 ),
-                ("p_out", ParamVal::Buf(2)),
+                out_bound(&k, 2, m as u32, n as u32, 2),
                 ("p_m", ParamVal::U32(m as u32)),
                 ("p_n", ParamVal::U32(n as u32)),
                 ("p_k", ParamVal::U32(kk as u32)),
@@ -10982,7 +11028,7 @@ mod tests {
                 ),
                 ("p_sfa", ParamVal::Buf(2)),
                 ("p_sfb", ParamVal::Buf(3)),
-                ("p_out", ParamVal::Buf(4)),
+                out_bound(&mx_k, 4, mx_m as u32, mx_n as u32, 4),
                 ("p_m", ParamVal::U32(mx_m as u32)),
                 ("p_n", ParamVal::U32(mx_n as u32)),
                 ("p_k", ParamVal::U32(mx_kk as u32)),
@@ -12923,7 +12969,7 @@ mod tests {
                 ),
                 ("p_sfa", ParamVal::Buf(2)),
                 ("p_sfb", ParamVal::Buf(3)),
-                ("p_out", ParamVal::Buf(4)),
+                out_bound(&bs_gk, 4, bm as u32, (bn / 2) as u32, 4),
                 ("p_m", ParamVal::U32(bm as u32)),
                 ("p_n", ParamVal::U32(bn as u32)),
                 ("p_k", ParamVal::U32(bk as u32)),
@@ -13769,7 +13815,18 @@ mod tests {
             )
             .unwrap();
             let base = lp.stage_stride_bytes * lp.stages + plan::gemm_stage_trailer_bytes(lp.stages);
-            assert_eq!(lp.smem_bytes, base + tm * 32);
+            let (_, _, ep_bytes) = plan::blackwell_epilogue_smem_box(
+                req,
+                lp.exec_family(),
+                lp.tile_m,
+                lp.tile_n,
+                1,
+                lp.splits,
+                b300.max_smem_bytes - base,
+                true,
+            );
+            assert!(ep_bytes >= tm * 64, "expected >=64B/row TMA epilogue box, got {ep_bytes}");
+            assert_eq!(lp.smem_bytes, base + ep_bytes);
             assert_eq!(k_out.smem_bytes, lp.smem_bytes);
             let a_vals: Vec<f32> = (0..(m * k) as usize)
                 .map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.25)
@@ -13807,7 +13864,7 @@ mod tests {
                             elem_bytes: 2,
                         },
                     ),
-                    ("p_out", ParamVal::Buf(2)),
+                    out_bound(&k_out, 2, m, n, 2),
                     ("p_m", ParamVal::U32(m)),
                     ("p_n", ParamVal::U32(n)),
                     ("p_k", ParamVal::U32(k)),
@@ -14190,7 +14247,7 @@ mod tests {
                     ),
                     ("p_sfa", ParamVal::Buf(2)),
                     ("p_sfb", ParamVal::Buf(3)),
-                    ("p_out", ParamVal::Buf(4)),
+                    out_bound(&kern, 4, m as u32, n as u32, 4),
                     ("p_m", ParamVal::U32(m as u32)),
                     ("p_n", ParamVal::U32(n as u32)),
                     ("p_k", ParamVal::U32(k as u32)),

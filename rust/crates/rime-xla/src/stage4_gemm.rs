@@ -2737,8 +2737,10 @@ mod tests {
         );
         assert!(b300_plan.output_aliases.is_empty());
         assert!(b300_res.entry_symbol.starts_with("rime_gemm_bf16_"));
-        assert_eq!(b300_res.tma_descriptors.len(), 2);
-        assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2 && !t.is_result));
+        assert_eq!(b300_res.tma_descriptors.len(), 3);
+        assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2));
+        assert!(!b300_res.tma_descriptors[0].is_result && !b300_res.tma_descriptors[1].is_result);
+        assert!(b300_res.tma_descriptors[2].is_result);
         assert!(b300_res.use_pdl);
         assert!(matches!(b300_res.payload, CompiledKernelPayload::Ptx(_)));
 
@@ -3695,7 +3697,8 @@ mod tests {
             vec![("b_layout".into(), AttrValue::Str("kn".into()))],
             false,
         );
-        assert_eq!(kn_comp.tma_descriptors.len(), 2);
+        assert_eq!(kn_comp.tma_descriptors.len(), 3);
+        assert!(kn_comp.tma_descriptors[2].is_result);
         let dec_kn = Stage4GemmPlan::decode(&kn_plan.backend_config).unwrap();
         assert!(dec_kn.b_kn && dec_kn.req.n == 256 && dec_kn.req.k == 256);
         assert_eq!(dec_kn.encode().unwrap(), kn_plan.backend_config);

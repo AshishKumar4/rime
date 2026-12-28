@@ -30,11 +30,13 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn, finished_splits,
-    gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, blackwell_epilogue_smem_box, copy_bytes,
+    derive_gemm_box_mn, derive_gemm_tma_box_mn, finished_splits, gemm_stage_trailer_bytes,
+    hopper_epilogue_tma_box,
 };
 use crate::codegen::gemm::ring::{
-    Arrival, Fetched, Turns, WsRing, build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
+    Arrival, BlackwellTmaEpilogue, Fetched, Turns, WsRing, blackwell_tcgen05_drain_chunk,
+    build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
@@ -132,6 +134,118 @@ fn hopper_tma_epilogue(
         return None;
     }
     hopper_smem_epilogue(req, plan, exec_family)
+}
+
+/// Shared Blackwell `tcgen05` 2D TMA epilogue geometry for pricing (`cost.rs`) and emission.
+pub(crate) fn blackwell_smem_epilogue(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+) -> Option<BlackwellTmaEpilogue> {
+    blackwell_tma_epilogue_inner(req, GemmEpilogueScales::default(), false, plan, exec_family)
+}
+
+/// Derives Blackwell `tcgen05` double-buffered 2D `TmaStore` / `TmaReduceAdd` epilogue geometry
+/// for dense TMA GEMMs (plain, fused epilogue, SwiGLU/GeGLU, and Split-K F32) whose drain chunk
+/// matches a TMA swizzle box (`32`/`64`/`128` B/row) inside the planned epilogue SMEM slack.
+fn blackwell_tma_epilogue(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    hooks: Hooks<'_>,
+    launch: Launch,
+) -> Option<BlackwellTmaEpilogue> {
+    if launch != Launch::Whole {
+        return None;
+    }
+    blackwell_tma_epilogue_inner(
+        spec.req,
+        spec.epilogue_scales,
+        hooks.epilogue().is_some(),
+        plan,
+        exec_family,
+    )
+}
+
+fn blackwell_tma_epilogue_inner(
+    req: GemmPlanRequest,
+    epilogue_scales: GemmEpilogueScales,
+    has_hook: bool,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+) -> Option<BlackwellTmaEpilogue> {
+    if !super::plan::blackwell_dense_tma_epilogue_allowed(
+        req,
+        exec_family,
+        plan.uses_tma,
+        plan.b_uses_tma,
+        plan.splits,
+    ) {
+        return None;
+    }
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let local_m = plan.tile_m / cta_group;
+    let base_offset = plan
+        .stage_stride_bytes
+        .checked_mul(plan.stages)?
+        .checked_add(gemm_stage_trailer_bytes(plan.stages))?;
+    let slack = plan.smem_bytes.checked_sub(base_offset)?;
+    let (max_row_bytes, _, _) = blackwell_epilogue_smem_box(
+        req,
+        exec_family,
+        plan.tile_m,
+        plan.tile_n,
+        cta_group,
+        plan.splits,
+        slack,
+        true,
+    );
+    if max_row_bytes == 0 {
+        return None;
+    }
+    let out_elem = req.output_dtype.element_bytes();
+    let chunk = blackwell_tcgen05_drain_chunk(req, epilogue_scales, has_hook, plan, cta_group);
+    let atom_bytes = chunk.checked_mul(out_elem)?;
+    if !matches!(atom_bytes, 32 | 64 | 128) || atom_bytes > max_row_bytes {
+        return None;
+    }
+    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+    if (out_n as u64) * (out_elem as u64) < (atom_bytes as u64) {
+        return None;
+    }
+    let seg_n = if req.epilogue.is_gated_packed() { (plan.tile_n / cta_group) / 2 } else { plan.tile_n };
+    let sub_bytes = local_m.checked_mul(atom_bytes)?;
+    if sub_bytes > slack {
+        return None;
+    }
+    let bufs = if seg_n > chunk && sub_bytes.checked_mul(2).is_some_and(|two| two <= slack) {
+        2u32
+    } else {
+        1u32
+    };
+    let tma_dtype = match req.output_dtype {
+        GemmOutputDType::F32 => TmaDataType::Float32,
+        GemmOutputDType::Bf16 => TmaDataType::BFloat16,
+        GemmOutputDType::F16 => TmaDataType::Float16,
+        GemmOutputDType::F8E4M3 => TmaDataType::Uint8,
+        GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => return None,
+    };
+    let swizzle = match atom_bytes {
+        128 => SwizzleMode::B128,
+        64 => SwizzleMode::B64,
+        32 => SwizzleMode::B32,
+        _ => return None,
+    };
+    Some(BlackwellTmaEpilogue {
+        box_rows: local_m,
+        atom_bytes,
+        cols: chunk,
+        bufs,
+        sub_bytes,
+        base_offset,
+        swizzle,
+        tma_dtype,
+    })
 }
 
 /// Emits a 128-thread warpgroup-local barrier (`bar.sync 2, 128` for consumer WG 0, `bar.sync 3, 128` for WG 1).
@@ -771,7 +885,11 @@ fn build_stage4_gemm_abi_and_params(
         (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
     };
     let tma_ep = hopper_tma_epilogue(req, plan, exec_family, launch);
-    let tma_out_align = tma_ep.map(|_| {
+    let bw_tma_ep = blackwell_tma_epilogue(spec, plan, exec_family, hooks, launch);
+    let out_tma = tma_ep
+        .map(|ep| (64u32, ep.cols, ep.tma_dtype, ep.swizzle))
+        .or_else(|| bw_tma_ep.map(|ep| (ep.box_rows, ep.cols, ep.tma_dtype, ep.swizzle)));
+    let tma_out_align = out_tma.map(|_| {
         let halved_b = if req.epilogue.is_gated_packed() && !parted { 2u32 } else { 1u32 };
         (16 / req.output_dtype.element_bytes()) * halved_b
     });
@@ -985,12 +1103,12 @@ fn build_stage4_gemm_abi_and_params(
         params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::Scratch(0));
         scratch_specs.push(sums());
-    } else if let Some(ep) = tma_ep {
+    } else if let Some((box_rows, cols, tma_dtype, swizzle)) = out_tma {
         let out_param_idx = params.len() as u8;
         params.push(PtxParam { name: "tmap_out".into(), kind: PtxParamKind::TensorMap });
         param_roles.push(FormalParamRole::TmaOutput(0));
         tma_expectations.push(
-            derive_expected_tma_spec_with_dtype(out_param_idx, 2, 64, ep.cols, ep.tma_dtype, ep.swizzle)
+            derive_expected_tma_spec_with_dtype(out_param_idx, 2, box_rows, cols, tma_dtype, swizzle)
                 .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
         ret_specs.push(FormalBufferSpec {
@@ -1175,7 +1293,14 @@ fn build_stage4_blackwell_tcgen05(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     let dense_split_k = uses_dense_split_k(spec.req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, false, kernel_name, params, hooks)
+    let bw_tma_ep = if params.iter().any(|p| p.name == "tmap_out") {
+        blackwell_tma_epilogue(spec, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem, hooks, Launch::Whole)
+    } else {
+        None
+    };
+    build_ws_tcgen05_dense_kernel(
+        spec, plan, b_kn_swz, dense_split_k, false, bw_tma_ep, kernel_name, params, hooks,
+    )
 }
 
 /// Hopper (`sm_90a`) warp-specialized register split `(prod_dec, cons_inc)` for GEMM/GMM/TGMM:
@@ -3558,7 +3683,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
     };
     match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => build_ws_tcgen05_dense_kernel(
-            stage4, launch_plan, None, false, true, spec.symbol.clone(), params, Hooks::default(),
+            stage4, launch_plan, None, false, true, None, spec.symbol.clone(), params, Hooks::default(),
         ),
         NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
             stage4, launch_plan, None, true, spec.symbol.clone(), params, Hooks::default(),

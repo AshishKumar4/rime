@@ -26,7 +26,8 @@ use rime_cute::{
 
 use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
-    emit_epilogue_store_f32, emit_gmm_unrouted_tail_fill, emit_load_epilogue_scales,
+    emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
+    emit_load_epilogue_scales,
 };
 use crate::codegen::gemm::gemv::emit_ue8m0_byte_to_f32;
 use crate::codegen::gemm::grouped::{
@@ -35,8 +36,8 @@ use crate::codegen::gemm::grouped::{
 };
 use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
 use crate::codegen::gemm::plan::{
-    GemmGatherMode, GemmLaunchPlan, GemmScaleMode, WEIGHT_ONLY_TMEM_TURNS,
-    weight_only_tcgen05_stage_layout, weight_only_tcgen05_trailer_layout,
+    GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmScaleMode,
+    WEIGHT_ONLY_TMEM_TURNS, weight_only_tcgen05_stage_layout, weight_only_tcgen05_trailer_layout,
 };
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
@@ -1015,22 +1016,23 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("shl.b32 %r_tmp, %r_warp, 21;".into());
     body.push("add.u32 %r_tmem_cur, %r_tmem_cur, %r_tmp;".into());
 
-    // Stream `tile_m` FP32 accumulators from TMEM in 16-column chunks into `ep_smem[m, n]`
-    // (0 bank conflicts) so live accumulator regs stay capped at 16 regardless of `tile_m`.
+    // Stream `tile_m` FP32 accumulators from TMEM in 32-col chunks (16-col when `tile_m == 16`)
+    // into `ep_smem[m, n]` (0 bank conflicts), halving TMEM loads/waits for `tile_m ∈ {32,64,128}`.
+    let tmem_chunk: u32 = if tile_m >= 32 { 32 } else { 16 };
     body.push("shl.b32 %r_tmp, %r_lrow, 2;".into());
     body.push("add.u32 %r_dst, %r_ep_base, %r_tmp;".into());
-    for chunk in 0..(tile_m / 16) {
-        let base = chunk * 16;
-        let regs: String = (0..16u32).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
+    for chunk in 0..(tile_m / tmem_chunk) {
+        let base = chunk * tmem_chunk;
+        let regs: String = (0..tmem_chunk).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
         if base == 0 {
             body.push("mov.u32 %r_tcol, %r_tmem_cur;".into());
         } else {
             body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {base};"));
         }
-        body.push(format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{regs}}}, [%r_tcol];"));
+        body.push(format!("tcgen05.ld.sync.aligned.32x32b.x{tmem_chunk}.b32 {{{regs}}}, [%r_tcol];"));
         body.push("tcgen05.wait::ld.sync.aligned;".into());
         body.push(format!("@!%p_row_base bra L_EP_WR_SKIP_{chunk};"));
-        for m in 0..16u32 {
+        for m in 0..tmem_chunk {
             let off = (base + m) * tile_n * 4;
             if off == 0 {
                 body.push("st.shared.f32 [%r_dst], %f0;".into());
@@ -1093,6 +1095,107 @@ pub(crate) fn build_tcgen05_weight_only(
         });
         body.push("L_EP_SUM_DONE:".into());
     } else {
+        let can_vec16 = hooked.is_none()
+            && !spec.epilogue_scales.has_b_column_scales
+            && !req.accumulate
+            && (matches!(req.epilogue, GemmEpilogue::Plain) || is_gated)
+            && matches!(
+                req.output_dtype,
+                GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+            );
+        if can_vec16 {
+            let out_eb = req.output_dtype.element_bytes();
+            let v_elems = 16 / out_eb; // 8 for BF16/F16, 4 for F32
+            let vecs_per_row = out_tile_n / v_elems; // 4/8/16 or 8/16/32
+            let vec_mask = vecs_per_row - 1;
+            let vec_shift = vecs_per_row.trailing_zeros();
+            let m_vstride = 128 / vecs_per_row;
+            // CTA-uniform alignment & full-tile column check; falls back cleanly to scalar `L_EPS_SCALAR`.
+            body.push("cvt.u32.u64 %r_tmp, %rd_out;".into());
+            body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+            body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+            body.push("@!%p_v bra L_EPS_SCALAR;".into());
+            body.push(format!("mul.lo.u32 %r_tmp, %r_ldo, {out_eb};"));
+            body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+            body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+            body.push("@!%p_v bra L_EPS_SCALAR;".into());
+            body.push(format!("add.u32 %r_tmp, %r_bcol, {out_tile_n};"));
+            body.push("setp.le.u32 %p_v, %r_tmp, %r_ldo;".into());
+            body.push("@!%p_v bra L_EPS_SCALAR;".into());
+
+            body.push(format!("and.b32 %r_ep_c, %r_tid, {vec_mask};"));
+            body.push(format!("shl.b32 %r_ep_c, %r_ep_c, {};", v_elems.trailing_zeros()));
+            body.push(format!("shr.u32 %r_ep_m0, %r_tid, {vec_shift};"));
+            body.push("add.u32 %r_gcol, %r_bcol, %r_ep_c;".into());
+            body.push("mov.u32 %r_lr, %r_ep_m0;".into());
+            body.push("L_EPV_M:".into());
+            body.push(format!("setp.ge.u32 %p_v, %r_lr, {tile_m};"));
+            body.push("@%p_v bra L_EPS_M_DONE;".into());
+            body.push("add.u32 %r_grow, %r_arow, %r_lr;".into());
+            body.push("setp.lt.u32 %p_r_in, %r_grow, %r_gend;".into());
+            let srow = emit_scattered_row(&mut body, call.scatter, "%r_grow", Some("%p_r_in"), "%r_srow");
+            body.push("@!%p_r_in bra L_EPV_NEXT;".into());
+            body.push(format!("mad.lo.u32 %r_tmp, %r_lr, {tile_n}, %r_ep_c;"));
+            body.push("shl.b32 %r_tmp, %r_tmp, 2;".into());
+            body.push("add.u32 %r_dst, %r_ep_base, %r_tmp;".into());
+            body.push("ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [%r_dst];".into());
+            if v_elems == 8 {
+                body.push("ld.shared.v4.f32 {%f4, %f5, %f6, %f7}, [%r_dst + 16];".into());
+            }
+            if is_gated {
+                let u_off = out_tile_n * 4;
+                body.push(format!("ld.shared.v4.f32 {{%f8, %f9, %f10, %f11}}, [%r_dst + {u_off}];"));
+                if v_elems == 8 {
+                    body.push(format!(
+                        "ld.shared.v4.f32 {{%f12, %f13, %f14, %f15}}, [%r_dst + {}];",
+                        u_off + 16
+                    ));
+                }
+            }
+            for e in 0..v_elems {
+                let g_reg = format!("%f{e}");
+                if is_gated {
+                    let u_reg = format!("%f{}", 8 + e);
+                    if spec.epilogue_scales.has_tensor_scale() {
+                        emit_apply_gated_input_scales_f32(
+                            &mut body, &g_reg, &u_reg, "%r_gcol", "%r_ldo", spec.epilogue_scales, None,
+                        );
+                    }
+                    emit_gated_pair_f32(
+                        &mut body, req.epilogue, req.output_dtype, &g_reg, &u_reg, &g_reg,
+                        spec.round_pre_act, req.accurate,
+                    );
+                } else if spec.epilogue_scales.has_tensor_scale() {
+                    emit_apply_epilogue_input_scales_f32(
+                        &mut body, &g_reg, "%r_gcol", spec.epilogue_scales, None,
+                    );
+                }
+            }
+            body.push(format!("mul.wide.u32 %rd_ep_off, {srow}, %r_ldo;"));
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            if out_eb == 4 {
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+                body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
+                body.push("st.global.v4.f32 [%rd_ep_ptr], {%f0, %f1, %f2, %f3};".into());
+            } else {
+                let cvt = if matches!(req.output_dtype, GemmOutputDType::Bf16) {
+                    "cvt.rn.bf16x2.f32"
+                } else {
+                    "cvt.rn.f16x2.f32"
+                };
+                for p in 0..4u32 {
+                    body.push(format!("{cvt} %b_out{p}, %f{}, %f{};", 2 * p + 1, 2 * p));
+                }
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
+                body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
+                body.push("st.global.v4.b32 [%rd_ep_ptr], {%b_out0, %b_out1, %b_out2, %b_out3};".into());
+            }
+            body.push("L_EPV_NEXT:".into());
+            body.push(format!("add.u32 %r_lr, %r_lr, {m_vstride};"));
+            body.push("bra L_EPV_M;".into());
+            body.push("L_EPS_SCALAR:".into());
+        }
         let col_mask = out_tile_n - 1;
         let col_shift = out_tile_n.trailing_zeros();
         let m_stride = 128 / out_tile_n; // 4 for 32, 2 for 64, 1 for 128
@@ -1225,7 +1328,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
-        PtxRegDecl::bank(PtxType::F32, "%f", 16),
+        PtxRegDecl::bank(PtxType::F32, "%f", tmem_chunk),
         PtxRegDecl::named(
             PtxType::F32,
             &[

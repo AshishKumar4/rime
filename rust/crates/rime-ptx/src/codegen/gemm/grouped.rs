@@ -451,10 +451,11 @@ fn build_gmm_abi_and_params(
     // A bank's matrices from `first` on hold the call's groups' (`GroupedCall::first`): its offsets are the
     // call's `req.groups + 1`, its matrices at least the groups, so the bank's room past them is never negative.
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
+    let fixed_groups = is_tcgen05_wo || super::plan::blackwell_gmm_uses_prefix(req, plan);
     let (bank, offsets_len) = if first {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
         (DimConstraint::AtLeast(req.groups), DimConstraint::Fixed(offsets_len.into()))
-    } else if is_tcgen05_wo {
+    } else if fixed_groups {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
         (DimConstraint::Fixed(req.groups.into()), DimConstraint::Fixed(offsets_len.into()))
     } else {
@@ -732,7 +733,7 @@ fn build_gmm_abi_and_params(
     };
     scalar_rules.extend([
         ScalarParamRule::Any,
-        if is_tcgen05_wo {
+        if fixed_groups {
             ScalarParamRule::Fixed(req.groups)
         } else if first {
             ScalarParamRule::SubArgDim { arg: offsets_arg, dim: 0, sub: 1 }
@@ -4066,8 +4067,46 @@ pub fn plan_grouped_gmm_called(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
     let req = spec.req;
+    let admit_gmm = |plan: &GemmLaunchPlan, b_kn_swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+        let ef = if is_weight_only && plan.tmem_columns == 0 {
+            NvidiaIsaFamily::AmpereAdaMmaSync
+        } else {
+            plan.exec_family()
+        };
+        hooks.sums_on(ef, plan.tile_n, req)?;
+        hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
+        // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
+        // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
+        // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
+        let own_ring = matches!(ef, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+            && !plan.b_uses_tma
+            && plan.threads_per_block < 256;
+        if own_ring && hooks.packed_depth(req).is_some() {
+            return Err(GemmPlanError::ProgramUnfit);
+        }
+        if own_ring && matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
+        Ok(())
+    };
+    let (plan, b_kn_swz) = if is_weight_only {
+        let (plan, b_kn_swz) =
+            derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
+        admit_gmm(&plan, b_kn_swz)?;
+        (plan, b_kn_swz)
+    } else {
+        let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
+            req,
+            &facts,
+            (spec.b_kn, spec.b_parts),
+            hooks.reads(),
+            crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+            admit_gmm,
+        )?;
+        (plan, b_kn_swz)
+    };
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
@@ -4075,20 +4114,6 @@ pub fn plan_grouped_gmm_called(
     } else {
         plan.exec_family()
     };
-    hooks.sums_on(exec_family, plan.tile_n, req)?;
-    hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-    // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
-    // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
-    // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
-    let own_ring = matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
-        && !plan.b_uses_tma
-        && plan.threads_per_block < 256;
-    if own_ring && hooks.packed_depth(req).is_some() {
-        return Err(GemmPlanError::ProgramUnfit.into());
-    }
-    if own_ring && matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let bs_tag = if is_block_scaled_in || is_weight_only {
@@ -4108,7 +4133,8 @@ pub fn plan_grouped_gmm_called(
         if call.scatter { "_sct" } else { "" }
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
-    let grp_tag = if is_tcgen05_wo { format!("_g{}", req.groups) } else { String::new() };
+    let fixed_groups = is_tcgen05_wo || super::plan::blackwell_gmm_uses_prefix(req, plan);
+    let grp_tag = if fixed_groups { format!("_g{}", req.groups) } else { String::new() };
     let spec_key = format!(
         "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),

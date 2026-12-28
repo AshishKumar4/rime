@@ -172,6 +172,25 @@ fn blackwell_tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: G
     a.tma || b.tma || reads.a.is_some() || reads.b.is_some() || !asynchronous(req.n) || !asynchronous(req.k)
 }
 
+/// Expected M-row tile count across `req.groups` ragged expert groups (shared by `gemm_tiles`
+/// and `gemm_work`). Each active group adds on average `(tile_m - 1) / 2` partial-tile rounding rows.
+fn grouped_m_tiles(req: &GemmPlanRequest, tile_m: u32) -> u64 {
+    let groups = product_groups(req);
+    if groups <= 1 {
+        return u64::from(req.m.div_ceil(tile_m));
+    }
+    let active_g = req.m.min(groups);
+    if active_g == 0 {
+        return 0;
+    }
+    u64::from(
+        req.m
+            .saturating_add(active_g.saturating_mul(tile_m.saturating_sub(1)) / 2)
+            .div_ceil(tile_m)
+            .max(active_g),
+    )
+}
+
 /// Total logical output tiles (including split-K partitions, excluding cluster replicas).
 fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
     Some(match req.kind {
@@ -179,10 +198,7 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
             * u64::from(req.n.div_ceil(plan.tile_n))
             * u64::from(plan.splits.max(1)),
         GemmKernelKind::GroupedGmm => {
-            let groups = product_groups(req);
-            u64::from(groups)
-                * u64::from(req.m.div_ceil(groups).div_ceil(plan.tile_m))
-                * u64::from(req.n.div_ceil(plan.tile_n))
+            grouped_m_tiles(req, plan.tile_m) * u64::from(req.n.div_ceil(plan.tile_n))
         }
         GemmKernelKind::GroupedTgmm => u64::from(req.groups.max(1))
             * u64::from(req.n.div_ceil(plan.tile_m))
@@ -251,6 +267,17 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
                 let drain = if plan.pingpong { 1.0 / tiles_per_cta } else { 1.0 };
                 (0.0, 0.0, drain, out_bytes * drain, drain)
             }
+        } else if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && crate::codegen::gemm::persistent::blackwell_smem_epilogue(*req, *plan, family).is_some()
+        {
+            let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+            let local_m = plan.tile_m / cta_div;
+            let out_bytes =
+                f64::from(local_m) * f64::from(out_tile_n) * f64::from(req.output_dtype.element_bytes());
+            let total_tiles = gemm_tiles(req, plan)?;
+            let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
+            let drain = 1.0 / tiles_per_cta;
+            (0.0, 0.0, drain, out_bytes * drain, drain)
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0)
         };
@@ -298,9 +325,18 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
                     ..Chain::default()
                 });
             }
+            let barriers = if plan.uses_cta_group_2 && matches!(req.kind, GemmKernelKind::GroupedGmm) {
+                // 2-CTA GroupedGmm peer relays each K-step via cluster `pfull_bars`.
+                steps
+            } else {
+                0.0
+            };
             Chain {
                 products: steps,
                 columns,
+                fences: ep_tma_fences,
+                fence_bytes: ep_tma_fence_bytes,
+                barriers: barriers + ep_tma_barriers,
                 stores: ep_stores,
                 store_bytes: ep_store_bytes,
                 ..Chain::default()
@@ -867,9 +903,7 @@ fn gemm_work(
     let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
             let groups = product_groups(req);
-            let g = i64::from(groups);
-            let m_per_g = req.m.div_ceil(groups);
-            let tm = g.checked_mul(tiles(m_per_g, plan.tile_m))?;
+            let tm = i64::try_from(grouped_m_tiles(req, plan.tile_m)).ok()?;
             let tn = tiles(req.n, plan.tile_n);
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
             let ops = f64::from(req.m) * row(reads.a, req.k)?
@@ -1360,6 +1394,7 @@ fn product_price<E>(
         let updates = scratch * f64::from(plan.splits);
         let family = plan.exec_family();
         let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
+        let blackwell = crate::codegen::gemm::persistent::blackwell_smem_epilogue(product, *plan, family);
         let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
             plan.cluster_ctas
         } else if plan.uses_cta_group_2 {
@@ -1371,6 +1406,12 @@ fn product_price<E>(
         let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
         let (reduced_stores, extra_barriers) = if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
             let subtiles = f64::from(ep.subtiles * consumers);
+            work.bulk_reductions += updates;
+            work.shared_bytes += 2.0 * updates;
+            work.l2_bytes += 2.0 * updates - scratch;
+            (subtiles, 2.0 * subtiles)
+        } else if let Some(ep) = blackwell.filter(|_| !pair && req.kind.is_dense()) {
+            let subtiles = f64::from((plan.tile_n / ep.cols.max(1)).max(1));
             work.bulk_reductions += updates;
             work.shared_bytes += 2.0 * updates;
             work.l2_bytes += 2.0 * updates - scratch;
