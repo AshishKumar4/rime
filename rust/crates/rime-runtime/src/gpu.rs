@@ -14,7 +14,8 @@ use crate::error::INVALID_CONTEXT;
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::tensor::contract;
-use crate::workspace::Workspace;
+pub use crate::workspace::WorkspaceMemory;
+use crate::workspace::{MemoryTracker, Workspace};
 use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
 
 /// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
@@ -32,6 +33,7 @@ pub struct Gpu {
     /// The workspace its graphs share, where whoever runs them runs them one at a time: see
     /// [`share_workspace`](Self::share_workspace).
     workspace: Arc<Mutex<Option<Arc<Workspace>>>>,
+    tracker: Arc<MemoryTracker>,
     transfers: Arc<Transfers>,
 }
 
@@ -78,6 +80,7 @@ impl Gpu {
             retirement,
             network,
             workspace: Arc::default(),
+            tracker: Arc::default(),
             transfers: Arc::default(),
         })
     }
@@ -89,7 +92,7 @@ impl Gpu {
     pub fn share_workspace(&self) -> Result<(), RuntimeError> {
         let mut shared = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_none() {
-            let pool = (Arc::clone(&self.pool.raw), Arc::clone(&self.kept));
+            let pool = (Arc::clone(&self.pool.raw), Arc::clone(&self.kept), Arc::clone(&self.tracker));
             *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?, pool)?));
         }
         Ok(())
@@ -100,9 +103,23 @@ impl Gpu {
         self.workspace.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    pub(crate) fn tracker(&self) -> &Arc<MemoryTracker> {
+        &self.tracker
+    }
+
     /// Physical workspace outside the pool, counting every live collective allocation once.
     pub fn workspace_bytes(&self) -> Option<u64> {
-        self.shared_workspace().map(|workspace| workspace.mapped() as u64)
+        self.shared_workspace().map(|_| self.tracker.snapshot().mapped)
+    }
+
+    /// Live and high-water byte snapshot across pool tensors and physical workspaces.
+    pub fn workspace_memory(&self) -> WorkspaceMemory {
+        self.tracker.snapshot()
+    }
+
+    /// Whether this device uses a shared VMM workspace outside `cuMemPool`.
+    pub fn has_shared_workspace(&self) -> bool {
+        self.shared_workspace().is_some()
     }
 
     /// Releases idle physical workspace pages not held by any in-flight execution back to the driver.
@@ -309,10 +326,10 @@ impl Gpu {
             unsafe { sys::cuMemPoolGetAttribute(self.pool().cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
             Ok(value)
         };
-        let used = attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
+        let tracked = self.tracker.snapshot();
         Ok(PoolHeld {
-            used: used.saturating_sub(self.kept.bytes() as u64),
-            used_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_HIGH)?,
+            used: tracked.pool_live,
+            used_most: tracked.peak_pool,
             reserved: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
             reserved_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH)?,
         })
@@ -510,11 +527,13 @@ impl Gpu {
                 }?
             }
         };
+        self.tracker.add_pool(bytes as u64);
         let memory = Arc::new(PoolMemory {
             address,
             bytes,
             context: self.context.clone(),
             kept: Arc::clone(&self.kept),
+            tracker: Arc::clone(&self.tracker),
         });
         let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
         tensor.pool = Some(self.pool.clone());
@@ -529,6 +548,7 @@ struct PoolMemory {
     bytes: usize,
     context: Arc<Context>,
     kept: Arc<Kept>,
+    tracker: Arc<MemoryTracker>,
 }
 
 /// The pool's memory that tensors let go of, by its size, for others to have. A tensor lets go of its memory once all
@@ -789,6 +809,7 @@ impl Drop for PinnedMemory {
 
 impl Drop for PoolMemory {
     fn drop(&mut self) {
+        self.tracker.sub_pool(self.bytes as u64);
         self.kept.put(self.bytes, self.address);
     }
 }

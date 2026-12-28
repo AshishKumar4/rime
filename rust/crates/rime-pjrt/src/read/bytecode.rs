@@ -4,7 +4,7 @@
 
 use super::cursor::Cursor;
 use super::text::Parser;
-use super::{Attr, Block, BlockId, Malformed, Module, Op, Type, TypeId, ValueId, element_bits, vhlo};
+use super::{Attr, Block, BlockId, Malformed, Module, Op, Type, TypeId, ValueId, element_bits, scalar_integer, vhlo};
 
 /// The floats of fewer bits than 16 that MLIR's builtin dialect writes as its types 21 to 32, in order
 /// (`BuiltinDialectTypes` in its `BuiltinDialectBytecode.td`), as Shardy's operations have them where VHLO's have its own.
@@ -438,7 +438,8 @@ impl<'a> Reader<'a> {
             7 => Attr::Unit,
             8 => {
                 let ty = self.type_id(data)?;
-                Attr::Integer { ty, value: self.number(ty, data)? }
+                let value = self.number(ty, data)?;
+                scalar_integer(self.element(ty)?, ty, value)?
             }
             9 => {
                 let ty = self.type_id(data)?;
@@ -789,4 +790,41 @@ fn use_lists(input: &mut Cursor<'_>, values: usize) -> Result<(), Malformed> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MLIR `builtin` dialect bytecode encodes `BoolAttr` as `IntegerAttr` (code 8) of type `i1`.
+    /// Decoding `i1` integers as `Attr::Bool` ensures `jax.buffer_donor` and composite boolean
+    /// attributes match text parsing instead of arriving as `Attr::Integer`.
+    #[test]
+    fn builtin_i1_integer_attr_decodes_as_bool() {
+        let mut reader = Reader {
+            version: version::NEWEST,
+            strings: Vec::new(),
+            dialects: Vec::new(),
+            op_names: Vec::new(),
+            properties: Vec::new(),
+            named: Vec::new(),
+            module: Module {
+                types: vec![Type::Element("i1".into()), Type::Element("i32".into())],
+                ..Module::default()
+            },
+        };
+        // MLIR prefix-varint encodes `n` as `(n << 1) | 1` for 1-byte values:
+        // type_id 0 (`i1`) -> 0x01, type_id 1 (`i32`) -> 0x03, signed 7 (zigzag 14) -> 0x1d.
+        let mut data_true = Cursor::new(&[0x01u8, 1u8]);
+        assert_eq!(reader.builtin_attr(0, 8, &mut data_true).unwrap(), Some(Attr::Bool(true)));
+        let mut data_false = Cursor::new(&[0x01u8, 0u8]);
+        assert_eq!(reader.builtin_attr(1, 8, &mut data_false).unwrap(), Some(Attr::Bool(false)));
+        let mut data_invalid_i1 = Cursor::new(&[0x01u8, 2u8]);
+        assert!(reader.builtin_attr(2, 8, &mut data_invalid_i1).is_err());
+        let mut data_i32 = Cursor::new(&[0x03u8, 0x1du8]);
+        assert_eq!(
+            reader.builtin_attr(3, 8, &mut data_i32).unwrap(),
+            Some(Attr::Integer { ty: 1, value: 7 })
+        );
+    }
 }

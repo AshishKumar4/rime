@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::{Attr, AttrId, Block, BlockId, Dense, Malformed, Module, Op, OpId, Type, TypeId, ValueId, element_bits};
+use super::{Attr, AttrId, Block, BlockId, Dense, Malformed, Module, Op, OpId, Type, TypeId, ValueId, element_bits, scalar_integer};
 
 pub(super) fn read(text: &str) -> Result<Module, Malformed> {
     let mut module = Module::default();
@@ -568,7 +568,11 @@ impl<'t, 'm> Parser<'t, 'm> {
         };
         let bits = bits_of(number, name);
         let bits = bits.ok_or_else(|| Malformed::new(format!("{number} is no {name}")))?;
-        Ok(if name.contains('f') { Attr::Float { ty, bits } } else { Attr::Integer { ty, value: bits as i64 } })
+        if name.contains('f') {
+            Ok(Attr::Float { ty, bits })
+        } else {
+            scalar_integer(name, ty, bits as i64)
+        }
     }
 
     /// `array<i64: 1, 2>`.

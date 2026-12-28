@@ -937,7 +937,7 @@ impl Graph {
             let bytes = size(&plan.collective_plan)?;
             let piece = match &shared {
                 Some(shared) => shared.collective(bytes, private)?,
-                None => Arc::new(OnePiece::new(context, bytes)?),
+                None => Arc::new(OnePiece::new(context, bytes, gpu.tracker())?),
             };
             registered = Some(Arc::clone(&piece));
             let piece = RawDeviceBuffer::foreign(piece, bytes);

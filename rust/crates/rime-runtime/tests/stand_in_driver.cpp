@@ -86,10 +86,15 @@ struct Graph {
     std::vector<Comm*> comms;  // One for each of its collectives.
     bool moved = false;        // Whether it is part of another.
 };
+struct Pool {
+    uint64_t used = 0;
+    uint64_t used_high = 0;
+};
 struct Block {
     size_t bytes;
     bool live;
     CUcontext context;
+    Pool* pool = nullptr;
 };
 struct Descriptor {
     uint64_t address;
@@ -217,6 +222,10 @@ void release(CUdeviceptr address) {
     Block& block = memory.at(address);
     if (!block.live) note("double-free ", address);
     block.live = false;
+    if (block.pool) {
+        block.pool->used -= block.bytes;
+        block.pool = nullptr;
+    }
     std::memset(reinterpret_cast<void*>(address), 0xDD, block.bytes);
 }
 
@@ -656,21 +665,52 @@ CUresult CUDAAPI cuEventDestroy(CUevent event) {
 
 CUresult CUDAAPI cuMemPoolCreate(CUmemoryPool* pool, const CUmemPoolProps*) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
-    *pool = reinterpret_cast<CUmemoryPool>(new int);
+    *pool = reinterpret_cast<CUmemoryPool>(new Pool{});
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemPoolDestroy(CUmemoryPool pool) {
-    delete reinterpret_cast<int*>(pool);
+    Guard guard(lock);
+    Pool* doomed = reinterpret_cast<Pool*>(pool);
+    for (auto& [_, block] : memory) {
+        if (block.pool == doomed) block.pool = nullptr;
+    }
+    delete doomed;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemPoolGetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, void* value) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    Guard guard(lock);
+    Pool* pool = reinterpret_cast<Pool*>(handle);
+    uint64_t out = 0;
+    switch (attr) {
+        case CU_MEMPOOL_ATTR_USED_MEM_CURRENT:
+        case CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT:
+            out = pool->used;
+            break;
+        case CU_MEMPOOL_ATTR_USED_MEM_HIGH:
+        case CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH:
+            out = pool->used_high;
+            break;
+        default:
+            out = 0;
+            break;
+    }
+    *reinterpret_cast<uint64_t*>(value) = out;
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool, CUmemPool_attribute, void*) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemPoolSetAccess(CUmemoryPool, const CUmemAccessDesc*, size_t) { return CUDA_SUCCESS; }
 // What a pool keeps of what was let go of goes back to the host's allocator at once here.
 CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool, size_t) { return CUDA_SUCCESS; }
-CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool, CUstream stream) {
+CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool handle, CUstream stream) {
     Guard guard(lock);
     CUresult allocated = allocate(out, bytes);
-    return allocated == CUDA_SUCCESS ? submit(stream, [] {}) : allocated;
+    if (allocated != CUDA_SUCCESS) return allocated;
+    Pool* pool = reinterpret_cast<Pool*>(handle);
+    memory[*out].pool = pool;
+    pool->used += bytes;
+    if (pool->used > pool->used_high) pool->used_high = pool->used;
+    return submit(stream, [] {});
 }
 CUresult CUDAAPI cuMemFreeAsync(CUdeviceptr address, CUstream stream) {
     Guard guard(lock);

@@ -17,6 +17,69 @@ use crate::RuntimeError;
 use crate::gpu::Kept;
 use crate::owned::Owned;
 
+/// Shared live and high-water byte counters across pool tensors and physical VMM/collective
+/// workspaces, updated in O(1) on every allocation/release transition with zero CUDA driver calls.
+#[derive(Debug, Default)]
+pub(crate) struct MemoryTracker {
+    state: Mutex<MemoryState>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryState {
+    pool_live: u64,
+    pool_peak: u64,
+    workspace_live: u64,
+    workspace_peak: u64,
+    total_peak: u64,
+}
+
+/// Snapshot of live and peak device bytes across pool tensors and physical workspaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceMemory {
+    pub pool_live: u64,
+    pub mapped: u64,
+    pub peak_mapped: u64,
+    pub peak_pool: u64,
+    pub peak_total: u64,
+}
+
+impl MemoryTracker {
+    pub(crate) fn add_pool(&self, bytes: u64) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.pool_live = s.pool_live.saturating_add(bytes);
+        s.pool_peak = s.pool_peak.max(s.pool_live);
+        s.total_peak = s.total_peak.max(s.pool_live.saturating_add(s.workspace_live));
+    }
+
+    pub(crate) fn sub_pool(&self, bytes: u64) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.pool_live = s.pool_live.saturating_sub(bytes);
+    }
+
+    pub(crate) fn add_workspace(&self, bytes: u64) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.workspace_live = s.workspace_live.saturating_add(bytes);
+        s.workspace_peak = s.workspace_peak.max(s.workspace_live);
+        s.total_peak = s.total_peak.max(s.pool_live.saturating_add(s.workspace_live));
+    }
+
+    pub(crate) fn sub_workspace(&self, bytes: u64) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.workspace_live = s.workspace_live.saturating_sub(bytes);
+    }
+
+    pub(crate) fn snapshot(&self) -> WorkspaceMemory {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        WorkspaceMemory {
+            pool_live: s.pool_live,
+            mapped: s.workspace_live,
+            peak_mapped: s.workspace_peak,
+            peak_pool: s.pool_peak,
+            peak_total: s.total_peak,
+        }
+    }
+}
+
 /// See the module. A graph's lease of it is the memory of its workspace ([`Gpu::share_workspace`](crate::Gpu)).
 #[derive(Debug)]
 pub(crate) struct Workspace {
@@ -25,6 +88,7 @@ pub(crate) struct Workspace {
     /// let go of is kept for others.
     pool: Arc<Owned<Arc<MemPool>>>,
     kept: Arc<Kept>,
+    tracker: Arc<MemoryTracker>,
     base: sys::CUdeviceptr,
     /// The addresses from `base` on that are its, as many as the device has bytes.
     reserved: usize,
@@ -98,14 +162,14 @@ impl Workspace {
     pub(crate) fn new(
         context: &Arc<Context>,
         device_bytes: u64,
-        (pool, kept): (Arc<Owned<Arc<MemPool>>>, Arc<Kept>),
+        (pool, kept, tracker): (Arc<Owned<Arc<MemPool>>>, Arc<Kept>, Arc<MemoryTracker>),
     ) -> Result<Self, RuntimeError> {
         let granularity = granularity(context)?;
         let reserved = usize::try_from(device_bytes).unwrap_or(usize::MAX).next_multiple_of(granularity);
         let mut base = 0;
         // SAFETY: as above; the driver writes one address.
         unsafe { sys::cuMemAddressReserve(&mut base, reserved, 0, 0, 0) }.result()?;
-        Ok(Self { context: context.clone(), pool, kept, base, reserved, granularity, held: Mutex::default() })
+        Ok(Self { context: context.clone(), pool, kept, tracker, base, reserved, granularity, held: Mutex::default() })
     }
 
     pub(crate) fn base(&self) -> sys::CUdeviceptr {
@@ -145,7 +209,7 @@ impl Workspace {
             None => {
                 self.shrink(&mut held);
                 self.room()?;
-                let backing = Backing::allocate(&self.context, bytes)?;
+                let backing = Backing::allocate(&self.context, bytes, &self.tracker)?;
                 held.collective.push((Arc::downgrade(&backing), private));
                 backing
             }
@@ -180,6 +244,7 @@ impl Workspace {
             return Err(why.into());
         }
         held.pieces.push((handle, bytes));
+        self.tracker.add_workspace(bytes as u64);
         let devices: Vec<sys::CUdevice> = [self.context.cu_device()].into_iter().chain(held.peers.iter().copied()).collect();
         grant(self.base + at as u64, bytes, &devices)?;
         Ok(())
@@ -216,20 +281,13 @@ impl Workspace {
             // SAFETY: nothing maps it now.
             self.context.record_err(unsafe { sys::cuMemRelease(handle) }.result());
             held.pieces.pop();
+            self.tracker.sub_workspace(bytes as u64);
         }
     }
 }
 
 fn mapped(held: &Held) -> usize {
     held.pieces.iter().map(|(_, bytes)| bytes).sum()
-}
-
-impl Workspace {
-    /// The bytes it has mapped now, counting each live backing exactly once.
-    pub(crate) fn mapped(&self) -> usize {
-        let held = lock(&self.held);
-        mapped(&held) + held.collective.iter().filter_map(|(weak, _)| weak.upgrade()).map(|b| b.mapped).sum::<usize>()
-    }
 }
 
 impl Drop for Workspace {
@@ -279,10 +337,11 @@ struct Backing {
     handle: sys::CUmemGenericAllocationHandle,
     alignment: usize,
     mapped: usize,
+    tracker: Arc<MemoryTracker>,
 }
 
 impl Backing {
-    fn allocate(context: &Arc<Context>, bytes: usize) -> Result<Arc<Self>, DriverError> {
+    fn allocate(context: &Arc<Context>, bytes: usize, tracker: &Arc<MemoryTracker>) -> Result<Arc<Self>, DriverError> {
         context.bind_to_thread()?;
         let device = context.cu_device();
         let mut prop = on_device(device);
@@ -305,7 +364,14 @@ impl Backing {
             let mut handle = 0;
             // SAFETY: the driver writes one handle to the new allocation.
             unsafe { sys::cuMemCreate(&mut handle, mapped, &prop, 0) }.result()?;
-            Ok(Arc::new(Self { context: context.clone(), handle, alignment, mapped }))
+            tracker.add_workspace(mapped as u64);
+            Ok(Arc::new(Self {
+                context: context.clone(),
+                handle,
+                alignment,
+                mapped,
+                tracker: Arc::clone(tracker),
+            }))
         };
         // Like ncclMemAlloc, negotiate the process's IMEX entitlement
         // separately from device capability. A POSIX-only allocation is
@@ -325,6 +391,7 @@ impl Drop for Backing {
     fn drop(&mut self) {
         // SAFETY: all mappings and their windows have retired.
         self.context.record_err(unsafe { sys::cuMemRelease(self.handle) }.result());
+        self.tracker.sub_workspace(self.mapped as u64);
     }
 }
 
@@ -346,12 +413,16 @@ impl OnePiece {
         grant(self.base, self.mapped(), devices)
     }
 
-    pub(crate) fn new(context: &Arc<Context>, bytes: usize) -> Result<Self, DriverError> {
-        Self::map(Backing::allocate(context, bytes)?, bytes)
+    pub(crate) fn new(
+        context: &Arc<Context>,
+        bytes: usize,
+        tracker: &Arc<MemoryTracker>,
+    ) -> Result<Self, DriverError> {
+        Self::map(Backing::allocate(context, bytes, tracker)?, bytes)
     }
 
     fn map(backing: Arc<Backing>, bytes: usize) -> Result<Self, DriverError> {
-        let Backing { context, handle, mapped, alignment } = &*backing;
+        let Backing { context, handle, mapped, alignment, .. } = &*backing;
         let mut base = 0;
         // SAFETY: the context is current and the driver writes one address.
         unsafe { sys::cuMemAddressReserve(&mut base, *mapped, *alignment, 0, 0) }.result()?;

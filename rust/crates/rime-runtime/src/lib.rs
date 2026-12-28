@@ -61,7 +61,7 @@ pub use rime_graph::{Kind as Collective, Reduction};
 
 pub use communicator::Communicator;
 pub use error::RuntimeError;
-pub use gpu::{Gpu, PoolHeld, Staging};
+pub use gpu::{Gpu, PoolHeld, Staging, WorkspaceMemory};
 pub use graph::{Cancellation, Graph, Host, Rendezvous, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
