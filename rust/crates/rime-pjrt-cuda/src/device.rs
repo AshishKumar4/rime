@@ -2534,7 +2534,7 @@ mod tests {
         assert_eq!(driver_ptx_for_cuda_version(13_030), (9, 3));
         assert_eq!(driver_ptx_for_cuda_version(13_040), (9, 4));
         assert_eq!(driver_ptx_for_cuda_version(14_000), (10, 0));
-        let why = DriverError(sys::cudaError_enum_CUDA_ERROR_INSUFFICIENT_DRIVER);
+        let why = DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_INITIALIZED);
         let old = sys::DynLoadError::RuntimeTooOld { compile_version: 13_000, runtime_version: 12_080 };
         let floor_err = unavailable_driver_error(why, Some(&old));
         let raw_err = unavailable_driver_error(why, None);
