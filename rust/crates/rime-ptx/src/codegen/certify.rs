@@ -337,30 +337,35 @@ mod tests {
         assert_eq!(s.rets[0], 32);
         assert_eq!(*s.scratches.last().unwrap(), 64);
 
-        // Verify unknown-origin provenance: `add.u64` of a param base with a loaded 64-bit offset
-        // keeps exact buffer provenance (does not smear 4B onto unrelated `p_b`), while `selp.b64`
-        // merging a param pointer with a loaded 64-bit pointer stays absorbing across all buffers.
-        let profile_of = |combine: &str| {
-            let lines: Vec<String> = [
+        // Verify unknown-origin provenance:
+        // - `add.u64` of a param base with a loaded 64-bit offset keeps exact buffer provenance;
+        // - `selp.b64` merging a param pointer with a loaded 64-bit pointer stays absorbing;
+        // - `sub.u64 %rd_d, %rd_a, %rd_b` is a pointer difference (integer), so adding it to a
+        //   loaded pointer `%rd_u` keeps `%rd_u` unknown (absorbing) rather than claiming `{a, b}`.
+        let profile_of = |middle: &[&str]| {
+            let mut lines: Vec<String> = [
                 "mov.u32 %r0, %tid.x;",
                 "setp.eq.u32 %p0, %r0, 0;",
                 "ld.param.u64 %rd_a, [p_a];",
                 "ld.param.u64 %rd_b, [p_b];",
                 "ld.shared.u64 %rd_u, [%r0];",
                 "ld.global.u8 %r1, [%rd_b];",
-                combine,
-                "ld.global.f32 %f0, [%rd_p];",
-                "ret;",
             ]
             .into_iter()
+            .chain(middle.iter().copied())
+            .chain(["ld.global.f32 %f0, [%rd_p];", "ret;"])
             .map(str::to_owned)
             .collect();
-            let body = crate::codegen::inst::PtxBody::from(lines);
+            let body = crate::codegen::inst::PtxBody::from(std::mem::take(&mut lines));
             Program::lower(body.stmts().expect("parse body"))
                 .expect("lower body")
                 .buffer_access_profile(&["p_a", "p_b"])
         };
-        assert_eq!(profile_of("add.u64 %rd_p, %rd_a, %rd_u;"), vec![(false, 4), (false, 1)]);
-        assert_eq!(profile_of("selp.b64 %rd_p, %rd_a, %rd_u, %p0;"), vec![(false, 4), (false, 4)]);
+        assert_eq!(profile_of(&["add.u64 %rd_p, %rd_a, %rd_u;"]), vec![(false, 4), (false, 1)]);
+        assert_eq!(profile_of(&["selp.b64 %rd_p, %rd_a, %rd_u, %p0;"]), vec![(false, 4), (false, 4)]);
+        assert_eq!(
+            profile_of(&["sub.u64 %rd_d, %rd_a, %rd_b;", "add.u64 %rd_p, %rd_u, %rd_d;"]),
+            vec![(false, 4), (false, 4)]
+        );
     }
 }

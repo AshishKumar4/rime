@@ -1030,13 +1030,21 @@ impl<'a> Program<'a> {
                 } else {
                     match &op.inst {
                         PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&held, &op.srcs[..2]),
+                        // `ptr - ptr` yields an integer difference (no provenance); `ptr - off`
+                        // preserves `srcs[0]`'s provenance without absorbing `srcs[1]`.
+                        PtxInst::Scalar { op: ScalarOp::SubU64, .. } => {
+                            let rhs_known = of(&held, &op.srcs[1..2]) & !UNKNOWN_PTR_BIT;
+                            if rhs_known != 0 { 0 } else { of(&held, &op.srcs[..1]) }
+                        }
+                        // `mad.lo.u64 d, a, b, c`: only the addend `c` (`srcs[2]`) can carry a
+                        // base address (`a * b` is always an integer offset).
+                        PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => {
+                            of(&held, &op.srcs[2..])
+                        }
                         // `ptr + ptr` is never a valid address, so adding a loaded 64-bit offset to
                         // a known parameter pointer preserves the known buffer provenance without
                         // absorbing `UNKNOWN_PTR_BIT` (`SelpB64`/`Mov*` remain absorbing).
-                        PtxInst::Scalar {
-                            op: ScalarOp::AddU64 | ScalarOp::SubU64 | ScalarOp::MadLoU64,
-                            ..
-                        } => {
+                        PtxInst::Scalar { op: ScalarOp::AddU64, .. } => {
                             let bits = of(&held, &op.srcs);
                             let known = bits & !UNKNOWN_PTR_BIT;
                             if known != 0 { known } else { bits }
