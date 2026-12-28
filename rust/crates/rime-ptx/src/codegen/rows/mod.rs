@@ -2696,6 +2696,41 @@ mod tests {
             }
         }
 
+        // Non-power-of-two CTA (96 threads = 3 warps) must cover every 32-bin stripe and quad
+        // without truncating bins 0..3 in Pass 1/2 or Pass-4 ceiling division.
+        let radix_96 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 1,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 96,
+        })
+        .unwrap();
+        let sc_96 = [
+            1.0f32,
+            1.0 + f32::from_bits(0x3900_0000),       // 1 + 2^-13
+            1.0 + f32::from_bits(0x3980_0000),       // 1 + 2^-12
+            1.0 + 3.0 * f32::from_bits(0x3900_0000), // 1 + 3*2^-13
+        ];
+        let res_96 = run_ptx_grid(
+            &radix_96.ptx_text,
+            [1, 1],
+            radix_96.threads_per_block,
+            radix_96.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_masked", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![f32_bytes(&sc_96), vec![0xffu8; 4]],
+        );
+        assert_eq!(res_96.buffers[1], vec![0u8, 0, 0, 1], "96-thread (3-warp) radix top_k_mask mismatch");
+
         // Also test radix logit-mask mode (`mask_output=false, has_keep=false`) on row 0.
         let radix_logit = emit_top_k_mask_ptx(TopKMaskSpec {
             target_sm: TargetSm::Sm103a,

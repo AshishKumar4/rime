@@ -4692,15 +4692,19 @@ fn row_launch_work(
                 } else {
                     elems * 4.0 * s + if is_anchored { elems * 4.0 * s } else { 0.0 }
                 };
-                let need_score_red = !opts.saved_stats && spec.sources > opts.fixed_scores_cols;
-                let need_dv_red = !is_anchored || !opts.skip_dstarts;
-                let need_dsh_red = is_anchored;
-                let need_dsd_red = opts.emit_stream && !opts.skip_dstarts;
+                let (need_score_red, need_dv_red, need_dsh_red, need_dsd_red) =
+                    opts.active_bwd_reductions(spec);
+                let db_nonres_rmw = if fast_r1 && is_anchored && !layout.has_db_acc {
+                    elems * 8.0 * s
+                } else {
+                    0.0
+                };
                 let reread = if fast_r1 {
                     (if layout.has_v_cache { 0.0 } else { elems * elem * src_io_tensors })
                         + (if layout.has_cot_cache { 0.0 } else { dout_bytes * s })
                         + (if !need_dsd_red || layout.has_dstr_cache { 0.0 } else { dstr_bytes * s })
-                        + (if is_anchored { elems * 4.0 * s } else { 0.0 })
+                        + (if is_anchored { elems * 8.0 * s } else { 0.0 })
+                        + db_nonres_rmw
                 } else {
                     elems * elem * src_io_tensors + table_l2 + dout_bytes * s + if need_dsd_red { dstr_bytes * s } else { 0.0 }
                 };

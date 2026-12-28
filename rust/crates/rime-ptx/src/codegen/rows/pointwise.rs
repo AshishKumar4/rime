@@ -3449,6 +3449,20 @@ impl MixedSourcesOptions {
     pub const fn is_table_folded(self) -> bool {
         self.table_rows > 0
     }
+
+    /// Single source of truth for active backward reductions `(need_score, need_dv, need_dsh, need_dsd)`
+    /// shared across layout sizing, general & `fast_r1` PTX emission, and CM02 cost pricing.
+    pub(crate) const fn active_bwd_reductions(
+        self,
+        spec: MixedSourcesSpec,
+    ) -> (bool, bool, bool, bool) {
+        let is_anchored = matches!(spec.kind, MixedSourcesKind::Anchored);
+        let need_score_red = !self.saved_stats && spec.sources > self.fixed_scores_cols;
+        let need_dv_red = self.backward && (!is_anchored || !self.skip_dstarts);
+        let need_dsh_red = self.backward && is_anchored;
+        let need_dsd_red = self.backward && self.emit_stream && !self.skip_dstarts;
+        (need_score_red, need_dv_red, need_dsh_red, need_dsd_red)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3642,10 +3656,8 @@ pub(crate) fn validate_mixed_sources_layout(
     let mut has_dstr_cache = false;
     let mut has_v_cache = false;
     if fast_r1_eligible {
-        let need_score_red = !opts.saved_stats && spec.sources > opts.fixed_scores_cols;
-        let need_dv_red = !is_anchored || !opts.skip_dstarts;
-        let need_dsh_red = is_anchored;
-        let need_dsd_red = opts.emit_stream && !opts.skip_dstarts;
+        let (need_score_red, need_dv_red, need_dsh_red, need_dsd_red) =
+            opts.active_bwd_reductions(spec);
         let slots = (2 * u32::from(need_score_red)
             + u32::from(need_dv_red)
             + u32::from(need_dsh_red)
@@ -4619,10 +4631,9 @@ pub fn emit_mixed_sources_ptx_with_options(
 
     // Pass 1: per source s in 0..N, compute sum(v_s^2), sum(v_s * q) -> score_s in SMEM
     // (skipped when `opts.saved_stats`), plus active backward d_share_s / d_vdot_s / d_strdot_s reductions.
-    let gen_need_score = !opts.saved_stats;
-    let gen_need_dv = opts.backward && (!is_anchored || !opts.skip_dstarts);
-    let gen_need_dsh = opts.backward && is_anchored;
-    let gen_need_dsd = opts.backward && opts.emit_stream && !opts.skip_dstarts;
+    let (gen_need_score_raw, gen_need_dv, gen_need_dsh, gen_need_dsd) =
+        opts.active_bwd_reductions(spec);
+    let gen_need_score = gen_need_score_raw || (!opts.backward && !opts.saved_stats);
     let tail_n = n_src - pre;
     body.push("mov.u32 %r_s, 0;".into());
     body.push(format!("L_ms_p1: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_ms_sh;"));
@@ -5476,10 +5487,8 @@ pub fn emit_mixed_sources_ptx_with_options(
         let cmax = layout.fast_r1_cols;
         let red_slots = layout.batched_red_slots;
         let warps = plan.warps_per_block;
-        let need_score_red = !opts.saved_stats && n_src > pre;
-        let need_dv_red = !is_anchored || !opts.skip_dstarts;
-        let need_dsh_red = is_anchored;
-        let need_dsd_red = opts.emit_stream && !opts.skip_dstarts;
+        let (need_score_red, need_dv_red, need_dsh_red, need_dsd_red) =
+            opts.active_bwd_reductions(spec);
         let emit_warp_sum = |body: &mut Vec<String>, reg: &str| {
             for delta in [16u32, 8, 4, 2, 1] {
                 body.push(format!("mov.b32 %b_shfl_in, {reg}; shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff; mov.b32 %f_shfl, %b_shfl_out; add.f32 {reg}, {reg}, %f_shfl;"));

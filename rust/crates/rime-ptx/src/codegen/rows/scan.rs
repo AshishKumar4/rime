@@ -666,20 +666,33 @@ fn emit_top_k_mask_radix_ptx(
                                      skip_when_exact: bool,
                                      record_cand_n: bool,
                                      allow_zero_rem_cut: bool| {
-        let per_warp = nbins / warps;
-        let iters = per_warp / 32;
+        let total_chunks = nbins / 32;
+        let iters = total_chunks.div_ceil(warps);
+        let exact_div = total_chunks.is_multiple_of(warps);
+        let per_warp = iters * 32;
         body.push(format!("mul.lo.u32 %r_seg_hi, %r_warp, {per_warp};"));
         body.push(format!("sub.u32 %r_seg_hi, {}, %r_seg_hi;", nbins - 1));
         body.push("sub.u32 %r_b, %r_seg_hi, %r_lane;".into());
         body.push("mov.u32 %r_cnt, 0; mov.u32 %r_j, 0;".into());
         body.push(format!("L_{pfx}SC{p}: setp.ge.u32 %p_done, %r_j, {iters}; @%p_done bra L_{pfx}SCE{p};"));
-        body.push("shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
-        if skip_when_exact {
-            body.push("mov.u32 %r_hv, 0; @!%p_exact ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
+        if exact_div {
+            body.push("shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            if skip_when_exact {
+                body.push("mov.u32 %r_hv, 0; @!%p_exact ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
+            } else {
+                body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
+            }
+            body.push(format!("sub.u32 %r_b, %r_b, 32; add.u32 %r_j, %r_j, 1; bra L_{pfx}SC{p}; L_{pfx}SCE{p}:"));
         } else {
-            body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
+            body.push(format!("mad.lo.u32 %r_tmp, %r_warp, {iters}, %r_j; setp.lt.u32 %p_in, %r_tmp, {total_chunks};"));
+            body.push(format!("min.u32 %r_tmp, %r_tmp, {}; shl.b32 %r_tmp, %r_tmp, 5; add.u32 %r_tmp, %r_tmp, %r_lane;", total_chunks - 1));
+            body.push(format!("sub.u32 %r_b, {}, %r_tmp; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;", nbins - 1));
+            if skip_when_exact {
+                body.push("not.pred %p_hit, %p_exact; and.pred %p_in, %p_in, %p_hit;".into());
+            }
+            body.push("mov.u32 %r_hv, 0; @%p_in ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
+            body.push(format!("add.u32 %r_j, %r_j, 1; bra L_{pfx}SC{p}; L_{pfx}SCE{p}:"));
         }
-        body.push(format!("sub.u32 %r_b, %r_b, 32; add.u32 %r_j, %r_j, 1; bra L_{pfx}SC{p}; L_{pfx}SCE{p}:"));
         for delta in [16u32, 8, 4, 2, 1] {
             body.push(format!(
                 "mov.b32 %b_shfl_in, %r_cnt; shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff; mov.b32 %r_peer, %b_shfl_out; add.u32 %r_cnt, %r_cnt, %r_peer;"
@@ -703,12 +716,19 @@ fn emit_top_k_mask_radix_ptx(
         if skip_when_exact {
             body.push("not.pred %p_hit, %p_exact; and.pred %p_win, %p_win, %p_hit;".into());
         }
-        // Fixed-count (`iters <= 8`) warp-convergent search over the winning warp's 32-bin chunks:
-        // non-winning warps predicate off SMEM loads & stores while every warp executes `shfl.sync`
-        // unconditionally (0 bank conflicts, 0 data-dependent branches over `shfl.sync`).
+        // Fixed-count (`iters <= 8` for 8 warps) warp-convergent search over the winning warp's
+        // 32-bin chunks: non-winning warps predicate off SMEM loads & stores while every warp
+        // executes `shfl.sync` unconditionally (required by `machine/mod.rs::check_optional`).
         body.push("sub.u32 %r_b, %r_seg_hi, %r_lane; mov.u32 %r_j, 0;".into());
         body.push(format!("L_{pfx}SW{p}: setp.ge.u32 %p_done, %r_j, {iters}; @%p_done bra L_{pfx}S{p}_D;"));
-        body.push("shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff; mov.u32 %r_hv, 0; @%p_win ld.shared.u32 %r_hv, [%r_saddr];".into());
+        if exact_div {
+            body.push("shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff; mov.u32 %r_hv, 0; @%p_win ld.shared.u32 %r_hv, [%r_saddr];".into());
+        } else {
+            body.push(format!("mad.lo.u32 %r_tmp, %r_warp, {iters}, %r_j; setp.lt.u32 %p_in, %r_tmp, {total_chunks};"));
+            body.push(format!("min.u32 %r_tmp, %r_tmp, {}; shl.b32 %r_tmp, %r_tmp, 5; add.u32 %r_tmp, %r_tmp, %r_lane;", total_chunks - 1));
+            body.push(format!("sub.u32 %r_b, {}, %r_tmp; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;", nbins - 1));
+            body.push("and.pred %p_in, %p_in, %p_win; mov.u32 %r_hv, 0; @%p_in ld.shared.u32 %r_hv, [%r_saddr];".into());
+        }
         body.push("mov.u32 %r_incl, %r_hv;".into());
         for delta in [1u32, 2, 4, 8, 16] {
             body.push(format!(
@@ -719,7 +739,12 @@ fn emit_top_k_mask_radix_ptx(
         body.push("mov.b32 %b_shfl_in, %r_incl; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 31, 31, 0xffffffff; mov.b32 %r_tmp, %b_shfl_out;".into());
         body.push("add.u32 %r_next_acc, %r_acc, %r_tmp;".into());
         body.push("add.u32 %r_excl, %r_acc, %r_excl; add.u32 %r_incl, %r_acc, %r_incl;".into());
-        body.push("setp.lt.u32 %p_lo, %r_excl, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_incl; and.pred %p_hit, %p_lo, %p_hi; and.pred %p_hit, %p_hit, %p_win;".into());
+        body.push("setp.lt.u32 %p_lo, %r_excl, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_incl; and.pred %p_hit, %p_lo, %p_hi;".into());
+        if exact_div {
+            body.push("and.pred %p_hit, %p_hit, %p_win;".into());
+        } else {
+            body.push("and.pred %p_hit, %p_hit, %p_in;".into());
+        }
         body.push(format!("@!%p_hit bra L_{pfx}SWN{p};"));
         body.push("sub.u32 %r_new_rem, %r_rem_k, %r_excl;".into());
         if shift > 0 {
@@ -747,7 +772,11 @@ fn emit_top_k_mask_radix_ptx(
             body.push("st.shared.u32 [%r_state_base + 16], %r_hv;".into());
             body.push("mov.u32 %r_tmp, 0; st.shared.u32 [%r_state_base + 20], %r_tmp;".into());
         }
-        body.push(format!("L_{pfx}SWN{p}: mov.u32 %r_acc, %r_next_acc; sub.u32 %r_b, %r_b, 32; add.u32 %r_j, %r_j, 1; bra L_{pfx}SW{p};"));
+        if exact_div {
+            body.push(format!("L_{pfx}SWN{p}: mov.u32 %r_acc, %r_next_acc; sub.u32 %r_b, %r_b, 32; add.u32 %r_j, %r_j, 1; bra L_{pfx}SW{p};"));
+        } else {
+            body.push(format!("L_{pfx}SWN{p}: mov.u32 %r_acc, %r_next_acc; add.u32 %r_j, %r_j, 1; bra L_{pfx}SW{p};"));
+        }
         body.push(format!("L_{pfx}S{p}_D: bar.sync 0;"));
     };
 
@@ -1337,8 +1366,12 @@ fn emit_top_k_mask_radix_ptx(
         // bounded `[wlo, whi)` (`vquads`) with coalesced 128-byte warp global stores (down from 16
         // CTA barriers). When `rem_k == 0`, Phase 4A skips all SMEM reads; masked tails (`c >= act_quads`)
         // skip SMEM reads and emit zero directly in Phase 4B.
-        let warp_shift = warps.trailing_zeros();
-        body.push(format!("add.u32 %r_tmp, %r_vquads, {}; shr.u32 %r_tmp, %r_tmp, {warp_shift};", warps - 1));
+        if warps.is_power_of_two() {
+            let warp_shift = warps.trailing_zeros();
+            body.push(format!("add.u32 %r_tmp, %r_vquads, {}; shr.u32 %r_tmp, %r_tmp, {warp_shift};", warps - 1));
+        } else {
+            body.push(format!("add.u32 %r_tmp, %r_vquads, {}; div.u32 %r_tmp, %r_tmp, {warps};", warps - 1));
+        }
         body.push("mul.lo.u32 %r_wlo, %r_warp, %r_tmp; min.u32 %r_wlo, %r_wlo, %r_vquads;".into());
         body.push("add.u32 %r_whi, %r_wlo, %r_tmp; min.u32 %r_whi, %r_whi, %r_vquads;".into());
         // Phase 4A: each warp counts ties across its contiguous range `[wlo, whi)` (skipped when `rem_k == 0`).
