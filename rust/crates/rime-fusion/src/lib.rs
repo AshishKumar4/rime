@@ -48,6 +48,18 @@ pub(crate) fn kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Estimates time saved (seconds) by eliminating `saved_bytes` of DRAM traffic and
+/// `saved_launches` standalone kernel launches on `target`.
+pub fn saved_kernel_dram_seconds(
+    target: NvidiaTargetFacts,
+    saved_bytes: u64,
+    saved_launches: u32,
+) -> f64 {
+    let bw = dram_bytes_per_sec(target);
+    let launch = kernel_launch_seconds(target);
+    (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
+}
+
 /// Controls which fusion and recognition passes [`rewrite_graph`] runs.
 #[derive(Debug, Clone)]
 pub struct RewriteOptions {

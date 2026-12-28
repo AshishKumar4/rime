@@ -1839,17 +1839,21 @@ impl Builder<'_> {
             false => sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH,
         };
         let mut node = zeroed_node(kind);
-        // A copy for each turn of a loop written out, else the captured graph itself.
-        let ownership = match self.writing_out {
-            true => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE,
-            false => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE,
+        // A copy for each turn of a loop written out or on drivers before CUDA 12.9; otherwise move
+        // the captured child graph's ownership into `graph`.
+        let can_move = !empty
+            && !self.writing_out
+            && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
+        let ownership = match can_move {
+            true => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE,
+            false => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE,
         };
         if !empty {
             node.__bindgen_anon_1.graph = sys::CUDA_CHILD_GRAPH_NODE_PARAMS { graph: captured.graph, ownership };
         }
         // SAFETY: as in `launch`; the captured graph is no part of another.
         let added = unsafe { add_node(graph, waits, &mut node) }?;
-        if !empty && !self.writing_out {
+        if can_move {
             // It is `graph`'s now, and destroyed with it.
             captured.graph = null_mut();
         }

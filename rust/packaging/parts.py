@@ -81,6 +81,13 @@ class _Sources:
         self.root = next(path for path in self.files if path.endswith("src/lib.rs"))
         self.modules = {Path(path).parent.name if Path(path).name == "mod.rs" else Path(path).stem: path for path in self.files}
         self.lock = self._lock((rust / "Cargo.lock").read_text(encoding="utf-8"))
+        cuda_lock = rust / "crates" / "rime-pjrt-cuda" / "Cargo.lock"
+        if cuda_lock.is_file():
+            for pkg_name, entries in self._lock(cuda_lock.read_text(encoding="utf-8")).items():
+                existing = self.lock.setdefault(pkg_name, [])
+                for entry in entries:
+                    if entry not in existing:
+                        existing.append(entry)
         self.shared = self._text(rust / "Cargo.toml") + self._text(repo / "rust-toolchain.toml")
         build = self.crates["rime-py"] / "build.rs"
         self.built = set(re.findall(r"cargo:rustc-env=(\w+)=", build.read_text(encoding="utf-8"))) if build.exists() else set()
@@ -207,8 +214,9 @@ def _named(repo: Path, digest: str) -> str:
     return hashlib.sha256(package.read_bytes() + b"\0" + digest.encode()).hexdigest()
 
 
-def table(repo: Path, *, library: bool = True) -> dict:
-    """`rime/parts.json`: the digest of every public name's sources, and of `librime_xla.so`'s where the wheel has it."""
+def table(repo: Path, *, library: bool = True, pjrt_cuda: bool = True) -> dict:
+    """`rime/parts.json`: the digest of every public name's sources, and of `librime_xla.so` /
+    `librime_pjrt_cuda.so` where the wheel bundles them."""
     sources = _Sources(repo)
     names = {}
     for name in runtime_names((repo / "src" / "_rime.pyi").read_text(encoding="utf-8")):
@@ -222,17 +230,37 @@ def table(repo: Path, *, library: bool = True) -> dict:
             starts |= {path for path, text in sources.files.items() if re.search(methods, text)}
         reached = frozenset().union(*(sources.closure(start) for start in starts))
         names[name] = _named(repo, sources.digest(reached, own, frozenset()))
-    files = {"librime_xla.so": sources.digest(frozenset(), None, frozenset({"rime-xla"}))} if library else {}
+    files: dict[str, str] = {}
+    if library:
+        files["librime_xla.so"] = sources.digest(frozenset(), None, frozenset({"rime-xla"}))
+    if pjrt_cuda:
+        cuda_digest = sources.digest(frozenset(), None, frozenset({"rime-pjrt-cuda"}))
+        plugin_py = repo / "rust" / "packaging" / "rime" / "_pjrt_cuda.py"
+        if plugin_py.is_file():
+            cuda_digest = hashlib.sha256(
+                plugin_py.read_bytes() + b"\0" + cuda_digest.encode()
+            ).hexdigest()
+        files["librime_pjrt_cuda.so"] = cuda_digest
     return {"format": 1, "names": names, "files": files}
 
 
-def table_bytes(repo: Path, *, library: bytes | None, prebuilt_library: bool, extension: bytes | None) -> bytes:
-    """`rime/parts.json` of a wheel with `library` (`librime_xla.so`'s bytes, or none). A binary built elsewhere (an
-    `extension`'s bytes, or a `prebuilt_library`) has no sources to tell: its digest is its bytes', for every name where
-    it is the extension."""
-    found = table(repo, library=library is not None)
+def table_bytes(
+    repo: Path,
+    *,
+    library: bytes | None,
+    prebuilt_library: bool,
+    pjrt_cuda: bytes | None = None,
+    prebuilt_pjrt_cuda: bool = False,
+    extension: bytes | None,
+) -> bytes:
+    """`rime/parts.json` of a wheel with `library` (`librime_xla.so`) and `pjrt_cuda`
+    (`librime_pjrt_cuda.so`). A binary built elsewhere has no sources to tell: its digest is its
+    bytes', for every name where it is the extension."""
+    found = table(repo, library=library is not None, pjrt_cuda=pjrt_cuda is not None)
     if extension is not None:
         found["names"] = dict.fromkeys(found["names"], _named(repo, hashlib.sha256(extension).hexdigest()))
     if library is not None and prebuilt_library:
-        found["files"] = {"librime_xla.so": hashlib.sha256(library).hexdigest()}
+        found["files"]["librime_xla.so"] = hashlib.sha256(library).hexdigest()
+    if pjrt_cuda is not None and prebuilt_pjrt_cuda:
+        found["files"]["librime_pjrt_cuda.so"] = hashlib.sha256(pjrt_cuda).hexdigest()
     return (json.dumps(found, sort_keys=True, separators=(",", ":")) + "\n").encode()
