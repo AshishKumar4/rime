@@ -313,7 +313,7 @@ fn a_split_k_gemm_starts_from_zeros_and_reads_through_tensor_maps() {
     // Innermost dimension first.
     assert_eq!(
         maps,
-        [(address(&a), [1024, 128]), (address(&b), [1024, 128])]
+        [(address(&a), [SPLIT_K[2], 128]), (address(&b), [SPLIT_K[2], 128])]
     );
     driver.assert_no_misuse();
 }
@@ -334,7 +334,7 @@ fn a_refused_launch_has_not_zeroed_its_results() {
 
     stream.synchronize().unwrap();
     driver.hold(handle);
-    a.write(&mut busy, &vec![0u16; 128 * 1024]).unwrap();
+    a.write(&mut busy, &vec![0u16; (SPLIT_K[0] * SPLIT_K[2]) as usize]).unwrap();
     let launch = kernel.launch(&[&a, &b], &[&y], &[]).unwrap();
     assert_driver_error(stream.run(launch), sys::cudaError_enum_CUDA_ERROR_NOT_READY);
     driver.finish(handle);
@@ -595,10 +595,10 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
-    let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, 1024));
+    let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, SPLIT_K[2] as u32));
     let gemm = load(&gpu, &gemm(TARGET, SPLIT_K));
     let x = gpu
-        .zeros(&mut stream, BufferDType::Bf16, &[128, 1024])
+        .zeros(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]])
         .unwrap();
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &[128, 128])
@@ -606,7 +606,7 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let mut step = Step::new();
     let [from, to] = [&x, &y].map(|tensor| step.tensor(tensor));
     let mut normed = || {
-        let rows = step.workspace(BufferDType::Bf16, &[128, 1024]).unwrap();
+        let rows = step.workspace(BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
         let scale = step.workspace(BufferDType::F32, &[128]).unwrap();
         step.launch(&normalize, &[from], &[rows, scale], &[EPS])
             .unwrap();
@@ -628,7 +628,7 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let plan = &graph.plan().plan;
     assert_eq!(plan.waits, [vec![], vec![], vec![], vec![0, 1, 2]]);
     // Both results are held for the product. So is each norm's scale, while the other norm may run.
-    let rows = 128 * 1024 * 2;
+    let rows = 128 * SPLIT_K[2] * 2;
     assert_eq!(
         (plan.bytes, plan.bound.bytes),
         (2 * rows + 2 * 512, 2 * rows + 2 * 512)
@@ -1987,4 +1987,66 @@ fn a_tensor_is_exactly_its_shape() {
             Err(RuntimeError::Shape { .. })
         ));
     }
+}
+
+/// Shared VMM workspace high-water marks must record both workspace-only peak and simultaneous
+/// `(pool tensors + workspace)` peak, surviving `trim_workspace()` so device peak HBM stats match
+/// true memory usage even after idle pages are reclaimed.
+#[test]
+fn shared_workspace_tracks_workspace_and_simultaneous_total_peak_across_trim() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    gpu.share_workspace().unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let count = 1u64 << 18; // 1 MiB f32 tensor
+    let tensor_bytes = count * 4;
+    let src = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let dst = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let mut step = Step::new();
+    let a = step.argument(BufferDType::F32, &[count]).unwrap();
+    let b = step.argument(BufferDType::F32, &[count]).unwrap();
+    let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
+    step.copy(a, tmp).unwrap();
+    step.copy(tmp, b).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+
+    stream.replay_with(&mut graph, &[&src, &dst], None).unwrap();
+    stream.synchronize().unwrap();
+    let during = gpu.workspace_memory();
+    let pool = gpu.pool_held().unwrap();
+    assert!(during.mapped >= tensor_bytes);
+    assert_eq!(during.peak_mapped, during.mapped);
+    assert_eq!(during.peak_pool, 2 * tensor_bytes);
+    assert_eq!(during.peak_total, 2 * tensor_bytes + during.mapped);
+    assert_eq!(pool.used, 2 * tensor_bytes);
+
+    // Allocate an additional 8 MiB while the workspace stays mapped (without querying in between),
+    // then trim the workspace and drop the extra tensor into `Kept`: peak must retain the exact
+    // simultaneous `(10 MiB + W)` high-water mark, never regressing after trim.
+    let extra_count = 2u64 << 20; // 8 MiB f32 tensor
+    let extra_bytes = extra_count * 4;
+    let extra = gpu.zeros(&mut stream, BufferDType::F32, &[extra_count]).unwrap();
+    assert!(gpu.trim_workspace().unwrap());
+    stream.synchronize().unwrap();
+    let after_trim = gpu.workspace_memory();
+    assert_eq!(after_trim.mapped, 0);
+    assert_eq!(after_trim.peak_mapped, during.mapped);
+    assert_eq!(after_trim.peak_pool, 2 * tensor_bytes + extra_bytes);
+    assert_eq!(after_trim.peak_total, 2 * tensor_bytes + extra_bytes + during.mapped);
+    drop(extra);
+    // Allocating a different size (4 MiB) while the 8 MiB block sits unused in `Kept`, and then
+    // re-taking the 8 MiB block from `Kept`, must not count unused `Kept` blocks toward peaks.
+    let other = gpu.zeros(&mut stream, BufferDType::F32, &[1u64 << 20]).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(gpu.pool_held().unwrap().used_most, after_trim.peak_pool);
+    assert_eq!(gpu.workspace_memory().peak_pool, after_trim.peak_pool);
+    assert_eq!(gpu.workspace_memory().peak_total, after_trim.peak_total);
+    drop(other);
+    let reused = gpu.zeros(&mut stream, BufferDType::F32, &[extra_count]).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(gpu.workspace_memory().peak_pool, after_trim.peak_pool);
+    assert_eq!(gpu.workspace_memory().peak_total, after_trim.peak_total);
+    drop(reused);
+    driver.assert_no_misuse();
 }

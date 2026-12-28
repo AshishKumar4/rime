@@ -39,7 +39,8 @@ use crate::codegen::gemm::grouped::{
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
-    Stage4GemmSpec, b_rows, dense_a_box_rows, emit_gated_rows, emit_load_b_part, emit_tma_2d_atoms_stage4, tma_up,
+    Stage4GemmSpec, TmaMcast, b_rows, dense_a_box_rows, emit_gated_rows, emit_load_b_part,
+    emit_tma_2d_atoms_stage4, tma_up,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -1722,6 +1723,33 @@ fn emit_mma_wait_full_stage(body: &mut Vec<String>, cta_group: u32, aux_uses_cp:
     emit_mma_wait_full_stage_tagged(body, cta_group, aux_uses_cp, "");
 }
 
+/// Emits one `tcgen05.commit` arrival on `bar_base + boff`, multicasting to `mcast_mask` when given.
+fn emit_tcgen05_commit(
+    body: &mut Vec<String>,
+    cta_group: u32,
+    cta_mod: &str,
+    bar_base: &str,
+    boff: &str,
+    mcast_mask: Option<&str>,
+) {
+    body.push(format!("add.u32 %r_bar, {bar_base}, {boff};"));
+    if let Some(mask) = mcast_mask {
+        body.push(format!(
+            "tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], {mask};"
+        ));
+    } else if cta_group == 2 {
+        body.push(
+            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
+                .into(),
+        );
+    } else {
+        body.push(
+            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
+                .into(),
+        );
+    }
+}
+
 /// Emits the Blackwell Ultra (`sm_103a`) K=96 NVFP4 triple-stage MMA loop (`L_MMA_K96`):
 /// consumes 3 standard 128 B SW128 TMA stages (`X, Y, Z` = `768` FP4 elements) as 8 K=96
 /// `tcgen05.mma.*.kind::mxf4nvf4.block_scale.block16` instructions in absolute LBO mode (`bit 52 = 1`),
@@ -1732,6 +1760,7 @@ fn emit_sm103_k96_triple_loop(
     body: &mut Vec<String>,
     cta_group: u32,
     cta_mod: &str,
+    empty_commit_mask: Option<&str>,
     tile_m: u32,
     tile_n: u32,
     stages: u32,
@@ -1754,22 +1783,15 @@ fn emit_sm103_k96_triple_loop(
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
     };
-    let emit_commit = |body: &mut Vec<String>, bar_base: &str, boff: &str| {
-        body.push(format!("add.u32 %r_bar, {bar_base}, {boff};"));
-        if cta_group == 2 {
-            body.push("mov.u32 %r_mask, 3;".into());
-            body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
-            body.push("cvt.u16.u32 %rh0, %r_mask;".into());
-            body.push(
-                "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
-                    .into(),
-            );
-        } else {
-            body.push(
-                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
-                    .into(),
-            );
-        }
+    let emit_commit = |body: &mut Vec<String>, bar_base: &str, boff: &str, is_empty: bool| {
+        emit_tcgen05_commit(
+            body,
+            cta_group,
+            cta_mod,
+            bar_base,
+            boff,
+            if is_empty { empty_commit_mask } else { None },
+        );
     };
     let emit_cp_panel = |body: &mut Vec<String>, stage_reg: &str, smem_off: u32, tmem_col: u32| {
         body.push(format!("add.u32 %r_sf_base, {stage_reg}, {smem_off};"));
@@ -1864,7 +1886,7 @@ fn emit_sm103_k96_triple_loop(
     emit_advance(body);
     emit_load_quartets(body, [("%r_sbase", 3), ("%r_bbase", 0), ("%r_bbase", 1)]);
     emit_mma_k96(body, "%r_sbase", 96, "%r_bbase", 0, 0, false);
-    emit_commit(body, "%r_empty_bars", "%r_st0");
+    emit_commit(body, "%r_empty_bars", "%r_st0", true);
     emit_mma_k96(body, "%r_bbase", 16, "%r_bbase", 1, 2, false);
 
     // Stage Z (reuses `%r_sbase`, `%r_st0`): Pair 2 (`Y+64`, `Y+112 -> Z`, release Y) + Pair 3 (`Z+32`, `Z+80`, release Z).
@@ -1875,17 +1897,17 @@ fn emit_sm103_k96_triple_loop(
     emit_load_quartets(body, [("%r_bbase", 2), ("%r_bbase", 3), ("%r_sbase", 0)]);
     emit_mma_k96(body, "%r_bbase", 64, "%r_bbase", 0, 0, false);
     emit_mma_k96(body, "%r_bbase", 112, "%r_sbase", 1, 2, false);
-    emit_commit(body, "%r_empty_bars", "%r_st1");
+    emit_commit(body, "%r_empty_bars", "%r_st1", true);
     emit_load_quartets(body, [("%r_sbase", 1), ("%r_sbase", 2), ("%r_sbase", 3)]);
     emit_mma_k96(body, "%r_sbase", 32, "%r_sbase", 0, 0, false);
     emit_mma_k96(body, "%r_sbase", 80, "%r_sbase", 1, 2, false);
-    emit_commit(body, "%r_empty_bars", "%r_st0");
+    emit_commit(body, "%r_empty_bars", "%r_st0", true);
 
     body.push("add.u32 %r_kidx, %r_kidx, 3;".into());
     body.push("setp.eq.u32 %p_last_k, %r_kidx, %r_kend;".into());
     body.push("@!%p_last_k bra L_MMA_K96;".into());
     body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
-    emit_commit(body, "%r_tfull_bars", "%r_tmp");
+    emit_commit(body, "%r_tfull_bars", "%r_tmp", false);
     body.push("bra L_MMA_TILE_END;".into());
 }
 
@@ -1971,10 +1993,10 @@ fn emit_next_turn(body: &mut Vec<String>, turns: u32) {
     }
 }
 
-fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cta_group: u32, cta_mod: &str, tmem_columns: u32) {
+fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cluster_sync: bool, cta_mod: &str, tmem_columns: u32) {
     body.push("L_REJOIN:".into());
     body.push("tcgen05.fence::before_thread_sync;".into());
-    if cta_group == 2 {
+    if cluster_sync {
         body.push("barrier.cluster.arrive.release.aligned;".into());
         body.push("barrier.cluster.wait.acquire.aligned;".into());
     } else {
@@ -2063,8 +2085,11 @@ fn build_ws_tcgen05_kernel(
     let is_const_fp4 = is_block_scaled_tc && !is_block_scaled_in;
     let is_swiglu = req.epilogue.is_gated_packed();
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let n_peers = super::plan::blackwell_a_mcast_peers(plan.family, cta_group, plan.cluster_ctas);
+    let has_a_mcast = !is_gmm && !plan.uses_clc && plan.persistent && a_uses_tma && n_peers > 1;
+    let has_cluster_sync = cta_group == 2 || has_a_mcast;
     let cta_mod = if cta_group == 2 { "cta_group::2" } else { "cta_group::1" };
-    let sync_scope = if cta_group == 2 { "cluster" } else { "cta" };
+    let sync_scope = if has_cluster_sync { "cluster" } else { "cta" };
     let local_m = plan.tile_m / cta_group;
     let local_n = plan.tile_n / cta_group;
     let a_bytes = req.dtype.checked_tile_bytes(local_m * plan.tile_k).unwrap_or(0);
@@ -2079,7 +2104,8 @@ fn build_ws_tcgen05_kernel(
     let turn_stride = plan.tile_n;
     let sf_tmem_off = turns * plan.tile_n;
     let splits = if cfg.dense_split_k { plan.splits.max(1) } else { 1u32 };
-    let tile_stride = (plan.active_ctas / cta_group).max(1);
+    let cluster_div = if has_a_mcast { plan.cluster_ctas } else { cta_group };
+    let tile_stride = (plan.active_ctas / cluster_div).max(1);
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
     let b_peer_stride = if is_swiglu { local_n / 2 } else { local_n };
 
@@ -2337,7 +2363,8 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
     }
 
-    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_N", plan.tile_n);
+    let cluster_n = plan.tile_n * if has_a_mcast { n_peers } else { 1 };
+    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_N", cluster_n);
     emit_pos_ceil_div_u32(&mut body, "%r_kt", "%r_K", plan.tile_k);
     if !is_gmm {
         emit_pos_ceil_div_u32(&mut body, "%r_tm", "%r_M", plan.tile_m);
@@ -2377,11 +2404,40 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("add.u32 %r_clc_buf, %r_smem, {clc_buf_off};"));
     }
 
-    if cta_group == 2 {
+    if has_cluster_sync {
         body.push("mov.u32 %r_rank, %cluster_ctarank;".into());
-        body.push("and.b32 %r_peer, %r_rank, 1;".into());
-        body.push("and.b32 %r_lrank, %r_rank, 0xFFFFFFFE;".into());
-        body.push("setp.eq.u32 %p_leader, %r_peer, 0;".into());
+        if cta_group == 2 {
+            body.push("and.b32 %r_peer, %r_rank, 1;".into());
+            body.push("and.b32 %r_lrank, %r_rank, 0xFFFFFFFE;".into());
+            body.push("setp.eq.u32 %p_leader, %r_peer, 0;".into());
+            body.push("mov.u32 %r_mask, 3;".into());
+            body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
+            body.push("cvt.u16.u32 %rh0, %r_mask;".into());
+        } else {
+            body.push("mov.u32 %r_peer, 0;".into());
+            body.push("mov.u32 %r_lrank, %r_rank;".into());
+            body.push("setp.eq.u32 %p_leader, %r_peer, 0;".into());
+        }
+        if has_a_mcast {
+            if cta_group == 2 {
+                body.push("shr.u32 %r_npeer, %r_rank, 1;".into());
+                // Signal own CTA-group pair plus CTA pair (0, 1) that owns the multicast A load.
+                body.push("or.b32 %r_tmp, %r_mask, 3;".into());
+                body.push("cvt.u16.u32 %rh_empty, %r_tmp;".into());
+            } else {
+                body.push("mov.u32 %r_npeer, %r_rank;".into());
+                // Signal own CTA plus CTA 0 that owns the multicast A load.
+                body.push("mov.u32 %r_tmp, 1;".into());
+                body.push("shl.b32 %r_tmp, %r_tmp, %r_rank;".into());
+                body.push("or.b32 %r_tmp, %r_tmp, 1;".into());
+                body.push("cvt.u16.u32 %rh_empty, %r_tmp;".into());
+            }
+            body.push("setp.eq.u32 %p_a_mcast, %r_npeer, 0;".into());
+            let base_mask: u32 = (0..n_peers).fold(0u32, |m, p| m | (1u32 << (p * cta_group)));
+            body.push(format!("mov.u32 %r_tmp, {base_mask};"));
+            body.push("shl.b32 %r_tmp, %r_tmp, %r_peer;".into());
+            body.push("cvt.u16.u32 %rh_amcast, %r_tmp;".into());
+        }
     } else {
         body.push("mov.u32 %r_rank, 0;".into());
         body.push("mov.u32 %r_peer, 0;".into());
@@ -2417,11 +2473,29 @@ fn build_ws_tcgen05_kernel(
         body.push(format!(
             "mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"
         ));
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
+        if !has_a_mcast {
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
+        }
         staging.emit_bar_init(&mut body, s);
         if cta_group == 2 {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_pfull_bars + {off}], 1;"));
         }
+    }
+    if has_a_mcast {
+        // Multicast A-owner CTAs (`%p_a_mcast`) wait for all `n_peers` peer leaders before reusing a stage;
+        // non-owner peers only load their own B and wait for their own leader (`1` arrival).
+        body.push("@!%p_a_mcast bra L_INIT_EMPTY_PEER;".into());
+        for s in 0..stages {
+            let off = s * 8;
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {n_peers};"));
+        }
+        body.push("bra L_INIT_EMPTY_DONE;".into());
+        body.push("L_INIT_EMPTY_PEER:".into());
+        for s in 0..stages {
+            let off = s * 8;
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
+        }
+        body.push("L_INIT_EMPTY_DONE:".into());
     }
     let ep_arrivals = 4 * cta_group;
     for t in 0..turns {
@@ -2469,7 +2543,7 @@ fn build_ws_tcgen05_kernel(
         body.push("L_ZEROED_A:".into());
     }
     body.push("fence.proxy.async.shared::cta;".into());
-    if cta_group == 2 {
+    if has_cluster_sync {
         body.push("fence.mbarrier_init.release.cluster;".into());
         body.push("tcgen05.fence::before_thread_sync;".into());
         body.push("barrier.cluster.arrive.release.aligned;".into());
@@ -2525,16 +2599,11 @@ fn build_ws_tcgen05_kernel(
                 body.push("mov.u32 %r_my_tile, %r_cx;".into());
             }
         } else if plan.persistent && !plan.uses_clc {
-            if cfg.dense_split_k {
-                if cta_group == 2 {
-                    body.push("shr.u32 %r_work_idx, %r_cx, 1;".into());
-                } else {
-                    body.push("mov.u32 %r_work_idx, %r_cx;".into());
-                }
-            } else if cta_group == 2 {
-                body.push("shr.u32 %r_tile_idx, %r_cx, 1;".into());
+            let dst = if cfg.dense_split_k { "%r_work_idx" } else { "%r_tile_idx" };
+            if cluster_div > 1 {
+                body.push(format!("shr.u32 {dst}, %r_cx, {};", cluster_div.trailing_zeros()));
             } else {
-                body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+                body.push(format!("mov.u32 {dst}, %r_cx;"));
             }
         } else {
             if cta_group == 2 {
@@ -2682,6 +2751,10 @@ fn build_ws_tcgen05_kernel(
                     emit_planar_snake_coords(
                         body, "%r_tile_idx", "%r_tm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt",
                     );
+                    if has_a_mcast {
+                        body.push(format!("mul.lo.u32 %r_nt, %r_nt, {n_peers};"));
+                        body.push("add.u32 %r_nt, %r_nt, %r_npeer;".into());
+                    }
                 }
                 if cta_group == 2 {
                     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
@@ -2906,7 +2979,11 @@ fn build_ws_tcgen05_kernel(
                 a_bytes,
                 if is_swiglu { 2 } else { 0 },
                 cfg.b_kn_swz,
-                None,
+                if has_a_mcast {
+                    TmaMcast::A { pred: "%p_a_mcast", mask: "%rh_amcast" }
+                } else {
+                    TmaMcast::None
+                },
             );
         }
         if !staging.is_empty() {
@@ -3129,6 +3206,7 @@ fn build_ws_tcgen05_kernel(
             &mut body,
             cta_group,
             cta_mod,
+            has_a_mcast.then_some("%rh_empty"),
             plan.tile_m,
             plan.tile_n,
             stages,
@@ -3239,21 +3317,14 @@ fn build_ws_tcgen05_kernel(
         }
     }
 
-    body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
-    if cta_group == 2 {
-        body.push("mov.u32 %r_mask, 3;".into());
-        body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
-        body.push("cvt.u16.u32 %rh0, %r_mask;".into());
-        body.push(
-            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
-                .into(),
-        );
-    } else {
-        body.push(
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
-                .into(),
-        );
-    }
+    emit_tcgen05_commit(
+        &mut body,
+        cta_group,
+        cta_mod,
+        "%r_empty_bars",
+        "%r_boff",
+        has_a_mcast.then_some("%rh_empty"),
+    );
 
     if !has_step_scales {
         body.push("add.u32 %r_tmp, %r_kidx, 1;".into());
@@ -3611,7 +3682,7 @@ fn build_ws_tcgen05_kernel(
     // ============================================================================================
     // REJOIN, DEALLOC, & OPTIONAL UNROUTED TAIL ZERO-FILL
     // ============================================================================================
-    emit_ring_rejoin_dealloc(&mut body, cta_group, cta_mod, plan.tmem_columns);
+    emit_ring_rejoin_dealloc(&mut body, has_cluster_sync, cta_mod, plan.tmem_columns);
 
     body.push("L_EXIT:".into());
     if is_gmm {
@@ -3709,6 +3780,11 @@ fn build_ws_tcgen05_kernel(
     ];
     if plan.uses_clc {
         reg_decls.push(PtxRegDecl::named(PtxType::B128, &["%q_clc"]));
+    }
+    if has_a_mcast {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_a_mcast"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%rh_amcast", "%rh_empty"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_npeer", "%r_kcoord_a"]));
     }
     let mut reg_decls = staging.with_registers(reg_decls);
     if first {
@@ -4200,7 +4276,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 a_bytes,
                 0,
                 None,
-                None,
+                TmaMcast::None,
             );
         }
 
@@ -4999,7 +5075,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     // REJOIN & DEALLOC
     // ============================================================================================
-    emit_ring_rejoin_dealloc(&mut body, cta_group, cta_mod, plan.tmem_columns);
+    emit_ring_rejoin_dealloc(&mut body, cta_group == 2, cta_mod, plan.tmem_columns);
     body.push("L_EXIT:".into());
     if req.uses_pdl {
         body.push("bar.sync 0;".into());

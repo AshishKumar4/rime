@@ -655,6 +655,8 @@ impl Program {
                     Convert::ToF32 => (a as f32).to_bits(),
                     Convert::ToU32 => f32::from_bits(a) as u32,
                 }),
+                Node::Unary(Unary::Neg, a) => of(a).map(|a| a ^ 0x8000_0000),
+                Node::Unary(Unary::Abs, a) => of(a).map(|a| a & 0x7FFF_FFFF),
                 Node::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul), a, b) => float(a)
                     .zip(float(b))
                     .map(|(a, b)| match op {
@@ -1652,5 +1654,47 @@ mod tests {
             .side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos)
             .unwrap();
         assert_eq!(e8_specs[0].dtype_mask, dtype_bit(BufferDType::F8E8M0Fnu));
+    }
+
+    #[test]
+    fn is_e2m1_recognizes_negated_subnormal_and_packing_round_trips() {
+        use crate::codegen::gemm::{Packing, Plane};
+
+        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+        let code = b.lane(0).unwrap();
+        let one = b.integer(1).unwrap();
+        let three = b.integer(3).unwrap();
+        let c126 = b.integer(126).unwrap();
+        let c22 = b.integer(22).unwrap();
+        let c23 = b.integer(23).unwrap();
+        let c31 = b.integer(31).unwrap();
+        let zero = b.integer(0).unwrap();
+        let half = b.constant(0.5).unwrap();
+        let code_shr1 = b.bits(Bits::Shr, code, one).unwrap();
+        let exp = b.bits(Bits::And, code_shr1, three).unwrap();
+        let man = b.bits(Bits::And, code, one).unwrap();
+        let code_shr3 = b.bits(Bits::Shr, code, three).unwrap();
+        let sign = b.bits(Bits::Shl, code_shr3, c31).unwrap();
+        let exp_bias = b.bits(Bits::Add, exp, c126).unwrap();
+        let raised = b.bits(Bits::Shl, exp_bias, c23).unwrap();
+        let sign_exp = b.bits(Bits::Or, sign, raised).unwrap();
+        let man_shl = b.bits(Bits::Shl, man, c22).unwrap();
+        let normal_bits = b.bits(Bits::Or, sign_exp, man_shl).unwrap();
+        let normal = b.convert(Convert::FromBits, normal_bits).unwrap();
+        let man_f32 = b.convert(Convert::ToF32, man).unwrap();
+        let sub_pos = b.binary(Binary::Mul, man_f32, half).unwrap();
+        let sub_neg = b.unary(Unary::Neg, sub_pos).unwrap();
+        let is_neg = b.compare(Compare::Ne, sign, zero).unwrap();
+        let sub = b.select(is_neg, sub_neg, sub_pos).unwrap();
+        let is_sub = b.compare(Compare::Eq, exp, zero).unwrap();
+        let val = b.select(is_sub, sub, normal).unwrap();
+        b.output(val, Dtype::Bf16).unwrap();
+        let prog = b.finish().unwrap();
+        assert!(prog.is_e2m1(val, 0));
+
+        let nvfp4 = Packing::from_planes(16, 2, &[Plane { bits: 4, words: 1, offset: 0 }]).unwrap();
+        assert_eq!(nvfp4.format(), "g16 w2 p4.1.0");
+        assert_eq!(Packing::parse(&nvfp4.format()), Some(nvfp4));
+        assert!(Packing::from_planes(16, 2, &[Plane { bits: 4, words: 1, offset: 0 }, Plane { bits: 4, words: 1, offset: 1 }]).is_none());
     }
 }

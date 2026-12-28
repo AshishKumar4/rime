@@ -3593,7 +3593,7 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
 /// normalized matrix (including any checkpoint views) needs no allocation.
 #[test]
 fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
-    let (rows, cols) = (512, 1024);
+    let (rows, cols) = (16384, 1024);
     let program = weighted_projection(rows, cols, 128, false);
     let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
@@ -4526,37 +4526,96 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
             regs.get("%r_total_tiles").copied().unwrap_or(0) > 0,
             "{spec} ({m_dim}x{n_dim}): %r_total_tiles wrapped"
         );
-        // On SM80 transposed-stage TGMM, semantically execute the vector-load bounds check at
-        // `gc = u32::MAX - 1` (the final aligned 2-BF16 vector start on row 2, 1 element short of
-        // `N = u32::MAX`) and at `gc = u32::MAX - 3` (fully in bounds) to prove no `gc + 2` wrap.
+        // On SM80 transposed-stage TGMM, semantically execute the exact vector-guard block
+        // directly preceding `ld.global.u32 %r_val` (before `L_LDSC_*` scalar fallback) with a
+        // 4-byte-aligned address (`ptr & 3 == 0`, as on row 2 of `[3, u32::MAX]`):
+        // `gc = u32::MAX - 1` must reject the 2-BF16 vector load while `gc = u32::MAX - 3` accepts.
         if spec == "sm_80:1" {
-            let eval_vec_bound = |gc: u32| -> Option<bool> {
-                let r = HashMap::from([("%r_gc".to_owned(), gc), ("%r_N".to_owned(), u32::MAX)]);
-                for w in stmts.windows(2) {
-                    if let (
-                        PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: ScalarOp::AddU32, dst: tmp, srcs: add_s } },
-                        PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: cmp, dst: pred, srcs: cmp_s } },
-                    ) = (&w[0], &w[1])
-                        && pred.as_str() == "%p_r_in"
-                        && let [Operand::Reg(g), imm] = add_s.as_slice()
-                        && g.as_str() == "%r_gc"
-                        && let Some(delta) = val(imm, &r)
-                        && let [Operand::Reg(lhs), Operand::Reg(rhs)] = cmp_s.as_slice()
-                        && lhs.as_str() == tmp.as_str()
-                        && rhs.as_str() == "%r_N"
-                    {
-                        let end = gc.wrapping_add(delta);
-                        return match cmp {
-                            ScalarOp::SetpLtU32 => Some(end < u32::MAX),
-                            ScalarOp::SetpLeU32 => Some(end <= u32::MAX),
-                            _ => None,
-                        };
+            use rime_ptx::codegen::inst::Space as PtxSpace;
+            use rime_ptx::codegen::ir::PtxType;
+            let vec_load = stmts
+                .iter()
+                .position(|s| {
+                    matches!(
+                        s,
+                        PtxStmt::Op {
+                            guard: None,
+                            inst: PtxInst::Load { space: PtxSpace::Global, ty: PtxType::U32, dst, .. }
+                        } if dst.first().map(|r| r.as_str()) == Some("%r_val")
+                    )
+                })
+                .expect("SM80 TGMM must emit vectorized ld.global.u32 %r_val");
+            let branch_idx = vec_load.checked_sub(1).expect("branch before vector load");
+            let guard_pred = match &stmts[branch_idx] {
+                PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { .. } } if g.negated => g.pred.as_str(),
+                other => panic!("expected negated guard branch before ld.global.u32, got {other:?}"),
+            };
+            let block_start = stmts[..branch_idx]
+                .iter()
+                .rposition(|s| matches!(s, PtxStmt::Label(_)) || matches!(s, PtxStmt::Op { inst: PtxInst::Bra { .. }, .. }))
+                .map_or(0, |i| i + 1);
+            let guard_block = &stmts[block_start..branch_idx];
+            let eval_vec_guard = |gc: u32, limit: u32| -> Option<bool> {
+                let mut r: HashMap<String, u32> = HashMap::from([
+                    ("%r_gc".to_owned(), gc),
+                    ("%r_N".to_owned(), limit),
+                    ("%rd_ep_ptr".to_owned(), 0x1000u32),
+                ]);
+                let mut p: HashMap<String, bool> = HashMap::new();
+                for stmt in guard_block {
+                    let PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } } = stmt else {
+                        continue;
+                    };
+                    match (op, srcs.as_slice()) {
+                        (ScalarOp::AddU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                r.insert(dst.as_str().to_owned(), x.wrapping_add(y));
+                            }
+                        }
+                        (ScalarOp::SubU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                r.insert(dst.as_str().to_owned(), x.wrapping_sub(y));
+                            }
+                        }
+                        (ScalarOp::AndB32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                r.insert(dst.as_str().to_owned(), x & y);
+                            }
+                        }
+                        (ScalarOp::CvtU32U64, [a]) => {
+                            if let Some(x) = val(a, &r) {
+                                r.insert(dst.as_str().to_owned(), x);
+                            }
+                        }
+                        (ScalarOp::SetpLtU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                p.insert(dst.as_str().to_owned(), x < y);
+                            }
+                        }
+                        (ScalarOp::SetpLeU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                p.insert(dst.as_str().to_owned(), x <= y);
+                            }
+                        }
+                        (ScalarOp::SetpEqU32, [a, b]) => {
+                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
+                                p.insert(dst.as_str().to_owned(), x == y);
+                            }
+                        }
+                        (ScalarOp::AndPred, [Operand::Reg(a), Operand::Reg(b)]) => {
+                            if let (Some(&x), Some(&y)) = (p.get(a.as_str()), p.get(b.as_str())) {
+                                p.insert(dst.as_str().to_owned(), x && y);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                None
+                p.get(guard_pred).copied()
             };
-            assert_eq!(eval_vec_bound(u32::MAX - 1), Some(false), "gc=0xfffffffe must reject 2-BF16 vector load");
-            assert_eq!(eval_vec_bound(u32::MAX - 3), Some(true), "gc=0xfffffffc must accept 2-BF16 vector load");
+            assert_eq!(eval_vec_guard(u32::MAX - 1, u32::MAX), Some(false), "gc=u32::MAX-1 must reject 2-BF16 vector load");
+            assert_eq!(eval_vec_guard(u32::MAX - 3, u32::MAX), Some(true), "gc=u32::MAX-3 must accept 2-BF16 vector load");
+            assert_eq!(eval_vec_guard(10, 11), Some(false), "gc=10, N=11 must reject 2-BF16 vector load");
+            assert_eq!(eval_vec_guard(10, 12), Some(true), "gc=10, N=12 must accept 2-BF16 vector load");
         }
     }
 

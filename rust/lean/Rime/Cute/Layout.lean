@@ -95,6 +95,12 @@ private theorem u64_checked_add_some {a b r : U64} (h : U64.checked_add a b = so
   rw [h] at hs
   exact hs.2.1
 
+private theorem u64_checked_add_none {a b : U64} (h : U64.checked_add a b = none) :
+    U64.max < a.val + b.val := by
+  have hs := U64.checked_add_bv_spec a b
+  rw [h] at hs
+  omega
+
 theorem modeListSize_cons (m : layout.Mode) (ms : List layout.Mode) :
     modeListSize (m :: ms) = m.shape.val * modeListSize ms := by
   have hfold : ∀ (xs : List layout.Mode) (a : ℕ),
@@ -385,16 +391,22 @@ theorem flat_layout_cosize_spec (self : layout.FlatLayout) :
 theorem add_offset_spec (at_ coord stride : U64) :
     layout.FlatLayout.add_offset at_ coord stride ⦃ o =>
       match o with
-      | none => True
+      | none => U64.max < at_.val + coord.val * stride.val
       | some next => next.val = at_.val + coord.val * stride.val ⦄ := by
   unfold layout.FlatLayout.add_offset
   simp only [lift, bind_ok]
   cases hm : U64.checked_mul coord stride with
-  | none => simp only [WP.spec_ok]
+  | none =>
+    simp only [WP.spec_ok]
+    have := u64_checked_mul_none hm
+    omega
   | some delta =>
     simp only [WP.spec_ok]
     cases ha : U64.checked_add at_ delta with
-    | none => trivial
+    | none =>
+      have h1 := u64_checked_add_none ha
+      have h2 := u64_checked_mul_some hm
+      omega
     | some next =>
       dsimp only
       rw [u64_checked_add_some ha, u64_checked_mul_some hm]
