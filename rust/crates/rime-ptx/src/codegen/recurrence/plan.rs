@@ -1098,14 +1098,9 @@ fn backward_tiles(
         let b_rows = if chunk_size > key_dim { chunk_size } else { key_dim };
         h_tile.tile(b_rows, value_block, 2)?;
         tiles.overlay(h_tile)?;
-        let qk = chunk_tile_bytes(chunk_size, key_dim, 2)?;
-        let q_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
-        let k_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
-        let output = chunk_tile_bytes(chunk_size, value_block, 2)?;
-        let do_off = tiles.tile(1, prefetched_bytes(reuse, output, output), 1)?;
         Ok(ChunkBwdSmemLayout {
             total_bytes: tiles.bytes(),
-            g_off, q_off, k_off, do_off, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
+            g_off, q_off: 0, k_off: 0, do_off: 0, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
             ds_off, dq_off, dk_off, dw_off, sa_off, sb_off,
         })
     } else {
