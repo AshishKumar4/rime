@@ -25,11 +25,11 @@
 //! backward the given states' gradient in `dstate`'s place and the held ones' last.
 //!
 //! `rime.wkv4` reads keys and values in their own dtypes, a decay and bonus
-//! per channel, and a normalized fp32 state `[B, 4, C]` (`[num, den, origin, age]`
-//! with `age` an fp32 token count). It returns the same `[B, 4, C]` final carry and
-//! checkpoints it every turn (`[B, turns, 4, C]`, `ChannelWalkSpec::checkpoint_cells`).
-//! The reverse takes `[B, 4, C]` `dfinal` and returns parameter gradients per row and
-//! `[B, 4, C]` `dstate` (zero in cell 3).
+//! per channel, and a normalized fp32 state `[B, 4, C]` (`[num, den, origin, age_bits]`
+//! with `age_bits` the exact `u32` token count bitcast into `f32`). It returns the same
+//! `[B, 4, C]` final carry and checkpoints it every turn (`[B, turns, 4, C]`,
+//! `ChannelWalkSpec::checkpoint_cells`). The reverse takes `[B, 4, C]` `dfinal` and
+//! returns parameter gradients per row and `[B, 4, C]` `dstate` (zero in cell 3).
 
 #![forbid(unsafe_code)]
 
@@ -133,9 +133,19 @@ impl WalkPlan {
         }
         let slots = (given > 0 || held > 0).then_some(WalkSlots { given, held });
         let kind = match tag {
-            0 => WalkKind::Diagonal,
+            0 => {
+                if states != 1 {
+                    return Err(XlaError::Wire(format!("noncanonical diagonal walk state width {states}")));
+                }
+                WalkKind::Diagonal
+            }
             1 => WalkKind::Selective { states, biased, rows_dtype, slots },
-            2 => WalkKind::Wkv4,
+            2 => {
+                if states != 4 {
+                    return Err(XlaError::Wire(format!("noncanonical wkv4 walk state width {states} (expected 4)")));
+                }
+                WalkKind::Wkv4
+            }
             _ => return Err(XlaError::Wire(format!("unknown channel walk kind {tag}"))),
         };
         let spec = ChannelWalkSpec {
@@ -398,6 +408,12 @@ mod tests {
             ..forward.clone()
         };
         planned_and_compiled(&forward, &backward, rows, [1, 1]);
+        // Reject legacy 3-cell WKV4 backend plans at decode instead of silently misinterpreting width.
+        let mut stale = accepted(&forward);
+        let width_off = 4 + 4 + 2 + 5 + 3 + 5 * 4;
+        assert_eq!(u32::from_le_bytes(stale[width_off..width_off + 4].try_into().unwrap()), 4);
+        stale[width_off..width_off + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(WalkPlan::decode(&stale), Err(XlaError::Wire(_))));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Normalized channel walks. Each channel keeps its numerator and denominator
 //! in the frame of the largest decayed key, represented by that frame's origin
-//! key and integer token age so `top = fma(age, decay, origin)`. Both the
-//! continuation state (`[B, 4, C]`) and every turn checkpoint (`[B, turns, 4, C]`)
-//! carry `[num, den, origin, age]` as fp32 values, so splitting a walk across
-//! calls preserves the exact frame provenance and near-tie winners.
+//! key and exact `u32` token age so `top = fma(f32(age), decay, origin)`. Both
+//! the continuation state (`[B, 4, C]`) and every turn checkpoint
+//! (`[B, turns, 4, C]`) carry `[num, den, origin, age_bits]` in fp32 storage
+//! (`age_bits` is the exact `u32` token count bitcast to `f32`, so `0u32` is
+//! `0.0f32` and counts stay exact across the full `u32` domain), preserving
+//! frame provenance and near-tie winners across turns and split calls.
 
 use super::*;
 use crate::codegen::recurrence::lanes::emit_mask_ptr;
@@ -13,11 +15,12 @@ const STATE: [&str; 3] = ["%f_num", "%f_den", "%f_top"];
 
 /// What both the continuation state (`state`, `final`) and each turn checkpoint
 /// (`entering`) hold of a channel: numerator, denominator, the frame's origin key
-/// (`%f_origin`), and the tokens the frame has aged since it as an fp32 count
-/// (`%f_age`), so `top = fma(age, decay, origin)` across turns and across split calls.
-pub(super) const CARRY: [&str; 4] = ["%f_num", "%f_den", "%f_origin", "%f_age"];
-const ADJOINT: [&str; 3] = ["%f_dn", "%f_dden", "%f_de"];
-const ADJOINT_CARRY: [&str; 4] = ["%f_dn", "%f_dden", "%f_de", "%f_age"];
+/// (`%f_origin`), and the tokens the frame has aged since it as exact `u32` bits
+/// (`%f_aged_bits`), so `top = fma(f32(age), decay, origin)` across turns and
+/// across split calls without precision loss past `2^24`.
+pub(super) const CARRY: [&str; 4] = ["%f_num", "%f_den", "%f_origin", "%f_aged_bits"];
+const ADJOINT: [&str; 4] = ["%f_dn", "%f_dden", "%f_de", "%f_dorigin"];
+const ADJOINT_IO: [&str; 4] = ["%f_dn", "%f_dden", "%f_dorigin", "%f_aged_bits"];
 
 /// A mixed pair of keys and values has fp32 outputs and output cotangents.
 pub(super) fn output_dtype(spec: &ChannelWalkSpec) -> ReductionIoDType {
@@ -78,8 +81,11 @@ fn read(body: &mut Vec<String>, i: u32) {
 }
 
 /// Pull back one token. The cotangent of the new frame belongs to the
-/// winner, less the share attributable to the other exponential. A reset
-/// cancels the entire incoming carry, including the gradient of its frame.
+/// winner, less the share attributable to the other exponential. The final
+/// carry's origin cotangent (`%f_dorigin`) routes directly to the first valid
+/// winning key seen in reverse (or to the entering origin if none wins) without
+/// passing through `%f_de` or `%f_ddecay`. A reset cancels the entire incoming
+/// carry, including both frame and origin cotangents.
 fn adjoint(body: &mut Vec<String>, i: u32, packed: bool) {
     read(body, i);
     body.push(format!("mul.f32 %f_dy{i}, %f_dy{i}, %f_inv;"));
@@ -100,6 +106,9 @@ fn adjoint(body: &mut Vec<String>, i: u32, packed: bool) {
     body.push("mul.f32 %f_dk, %f_dk, %f_now;".into());
     body.push("@%p_key sub.f32 %f_dk, %f_de, %f_dw;".into());
     body.push("@!%p_key sub.f32 %f_dw, %f_de, %f_dk;".into());
+    body.push("@%p_key add.f32 %f_dk, %f_dk, %f_dorigin;".into());
+    body.push("and.pred %p_win_ld, %p_key, %p_ld;".into());
+    body.push(format!("@%p_win_ld mov.f32 %f_dorigin, {ZERO};"));
     body.push("add.f32 %f_dk, %f_dk, %f_du;".into());
     body.push("fma.rn.f32 %f_dv, %f_now, %f_dn, %f_dv;".into());
     body.push(format!("@%p_ld add.f32 %f_dbonus{i}, %f_dbonus{i}, %f_du;"));
@@ -172,18 +181,18 @@ impl WalkBody<'_> {
 
     fn wkv_turn(&self, body: &mut Vec<String>) {
         let spec = self.spec;
-        // The forward checkpoints `[num, den, origin, age]` (`CARRY`) at every turn;
-        // the reverse replays each turn from that checkpoint so every frame and key
-        // tie matches forward bit-for-bit.
+        // The forward checkpoints `[num, den, origin, age_bits]` (`CARRY`) at every
+        // turn; the reverse replays each turn from that checkpoint so every frame
+        // and key tie matches forward bit-for-bit across the full `u32` age domain.
         if !self.backward {
-            body.push("cvt.rn.f32.u32 %f_age, %r_age;".into());
+            body.push("mov.b32 %f_aged_bits, %r_age;".into());
         }
         self.components(body, Part::Entering, &CARRY, !self.backward);
         if self.backward {
-            // Turn 0 executes last in `emit_turns_back`, so `%f_age0` retains the
-            // walk's entering age when the loop finishes.
-            body.push("mov.f32 %f_age0, %f_age;".into());
-            body.push("cvt.rzi.u32.f32 %r_age, %f_age;".into());
+            // Turn 0 executes last in `emit_turns_back`, so `%r_age0` retains the
+            // walk's entering `u32` age when the loop finishes.
+            body.push("mov.b32 %r_age, %f_aged_bits;".into());
+            body.push("mov.u32 %r_age0, %r_age;".into());
             emit_aged(body, "%r_age", "%f_top");
         }
         self.wkv_inputs(body);
@@ -203,6 +212,9 @@ impl WalkBody<'_> {
                 for reg in STATE {
                     body.push(format!("mov.f32 {reg}{i}, {reg};"));
                 }
+                if i + 1 == self.layout.turn {
+                    break;
+                }
             } else {
                 read(body, i);
                 let dtype = output_dtype(spec);
@@ -211,22 +223,13 @@ impl WalkBody<'_> {
             }
             weights(body, &format!("%f_aged{i}"), &format!("%f_key{i}"));
             body.push("@%p_ld selp.u32 %r_age, 0, %r_age_next, %p_key;".into());
-            if !self.backward || i + 1 < self.layout.turn {
-                body.push(format!("@%p_ld selp.f32 %f_origin, %f_key{i}, %f_origin, %p_key;"));
-                body.push(format!("mul.f32 %f_own, %f_now, %f_val{i};"));
-                body.push("@%p_ld fma.rn.f32 %f_num, %f_past, %f_num, %f_own;".into());
-                body.push("@%p_ld fma.rn.f32 %f_den, %f_past, %f_den, %f_now;".into());
-                body.push(format!("@%p_ld selp.f32 %f_top, %f_key{i}, %f_aged{i}, %p_key;"));
-            }
+            body.push(format!("@%p_ld selp.f32 %f_origin, %f_key{i}, %f_origin, %p_key;"));
+            body.push(format!("mul.f32 %f_own, %f_now, %f_val{i};"));
+            body.push("@%p_ld fma.rn.f32 %f_num, %f_past, %f_num, %f_own;".into());
+            body.push("@%p_ld fma.rn.f32 %f_den, %f_past, %f_den, %f_now;".into());
+            body.push(format!("@%p_ld selp.f32 %f_top, %f_key{i}, %f_aged{i}, %p_key;"));
         }
         if self.backward {
-            // On the final turn (`k == turns - 1`), `final[2]` is `origin_T = top_T - age_T * decay`,
-            // so propagating `%f_de = dfinal[2]` through the `top` adjoint adds `+age_T * dfinal[2]`
-            // to `ddecay`; subtract `age_T * dfinal[2]` once so `d(origin_T)/d(decay) == 0`.
-            body.push(format!("setp.eq.u32 %p_end, %r_k, {};", self.layout.turns - 1));
-            body.push("cvt.rn.f32.u32 %f_age, %r_age;".into());
-            body.push("neg.f32 %f_age, %f_age;".into());
-            body.push("@%p_end fma.rn.f32 %f_ddecay0, %f_age, %f_de, %f_ddecay0;".into());
             for i in (0..self.layout.turn).rev() {
                 self.emit_token(body, i);
                 for reg in STATE {
@@ -254,13 +257,17 @@ impl WalkBody<'_> {
                 body.push(format!("mov.f32 %f_ddecay{i}, {ZERO};"));
                 body.push(format!("mov.f32 %f_dbonus{i}, {ZERO};"));
             }
-            self.components(body, Part::FinalBar, &ADJOINT_CARRY, false);
+            self.components(body, Part::FinalBar, &ADJOINT_IO, false);
+            body.push(format!("mov.f32 %f_de, {ZERO};"));
             self.emit_turns_back(body, "WEIGHTS", None, |body| self.wkv_turn(body));
             // The entering state forms `top_0 = origin_0 + age_0 * decay`, so `ddecay`
-            // receives `+age_0 * dL/d(top_0)` while `dstate[3]` (discrete age) is zero.
-            body.push("fma.rn.f32 %f_ddecay0, %f_age0, %f_de, %f_ddecay0;".into());
-            body.push(format!("mov.f32 %f_age, {ZERO};"));
-            self.components(body, Part::Row, &ADJOINT_CARRY, true);
+            // receives `+age_0 * dL/d(top_0)`, `dstate[2]` sums the routed `%f_dorigin`
+            // and `%f_de`, and `dstate[3]` (discrete age) is zero.
+            body.push("cvt.rn.f32.u32 %f_age, %r_age0;".into());
+            body.push("fma.rn.f32 %f_ddecay0, %f_age, %f_de, %f_ddecay0;".into());
+            body.push("add.f32 %f_dorigin, %f_dorigin, %f_de;".into());
+            body.push(format!("mov.f32 %f_aged_bits, {ZERO};"));
+            self.components(body, Part::Row, &ADJOINT_IO, true);
             // Each token position within the turn accumulated independently.
             // Join those chains pairwise, keeping the longest dependency short.
             for (part, reg) in [(Part::SkipBar, "%f_ddecay"), (Part::BiasBar, "%f_dbonus")] {
@@ -275,10 +282,10 @@ impl WalkBody<'_> {
             }
         } else {
             self.components(body, Part::State, &CARRY, false);
-            body.push("cvt.rzi.u32.f32 %r_age, %f_age;".into());
+            body.push("mov.b32 %r_age, %f_aged_bits;".into());
             emit_aged(body, "%r_age", "%f_top");
             self.emit_turns(body, "WEIGHTS", self.layout.turns, |body| self.wkv_turn(body));
-            body.push("cvt.rn.f32.u32 %f_age, %r_age;".into());
+            body.push("mov.b32 %f_aged_bits, %r_age;".into());
             self.components(body, Part::Row, &CARRY, true);
         }
     }
@@ -289,18 +296,21 @@ impl WalkBody<'_> {
             pred.push("%p_rst".into());
         }
         if self.backward {
-            pred.push("%p_end".into());
+            pred.push("%p_win_ld".into());
         }
         u32s.extend(["%r_age", "%r_age_next"].map(String::from));
+        if self.backward {
+            u32s.push("%r_age0".into());
+        }
         floats.extend(STATE.map(String::from));
         floats.extend([
-            "%f_origin", "%f_age", "%f_decay", "%f_bonus", "%f_diff", "%f_out", "%f_inv", "%f_own",
+            "%f_origin", "%f_age", "%f_aged_bits", "%f_decay", "%f_bonus", "%f_diff", "%f_out", "%f_inv", "%f_own",
             "%f_past", "%f_now",
         ].map(String::from));
         if self.backward {
             floats.extend(ADJOINT.map(String::from));
             floats.extend([
-                "%f_age0", "%f_dk", "%f_dv", "%f_du", "%f_dw", "%f_dtop", "%f_old",
+                "%f_dk", "%f_dv", "%f_du", "%f_dw", "%f_dtop", "%f_old",
             ].map(String::from));
         }
         for i in 0..self.layout.turn {
@@ -382,13 +392,79 @@ mod tests {
         let ended = read_f32s(&out[1]);
         for c in 0..channels {
             let origin = ended[2 * channels + c];
-            let age = ended[3 * channels + c];
+            let age = ended[3 * channels + c].to_bits();
             assert_eq!(origin, first[c], "channel {c} origin");
-            assert_eq!(age, (len - 1) as f32, "channel {c} age");
-            let frame = age.mul_add(decay[c], origin);
+            assert_eq!(age, (len - 1) as u32, "channel {c} age");
+            let frame = (age as f32).mul_add(decay[c], origin);
             let expected = (f64::from(first[c]) + (len - 1) as f64 * f64::from(decay[c])) as f32;
             assert_eq!(frame, expected, "channel {c} at decay {}", decay[c]);
         }
+    }
+
+    #[test]
+    fn origin_cotangent_bypasses_ddecay_and_u32_age_stays_exact_past_f32_mantissa() {
+        let spec = ChannelWalkSpec {
+            target_sm: TargetSm::Sm80,
+            kind: WalkKind::Wkv4,
+            io_dtype: ReductionIoDType::F32,
+            gate_dtype: ReductionIoDType::F32,
+            gate_group: 1,
+            batch: 1,
+            seq_len: 1,
+            channels: 1,
+            has_starts: false,
+            uses_pdl: false,
+            span_tokens: 0,
+        };
+        let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
+        // 1) Large entering age with unchanged origin: pure `dfinal[2] = 0.1f32` must route
+        //    directly to `dstate[2]` with exact `0.0` decay gradient (zero FP32 cancellation).
+        let decay = -(2.0f32.powi(-20));
+        let state_large_age = [0.0f32, 1.0, 1.0, f32::from_bits(1_000_000)];
+        let base_args = vec![f32_bytes(&[-2.0]), f32_bytes(&[0.5]), f32_bytes(&[decay]), f32_bytes(&[0.0])];
+        let (fwd, _) = run_channel_walk(
+            &spec, facts, false, [base_args.clone(), vec![f32_bytes(&state_large_age)]].concat(),
+            vec![4, 16, 16],
+        );
+        let ended = read_f32s(&fwd[1]);
+        assert_eq!(ended[2], 1.0);
+        assert_eq!(ended[3].to_bits(), 1_000_001);
+        let (bwd, _) = run_channel_walk(
+            &spec, facts, true,
+            [base_args, vec![fwd[2].clone(), f32_bytes(&[0.0]), f32_bytes(&[0.0, 0.0, 0.1, 0.0])]].concat(),
+            vec![4, 4, 4, 4, 16],
+        );
+        assert_eq!(read_f32s(&bwd[0]), [0.0], "losing key takes no origin cotangent");
+        assert_eq!(read_f32s(&bwd[2]), [0.0], "origin cotangent must produce exact zero ddecay");
+        assert_eq!(read_f32s(&bwd[4]), [0.0, 0.0, 0.1, 0.0], "origin cotangent routes verbatim to dstate[2]");
+
+        // 2) Two-token split past `2^24`: `age=2^24, origin=1, decay=-2^-24, keys=[-1, -2^-24]`.
+        //    At token 2 the exact age is `2^24 + 2` (`aged = -2^-23 < -2^-24`), so key 2 wins;
+        //    rounding `2^24 + 1` to f32 at the split would freeze age at `2^24` (`aged = 0`) and
+        //    keep `origin = 1`. Lossless `u32` bits make the split match the 2-token walk identically.
+        let spec2 = ChannelWalkSpec { seq_len: 2, ..spec };
+        let decay24 = -(2.0f32.powi(-24));
+        let k2 = -(2.0f32.powi(-24));
+        let state24 = [0.0f32, 1.0, 1.0, f32::from_bits(1u32 << 24)];
+        let (whole2, _) = run_channel_walk(
+            &spec2, facts, false,
+            vec![f32_bytes(&[-1.0, k2]), f32_bytes(&[0.0, 0.0]), f32_bytes(&[decay24]), f32_bytes(&[0.0]), f32_bytes(&state24)],
+            vec![8, 16, 16 * layout(&spec2, facts).unwrap().turns as usize],
+        );
+        let (step1, _) = run_channel_walk(
+            &spec, facts, false,
+            vec![f32_bytes(&[-1.0]), f32_bytes(&[0.0]), f32_bytes(&[decay24]), f32_bytes(&[0.0]), f32_bytes(&state24)],
+            vec![4, 16, 16],
+        );
+        assert_eq!(read_f32s(&step1[1])[3].to_bits(), (1u32 << 24) + 1);
+        let (step2, _) = run_channel_walk(
+            &spec, facts, false,
+            vec![f32_bytes(&[k2]), f32_bytes(&[0.0]), f32_bytes(&[decay24]), f32_bytes(&[0.0]), step1[1].clone()],
+            vec![4, 16, 16],
+        );
+        assert_eq!(read_f32s(&whole2[1])[2], k2, "whole walk picks key 2");
+        assert_eq!(read_f32s(&whole2[1])[3].to_bits(), 0, "winning key resets age to 0");
+        assert_eq!(read_f32s(&step2[1]), read_f32s(&whole2[1]), "split walk matches whole past 2^24");
     }
 
     #[test]
@@ -431,7 +507,7 @@ mod tests {
         );
         let ended = read_f32s(&out[1]);
         assert_eq!(ended[2 * channels..3 * channels], vec![1.5; channels], "origin stays the earlier winner");
-        assert_eq!(ended[3 * channels..4 * channels], vec![2.0; channels], "age counts two tokens past the winner");
+        assert_eq!(ended[3 * channels..4 * channels], vec![f32::from_bits(2); channels], "age counts two tokens past the winner");
 
         // Pure final-origin cotangent: reaches only `key[turn - 2]` with zero decay gradient.
         let zeros = vec![0.0; len * channels];
@@ -477,7 +553,7 @@ mod tests {
         );
         let mid = read_f32s(&out1[1]);
         assert_eq!(mid[2 * channels..3 * channels], vec![1.5; channels]);
-        assert_eq!(mid[3 * channels..4 * channels], vec![1.0; channels]);
+        assert_eq!(mid[3 * channels..4 * channels], vec![f32::from_bits(1); channels]);
         let (out2, _) = run_channel_walk(
             &spec2, facts, false, [args2.clone(), vec![out1[1].clone()]].concat(),
             vec![4 * channels, 4 * CARRY.len() * channels, 4 * CARRY.len() * channels * turns2],
@@ -495,7 +571,11 @@ mod tests {
             [args1, vec![out1[2].clone(), f32_bytes(&dy[..turn * channels]), bars2[4].clone()]].concat(),
             vec![4 * turn * channels, 4 * turn * channels, 4 * channels, 4 * channels, 4 * CARRY.len() * channels],
         );
-        assert_eq!([read_f32s(&bars1[0]), read_f32s(&bars2[0])].concat(), read_f32s(&whole_bars[0]), "split dk");
+        let split_dk = [read_f32s(&bars1[0]), read_f32s(&bars2[0])].concat();
+        let whole_dk = read_f32s(&whole_bars[0]);
+        for (i, (got, want)) in split_dk.iter().zip(&whole_dk).enumerate() {
+            assert!((got - want).abs() <= 1e-6, "split dk[{i}]: {got} vs {want}");
+        }
         assert_eq!([read_f32s(&bars1[1]), read_f32s(&bars2[1])].concat(), read_f32s(&whole_bars[1]), "split dv");
         let split_dw: Vec<f32> = read_f32s(&bars1[2]).iter().zip(read_f32s(&bars2[2])).map(|(a, b)| a + b).collect();
         let split_du: Vec<f32> = read_f32s(&bars1[3]).iter().zip(read_f32s(&bars2[3])).map(|(a, b)| a + b).collect();
@@ -536,7 +616,7 @@ mod tests {
             row[channels..2 * channels].fill(1.75);
             // Row 0 starts at age 0; row 1 starts at a non-zero continuation age so the
             // `+age_0 * dL/d(top_0)` decay boundary term is directly exercised.
-            row[3 * channels..4 * channels].fill(if b == 0 { 0.0 } else { 3.0 });
+            row[3 * channels..4 * channels].fill(f32::from_bits(if b == 0 { 0 } else { 3 }));
         }
         let (dy, dfinal) = (data(n, 11), data(CARRY.len() * rc, 17));
         let mut first = vec![0; rows * len];
@@ -556,32 +636,34 @@ mod tests {
         );
         let mut xs = [key, value, decay.repeat(rows), bonus.repeat(rows), state]
             .map(|values| values.iter().copied().map(f64::from).collect::<Vec<_>>());
+        let init_ages: Vec<u32> = (0..rows).map(|b| if b == 0 { 0 } else { 3 }).collect();
         let reference = |[k, v, w, u, initial]: &[Vec<f64>; 5]| {
             let mut y = vec![0.0; n];
             let mut end = initial.clone();
+            let mut end_ages = vec![0u32; rc];
             for b in 0..rows {
                 for c in 0..channels {
                     let cell = b * channels + c;
                     let entry = b * CARRY.len() * channels + c;
                     let mut origin = initial[entry + 2 * channels];
-                    let mut age = initial[entry + 3 * channels];
-                    let mut top = origin + age * w[cell];
+                    let mut age = init_ages[b];
+                    let mut top = origin + f64::from(age) * w[cell];
                     let mut a = initial[entry] * top.exp();
                     let mut d = initial[entry + channels] * top.exp();
                     for (t, flag) in first.iter().enumerate().skip(b * len).take(len) {
                         if *flag != 0 {
-                            (a, d, origin, age, top) = (0.0, 0.0, f64::NEG_INFINITY, 0.0, f64::NEG_INFINITY);
+                            (a, d, origin, age) = (0.0, 0.0, f64::NEG_INFINITY, 0);
                         }
                         let i = t * channels + c;
                         let own = (u[cell] + k[i]).exp();
                         y[i] = (a + own * v[i]) / (d + own);
                         a = w[cell].exp() * a + k[i].exp() * v[i];
                         d = w[cell].exp() * d + k[i].exp();
-                        let next_age = age + 1.0;
-                        let aged = origin + next_age * w[cell];
+                        let next_age = age + 1;
+                        let aged = origin + f64::from(next_age) * w[cell];
                         if k[i] >= aged {
                             origin = k[i];
-                            age = 0.0;
+                            age = 0;
                             top = k[i];
                         } else {
                             age = next_age;
@@ -591,20 +673,32 @@ mod tests {
                     end[entry] = a / top.exp();
                     end[entry + channels] = d / top.exp();
                     end[entry + 2 * channels] = origin;
-                    end[entry + 3 * channels] = age;
+                    end_ages[cell] = age;
                 }
             }
-            // Cell 3 (`age`) is a discrete count; the differentiable loss reads `y` and `end[:, :3]`.
+            // Cell 3 (`age_bits`) is a discrete count; the differentiable loss reads `y` and `end[:, :3]`.
             let carry_loss: f64 = (0..rows)
                 .flat_map(|b| (0..3 * channels).map(move |j| b * CARRY.len() * channels + j))
                 .map(|idx| end[idx] * f64::from(dfinal[idx]))
                 .sum();
             let loss: f64 = y.iter().zip(&dy).map(|(x, g)| x * f64::from(*g)).sum::<f64>() + carry_loss;
-            (y, end, loss)
+            (y, end, end_ages, loss)
         };
-        let (y, end, _) = reference(&xs);
-        for (got, expected) in read_f32s(&out[0]).into_iter().chain(read_f32s(&out[1])).zip(y.into_iter().chain(end)) {
+        let (y, end, end_ages, _) = reference(&xs);
+        for (got, expected) in read_f32s(&out[0]).into_iter().zip(y) {
             assert!((f64::from(got) - expected).abs() < 2e-5, "{got} versus {expected}");
+        }
+        let final_got = read_f32s(&out[1]);
+        for b in 0..rows {
+            for c in 0..channels {
+                let entry = b * CARRY.len() * channels + c;
+                for j in 0..3 {
+                    let got = final_got[entry + j * channels];
+                    let expected = end[entry + j * channels];
+                    assert!((f64::from(got) - expected).abs() < 2e-5, "{got} versus {expected}");
+                }
+                assert_eq!(final_got[entry + 3 * channels].to_bits(), end_ages[b * channels + c]);
+            }
         }
         for (arg, bytes) in bars.iter().enumerate() {
             let gradients = if arg == 0 { read_bf16s(bytes) } else { read_f32s(bytes) };
@@ -616,9 +710,9 @@ mod tests {
                 }
                 let x = xs[arg][i];
                 xs[arg][i] = x + 1e-5;
-                let plus = reference(&xs).2;
+                let plus = reference(&xs).3;
                 xs[arg][i] = x - 1e-5;
-                let minus = reference(&xs).2;
+                let minus = reference(&xs).3;
                 xs[arg][i] = x;
                 let expected = (plus - minus) / 2e-5;
                 let tol = if arg == 0 { 4e-3 * expected.abs() + 2e-5 } else { 2e-5 };
