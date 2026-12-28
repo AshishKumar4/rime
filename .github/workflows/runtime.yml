@@ -31,6 +31,13 @@ jobs:
         with:
           enable-cache: false
 
+      - &lock
+        id: lock
+        name: Name the crates it downloads
+        run: |
+          digest=$(python3 tools/rust_inputs.py lock-digest rust/crates/rime-runtime/Cargo.lock rust/crates/rime-pjrt-cuda/Cargo.lock)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - &cache
         name: Cache runtime Rust toolchain and registry
         uses: actions/cache@v4
@@ -40,7 +47,7 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}
+          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ steps.lock.outputs.digest }}
           restore-keys: runtime-${{ runner.os }}-
 
       - name: Restore the runtime's Cargo target

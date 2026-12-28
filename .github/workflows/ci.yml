@@ -86,6 +86,7 @@ jobs:
       actions: read
       contents: read
     outputs:
+      lock: ${{ steps.lock.outputs.digest }}
       lane: ${{ steps.plan.outputs.lane }}
       jobs: ${{ steps.plan.outputs.jobs }}
       run_clippy: ${{ steps.plan.outputs.run_clippy }}
@@ -104,6 +105,12 @@ jobs:
         with:
           fetch-depth: ${{ (!inputs.upload_artifacts && github.event_name == 'push' && github.ref == 'refs/heads/main') && '0' || '1' }}
           persist-credentials: false
+
+      # The crates Cargo.lock names, whatever this workspace's version is: a release's bump is no new toolchain.
+      - id: lock
+        run: |
+          digest=$(python3 tools/rust_inputs.py lock-digest rust/Cargo.lock)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - id: plan
         env:
@@ -149,7 +156,7 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ needs.passed.outputs.lock }}
           restore-keys: rime-rust-base-
 
       - name: Restore rolling Rust clippy target
@@ -236,7 +243,7 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ needs.passed.outputs.lock }}
           restore-keys: rime-rust-base-
 
       - name: Restore rolling Rust test target
@@ -547,7 +554,7 @@ jobs:
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/.miri-*
             ~/.cache/miri
-          key: rime-miri-${{ hashFiles('tools/miri.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
+          key: rime-miri-${{ hashFiles('tools/miri.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
           restore-keys: |
             rime-miri-
 
@@ -598,7 +605,7 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
+          key: rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
           restore-keys: |
             rime-kani-
 
@@ -671,7 +678,7 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-${{ needs.passed.outputs.lock }}
 
       # What each run adds: the crates' extractions and the proofs' builds, restored from main or an exact match
       # and saved on main only so branch runs never duplicate 175 MB copies against the repo's 10 GB cache cap.

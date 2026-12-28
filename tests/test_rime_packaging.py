@@ -612,6 +612,21 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
         assert (bumped[0] != bumped[1]) == reads
 
 
+def test_a_locks_digest_moves_with_the_crates_it_downloads_and_not_with_a_release(tmp_path: Path) -> None:
+    """The digest CI's toolchains are kept by (`tools/rust_inputs.py lock-digest`)."""
+    (tmp_path / "rust/crates/own").mkdir(parents=True)
+    (tmp_path / "rust/crates/own/Cargo.toml").write_text('[package]\nname = "own"\n')
+
+    def digest(version: str, downloaded: str) -> str:
+        (tmp_path / "rust/Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n')
+        lock = tmp_path / "rust/Cargo.lock"
+        lock.write_text(f'[[package]]\nname = "own"\nversion = "{version}"\n\n[[package]]\nname = "serde"\nversion = "{downloaded}"\n')
+        return subprocess.run([sys.executable, str(ROOT / "tools/rust_inputs.py"), "lock-digest", "rust/Cargo.lock"], cwd=tmp_path,
+                              check=True, stdout=subprocess.PIPE, text=True).stdout
+
+    assert digest("1.0.0", "1.0.1") == digest("1.0.1", "1.0.1") != digest("1.0.1", "1.0.2")
+
+
 def test_the_auditors_digest_moves_with_an_audit_and_not_with_an_emitter(tmp_path: Path) -> None:
     """The digest a run's audits are kept by (`tools/rust_inputs.py auditor-digest`) moves with each module that
     `cfg(rime_auditor)` builds and each crate it depends on, not with a module that cfg leaves out."""

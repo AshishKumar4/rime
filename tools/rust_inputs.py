@@ -9,6 +9,8 @@ Provides the single source of truth for:
   under here, which its Lean extraction (`tools/aeneas_lean.sh`) and its passes under Kani and Miri are kept by. A
   release's bump of the workspace's version moves it only where a file of the build reads that version.
 - `auditor-digest`: the same of what audits a PTX kernel, which the audits a run passed are kept by.
+- `lock-digest`: SHA-256 digest of lockfiles but for the version of the workspace's own crates, which CI's caches of
+  toolchains and downloaded crates are kept by.
 """
 
 from __future__ import annotations
@@ -160,12 +162,18 @@ def extension_digest(root: Path = Path(".")) -> bytes:
     return digest_of(root, EXTENSION_BUILD)
 
 
+def workspace(root: Path) -> tuple[str, set[str]]:
+    """The workspace's version, and the names of its crates and of those beside them."""
+    manifest = tomllib.loads((root / RUST_ROOT / "Cargo.toml").read_text())
+    crates = (root / RUST_ROOT / "crates").glob("*/Cargo.toml")
+    return manifest["workspace"]["package"]["version"], {tomllib.loads(path.read_text())["package"]["name"] for path in crates}
+
+
 def built_digest(paths: tuple[str, ...], crate: str) -> str:
     """The digest of `paths`, of the workspace's version where one of them reads it, and of the settings Cargo builds
     `crate` under."""
     built, root = hashlib.sha256(), Path(".")
-    version = tomllib.loads((root / RUST_ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    members = {tomllib.loads(path.read_text())["package"]["name"] for path in (root / RUST_ROOT / "crates").glob("*/Cargo.toml")}
+    version, members = workspace(root)
     reads = False
     for path in iter_files(root, paths):
         data = versionless(path.name, path.read_bytes(), version, members)
@@ -188,5 +196,8 @@ if __name__ == "__main__":
         print(built_digest((*crate_build(Path("."), sys.argv[2]), *sys.argv[3:]), sys.argv[2]))
     elif cmd == "auditor-digest":
         print(built_digest(auditor_build(Path(".")), "rime-ptx"))
+    elif cmd == "lock-digest" and len(sys.argv) > 2:
+        locks = (versionless("Cargo.lock", Path(lock).read_bytes(), *workspace(Path("."))) for lock in sys.argv[2:])
+        print(hashlib.sha256(b"\0".join(locks)).hexdigest())
     else:
-        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...|auditor-digest>")
+        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...|auditor-digest|lock-digest LOCK...>")
