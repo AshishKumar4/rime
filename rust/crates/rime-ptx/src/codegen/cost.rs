@@ -7981,7 +7981,7 @@ mod tests {
         // B300 dense full/relu_sq/split-K dW select 2D TMA epilogue tiles (`TmaStore`/`TmaReduceAdd`).
         for (m, n, k, out_dt, ep, expect_2cta, expect_split) in [
             (4096u32, 4096u32, 1024u32, GemmOutputDType::Bf16, GemmEpilogue::Plain, true, false),
-            (256, 256, 256, GemmOutputDType::Bf16, GemmEpilogue::ReluSq, false, false),
+            (512, 512, 256, GemmOutputDType::Bf16, GemmEpilogue::ReluSq, false, false),
             (8192, 320, 32768, GemmOutputDType::F32, GemmEpilogue::Plain, true, true),
         ] {
             let tma_req = GemmPlanRequest {
