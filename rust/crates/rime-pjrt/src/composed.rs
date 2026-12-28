@@ -795,7 +795,7 @@ impl Maker<'_> {
     }
 
     /// Compute complex operations in the real type of their components.
-    fn complex(&mut self, node: &Node, origins: &mut BTreeMap<Value, Origin>) -> bool {
+    fn complex(&mut self, node: &Node, origins: &mut Origins) -> bool {
         let is_complex = |maker: &Self, value: &Value| maker.values[*value].element.class() == Class::Complex;
         if !node.operands.iter().chain(&node.results).any(|value| is_complex(self, value)) {
             return false;
@@ -1984,8 +1984,10 @@ const SECTOR: u64 = 32;
 /// How far along each of its dimensions elements of a value are read.
 type Ends = HashMap<Value, Vec<u64>>;
 
+type Origins = BTreeMap<Value, Origin>;
+
 /// Has `each` write what stands for every node of `program`. It is given the ends of what the same body reads.
-fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, &mut BTreeMap<Value, Origin>, Node)) {
+fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, &mut Origins, Node)) {
     for body in 0..program.bodies.len() {
         let read = read_to(&program.bodies[body], &program.values);
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
@@ -2034,7 +2036,7 @@ impl Maker<'_> {
         sole_transpose: &HashSet<Value>,
         device: &DeviceTarget,
         deterministic: bool,
-        origins: &mut BTreeMap<Value, Origin>,
+        origins: &mut Origins,
     ) -> Result<bool, Error> {
         let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
             return Ok(false);

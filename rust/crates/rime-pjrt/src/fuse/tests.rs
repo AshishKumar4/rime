@@ -5696,12 +5696,12 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
     }
 
     // 9. User scopes containing `rematted_computation` as a substring (e.g. `non_rematted_computation`)
-    //    must classify as Original, never Recomputed, on Host, Device GEMM, and folded Device dots.
+    //    must classify as Original, never Recomputed, on Host, Device GEMM (BF16), and folded Device dots.
     {
         let dot_f = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
         let mut m = Maker::new(208484);
-        let a = m.param(Element::F32, &[64, 128]);
-        let w = m.param(Element::F32, &[128, 128]);
+        let a = m.param(Element::Bf16, &[64, 128]);
+        let w = m.param(Element::Bf16, &[128, 128]);
         let ta = m.param(Element::F32, &[4, 4]);
         let tw = m.param(Element::F32, &[4, 4]);
         let big = m.op(0, Op::Dot(dot_f.clone()), &[a, w], (Element::F32, &[64, 128]));
@@ -5717,6 +5717,9 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
         let want = 2.0 * (64.0 * 128.0 * 128.0 + 4.0 * 4.0 * 4.0);
         for target in [Target::default(), b200.clone()] {
             let compiled = compile(prog.clone(), &Options::default(), &target).expect("compile non_rematted scope");
+            if target.device.is_some() {
+                assert!(launch_names(&compiled).contains(&"rime.gemm".to_string()), "BF16 dot must hit GEMM path");
+            }
             let cost = crate::plan::cost_analysis(&compiled);
             assert_eq!(cost.hardware_flops, want);
             assert_eq!(cost.model_flops, Some(want), "non_rematted_computation must not match rematted_computation");
