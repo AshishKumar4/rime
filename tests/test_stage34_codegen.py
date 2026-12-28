@@ -1177,23 +1177,27 @@ def unemitted(walk: dict) -> dict:
 
 
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
-    # A chunked forward launch's plan is the kernel its emitter makes, across SMs, a tail chunk (T=192) and value
-    # blocks of one head's columns.
-    for sm, stage, kind, seq_len, dk, dv in (
-        ("sm_103a", "wu", "chunk_intra", 2048, 128, 128),
-        ("sm_103a", "wu", "chunk_intra", 192, 128, 128),
-        ("sm_103a", "h", "chunk_state", 2048, 128, 8),
-        ("sm_103a", "o", "chunk_out", 64, 256, 64),
-        ("sm_90a", "h", "chunk_state", 2048, 64, 96),
-        ("sm_89", "o", "chunk_out", 2048, 64, 64),
+    # A chunked forward launch's plan is the kernel its emitter makes, across SMs, a tail chunk (T=193) and a value
+    # block of a head's whole 256 columns, which the output launch lays in 64-column slices.
+    for sm, stage, kind, seq_len, dk, dv, block in (
+        ("sm_103a", "wu", "chunk_intra", 2048, 128, 128, 0),
+        ("sm_103a", "wu", "chunk_intra", 193, 128, 128, 0),
+        ("sm_103a", "h", "chunk_state", 2048, 128, 16, 0),
+        ("sm_103a", "o", "chunk_out", 256, 64, 256, 256),
+        ("sm_90a", "h", "chunk_state", 2048, 64, 96, 0),
+        ("sm_89", "o", "chunk_out", 2048, 64, 64, 0),
     ):
-        plan_rec = rime.codegen_plan_recurrence_launch(sm, 2, seq_len, 16, dk, dv, kind=kind, decay="per_key_dim")
-        emitted = rime.codegen_emit_recurrence_chunk_fwd_ptx(sm, 2, seq_len, 16, dk, dv, stage=stage, decay="per_key_dim")
+        plan_rec = rime.codegen_plan_recurrence_launch(
+            sm, 2, seq_len, 8, dk, dv, kind=kind, decay="per_key_dim", requested_value_block=block
+        )
+        emitted = rime.codegen_emit_recurrence_chunk_fwd_ptx(
+            sm, 2, seq_len, 8, dk, dv, stage=stage, decay="per_key_dim", requested_value_block=block
+        )
         assert plan_rec["admitted"] is True and plan_rec["chunk_size"] == 64
         assert plan_rec["smem_bytes"] == emitted["smem_bytes"]
         assert plan_rec["tmem_columns"] == emitted["tmem_columns"] == 0
         assert plan_rec["threads_per_block"] == emitted["threads_per_block"]
-        assert dv % plan_rec["value_block"] == 0
+        assert dv % plan_rec["value_block"] == 0 and plan_rec["value_block"] == (block or plan_rec["value_block"])
 
     # Explicit scope enforcement (verdict `{admitted: False, reason: ...}`) & arbitrary long-tap conv1d (W=31).
     for bad_rec in (
