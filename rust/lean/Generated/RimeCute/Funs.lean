@@ -3457,6 +3457,31 @@ def layout.AxisProjection.project
   (self : layout.AxisProjection) (rank : Std.U64) : Result Std.U64 := do
   layout.AxisProjection.project_loop self rank 0#u64 0#usize
 
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::tuple]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.IntTuple.tuple
+  (items : alloc.vec.Vec layout.IntTuple) : Result layout.IntTuple := do
+  ok (layout.IntTuple.Tuple items)
+
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::pair]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.IntTuple.pair
+  (a : layout.IntTuple) (b : layout.IntTuple) : Result layout.IntTuple := do
+  let items := alloc.vec.Vec.with_capacity layout.IntTuple 2#usize
+  let items1 ← alloc.vec.Vec.push items a
+  let items2 ← alloc.vec.Vec.push items1 b
+  ok (layout.IntTuple.Tuple items2)
+
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::rank]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.IntTuple.rank (self : layout.IntTuple) : Result Std.Usize := do
+  match self with
+  | layout.IntTuple.Leaf _ => ok 1#usize
+  | layout.IntTuple.Tuple v => ok (alloc.vec.Vec.len v)
+
 mutual
 
 /-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent_range]:
@@ -3564,6 +3589,106 @@ def layout.Layout.new
     else ok (core.result.Result.Ok { shape, stride })
   else ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
 
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::from_flat]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.Layout.from_flat_loop.body
+  (v : alloc.vec.Vec layout.Mode) (shapes : alloc.vec.Vec layout.IntTuple)
+  (strides : alloc.vec.Vec layout.IntTuple) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec layout.IntTuple) × (alloc.vec.Vec
+    layout.IntTuple) × Std.Usize) ((alloc.vec.Vec layout.IntTuple) ×
+    (alloc.vec.Vec layout.IntTuple)))
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let m ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode) v
+        i
+    let shapes1 ← alloc.vec.Vec.push shapes (layout.IntTuple.Leaf m.shape)
+    let strides1 ← alloc.vec.Vec.push strides (layout.IntTuple.Leaf m.stride)
+    let i2 ← i + 1#usize
+    ok (cont (shapes1, strides1, i2))
+  else ok (done (shapes, strides))
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::from_flat]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.Layout.from_flat_loop
+  (v : alloc.vec.Vec layout.Mode) (shapes : alloc.vec.Vec layout.IntTuple)
+  (strides : alloc.vec.Vec layout.IntTuple) (i : Std.Usize) :
+  Result ((alloc.vec.Vec layout.IntTuple) × (alloc.vec.Vec layout.IntTuple))
+  := do
+  loop
+    (fun (shapes1, strides1, i1) => layout.Layout.from_flat_loop.body v shapes1
+      strides1 i1)
+    (shapes, strides, i)
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::from_flat]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.from_flat
+  (flat : layout.FlatLayout) :
+  Result (core.result.Result layout.Layout layout.LayoutError)
+  := do
+  let i := alloc.vec.Vec.len flat.modes
+  if i = 1#usize
+  then
+    let m ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode)
+        flat.modes 0#usize
+    layout.Layout.new (layout.IntTuple.Leaf m.shape) (layout.IntTuple.Leaf
+      m.stride)
+  else
+    let i1 := alloc.vec.Vec.len flat.modes
+    let shapes := alloc.vec.Vec.with_capacity layout.IntTuple i1
+    let i2 := alloc.vec.Vec.len flat.modes
+    let strides := alloc.vec.Vec.with_capacity layout.IntTuple i2
+    let (shapes1, strides1) ←
+      layout.Layout.from_flat_loop flat.modes shapes strides 0#usize
+    layout.Layout.new (layout.IntTuple.Tuple shapes1) (layout.IntTuple.Tuple
+      strides1)
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::col_major]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.col_major
+  (extents : Slice Std.U64) :
+  Result (core.result.Result layout.Layout layout.LayoutError)
+  := do
+  let r ← layout.FlatLayout.compact_col_major extents
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    layout.Layout.from_flat val
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::row_major]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.row_major
+  (extents : Slice Std.U64) :
+  Result (core.result.Result layout.Layout layout.LayoutError)
+  := do
+  let r ← layout.FlatLayout.compact_row_major extents
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    layout.Layout.from_flat val
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::rank]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.rank (self : layout.Layout) : Result Std.Usize := do
+  layout.IntTuple.rank self.shape
+
 /-- [rime_cute::layout::{rime_cute::layout::Layout}::cosize]:
     Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
@@ -3579,6 +3704,131 @@ def layout.Layout.cosize
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Std.U64 (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::coalesce]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.coalesce
+  (self : layout.Layout) :
+  Result (core.result.Result layout.Layout layout.LayoutError)
+  := do
+  let r ← layout.Layout.flatten self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← layout.FlatLayout.coalesce val
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      layout.Layout.from_flat val1
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        layout.Layout (core.convert.FromSame layout.LayoutError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::complement]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.complement
+  (self : layout.Layout) (cotarget : Std.U64) :
+  Result (core.result.Result layout.Layout layout.LayoutError)
+  := do
+  let r ← layout.Layout.flatten self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← layout.FlatLayout.complement val cotarget
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      layout.Layout.from_flat val1
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        layout.Layout (core.convert.FromSame layout.LayoutError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::logical_product]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.logical_product
+  (self : layout.Layout) (tiler : layout.Layout) :
+  Result (core.result.Result layout.Layout layout.LayoutError)
+  := do
+  let r ← layout.Layout.flatten self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← layout.Layout.flatten tiler
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let r2 ← layout.FlatLayout.logical_product val val1
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (base, rep) := val2
+        let r3 ← layout.Layout.from_flat base
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let r4 ← layout.Layout.from_flat rep
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val4 =>
+            let it ← layout.IntTuple.pair val3.shape val4.shape
+            let it1 ← layout.IntTuple.pair val3.stride val4.stride
+            layout.Layout.new it it1
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              layout.Layout (core.convert.FromSame layout.LayoutError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            layout.Layout (core.convert.FromSame layout.LayoutError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          layout.Layout (core.convert.FromSame layout.LayoutError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        layout.Layout (core.convert.FromSame layout.LayoutError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::contiguous_stride]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.contiguous_stride
+  (self : layout.Layout) :
+  Result (core.result.Result (Option Std.U64) layout.LayoutError)
+  := do
+  let r ← layout.Layout.flatten self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    layout.FlatLayout.contiguous_stride val
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Option Std.U64) (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::Layout}::is_contiguous]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.Layout.is_contiguous
+  (self : layout.Layout) :
+  Result (core.result.Result Bool layout.LayoutError)
+  := do
+  let r ← layout.Layout.flatten self
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    layout.FlatLayout.is_contiguous val
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Bool (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::mma::{rime_cute::mma::MmaOperandType}::elem_bits]:
     Source: 'crates/rime-cute/src/mma.rs'
@@ -3891,6 +4141,32 @@ def storage.SmemStorage.overlay
     | core.result.Result.Ok _ => ok (core.result.Result.Ok (), self1)
     | core.result.Result.Err error => ok (core.result.Result.Err error, self1)
 
+/-- [rime_cute::subbyte::{rime_cute::subbyte::ElementBits}::elems_per_byte]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.ElementBits.elems_per_byte
+  (self : subbyte.ElementBits) : Result Std.U32 := do
+  match self with
+  | subbyte.ElementBits.Bits2 => ok 4#u32
+  | subbyte.ElementBits.Bits4 => ok 2#u32
+  | subbyte.ElementBits.Bits8 => ok 1#u32
+  | subbyte.ElementBits.Bits16 => ok 1#u32
+  | subbyte.ElementBits.Bits32 => ok 1#u32
+  | subbyte.ElementBits.Bits64 => ok 1#u32
+
+/-- [rime_cute::subbyte::{rime_cute::subbyte::ElementBits}::whole_bytes]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.ElementBits.whole_bytes
+  (self : subbyte.ElementBits) : Result (Option Std.U32) := do
+  match self with
+  | subbyte.ElementBits.Bits2 => ok none
+  | subbyte.ElementBits.Bits4 => ok none
+  | subbyte.ElementBits.Bits8 => ok (some 1#u32)
+  | subbyte.ElementBits.Bits16 => ok (some 2#u32)
+  | subbyte.ElementBits.Bits32 => ok (some 4#u32)
+  | subbyte.ElementBits.Bits64 => ok (some 8#u32)
+
 /-- [rime_cute::subbyte::packed_row_bytes_checked]:
     Source: 'crates/rime-cute/src/subbyte.rs'
     Visibility: public -/
@@ -3909,6 +4185,37 @@ def subbyte.packed_row_bytes_checked
     then let i2 ← total_bits / 8#u64
          ok (some i2)
     else ok none
+
+/-- [rime_cute::subbyte::{rime_cute::subbyte::BlockScaleKind}::elem_bits]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.BlockScaleKind.elem_bits
+  (self : subbyte.BlockScaleKind) : Result subbyte.ElementBits := do
+  match self with
+  | subbyte.BlockScaleKind.MxFp8 => ok subbyte.ElementBits.Bits8
+  | subbyte.BlockScaleKind.NvFp4 => ok subbyte.ElementBits.Bits4
+  | subbyte.BlockScaleKind.MxFp4 => ok subbyte.ElementBits.Bits4
+  | subbyte.BlockScaleKind.Ternary _ => ok subbyte.ElementBits.Bits2
+
+/-- [rime_cute::subbyte::{rime_cute::subbyte::BlockScaleKind}::scale_group_size]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.BlockScaleKind.scale_group_size
+  (self : subbyte.BlockScaleKind) : Result Std.U32 := do
+  match self with
+  | subbyte.BlockScaleKind.MxFp8 => ok 32#u32
+  | subbyte.BlockScaleKind.NvFp4 => ok 16#u32
+  | subbyte.BlockScaleKind.MxFp4 => ok 32#u32
+  | subbyte.BlockScaleKind.Ternary group_size => ok group_size
+
+/-- [rime_cute::subbyte::{rime_cute::subbyte::PackedLayout}::new]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.PackedLayout.new
+  (elem : subbyte.ElementBits) (layout1 : layout.Layout) :
+  Result subbyte.PackedLayout
+  := do
+  ok { elem, layout := layout1 }
 
 /-- [rime_cute::subbyte::{rime_cute::subbyte::PackedLayout}::byte_and_bit_offset]:
     Source: 'crates/rime-cute/src/subbyte.rs'
@@ -4001,6 +4308,59 @@ def subbyte.block_scale_tiled_offset_128x4
           match o4 with
           | none => ok none
           | some in_tile1 => ok (U64.checked_add tile_base in_tile1)
+
+/-- [rime_cute::subbyte::blackwell_scale_factor_layout_128x4]:
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+def subbyte.blackwell_scale_factor_layout_128x4
+  (m_tiles : Std.U64) (k_sf_tiles : Std.U64) :
+  Result (core.result.Result layout.Layout layout.LayoutError)
+  := do
+  if m_tiles = 0#u64
+  then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
+  else
+    if k_sf_tiles = 0#u64
+    then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
+    else
+      let o ← lift (U64.checked_mul k_sf_tiles 512#u64)
+      let r ← core.option.Option.ok_or o layout.LayoutError.Overflow
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let m_shapes := alloc.vec.Vec.with_capacity layout.IntTuple 3#usize
+        let m_shapes1 ←
+          alloc.vec.Vec.push m_shapes (layout.IntTuple.Leaf 32#u64)
+        let m_shapes2 ←
+          alloc.vec.Vec.push m_shapes1 (layout.IntTuple.Leaf 4#u64)
+        let m_shapes3 ←
+          alloc.vec.Vec.push m_shapes2 (layout.IntTuple.Leaf m_tiles)
+        let k_shapes := alloc.vec.Vec.with_capacity layout.IntTuple 2#usize
+        let k_shapes1 ←
+          alloc.vec.Vec.push k_shapes (layout.IntTuple.Leaf 4#u64)
+        let k_shapes2 ←
+          alloc.vec.Vec.push k_shapes1 (layout.IntTuple.Leaf k_sf_tiles)
+        let it ← layout.IntTuple.tuple m_shapes3
+        let it1 ← layout.IntTuple.tuple k_shapes2
+        let shape ← layout.IntTuple.pair it it1
+        let m_strides := alloc.vec.Vec.with_capacity layout.IntTuple 3#usize
+        let m_strides1 ←
+          alloc.vec.Vec.push m_strides (layout.IntTuple.Leaf 16#u64)
+        let m_strides2 ←
+          alloc.vec.Vec.push m_strides1 (layout.IntTuple.Leaf 4#u64)
+        let m_strides3 ←
+          alloc.vec.Vec.push m_strides2 (layout.IntTuple.Leaf val)
+        let k_strides := alloc.vec.Vec.with_capacity layout.IntTuple 2#usize
+        let k_strides1 ←
+          alloc.vec.Vec.push k_strides (layout.IntTuple.Leaf 1#u64)
+        let k_strides2 ←
+          alloc.vec.Vec.push k_strides1 (layout.IntTuple.Leaf 512#u64)
+        let it2 ← layout.IntTuple.tuple m_strides3
+        let it3 ← layout.IntTuple.tuple k_strides2
+        let stride ← layout.IntTuple.pair it2 it3
+        layout.Layout.new shape stride
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          layout.Layout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::subbyte::blackwell_scale_factor_flat_128x4]:
     Source: 'crates/rime-cute/src/subbyte.rs'

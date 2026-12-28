@@ -731,7 +731,10 @@ impl IntTuple {
     }
 
     pub fn pair(a: IntTuple, b: IntTuple) -> Self {
-        Self::Tuple(vec![a, b])
+        let mut items = Vec::with_capacity(2);
+        items.push(a);
+        items.push(b);
+        Self::Tuple(items)
     }
 
     /// Top-level rank (1 for a leaf, `items.len()` for a tuple).
@@ -865,8 +868,14 @@ impl Layout {
                 IntTuple::Leaf(flat.modes[0].stride),
             )
         } else {
-            let shapes = flat.modes.iter().map(|m| IntTuple::Leaf(m.shape)).collect();
-            let strides = flat.modes.iter().map(|m| IntTuple::Leaf(m.stride)).collect();
+            let mut shapes = Vec::with_capacity(flat.modes.len());
+            let mut strides = Vec::with_capacity(flat.modes.len());
+            let mut i = 0usize;
+            while i < flat.modes.len() {
+                shapes.push(IntTuple::Leaf(flat.modes[i].shape));
+                strides.push(IntTuple::Leaf(flat.modes[i].stride));
+                i += 1;
+            }
             Self::new(IntTuple::Tuple(shapes), IntTuple::Tuple(strides))
         }
     }

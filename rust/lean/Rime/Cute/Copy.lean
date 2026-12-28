@@ -178,27 +178,27 @@ decreasing_by
   · simp_wf
 end
 
-private theorem intTupleCongruent_leaf_leaf (a b : Std.U64) :
+theorem intTupleCongruent_leaf_leaf (a b : Std.U64) :
     intTupleCongruent (.Leaf a) (.Leaf b) = true := by
   unfold intTupleCongruent; rfl
 
-private theorem intTupleCongruent_leaf_tuple (a : Std.U64) (b : alloc.vec.Vec layout.IntTuple) :
+theorem intTupleCongruent_leaf_tuple (a : Std.U64) (b : alloc.vec.Vec layout.IntTuple) :
     intTupleCongruent (.Leaf a) (.Tuple b) = false := by
   unfold intTupleCongruent; rfl
 
-private theorem intTupleCongruent_tuple_leaf (a : alloc.vec.Vec layout.IntTuple) (b : Std.U64) :
+theorem intTupleCongruent_tuple_leaf (a : alloc.vec.Vec layout.IntTuple) (b : Std.U64) :
     intTupleCongruent (.Tuple a) (.Leaf b) = false := by
   unfold intTupleCongruent; rfl
 
-private theorem intTupleCongruent_tuple_tuple (a b : alloc.vec.Vec layout.IntTuple) :
+theorem intTupleCongruent_tuple_tuple (a b : alloc.vec.Vec layout.IntTuple) :
     intTupleCongruent (.Tuple a) (.Tuple b) =
       (a.val.length == b.val.length && intTupleListCongruent a.val b.val) := by
   unfold intTupleCongruent; rfl
 
-private theorem intTupleListCongruent_nil : intTupleListCongruent [] [] = true := by
+theorem intTupleListCongruent_nil : intTupleListCongruent [] [] = true := by
   unfold intTupleListCongruent; rfl
 
-private theorem intTupleListCongruent_cons (x y : layout.IntTuple) (xs ys : List layout.IntTuple) :
+theorem intTupleListCongruent_cons (x y : layout.IntTuple) (xs ys : List layout.IntTuple) :
     intTupleListCongruent (x :: xs) (y :: ys) =
       (intTupleCongruent x y && intTupleListCongruent xs ys) := by
   conv_lhs => unfold intTupleListCongruent
@@ -217,17 +217,17 @@ private theorem u64ListProd_pos (l : List Std.U64) (h : ∀ x ∈ l, 0 < x.val) 
     simp only [u64ListProd]
     exact Nat.mul_pos (h x (List.mem_cons_self ..)) (ih fun y hy => h y (List.mem_cons_of_mem x hy))
 
-private theorem intTupleLeaves_leaf (v : Std.U64) : intTupleLeaves (.Leaf v) = [v] := by
+theorem intTupleLeaves_leaf (v : Std.U64) : intTupleLeaves (.Leaf v) = [v] := by
   unfold intTupleLeaves; rfl
 
-private theorem intTupleLeaves_tuple (items : alloc.vec.Vec layout.IntTuple) :
+theorem intTupleLeaves_tuple (items : alloc.vec.Vec layout.IntTuple) :
     intTupleLeaves (.Tuple items) = intTupleListLeaves items.val := by
   unfold intTupleLeaves; rfl
 
-private theorem intTupleListLeaves_nil : intTupleListLeaves [] = [] := by
+theorem intTupleListLeaves_nil : intTupleListLeaves [] = [] := by
   unfold intTupleListLeaves; rfl
 
-private theorem intTupleListLeaves_cons (t : layout.IntTuple) (ts : List layout.IntTuple) :
+theorem intTupleListLeaves_cons (t : layout.IntTuple) (ts : List layout.IntTuple) :
     intTupleListLeaves (t :: ts) = intTupleLeaves t ++ intTupleListLeaves ts := by
   conv_lhs => unfold intTupleListLeaves
 
