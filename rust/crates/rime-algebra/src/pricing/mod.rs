@@ -1249,6 +1249,8 @@ pub struct FusedEquationSpec {
 struct FusedExprKey<'a> {
     prim_name: &'a str,
     canon_in_ids: Vec<i64>,
+    in_shapes: &'a [Vec<usize>],
+    in_dtypes: &'a [String],
     out_shapes: &'a [Vec<usize>],
     out_dtypes: &'a [String],
     reduce_axes: Option<&'a [usize]>,
@@ -1414,9 +1416,9 @@ pub fn price_fused_equations(
             continue;
         }
 
-        // Validate mandatory structural discriminators before CSE sharing so semantically distinct
-        // ops (e.g. reductions on different axes or square transposes without `param_key`) never
-        // share a key.
+        // Validate mandatory structural discriminators and declared dot/reduction contracts BEFORE
+        // CSE lookup so malformed duplicates never hit a prior entry and semantically distinct ops
+        // (reductions on different axes, reshapes with `dimensions`, square transposes) never merge.
         let is_red = is_reduction_prim(&eq.prim_name);
         if is_red {
             let (Some(in_sh), Some(out_sh)) = (eq.in_shapes.first(), eq.out_shapes.first()) else {
@@ -1440,9 +1442,55 @@ pub fn price_fused_equations(
                 ));
             }
         }
-        let needs_param_key = matches!(
+        let is_dot = eq.prim_name == "dot_general";
+        if is_dot {
+            let (Some(left), Some(right)) = (eq.in_shapes.first(), eq.in_shapes.get(1)) else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} requires 2 input shapes"
+                ));
+            };
+            let Some(ref prod) = eq.product else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} missing 'product' metadata"
+                ));
+            };
+            if eq.in_dtypes.len() != 2
+                || eq.in_dtypes[0] != prod.lhs_dtype
+                || eq.in_dtypes[1] != prod.rhs_dtype
+            {
+                return Err(format!(
+                    "dot_general equation {eq_idx} in_dtypes {:?} disagrees with product ({:?}, {:?})",
+                    eq.in_dtypes, prod.lhs_dtype, prod.rhs_dtype
+                ));
+            }
+            if eq.out_dtypes.len() != 1 || eq.out_dtypes[0] != prod.made_dtype {
+                return Err(format!(
+                    "dot_general equation {eq_idx} out_dtypes {:?} disagrees with product made_dtype {:?}",
+                    eq.out_dtypes, prod.made_dtype
+                ));
+            }
+            let Some(expected_out) = crate::validate::kernel::dot_shape(
+                left,
+                right,
+                &prod.lhs_batch,
+                &prod.rhs_batch,
+                &prod.lhs_contracted,
+                &prod.rhs_contracted,
+            ) else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} has invalid batch/contracted axes for shapes {left:?} and {right:?}"
+                ));
+            };
+            if eq.out_shapes.as_slice() != [expected_out.as_slice()] {
+                return Err(format!(
+                    "dot_general equation {eq_idx} out_shapes {:?} disagrees with dot_shape {:?}",
+                    eq.out_shapes, expected_out
+                ));
+            }
+        }
+        let is_shape = matches!(
             eq.prim_name.as_str(),
-            "broadcast_in_dim" | "transpose" | "squeeze"
+            "broadcast_in_dim" | "reshape" | "transpose" | "squeeze"
         );
 
         // Semantic CSE matching `terms.py` hash-consing: canonicalize operands and deduplicate
@@ -1452,11 +1500,13 @@ pub fn price_fused_equations(
             .iter()
             .map(|id| *canon_val.get(id).unwrap_or(id))
             .collect();
-        let can_share = !eq.out_ids.is_empty() && (!needs_param_key || eq.param_key.is_some());
+        let can_share = !eq.out_ids.is_empty() && (!is_shape || eq.param_key.is_some());
         if can_share {
             let expr_key = FusedExprKey {
                 prim_name: &eq.prim_name,
                 canon_in_ids,
+                in_shapes: &eq.in_shapes,
+                in_dtypes: &eq.in_dtypes,
                 out_shapes: &eq.out_shapes,
                 out_dtypes: &eq.out_dtypes,
                 reduce_axes: eq.reduce_axes.as_deref(),
@@ -1483,10 +1533,7 @@ pub fn price_fused_equations(
             }
         }
 
-        if matches!(
-            eq.prim_name.as_str(),
-            "broadcast_in_dim" | "reshape" | "transpose" | "squeeze"
-        ) {
+        if is_shape {
             continue;
         }
 
@@ -1504,46 +1551,12 @@ pub fn price_fused_equations(
             continue;
         }
 
-        if eq.prim_name == "dot_general" {
-            let (Some(left), Some(right)) = (eq.in_shapes.first(), eq.in_shapes.get(1)) else {
-                return Err(format!(
-                    "dot_general equation {eq_idx} requires 2 input shapes"
-                ));
-            };
-            let Some(ref prod) = eq.product else {
-                return Err(format!(
-                    "dot_general equation {eq_idx} missing 'product' metadata"
-                ));
-            };
-            if eq.in_dtypes.len() != 2
-                || eq.in_dtypes[0] != prod.lhs_dtype
-                || eq.in_dtypes[1] != prod.rhs_dtype
-            {
-                return Err(format!(
-                    "dot_general equation {eq_idx} in_dtypes {:?} disagrees with product ({:?}, {:?})",
-                    eq.in_dtypes, prod.lhs_dtype, prod.rhs_dtype
-                ));
-            }
-            if eq.out_dtypes.len() != 1 || eq.out_dtypes[0] != prod.made_dtype {
-                return Err(format!(
-                    "dot_general equation {eq_idx} out_dtypes {:?} disagrees with product made_dtype {:?}",
-                    eq.out_dtypes, prod.made_dtype
-                ));
-            }
-            let Some((w, extra, expected_out)) =
-                price_dot_work(left, right, prod, forms_table, target.spec())
+        if is_dot {
+            let prod = eq.product.as_ref().expect("validated above");
+            let (w, extra, _) =
+                price_dot_work(&eq.in_shapes[0], &eq.in_shapes[1], prod, forms_table, target.spec())
                     .map_err(|e| e.to_string())?
-            else {
-                return Err(format!(
-                    "dot_general equation {eq_idx} has invalid batch/contracted axes for shapes {left:?} and {right:?}"
-                ));
-            };
-            if eq.out_shapes.as_slice() != [expected_out.as_slice()] {
-                return Err(format!(
-                    "dot_general equation {eq_idx} out_shapes {:?} disagrees with dot_shape {:?}",
-                    eq.out_shapes, expected_out
-                ));
-            }
+                    .expect("dot_shape validated above");
             acc.add(&w, extra).map_err(|e| e.to_string())?;
             continue;
         }
@@ -2794,13 +2807,22 @@ mod tests {
         t2_diff.param_key = Some("0,1".into());
         let (w_tr_diff, _, _) = price_fused_equations(&[t1.clone(), t2_diff, rt1.clone(), rt2.clone()], &[], &priced, 1.0, FormsTable::None).unwrap();
         assert_eq!(w_tr_diff.kernels, 2.0);
-        // Square transposes with omitted `param_key` never falsely merge.
+        // Square transposes and reshapes with omitted `param_key` never falsely merge.
         let mut t1_nokey = t1;
         t1_nokey.param_key = None;
         let mut t2_nokey = t1_nokey.clone();
         t2_nokey.out_ids = vec![21];
-        let (w_tr_nokey, _, _) = price_fused_equations(&[t1_nokey, t2_nokey, rt1, rt2], &[], &priced, 1.0, FormsTable::None).unwrap();
+        let (w_tr_nokey, _, _) = price_fused_equations(&[t1_nokey, t2_nokey, rt1.clone(), rt2.clone()], &[], &priced, 1.0, FormsTable::None).unwrap();
         assert_eq!(w_tr_nokey.kernels, 2.0);
+        let rs1 = make_eq("reshape", vec![0], vec![20], vec![vec![2, 3]], vec!["float32"], vec![vec![3, 2]], vec!["float32"]);
+        let rs2 = make_eq("reshape", vec![0], vec![21], vec![vec![2, 3]], vec!["float32"], vec![vec![3, 2]], vec!["float32"]);
+        let mut rrs1 = make_eq("reduce_sum", vec![20], vec![22], vec![vec![3, 2]], vec!["float32"], vec![vec![3]], vec!["float32"]);
+        rrs1.reduce_axes = Some(vec![1]);
+        let mut rrs2 = rrs1.clone();
+        rrs2.in_ids = vec![21];
+        rrs2.out_ids = vec![23];
+        let (w_rs_nokey, _, _) = price_fused_equations(&[rs1, rs2, rrs1, rrs2], &[], &priced, 1.0, FormsTable::None).unwrap();
+        assert_eq!(w_rs_nokey.kernels, 2.0);
 
         // 3. Reduction + dot_general + opaque entrywise (reduce_precision) + opaque multi-out with dead slot.
         let dot_prod = ProductParamInfo {
@@ -2854,9 +2876,12 @@ mod tests {
         bad_dot_shape.out_shapes = vec![vec![16, 32]];
         assert!(price_fused_equations(&[bad_dot_shape], &[], &priced, 1.0, FormsTable::None).is_err());
 
-        let mut bad_dot_dt = dot;
+        let mut bad_dot_dt = dot.clone();
         bad_dot_dt.in_dtypes = vec!["float32".into(), "bfloat16".into()];
-        assert!(price_fused_equations(&[bad_dot_dt], &[], &priced, 1.0, FormsTable::None).is_err());
+        assert!(price_fused_equations(&[bad_dot_dt.clone()], &[], &priced, 1.0, FormsTable::None).is_err());
+        // A malformed duplicate dot after a valid dot must still fail validation, not hit CSE.
+        bad_dot_dt.out_ids = vec![99];
+        assert!(price_fused_equations(&[dot, bad_dot_dt], &[], &priced, 1.0, FormsTable::None).is_err());
 
         let tpu = rime_facts::catalog::target_by_generation("v5e").unwrap();
         let priced_tpu = PricedTarget::new(tpu).unwrap();
