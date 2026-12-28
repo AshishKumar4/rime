@@ -412,16 +412,14 @@ impl Writer<'_> {
             op => op.clone(),
         };
         // Keep narrow (`Bf16`/`F16`) folded grouped products and their contracting reduction in F32
-        // so partial sums never round or overflow in 16-bit before reducing across ranks; narrow once
-        // right after the contracted axes are reduced.
-        let widen_grouped = matches!(node.op, Op::Grouped(_))
-            && folds
-            && node.results.len() == 1
-            && made[0].kept(&self.held(node.results[0])).is_empty()
-            && matches!(self.from.values[node.results[0]].element, Element::Bf16 | Element::F16);
+        // (sharing `Site::folded_result_element` with PBQP pricing) so partial sums never round or
+        // overflow in 16-bit before reducing across ranks; narrow once after contracted axes reduce.
+        let widen_to = (node.results.len() == 1)
+            .then(|| site.folded_result_element(division, &made[0], self.held(node.results[0])))
+            .flatten();
         let parts = |writer: &mut Self, held: &Held, value: &Value| {
             let shape = &writer.from.values[*value];
-            let element = if widen_grouped { Element::F32 } else { shape.element };
+            let element = widen_to.unwrap_or(shape.element);
             let dims = writer.part(shape, &held.dims);
             writer.value(element, dims)
         };
@@ -435,10 +433,9 @@ impl Writer<'_> {
             if let Op::Iota { dim } = &node.op {
                 own = self.count_on(scope, own, *dim, &made[nth].dims[*dim]);
             }
-            let exchange_shape = if widen_grouped {
-                Shape { element: Element::F32, dims: shape.dims.clone() }
-            } else {
-                shape.clone()
+            let exchange_shape = match widen_to {
+                Some(element) => Shape { element, dims: shape.dims.clone() },
+                None => shape.clone(),
             };
             own = match (&node.op, found) {
                 (Op::Gather(gather), Some(has)) => {
@@ -449,7 +446,7 @@ impl Writer<'_> {
                 }
                 _ => self.exchanged(scope, own, &exchange_shape, &made[nth], &between)?,
             };
-            if widen_grouped {
+            if widen_to.is_some() {
                 let dims = self.to.values[own].dims.clone();
                 own = self.op(scope, Op::Convert, &[own], (shape.element, dims));
             }

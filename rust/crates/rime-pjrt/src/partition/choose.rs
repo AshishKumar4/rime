@@ -111,6 +111,9 @@ pub(super) struct Site {
     /// Row dimensions and full result extents of a tensor-core candidate's result.
     /// Dimensions before `rows` are batch/groups, after them columns.
     matrix: Option<Matrix>,
+    /// `(wide, narrow)` element pair for a narrow (`Bf16`/`F16`) `Op::Grouped` whose folded
+    /// partial sums and reduction stay in `wide` (`F32`) before narrowing once (`folded_result_element`).
+    widen_folded: Option<(Element, Element)>,
     /// How large each tensor is.
     bytes: Vec<f64>,
 }
@@ -568,7 +571,7 @@ impl Layout {
         for site in &self.sites {
             let results = &site.tensors[site.rule.operands.len()..];
             if results.iter().any(|class| self.classes[*class].ahead.is_none()) {
-                let work = whole.work(site, &vec![Vec::new(); site.rule.factors.len()]) / f64::from(grid.devices);
+                let work = whole.work(site, &vec![Vec::new(); site.rule.factors.len()], 1.0) / f64::from(grid.devices);
                 *hidden.entry(site.place.0).or_default() += if work.is_finite() { work } else { 0.0 };
             }
         }
@@ -694,12 +697,26 @@ impl Layout {
             let shares = (0..site.rule.shares.len()).filter(shares).map(Over::Shares);
             let all: Vec<Option<Over>> = factors.chain(shares).map(Some).chain([None]).collect();
             let divisions: Vec<Division> = all.iter().map(|over| self.divided(site, axis, *over)).collect();
-            let own = divisions.iter().map(|division| site.times * costs.work(site, &division.along)).collect();
+            let inputs = site.rule.operands.len();
+            let own = divisions
+                .iter()
+                .map(|division| {
+                    let scale = (site.rule.results.len() == 1)
+                        .then(|| {
+                            site.folded_result_scale(
+                                division,
+                                &site.makes(0, division),
+                                &self.classes[site.tensors[inputs]].held,
+                            )
+                        })
+                        .unwrap_or(1.0);
+                    site.times * costs.work(site, &division.along, scale)
+                })
+                .collect();
             let one = choices.add(own);
             let at = site.division.along.iter().position(|axes| axes.contains(&axis)).map(Over::Factor);
             let at = at.or_else(|| site.division.shares.get(&axis).copied().map(Over::Shares));
             now.push(all.iter().position(|over| *over == at).unwrap_or_default());
-            let inputs = site.rule.operands.len();
             for (nth, class) in site.tensors.iter().enumerate() {
                 let bytes = self.classes[*class].shape.bytes() as f64;
                 let own: Vec<Held> = divisions
@@ -712,7 +729,11 @@ impl Layout {
                     // What is made before a loop is exchanged there once for all its turns, if that may be.
                     let once = self.classes[*class].times.min(site.times);
                     let times = if nth < inputs && costs.hoist { once } else { site.times };
-                    let seconds = costs.exchange(bytes, from, to);
+                    let seconds = if nth < inputs {
+                        costs.exchange(bytes, from, to)
+                    } else {
+                        costs.result_exchange(site, &divisions[by], bytes, from, to)
+                    };
                     waited(&self.classes[*class], times, seconds) * seconds
                 });
             }
@@ -775,6 +796,19 @@ impl Site {
     /// Whether there are such axes.
     pub(super) fn folds(&self, division: &Division) -> bool {
         self.folded(division).next().is_some()
+    }
+
+    /// Wider element type (`F32`) used by a narrow (`Bf16`/`F16`) `Op::Grouped` when `division`
+    /// folds contracted axes into a reduced target (`from.kept(to).is_empty()`), shared between
+    /// PBQP cost pricing and lowering.
+    pub(super) fn folded_result_element(&self, division: &Division, from: &Held, to: &Held) -> Option<Element> {
+        self.widen_folded.filter(|_| self.folds(division) && from.kept(to).is_empty()).map(|(wide, _)| wide)
+    }
+
+    fn folded_result_scale(&self, division: &Division, from: &Held, to: &Held) -> f64 {
+        self.widen_folded
+            .filter(|_| self.folds(division) && from.kept(to).is_empty())
+            .map_or(1.0, |(wide, narrow)| wide.bytes() as f64 / narrow.bytes() as f64)
     }
 
     /// What a device makes of the result `nth` in `division`.
@@ -927,22 +961,23 @@ impl Reader<'_> {
         let tensors: Vec<usize> = values.map(|value| layout.class(program, *value, barred, times)).collect();
         let mut rule = rule(program, node);
         rule.shares = shares(program, node, &rule.by, &self.floats);
-        let (products, matrix) = match &node.op {
+        let (products, matrix, widen_folded) = match &node.op {
             Op::Dot(dot) => {
                 let [a, b, to] = [node.operands[0], node.operands[1], node.results[0]].map(|v| &program.values[v]);
                 let types = crate::composed::device_dot_types(dot, [a.element, b.element, to.element]);
                 let matrix = crate::kernel::tensor_arithmetic(dot, types)
                     .then(|| Matrix { rows: dot.batch.len()..a.dims.len() - dot.contract.len(), result_dims: to.dims.clone() });
-                (dot.products(a, to), matrix)
+                (dot.products(a, to), matrix, None)
             }
             Op::Grouped(kind) => {
                 use crate::program::Grouped;
                 let [a, b, to] = [node.operands[0], node.operands[1], node.results[0]].map(|v| &program.values[v]);
                 // A narrow (`Bf16`/`F16`) folded grouped product reduces its F32 partials and
                 // narrows once at the product, never carrying rounded narrow shares downstream.
-                if matches!(to.element, Element::Bf16 | Element::F16) {
+                let widen_folded = matches!(to.element, Element::Bf16 | Element::F16).then(|| {
                     layout.classes[tensors[node.operands.len()]].may_share = false;
-                }
+                    (Element::F32, to.element)
+                });
                 let (m, n, k, rows) = match kind {
                     Grouped::Forward => (a.dims[0], b.dims[2], a.dims[1], 0..1),
                     Grouped::Input => (a.dims[0], b.dims[1], a.dims[1], 0..1),
@@ -952,9 +987,9 @@ impl Reader<'_> {
                     && matches!(a.element, Element::Bf16 | Element::F16 | Element::F32)
                     && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
                 let matrix = tensor.then(|| Matrix { rows, result_dims: to.dims.clone() });
-                ((m as f64) * (n as f64) * (k as f64), matrix)
+                ((m as f64) * (n as f64) * (k as f64), matrix, widen_folded)
             }
-            _ => (0.0, None),
+            _ => (0.0, None, None),
         };
         let division = Division { along: vec![Vec::new(); rule.factors.len()], shares: BTreeMap::new() };
         let bytes = node.operands.iter().chain(&node.results).map(|value| program.values[*value].bytes() as f64).collect();
@@ -971,7 +1006,7 @@ impl Reader<'_> {
                 }
             }
         }
-        layout.sites.push(Site { place, rule, tensors, division, barred, times, products, matrix, bytes });
+        layout.sites.push(Site { place, rule, tensors, division, barred, times, products, matrix, widen_folded, bytes });
     }
 }
 
@@ -998,7 +1033,7 @@ struct Costs<'c> {
 
 impl Costs<'_> {
     /// The seconds that `site` takes with its factors along `along`, or no time where that cannot be.
-    fn work(&self, site: &Site, along: &[Vec<usize>]) -> f64 {
+    fn work(&self, site: &Site, along: &[Vec<usize>], result_scale: f64) -> f64 {
         let parts: Vec<u64> = along.iter().map(|axes| self.grid.count(axes)).collect();
         let sizes: Vec<u64> = site.rule.factors.iter().map(|factor| factor.size).collect();
         // What is next to each other in a dimension is so only if all before it is split up.
@@ -1011,8 +1046,10 @@ impl Costs<'_> {
             return f64::INFINITY;
         }
         let part = |factors: &mut dyn Iterator<Item = usize>| factors.map(|factor| parts[factor] as f64).product::<f64>();
-        let bytes: f64 = site.bytes.iter().zip(site.rule.tensors()).map(|(bytes, dims)| {
-            bytes / part(&mut dims.iter().flatten().copied())
+        let inputs = site.rule.operands.len();
+        let bytes: f64 = site.bytes.iter().zip(site.rule.tensors()).enumerate().map(|(nth, (bytes, dims))| {
+            let scale = if nth == inputs { result_scale } else { 1.0 };
+            bytes * scale / part(&mut dims.iter().flatten().copied())
         }).sum();
         let products = site.products / part(&mut (0..parts.len()));
         let tensor = site.matrix.as_ref().is_some_and(|matrix| {
@@ -1031,6 +1068,22 @@ impl Costs<'_> {
         });
         let rate = if tensor { self.speeds.products } else { self.speeds.cores };
         (bytes / self.speeds.memory).max(products / rate)
+    }
+
+    /// Exchange plus optional post-reduction narrowing cost for a site's result.
+    /// Narrow folded `Op::Grouped` results reduce in F32 (`wide_bytes`) and narrow once via `Convert`;
+    /// non-folded results keep narrow bytes.
+    fn result_exchange(&self, site: &Site, division: &Division, bytes: f64, from: &Held, to: &Held) -> f64 {
+        let scale = site.folded_result_scale(division, from, to);
+        if scale == 1.0 {
+            return self.exchange(bytes, from, to);
+        }
+        let wide_bytes = bytes * scale;
+        let between = Held { dims: to.dims.clone(), shares: from.kept(to) };
+        let reduce_s = self.exchange(wide_bytes, from, &between);
+        let local_parts = self.grid.count(&between.dims.concat()) as f64;
+        let convert_s = (wide_bytes + bytes) / local_parts / self.speeds.memory;
+        reduce_s + convert_s + self.exchange(bytes, &between, to)
     }
 
     /// The seconds it takes to have a tensor of `bytes` as `to` says of what devices have of it as `from` says.
@@ -1069,5 +1122,65 @@ impl Costs<'_> {
         send(among(&gone, &new, true), Speeds::remote, held);
         held *= send(among(&gone, &new, false), |devices| devices - 1.0, held);
         seconds + held / memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuse::tests::{B200, Maker};
+    use crate::program::Grouped;
+    use crate::sharding::Dim;
+
+    #[test]
+    fn narrow_folded_grouped_prices_f32_work_exchange_and_convert() {
+        let tp = Axis { stride: 1, size: 2 };
+        let over2 = |dims: Vec<Dim>| Sharding { devices: vec![0, 1], dims, ..Sharding::default() };
+        let along = |axes: &[Axis]| Dim { axes: axes.to_vec(), ..Dim::default() };
+
+        let mut maker = Maker::new(207400);
+        let a = maker.param(Element::Bf16, &[128, 256]);
+        let w = maker.param(Element::Bf16, &[2, 256, 128]);
+        let offs = maker.param(Element::S32, &[3]);
+        let y = maker.op(0, Op::Grouped(Grouped::Forward), &[a, w, offs], (Element::Bf16, &[128, 128]));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 2;
+        program.functions[0].params[0].sharding = Some(over2(vec![along(&[]), along(&[tp])]));
+        program.functions[0].params[1].sharding = Some(over2(vec![along(&[]), along(&[tp]), along(&[])]));
+        program.functions[0].params[2].sharding = Some(over2(vec![along(&[])]));
+        program.functions[0].results[0] = Some(over2(vec![along(&[]), along(&[])]));
+
+        let grid = Grid::new(2, program.functions[0].params.iter().filter_map(|p| p.sharding.as_ref()), []).unwrap();
+        let open = Open { inputs: &|_| false, outputs: &|_| false };
+        let layout = Layout::new(&program, &grid, &open).unwrap();
+        let target = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+        let speeds = Speeds::of(&target, &[]);
+        let costs = Costs { grid: &grid, speeds: &speeds, links: vec![speeds.link], hoist: false, hidden: HashMap::new() };
+
+        let site = &layout.sites[0];
+        let narrow_bytes = 128.0 * 128.0 * 2.0; // 32,768 B (BF16)
+        let wide_bytes = 128.0 * 128.0 * 4.0; // 65,536 B (F32)
+        let replicated = Held::whole(2);
+        // Factor 0 = free N (Role::Each), factor 1 = contracting K (Role::Fold).
+        let fold_k = Division { along: vec![vec![], vec![0]], shares: BTreeMap::new() };
+        let split_n = Division { along: vec![vec![0], vec![]], shares: BTreeMap::new() };
+
+        let made_fold = site.makes(0, &fold_k);
+        assert_eq!(site.folded_result_element(&fold_k, &made_fold, &replicated), Some(Element::F32));
+        let want_fold_exch =
+            costs.exchange(wide_bytes, &made_fold, &replicated) + (wide_bytes + narrow_bytes) / speeds.memory;
+        let got_fold_exch = costs.result_exchange(site, &fold_k, narrow_bytes, &made_fold, &replicated);
+        assert_eq!(got_fold_exch, want_fold_exch);
+        assert!(got_fold_exch > costs.exchange(narrow_bytes, &made_fold, &replicated));
+        let work_wide = costs.work(site, &fold_k.along, site.folded_result_scale(&fold_k, &made_fold, &replicated));
+        let work_narrow = costs.work(site, &fold_k.along, 1.0);
+        assert!(work_wide > work_narrow, "folded F32 write must exceed narrow BF16 write cost");
+
+        let made_split = site.makes(0, &split_n);
+        assert_eq!(site.folded_result_element(&split_n, &made_split, &replicated), None);
+        assert_eq!(
+            costs.result_exchange(site, &split_n, narrow_bytes, &made_split, &replicated),
+            costs.exchange(narrow_bytes, &made_split, &replicated)
+        );
     }
 }
