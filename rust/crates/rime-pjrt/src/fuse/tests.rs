@@ -5951,11 +5951,10 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
             .expect("compiled rime.attention launch");
         assert_eq!(attn_step.writes.len(), 3);
         let write_labels = |slot: usize| -> Vec<String> {
-            let tid = attn_step.writes[slot];
             let src = attn_step
                 .definitions
                 .iter()
-                .find_map(|&(t, v)| (t == tid).then_some(v))
+                .find_map(|&(pos, v)| (pos == slot).then_some(v))
                 .expect("launch write definition");
             c_exp.program.origins.get(&src).map(|o| o.names.clone()).unwrap_or_default()
         };
