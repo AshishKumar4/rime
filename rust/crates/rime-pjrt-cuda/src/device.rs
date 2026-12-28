@@ -7,7 +7,7 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -659,16 +659,20 @@ impl Part {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }
         }
-        // By their ABIs, which hold a digest of the code. Kernels that do different things may have one symbol.
-        let mut kernels: HashMap<_, &Launch> = HashMap::new();
+        // By their ABIs, which hold a digest of the code, in the program's order. Kernels that do different things may
+        // have one symbol.
+        let mut seen = HashSet::new();
+        let mut kernels: Vec<(_, &Launch)> = Vec::new();
         for_each(&compiled.steps, &mut |step| {
             if let Action::Launch(kernel) = &step.action {
                 for launch in &kernel.launches {
-                    kernels.entry(&launch.code.abi).or_insert(launch);
+                    if seen.insert(&launch.code.abi) {
+                        kernels.push((&launch.code.abi, launch));
+                    }
                 }
             }
         });
-        let code_bytes = kernels.values().map(|launch| launch.code.ptx.len()).sum();
+        let code_bytes = kernels.iter().map(|(_, launch)| launch.code.ptx.len()).sum();
         let loaded = load_kernels(&device.gpu, kernels)?;
         let joined = join(compiled, &device.gpu, peer, remote)?;
         let writer = Writer {
@@ -1046,13 +1050,12 @@ impl Writer<'_> {
 }
 
 /// Each of `kernels`, which the driver compiles for `gpu` as it loads them, on as many threads as there are to compile
-/// them at once.
+/// them at once, each its share in their order.
 fn load_kernels<K: Eq + std::hash::Hash + Send>(
     gpu: &Gpu,
-    kernels: HashMap<K, &Launch>,
+    kernels: Vec<(K, &Launch)>,
 ) -> Result<HashMap<K, LoadedKernel>, Error> {
     let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(kernels.len().max(1));
-    let kernels: Vec<(K, &Launch)> = kernels.into_iter().collect();
     let share = kernels.len().div_ceil(workers);
     std::thread::scope(|scope| {
         let mut left = kernels;

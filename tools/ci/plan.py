@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 RUST_SHARD_COUNT = 5
-ALL_RUST_SHARD_CELLS = frozenset(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))
 ZERO_SHA = "0" * 40
 VALID_JOBS = frozenset({"all", "rust", "packages", "verus", "miri", "kani", "lean"})
 
@@ -22,14 +21,39 @@ PACKAGE_AARCH64 = {"name": "linux-aarch64", "os": "ubuntu-24.04-arm", "glibc": "
 
 KANI_CELLS: tuple[tuple[str, dict[str, str]], ...] = (
     ("algebra-proofs", {"part": "rime-algebra", "crates": "rime-algebra"}),
+    ("ptx-proofs", {"part": "rime-ptx", "crates": "rime-ptx"}),
     (
         "crate-proofs",
         {
             "part": "the other crates",
-            "crates": "rime-facts rime-canon rime-schedule rime-ptx rime-fusion rime-xla rime-ffi",
+            "crates": "rime-facts rime-canon rime-schedule rime-xla rime-ffi",
         },
     ),
 )
+
+KANI = frozenset(cell for cell, _ in KANI_CELLS)
+PACKAGES = frozenset({"packages-x86_64", "packages-aarch64"})
+READERS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("docs/", frozenset()),
+    # A wheel is named by a digest of all of rust/ but its proofs in Lean (tools/rust_inputs.py's EXTENSION_BUILD).
+    ("rust/docs/", PACKAGES),
+    ("rust/spock/", PACKAGES),
+    ("site/", frozenset()),
+    (".github/workflows/release.yml", frozenset()),
+    (".github/workflows/scratch.yml", frozenset()),
+    (".github/workflows/runtime.yml", frozenset({"runtime"})),
+    ("rust/lean/", frozenset({"lean"})),
+    ("tools/aeneas_lean.sh", frozenset({"lean"})),
+    ("rust/verus/", PACKAGES | {"verus"}),
+    ("tools/verus.sh", frozenset({"verus"})),
+    ("tools/miri.sh", frozenset({"miri"})),
+    ("tools/miri_checks.sh", frozenset({"miri"})),
+    ("tools/kani.sh", KANI),
+    ("rust/packaging/", PACKAGES),
+    ("tests/", PACKAGES),
+    ("tools/ci/wheel_deps.sh", PACKAGES),
+)
+"""The cells that read a file, or what is under a directory. Every cell reads any other."""
 
 JOB_NAME_TO_CELL: dict[str, str] = {
     "Build, test & package (linux-x86_64, clippy)": "rust-clippy",
@@ -42,6 +66,7 @@ JOB_NAME_TO_CELL: dict[str, str] = {
     "Verus SMT verification": "verus",
     "Miri UB checks": "miri",
     "Kani harnesses (rime-algebra)": "algebra-proofs",
+    "Kani harnesses (rime-ptx)": "ptx-proofs",
     "Kani harnesses (the other crates)": "crate-proofs",
     "Aeneas Lean 4 proofs & audit": "lean",
     "Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4": "runtime",
@@ -66,56 +91,22 @@ def _diff_paths_no_renames(repo: Path, old_rev: str, new_rev: str) -> set[str]:
     }
 
 
-def creditable_branch_parent(repo: Path, head_sha: str, before_sha: str) -> str | None:
-    """Return the branch parent SHA iff `head_sha` is a clean, path-disjoint 2-parent merge.
-
-    Uses `--no-renames` from the unique merge base so rename sources and destinations both
-    participate in both path sets, and verifies bit-for-bit `git merge-tree --write-tree`
-    equality against `head_sha^{tree}`.
-    """
+def merged_branch(repo: Path, head_sha: str, before_sha: str) -> str | None:
+    """The branch `head_sha` merges into `before_sha`, where it is a merge of two parents and that is one."""
     if not before_sha or before_sha == ZERO_SHA:
         return None
-    before_proc = _git(repo, "rev-parse", "--verify", f"{before_sha}^{{commit}}", check=False)
-    if before_proc.returncode != 0:
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", head_sha).stdout.decode().split()[1:]
+    if len(parents) != 2 or before_sha not in parents:
         return None
-    before_full = before_proc.stdout.decode().strip()
+    parents.remove(before_sha)
+    return parents[0]
 
-    parents_proc = _git(repo, "rev-list", "--parents", "-n", "1", head_sha, check=False)
-    if parents_proc.returncode != 0:
-        return None
-    tokens = parents_proc.stdout.decode().split()
-    parents = tokens[1:]
-    if len(parents) != 2:
-        return None
-    p1, p2 = parents
-    if p1 == before_full and p2 != before_full:
-        base, branch = p1, p2
-    elif p2 == before_full and p1 != before_full:
-        base, branch = p2, p1
-    else:
-        return None
 
-    mb_proc = _git(repo, "merge-base", "--all", base, branch, check=False)
-    if mb_proc.returncode != 0:
-        return None
-    merge_bases = [line.strip() for line in mb_proc.stdout.decode().splitlines() if line.strip()]
-    if len(merge_bases) != 1:
-        return None
-    merge_base = merge_bases[0]
-
-    f_base = _diff_paths_no_renames(repo, merge_base, base)
-    f_branch = _diff_paths_no_renames(repo, merge_base, branch)
-    if not f_branch or not f_base.isdisjoint(f_branch):
-        return None
-
-    mt_proc = _git(repo, "merge-tree", "--write-tree", base, branch, check=False)
-    if mt_proc.returncode != 0:
-        return None
-    merge_tree = mt_proc.stdout.decode().splitlines()[0].strip() if mt_proc.stdout else ""
-    head_tree = _git(repo, "rev-parse", f"{head_sha}^{{tree}}").stdout.decode().strip()
-    if not merge_tree or merge_tree != head_tree:
-        return None
-    return branch
+def unread(changed: Iterable[str], cells: Iterable[str]) -> set[str]:
+    """Those of `cells` that read none of the `changed` paths."""
+    readers = [next((read_by for held, read_by in READERS if path == held or held.endswith("/") and path.startswith(held)), None)
+               for path in changed]
+    return {cell for cell in cells if all(read_by is not None and cell not in read_by for read_by in readers)}
 
 
 def extract_passed_cells(job_names: Iterable[str]) -> set[str]:
@@ -138,18 +129,6 @@ def _gh_lines(*args: str) -> list[str]:
         check=True,
     )
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-
-
-def merge_evidence(head_cells: set[str], branch_cells: set[str]) -> set[str]:
-    """Union same-SHA evidence with disjoint branch-parent evidence.
-
-    Rust test shards from a disjoint branch parent are credited only as a complete set so a
-    partial branch run cannot mask a failing test whose shard shifts across commits or schemes.
-    """
-    usable_branch = set(branch_cells)
-    if not ALL_RUST_SHARD_CELLS.issubset(usable_branch):
-        usable_branch -= ALL_RUST_SHARD_CELLS
-    return set(head_cells) | usable_branch
 
 
 def _collect_sha_cells(
@@ -192,20 +171,18 @@ def _collect_sha_cells(
     return passed
 
 
-def collect_passed_cells_from_github(
-    repository: str,
-    head_sha: str,
-    current_run_id: str,
-    branch_parent: str | None,
-) -> set[str]:
-    """Query completed successful job evidence for `head_sha` and optional disjoint `branch_parent`."""
-    head_cells = _collect_sha_cells(repository, head_sha, current_run_id, is_head=True)
-    branch_cells = (
-        _collect_sha_cells(repository, branch_parent, current_run_id, is_head=False)
-        if branch_parent
-        else set()
-    )
-    return merge_evidence(head_cells, branch_cells)
+def collect_passed_cells_from_github(repo: Path, repository: str, head_sha: str, before_sha: str, current_run_id: str) -> set[str]:
+    """The cells that passed on `head_sha`, or on the branch it merges where nothing they read differs between the two
+    trees. That main and the branch changed no path both did says nothing of it: one may call what the other changed."""
+    passed = _collect_sha_cells(repository, head_sha, current_run_id, is_head=True)
+    if branch := merged_branch(repo, head_sha, before_sha):
+        changed = _diff_paths_no_renames(repo, branch, head_sha)
+        on_branch = _collect_sha_cells(repository, branch, current_run_id, is_head=False)
+        kept = unread(changed, on_branch)
+        print(f"{branch}, which this merges, passed {len(on_branch)} cells; {len(changed)} paths differ from it, "
+              f"which {len(kept)} of those do not read")
+        passed |= kept
+    return passed
 
 
 def compute_ci_plan(
@@ -214,6 +191,7 @@ def compute_ci_plan(
     job_input: str,
     upload_artifacts: bool,
     packages_only: bool,
+    candidate: bool,
     run_number: int,
     passed_cells: set[str],
 ) -> dict[str, Any]:
@@ -222,7 +200,7 @@ def compute_ci_plan(
     if effective_job not in VALID_JOBS:
         raise ValueError(f"unsupported ci job input: {effective_job!r}")
 
-    lane = "" if (upload_artifacts or ref == "refs/heads/main") else str(run_number % 2 + 1)
+    lane = "" if (upload_artifacts or candidate or ref == "refs/heads/main") else str(run_number % 2 + 1)
 
     if upload_artifacts:
         run_clippy = not packages_only
@@ -257,6 +235,8 @@ def compute_ci_plan(
             if effective_job in ("all", "packages") and "packages-x86_64" not in passed_cells
             else []
         )
+        if candidate:
+            packages_matrix = [dict(PACKAGE_X86_64), dict(PACKAGE_AARCH64)]
         run_verus = effective_job in ("all", "verus") and "verus" not in passed_cells
         run_miri = effective_job in ("all", "miri") and "miri" not in passed_cells
         kani_matrix = (
@@ -304,18 +284,11 @@ def main(argv: list[str] | None = None) -> int:
     job_input = os.environ.get("INPUT_JOB", "")
     upload_artifacts = _parse_bool(os.environ.get("INPUT_UPLOAD_ARTIFACTS", ""))
     packages_only = _parse_bool(os.environ.get("INPUT_PACKAGES_ONLY", ""))
+    candidate = _parse_bool(os.environ.get("INPUT_CANDIDATE", ""))
 
     passed_cells: set[str] = set()
     if not upload_artifacts and event_name == "push" and ref == "refs/heads/main":
-        branch_parent = creditable_branch_parent(args.repo, head_sha, before_sha)
-        if branch_parent:
-            print(
-                f"verified clean disjoint merge over {before_sha}: "
-                f"also checking passed jobs on branch parent {branch_parent}"
-            )
-        passed_cells = collect_passed_cells_from_github(
-            repository, head_sha, current_run_id, branch_parent
-        )
+        passed_cells = collect_passed_cells_from_github(args.repo, repository, head_sha, before_sha, current_run_id)
         print(f"passed already: {' '.join(sorted(passed_cells)) or 'nothing'}")
 
     plan = compute_ci_plan(
@@ -323,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         job_input=job_input,
         upload_artifacts=upload_artifacts,
         packages_only=packages_only,
+        candidate=candidate,
         run_number=run_number,
         passed_cells=passed_cells,
     )

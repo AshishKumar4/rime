@@ -6,6 +6,8 @@
 //! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
@@ -83,6 +85,29 @@ type Version = (u32, u32, u32);
 struct Report {
     failures: Vec<String>,
 }
+
+impl Report {
+    /// Adds what `certify` finds of each of `cases`, of which each core takes the next.
+    fn each<T: Sync>(&mut self, cases: &[T], certify: impl Fn(&T) -> Report + Sync) {
+        let next = AtomicUsize::new(0);
+        let of_a_core = || {
+            let mut failures = Vec::new();
+            while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                failures.extend(certify(case).failures);
+            }
+            failures
+        };
+        thread::scope(|scope| {
+            let cores = thread::available_parallelism().expect("the cores").get().min(cases.len());
+            let running: Vec<_> = (0..cores).map(|_| scope.spawn(of_a_core)).collect();
+            self.failures.extend(running.into_iter().flat_map(|core| core.join().expect("a core's cases")));
+        });
+    }
+}
+
+/// A target of each family of processors that kernels are emitted for apart.
+const TARGETS: [TargetSm; 6] =
+    [TargetSm::Sm80, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a];
 
 /// Certify one kernel family against `ptxas`.
 fn accepted(certify: fn(&Path, Version) -> Report) {
@@ -628,9 +653,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_fwd_1cta_sm103a", TargetSm::Sm103a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_sm120a", TargetSm::Sm120a, 64, 64, 64, 2, 1, false, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, stages, cluster, g2, swz) in fwd_cases {
+    report.each(&fwd_cases, |&(label, sm, bq, bkv, hd, stages, cluster, g2, swz)| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -791,7 +817,7 @@ ptxas: &Path, version: Version) -> Report {
         // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
         // each its own scales of its query and keys, quantized.
         if g2 {
-            continue;
+            return report;
         }
         let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
         for (form, surface, splits) in [
@@ -1013,7 +1039,8 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_decode: {e}"));
             check_clean_cubin(&format!("{label}_mla_decode"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
-    }
+        report
+    });
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
         let fp8_bkv16 = AttentionCodegenSpec {
@@ -1058,9 +1085,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, swz) in bwd_cases {
+    report.each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz)| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -1273,7 +1301,8 @@ ptxas: &Path, version: Version) -> Report {
                 check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
             }
         }
-    }
+        report
+    });
     // Hopper warp-specialized FA3 backward: 64x128 2-WG KV-split (3-stage overlapped, D=64/128)
     // and 64x64 2-WG col-split single-pass D=256 (0 B spills under setmaxnreg 40 / 232).
     if ptxas_supports_target(version, TargetSm::Sm90a) {
@@ -2592,16 +2621,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         requested_stages: 0,
         requested_splits: 0,
     };
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -4162,7 +4185,8 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
             }
         }
-    }
+        report
+    });
     if ptxas_supports_target(version, TargetSm::Sm86) {
         // A10 (sm_86) wide vocabulary head planned through the cost search must emit a 0 B spill cubin.
         let vocab_head_sm86 = emit_stage4_gemm_ptx(Stage4GemmSpec {
@@ -4531,16 +4555,10 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
     let mut report = Report::default();
 
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -5030,7 +5048,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-    }
+        report
+    });
     report
 }
 
@@ -5209,16 +5228,10 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             scalars: Vec::new(),
         },
     ));
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         for (label, kernel) in &kernels {
             let kernel = loops::emit(kernel, sm).unwrap_or_else(|why| panic!("{label} ({sm}): {why}"));
@@ -5326,6 +5339,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             cert_indexer(&mut report, "indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
             cert_indexer(&mut report, "indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
         }
-    }
+        report
+    });
     report
 }
