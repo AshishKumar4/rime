@@ -46,8 +46,12 @@ pub struct KernelCost {
     /// `folded_provenance` is set on folded dot loops, excluding rematted dots).
     pub model_flops: f64,
     /// True when `hardware_flops` is a declared upper bound (ragged grouped GEMM over runtime
-    /// offsets or packed/paged attention) rather than an exact count.
+    /// offsets or packed/paged/cached decode attention) rather than an exact count.
     pub bounded: bool,
+    /// For 1-group `rime.grouped_gmm` / `rime.grouped_tgmm`, `(offsets_operand_index, logical_m)`
+    /// from the decoded Stage 4 plan so `plan::cost_analysis` can clear `bounded` iff that exact
+    /// operand is the constant `[0, logical_m]`.
+    pub exact_group: Option<(u32, u32)>,
     /// True when the kernel is an unrecognized composite whose work cannot be sized.
     pub unknown_work: bool,
     /// When `Some(known)`, call-site remat provenance was already resolved per-op during loop
@@ -62,6 +66,7 @@ impl KernelCost {
             hardware_flops: flops,
             model_flops: flops,
             bounded: false,
+            exact_group: None,
             unknown_work: false,
             folded_provenance: None,
         }
@@ -78,6 +83,7 @@ impl KernelCost {
             hardware_flops: self.hardware_flops + other.hardware_flops,
             model_flops: self.model_flops + other.model_flops,
             bounded: self.bounded || other.bounded,
+            exact_group: None,
             unknown_work: self.unknown_work || other.unknown_work,
             folded_provenance: Some(
                 self.folded_provenance.unwrap_or(false) && other.folded_provenance.unwrap_or(false),
@@ -878,11 +884,24 @@ fn work_of(
         // The plan restores packed depths and pre-gate widths. In both
         // grouped directions its rows already count every group's tokens.
         _ if is_stage4_gemm_composite(name) => {
-            let req = Stage4GemmPlan::decode(config)?.req;
+            let plan = Stage4GemmPlan::decode(config)?;
+            let req = plan.req;
             let products = f64::from(req.m) * f64::from(req.n) * f64::from(req.k);
             let flops = 2.0 * products;
-            let bounded = matches!(name, COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM);
-            (products, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unknown_work: false, folded_provenance: None })
+            let grouped = matches!(name, COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM);
+            let exact_group = (grouped && req.groups == 1)
+                .then(|| (1 + u32::from(plan.b_parts), req.m));
+            (
+                products,
+                KernelCost {
+                    hardware_flops: flops,
+                    model_flops: flops,
+                    bounded: grouped,
+                    exact_group,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
         }
         _ if is_stage4_gemm_ext_composite(name) => {
             let products = match Stage4GemmExtPlan::decode(config)?.kind {
@@ -904,8 +923,19 @@ fn work_of(
                 Attention::DecodeDirect | Attention::DecodeSplitKv => {
                     let macs = b * h * q * n * (d + v);
                     let flops = 2.0 * macs;
-                    let bounded = p.has_spans || p.page_size > 0;
-                    (macs, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unknown_work: false, folded_provenance: None })
+                    // Vector decode clamps runtime `kv_lens` and stops early, so static `seq_kv`
+                    // is always an upper bound even without paging or spans.
+                    (
+                        macs,
+                        KernelCost {
+                            hardware_flops: flops,
+                            model_flops: flops,
+                            bounded: true,
+                            exact_group: None,
+                            unknown_work: false,
+                            folded_provenance: None,
+                        },
+                    )
                 }
                 // The merge receives [B·H, Sq, splits, Dv].
                 Attention::DecodeMerge => (b * q * v * f64::from(p.requested_splits), KernelCost::default()),
@@ -930,7 +960,7 @@ fn work_of(
                 let stripes: f64 = launches.iter().map(|launch| f64::from(launch.grid_dims[axis])).sum();
                 stripes * c * k
             };
-            let work = match p.kind {
+            let (hw_work, model_work) = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
                     return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
@@ -940,21 +970,55 @@ fn work_of(
                 Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta), KernelCost::default())),
                 // Per token, multiply by the state (K×V) or the chunk's
                 // rows (C×K, C×V). The WY solve also contracts across C.
-                Recurrence::ChunkFwdWu => c * (2.0 * k + v + c),
-                Recurrence::ChunkWuBwd => 2.0 * c * (2.0 * k + v + c),
-                Recurrence::ChunkFwdH => (1.0 + delta) * state,
-                Recurrence::ChunkFwdO => state + c * v + grams(2),
+                // Recomputed QK across value stripes or without a score tape counts in hardware only.
+                Recurrence::ChunkFwdWu => {
+                    let w = c * (2.0 * k + v + c);
+                    (w, w)
+                }
+                Recurrence::ChunkWuBwd => {
+                    let w = 2.0 * c * (2.0 * k + v + c);
+                    (w, w)
+                }
+                Recurrence::ChunkFwdH => {
+                    let w = (1.0 + delta) * state;
+                    (w, w)
+                }
+                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k),
                 Recurrence::ChunkBwdDqDh => {
                     let low = f64::from(u8::from(p.chunk_spec().split_head_gate()));
+                    let base = (2.0 + delta + low) * state + c * v;
                     let scores = if p.score_tape { 0.0 } else { grams(1) };
-                    (2.0 + delta + low) * state + c * v + scores
+                    (base + scores, base)
                 }
-                Recurrence::ChunkBwdWyKey => (2.0 + delta) * state + c * (2.0 * k + v),
+                Recurrence::ChunkBwdWyKey => {
+                    let w = (2.0 + delta) * state + c * (2.0 * k + v);
+                    (w, w)
+                }
             };
-            let products = rows * work;
-            (products, KernelCost::exact(2.0 * products))
+            let products = rows * hw_work;
+            (
+                products,
+                KernelCost {
+                    hardware_flops: 2.0 * products,
+                    model_flops: 2.0 * rows * model_work,
+                    bounded: false,
+                    exact_group: None,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
         }
-        _ => (0.0, KernelCost { hardware_flops: 0.0, model_flops: 0.0, bounded: false, unknown_work: true, folded_provenance: None }),
+        _ => (
+            0.0,
+            KernelCost {
+                hardware_flops: 0.0,
+                model_flops: 0.0,
+                bounded: false,
+                exact_group: None,
+                unknown_work: true,
+                folded_provenance: None,
+            },
+        ),
     };
     Ok((products, 0.0, cost))
 }
@@ -1021,11 +1085,12 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64, Ke
                 }
             };
             let products = heads * per_head;
-            let bounded = surface.spans.is_some() || surface.cache.and_then(|c| c.pages).is_some();
+            let bounded = surface.spans.is_some() || surface.cache.is_some();
             let cost = KernelCost {
                 hardware_flops: 2.0 * heads * hw_per_head,
                 model_flops: 2.0 * heads * model_per_head,
                 bounded,
+                exact_group: None,
                 unknown_work: false,
                 folded_provenance: None,
             };
@@ -1092,15 +1157,21 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     walk.results = vec![
         tensor(Dtype::F32, &[2, 2, 2, 128, 128]), tensor(Dtype::F32, &[2, 2, 128, 128]), tokens(128),
     ];
-    let launched = |req: &RegionPlanRequest| {
+    let launched_kernel = |req: &RegionPlanRequest| {
         let Found::Kernel(kernel) = Kernel::planned(req.clone()).unwrap() else { panic!("missing walk") };
-        kernel.products
+        kernel
     };
     let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);
-    assert_eq!(launched(&walk), state_and_values + 400.0 * 4.0 * 64.0 * 128.0);
+    let no_tape = launched_kernel(&walk);
+    assert_eq!(no_tape.products, state_and_values + 400.0 * 4.0 * 64.0 * 128.0);
+    assert_eq!(no_tape.cost.hardware_flops, 2.0 * no_tape.products);
+    assert_eq!(no_tape.cost.model_flops, 2.0 * state_and_values);
     walk.attrs.push(("score_tape".into(), AttrValue::Bool(true)));
     walk.operands.push(tokens(64));
-    assert_eq!(launched(&walk), state_and_values);
+    let with_tape = launched_kernel(&walk);
+    assert_eq!(with_tape.products, state_and_values);
+    assert_eq!(with_tape.cost.hardware_flops, 2.0 * state_and_values);
+    assert_eq!(with_tape.cost.model_flops, 2.0 * state_and_values);
     let implicit = work(&request);
     request.attrs.push(("requested_chunk_size".into(), AttrValue::I64(RECURRENCE_CHUNK.into())));
     assert_eq!(implicit, work(&request));
@@ -1112,6 +1183,21 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     request.results = vec![input];
     request.attrs = vec![("epilogue".into(), AttrValue::Str("swiglu".into()))];
     assert_eq!(work(&request), (256.0 * 512.0 * 256.0, 0.0));
+    // Routed 1-group GMM (64-row source gathered to 128 rows) records decoded logical M=128 and
+    // offsets operand index 2 (`exact_group == Some((2, 128))`) so `[0, 64]` stays bounded.
+    request.composite_name = COMPOSITE_GROUPED_GMM.into();
+    request.operands = vec![
+        tensor(Dtype::Bf16, &[64, 128]),
+        tensor(Dtype::Bf16, &[1, 128, 128]),
+        tensor(Dtype::S32, &[2]),
+        tensor(Dtype::S32, &[128]),
+    ];
+    request.results = vec![tensor(Dtype::Bf16, &[128, 128])];
+    request.attrs = vec![("gather_mode".into(), AttrValue::Str("gathered_rows".into()))];
+    let (_, _, routed_cost) = work_full(&request);
+    assert!(routed_cost.bounded);
+    assert_eq!(routed_cost.exact_group, Some((2, 128)));
+    assert_eq!(routed_cost.hardware_flops, 2.0 * 128.0 * 128.0 * 128.0);
     // Each token has one independent four-tap product per channel.
     request.composite_name = COMPOSITE_DEPTHWISE_CONV1D_FWD.into();
     let x = tensor(Dtype::Bf16, &[2, 64, 256]);

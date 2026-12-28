@@ -18,7 +18,7 @@ use rime_xla::wire::DeviceTarget;
 use crate::Error;
 use crate::kernel::{admits_single_group_tgmm, kernel_order, on_tensor_cores};
 use crate::number::{Class, Element, Number};
-use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Origin, Program, Scatter, Shape, Unary, Value};
 
 /// Operations being added to a body.
 pub(crate) struct Maker<'m> {
@@ -1919,7 +1919,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
             nodes: Vec::with_capacity(nodes.len()),
         };
         for node in nodes {
-            if !maker.in_kernel_order(&node, &sole_transpose, device, deterministic)? {
+            if !maker.in_kernel_order(&node, &sole_transpose, device, deterministic, &mut program.origins)? {
                 maker.nodes.push(node);
             }
         }
@@ -2029,6 +2029,7 @@ impl Maker<'_> {
         sole_transpose: &HashSet<Value>,
         device: &DeviceTarget,
         deterministic: bool,
+        origins: &mut HashMap<Value, Origin>,
     ) -> Result<bool, Error> {
         let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
             return Ok(false);
@@ -2062,6 +2063,9 @@ impl Maker<'_> {
                 let a_2d = self.reshape(*a, &[k, m]);
                 let b_2d = self.reshape(*b, &[k, n]);
                 let grouped = self.op(Op::Grouped(Grouped::Weight), &[a_2d, b_2d, offsets], out.element, &[1, m, n]);
+                if let Some(origin) = origins.get(result).cloned() {
+                    origins.insert(grouped, origin);
+                }
                 self.nodes.push(Node {
                     op: Op::Reshape,
                     operands: vec![grouped],
@@ -2102,6 +2106,9 @@ impl Maker<'_> {
             swapped_dims.extend(columns.iter().map(|&j| y.dims[j]));
             swapped_dims.extend(rows.iter().map(|&i| x.dims[i]));
             let swapped_out = self.op(Op::Dot(swapped), &[*b, *a], out.element, &swapped_dims);
+            if let Some(origin) = origins.get(result).cloned() {
+                origins.insert(swapped_out, origin);
+            }
             let mut perm = Vec::with_capacity(nb + nr + nc);
             perm.extend(0..nb);
             perm.extend(nb + nc..nb + nc + nr);

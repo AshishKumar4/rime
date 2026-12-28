@@ -1917,26 +1917,10 @@ impl Pass<'_, '_> {
                 self.fold(&folding, (&inputs, &inits), (&results[0].dims, &over), &*place, &node.results);
                 if let Op::Dot(dot) = &node.op
                     && self.groups.len() > first_group
+                    && (self.shape(node.operands[0]).element.is_float() || results[0].element.is_float())
                 {
                     let flops = 2.0 * dot.products(self.shape(node.operands[0]), &results[0]);
-                    let origin_name = self
-                        .fuser
-                        .program
-                        .origins
-                        .get(&node.results[0])
-                        .and_then(|o| o.name.as_deref());
-                    let (model_flops, known) = match origin_name {
-                        Some(name) if name.contains("rematted_computation") => (0.0, true),
-                        Some(_) => (flops, true),
-                        None => (flops, false),
-                    };
-                    let cost = KernelCost {
-                        hardware_flops: flops,
-                        model_flops,
-                        bounded: false,
-                        unknown_work: false,
-                        folded_provenance: Some(known),
-                    };
+                    let cost = self.folded_dot_cost(node.results[0], flops);
                     self.groups[first_group].folded = self.groups[first_group].folded.merge_folded(cost);
                 }
                 zero.iter().for_each(|zero| self.node(zero));
@@ -2210,7 +2194,7 @@ impl Pass<'_, '_> {
             place: Box::new(there),
             zero: None,
         };
-        if !matches!(results, [result] if self.folded_within(*result, second)) {
+        if !matches!(results, [result] if self.folded_within(*result, second, false)) {
             self.fold(&last, (&between, inits), (dims, &[pieces]), &there, results);
         }
 
@@ -2301,6 +2285,28 @@ impl Pass<'_, '_> {
     /// Where the place it asks at moves with only the part's first counters, as a row's norm is asked for at each of
     /// its columns, those go round the fold, and each of their steps goes over the others after it: the threads of a
     /// warp share both, each column by one of them, as they would in a loop of their own.
+    fn folded_dot_cost(&self, result: Value, flops: f64) -> KernelCost {
+        let origin_name = self
+            .fuser
+            .program
+            .origins
+            .get(&result)
+            .and_then(|o| o.name.as_deref());
+        let (model_flops, known) = match origin_name {
+            Some(name) if name.contains("rematted_computation") => (0.0, true),
+            Some(_) => (flops, true),
+            None => (flops, false),
+        };
+        KernelCost {
+            hardware_flops: flops,
+            model_flops,
+            bounded: false,
+            exact_group: None,
+            unknown_work: false,
+            folded_provenance: Some(known),
+        }
+    }
+
     fn within(&mut self, node: &Node) -> bool {
         let (Op::Reduce { .. } | Op::Dot(_), [result]) = (&node.op, &node.results[..]) else {
             return false;
@@ -2308,7 +2314,9 @@ impl Pass<'_, '_> {
         if self.asked_apart(*result).is_none() {
             return false;
         }
-        self.folds(node).is_some_and(|folds| self.folded_within(*result, folds))
+        let is_float_dot = matches!(node.op, Op::Dot(_))
+            && (self.shape(node.operands[0]).element.is_float() || self.shape(*result).element.is_float());
+        self.folds(node).is_some_and(|folds| self.folded_within(*result, folds, is_float_dot))
     }
 
     /// What parts ask for `result` at, where each asks for elements of its own, as the queries' heads and the keys' do
@@ -2320,8 +2328,14 @@ impl Pass<'_, '_> {
     }
 
     /// Has `folds`, which make `result`, folded in the steps of the parts that ask for it, as [`Self::within`] has a
-    /// node's; whether they are.
-    fn folded_within(&mut self, result: Value, Folds { folding, inputs, inits, over, place, zero }: Folds) -> bool {
+    /// node's; whether they are. When `is_dot` is true (original `Op::Dot` folded directly into consumer parts, never
+    /// partial-sum combines), records each consumer part's actual `steps * count` FLOPs on its group.
+    fn folded_within(
+        &mut self,
+        result: Value,
+        Folds { folding, inputs, inits, over, place, zero }: Folds,
+        is_dot: bool,
+    ) -> bool {
         let Some(asked) = self.asked_apart(result) else {
             return false;
         };
@@ -2354,7 +2368,7 @@ impl Pass<'_, '_> {
             return false;
         }
         self.asked.remove(&result);
-        for ((group, part, at), (rows, own, then), (_, shared)) in within {
+        for ((group, part, at), (rows, own, then), (part_steps, shared)) in within {
             self.groups[group].asks.remove(&result);
             if !then.is_empty() {
                 self.later((group, part), rows, over.len());
@@ -2365,6 +2379,11 @@ impl Pass<'_, '_> {
             open.fold = folded.fold.map(|fold| OpenFold { then, ..fold });
             open.known.extend(folded.known);
             open.known.insert((result, at.clone()), Made::Same((folding.out[0], Vec::new())));
+            if is_dot {
+                let flops = 2.0 * (part_steps as f64) * (count as f64);
+                let cost = self.folded_dot_cost(result, flops);
+                self.groups[group].folded = self.groups[group].folded.merge_folded(cost);
+            }
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
             self.ask_all((group, part), (&inputs, &inits), &folding, place(&at, &turn));
         }

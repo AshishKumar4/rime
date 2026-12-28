@@ -3249,20 +3249,32 @@ fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
     let mut maker = Maker::new(17);
     let shape = (Element::F32, &[128, 128][..]);
     let (x, w) = (maker.param(shape.0, shape.1), maker.param(shape.0, shape.1));
-    let product = |maker: &mut Maker, a, b| {
+    let product = |maker: &mut Maker, a, b, label: &str| {
         let op = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: true, ..Dot::default() });
-        maker.op(0, op, &[a, b], shape)
+        let v = maker.op(0, op, &[a, b], shape);
+        maker.program.origins.insert(v, crate::program::Origin { name: Some(label.into()), ..Default::default() });
+        v
     };
-    let saved = product(&mut maker, x, w);
+    let saved = product(&mut maker, x, w, "jit(step)/layer0/dot");
     let mut next = saved;
-    for _ in 0..3 { next = product(&mut maker, next, w); }
-    let result = product(&mut maker, next, saved);
+    for nth in 1..=3 { next = product(&mut maker, next, w, &format!("jit(step)/layer{nth}/dot")); }
+    let result = product(&mut maker, next, saved, "jit(step)/final/dot");
     let program = maker.returns(&[result]);
     let on = |memory| Target { device: Some(B200), devices: vec![0], memory, ..Target::default() };
     let full = compile(program.clone(), &Options::default(), &on(None)).unwrap();
     let budget = full.bytes() - 1;
     let fitted = compile(program, &Options::default(), &on(Some(budget))).unwrap();
     assert!(fitted.bytes() <= budget);
+    let one_prod = 2.0 * 128.0 * 128.0 * 128.0;
+    let full_cost = crate::plan::cost_analysis(&full);
+    let fitted_cost = crate::plan::cost_analysis(&fitted);
+    assert_eq!(full_cost.hardware_flops, 5.0 * one_prod);
+    assert_eq!(full_cost.model_flops, Some(5.0 * one_prod));
+    assert_eq!(fitted_cost.hardware_flops, 6.0 * one_prod, "replayed activation adds 1 hardware product");
+    assert_eq!(fitted_cost.model_flops, Some(5.0 * one_prod), "replayed activation must not inflate model_flops");
+    let fitted_bytes = crate::serial::write(&fitted, (&[], &[]), &[0], Some(&B200)).unwrap();
+    let (reloaded_fitted, _) = crate::serial::read(&fitted_bytes, Some(&B200)).unwrap();
+    assert_eq!(crate::plan::cost_analysis(&reloaded_fitted), fitted_cost);
     let words = |f: fn(usize) -> f32| (0..128 * 128).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<_>>();
     let inputs = vec![vec![words(|_| 1.0002441), words(|i| if i / 128 == i % 128 { 1. } else { 0. })]];
     let want = run(&full, &inputs);
@@ -5383,5 +5395,238 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
         assert_eq!(cost.model_flops, Some(2.0 * one));
         assert_eq!(cost.bounded_flops, one, "runtime-offset multi-group GMM is bounded; constant 1-group TGMM is exact");
         assert_eq!(cost.unsized_launches, 0.0);
+    }
+
+    // 4. Tiny `4×4` dot consumed ONLY by `tanh` folds directly into the consumer via `Pass::within`
+    //    (bypassing `root`), yet must still report exact `2 * 4 * 4 * 4 = 128` FLOPs.
+    {
+        let mut maker = Maker::new(208475);
+        let a = maker.param(Element::F32, &[4, 4]);
+        let b = maker.param(Element::F32, &[4, 4]);
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let prod = maker.op(0, Op::Dot(dot_n), &[a, b], (Element::F32, &[4, 4]));
+        let act = maker.op(0, Op::Unary(Unary::Tanh), &[prod], (Element::F32, &[4, 4]));
+        maker.program.origins.insert(prod, crate::program::Origin {
+            name: Some("jit(step)/forward/within_dot".into()),
+            ..Default::default()
+        });
+        let compiled = compile(maker.returns(&[act]), &Options::default(), &b200).expect("compile within dot");
+        let names = launch_names(&compiled);
+        assert_eq!(names, vec!["loops"], "dot+tanh must fold into a single consumer loop via within");
+        let cost = crate::plan::cost_analysis(&compiled);
+        assert_eq!(cost.hardware_flops, 2.0 * 4.0 * 4.0 * 4.0);
+        assert_eq!(cost.model_flops, Some(2.0 * 4.0 * 4.0 * 4.0));
+        assert_eq!(cost.bounded_flops, 0.0);
+        assert_eq!(cost.unsized_launches, 0.0);
+    }
+
+    // 5. Direct (rank-preserving) and reshaped narrowed `f32 -> bf16` products preserve the
+    //    product's own remat provenance (even when the absorbed `Convert` is named as original
+    //    or unnamed).
+    {
+        let mut maker = Maker::new(208476);
+        let a1 = maker.param(Element::Bf16, &[64, 128]);
+        let a2 = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let p_direct = maker.op(0, Op::Dot(dot_n.clone()), &[a1, w], (Element::F32, &[64, 128]));
+        let c_direct = maker.op(0, Op::Convert, &[p_direct], (Element::Bf16, &[64, 128]));
+        let p_reshaped = maker.op(0, Op::Dot(dot_n), &[a2, w], (Element::F32, &[64, 128]));
+        let r_mid = maker.op(0, Op::Reshape, &[p_reshaped], (Element::F32, &[1, 64, 128]));
+        let c_reshaped = maker.op(0, Op::Convert, &[r_mid], (Element::Bf16, &[1, 64, 128]));
+        for p in [p_direct, p_reshaped] {
+            maker.program.origins.insert(p, crate::program::Origin {
+                name: Some("jit(step)/transpose/checkpoint/rematted_computation/dot".into()),
+                ..Default::default()
+            });
+        }
+        // Give the absorbed Convert a non-remat name to verify product provenance wins.
+        maker.program.origins.insert(c_direct, crate::program::Origin {
+            name: Some("jit(step)/convert_element_type".into()),
+            ..Default::default()
+        });
+        let compiled = compile(maker.returns(&[c_direct, c_reshaped]), &Options::default(), &b200)
+            .expect("compile narrowed remat products");
+        let cost = crate::plan::cost_analysis(&compiled);
+        let one = 2.0 * 64.0 * 128.0 * 128.0;
+        assert_eq!(cost.hardware_flops, 2.0 * one);
+        assert_eq!(cost.model_flops, Some(0.0), "both rank-preserving and reshaped narrowed remat dots must keep remat provenance");
+    }
+
+    // 6. Host `Action::Define` nested `Op::While` (counted & dynamic) and `Op::Case` (unequal arms)
+    //    follow the same counted / dynamic / max-arm rules as Device `Action::Loop`.
+    {
+        let host = Target::default();
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let one = 2.0 * 8.0 * 16.0 * 16.0;
+
+        // Host counted 3-turn While.
+        let mut m1 = Maker::new(208477);
+        let x = m1.param(Element::F32, &[8, 16]);
+        let w = m1.param(Element::F32, &[16, 16]);
+        let zero = m1.splat(0, Element::S32, &[], 0);
+        let cond = m1.body(&[zero, x]);
+        let ci = m1.program.bodies[cond].args[0];
+        let c3 = m1.splat(cond, Element::S32, &[], 3);
+        let lt = m1.op(cond, Op::Compare(Compare::Lt), &[ci, c3], (Element::Pred, &[]));
+        m1.program.bodies[cond].results = vec![lt];
+        let body = m1.body(&[zero, x]);
+        let (bi, bx) = (m1.program.bodies[body].args[0], m1.program.bodies[body].args[1]);
+        let prod = m1.op(body, Op::Dot(dot_n.clone()), &[bx, w], (Element::F32, &[8, 16]));
+        m1.program.origins.insert(prod, crate::program::Origin {
+            name: Some("jit(step)/host_scan/dot".into()),
+            ..Default::default()
+        });
+        let b1 = m1.splat(body, Element::S32, &[], 1);
+        let next_i = m1.op(body, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        m1.program.bodies[body].results = vec![next_i, prod];
+        let (ri, rx) = (m1.value(Element::S32, &[]), m1.value(Element::F32, &[8, 16]));
+        m1.node(0, Op::While { condition: cond, body }, &[zero, x], vec![ri, rx]);
+        m1.program.bodies[0].nodes.last_mut().unwrap().captures.push(w);
+        let hc = compile(m1.returns(&[rx]), &Options::default(), &host).expect("host counted while");
+        let hcost = crate::plan::cost_analysis(&hc);
+        assert_eq!(hcost.hardware_flops, 3.0 * one);
+        assert_eq!(hcost.model_flops, Some(3.0 * one));
+        assert_eq!(hcost.bounded_flops, 0.0);
+        assert_eq!(hcost.unsized_launches, 0.0);
+
+        // Host dynamic While + unequal Case (arm 0 computes 1 dot, arm 1 returns x).
+        let mut m2 = Maker::new(208478);
+        let x = m2.param(Element::F32, &[8, 16]);
+        let w = m2.param(Element::F32, &[16, 16]);
+        let lim = m2.param(Element::S32, &[]);
+        let idx = m2.param(Element::S32, &[]);
+        let zero = m2.splat(0, Element::S32, &[], 0);
+        let dcond = m2.body(&[zero, x]);
+        let di = m2.program.bodies[dcond].args[0];
+        let dlt = m2.op(dcond, Op::Compare(Compare::Lt), &[di, lim], (Element::Pred, &[]));
+        m2.program.bodies[dcond].results = vec![dlt];
+        let dbody = m2.body(&[zero, x]);
+        let (bi, bx) = (m2.program.bodies[dbody].args[0], m2.program.bodies[dbody].args[1]);
+        let dprod = m2.op(dbody, Op::Dot(dot_n.clone()), &[bx, w], (Element::F32, &[8, 16]));
+        m2.program.origins.insert(dprod, crate::program::Origin {
+            name: Some("jit(step)/host_dyn/dot".into()),
+            ..Default::default()
+        });
+        let b1 = m2.splat(dbody, Element::S32, &[], 1);
+        let bi_next = m2.op(dbody, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        m2.program.bodies[dbody].results = vec![bi_next, dprod];
+        let (rdi, rdx) = (m2.value(Element::S32, &[]), m2.value(Element::F32, &[8, 16]));
+        m2.node(0, Op::While { condition: dcond, body: dbody }, &[zero, x], vec![rdi, rdx]);
+        m2.program.bodies[0].nodes.last_mut().unwrap().captures.extend([lim, w]);
+
+        let arm0 = m2.body(&[]);
+        let cprod = m2.op(arm0, Op::Dot(dot_n), &[x, w], (Element::F32, &[8, 16]));
+        m2.program.origins.insert(cprod, crate::program::Origin {
+            name: Some("jit(step)/host_case/dot".into()),
+            ..Default::default()
+        });
+        m2.program.bodies[arm0].results = vec![cprod];
+        let arm1 = m2.body(&[]);
+        m2.program.bodies[arm1].results = vec![x];
+        let rcase = m2.value(Element::F32, &[8, 16]);
+        m2.node(0, Op::Case { bodies: vec![arm0, arm1] }, &[idx], vec![rcase]);
+        m2.program.bodies[0].nodes.last_mut().unwrap().captures.extend([x, w]);
+        let hc2 = compile(m2.returns(&[rdx, rcase]), &Options::default(), &host).expect("host dyn+case");
+        let hcost2 = crate::plan::cost_analysis(&hc2);
+        assert_eq!(hcost2.hardware_flops, one);
+        assert_eq!(hcost2.bounded_flops, one, "unequal Case arms must be bounded");
+        assert_eq!(hcost2.model_flops, Some(one));
+        assert_eq!(hcost2.unsized_launches, 1.0, "dynamic Host While must report unsized_launches == 1");
+    }
+
+    // 7. Integer `S32` dot earns 0 FLOPs (Host and folded Device), K-major `Op::Dot` promoted to
+    //    1-group TGMM preserves remat provenance via `composed.rs`, and dynamic While wrapping
+    //    uniform-FLOP `Case(1 full dot vs 2 half-work dots)` is arm-order-invariant (`unsized == 2`).
+    {
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: None, tf32: false };
+        let mut mi = Maker::new(208479);
+        let ia = mi.param(Element::S32, &[4, 4]);
+        let ib = mi.param(Element::S32, &[4, 4]);
+        let ip = mi.op(0, Op::Dot(dot_n), &[ia, ib], (Element::S32, &[4, 4]));
+        mi.program.origins.insert(ip, crate::program::Origin {
+            name: Some("jit(step)/int_dot".into()),
+            ..Default::default()
+        });
+        let iprog = mi.returns(&[ip]);
+        for target in [Target::default(), b200.clone()] {
+            let ic = compile(iprog.clone(), &Options::default(), &target).expect("compile int dot");
+            let icost = crate::plan::cost_analysis(&ic);
+            assert_eq!(icost.hardware_flops, 0.0, "integer dot must not count as FLOPs");
+            assert_eq!(icost.model_flops, Some(0.0));
+            assert_eq!(icost.unsized_launches, 0.0);
+        }
+
+        // Promoted K-major 1-group TGMM (`[64, 128]^T @ [64, 128]`) preserves remat provenance.
+        let dot_k = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let mut mk = Maker::new(208480);
+        let ka = mk.param(Element::Bf16, &[64, 128]);
+        let kb = mk.param(Element::Bf16, &[64, 128]);
+        let kp = mk.op(0, Op::Dot(dot_k), &[ka, kb], (Element::F32, &[128, 128]));
+        mk.program.origins.insert(kp, crate::program::Origin {
+            name: Some("jit(step)/checkpoint/rematted_computation/tgmm_dot".into()),
+            ..Default::default()
+        });
+        let kc = compile(mk.returns(&[kp]), &Options::default(), &b200).expect("compile remat k-major dot");
+        let kcost = crate::plan::cost_analysis(&kc);
+        assert_eq!(kcost.hardware_flops, 2.0 * 64.0 * 128.0 * 128.0);
+        assert_eq!(kcost.model_flops, Some(0.0), "composed 1-group TGMM must preserve remat origin");
+        assert_eq!(kcost.bounded_flops, 0.0, "constant 1-group promoted TGMM is exact");
+
+        // Dynamic While around uniform-FLOP Case(1 dot vs 2 half-work dots): arm-order-invariant.
+        let dot_f = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        for swap_arms in [false, true] {
+            let mut mc = Maker::new(208481);
+            let x = mc.param(Element::F32, &[8, 16]);
+            let w = mc.param(Element::F32, &[16, 16]);
+            let w_half1 = mc.param(Element::F32, &[16, 8]);
+            let w_half2 = mc.param(Element::F32, &[16, 8]);
+            let lim = mc.param(Element::S32, &[]);
+            let sel = mc.param(Element::S32, &[]);
+            let zero = mc.splat(0, Element::S32, &[], 0);
+
+            let dcond = mc.body(&[zero, x]);
+            let di = mc.program.bodies[dcond].args[0];
+            let dlt = mc.op(dcond, Op::Compare(Compare::Lt), &[di, lim], (Element::Pred, &[]));
+            mc.program.bodies[dcond].results = vec![dlt];
+
+            let dbody = mc.body(&[zero, x]);
+            let (bi, bx) = (mc.program.bodies[dbody].args[0], mc.program.bodies[dbody].args[1]);
+            let one_arm = mc.body(&[]);
+            let full_p = mc.op(one_arm, Op::Dot(dot_f.clone()), &[bx, w], (Element::F32, &[8, 16]));
+            mc.program.origins.insert(full_p, crate::program::Origin {
+                name: Some("jit(step)/one_arm".into()),
+                ..Default::default()
+            });
+            mc.program.bodies[one_arm].results = vec![full_p];
+
+            let two_arm = mc.body(&[]);
+            let h1 = mc.op(two_arm, Op::Dot(dot_f.clone()), &[bx, w_half1], (Element::F32, &[8, 8]));
+            let h2 = mc.op(two_arm, Op::Dot(dot_f.clone()), &[bx, w_half2], (Element::F32, &[8, 8]));
+            for v in [h1, h2] {
+                mc.program.origins.insert(v, crate::program::Origin {
+                    name: Some("jit(step)/two_arm".into()),
+                    ..Default::default()
+                });
+            }
+            let cat = mc.op(two_arm, Op::Concatenate { dim: 1 }, &[h1, h2], (Element::F32, &[8, 16]));
+            mc.program.bodies[two_arm].results = vec![cat];
+
+            let arms = if swap_arms { vec![two_arm, one_arm] } else { vec![one_arm, two_arm] };
+            let rcase = mc.value(Element::F32, &[8, 16]);
+            mc.node(dbody, Op::Case { bodies: arms }, &[sel], vec![rcase]);
+            mc.program.bodies[dbody].nodes.last_mut().unwrap().captures.extend([bx, w, w_half1, w_half2]);
+            let b1 = mc.splat(dbody, Element::S32, &[], 1);
+            let bi_next = mc.op(dbody, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+            mc.program.bodies[dbody].results = vec![bi_next, rcase];
+
+            let (ri, rx) = (mc.value(Element::S32, &[]), mc.value(Element::F32, &[8, 16]));
+            mc.node(0, Op::While { condition: dcond, body: dbody }, &[zero, x], vec![ri, rx]);
+            mc.program.bodies[0].nodes.last_mut().unwrap().captures.extend([lim, sel, w, w_half1, w_half2]);
+
+            let cc = compile(mc.returns(&[rx]), &Options::default(), &Target::default()).expect("host while+case");
+            let ccost = crate::plan::cost_analysis(&cc);
+            assert_eq!(ccost.unsized_launches, 2.0, "swap_arms={swap_arms}: max work_launches must be arm-order-invariant");
+        }
     }
 }

@@ -430,4 +430,14 @@ with jax.default_device(RIME[0]):
     offline_remat = remat_fn.lower(sd(a_small), sd(w1_small), sd(w2_small)).compile()
     assert offline_remat.runtime_executable().cost_analysis() == remat_cost
 
+    # Verify Host `Op::While` (`lax.scan` over 3 layers) reports exact 3x FLOPs.
+    ws_scan = normal((3, 16, 16)).astype(np.float32)
+    scan_fn = jax.jit(lambda a, ws: lax.scan(lambda h, w: (h @ w, None), a, ws)[0])
+    scan_cost = scan_fn.lower(
+        jax.device_put(a_small, RIME[0]), jax.device_put(ws_scan, RIME[0])
+    ).compile().runtime_executable().cost_analysis()
+    assert scan_cost["flops"] == scan_cost["hardware_flops"] == 3.0 * dot_flops, scan_cost
+    assert scan_cost["model_flops"] == 3.0 * dot_flops, scan_cost
+    assert scan_cost["bounded_flops"] == 0.0 and scan_cost["unsized_launches"] == 0.0
+
 print("JAX", jax.__version__, "ran on eight devices of", jax.devices("rime_host")[0].client.platform_version)

@@ -17,7 +17,7 @@ use crate::kernel::{Found, Kernel, KernelCost, Kernels};
 use crate::flat::{constants, definition, turns};
 use crate::number::{Element, Number};
 use crate::partition::Local;
-use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Program, Shape, Value};
+use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Shape, Value};
 
 /// Work in order, done once or in each turn of a loop.
 #[derive(Clone, Debug, Default)]
@@ -247,19 +247,36 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
             let dims = program.values[out].dims.clone();
             let element = program.values[convert_dst].element;
             program.values.push(Shape { element, dims });
-            let fresh = program.values.len() - 1;
-            if let Some(origin) =
-                program.origins.get(&out).or_else(|| program.origins.get(&convert_dst)).cloned()
-            {
-                program.origins.insert(fresh, origin);
-            }
-            fresh
+            program.values.len() - 1
         } else {
             convert_dst
         };
         targets.insert(out, NarrowTarget { narrow_out, convert_dst, mids });
     }
     targets
+}
+
+/// Combines a narrowed product's own origin with its absorbed `Op::Convert`'s origin so both
+/// rank-preserving and reshaped narrowings keep the product's remat/op name (never fabricating
+/// original provenance from an absorbed Convert if the product was unnamed) while retaining any
+/// `checkpoint_name` labels from both.
+fn merge_narrowed_origin(product: Option<Origin>, convert: Option<Origin>) -> Option<Origin> {
+    if product.is_none() && convert.is_none() {
+        return None;
+    }
+    let prod = product.unwrap_or_default();
+    let conv = convert.unwrap_or_default();
+    let mut names = prod.names;
+    for label in conv.names {
+        if !names.contains(&label) {
+            names.push(label);
+        }
+    }
+    Some(Origin {
+        name: prod.name,
+        source: prod.source.or(conv.source),
+        names,
+    })
 }
 
 /// Pre-warms `kernels` across all reachable composite and product nodes in parallel so `Writer::frame`
@@ -491,6 +508,11 @@ impl Writer<'_> {
                     )?
                 {
                     skipped_mids.extend(&target.mids);
+                    let prod_origin = self.program.origins.get(&out).cloned();
+                    let conv_origin = self.program.origins.get(&target.convert_dst).cloned();
+                    if let Some(merged) = merge_narrowed_origin(prod_origin, conv_origin) {
+                        self.program.origins.insert(target.narrow_out, merged);
+                    }
                     if target.narrow_out != target.convert_dst {
                         reshaped_converts.insert(target.convert_dst, target.narrow_out);
                     } else {

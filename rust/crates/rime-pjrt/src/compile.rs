@@ -414,6 +414,8 @@ pub struct Step {
     /// Complete stacks whose initial seed was elided before this straight-line launch:
     /// each `(tensor, remaining)` counts how many subsequent in-place launches complete coverage.
     pub assembling: Vec<(usize, usize)>,
+    /// True when this step was cloned by Rime's memory-budget rematerialization (`ahead::replay`).
+    pub(crate) recomputed: bool,
 }
 
 impl Step {
@@ -424,6 +426,7 @@ impl Step {
             writes: vec![to],
             definitions: Vec::new(),
             assembling: Vec::new(),
+            recomputed: false,
         }
     }
 }
@@ -1459,11 +1462,11 @@ impl Placer<'_> {
         let scatter = Exchange { kind: Kind::AllToAll { split: 0, concat: 0 }, groups: what.groups };
         steps.push(Step {
             action: Action::Exchange(gather, vec![shapes[0].clone()]), reads: vec![inputs[0]],
-            writes: vec![sources], definitions: vec![], assembling: Vec::new(),
+            writes: vec![sources], definitions: vec![], assembling: Vec::new(), recomputed: false,
         });
         steps.push(Step {
             action: Action::Exchange(scatter, shapes[2..5].to_vec()), reads: inputs[1..].to_vec(),
-            writes: offsets.clone(), definitions: vec![], assembling: Vec::new(),
+            writes: offsets.clone(), definitions: vec![], assembling: Vec::new(), recomputed: false,
         });
         // The gather and descriptor transpose have matching sender
         // order, so one block per update can land every sender's rows.
@@ -1581,7 +1584,7 @@ impl Placer<'_> {
         assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
         assembly.finish(&writes, &to, steps.len());
         let definitions = writes.into_iter().enumerate().filter(|(_, v)| self.program.origins.contains_key(v)).collect();
-        steps.push(Step { action, reads: from, writes: to, definitions, assembling: Vec::new() });
+        steps.push(Step { action, reads: from, writes: to, definitions, assembling: Vec::new(), recomputed: false });
         Ok(())
     }
 
@@ -1637,6 +1640,7 @@ impl Placer<'_> {
             writes,
             definitions: Vec::new(),
             assembling: Vec::new(),
+            recomputed: false,
         }
     }
 

@@ -142,6 +142,11 @@ impl Element {
         matches!(self.class(), Class::Signed | Class::Unsigned)
     }
 
+    /// Whether arithmetic on this element is floating-point (real or complex).
+    pub(crate) const fn is_float(self) -> bool {
+        matches!(self.class(), Class::Float | Class::Complex)
+    }
+
     /// Whether it is an integer with a sign.
     pub const fn is_signed(self) -> bool {
         matches!(self.class(), Class::Signed)

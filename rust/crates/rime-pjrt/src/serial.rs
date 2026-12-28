@@ -501,7 +501,7 @@ fields!(Compiled {
 fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
-fields!(Step { action, reads, writes, definitions, assembling });
+fields!(Step { action, reads, writes, definitions, assembling, recomputed });
 fields!(Stack { tensor, complete, suffix });
 variants!(Action {
     0 => Define(node),
@@ -545,7 +545,7 @@ impl Serial for Arc<Kernel> {
     }
 }
 
-fields!(KernelCost { hardware_flops, model_flops, bounded, unknown_work, folded_provenance });
+fields!(KernelCost { hardware_flops, model_flops, bounded, exact_group, unknown_work, folded_provenance });
 fields!(Kernel { name, launches, scratch, products, turns, cost, updates, fill_inputs });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });
