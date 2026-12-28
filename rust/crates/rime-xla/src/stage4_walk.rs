@@ -26,7 +26,8 @@
 //!
 //! `rime.wkv4` reads keys and values in their own dtypes, a decay and bonus
 //! per channel, and a normalized fp32 state [B, 3, C]. It checkpoints this
-//! state every turn. The reverse returns parameter gradients per row.
+//! state every turn beside its frame's key and age ([B, turns, 4, C],
+//! `ChannelWalkSpec::checkpoint_cells`). The reverse returns parameter gradients per row.
 
 #![forbid(unsafe_code)]
 
@@ -376,7 +377,8 @@ mod tests {
         let param = tensor(Dtype::F32, &[channels]);
         let row = tensor(Dtype::F32, &[rows, channels]);
         let state = tensor(Dtype::F32, &[rows, 3, channels]);
-        let entering = tensor(Dtype::F32, &[rows, u64::from(layout.turns), 3, channels]);
+        let entering =
+            tensor(Dtype::F32, &[rows, u64::from(layout.turns), u64::from(spec.checkpoint_cells()), channels]);
         let starts = tensor(Dtype::S32, &[rows, length]);
         let forward = RegionPlanRequest {
             composite_name: COMPOSITE_WKV4.into(),
