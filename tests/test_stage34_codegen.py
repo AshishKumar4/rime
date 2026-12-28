@@ -1310,21 +1310,22 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
             uses_pdl=True, requested_value_block=128,
         )
+        # A tcgen05 part's chunked launches run on warp tensor cores (`chunk_facts`): no tensor memory.
         assert pinned["chunk_size"] == 64 and pinned["value_block"] == 128
-        assert pinned["tmem_columns"] >= 64
+        assert pinned["tmem_columns"] == 0
         assert pinned["stages"] == stages
         auto = rime.codegen_plan_recurrence_launch(
             "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
             uses_pdl=True,
         )
         assert auto["chunk_size"] == 64 and 128 % auto["value_block"] == 0
-        assert auto["tmem_columns"] >= min(64, auto["value_block"])
+        assert auto["tmem_columns"] == 0
 
     bwd_wy_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True, uses_pdl=True
     )
     assert bwd_wy_plan["chunk_size"] == 64 and bwd_wy_plan["value_block"] == 128
-    assert bwd_wy_plan["tmem_columns"] == 64
+    assert bwd_wy_plan["tmem_columns"] == 0
 
     striped = rime.codegen_plan_recurrence_launch(
         "sm_86", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True
