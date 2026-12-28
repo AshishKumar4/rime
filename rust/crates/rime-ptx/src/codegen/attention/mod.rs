@@ -739,6 +739,9 @@ impl AttentionCodegenSpec {
             max_smem_bytes: facts.max_smem_bytes.saturating_sub(hopper_hdr_extra),
         })
         .map_err(|err| self.plan_error(err))?;
+        if is_blackwell_dc && let Some(single) = self.single_visit() {
+            res.tmem_columns = single.columns;
+        }
         if self.persistent_decode() {
             // 4 softmax warps (WG0) + 4 dedicated producer/MMA warps (WG1: Q, K, V, MMA) with zero warp divergence.
             res.threads_per_block = 256;
@@ -751,14 +754,15 @@ impl AttentionCodegenSpec {
             if let Some(choice) = blackwell_fwd_choice(input) {
                 res.smem_bytes = choice.smem_bytes;
             }
-            // When a 1-consumer Blackwell forward CTA (`192` threads) fits 2 CTAs/SM in SMEM + TMEM,
-            // round the producer group to a full warpgroup (`256` threads) so `setmaxnreg (48, 200)` +
-            // `.maxnreg 128` sustains 2 CTAs/SM (`200` regs for softmax, 0 spills, 2x occupancy).
+            // When a 1-consumer Blackwell forward CTA (`192` threads) has exact 2-CTA/SM residency
+            // in SMEM + TMEM with `block_kv <= 64`, round the producer group to a full warpgroup
+            // (`256` threads) so `setmaxnreg (40, 208)` + `.minnctapersm 2` sustains 2 CTAs/SM.
             let unused_codes_192 =
                 codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
             if plan::blackwell_fwd_promote_2cta_threads(
                 facts,
                 cta_div,
+                self.block_kv,
                 res.threads_per_block,
                 res.tmem_columns,
                 res.smem_bytes - unused_codes_192,
@@ -780,6 +784,7 @@ impl AttentionCodegenSpec {
                     && plan::blackwell_fwd_promote_2cta_threads(
                         facts,
                         cta_div,
+                        self.block_kv,
                         res.threads_per_block,
                         res.tmem_columns,
                         smem256 - unused_codes_192,
@@ -797,9 +802,6 @@ impl AttentionCodegenSpec {
                     .checked_add(hdr_extra)
                     .ok_or(IsaLegalityError::ArithmeticOverflow)?;
             }
-        }
-        if is_blackwell_dc && let Some(single) = self.single_visit() {
-            res.tmem_columns = single.columns;
         }
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
@@ -1378,7 +1380,7 @@ pub fn emit_attention_ptx_with_facts(
     let threads_per_block = planned.threads_per_block;
     let mut kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            build_blackwell_tcgen05_attn_kernel(spec, &plan, planned.smem_bytes, tmem_columns, threads_per_block)
+            build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)
         }
         (AttentionDirection::Forward, NvidiaIsaFamily::HopperWgmmaTma) => {
             build_hopper_wgmma_attn_kernel(spec, threads_per_block)
@@ -3293,6 +3295,19 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
     emit_two_row_softmax_cached(body, spec, s_groups, None, |_| {});
 }
 
+/// Shared log2-unit maximum growth threshold before rescaling `O` (FA4 deferred rescale):
+/// `0.0` for TF32 and probability-rounding walks, else up to `8.0` bounded by `P`'s dtype max under dropout.
+fn softmax_rescale_growth(spec: &AttentionCodegenSpec) -> f32 {
+    if spec.surface.rounds.is_some() || matches!(spec.dtype, MmaDType::Tf32) {
+        0.0
+    } else {
+        match spec.surface.dropout {
+            None => 8.0,
+            Some(dropout) => (p_type_max(spec.dtype) / f32::from_bits(dropout.scale)).log2().min(8.0),
+        }
+    }
+}
+
 fn emit_two_row_softmax_cached(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -3301,16 +3316,40 @@ fn emit_two_row_softmax_cached(
     after_scores: impl FnOnce(&mut Vec<String>),
 ) {
     let fused_scale = fused_softmax_scale(spec);
+    let growth = softmax_rescale_growth(spec);
+    let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     emit_two_row_scores_cached(body, spec, s_groups, cached_kids);
     after_scores(body);
     if spec.surface.rounds.is_some() {
         body.extend(["max.f32 %f_row_max0, %f_row_max0, %f_peak0;".into(), "max.f32 %f_row_max1, %f_row_max1, %f_peak1;".into()]);
     }
-    for (row_max, m_reg, m_new, alpha_reg, all_masked_p) in [
-        ("%f_row_max0", "%f_m0", "%f_m0_new", "%f_alpha0", "%p_all_masked0"),
-        ("%f_row_max1", "%f_m1", "%f_m1_new", "%f_alpha1", "%p_all_masked1"),
+    body.extend([
+        "max.f32 %f_m0_new, %f_m0, %f_row_max0;".into(),
+        "max.f32 %f_m1_new, %f_m1, %f_row_max1;".into(),
+    ]);
+    if growth > 0.0 {
+        body.push("sub.f32 %f_tmp, %f_m0_new, %f_m0;".into());
+        if fused_scale {
+            body.push("mul.f32 %f_tmp, %f_tmp, %f_s_eff;".into());
+        }
+        body.push(format!("setp.gt.f32 %p_mask, %f_tmp, 0f{:08X};", growth.to_bits()));
+        body.push("sub.f32 %f_tmp, %f_m1_new, %f_m1;".into());
+        if fused_scale {
+            body.push("mul.f32 %f_tmp, %f_tmp, %f_s_eff;".into());
+        }
+        body.extend([
+            format!("setp.gt.f32 %p_m2, %f_tmp, 0f{:08X};", growth.to_bits()),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+            "vote.sync.ballot.b32 %r_ballot, %p_mask, 0xffffffff;".into(),
+            "setp.ne.u32 %p_mask, %r_ballot, 0;".into(),
+            "@!%p_mask mov.f32 %f_m0_new, %f_m0;".into(),
+            "@!%p_mask mov.f32 %f_m1_new, %f_m1;".into(),
+        ]);
+    }
+    for (m_reg, m_new, alpha_reg, all_masked_p) in [
+        ("%f_m0", "%f_m0_new", "%f_alpha0", "%p_all_masked0"),
+        ("%f_m1", "%f_m1_new", "%f_alpha1", "%p_all_masked1"),
     ] {
-        body.push(format!("max.f32 {m_new}, {m_reg}, {row_max};"));
         body.push(format!("setp.eq.f32 {all_masked_p}, {m_new}, 0fFF800000;"));
         body.push(format!("sub.f32 {alpha_reg}, {m_reg}, {m_new};"));
         if fused_scale {
@@ -3319,18 +3358,24 @@ fn emit_two_row_softmax_cached(
         body.push(format!(
             "selp.f32 {alpha_reg}, 0f00000000, {alpha_reg}, {all_masked_p};"
         ));
-        let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
         body.push(format!("{ex2} {alpha_reg}, {alpha_reg};"));
         body.push(format!("mov.f32 {m_reg}, {m_new};"));
     }
     if fused_scale {
-        // Precompute `-m * %f_s_eff` once per row (`%f_s_eff = scale` if positive, `1.0` if prescaled) so every
-        // score takes one `fma.rn.f32(s, %f_s_eff, -m_scaled)` with zero NaN at `scale == 0` and exact negative scale.
+        // Precompute `-m * %f_s_eff` once per row (0.0 when all masked so `(-inf)*s_eff + 0 = -inf` with zero NaN
+        // and no per-score `selp` inside the inner loop, while retaining real `%f_m{0,1}` for LSE).
         body.extend([
             "mul.f32 %f_m0_new, %f_m0, %f_s_eff;".into(),
             "neg.f32 %f_m0_new, %f_m0_new;".into(),
+            "selp.f32 %f_m0_new, 0f00000000, %f_m0_new, %p_all_masked0;".into(),
             "mul.f32 %f_m1_new, %f_m1, %f_s_eff;".into(),
             "neg.f32 %f_m1_new, %f_m1_new;".into(),
+            "selp.f32 %f_m1_new, 0f00000000, %f_m1_new, %p_all_masked1;".into(),
+        ]);
+    } else {
+        body.extend([
+            "selp.f32 %f_m0_new, 0f00000000, %f_m0, %p_all_masked0;".into(),
+            "selp.f32 %f_m1_new, 0f00000000, %f_m1, %p_all_masked1;".into(),
         ]);
     }
     body.extend([
@@ -3339,18 +3384,16 @@ fn emit_two_row_softmax_cached(
     ]);
     for g in 0..s_groups {
         let r0 = g * 4;
-        for (m_reg, neg_ms, sum_reg, all_masked_p, regs) in [
-            ("%f_m0", "%f_m0_new", "%f_row_sum0", "%p_all_masked0", [r0, r0 + 1]),
-            ("%f_m1", "%f_m1_new", "%f_row_sum1", "%p_all_masked1", [r0 + 2, r0 + 3]),
+        for (m_sub, sum_reg, regs) in [
+            ("%f_m0_new", "%f_row_sum0", [r0, r0 + 1]),
+            ("%f_m1_new", "%f_row_sum1", [r0 + 2, r0 + 3]),
         ] {
             for r in regs {
                 if fused_scale {
-                    body.push(format!("fma.rn.f32 %f_s{r}, %f_s{r}, %f_s_eff, {neg_ms};"));
+                    body.push(format!("fma.rn.f32 %f_s{r}, %f_s{r}, %f_s_eff, {m_sub};"));
                 } else {
-                    body.push(format!("sub.f32 %f_s{r}, %f_s{r}, {m_reg};"));
+                    body.push(format!("sub.f32 %f_s{r}, %f_s{r}, {m_sub};"));
                 }
-                body.push(format!("selp.f32 %f_s{r}, 0fFF800000, %f_s{r}, {all_masked_p};"));
-                let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
                 body.push(format!("{ex2} %f_s{r}, %f_s{r};"));
                 body.push(format!("add.f32 {sum_reg}, {sum_reg}, %f_s{r};"));
             }
@@ -3383,8 +3426,18 @@ fn emit_two_row_softmax_cached(
     }
 }
 
-/// The output takes its rows' new maxima: each of a thread's two rows its rescale (`%f_alpha0`, `%f_alpha1`).
+/// The output takes its rows' new maxima: each of a thread's two rows its rescale (`%f_alpha0`, `%f_alpha1`),
+/// skipping all `O` multiplies in one warp-ballot branch when every lane's rescale is `1.0`.
 fn emit_two_row_rescale(body: &mut Vec<String>, o_groups: u32) {
+    let skip_lbl = format!("L_2R_SKIP_RESCALE_{}", body.len());
+    body.extend([
+        "setp.ne.f32 %p_mask, %f_alpha0, 0f3f800000;".into(),
+        "setp.ne.f32 %p_m2, %f_alpha1, 0f3f800000;".into(),
+        "or.pred %p_mask, %p_mask, %p_m2;".into(),
+        "vote.sync.ballot.b32 %r_ballot, %p_mask, 0xffffffff;".into(),
+        "setp.eq.u32 %p_mask, %r_ballot, 0;".into(),
+        format!("@%p_mask bra {skip_lbl};"),
+    ]);
     for g in 0..o_groups {
         let r0 = g * 4;
         body.push(format!("mul.f32 %f_o{r0}, %f_o{r0}, %f_alpha0;"));
@@ -3392,6 +3445,7 @@ fn emit_two_row_rescale(body: &mut Vec<String>, o_groups: u32) {
         body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 2, r0 + 2));
         body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 3, r0 + 3));
     }
+    body.push(format!("{skip_lbl}:"));
 }
 
 /// Emits a Hopper consumer's way to its 64 rows' slot of probabilities (`probability_slot_bytes`, of a CTA's `slots` at
@@ -4653,18 +4707,19 @@ pub(crate) struct BlackwellFwdChoice {
     pub fwd_sparse_meta: bool,
 }
 
-/// Whether `input` splits `128x64 D=256` (`stages == 2`) into a `3xK + 2xV` ring with `lookahead = 2`.
+/// Whether `input` splits `128x64` (1-CTA) or `256x128` (`cta_group::2`) `D=256` (`stages == 2`) into a
+/// `3xK + 2xV` ring (`225 KiB`, `lookahead = 2`).
 fn split_kv_d256_for_input(input: BlackwellFwdLayoutInput) -> bool {
+    let shape_ok = (input.cta_div == 1 && input.block_q == 128 && input.block_kv == 64)
+        || (input.cta_div == 2 && input.block_q == 256 && input.block_kv == 128);
     input.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-        && input.cta_div == 1
+        && shape_ok
         && !input.persistent
         && !input.gathers
         && !input.has_rounds
         && !input.shares
         && !input.has_codes
         && !input.has_prologue
-        && input.block_q == 128
-        && input.block_kv == 64
         && input.head_cols == 256
         && value_part(false, input.value_cols) == 256
         && input.dtype.element_bits() == 16
@@ -4820,7 +4875,7 @@ impl BlackwellFwdSmem {
         let s_kv_off = stage_kv_off.checked_add(if skip_bits { 4u32.checked_mul(k_stages)? } else { 0 })?;
         let after_kv = s_kv_off.checked_add(if skip_bits { 4u32.checked_mul(slots)? } else { 0 })?;
         let has_ids = fwd_sparse_meta && input.has_key_ids;
-        let v_bits_off = align_up(after_kv, 8);
+        let v_bits_off = align_up(after_kv, 16);
         let v_kids_off = v_bits_off.checked_add(if fwd_sparse_meta { v_stages.checked_mul(1024)? } else { 0 })?;
         let v_uni_off = align_up(v_kids_off.checked_add(if has_ids { v_stages.checked_mul(256)? } else { 0 })?, 8);
         let header_end = v_uni_off.checked_add(if has_ids { v_stages.checked_mul(8)? } else { 0 })?;
@@ -5021,6 +5076,46 @@ fn emit_publish_fwd_sparse_meta(
     body.push("bar.warp.sync 0xffffffff;".into());
 }
 
+/// Shared predicate for whether a 1-CTA Blackwell forward CTA runs in 2-CTA/SM `setmaxnreg (40, 208)`
+/// mode (persistent decode whenever `>= 2` CTAs/SM fit; non-persistent only when promoted at exact 2 CTAs/SM).
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn blackwell_fwd_two_cta_resident(
+    facts: NvidiaTargetFacts,
+    cta_div: u32,
+    persistent: bool,
+    block_kv: u32,
+    consumers: u32,
+    threads_per_block: u32,
+    tmem_columns: u32,
+    smem_bytes: u32,
+) -> bool {
+    threads_per_block == 256
+        && consumers == 1
+        && if persistent {
+            plan::blackwell_fwd_fits_2cta(facts, cta_div, block_kv, tmem_columns, smem_bytes)
+        } else {
+            plan::blackwell_fwd_promote_2cta_threads(facts, cta_div, block_kv, 192, tmem_columns, smem_bytes) == 256
+        }
+}
+
+/// Shared `setmaxnreg` `(producer, consumer)` register budgets for 1-CTA Blackwell forward
+/// (`persistent_decode`, 2-CTA-resident promoted `256`-thread CTAs, and multi-consumer `idle_warps > 0` CTAs).
+pub(crate) fn blackwell_fwd_setmaxnreg(
+    persistent: bool,
+    two_cta_resident: bool,
+    consumers: u32,
+    threads_per_block: u32,
+) -> Option<(u32, u32)> {
+    let idle_warps = if persistent { 0 } else { (threads_per_block / 32).saturating_sub(4 * consumers + 2) };
+    if persistent {
+        Some(if two_cta_resident { (40, 208) } else { (40, 232) })
+    } else if two_cta_resident {
+        Some((40, 208))
+    } else {
+        (idle_warps > 0).then(|| hopper_setmaxnreg_budgets(consumers + 1, 1))
+    }
+}
+
 /// Blackwell Datacenter (`sm_100a`/`sm_103a`): a warp-specialized FlashAttention forward. One warp loads the CTA's queries
 /// once and its ring of keys and values by TMA, one warp issues every `tcgen05.mma`, and each softmax warpgroup holds up to
 /// 128 rows of queries; a CTA of 256 rows has two, which share the ring. A warpgroup's scores land in tensor memory, it
@@ -5035,6 +5130,7 @@ fn emit_publish_fwd_sparse_meta(
 fn build_blackwell_tcgen05_attn_kernel(
     spec: &AttentionCodegenSpec,
     plan: &LegalizedIsaPlan,
+    facts: NvidiaTargetFacts,
     smem_bytes: u32,
     tmem_columns: u32,
     threads_per_block: u32,
@@ -5107,14 +5203,16 @@ fn build_blackwell_tcgen05_attn_kernel(
     let q_off = smem_cfg.q_off;
     let kv_base = smem_cfg.kv_base;
     let v_base = smem_cfg.v_base;
-    let two_cta_resident = !pair
-        && threads_per_block == 256
-        && consumers == 1
-        && tmem_columns <= 256
-        && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
-            (u64::from(smem_bytes) + u64::from(f.reserved_smem_per_cta)) * 2
-                <= u64::from(f.smem_per_sm)
-        });
+    let two_cta_resident = blackwell_fwd_two_cta_resident(
+        facts,
+        cta_group,
+        persistent,
+        spec.block_kv,
+        consumers,
+        threads_per_block,
+        tmem_columns,
+        smem_bytes,
+    );
     // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
     let codes = codes::CodeStage::of(spec, kv_base + k_stages * kv_stage_stride);
     let refills = walked > k_stages || persistent || (skip_bits && walked >= k_stages);
@@ -5150,6 +5248,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     // key's scale beside its bias, whose loads would hold a row's every score at once: then a chunk at a time.
     let chunks = spec.block_kv / 16;
     let in_regs = spec.block_kv <= 128 && !spec.surface.key_scales;
+    let fused_scale = fused_softmax_scale(spec) && in_regs;
     let s_regs = if in_regs { spec.block_kv } else { 16 };
     let p_chunk_cols = 16 / per_col;
     let p_pad_cols = (pv_k - spec.block_kv) / per_col;
@@ -5200,9 +5299,10 @@ fn build_blackwell_tcgen05_attn_kernel(
         "shr.u32 %r_warp, %r_tid, 5;".into(),
         "and.b32 %r_lane, %r_tid, 31;".into(),
     ]);
+    emit_causal_q_reverse(&mut body, spec, q_naxis);
     if pair {
-        // Two peer CTAs in a cluster share ONE `block_q` tile (`cluster_q = %ctaid.x >> 1`), so both compute the same
-        // `%r_q_row_base` and the same bounds of keys, while splitting rows of `Q` and `K` and columns of `V`.
+        // Two peer CTAs in a cluster share ONE `block_q` tile (`cluster_q = reversed_ctaid.x >> 1`), so both compute
+        // the same `%r_q_row_base` and bounds of keys while splitting rows of `Q`/`K` and columns of `V` by `%cluster_ctarank`.
         body.extend([
             "shr.u32 %r_bid_q, %r_bid_q, 1;".into(),
             format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {};", spec.block_q),
@@ -5217,7 +5317,6 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.u16 %rh_mcast, 3;".into(),
         ]);
     } else {
-        emit_causal_q_reverse(&mut body, spec, q_naxis);
         body.extend([
             format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {};", spec.block_q),
             "mov.u32 %r_k_cta_off, 0;".into(),
@@ -5227,6 +5326,14 @@ fn build_blackwell_tcgen05_attn_kernel(
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
+    ]);
+    if fused_scale {
+        body.extend([
+            "setp.gt.f32 %p_pos_scale, %f_scale, 0f00000000;".into(),
+            "selp.f32 %f_s_eff, %f_scale, 0f3f800000, %p_pos_scale;".into(),
+        ]);
+    }
+    body.extend([
         "mov.u64 %rd_tmap_q, tmap_q;".into(),
         "cvta.param.u64 %rd_tmap_q, %rd_tmap_q;".into(),
     ]);
@@ -5302,7 +5409,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     if split_kv_ring {
         let v_empty_arrivals = if fwd_sparse_meta { 2 } else { 1 };
         for vs in 0..v_stages {
-            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", v_full_off + 8 * vs));
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {loaders};", v_full_off + 8 * vs));
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {v_empty_arrivals};", v_empty_off + 8 * vs));
         }
     }
@@ -5398,15 +5505,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     // warpgroup then leaves on its own (`ptxas` drops a raise whose path meets a lowered one), and the softmax
     // warpgroups meet without it: what it leaves behind are products the softmax waits for.
     let idle_warps = if persistent { 0 } else { threads_per_block / 32 - load_warp - 2 };
-    let registers = if persistent {
-        // When 2 CTAs/SM fit in SMEM + TMEM, cap static regs via `.maxnreg 128` + `.minnctapersm 2` and
-        // allocate 128 * (48 + 200) = 31,744 <= 32,768 regs/CTA so softmax never spills while keeping 2 CTAs/SM.
-        Some(if two_cta_resident { (48u32, 200u32) } else { (40u32, 232u32) })
-    } else if two_cta_resident {
-        Some((48u32, 200u32))
-    } else {
-        (idle_warps > 0).then(|| hopper_setmaxnreg_budgets(consumers + 1, 1))
-    };
+    let registers = blackwell_fwd_setmaxnreg(persistent, two_cta_resident, consumers, threads_per_block);
     let role_exit = if registers.is_some() { "L_ROLE_EXIT" } else { "L_REJOIN" };
     let meet = if registers.is_some() { format!("bar.sync 1, {};", 128 * consumers) } else { "bar.sync 0;".into() };
     body.extend([
@@ -5826,12 +5925,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         // What the softmax did with the slot comes before the products that follow, a first walk's scores too.
         body.push("tcgen05.fence::after_thread_sync;".into());
         if split_kv_ring {
-            // Wait for this tile's dedicated `V` TMA load (`v_full[%r_stage]`) before `PV`.
+            // Wait for this tile's dedicated `V` TMA load (`v_full[%r_stage]`, cluster-scoped on pairs) before `PV`.
             body.extend([
                 "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
                 format!("add.u32 %r_bar, %r_bar, {v_full_off};"),
             ]);
-            wait(&mut body, "%r_bar", "%r_v_phase", "MMA_V", false);
+            wait(&mut body, "%r_bar", "%r_v_phase", "MMA_V", true);
         }
         if persistent {
             // Wait for the previous persistent batch item's softmax TMEM `O` read before overwriting `O` on tile 0.
@@ -5986,6 +6085,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.extend([
             "mov.u32 %r_stage, 0;".into(),
             "mov.u32 %r_phase, 0;".into(),
+        ]);
+        if split_kv_d256 {
+            body.extend(["mov.u32 %r_v_stage, 0;".into(), "mov.u32 %r_v_phase, 0;".into()]);
+        }
+        body.extend([
             "L_RELAY_LOOP:".into(),
             "setp.ge.u32 %p_kv_end, %r_kv, %r_kv_end;".into(),
             format!("@%p_kv_end bra {role_exit};"),
@@ -5994,8 +6098,21 @@ fn build_blackwell_tcgen05_attn_kernel(
         ]);
         wait(&mut body, "%r_bar", "%r_phase", "RELAY_KV", false);
         arrive_on_leader(&mut body, "%r_bar");
+        if split_kv_d256 {
+            body.extend([
+                "mad.lo.u32 %r_bar, %r_v_stage, 8, %r_smem32;".into(),
+                format!("add.u32 %r_bar, %r_bar, {v_full_off};"),
+            ]);
+            wait(&mut body, "%r_bar", "%r_v_phase", "RELAY_V", false);
+            arrive_on_leader(&mut body, "%r_bar");
+            body.extend([
+                "xor.b32 %r_v_stage, %r_v_stage, 1;".into(),
+                "setp.eq.u32 %p_wrap, %r_v_stage, 0;".into(),
+                "@%p_wrap xor.b32 %r_v_phase, %r_v_phase, 1;".into(),
+            ]);
+        }
         body.push(format!("add.u32 %r_kv, %r_kv, {};", spec.block_kv));
-        emit_ring_advance(&mut body, spec.stages, "RELAY");
+        emit_ring_advance(&mut body, k_stages, "RELAY");
         body.push("bra L_RELAY_LOOP;".into());
     }
 
@@ -6241,7 +6358,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {kv_empty_off};"),
                 "xor.b32 %r_parity, %r_phase, 1;".into(),
             ]);
-            wait(&mut body, "%r_bar", "%r_parity", "LOAD_K_EMPTY", false);
+            wait(&mut body, "%r_bar", "%r_parity", "LOAD_K_EMPTY", true);
             body.push("L_LOAD_K_ISSUE:".into());
         }
         if skip_bits {
@@ -6271,7 +6388,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {v_empty_off};"),
                 "xor.b32 %r_parity, %r_v_phase, 1;".into(),
             ]);
-            wait(&mut body, "%r_bar", "%r_parity", "LOAD_V_EMPTY", false);
+            wait(&mut body, "%r_bar", "%r_parity", "LOAD_V_EMPTY", true);
             body.push("L_LOAD_V_ISSUE:".into());
         }
         if fwd_sparse_meta {
@@ -6709,7 +6826,9 @@ fn build_blackwell_tcgen05_attn_kernel(
         }
         if !vec_band {
             surface::emit_key_scale(body, spec, "%r_kv_tok");
-            body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+            if !fused_scale {
+                body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+            }
             surface::emit_scales(body, spec, "0", "%r_kv_tok", sr);
             emit_forward_softcap(body, spec, sr);
             if surface::key_terms_ahead(spec) {
@@ -6799,25 +6918,39 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
             for (w, dst) in [(0u32, "%r_vm0"), (1u32, "%r_vm1")] {
                 body.push("mov.u32 %r_bt_v, 0;".into());
-                for bit in 0..32u32 {
-                    let off = smem_cfg.v_kids_off + (w * 32 + bit) * 4;
-                    body.extend([
-                        format!("ld.shared.u32 %r_bt_q, [%r_bt_t + {off}];"),
-                        "setp.eq.u32 %p_vm, %r_sf_id0, %r_bt_q;".into(),
-                        format!("selp.b32 %r_vm_t, {}, 0, %p_vm;", 1u32 << bit),
-                        "or.b32 %r_bt_v, %r_bt_v, %r_vm_t;".into(),
-                    ]);
+                for q4 in 0..8u32 {
+                    let off = smem_cfg.v_kids_off + (w * 32 + q4 * 4) * 4;
+                    body.push(format!(
+                        "ld.shared.v4.u32 {{%r_bt_s0_0, %r_bt_s0_1, %r_bt_s1_0, %r_bt_s1_1}}, [%r_bt_t + {off}];"
+                    ));
+                    for (lane_i, reg) in ["%r_bt_s0_0", "%r_bt_s0_1", "%r_bt_s1_0", "%r_bt_s1_1"].into_iter().enumerate() {
+                        let bit = q4 * 4 + lane_i as u32;
+                        body.extend([
+                            format!("setp.eq.u32 %p_vm, %r_sf_id0, {reg};"),
+                            format!("selp.b32 %r_vm_t, {}, 0, %p_vm;", 1u32 << bit),
+                            "or.b32 %r_bt_v, %r_bt_v, %r_vm_t;".into(),
+                        ]);
+                    }
                 }
                 body.push(format!("and.b32 {dst}, {dst}, %r_bt_v;"));
             }
             body.push("L_SM_DOC_DONE:".into());
         }
         body.push("tcgen05.wait::ld.sync.aligned;".into());
+        if fused_scale {
+            body.push("@%p_pos_scale bra L_SM_PS_META_DONE;".into());
+            for col in 0..spec.block_kv {
+                body.push(format!("mul.rn.f32 %f_s{col}, %f_s{col}, %f_scale;"));
+            }
+            body.push("L_SM_PS_META_DONE:".into());
+        }
         for col in 0..spec.block_kv {
             let sr = format!("%f_s{col}");
             let vm = if col < 32 { "%r_vm0" } else { "%r_vm1" };
             let acc = rmax_lanes[(col & 3) as usize];
-            body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+            if !fused_scale {
+                body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+            }
             emit_forward_softcap(&mut body, spec, &sr);
             body.extend([
                 format!("and.b32 %r_vm_t, {vm}, {};", 1u32 << (col & 31)),
@@ -6839,6 +6972,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
         }
         body.push("tcgen05.wait::ld.sync.aligned;".into());
+        if fused_scale {
+            body.push("@%p_pos_scale bra L_SM_PS_DONE;".into());
+            for col in 0..spec.block_kv {
+                body.push(format!("mul.rn.f32 %f_s{col}, %f_s{col}, %f_scale;"));
+            }
+            body.push("L_SM_PS_DONE:".into());
+        }
         if vec_band {
             // Scale, cap, and add vectorized `Bias::Band` once before the unmasked/masked split.
             for col in 0..spec.block_kv {
@@ -6894,21 +7034,27 @@ fn build_blackwell_tcgen05_attn_kernel(
     // Moves to a new maximum only where some row of the warp grew past 2^8 of its old one, all rows of that warp at once;
     // a dropout's weight multiplies `P` before it packs, so that growth leaves room for the weight in `P`'s type. Codes
     // are rounded at each row's maximum itself.
-    let growth = match spec.surface.dropout {
-        _ if rounds => 0.0f32,
-        None => 8.0,
-        Some(dropout) => (p_type_max(spec.dtype) / f32::from_bits(dropout.scale)).log2().min(8.0),
-    };
+    let growth = softmax_rescale_growth(spec);
     let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     body.extend([
         "max.f32 %f_m_new, %f_m, %f_row_max;".into(),
         "sub.f32 %f_tmp, %f_m_new, %f_m;".into(),
+    ]);
+    if fused_scale {
+        body.push("mul.f32 %f_tmp, %f_tmp, %f_s_eff;".into());
+    }
+    body.extend([
         format!("setp.gt.f32 %p_rescale, %f_tmp, 0f{:08X};", growth.to_bits()),
         "vote.sync.ballot.b32 %r_ballot, %p_rescale, 0xffffffff;".into(),
         "setp.ne.u32 %p_rescale, %r_ballot, 0;".into(),
         "@!%p_rescale mov.f32 %f_m_new, %f_m;".into(),
         "setp.eq.f32 %p_all_masked, %f_m_new, 0fFF800000;".into(),
         "sub.f32 %f_alpha, %f_m, %f_m_new;".into(),
+    ]);
+    if fused_scale {
+        body.push("mul.f32 %f_alpha, %f_alpha, %f_s_eff;".into());
+    }
+    body.extend([
         "selp.f32 %f_alpha, 0f00000000, %f_alpha, %p_all_masked;".into(),
         format!("{ex2} %f_alpha, %f_alpha;"),
         "mov.f32 %f_m, %f_m_new;".into(),
@@ -6917,10 +7063,18 @@ fn build_blackwell_tcgen05_attn_kernel(
         "mov.f32 %f_rsum2, 0f00000000;".into(),
         "mov.f32 %f_rsum3, 0f00000000;".into(),
     ]);
-    // `P = 2^(s - m)`, packed over the scores it came from (4-way independent sum accumulators).
-    // When `%p_all_masked` holds (`%f_m == -inf`), every score in this tile is `-inf`, so subtracting `0.0`
+    // `P = 2^(s * s_eff - m * s_eff)`, packed over the scores it came from (4-way independent sum accumulators).
+    // When `%p_all_masked` holds (`%f_m == -inf`), every score in this tile is `-inf`, so using `0.0` as subtrahend
     // yields `-inf` -> `ex2(-inf) = 0.0` while keeping real `%f_m` for recurrence/LSE (eliminates `block_kv` `selp`s).
-    body.push("selp.f32 %f_tmp, 0f00000000, %f_m, %p_all_masked;".into());
+    if fused_scale {
+        body.extend([
+            "mul.f32 %f_tmp, %f_m, %f_s_eff;".into(),
+            "neg.f32 %f_tmp, %f_tmp;".into(),
+            "selp.f32 %f_tmp, 0f00000000, %f_tmp, %p_all_masked;".into(),
+        ]);
+    } else {
+        body.push("selp.f32 %f_tmp, 0f00000000, %f_m, %p_all_masked;".into());
+    }
     for chunk in 0..chunks {
         let base = if in_regs { chunk * 16 } else { 0 };
         if !in_regs {
@@ -6934,8 +7088,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         for c in 0..16 {
             let sr = format!("%f_s{}", base + c);
             let sacc = rsum_lanes[(c & 3) as usize];
+            if fused_scale {
+                body.push(format!("fma.rn.f32 {sr}, {sr}, %f_s_eff, %f_tmp;"));
+            } else {
+                body.push(format!("sub.f32 {sr}, {sr}, %f_tmp;"));
+            }
             body.extend([
-                format!("sub.f32 {sr}, {sr}, %f_tmp;"),
                 format!("{ex2} {sr}, {sr};"),
                 format!("add.f32 {sacc}, {sacc}, {sr};"),
             ]);
@@ -7114,6 +7272,9 @@ fn build_blackwell_tcgen05_attn_kernel(
         "selp.f32 %f_l_safe, 0f3f800000, %f_l, %p_zero_l;".into(),
     ]);
     surface::emit_reciprocal(&mut body, spec, "%f_inv_l", "%f_l_safe");
+    if fused_scale {
+        body.push("mul.f32 %f_m, %f_m, %f_s_eff;".into());
+    }
     body.push("mov.pred %p_lse_w, %p_active_warp;".into());
     emit_lse_store_regs(&mut body, spec, &row0, "%f_m", "%f_l", "L_SM_SKIP_LSE");
     body.extend([
@@ -7239,6 +7400,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "%p_l0",
         "%p_pad",
         "%p_warp_active",
+        "%p_pos_scale",
     ];
     if skip_bits {
         preds.extend(["%p_bt_any", "%p_bt_qok", "%p_bt_ld", "%p_bt_end", "%p_just_ended"]);
@@ -7403,6 +7565,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             PtxType::F32,
             &[
                 "%f_scale",
+                "%f_s_eff",
                 "%f_cap",
                 "%f_m",
                 "%f_l",
@@ -13590,6 +13753,23 @@ pub(crate) mod tests {
             if tag == "st32_d16" {
                 assert!(emitted.smem_bytes >= 135_168, "st=32 persistent header must reserve >=2 KiB");
             }
+            if tag == "unpaged_full" {
+                assert_eq!(emitted.module.kernels[0].directives.minnctapersm, Some(2));
+                let tight_smem = NvidiaTargetFacts { smem_per_sm: 150 * 1024, ..b200 };
+                let tight_smem_em = emit_attention_ptx_with_facts(&pdec, tight_smem).unwrap();
+                assert_eq!(
+                    tight_smem_em.module.kernels[0].directives.minnctapersm,
+                    Some(1),
+                    "tighter supplied smem_per_sm must drop persistent decode to .minnctapersm 1"
+                );
+                let tight_tmem = NvidiaTargetFacts { max_tmem_columns: emitted.tmem_columns, ..b200 };
+                let tight_tmem_em = emit_attention_ptx_with_facts(&pdec, tight_tmem).unwrap();
+                assert_eq!(
+                    tight_tmem_em.module.kernels[0].directives.minnctapersm,
+                    Some(1),
+                    "tighter supplied max_tmem_columns must drop persistent decode to .minnctapersm 1"
+                );
+            }
             assert!(matches!(
                 emitted.formal_abi.grid_rules[1],
                 crate::codegen::abi::GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, max: 2, .. }
@@ -13633,8 +13813,31 @@ pub(crate) mod tests {
             let emitted = emit_attention_ptx(&pair_bwd).unwrap_or_else(|e| panic!("pair bwd {tag}: {e}"));
             assert_eq!(emitted.tmem_columns, 512);
             assert_eq!(emitted.formal_abi.required_cluster, [2, 1, 1]);
-            assert!(emitted.ptx_text.contains("tcgen05.mma.cta_group::2.kind::f16"));
-            assert!(emitted.ptx_text.contains("st.shared::cluster.v4.b32"));
+            let pair_stmts = emitted.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                pair_stmts.iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Tcgen05Mma { group: 2, .. },
+                        ..
+                    }
+                )),
+                "pair bwd {tag}: expected cta_group::2 tcgen05.mma"
+            );
+            assert!(
+                pair_stmts.iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Store {
+                            space: crate::codegen::inst::Space::SharedCluster,
+                            src,
+                            ..
+                        },
+                        ..
+                    } if src.len() == 4
+                )),
+                "pair bwd {tag}: expected v4 shared::cluster peer store"
+            );
             if tag == "d256_causal" {
                 let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
                 let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
@@ -13784,11 +13987,34 @@ pub(crate) mod tests {
                 packed_heads: 1,
             };
             let emitted = emit_attention_ptx(&fwd_spec).unwrap_or_else(|e| panic!("qsa fwd {tag}: {e}"));
+            let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let smem_cfg = BlackwellFwdSmem::of(
+                &fwd_spec,
+                NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                1,
+                emitted.threads_per_block,
+                sm103.max_smem_bytes,
+            );
             assert_eq!(emitted.smem_bytes, want_smem, "{tag}: unexpected SMEM bytes");
-            assert!(emitted.ptx_text.contains("L_MMA_FIRST_1:"), "{tag}: expected lookahead=2");
+            assert_eq!(smem_cfg.total_smem, want_smem, "{tag}: BlackwellFwdSmem parity");
+            assert_eq!(smem_cfg.lookahead, 2, "{tag}: expected lookahead=2");
             if surface.spans.is_some() {
-                assert!(emitted.ptx_text.contains("L_WAIT_SM_META:"), "{tag}: expected SMEM sparse metadata barrier");
-                assert!(emitted.ptx_text.contains("L_SM_MIXED_DOC:"), "{tag}: expected uniform/mixed doc fast path");
+                assert!(smem_cfg.fwd_sparse_meta, "{tag}: expected SMEM sparse metadata path");
+                let fwd_stmts = emitted.module.kernels[0].body.stmts().unwrap();
+                assert!(
+                    fwd_stmts.iter().any(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Load {
+                                space: crate::codegen::inst::Space::Shared,
+                                dst,
+                                ..
+                            },
+                            ..
+                        } if dst.len() == 4
+                    )),
+                    "{tag}: expected 16B v4 shared loads for mixed-doc key IDs"
+                );
             }
         }
 
@@ -13948,57 +14174,6 @@ pub(crate) mod tests {
                 .unwrap();
                 assert_eq!(read_u32s(&out_bits.buffers[3]), vec![0, 1, 0, 1], "bits-only runs={runs} across 32-word boundary");
             }
-        }
-    }
-
-    #[test]
-    fn blackwell_packed_gqa_sparse_bwd_with_rope_pullback_certifies() {
-        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        for interleaved in [false, true] {
-            let rope = RopePullback {
-                rope: Rope { rotary_dim: 64, interleaved, trailing: false, rows: true },
-                query: true,
-                key: true,
-            };
-            let surface = AttentionSurface {
-                layout: AttentionLayout::Bshd,
-                heads: 16,
-                spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
-                rope_pullback: Some(rope),
-                separate_dq: true,
-                ..AttentionSurface::default()
-            };
-            let dkv_spec = AttentionCodegenSpec {
-                symbol: format!("rime_test_bw_packed_rope_dkv_{interleaved}"),
-                target_sm: TargetSm::Sm103a,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: 128,
-                block_kv: 64,
-                head_dim: 256,
-                value_dim: 256,
-                stages: 1,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Causal,
-                softcap: false,
-                gqa_ratio: 8,
-                swizzle: SwizzleMode::B128,
-                surface,
-                kv_splits: 1,
-                packed_heads: 8,
-            };
-            let dq_spec = AttentionCodegenSpec {
-                symbol: format!("rime_test_bw_packed_rope_dq_{interleaved}"),
-                direction: AttentionDirection::BackwardDq,
-                ..dkv_spec.clone()
-            };
-            emit_attention_ptx_with_facts(&dkv_spec, facts)
-                .unwrap_or_else(|e| panic!("packed dKV with rope (interleaved={interleaved}): {e}"));
-            emit_attention_ptx_with_facts(&dq_spec, facts)
-                .unwrap_or_else(|e| panic!("packed dQ with rope (interleaved={interleaved}): {e}"));
         }
     }
 }

@@ -18,8 +18,8 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
-    AttentionCostSurface, attention_plan_seconds_with_surface, cheapest_attention_request_with_surface_admit,
-    cheapest_decode_attention_plan, persistent_decode_batch_ctas,
+    AttentionCostSurface, attention_analytic_seconds_with_grid, attention_plan_seconds_with_surface,
+    cheapest_attention_request_with_surface_admit, cheapest_decode_attention_plan, persistent_decode_batch_ctas,
 };
 #[cfg(test)]
 use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
@@ -335,6 +335,48 @@ struct AttentionOperands {
 }
 
 /// The shape of a `rime.attention` call from its operands, laid out as `surface` states, with the bias of form `bias`.
+/// Validates explicit BSHD `heads` and optional `gqa_ratio` assertions against rank-4
+/// `Q [B, S, Hq, D]` (and optional `kv_heads`) dimensions. Zero means omitted (derived from
+/// the operand shape). Shared by Stage 4 attention/decode planners and Stage 6 partitioning.
+pub fn validate_bshd_head_contract(
+    name: &str,
+    explicit_heads: u64,
+    explicit_gqa_ratio: u64,
+    q_dims: &[u64],
+    kv_heads: Option<u64>,
+) -> Result<(), String> {
+    if explicit_heads > 0 && q_dims.len() == 4 && explicit_heads != q_dims[2] {
+        return Err(format!("{name} heads={explicit_heads} is not the queries' {}", q_dims[2]));
+    }
+    if explicit_gqa_ratio > 0
+        && q_dims.len() == 4
+        && let Some(kh) = kv_heads
+        && kh.checked_mul(explicit_gqa_ratio) != Some(q_dims[2])
+    {
+        return Err(format!(
+            "{name} gqa_ratio={explicit_gqa_ratio} disagrees with Q/KV heads ({}/{kh})",
+            q_dims[2]
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an explicit `key_heads` attribute against rank-4 `Q [B, S, Hk, Dk]` on no-conv staged
+/// recurrence steps. Zero means omitted (derived from `q_dims[2]`).
+pub fn validate_rank4_key_heads(
+    name: &str,
+    explicit_key_heads: u64,
+    q_dims: &[u64],
+) -> Result<(), String> {
+    if explicit_key_heads > 0 && q_dims.len() == 4 && explicit_key_heads != q_dims[2] {
+        return Err(format!(
+            "{name} key_heads={explicit_key_heads} does not match key heads {}",
+            q_dims[2]
+        ));
+    }
+    Ok(())
+}
+
 fn attention_shape(
     operands: &[TensorDesc],
     surface: &AttentionSurface,
@@ -375,9 +417,13 @@ fn attention_shape(
     let (bh_q, bh_kv, heads) = match surface.layout {
         AttentionLayout::Bhsd => (q[0], k[0], surface.heads.max(1)),
         AttentionLayout::Bshd => {
-            if surface.heads != 0 && surface.heads != q[2] {
-                return Err(format!("rime.attention heads={} is not the queries' {}", surface.heads, q[2]));
-            }
+            validate_bshd_head_contract(
+                "rime.attention",
+                u64::from(surface.heads),
+                0,
+                &operands[0].dims,
+                None,
+            )?;
             let bh = |rows: &[u32]| rows[0].checked_mul(rows[2]).ok_or("rime.attention B * H exceeds u32");
             (bh(&q)?, bh(&k)?, q[2])
         }
@@ -1904,6 +1950,19 @@ fn build_family_plan(
                 )));
             };
 
+            let make_admit_spec = |symbol: &str,
+                                   (bq, bkv, st): (u32, u32, u32),
+                                   (cl, cg2): (u32, bool),
+                                   sw: SwizzleMode,
+                                   surf: AttentionSurface,
+                                   pk: u32| {
+                AttentionCodegenSpec {
+                    symbol: symbol.into(), target_sm, direction, dtype,
+                    block_q: bq, block_kv: bkv, head_dim, value_dim, stages: st,
+                    cluster_ctas: cl, allow_nonportable_cluster, uses_cta_group_2: cg2, uses_pdl,
+                    mask, softcap, gqa_ratio, swizzle: sw, surface: surf, kv_splits: 1, packed_heads: pk,
+                }
+            };
             let mut surface = surface;
             let mut dq_tile: Option<(u32, u32, u32)> = None;
             let (block_q, block_kv, stages, swizzle) = if cluster_ctas == 1 && !uses_cta_group_2 {
@@ -2218,28 +2277,14 @@ fn build_family_plan(
                                         gqa_splits: if s > 1 { s } else { 0 },
                                         ..surface
                                     };
-                                    let cand_spec = AttentionCodegenSpec {
-                                        symbol: "rime_attn_pair_bwd_admit".into(),
-                                        target_sm,
-                                        direction,
-                                        dtype,
-                                        block_q: 128,
-                                        block_kv: 128,
-                                        head_dim,
-                                        value_dim,
-                                        stages: st,
-                                        cluster_ctas: 2,
-                                        allow_nonportable_cluster,
-                                        uses_cta_group_2: true,
-                                        uses_pdl,
-                                        mask,
-                                        softcap,
-                                        gqa_ratio,
-                                        swizzle: pair_swizzle,
-                                        surface: cand_surface,
-                                        kv_splits: 1,
-                                        packed_heads: 1,
-                                    };
+                                    let cand_spec = make_admit_spec(
+                                        "rime_attn_pair_bwd_admit",
+                                        (128, 128, st),
+                                        (2, true),
+                                        pair_swizzle,
+                                        cand_surface,
+                                        1,
+                                    );
                                     let planned = match plan_attention_with_facts(&cand_spec, facts) {
                                         Ok(p) => p,
                                         Err(EmitError::Plan(_)) => continue,
@@ -2355,9 +2400,90 @@ fn build_family_plan(
                         }
                     } else {
                         match try_rank(rank_pass(direction, surface, makes, true))? {
-                            Ok((win_splits, _, plan)) => {
+                            Ok((win_splits, req_1cta, plan_1cta)) => {
                                 surface.gqa_splits = win_splits;
-                                plan
+                                let mut winner = plan_1cta;
+                                if direction == AttentionDirection::Forward
+                                    && !cluster_pinned
+                                    && req_block_q == 0
+                                    && req_block_kv == 0
+                                    && req_stages == 0
+                                    && !surface.spans.is_some_and(|s| {
+                                        s.bits && !surface.fill && surface.rounds.is_none() && surface.codes().is_none()
+                                    })
+                                    && matches!(
+                                        products_facts(facts, dtype).family,
+                                        NvidiaIsaFamily::BlackwellTcgen05Tmem
+                                    )
+                                {
+                                    // Compare 1-CTA vs 2-CTA Blackwell forward pairs using pure physics
+                                    // (`attention_analytic_seconds_with_grid`), avoiding the 1-CTA GBDT
+                                    // residual's out-of-distribution `smem_pressure ~ 0.99` penalty on
+                                    // `225 KiB` `cta_group::2` `3K+2V` tiles.
+                                    let cost_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
+                                    let mut best_secs = attention_analytic_seconds_with_grid(
+                                        &req_1cta,
+                                        &winner,
+                                        grid_z,
+                                        cost_surface,
+                                        &facts,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(f64::INFINITY);
+                                    let tile_head = checked_tile_cols(dtype, head_dim).unwrap_or(head_dim);
+                                    let pair_swizzle = req_swizzle.unwrap_or_else(|| {
+                                        derive_gemm_swizzle(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, tile_head)
+                                    });
+                                    for &(bq, bkv, st) in &[
+                                        (256u32, 128u32, 4u32),
+                                        (256, 128, 3),
+                                        (256, 128, 2),
+                                        (256, 64, 4),
+                                        (256, 64, 3),
+                                        (256, 64, 2),
+                                    ] {
+                                        let cand_spec = make_admit_spec(
+                                            "rime_attn_pair_fwd_admit",
+                                            (bq, bkv, st),
+                                            (2, true),
+                                            pair_swizzle,
+                                            surface,
+                                            1,
+                                        );
+                                        let planned = match plan_attention_with_facts(&cand_spec, facts) {
+                                            Ok(p) => p,
+                                            Err(EmitError::Plan(_)) => continue,
+                                            Err(internal) => {
+                                                return Err(emission_failure(
+                                                    COMPOSITE_ATTENTION,
+                                                    emit_reason(internal),
+                                                ));
+                                            }
+                                        };
+                                        let pair_plan = planned.to_launch_plan();
+                                        let pair_req = AttentionPlanRequest {
+                                            requested_block_q: pair_plan.block_q,
+                                            requested_block_kv: pair_plan.block_kv,
+                                            requested_stages: pair_plan.stages,
+                                            ..req_1cta
+                                        };
+                                        if let Ok(Some(secs)) = attention_analytic_seconds_with_grid(
+                                            &pair_req,
+                                            &pair_plan,
+                                            grid_z,
+                                            cost_surface,
+                                            &facts,
+                                        ) && secs < best_secs
+                                        {
+                                            best_secs = secs;
+                                            cluster_ctas = 2;
+                                            uses_cta_group_2 = true;
+                                            winner = pair_plan;
+                                        }
+                                    }
+                                }
+                                winner
                             }
                             Err(err)
                                 if direction == AttentionDirection::BackwardDkvDq
@@ -2508,28 +2634,14 @@ fn build_family_plan(
                                     continue;
                                 }
                                 if is_bwd && uses_cta_group_2 {
-                                    let cand = AttentionCodegenSpec {
-                                        symbol: "rime_attn_pair_bwd_admit".into(),
-                                        target_sm,
-                                        direction,
-                                        dtype,
-                                        block_q: bq,
-                                        block_kv: bkv,
-                                        head_dim,
-                                        value_dim,
-                                        stages: st,
-                                        cluster_ctas,
-                                        allow_nonportable_cluster,
-                                        uses_cta_group_2,
-                                        uses_pdl,
-                                        mask,
-                                        softcap,
-                                        gqa_ratio,
-                                        swizzle: sw,
+                                    let cand = make_admit_spec(
+                                        "rime_attn_pair_bwd_admit",
+                                        (bq, bkv, st),
+                                        (cluster_ctas, uses_cta_group_2),
+                                        sw,
                                         surface,
-                                        kv_splits: 1,
-                                        packed_heads: 1,
-                                    };
+                                        1,
+                                    );
                                     match plan_attention_with_facts(&cand, facts) {
                                         Ok(_) => {
                                             picked = Some((bq, bkv, st));
@@ -2607,59 +2719,49 @@ fn build_family_plan(
                 && block_q.is_multiple_of(gqa_ratio)
                 && dq_tile.is_none_or(|(dq_bq, _, _)| dq_bq >= gqa_ratio && dq_bq.is_multiple_of(gqa_ratio))
                 && (direction == AttentionDirection::Forward || two_passes(&surface))
+                && let Ok(base_facts) =
+                    device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
+                && matches!(
+                    products_facts(base_facts, dtype).family,
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem
+                )
             {
-                if let Ok(base_facts) = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
-                    let prod_facts = products_facts(base_facts, dtype);
-                    if matches!(prod_facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                        // Packing all `gqa_ratio` heads into one tile eliminates the GQA head loop on
-                        // two-pass `BackwardDkvDq`, replacing `gqa_splits`.
-                        let packed_surface = if direction == AttentionDirection::BackwardDkvDq {
-                            AttentionSurface { gqa_splits: 0, ..surface }
-                        } else {
-                            surface
-                        };
-                        let cand = AttentionCodegenSpec {
-                            symbol: "rime_attn_sparse_packed_admit".into(),
-                            target_sm,
-                            direction,
-                            dtype,
-                            block_q,
-                            block_kv,
-                            head_dim,
-                            value_dim,
-                            stages,
-                            cluster_ctas,
-                            allow_nonportable_cluster,
-                            uses_cta_group_2,
-                            uses_pdl,
-                            mask,
-                            softcap,
-                            gqa_ratio,
-                            swizzle,
-                            surface: packed_surface,
-                            kv_splits: 1,
-                            packed_heads: gqa_ratio,
-                        };
-                        let dq_ok = if direction == AttentionDirection::BackwardDkvDq && two_passes(&surface) {
-                            let (dq_bq, dq_bkv, dq_st) = dq_tile.unwrap_or((block_q, block_kv, stages));
-                            let dq_cand = AttentionCodegenSpec {
-                                symbol: "rime_attn_sparse_packed_dq_admit".into(),
-                                direction: AttentionDirection::BackwardDq,
-                                block_q: dq_bq,
-                                block_kv: dq_bkv,
-                                stages: dq_st,
-                                surface: AttentionSurface { dq_only: false, gqa_splits: 0, ..surface },
-                                ..cand.clone()
-                            };
-                            plan_attention_with_facts(&dq_cand, base_facts).is_ok()
-                        } else {
-                            true
-                        };
-                        if dq_ok && plan_attention_with_facts(&cand, base_facts).is_ok() {
-                            packed_heads = gqa_ratio;
-                            surface = packed_surface;
-                        }
-                    }
+                let packed_surface = if direction == AttentionDirection::BackwardDkvDq {
+                    AttentionSurface { gqa_splits: 0, ..surface }
+                } else {
+                    surface
+                };
+                let cand = make_admit_spec(
+                    "rime_attn_sparse_packed_admit",
+                    (block_q, block_kv, stages),
+                    (cluster_ctas, uses_cta_group_2),
+                    swizzle,
+                    packed_surface,
+                    gqa_ratio,
+                );
+                let admit_spec = |spec: &AttentionCodegenSpec| match plan_attention_with_facts(spec, base_facts) {
+                    Ok(_) => Ok(true),
+                    Err(EmitError::Plan(_)) => Ok(false),
+                    Err(internal) => Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal))),
+                };
+                let dq_ok = if direction == AttentionDirection::BackwardDkvDq && two_passes(&surface) {
+                    let (dq_bq, dq_bkv, dq_st) = dq_tile.unwrap_or((block_q, block_kv, stages));
+                    let dq_cand = AttentionCodegenSpec {
+                        symbol: "rime_attn_sparse_packed_dq_admit".into(),
+                        direction: AttentionDirection::BackwardDq,
+                        block_q: dq_bq,
+                        block_kv: dq_bkv,
+                        stages: dq_st,
+                        surface: AttentionSurface { dq_only: false, gqa_splits: 0, ..surface },
+                        ..cand.clone()
+                    };
+                    admit_spec(&dq_cand)?
+                } else {
+                    true
+                };
+                if dq_ok && admit_spec(&cand)? {
+                    packed_heads = gqa_ratio;
+                    surface = packed_surface;
                 }
             }
             return Ok(Ok(Stage4FamilyPlan::Attention {
@@ -2935,6 +3037,9 @@ fn decode_forward_call(
     };
     if q.len() != 4 || k.len() != 4 {
         return Ok(Err(format!("{name} takes rank-4 queries and keys")));
+    }
+    if let Err(reason) = validate_bshd_head_contract(name, u64::from(surface.heads), 0, q, None) {
+        return Ok(Err(reason));
     }
     // The gate follows the values.
     let gate_at = if surface.values_in_key { 2 } else { 3 };
@@ -3348,7 +3453,7 @@ pub fn compile_stage4_family_kernel(
     )
 }
 
-// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test`;
 // skip under Miri so `rime-xla` Miri UB checks focus on the `c_api`/`wire` boundary within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {
@@ -4641,6 +4746,20 @@ mod tests {
             let PlanOutcome::Accepted(plan) = plan_region(&req).expect("quantized decode plan") else {
                 panic!("quantized decode ({codes}, {kv_scales}) must accept native {kv_dt:?}/{sc_dt:?}");
             };
+            if codes == "s8" {
+                let mut ok_heads = req.clone();
+                ok_heads.attrs.push(("heads".into(), AttrValue::I64(16)));
+                assert!(
+                    matches!(plan_region(&ok_heads).expect("matching heads"), PlanOutcome::Accepted(_)),
+                    "paged s8 decode must accept explicit heads=16 matching Q[2]=16"
+                );
+                let mut bad_heads = req.clone();
+                bad_heads.attrs.push(("heads".into(), AttrValue::I64(8)));
+                assert!(
+                    matches!(plan_region(&bad_heads).expect("mismatched heads"), PlanOutcome::Declined(_)),
+                    "paged s8 decode must decline explicit heads=8 when Q[2]=16"
+                );
+            }
             let compile_req = CompileKernelRequest {
                 backend_config: plan.backend_config,
                 target: h100,
@@ -6312,133 +6431,115 @@ mod tests {
     }
 
     #[test]
-    fn stage4_sparse_qsa_blackwell_packs_gqa_heads_in_forward_and_two_pass_backward() {
+    fn stage4_attention_sparse_gqa_packing_and_blackwell_pair_fwd_select_and_compile() {
         let b300 = target(10, 3, true, 232_448, 148);
-        let (b, s, hq, hkv, d, words) = (1u64, 512u64, 16u64, 2u64, 256u64, 16u64);
-        let fwd_ops = |aligned: bool| {
-            vec![
-                tensor(Dtype::Bf16, &[b, s, hq, d], aligned),
-                tensor(Dtype::Bf16, &[b, s, hkv, d], aligned),
-                tensor(Dtype::Bf16, &[b, s, hkv, d], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, words, s], aligned),
-            ]
-        };
-        let fwd_res = |aligned: bool| {
-            vec![
-                tensor(Dtype::Bf16, &[b, s, hq, d], aligned),
-                tensor(Dtype::F32, &[b, hq, s], aligned),
-                tensor(Dtype::F32, &[b, hq, s], aligned),
-            ]
-        };
-        let fwd_req = RegionPlanRequest {
-            composite_name: COMPOSITE_ATTENTION.into(),
-            composite_version: 1,
-            target: b300,
-            operands: fwd_ops(false),
-            results: fwd_res(false),
-            attrs: vec![
-                ("direction".into(), AttrValue::Str("forward".into())),
+        let (b, s, hq, hkv, d) = (1u64, 4096u64, 32u64, 4u64, 256u64);
+        let words = s.div_ceil(32);
+        let run_case = |dir: &str, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
+            let mut attrs = vec![
+                ("direction".into(), AttrValue::Str(dir.into())),
                 ("layout".into(), AttrValue::Str("bshd".into())),
                 ("heads".into(), AttrValue::I64(hq as i64)),
                 ("mask".into(), AttrValue::Str("causal".into())),
                 ("scale".into(), AttrValue::F64(1.0 / (d as f64).sqrt())),
-                ("spans".into(), AttrValue::Bool(true)),
-                ("runs".into(), AttrValue::I64(1)),
-                ("ids".into(), AttrValue::Bool(true)),
-                ("bits".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
+            ];
+            attrs.extend(extra_attrs.iter().map(|(k, v)| ((*k).into(), v.clone())));
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: b300,
+                operands: ops.clone(),
+                results: res.clone(),
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("plan") else {
+                panic!("declined {dir}");
+            };
+            let decoded = Stage4FamilyPlan::decode(&plan.backend_config).unwrap();
+            let with_layout = |v: Vec<TensorDesc>| {
+                v.into_iter().map(|t| tensor(t.dtype, &t.dims, true)).collect()
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: with_layout(ops),
+                results: with_layout(res),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e| panic!("compile {dir} failed: {e:?}"));
+            (decoded, compiled)
         };
-        let fwd_plan = match plan_region(&fwd_req).expect("qsa fwd plan") {
-            PlanOutcome::Accepted(p) => p,
-            PlanOutcome::Declined(reason) => panic!("Blackwell sparse QSA forward declined: {reason}"),
-        };
-        let Stage4FamilyPlan::Attention { packed_heads, .. } =
-            Stage4FamilyPlan::decode(&fwd_plan.backend_config).unwrap()
-        else {
-            panic!("expected Attention plan");
-        };
-        assert_eq!(packed_heads, 8, "sparse QSA GQA=8 forward must pack all 8 heads");
-        let compiled_fwd = compile_kernel(&CompileKernelRequest {
-            backend_config: fwd_plan.backend_config,
-            target: b300,
-            operands: fwd_ops(true),
-            results: fwd_res(true),
-            output_aliases: fwd_plan.output_aliases,
-            ptxas_path: None,
-            scratch_dir: None,
-        })
-        .expect("packed_heads=8 sparse QSA forward must compile & certify");
-        assert_eq!(compiled_fwd.launches.len(), 1);
 
-        let bwd_ops = |aligned: bool| {
-            vec![
-                tensor(Dtype::Bf16, &[b, s, hq, d], aligned),
-                tensor(Dtype::Bf16, &[b, s, hkv, d], aligned),
-                tensor(Dtype::Bf16, &[b, s, hkv, d], aligned),
-                tensor(Dtype::Bf16, &[b, s, hq, d], aligned),
-                tensor(Dtype::F32, &[b, hq, s], aligned),
-                tensor(Dtype::F32, &[b, hq, s], aligned),
-                tensor(Dtype::F32, &[b, hq, s], aligned),
-                tensor(Dtype::F32, &[b, s, hq, d], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, s], aligned),
-                tensor(Dtype::S32, &[b, words, s], aligned),
-            ]
+        // 1. Dense causal D=256 on B300 automatically selects Blackwell `cta_group::2` 256x128 (`3K+2V` 225 KiB).
+        let dense_ops = vec![
+            tensor(Dtype::Bf16, &[b, s, hq, d], false),
+            tensor(Dtype::Bf16, &[b, s, hkv, d], false),
+            tensor(Dtype::Bf16, &[b, s, hkv, d], false),
+        ];
+        let fwd_res = vec![
+            tensor(Dtype::Bf16, &[b, s, hq, d], false),
+            tensor(Dtype::F32, &[b, hq, s], false),
+            tensor(Dtype::F32, &[b, hq, s], false),
+        ];
+        let (dense_plan, dense_comp) = run_case(
+            "forward",
+            &[("output_dtype", AttrValue::Str("bf16".into()))],
+            dense_ops.clone(),
+            fwd_res.clone(),
+        );
+        let Stage4FamilyPlan::Attention { cluster_ctas, uses_cta_group_2, block_q, block_kv, packed_heads, .. } = dense_plan else {
+            panic!("expected Attention");
         };
-        let bwd_res = |aligned: bool| {
-            vec![
-                tensor(Dtype::F32, &[b, s, hq, d], aligned),
-                tensor(Dtype::F32, &[b, s, hkv, d], aligned),
-                tensor(Dtype::F32, &[b, s, hkv, d], aligned),
-            ]
+        assert_eq!((cluster_ctas, uses_cta_group_2, block_q, block_kv, packed_heads), (2, true, 256, 128, 1));
+        assert_eq!(dense_comp.launches.len(), 1);
+
+        // 2. Bitmask-sparse GQA=8 QSA on B300 selects `packed_heads = 8` on forward (128x64 `fwd_sparse_meta`)
+        //    and two-pass backward (`dQ` + `dKV`, 2 launches).
+        let span_attrs = [
+            ("spans", AttrValue::Bool(true)),
+            ("runs", AttrValue::I64(1)),
+            ("ids", AttrValue::Bool(true)),
+            ("bits", AttrValue::Bool(true)),
+        ];
+        let span_ops = [
+            tensor(Dtype::S32, &[b, s], false),
+            tensor(Dtype::S32, &[b, s], false),
+            tensor(Dtype::S32, &[b, s], false),
+            tensor(Dtype::S32, &[b, s], false),
+            tensor(Dtype::S32, &[b, words, s], false),
+        ];
+        let mut qsa_fwd_ops = dense_ops.clone();
+        qsa_fwd_ops.extend_from_slice(&span_ops);
+        let (qsa_fwd_plan, qsa_fwd_comp) = run_case("forward", &span_attrs, qsa_fwd_ops, fwd_res);
+        let Stage4FamilyPlan::Attention { packed_heads: fwd_pk, cluster_ctas: fwd_cl, .. } = qsa_fwd_plan else {
+            panic!("expected Attention");
         };
-        let bwd_req = RegionPlanRequest {
-            composite_name: COMPOSITE_ATTENTION.into(),
-            composite_version: 1,
-            target: b300,
-            operands: bwd_ops(false),
-            results: bwd_res(false),
-            attrs: vec![
-                ("direction".into(), AttrValue::Str("backward".into())),
-                ("layout".into(), AttrValue::Str("bshd".into())),
-                ("heads".into(), AttrValue::I64(hq as i64)),
-                ("mask".into(), AttrValue::Str("causal".into())),
-                ("scale".into(), AttrValue::F64(1.0 / (d as f64).sqrt())),
-                ("spans".into(), AttrValue::Bool(true)),
-                ("runs".into(), AttrValue::I64(1)),
-                ("ids".into(), AttrValue::Bool(true)),
-                ("bits".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
+        assert_eq!((fwd_pk, fwd_cl), (8, 1), "sparse QSA GQA=8 forward must pack 8 heads on 1-CTA fwd_sparse_meta");
+        assert_eq!(qsa_fwd_comp.launches.len(), 1);
+
+        let mut qsa_bwd_ops = dense_ops;
+        qsa_bwd_ops.extend([
+            tensor(Dtype::Bf16, &[b, s, hq, d], false),
+            tensor(Dtype::F32, &[b, hq, s], false),
+            tensor(Dtype::F32, &[b, hq, s], false),
+            tensor(Dtype::F32, &[b, hq, s], false),
+            tensor(Dtype::F32, &[b, s, hq, d], false),
+        ]);
+        qsa_bwd_ops.extend_from_slice(&span_ops);
+        let qsa_bwd_res = vec![
+            tensor(Dtype::F32, &[b, s, hq, d], false),
+            tensor(Dtype::F32, &[b, s, hkv, d], false),
+            tensor(Dtype::F32, &[b, s, hkv, d], false),
+        ];
+        let (qsa_bwd_plan, qsa_bwd_comp) = run_case("backward", &span_attrs, qsa_bwd_ops, qsa_bwd_res);
+        let Stage4FamilyPlan::Attention { packed_heads: bwd_pk, surface: bwd_surf, .. } = qsa_bwd_plan else {
+            panic!("expected Attention");
         };
-        let bwd_plan = match plan_region(&bwd_req).expect("qsa bwd plan") {
-            PlanOutcome::Accepted(p) => p,
-            PlanOutcome::Declined(reason) => panic!("Blackwell sparse QSA backward declined: {reason}"),
-        };
-        let Stage4FamilyPlan::Attention { packed_heads: bwd_packed, surface: bwd_surf, .. } =
-            Stage4FamilyPlan::decode(&bwd_plan.backend_config).unwrap()
-        else {
-            panic!("expected Attention backward plan");
-        };
-        assert!(bwd_surf.separate_dq, "Blackwell QSA D=256 backward uses two-pass separate_dq");
-        assert_eq!(bwd_packed, 8, "sparse QSA GQA=8 two-pass backward must pack all 8 heads");
-        let compiled_bwd = compile_kernel(&CompileKernelRequest {
-            backend_config: bwd_plan.backend_config,
-            target: b300,
-            operands: bwd_ops(true),
-            results: bwd_res(true),
-            output_aliases: bwd_plan.output_aliases,
-            ptxas_path: None,
-            scratch_dir: None,
-        })
-        .expect("packed_heads=8 sparse QSA two-pass backward (dQ + dKV) must compile & certify");
-        assert_eq!(compiled_bwd.launches.len(), 2, "two-pass backward launches dQ + dKV");
+        assert!(bwd_surf.separate_dq, "B300 QSA D=256 backward uses two-pass separate_dq");
+        assert_eq!(bwd_pk, 8, "sparse QSA GQA=8 two-pass backward must pack all 8 heads");
+        assert_eq!(qsa_bwd_comp.launches.len(), 2);
     }
 }

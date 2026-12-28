@@ -674,8 +674,8 @@ class QuoteEmittedDict(TypedDict):
     total: float
     calibrated: float | None
     launch_inputs: list[LaunchFeatureDict]
-    per_kernel: list[tuple[str, float]]
-    by_kernel: dict[str, float]
+    per_kernel: NotRequired[list[tuple[str, float]]]
+    by_kernel: NotRequired[dict[str, float]]
 
 class FusedPriceDict(TypedDict):
     work: Work
@@ -1296,6 +1296,8 @@ def facts_quote_emitted(
     *,
     family: str | None = None,
     profile: NodeSiliconProfile | None = None,
+    by_kernel: bool = True,
+    per_kernel: bool = False,
 ) -> QuoteEmittedDict: ...
 def facts_rank_key(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...

@@ -23,7 +23,7 @@ These crates carry `#![forbid(unsafe_code)]`:
 - **`rime-ffi`** packs kernels into `.rimekb` bundles and runs them through XLA's FFI.
 - **`rime-xla`** is the C library that XLA:GPU calls to compile `rime.*` operations in process.
 - **`rime-pjrt`**, with a host and a CUDA plugin, lets JAX compile and run whole programs on Rime.
-- **`rime-runtime`** loads and launches kernels on a CUDA device, one at a time or a whole step in one CUDA graph. Building it needs CUDA 13 headers, so it is a workspace of its own.
+- **`rime-runtime`** loads and launches kernels on a CUDA device, one at a time or a whole step in one CUDA graph. Building it needs CUDA 13 headers, so Cargo builds it only where it is named.
 - **`rime-py`** exposes the compiler to Python as the `rime` package.
 
 [Crates and targets](/reference/crates-and-targets/) lists each crate with its checks. The repository's [architecture notes](https://github.com/AshishKumar4/rime/blob/main/rust/docs/architecture.md) describe code generation, the kernel audits and the PJRT plugins in full.

@@ -109,8 +109,7 @@ the last to write that word, before the loop and in every turn.
 
 Building reads CUDA 13 headers through `CUDA_TOOLKIT_PATH` and needs libclang. Nothing links to CUDA or NCCL. The driver
 is loaded when first used, and must be version 13 or later. NCCL is loaded for the first communicator, and must be 2.29 or
-later. The crate is its own workspace so that the rest of `rust/` keeps
-building without any of this.
+later. Cargo builds the crate only where it is named, so the rest of `rust/` builds without any of this.
 
 `sh test.sh` needs no GPU. It launches kernels `rime-ptx` emits against a stand-in driver that records each call, which
 shows the driver is asked for the right thing. The stand-in runs a graph's nodes in as different an order from the

@@ -1,6 +1,3 @@
-# Its own workspace, as rime-runtime's: building it needs CUDA 13 headers.
-[workspace]
-
 [package]
 name = "rime-pjrt-cuda"
 version = "0.1.0"
@@ -15,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rime-pjrt = { path = "../rime-pjrt" }
 rime-runtime = { path = "../rime-runtime" }
-rime-xla = { path = "../rime-xla" }
+rime-xla = { path = "../rime-xla", default-features = false }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -8,13 +8,13 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
-use rime_ptx::codegen::recurrence::RECURRENCE_CHUNK;
+use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
-use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
+use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
     COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
     COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
@@ -268,7 +268,7 @@ pub enum Plain {
 
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
-type NarrowCache = Cache<(Vec<u8>, Vec<u8>), bool, Error>;
+type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -552,7 +552,8 @@ pub(crate) fn admits_single_group_tgmm(
     let Ok(request) = plan_request(wanted, (device, deterministic))? else {
         return Ok(false);
     };
-    let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+    let admitted = plan_region_standalone_with_output_dims(&request)
+        .map_err(|why| Error::invalid(why.to_string()))?;
     let PlanOutcome::Accepted(plan) = admitted.outcome else {
         return Ok(false);
     };
@@ -642,7 +643,7 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
         "b_layout" => true,
         // Product recognition spells these two defaults out even on a
         // bare dot. Explicit changes to either stay with its kernel.
-        "accurate" => matches!(value, AttrValue::Bool(false)),
+        "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),
         "persistent" => matches!(value, AttrValue::Bool(true)),
         "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
         _ => false,
@@ -763,9 +764,10 @@ impl Kernel {
         let narrow_key = narrow_req
             .encode()
             .map_err(|why| Error::invalid(format!("{}: {why}", narrow_req.composite_name)))?;
-        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key), move || {
-            let wide_admitted =
-                plan_region_with_output_dims(&wide_req).map_err(|why| Error::invalid(why.to_string()))?;
+        let target_copy = *target;
+        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key, deterministic), move || {
+            let wide_admitted = plan_region_standalone_with_output_dims(&wide_req)
+                .map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(wide_plan) = &wide_admitted.outcome else {
                 return Ok(false);
             };
@@ -774,8 +776,8 @@ impl Kernel {
             {
                 return Ok(false);
             }
-            let narrow_admitted =
-                plan_region_with_output_dims(&narrow_req).map_err(|why| Error::invalid(why.to_string()))?;
+            let narrow_admitted = plan_region_standalone_with_output_dims(&narrow_req)
+                .map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(narrow_plan) = &narrow_admitted.outcome else {
                 return Ok(false);
             };
@@ -784,20 +786,52 @@ impl Kernel {
             {
                 return Ok(false);
             }
-            // Unequal split counts in either direction (or differing split-K `tile_k` partitions)
-            // change reduction order or serialize an auto-split wide kernel; keep wide + cast.
             let wide_splits = wide_admitted.splits.unwrap_or(1);
             let narrow_splits = narrow_admitted.splits.unwrap_or(1);
-            if narrow_splits != wide_splits {
+            let same_partition = narrow_splits == wide_splits
+                && (wide_splits <= 1
+                    || wide_admitted.gemm_launch.map(|l| l.tile_k)
+                        == narrow_admitted.gemm_launch.map(|l| l.tile_k));
+            if same_partition {
+                return Ok(true);
+            }
+            // Under deterministic runs or explicit `requested_splits > 1`, preserve the exact split
+            // partition. Under auto non-deterministic planning (e.g. single-group `rime.grouped_tgmm`
+            // where `f32` auto-splits atomically while `bf16` writes directly in 1 split), admit
+            // direct narrowing when CM02 proves the narrow launch beats `wide + standalone cast`.
+            let explicit_split = wide_req
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "requested_splits" && matches!(v, AttrValue::I64(n) if *n > 1));
+            if deterministic || explicit_split {
                 return Ok(false);
             }
-            if wide_splits > 1
-                && wide_admitted.gemm_launch.map(|l| l.tile_k)
-                    != narrow_admitted.gemm_launch.map(|l| l.tile_k)
-            {
+            let (Some(wide_s), Some(narrow_s)) = (
+                wide_admitted
+                    .gemm_seconds()
+                    .map_err(|why| Error::invalid(why.to_string()))?,
+                narrow_admitted
+                    .gemm_seconds()
+                    .map_err(|why| Error::invalid(why.to_string()))?,
+            ) else {
                 return Ok(false);
-            }
-            Ok(true)
+            };
+            let Some(sm) = target_copy.to_target_sm() else {
+                return Ok(false);
+            };
+            let Ok(facts) = rime_xla::device_facts(sm, target_copy.smem_per_block_optin, target_copy.sm_count) else {
+                return Ok(false);
+            };
+            let Some(out_elems) = narrow_req
+                .results
+                .first()
+                .and_then(|r| r.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)))
+            else {
+                return Ok(false);
+            };
+            let cast_bytes = out_elems.saturating_mul(6); // read f32 (4B) + write bf16/f16 (2B)
+            let cast_s = rime_fusion::saved_kernel_dram_seconds(facts, cast_bytes, 1);
+            Ok(narrow_s < wide_s + cast_s)
         })?;
         if !eligible {
             return Ok(None);
@@ -827,7 +861,8 @@ impl Kernel {
     fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
-        let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+        let admitted = plan_region_standalone_with_output_dims(&request)
+            .map_err(|why| Error::invalid(why.to_string()))?;
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
@@ -999,53 +1034,77 @@ fn work_of(
                 let stripes: f64 = launches.iter().map(|launch| f64::from(launch.grid_dims[axis])).sum();
                 stripes * c * k
             };
-            let (hw_work, model_work) = match p.kind {
+            // Single launch work description: `(hw_macs_per_row, model_macs_per_row, bounded, on_tensor_cores)`.
+            let (hw_work, model_work, bounded, tensor_cores) = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
                     return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
                 }
-                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
-                    return Ok((0.0, rows * state * (2.0 + delta), KernelCost::default())),
-                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta), KernelCost::default())),
+                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool => {
+                    // `step.rs:589` skips delta prediction `vhat = k @ H_{t-1}` when `!has_state_in`.
+                    let delta_pred = f64::from(u8::from(p.delta_rule && p.has_state_in));
+                    let w = state * (2.0 + delta_pred);
+                    (w, w, p.has_active, false)
+                }
+                Recurrence::RecurrentStepStaged => {
+                    let has_output = p.staged.is_none_or(|st| st.has_output);
+                    let readout_after =
+                        p.staged.is_some_and(|st| st.has_output && st.readout == StagedReadout::After);
+                    let model_w = state * (1.0 + delta + f64::from(u8::from(has_output)));
+                    // `step.rs:3378,3421` emits both `y0 += (q*dec)*h` and `y1 += q*wr` for `After` readout.
+                    let hw_w = model_w + if readout_after { state } else { 0.0 };
+                    let masked = p.has_active || p.staged.is_some_and(|st| st.has_active);
+                    (hw_w, model_w, masked, false)
+                }
+                Recurrence::RecurrentBackward => {
+                    // `step.rs:1595,1618` reconstructs `H_t` (`+1` state MAC) and `step.rs:1519`
+                    // recomputes `vhat` under delta rule (`+delta` state MACs); charge recomputation
+                    // only to hardware FLOPs and scheduler turns, keeping `model_flops` logical.
+                    let has_decay = f64::from(u8::from(p.decay != DecayKind::None));
+                    let model_w = state * (4.0 + 2.0 * delta + has_decay);
+                    let recompute = state * (1.0 + delta);
+                    (model_w + recompute, model_w, p.has_active, false)
+                }
                 // Per token, multiply by the state (K×V) or the chunk's
                 // rows (C×K, C×V). The WY solve also contracts across C.
                 // Recomputed QK across value stripes or without a score tape counts in hardware only.
                 Recurrence::ChunkFwdWu => {
                     let w = c * (2.0 * k + v + c);
-                    (w, w)
+                    (w, w, false, true)
                 }
                 Recurrence::ChunkWuBwd => {
                     let w = 2.0 * c * (2.0 * k + v + c);
-                    (w, w)
+                    (w, w, false, true)
                 }
                 Recurrence::ChunkFwdH => {
                     let w = (1.0 + delta) * state;
-                    (w, w)
+                    (w, w, false, true)
                 }
-                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k),
+                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k, false, true),
                 Recurrence::ChunkBwdDqDh => {
                     let low = f64::from(u8::from(p.chunk_spec().split_head_gate()));
                     let base = (2.0 + delta + low) * state + c * v;
                     let scores = if p.score_tape { 0.0 } else { grams(1) };
-                    (base + scores, base)
+                    (base + scores, base, false, true)
                 }
                 Recurrence::ChunkBwdWyKey => {
                     let w = (2.0 + delta) * state + c * (2.0 * k + v);
-                    (w, w)
+                    (w, w, false, true)
                 }
             };
-            let products = rows * hw_work;
-            (
-                products,
-                KernelCost {
-                    hardware_flops: 2.0 * products,
-                    model_flops: 2.0 * rows * model_work,
-                    bounded: false,
-                    exact_group: None,
-                    unknown_work: false,
-                    folded_provenance: None,
-                },
-            )
+            let hw_macs = rows * hw_work;
+            let cost = KernelCost {
+                hardware_flops: 2.0 * hw_macs,
+                model_flops: 2.0 * rows * model_work,
+                bounded,
+                exact_group: None,
+                unknown_work: false,
+                folded_provenance: None,
+            };
+            if !tensor_cores {
+                return Ok((0.0, hw_macs, cost));
+            }
+            (hw_macs, cost)
         }
         CompositeFamily::IndexerScores => {
             let p = IndexerPlan::decode(config)?;

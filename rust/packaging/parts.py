@@ -18,11 +18,14 @@ import ast
 import hashlib
 import json
 import re
+import sys
 import tomllib
 from functools import cache
 from pathlib import Path
 
-_READS_VERSION = "CARGO_PKG_VERSION"
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools"))
+
+from rust_inputs import READS_VERSION, versionless, workspace  # noqa: E402
 
 
 def _base_name(base: ast.expr) -> str | None:
@@ -65,8 +68,7 @@ class _Sources:
     def __init__(self, repo: Path):
         self.repo = repo
         rust = repo / "rust"
-        manifest = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
-        self.version = manifest["workspace"]["package"]["version"]
+        self.version, self.members = workspace(repo)
         self.crates: dict[str, Path] = {}
         self.manifests: dict[str, dict] = {}
         for path in sorted((rust / "crates").glob("*/Cargo.toml")):
@@ -76,7 +78,6 @@ class _Sources:
                 self.manifests[crate["package"]["name"]] = crate
         py_dir = self.crates["rime-py"] / "src"
         self.files = {path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8") for path in sorted(py_dir.rglob("*.rs"))}
-        self.members = set(self.crates)
         self.root = next(path for path in self.files if path.endswith("src/lib.rs"))
         self.modules = {Path(path).parent.name if Path(path).name == "mod.rs" else Path(path).stem: path for path in self.files}
         self.lock = self._lock((rust / "Cargo.lock").read_text(encoding="utf-8"))
@@ -87,20 +88,14 @@ class _Sources:
     def _text(self, path: Path) -> bytes:
         """A file's bytes, but where a release's bump writes the workspace's version, in a manifest's or a lock's
         workspace crates' version field, a placeholder."""
-        data = path.read_bytes()
-        quoted = re.escape(self.version)
-        if path.name == "Cargo.toml":
-            data = re.sub(rf'(\bversion\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data)
-        elif path.name == "Cargo.lock":
-            members = "|".join(re.escape(member) for member in sorted(self.members))
-            data = re.sub(rf'(name = "(?:{members})"\r?\nversion = )"{quoted}"'.encode(), rb'\1"@version@"', data)
+        data = versionless(path.name, path.read_bytes(), self.version, self.members)
         return f"{path.relative_to(self.repo).as_posix()}\0".encode() + data + b"\0"
 
     @staticmethod
     def _lock(text: str) -> dict[str, list[tuple[str, list[str]]]]:
         packages: dict[str, list[tuple[str, list[str]]]] = {}
         for package in tomllib.loads(text).get("package", []):
-            entry = json.dumps({k: v for k, v in package.items() if k != "dependencies"}, sort_keys=True)
+            entry = json.dumps(package, sort_keys=True)
             deps = [dep.split(" ")[0] for dep in package.get("dependencies", [])]
             packages.setdefault(package["name"], []).append((entry, deps))
         return packages
@@ -117,7 +112,7 @@ class _Sources:
         directory = self.crates[crate]
         files = sorted(path for path in directory.rglob("*") if path.is_file() and "target" not in path.relative_to(directory).parts)
         data = b"".join(self._text(path) for path in files)
-        if any(_READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
+        if any(READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
             data += f"{crate} reads its version {self.version}\0".encode()
         return data
 
@@ -142,11 +137,17 @@ class _Sources:
                 left.append(self.root)
         return frozenset(seen)
 
+    @cache
+    def taken_from(self, path: str) -> frozenset[str]:
+        """The workspace crates that a `rime-py` file names something of."""
+        return frozenset(crate for crate in self.crates if crate != "rime-py"
+                         and re.search(rf"\b{crate.replace('-', '_')}::", self.files[path]))
+
     def digest(self, reached: frozenset[str], own: str | None, roots: frozenset[str]) -> str:
         """The digest of `reached` `rime-py` files (none for the library), the workspace crates they and `roots` use,
         with those crates' workspace dependencies, and the external crates behind them."""
         others = set(self.crates) - {"rime-py"}
-        used = set(roots) | {crate for crate in others for path in reached if re.search(rf"\b{crate.replace('-', '_')}::", self.files[path])}
+        used = set(roots).union(*map(self.taken_from, reached))
         left = list(used)
         while left:
             for dep in self._depends(left.pop()) - used:
@@ -162,7 +163,7 @@ class _Sources:
                 digest.update(self._text(py / "build.rs"))
             for path in sorted(reached):
                 digest.update(f"{path}\0{self.files[path]}\0".encode())
-            if own and _READS_VERSION in self.files[own]:
+            if own and READS_VERSION in self.files[own]:
                 digest.update(f"rime-py reads its version {self.version}\0".encode())
         # External crates, as far as they reach, but not through workspace crates the name does not use.
         apart, seen, left, entries = others - used, set(), list(used | ({"rime-py"} if reached else set())), []
@@ -212,8 +213,9 @@ def _named(repo: Path, digest: str) -> str:
     return hashlib.sha256(package.read_bytes() + b"\0" + digest.encode()).hexdigest()
 
 
-def table(repo: Path, *, library: bool = True) -> dict:
-    """`rime/parts.json`: the digest of every public name's sources, and of `librime_xla.so`'s where the wheel has it."""
+def table(repo: Path, *, library: bool = True, pjrt_cuda: bool = True) -> dict:
+    """`rime/parts.json`: the digest of every public name's sources, and of `librime_xla.so` /
+    `librime_pjrt_cuda.so` where the wheel bundles them."""
     sources = _Sources(repo)
     names = {}
     for name in runtime_names((repo / "src" / "_rime.pyi").read_text(encoding="utf-8")):
@@ -227,17 +229,37 @@ def table(repo: Path, *, library: bool = True) -> dict:
             starts |= {path for path, text in sources.files.items() if re.search(methods, text)}
         reached = frozenset().union(*(sources.closure(start) for start in starts))
         names[name] = _named(repo, sources.digest(reached, own, frozenset()))
-    files = {"librime_xla.so": sources.digest(frozenset(), None, frozenset({"rime-xla"}))} if library else {}
+    files: dict[str, str] = {}
+    if library:
+        files["librime_xla.so"] = sources.digest(frozenset(), None, frozenset({"rime-xla"}))
+    if pjrt_cuda:
+        cuda_digest = sources.digest(frozenset(), None, frozenset({"rime-pjrt-cuda"}))
+        plugin_py = repo / "rust" / "packaging" / "rime" / "_pjrt_cuda.py"
+        if plugin_py.is_file():
+            cuda_digest = hashlib.sha256(
+                plugin_py.read_bytes() + b"\0" + cuda_digest.encode()
+            ).hexdigest()
+        files["librime_pjrt_cuda.so"] = cuda_digest
     return {"format": 1, "names": names, "files": files}
 
 
-def table_bytes(repo: Path, *, library: bytes | None, prebuilt_library: bool, extension: bytes | None) -> bytes:
-    """`rime/parts.json` of a wheel with `library` (`librime_xla.so`'s bytes, or none). A binary built elsewhere (an
-    `extension`'s bytes, or a `prebuilt_library`) has no sources to tell: its digest is its bytes', for every name where
-    it is the extension."""
-    found = table(repo, library=library is not None)
+def table_bytes(
+    repo: Path,
+    *,
+    library: bytes | None,
+    prebuilt_library: bool,
+    pjrt_cuda: bytes | None = None,
+    prebuilt_pjrt_cuda: bool = False,
+    extension: bytes | None,
+) -> bytes:
+    """`rime/parts.json` of a wheel with `library` (`librime_xla.so`) and `pjrt_cuda`
+    (`librime_pjrt_cuda.so`). A binary built elsewhere has no sources to tell: its digest is its
+    bytes', for every name where it is the extension."""
+    found = table(repo, library=library is not None, pjrt_cuda=pjrt_cuda is not None)
     if extension is not None:
         found["names"] = dict.fromkeys(found["names"], _named(repo, hashlib.sha256(extension).hexdigest()))
     if library is not None and prebuilt_library:
-        found["files"] = {"librime_xla.so": hashlib.sha256(library).hexdigest()}
+        found["files"]["librime_xla.so"] = hashlib.sha256(library).hexdigest()
+    if pjrt_cuda is not None and prebuilt_pjrt_cuda:
+        found["files"]["librime_pjrt_cuda.so"] = hashlib.sha256(pjrt_cuda).hexdigest()
     return (json.dumps(found, sort_keys=True, separators=(",", ":")) + "\n").encode()

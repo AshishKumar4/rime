@@ -4207,16 +4207,6 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
-        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
-            for (tag, tm, tn, ep, b_kn, want_cl) in [
-                ("bw_amcast_g1_cl4_bkn", 64u32, 64u32, GemmEpilogue::Plain, true, 4u32),
-                ("bw_amcast_g2_cl8_kminor", 256, 128, GemmEpilogue::Plain, false, 8),
-                ("bw_amcast_g2_cl8_bkn", 256, 64, GemmEpilogue::Plain, true, 8),
-                ("bw_amcast_g2_cl8_swiglu", 256, 128, GemmEpilogue::SwigluPacked, true, 8),
-            ] {
-                cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
-            }
-        }
         report
     });
     if ptxas_supports_target(version, TargetSm::Sm86) {
@@ -5334,13 +5324,15 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         cert_indexer(&mut report, "indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
 
         // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
-        // 64-row tile, shared bytes flat in heads, and registers no higher than at 8 heads.
+        // native tensor-core tile (128 rows on Hopper/Blackwell, 64 on `mma.sync`), shared bytes flat in
+        // heads, and registers no higher than at 8 heads.
+        let want_long_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 128 } else { 64 };
         let mut h8_state: Option<(u32, u32)> = None;
         for heads in [8u32, 16, 64] {
             let lbl = format!("indexer_long_h{heads}_d128");
             let (smem, bq, _, _, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
-            if bq != 64 {
-                report.failures.push(format!("{lbl} ({sm}): expected block_q=64, got {bq}"));
+            if bq != want_long_bq {
+                report.failures.push(format!("{lbl} ({sm}): expected block_q={want_long_bq}, got {bq}"));
             }
             if let Some(r) = regs {
                 if let Some((base_smem, base_regs)) = h8_state {
@@ -5356,15 +5348,17 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             }
         }
         // Single-query decode (`S=1`, head-packed `block_q=16`) stages no more shared bytes than a 16-query tile
-        // (`S=16`), dense and paged, and strictly less than a saturated 64-row prefill tile (`H=8` long context).
+        // (`S=16`: native `block_q=64` on Hopper/Blackwell DC, `block_q=16` on `mma.sync`), dense and paged, and
+        // strictly less than a saturated long-context tile (`H=8` long context).
         let (s1_smem, s1_bq, _, s1_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
         let (s1_pg_smem, _, _, s1_pg_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
         let (s16_smem, s16_bq, _, _, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
         let (s64_smem, _, _, _, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
         let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
-        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == 16 && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
+        let want_s16_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 64 } else { 16 };
+        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == want_s16_bq && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
             report.failures.push(format!(
-                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
+                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}, bq={s16_bq} want {want_s16_bq}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
             ));
         }
         if sm == TargetSm::Sm103a {

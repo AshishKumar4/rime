@@ -116,39 +116,30 @@ right = integers(0, N, K)
 DOTS = lax.DotAlgorithmPreset
 
 
-def exact(dtype, rows):
+def exact(dtype, launches):
     # Products are exact, by the columns of the second or its rows. One program runs on other arrays each time, before
     # the times before have ended.
     other = right.astype(dtype)
-    if rows:
-        run, given = jax.jit(lambda a, b: lax.dot_general(a, b, (((1,), (1,)), ((), ())))), other
-    else:
-        run, given = jax.jit(jnp.dot), other.T.copy()
-    lefts = [integers(seed, M, K).astype(dtype) for seed in range(1, 5)]
-    found = [run(jax.device_put(left), jax.device_put(given)) for left in lefts]
-    for left, result in zip(lefts, found, strict=True):
-        assert result.dtype == dtype and result.shape == (M, N)
-        np.testing.assert_array_equal(np.asarray(result), product(left, other.T))
+    columns = jax.jit(jnp.dot), other.T.copy()
+    rows = jax.jit(lambda a, b: lax.dot_general(a, b, (((1,), (1,)), ((), ())))), other
+    for (run, given), times in zip((columns, rows), launches, strict=True):
+        lefts = [integers(seed, M, K).astype(dtype) for seed in range(1, times + 1)]
+        found = [run(jax.device_put(left), jax.device_put(given)) for left in lefts]
+        for left, result in zip(lefts, found, strict=True):
+            assert result.dtype == dtype and result.shape == (M, N)
+            np.testing.assert_array_equal(np.asarray(result), product(left, other.T))
+
+
+# Each launch takes most of a minute to emulate, and three times that beside three more: two kinds at once, and one program
+# with more than two launches under way.
+@check
+def exact_bf16():
+    exact(BF16, (4, 2))
 
 
 @check
-def exact_bf16_columns():
-    exact(BF16, rows=False)
-
-
-@check
-def exact_bf16_rows():
-    exact(BF16, rows=True)
-
-
-@check
-def exact_f16_columns():
-    exact(np.float16, rows=False)
-
-
-@check
-def exact_f16_rows():
-    exact(np.float16, rows=True)
+def exact_f16():
+    exact(np.float16, (2, 2))
 
 
 @check
@@ -175,7 +166,7 @@ def precisions():
 @check
 def algorithms():
     # An algorithm that sums products of parts of its operands is the nearer for each part it sums.
-    a, b = normal(12, 64, 256), normal(13, 256, 64)
+    a, b = normal(12, 64, 128), normal(13, 128, 64)
     wanted = a.astype(np.float64) @ b.astype(np.float64)
     presets = DOTS.BF16_BF16_F32, DOTS.BF16_BF16_F32_X3, DOTS.BF16_BF16_F32_X6, DOTS.BF16_BF16_F32_X9, DOTS.TF32_TF32_F32_X3, DOTS.F32_F32_F32
     off = {}

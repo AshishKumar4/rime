@@ -337,6 +337,31 @@ fn try_hook_mhc_collapsed_fwd(
     )
 }
 
+fn collect_row_hook_region(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    seed_val: ValueId,
+    grid: &TileGrid,
+) -> Option<crate::hook_build::ForwardElementwiseRegion> {
+    let region = collect_forward_elementwise_region(
+        graph,
+        index,
+        claimed,
+        anchor_id,
+        seed_val,
+        grid,
+        |op| op.is_elementwise() || matches!(op, Op::Reshape),
+        false,
+    )?;
+    region
+        .nodes
+        .iter()
+        .any(|&nid| graph.node(nid).op.is_elementwise())
+        .then_some(region)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_hook_forward_norm_epilogue(
     graph: &Graph,
@@ -351,16 +376,7 @@ fn try_hook_forward_norm_epilogue(
     composite_name: &str,
     hook_attr_name: &str,
 ) -> Option<Replacement> {
-    let region = collect_forward_elementwise_region(
-        graph,
-        index,
-        claimed,
-        anchor_id,
-        y_val,
-        grid,
-        |op| op.is_elementwise(),
-        false,
-    )?;
+    let region = collect_row_hook_region(graph, index, claimed, anchor_id, y_val, grid)?;
     // Single-output forward epilogue replaces `results[0]`, so `y_val` must be private to the
     // consumer chain and produce exactly one escaping elementwise output.
     if index.escapes(y_val, &region.region_set) || region.outputs.len() != 1 {
@@ -843,16 +859,9 @@ fn try_hook_row_norm_bwd(
 
     let hook_part = if orig_attrs.iter().any(|(k, _)| k == "hook") {
         None
-    } else if let Some(region) = collect_forward_elementwise_region(
-        graph,
-        index,
-        claimed,
-        anchor_id,
-        dx_val,
-        grid,
-        |op| op.is_elementwise(),
-        false,
-    ) {
+    } else if let Some(region) =
+        collect_row_hook_region(graph, index, claimed, anchor_id, dx_val, grid)
+    {
         if region.nodes.iter().any(|nid| dy_add_set.contains(nid)) {
             None
         } else if let Some(compiled) = compile_hook_subgraph(

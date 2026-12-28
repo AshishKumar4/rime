@@ -1624,7 +1624,7 @@ const fn validate_topk_radix_plan(
 }
 
 /// Certifies `TopKMaskSpec` against `facts` and derives its launch & SMEM workspace plan (Aeneas-clean).
-/// Uses `O(V)` 3-pass SMEM radix workspace (`TOPK_RADIX_WORKSPACE_BYTES = 8448` B) when neither
+/// Uses `O(V)` 3-pass SMEM radix workspace (`TOPK_RADIX_WORKSPACE_BYTES = 16640` B) when neither
 /// sorted indices nor values are requested, and the shared frontier workspace otherwise.
 pub const fn validate_top_k_mask_spec(
     spec: TopKMaskSpec,

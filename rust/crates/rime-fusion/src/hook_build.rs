@@ -147,9 +147,11 @@ pub(crate) fn collect_forward_elementwise_region_matching(
     Some(ForwardElementwiseRegion { nodes: region_nodes, region_set, outputs })
 }
 
-/// Logical 2D coordinate grid `[rows, cols]` that a hook evaluates over.
+/// Logical coordinate grid `[rows, cols]` (or grouped `[groups, rows, cols]`) that a hook
+/// evaluates over.
 #[derive(Debug, Clone)]
 pub struct TileGrid {
+    pub groups: Option<u64>,
     pub rows: u64,
     pub cols: u64,
     /// Original leading dimensions that flatten to `rows` (e.g. `[B, S]` -> `rows = B * S`).
@@ -158,7 +160,11 @@ pub struct TileGrid {
 
 impl TileGrid {
     pub fn from_2d(rows: u64, cols: u64) -> Self {
-        Self { rows, cols, row_dims: vec![rows] }
+        Self { groups: None, rows, cols, row_dims: vec![rows] }
+    }
+
+    pub fn grouped(groups: u64, rows: u64, cols: u64) -> Self {
+        Self { groups: Some(groups), rows, cols, row_dims: vec![rows] }
     }
 
     pub fn from_shape(shape: &Shape) -> Option<Self> {
@@ -171,7 +177,7 @@ impl TileGrid {
         if rows == 0 || cols == 0 {
             return None;
         }
-        Some(Self { rows, cols, row_dims })
+        Some(Self { groups: None, rows, cols, row_dims })
     }
 
     /// True if `shape` has the exact same total row-major element count `rows * cols` (e.g.
@@ -180,9 +186,21 @@ impl TileGrid {
         shape.num_elements() == self.rows.checked_mul(self.cols)
     }
 
-    /// True if `shape` has the exact same row-major `[rows, cols]` element grid under any
-    /// leading row-axis factorization (e.g. `[2048, 2560]` or `[1, 2048, 2560]` or `[B, S, D]`).
+    /// True if `shape` has the exact same row-major `[rows, cols]` (or `[groups, rows, cols]`)
+    /// element grid under any leading row-axis factorization.
     pub fn matches_element_grid(&self, shape: &Shape) -> bool {
+        if let Some(g) = self.groups {
+            let Some((&first, rest)) = shape.dims.split_first() else {
+                return false;
+            };
+            let Some((&last, mid)) = rest.split_last() else {
+                return false;
+            };
+            return first == g
+                && last == self.cols
+                && !mid.is_empty()
+                && mid.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) == Some(self.rows);
+        }
         let Some((&last, lead)) = shape.dims.split_last() else {
             return false;
         };
@@ -358,7 +376,7 @@ fn reshape_broadcast_to_index(
     bdims: &[usize],
     grid: &TileGrid,
 ) -> Option<(Index, Vec<u64>)> {
-    if mid.num_elements() != grid.rows.checked_mul(grid.cols) {
+    if grid.groups.is_some() || mid.num_elements() != grid.rows.checked_mul(grid.cols) {
         return None;
     }
     // Pattern 1: trailing repeat axis -> `Axis::Block(span)`
@@ -417,10 +435,12 @@ fn broadcast_to_index(
         return None;
     }
     let col_dim = dst.rank().checked_sub(1)?;
-    let row_rank = col_dim;
+    let row_start = usize::from(grid.groups.is_some());
+    let row_rank = col_dim.checked_sub(row_start)?;
 
-    // Track which row axes and col axis receive non-unit source dims, requiring strictly
+    // Track which group/row axes and col axis receive non-unit source dims, requiring strictly
     // ascending destination axes so source element order matches row-major flattened order.
+    let mut spans_group = false;
     let mut row_present = vec![false; row_rank];
     let mut spans_col = false;
     let mut col_elems = 1u64;
@@ -436,17 +456,22 @@ fn broadcast_to_index(
             return None;
         }
         prev_dst_axis = Some(dst_axis);
-        if dst_axis == col_dim {
+        if grid.groups.is_some() && dst_axis == 0 {
+            if Some(d) != grid.groups {
+                return None;
+            }
+            spans_group = true;
+        } else if dst_axis == col_dim {
             if d != grid.cols {
                 return None;
             }
             spans_col = true;
             col_elems = d;
-        } else if dst_axis < row_rank {
+        } else if dst_axis >= row_start && dst_axis < col_dim {
             if d != dst.dims[dst_axis] {
                 return None;
             }
-            row_present[dst_axis] = true;
+            row_present[dst_axis - row_start] = true;
         } else {
             return None;
         }
@@ -455,12 +480,13 @@ fn broadcast_to_index(
     // Classify the row axis subset: none (Broadcast), all (Each), contiguous prefix (Block),
     // or contiguous suffix (Periodic). Any non-contiguous gap stays un-unwrapped (None).
     let active_row_axes: Vec<usize> = (0..row_rank)
-        .filter(|&a| row_present[a] && dst.dims[a] > 1)
+        .filter(|&a| row_present[a] && dst.dims[row_start + a] > 1)
         .collect();
     let row_axis = if active_row_axes.is_empty() {
         (Axis::Broadcast, None)
     } else {
-        let all_non_unit: Vec<usize> = (0..row_rank).filter(|&a| dst.dims[a] > 1).collect();
+        let all_non_unit: Vec<usize> =
+            (0..row_rank).filter(|&a| dst.dims[row_start + a] > 1).collect();
         if active_row_axes == all_non_unit {
             (Axis::EACH, Some(grid.rows))
         } else {
@@ -474,7 +500,7 @@ fn broadcast_to_index(
                 .all(|&a| row_present[a] == (a >= first));
             let active_prod = active_row_axes
                 .iter()
-                .try_fold(1u64, |acc, &a| acc.checked_mul(dst.dims[a]))?;
+                .try_fold(1u64, |acc, &a| acc.checked_mul(dst.dims[row_start + a]))?;
             if is_prefix && grid.rows.is_multiple_of(active_prod) {
                 let span = grid.rows / active_prod;
                 let span_u16 = u16::try_from(span).ok()?;
@@ -502,13 +528,20 @@ fn broadcast_to_index(
         return None;
     };
 
-    let idx = Index { group: false, row: row_axis.0, col: col_axis };
-    let abi_dims = match (row_axis.1, spans_col) {
-        (None, false) => vec![1],
-        (Some(r), false) => vec![r],
-        (None, true) => vec![grid.cols],
-        (Some(r), true) => vec![r, grid.cols],
-    };
+    let idx = Index { group: spans_group, row: row_axis.0, col: col_axis };
+    let mut abi_dims = Vec::with_capacity(3);
+    if let Some(g) = grid.groups.filter(|_| spans_group) {
+        abi_dims.push(g);
+    }
+    if let Some(r) = row_axis.1 {
+        abi_dims.push(r);
+    }
+    if spans_col {
+        abi_dims.push(grid.cols);
+    }
+    if abi_dims.is_empty() {
+        abi_dims.push(1);
+    }
     Some((idx, abi_dims))
 }
 
@@ -516,6 +549,43 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
     let dims = &shape.dims;
     if dims.is_empty() || dims.iter().all(|&d| d == 1) {
         return Some((Index::SCALAR, vec![1]));
+    }
+    if let Some(g) = grid.groups {
+        if grid.matches_element_grid(shape) {
+            return Some((
+                Index { group: true, row: Axis::EACH, col: Axis::EACH },
+                vec![g, grid.rows, grid.cols],
+            ));
+        }
+        if dims.len() == 3 {
+            match (dims[0], dims[1], dims[2]) {
+                (d0, d1, 1) if d0 == g && d1 == grid.rows => {
+                    return Some((
+                        Index { group: true, row: Axis::EACH, col: Axis::Broadcast },
+                        vec![g, grid.rows],
+                    ));
+                }
+                (d0, 1, d2) if d0 == g && d2 == grid.cols => {
+                    return Some((
+                        Index { group: true, row: Axis::Broadcast, col: Axis::EACH },
+                        vec![g, grid.cols],
+                    ));
+                }
+                (d0, 1, 1) if d0 == g => {
+                    return Some((
+                        Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast },
+                        vec![g],
+                    ));
+                }
+                (1, d1, d2) if d1 == grid.rows && d2 == grid.cols => {
+                    return Some((Index::ELEMENT, vec![grid.rows, grid.cols]));
+                }
+                (1, d1, 1) if d1 == grid.rows => return Some((Index::ROW, vec![grid.rows])),
+                (1, 1, d2) if d2 == grid.cols => return Some((Index::COL, vec![grid.cols])),
+                _ => {}
+            }
+        }
+        return None;
     }
     if grid.matches_element_grid(shape) || grid.matches_total_elements(shape) {
         return Some((Index::ELEMENT, vec![grid.rows, grid.cols]));
@@ -1022,13 +1092,17 @@ pub fn compile_hook_subgraph(
         env.insert(res, hv);
     }
 
+    let out_dims = match grid.groups {
+        Some(g) => vec![g, grid.rows, grid.cols],
+        None => vec![grid.rows, grid.cols],
+    };
     let mut outputs = Vec::with_capacity(output_values.len());
     for &out_v in output_values {
         let hv = *env.get(&out_v)?;
         let out_shape = graph.value_shape(out_v);
         let hdt = out_shape.dtype.to_hook_dtype()?;
         builder.output(hv, hdt).ok()?;
-        outputs.push(SlotShape::bound(out_v, out_shape.dtype, vec![grid.rows, grid.cols]));
+        outputs.push(SlotShape::bound(out_v, out_shape.dtype, out_dims.clone()));
     }
 
     let program = builder.finish().ok()?;

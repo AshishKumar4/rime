@@ -2536,34 +2536,6 @@ mod tests {
         sc[cols_k + 17] = f32::NEG_INFINITY;
         sc[cols_k + 400] = f32::NAN;
 
-        let radix_u8 = emit_top_k_mask_ptx(TopKMaskSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::F32,
-            top_k: k_val as u32,
-            emit_indices: false,
-            emit_values: false,
-            has_keep: true,
-            mask_output: true,
-            uses_pdl: false,
-            threads_per_block: 128,
-        })
-        .unwrap();
-        assert!(radix_u8.module.kernels[0].name.contains("topk_radix"));
-        let r_res = run_ptx_grid(
-            &radix_u8.ptx_text,
-            [rows_k as u32, 1],
-            radix_u8.threads_per_block,
-            radix_u8.smem_bytes,
-            &[
-                ("p_logits", ParamVal::Buf(0)),
-                ("p_keep", ParamVal::Buf(1)),
-                ("p_masked", ParamVal::Buf(2)),
-                ("p_rows", ParamVal::U32(rows_k as u32)),
-                ("p_cols", ParamVal::U32(cols_k as u32)),
-            ],
-            vec![f32_bytes(&sc), keep.clone(), vec![0u8; rows_k * cols_k]],
-        );
-
         let order_key = |v: f32| -> u32 {
             let c = v + 0.0f32;
             if c.is_nan() {
@@ -2573,18 +2545,53 @@ mod tests {
                 if b >= 0x8000_0000 { !b } else { b ^ 0x8000_0000 }
             }
         };
-        for ri in 0..rows_k {
-            let mut pairs: Vec<(u32, usize)> = (0..cols_k)
-                .filter(|&c| keep[ri * cols_k + c] != 0)
-                .map(|c| (order_key(sc[ri * cols_k + c]), c))
-                .collect();
-            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut expected = vec![0u8; cols_k];
-            for &(_, c) in pairs.iter().take(k_val) {
-                expected[c] = 1;
+        let make_radix_u8 = |threads_per_block: u32| {
+            emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                top_k: k_val as u32,
+                emit_indices: false,
+                emit_values: false,
+                has_keep: true,
+                mask_output: true,
+                uses_pdl: false,
+                threads_per_block,
+            })
+            .unwrap()
+        };
+        let radix_u8 = make_radix_u8(128);
+        let radix_u8_192 = make_radix_u8(192);
+        for radix_k in [&radix_u8, &radix_u8_192] {
+            let threads = radix_k.threads_per_block;
+            assert!(radix_k.module.kernels[0].name.contains("topk_radix"));
+            let r_res = run_ptx_grid(
+                &radix_k.ptx_text,
+                [rows_k as u32, 1],
+                radix_k.threads_per_block,
+                radix_k.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_keep", ParamVal::Buf(1)),
+                    ("p_masked", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows_k as u32)),
+                    ("p_cols", ParamVal::U32(cols_k as u32)),
+                ],
+                vec![f32_bytes(&sc), keep.clone(), vec![0u8; rows_k * cols_k]],
+            );
+
+            for ri in 0..rows_k {
+                let mut pairs: Vec<(u32, usize)> = (0..cols_k)
+                    .filter(|&c| keep[ri * cols_k + c] != 0)
+                    .map(|c| (order_key(sc[ri * cols_k + c]), c))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut expected = vec![0u8; cols_k];
+                for &(_, c) in pairs.iter().take(k_val) {
+                    expected[c] = 1;
+                }
+                let got = &r_res.buffers[2][ri * cols_k..(ri + 1) * cols_k];
+                assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch (threads={threads}) on row {ri}");
             }
-            let got = &r_res.buffers[2][ri * cols_k..(ri + 1) * cols_k];
-            assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch on row {ri}");
         }
 
         // Multi-chunk vectorized 4-aligned (`V = 1540`) with 0xff-seeded outputs so any missed

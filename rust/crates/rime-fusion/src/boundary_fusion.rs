@@ -22,7 +22,9 @@
 
 use std::collections::HashSet;
 
-use rime_ptx::codegen::gemm::plan::GemmOutputDType;
+use rime_ptx::codegen::cost::{gemm_product_seconds, gemm_product_seconds_for};
+use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType};
+use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -34,10 +36,10 @@ use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, PrologueCapture, match_dense_matmul,
-    match_plain_gemm_composite, parse_b_layout_str, wire_to_gemm_out_dtype,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
+    match_plain_gemm_composite, parse_b_layout_str, plan_gemm_launch, wire_to_gemm_out_dtype,
 };
-use crate::{RewriteOptions, deterministic_splits, dram_bytes_per_sec, kernel_launch_seconds};
+use crate::{RewriteOptions, deterministic_splits, saved_kernel_dram_seconds};
 
 fn record_admitted(
     rep: Option<Replacement>,
@@ -219,7 +221,7 @@ pub fn fuse_product_boundaries(
             let rep = try_fuse_apart_gemm_swiglu_and_quant(
                 graph, index, target, options, claimed, node.id, attrs, None, None,
             )
-            .map(|f| f.replacement);
+            .and_then(|f| f.gate_and_finish(graph, target, options));
             record_admitted(rep, admit, claimed, &mut out);
             continue;
         }
@@ -227,7 +229,7 @@ pub fn fuse_product_boundaries(
             let rep = try_fuse_raw_swiglu_gemm_and_quant(
                 graph, index, target, options, claimed, node.id, None, None,
             )
-            .map(|f| f.replacement);
+            .and_then(|f| f.gate_and_finish(graph, target, options));
             record_admitted(rep, admit, claimed, &mut out);
             continue;
         }
@@ -235,7 +237,7 @@ pub fn fuse_product_boundaries(
             let rep = try_fuse_gemm_swiglu_and_quant(
                 graph, index, target, options, claimed, node.id, &mm, None,
             )
-            .map(|f| f.replacement);
+            .and_then(|f| f.gate_and_finish(graph, target, options));
             record_admitted(rep, admit, claimed, &mut out);
         }
     }
@@ -616,6 +618,9 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             "requested_splits" if !grouped => {
                 let AttrVal::I64(_) = v else { return None };
             }
+            "explicit" if !grouped => {
+                let AttrVal::Bool(_) = v else { return None };
+            }
             "out_tensor_scale" if !grouped => {
                 let AttrVal::F64(_) = v else { return None };
             }
@@ -807,12 +812,6 @@ fn attention_attrs_allow_bshd_rewrite(
     true
 }
 
-fn saved_kernel_dram_seconds(target: NvidiaTargetFacts, saved_bytes: u64, saved_launches: u32) -> f64 {
-    let bw = dram_bytes_per_sec(target);
-    let launch = kernel_launch_seconds(target);
-    (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
-}
-
 /// Unwraps a chain of dtype-preserving `Reshape` / `Bitcast` nodes either forward (single-user,
 /// non-escaping) or backward through producers, returning `(terminal_val, view_nodes)`.
 fn walk_view_chain(
@@ -961,11 +960,13 @@ pub(crate) struct NormPrologueA<'a> {
 }
 
 /// Complete candidate produced by [`finalize_gemm_swiglu_and_quant`], carrying the exact plan
-/// metadata needed by `rms_split_fusion`'s CM02 cost gate.
+/// metadata needed to plan and quote the fused product against its unfused baseline (shared by
+/// both `fuse_product_boundaries` and `rms_split_fusion`).
 pub(crate) struct SwigluQuantFusion {
     pub(crate) replacement: Replacement,
     pub(crate) matmul_nodes: Vec<NodeId>,
     pub(crate) mm: DenseMatmul,
+    pub(crate) bare_b_kns: [bool; 2],
     pub(crate) fused_b_kn: bool,
     pub(crate) b_parts: u8,
     pub(crate) swiglu_fused: bool,
@@ -978,6 +979,130 @@ pub(crate) struct SwigluQuantFusion {
     pub(crate) fused_accurate: bool,
     pub(crate) has_out_tensor_scale_buf: bool,
     pub(crate) tiled_scales: bool,
+    /// Estimated time of standalone non-GEMM ops eliminated by this fusion (SwiGLU, block_quantize,
+    /// and unwrapped non-escaping B transposes) — excludes the bare product(s) quoted separately.
+    pub(crate) standalone_extra_seconds: f64,
+}
+
+impl SwigluQuantFusion {
+    /// Plans and quotes this fused SwiGLU/quant product schedule with optional `prologue_a` and
+    /// `accurate` flag. Returns `None` if planning or pricing errors, or `Some(None)` if the
+    /// schedule has no CM02 quote.
+    pub(crate) fn plan_and_quote_fused(
+        &self,
+        target: NvidiaTargetFacts,
+        prologue_a: Option<Read<'_>>,
+        accurate: bool,
+    ) -> Option<Option<f64>> {
+        let epilogue = if self.swiglu_fused { GemmEpilogue::SwigluPacked } else { GemmEpilogue::Plain };
+        let req = self.mm.plan_request(
+            self.output_dtype, epilogue, self.b_parts, self.tiled_scales, accurate,
+        )?;
+        let hooks = Hooks { epilogue: self.hook_program.as_ref(), a: prologue_a, b: None };
+        let launch_opts = GemmLaunchOptions {
+            b_kn: self.fused_b_kn,
+            b_parts: self.b_parts,
+            epilogue_scales: GemmEpilogueScales {
+                has_out_tensor_scale_buf: self.has_out_tensor_scale_buf,
+                ..GemmEpilogueScales::default()
+            },
+            round_pre_act: self.round_pre_act,
+            first: false,
+            scatter: false,
+        };
+        let (planned, is_split) = plan_gemm_launch(target, req, launch_opts, hooks)?;
+        gemm_product_seconds_for(
+            &req, planned.launch_plan.as_ref()?, &target, self.fused_b_kn, hooks,
+            launch_opts.epilogue_scales.has_b_column_scales, is_split,
+        )
+        .ok()
+    }
+
+    /// Quotes the bare unfused product launch(es) replaced by this candidate.
+    fn quote_bare_products(
+        &self,
+        graph: &Graph,
+        target: NvidiaTargetFacts,
+        options: &RewriteOptions,
+    ) -> Option<f64> {
+        let bare_out_dtype = wire_to_gemm_out_dtype(graph.value_shape(self.mm.out_val).dtype)?;
+        let bare_acc = options.accurate || self.mm.controls.accurate;
+        let bare_req = self.mm.plan_request(bare_out_dtype, GemmEpilogue::Plain, 1, false, bare_acc)?;
+        let quote_one = |b_kn: bool| -> Option<f64> {
+            let opts = GemmLaunchOptions {
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                round_pre_act: false,
+                first: false,
+                scatter: false,
+            };
+            let (planned, is_split) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
+            gemm_product_seconds(&bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), is_split)
+                .ok()?
+        };
+        if self.b_parts == 2 {
+            let first = quote_one(self.bare_b_kns[0])?;
+            let second = if self.bare_b_kns[1] == self.bare_b_kns[0] {
+                first
+            } else {
+                quote_one(self.bare_b_kns[1])?
+            };
+            Some(first + second)
+        } else {
+            quote_one(self.bare_b_kns[0])
+        }
+    }
+
+    /// Estimated total seconds of the unfused baseline (bare product(s) plus eliminated standalone
+    /// SwiGLU, block_quantize, and unwrapped B-transpose ops).
+    pub(crate) fn unfused_baseline_seconds(
+        &self,
+        graph: &Graph,
+        target: NvidiaTargetFacts,
+        options: &RewriteOptions,
+    ) -> Option<f64> {
+        Some(self.quote_bare_products(graph, target, options)? + self.standalone_extra_seconds)
+    }
+
+    /// Baseline seconds without `prologue_a` for `rms_split_fusion`: when `options.use_cost_gate`
+    /// is enabled, `boundary_fusion` only claims the SwiGLU/quant launch if it beats the unfused
+    /// baseline, so the competing baseline is `min(boundary_fused, unfused)`.
+    pub(crate) fn cost_gated_baseline_seconds(
+        &self,
+        graph: &Graph,
+        target: NvidiaTargetFacts,
+        options: &RewriteOptions,
+    ) -> Option<Option<f64>> {
+        let boundary = self.plan_and_quote_fused(target, None, self.base_accurate);
+        if !options.use_cost_gate {
+            return boundary;
+        }
+        let unfused = self.unfused_baseline_seconds(graph, target, options)?;
+        Some(Some(boundary.flatten().map_or(unfused, |b| b.min(unfused))))
+    }
+
+    /// Applies the CM02 baseline-vs-candidate cost gate when `options.use_cost_gate` is enabled,
+    /// rejecting candidates whose emitted fused schedule is slower than the bare product(s) plus
+    /// eliminated standalone ops before any node is claimed.
+    pub(crate) fn gate_and_finish(
+        mut self,
+        graph: &Graph,
+        target: NvidiaTargetFacts,
+        options: &RewriteOptions,
+    ) -> Option<Replacement> {
+        if !options.use_cost_gate {
+            return Some(self.replacement);
+        }
+        let fused_s = self.plan_and_quote_fused(target, None, self.base_accurate)??;
+        let unfused_s = self.unfused_baseline_seconds(graph, target, options)?;
+        let saved_s = unfused_s - fused_s;
+        if saved_s <= 0.0 {
+            return None;
+        }
+        self.replacement.estimated_saved_seconds = saved_s;
+        Some(self.replacement)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -990,6 +1115,7 @@ fn finalize_gemm_swiglu_and_quant(
     mm_adj: &DenseMatmul,
     matmul_nodes: Vec<NodeId>,
     b_parts: &[ValueId],
+    bare_b_kns: [bool; 2],
     b_kn: bool,
     swiglu_fused: bool,
     swiglu_accurate: bool,
@@ -1022,6 +1148,15 @@ fn finalize_gemm_swiglu_and_quant(
     }
 
     let post_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
+    let mut standalone_bytes = 0u64;
+    let mut standalone_launches = 0u32;
+    if swiglu_fused {
+        let pre_bytes = graph.value_shape(mm_fused.out_val).byte_size().unwrap_or(0);
+        standalone_bytes = standalone_bytes
+            .saturating_add(pre_bytes.saturating_mul(b_parts.len() as u64))
+            .saturating_add(post_bytes);
+        standalone_launches += 1;
+    }
     let mut quant_accurate = false;
     let mut quant_uses_pdl = false;
     let mut has_out_tensor_scale_buf = false;
@@ -1032,6 +1167,16 @@ fn finalize_gemm_swiglu_and_quant(
             replaced_nodes.push(bq.node_id);
             saved_bytes = saved_bytes.saturating_add(post_bytes.saturating_mul(2));
             saved_launches += 1;
+            let quant_out_bytes: u64 = bq
+                .results
+                .iter()
+                .filter_map(|r| r.value)
+                .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+                .sum();
+            standalone_bytes = standalone_bytes
+                .saturating_add(post_bytes)
+                .saturating_add(quant_out_bytes);
+            standalone_launches += 1;
             quant_accurate = bq.accurate;
             quant_uses_pdl = bq.uses_pdl;
             tiled_scales = bq.tiled_scales;
@@ -1077,6 +1222,8 @@ fn finalize_gemm_swiglu_and_quant(
             replaced_nodes.push(tid);
             saved_bytes = saved_bytes.saturating_add(tbytes.saturating_mul(2));
             saved_launches += 1;
+            standalone_bytes = standalone_bytes.saturating_add(tbytes.saturating_mul(2));
+            standalone_launches += 1;
         }
     }
     replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
@@ -1119,6 +1266,7 @@ fn finalize_gemm_swiglu_and_quant(
     attrs.extend(extra_quant_attrs);
 
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
+    let standalone_extra_seconds = saved_kernel_dram_seconds(target, standalone_bytes, standalone_launches);
     let composite_name = if mm_fused.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned();
     let replacement = Replacement {
         anchor: anchor_id,
@@ -1135,6 +1283,7 @@ fn finalize_gemm_swiglu_and_quant(
         replacement,
         matmul_nodes,
         mm: mm_fused,
+        bare_b_kns,
         fused_b_kn: b_kn,
         b_parts: b_parts.len() as u8,
         swiglu_fused,
@@ -1145,6 +1294,7 @@ fn finalize_gemm_swiglu_and_quant(
         fused_accurate,
         has_out_tensor_scale_buf,
         tiled_scales,
+        standalone_extra_seconds,
     })
 }
 
@@ -1239,7 +1389,7 @@ fn try_fuse_gemm_swiglu_and_quant(
         unwrap_gemm_b_transpose(graph, index, claimed, mm_adj.b_val, mm_adj.b_kn, mm_adj.grouped.is_some());
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, anchor_id, &mm_adj, vec![anchor_id],
-        &[b_val], b_kn, swiglu_id.is_some(), swiglu_accurate, swiglu_uses_pdl, None,
+        &[b_val], [mm_adj.b_kn, mm_adj.b_kn], b_kn, swiglu_id.is_some(), swiglu_accurate, swiglu_uses_pdl, None,
         post_val, post_cols, replaced_nodes, saved_bytes, saved_launches,
         quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
@@ -1305,7 +1455,7 @@ fn compile_raw_swiglu_hook(
     hook_nodes.extend_from_slice(swiglu_nodes);
     hook_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
     hook_nodes.dedup();
-    let grid = TileGrid { rows, cols, row_dims: vec![rows] };
+    let grid = TileGrid::from_2d(rows, cols);
     let compiled = compile_hook_subgraph(
         graph,
         index,
@@ -1590,7 +1740,7 @@ fn try_fuse_packed_raw_swiglu_gemm(
     );
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, raw.anchor, &mm_adj, vec![dot_id],
-        &[b_val], b_kn, true, options.accurate, false, Some(hook_prog),
+        &[b_val], [mm_adj.b_kn, mm_adj.b_kn], b_kn, true, options.accurate, false, Some(hook_prog),
         raw.out_val, post_cols, replaced_nodes, inter_bytes.saturating_mul(2), 1,
         quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
@@ -1715,7 +1865,7 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     let saved_bytes = a_bytes.saturating_add(pre_bytes.saturating_mul(4));
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, cand.anchor, &mm_gate, vec![dot_gate, dot_up],
-        &[b_gate, b_up], b_kn, true, cand.accurate, cand.uses_pdl, hook_program,
+        &[b_gate, b_up], [mm_gate.b_kn, mm_up.b_kn], b_kn, true, cand.accurate, cand.uses_pdl, hook_program,
         sw_res, mm_gate.n, replaced_nodes, saved_bytes, 2,
         quant_match, &[tr_g, tr_u], prologue_a,
     )
@@ -1731,7 +1881,7 @@ fn gemm_b_dims(grouped: Option<u32>, b_kn: bool, k: u64, n: u64) -> Vec<u64> {
 
 /// Checks if `b_val` is produced by a pure 2D `[1, 0]` or grouped 3D `[0, 2, 1]` `Op::Transpose`,
 /// returning `(new_b_val, flipped_b_kn, Some(transpose_node), byte_size)`.
-fn unwrap_gemm_b_transpose(
+pub(crate) fn unwrap_gemm_b_transpose(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,

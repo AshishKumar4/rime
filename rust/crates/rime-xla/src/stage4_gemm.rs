@@ -295,6 +295,41 @@ impl Stage4GemmPlan {
         }
     }
 
+    /// Plain, unhooked, ungrouped BF16 dense products on architectures where XLA's native
+    /// reference (cuBLAS / Triton) currently outruns Rime's default schedule are declined cleanly
+    /// in post-fusion `plan_region` so XLA compiles its own product (for both plain `Op::Dot` and
+    /// unfused `rime.gemm` composites). Explicitly requested (`explicit=true`), hooked, fused,
+    /// grouped, packed, scaled, accumulated, multi-part, explicit-schedule
+    /// (`persistent=false`/`requested_tile_*`/`uses_clc`/`uses_pdl`/`requested_splits > 1`),
+    /// and Hopper (`sm_90a`) products stay on Rime.
+    ///
+    /// Table of deferred architectures (each entry retires once native measurements match or beat
+    /// the reference):
+    /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
+    /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
+    fn is_plain_bf16_dense_deferred_to_reference(&self) -> bool {
+        matches!(
+            self.target_sm,
+            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a
+        ) && matches!(self.req.kind, GemmKernelKind::Dense)
+            && matches!(self.req.dtype, MmaDType::Bf16)
+            && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
+            && matches!(self.req.epilogue, GemmEpilogue::Plain)
+            && matches!(self.req.scale_mode, GemmScaleMode::None)
+            && self.hooks.is_empty()
+            && self.b_parts == 1
+            && !self.req.accumulate
+            && !self.epilogue_scales.any()
+            && self.req.persistent
+            && !self.req.uses_clc
+            && !self.req.uses_pdl
+            && self.req.requested_tile_m == 0
+            && self.req.requested_tile_n == 0
+            && self.req.requested_tile_k == 0
+            && self.req.requested_stages == 0
+            && self.req.requested_splits <= 1
+    }
+
     fn validate_kind_fields(&self) -> Result<(), String> {
         if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
@@ -1005,11 +1040,16 @@ fn parse_gemv_gather_mode(
     }
 }
 
+struct BuiltGemmPlan {
+    plan: Stage4GemmPlan,
+    explicit: bool,
+}
+
 fn build_gemm_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     results_optional: bool,
-) -> Result<Result<Stage4GemmPlan, String>, XlaError> {
+) -> Result<Result<BuiltGemmPlan, String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let kind = match req.composite_name.as_str() {
         COMPOSITE_STAGE4_GEMM => GemmKernelKind::Dense,
@@ -1041,6 +1081,11 @@ fn build_gemm_plan(
     }
 
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
+    let explicit = if matches!(kind, GemmKernelKind::Dense) {
+        attrs.take_bool("explicit", false)?
+    } else {
+        false
+    };
 
     let plan = match kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
@@ -1284,12 +1329,11 @@ fn build_gemm_plan(
                     );
                     let is_w_only = scale_mode.is_weight_only();
                     // The gather table after the offsets and the scales the mode reads: blockwise FP8's rows' and
-                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two; parted
-                    // weight-only (`b_parts == 2`) carries `sfb1` immediately after `sfb`.
+                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two.
                     let gather_op_idx = past + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                         5usize
                     } else if is_w_only {
-                        4usize + past
+                        4usize
                     } else {
                         3usize
                     };
@@ -2063,7 +2107,7 @@ fn build_gemm_plan(
     if let Err(reason) = plan.validate_kind_fields() {
         return Ok(Err(reason));
     }
-    Ok(Ok(plan))
+    Ok(Ok(BuiltGemmPlan { plan, explicit }))
 }
 
 /// The kernel a plan asks for, a dense or grouped GEMM's with its element programs (`PlanHooks`) and, a grouped
@@ -2081,21 +2125,28 @@ enum Stage4GemmKernelSpec<'a> {
 /// Plans one Stage 4 GEMM (`rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`) composite inside
 /// XLA:GPU's HLO pass without emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
-    Ok(plan_stage4_gemm_composite_detailed(req, false)?.outcome)
+    Ok(plan_stage4_gemm_composite_detailed(req, false, true)?.outcome)
 }
 
 pub(crate) fn plan_stage4_gemm_composite_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
+    defer_to_xla_reference: bool,
 ) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let plan = match build_gemm_plan(req, target_sm, results_optional)? {
+    let BuiltGemmPlan { plan, explicit } = match build_gemm_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
+    if defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference() {
+        return Ok(PlanResult::declined(format!(
+            "plain dense BF16 product deferred to XLA reference on {}",
+            target_sm.ptx_arch_name().unwrap_or("unknown")
+        )));
+    }
     let rejected = |reason: String| Ok(PlanResult::declined(format!("Stage 4 {} kernel rejected: {reason}", plan.composite_name())));
     let pair = match plan.plan_pair() {
         Ok(pair) => pair,
@@ -2182,8 +2233,8 @@ impl PlanResult {
         };
         let (plan, pair) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), *pair,
+        rime_ptx::codegen::cost::gemm_product_seconds_for(
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *pair,
         ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }
@@ -2318,7 +2369,7 @@ pub fn compile_stage4_gemm_kernel(
     )
 }
 
-// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test`;
 // skip under Miri so `rime-xla` Miri UB checks focus on the `c_api`/`wire` boundary within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {
@@ -2383,6 +2434,22 @@ mod tests {
         (plan, launches.remove(0))
     }
 
+    fn plan_and_compile_standalone(
+        composite: &str,
+        tgt: DeviceTarget,
+        operands: Vec<TensorDesc>,
+        results: Vec<TensorDesc>,
+        attrs: Vec<(String, AttrValue)>,
+        has_inplace_accumulator: bool,
+    ) -> (RegionPlanResponse, crate::wire::KernelLaunchSpec) {
+        let (plan, compiled) = plan_and_compile_emitted_mode(
+            composite, tgt, operands, results, attrs, has_inplace_accumulator, true,
+        );
+        let mut launches = compiled.response.launches;
+        assert_eq!(launches.len(), 1);
+        (plan, launches.remove(0))
+    }
+
     fn plan_and_compile_emitted(
         composite: &str,
         tgt: DeviceTarget,
@@ -2390,6 +2457,20 @@ mod tests {
         results: Vec<TensorDesc>,
         attrs: Vec<(String, AttrValue)>,
         has_inplace_accumulator: bool,
+    ) -> (RegionPlanResponse, crate::compile::CompiledKernel) {
+        plan_and_compile_emitted_mode(
+            composite, tgt, operands, results, attrs, has_inplace_accumulator, false,
+        )
+    }
+
+    fn plan_and_compile_emitted_mode(
+        composite: &str,
+        tgt: DeviceTarget,
+        operands: Vec<TensorDesc>,
+        results: Vec<TensorDesc>,
+        attrs: Vec<(String, AttrValue)>,
+        has_inplace_accumulator: bool,
+        standalone: bool,
     ) -> (RegionPlanResponse, crate::compile::CompiledKernel) {
         let plan_req = RegionPlanRequest {
             composite_name: composite.into(),
@@ -2400,7 +2481,12 @@ mod tests {
             attrs,
             has_inplace_accumulator,
         };
-        let plan = match plan_region(&plan_req).expect("plan_region") {
+        let outcome = if standalone {
+            crate::plan::plan_region_standalone(&plan_req).expect("plan_region_standalone")
+        } else {
+            plan_region(&plan_req).expect("plan_region")
+        };
+        let plan = match outcome {
             PlanOutcome::Accepted(plan) => plan,
             declined => panic!("{composite} must be accepted on {tgt:?}: {declined:?}"),
         };
@@ -2706,14 +2792,149 @@ mod tests {
         );
         assert!(b300_plan.output_aliases.is_empty());
         assert!(b300_res.entry_symbol.starts_with("rime_gemm_bf16_"));
-        assert!(matches!(b300_res.tma_descriptors.len(), 2 | 3));
+        assert_eq!(
+            b300_res.tma_descriptors.iter().filter(|t| !t.is_result).count(),
+            2,
+            "symbol={} tmas={:?}",
+            b300_res.entry_symbol,
+            b300_res.tma_descriptors,
+        );
         assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2));
-        assert!(!b300_res.tma_descriptors[0].is_result && !b300_res.tma_descriptors[1].is_result);
-        if b300_res.tma_descriptors.len() == 3 {
-            assert!(b300_res.tma_descriptors[2].is_result);
-        }
         assert!(b300_res.use_pdl);
         assert!(matches!(b300_res.payload, CompiledKernelPayload::Ptx(_)));
+        // Full-SM-fill B300 dense BF16 selects a 32B-aligned tile and emits 2D TMA output store (`TmaOutput(0)`).
+        let (_, b300_full) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[4096, 1024], false),
+                tensor(Dtype::Bf16, &[4096, 1024], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[4096, 4096], false)],
+            vec![("uses_pdl".into(), AttrValue::Bool(true))],
+            false,
+        );
+        assert_eq!(b300_full.tma_descriptors.len(), 3);
+        assert!(!b300_full.tma_descriptors[0].is_result && !b300_full.tma_descriptors[1].is_result);
+        assert!(b300_full.tma_descriptors[2].is_result);
+        // Plain unhooked ungrouped BF16 dense products on sm_80/sm_86/sm_100a/sm_103a defer to XLA's
+        // native reference under `plan_region` (for both BF16 and F32 outputs, nk and kn, splits 0/1),
+        // while Hopper (`sm_90a`), hooked/fused/grouped/packed/accumulated, and standalone plans stay on Rime.
+        let a10 = target(8, 6, false, 101_376, 72, 1);
+        let b200 = target(10, 0, true, 232_448, 148, 8);
+        for (label, dev, want_accept) in [
+            ("sm_80", a100, false),
+            ("sm_86", a10, false),
+            ("sm_100a", b200, false),
+            ("sm_103a", b300, false),
+            ("sm_90a", h100, true),
+        ] {
+            for (out_dt, out_tag, b_kn, splits) in [
+                (Dtype::Bf16, "bf16", false, 0i64),
+                (Dtype::Bf16, "bf16", true, 1),
+                (Dtype::F32, "f32", false, 0),
+            ] {
+                let mut attrs = vec![
+                    ("output_dtype".into(), AttrValue::Str(out_tag.into())),
+                    ("b_layout".into(), AttrValue::Str(if b_kn { "kn" } else { "nk" }.into())),
+                ];
+                if splits > 0 {
+                    attrs.push(("requested_splits".into(), AttrValue::I64(splits)));
+                }
+                let plain_req = RegionPlanRequest {
+                    composite_name: COMPOSITE_STAGE4_GEMM.into(),
+                    composite_version: 1,
+                    target: dev,
+                    operands: vec![
+                        tensor(Dtype::Bf16, &[256, 512], false),
+                        tensor(Dtype::Bf16, if b_kn { &[512, 256] } else { &[256, 512] }, false),
+                    ],
+                    results: vec![tensor(out_dt, &[256, 256], false)],
+                    attrs,
+                    has_inplace_accumulator: false,
+                };
+                let got = matches!(plan_region(&plain_req).unwrap(), PlanOutcome::Accepted(_));
+                assert_eq!(got, want_accept, "{label} out={out_tag} b_kn={b_kn} splits={splits}");
+                assert!(
+                    matches!(crate::plan::plan_region_standalone(&plain_req).unwrap(), PlanOutcome::Accepted(_)),
+                    "standalone PJRT must keep plain dense BF16 on {label}",
+                );
+            }
+        }
+        // Explicit `persistent=false` or `explicit=true` overrides deferral and stays on Rime.
+        for (label, extra_attr) in [
+            ("persistent=false", ("persistent", AttrValue::Bool(false))),
+            ("explicit=true", ("explicit", AttrValue::Bool(true))),
+        ] {
+            let explicit_req = RegionPlanRequest {
+                composite_name: COMPOSITE_STAGE4_GEMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[256, 512], false),
+                    tensor(Dtype::Bf16, &[256, 512], false),
+                ],
+                results: vec![tensor(Dtype::Bf16, &[256, 256], false)],
+                attrs: vec![(extra_attr.0.into(), extra_attr.1)],
+                has_inplace_accumulator: false,
+            };
+            assert!(
+                matches!(plan_region(&explicit_req).unwrap(), PlanOutcome::Accepted(_)),
+                "{label} must not be deferred on sm_103a",
+            );
+        }
+        // Verify the 3 B300 TMA-count cases matching `ptxas_xla_cert`:
+        // saturated KN unsplit (pinned tile_m=256) -> 3 TMA, tiny 256^3 bias+residual -> 2 TMA,
+        // tiny 256^3 MXFP8 -> 2 TMA (and 128x64 pinned MXFP8 -> 3 TMA).
+        let (_, kn_res) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![tensor(Dtype::Bf16, &[2048, 512], false), tensor(Dtype::Bf16, &[512, 2048], false)],
+            vec![tensor(Dtype::Bf16, &[2048, 2048], false)],
+            vec![
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+                ("requested_tile_m".into(), AttrValue::I64(256)),
+            ],
+            false,
+        );
+        assert_eq!(kn_res.tma_descriptors.len(), 3);
+        let (_, br_res) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::F32, &[256], false),
+                tensor(Dtype::Bf16, &[256, 256], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            vec![("epilogue".into(), AttrValue::Str("bias_residual_add".into()))],
+            false,
+        );
+        assert_eq!(br_res.tma_descriptors.len(), 2);
+        let mx_ops = vec![
+            tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+            tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+            tensor(Dtype::U8, &[2, 2, 32, 16], false),
+            tensor(Dtype::U8, &[2, 2, 32, 16], false),
+        ];
+        let mx_attrs = vec![
+            ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
+            ("tiled_scales".into(), AttrValue::Bool(true)),
+        ];
+        let (_, mx_auto) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM, b300, mx_ops.clone(), vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            mx_attrs.clone(), false,
+        );
+        assert_eq!(mx_auto.tma_descriptors.len(), 2);
+        let mut mx_tma_attrs = mx_attrs;
+        mx_tma_attrs.extend([("requested_tile_m".into(), AttrValue::I64(128)), ("requested_tile_n".into(), AttrValue::I64(64))]);
+        let (_, mx_tma) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM, b300, mx_ops, vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            mx_tma_attrs, false,
+        );
+        assert_eq!(mx_tma.tma_descriptors.len(), 3);
 
         // 2. H100 BF16 SwiGLU packed epilogue (`[M, 2N] -> [M, N]`) with 2D TMA.
         let (h100_swiglu_plan, h100_swiglu) = plan_and_compile(
@@ -2949,10 +3170,7 @@ mod tests {
             b300,
             tgmm_ops.clone(),
             vec![tensor(Dtype::F32, &[4, 128, 128], false)],
-            vec![
-                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
-                ("requested_splits".into(), AttrValue::I64(32)),
-            ],
+            vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
         let dec_tgmm_f32 = Stage4GemmPlan::decode(&tgmm_f32_plan.backend_config).unwrap();
@@ -2976,7 +3194,6 @@ mod tests {
             vec![
                 ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
                 ("accumulate".into(), AttrValue::Bool(true)),
-                ("requested_splits".into(), AttrValue::I64(32)),
             ],
             false,
         );
@@ -3661,7 +3878,7 @@ mod tests {
 
         // `b_layout="kn"` (zero-copy N-minor `B[K, N]` / `W[G, K, N]`) on `rime.gemm` and
         // `rime.grouped_gmm`, including wire round-trip and negative rejections; a depth of four steps, taken whole.
-        let (kn_plan, kn_comp) = plan_and_compile(
+        let (kn_plan, kn_comp) = plan_and_compile_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -3680,7 +3897,7 @@ mod tests {
 
         // v0.1.4 wire compatibility: default `b_kn=false`, `epilogue_scales=0`, `keep_oob=false`
         // omits the 3-byte trailer cleanly (exact v0.1.4 byte length).
-        let (dense_v4_plan, _) = plan_and_compile(
+        let (dense_v4_plan, _) = plan_and_compile_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -3698,7 +3915,7 @@ mod tests {
 
         // Dense Split-K F32 (`128x128x16384` on B300) populates `zeroed_output_indices == [0]`
         // directly from `FormalKernelAbi::zeroed_ret_indices`.
-        let (_, splitk_comp) = plan_and_compile(
+        let (_, splitk_comp) = plan_and_compile_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -3714,7 +3931,7 @@ mod tests {
         // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads, with a queue of tiles and
         // without, where the product is split along K.
         for (uses_clc, zeroed) in [(true, vec![]), (false, vec![0])] {
-            let (_, kn17) = plan_and_compile(
+            let (_, kn17) = plan_and_compile_standalone(
                 COMPOSITE_STAGE4_GEMM,
                 b300,
                 vec![
@@ -4146,7 +4363,7 @@ mod tests {
                 ],
                 has_inplace_accumulator: false,
             };
-            let direct = plan_stage4_gemm_composite_detailed(&req, false).unwrap();
+            let direct = plan_stage4_gemm_composite_detailed(&req, false, true).unwrap();
             assert_eq!(direct.splits, Some(4), "plan must report requested split count 4");
             let PlanOutcome::Accepted(plan_res) = plan_region(&req).unwrap() else {
                 panic!("expected hooked TGMM with requested_splits=4 accepted on {dev:?}: {:?}", direct.outcome);
@@ -4288,8 +4505,8 @@ mod tests {
             attrs: vec![],
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Accepted(skinny_plan) = plan_region(&skinny_req).unwrap() else {
-            panic!("expected skinny B300 dense split-K GEMM accepted");
+        let PlanOutcome::Accepted(skinny_plan) = crate::plan::plan_region_standalone(&skinny_req).unwrap() else {
+            panic!("expected skinny B300 dense split-K GEMM accepted standalone");
         };
         let skinny_comp = compile_kernel(&CompileKernelRequest {
             backend_config: skinny_plan.backend_config,

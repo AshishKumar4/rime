@@ -2289,21 +2289,37 @@ pub fn derive_prefill_resources(
     })
 }
 
+/// Whether a 1-CTA Blackwell forward tile (`block_kv <= 64`) fits at least 2 CTAs/SM in SMEM + TMEM.
+pub(crate) const fn blackwell_fwd_fits_2cta(
+    facts: NvidiaTargetFacts,
+    cta_div: u32,
+    block_kv: u32,
+    tmem_columns: u32,
+    smem_bytes: u32,
+) -> bool {
+    matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && cta_div == 1
+        && block_kv <= 64
+        && (tmem_columns as u64) * 2 <= facts.max_tmem_columns as u64
+        && (smem_bytes as u64 + facts.reserved_smem_per_cta as u64) * 2 <= facts.smem_per_sm as u64
+}
+
 /// Single owner for promoting 1-consumer Blackwell forward CTAs (`192` threads) to a full
-/// producer warpgroup (`256` threads) when 2 CTAs/SM fit in SMEM + TMEM so `setmaxnreg (48, 200)`
-/// + `.maxnreg 128` sustains 2 CTAs/SM with zero spills.
+/// producer warpgroup (`256` threads) when SMEM + TMEM residency is **exactly** 2 CTAs/SM
+/// (`block_kv <= 64`, fits 2 CTAs/SM, does not fit 3 CTAs/SM), so `setmaxnreg (40, 208)` +
+/// `.minnctapersm 2` sustains 2 CTAs/SM without capping 3-4 CTA/SM kernels down to 2.
 pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     facts: NvidiaTargetFacts,
     cta_div: u32,
+    block_kv: u32,
     threads_per_block: u32,
     tmem_columns: u32,
     smem_bytes: u32,
 ) -> u32 {
-    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && cta_div == 1
-        && threads_per_block == 192
-        && tmem_columns <= 256
-        && (smem_bytes as u64 + facts.reserved_smem_per_cta as u64) * 2 <= facts.smem_per_sm as u64
+    if threads_per_block == 192
+        && blackwell_fwd_fits_2cta(facts, cta_div, block_kv, tmem_columns, smem_bytes)
+        && !((tmem_columns as u64) * 3 <= facts.max_tmem_columns as u64
+            && (smem_bytes as u64 + facts.reserved_smem_per_cta as u64) * 3 <= facts.smem_per_sm as u64)
     {
         256
     } else {
@@ -2361,6 +2377,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
         res.threads_per_block = blackwell_fwd_promote_2cta_threads(
             facts,
             1,
+            block_kv,
             res.threads_per_block,
             res.tmem_columns,
             res.smem_bytes,

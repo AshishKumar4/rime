@@ -2316,7 +2316,7 @@ pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodege
 /// - skips the entire tile when out of band or out of `seq_q` (exact mod-2^32 interval test);
 /// - vectorizes ALL four 4-byte pointer alignments (`%rd_sf_ptr & 15 ∈ {0, 4, 8, 12}`) on interior
 ///   tiles (`%r_bias_c <= width - block_kv`) using aligned `ld.global.v4.f32` / `v2.f32` loads
-///   with zero out-of-bounds reads (4× fewer global transactions when decode `origins` step by 1);
+///   with zero out-of-bounds reads;
 /// - falls back to exact column-wise `emit_bias` only on band-boundary partial tiles.
 pub(super) fn emit_band_bias_tile(
     body: &mut Vec<String>,
@@ -2390,11 +2390,9 @@ pub(super) fn emit_band_bias_tile(
             "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
             format!("@!%p_b_v4 bra L_BAND_AL8_{slot};"),
         ]);
-        // Alignment 0: 16B-aligned across the entire tile.
         emit_v4_run(body, 0, block_kv);
         body.push(format!("bra L_BAND_DONE_{slot};"));
 
-        // Alignment 8: 8B lead + 16B-aligned interior v4s + 8B tail.
         body.extend([
             format!("L_BAND_AL8_{slot}:"),
             "setp.eq.u32 %p_b_v4, %r_b_al, 8;".into(),
@@ -2409,7 +2407,6 @@ pub(super) fn emit_band_bias_tile(
         }
         body.push(format!("bra L_BAND_DONE_{slot};"));
 
-        // Alignment 12: 4B lead + 16B-aligned interior v4s + 8B + 4B tail.
         body.extend([
             format!("L_BAND_AL12_{slot}:"),
             "setp.eq.u32 %p_b_v4, %r_b_al, 12;".into(),
@@ -2423,7 +2420,6 @@ pub(super) fn emit_band_bias_tile(
         }
         body.push(format!("bra L_BAND_DONE_{slot};"));
 
-        // Alignment 4: 4B + 8B lead + 16B-aligned interior v4s + 4B tail.
         body.extend([
             format!("L_BAND_AL4_{slot}:"),
             "setp.eq.u32 %p_b_v4, %r_b_al, 4;".into(),

@@ -31,8 +31,9 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::gemv::emit_ue8m0_byte_to_f32;
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_load_first, emit_load_scatter,
-    emit_scattered_row, first_registers, scatter_registers,
+    GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds, emit_bank_group,
+    emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32, emit_scattered_row, first_registers,
+    scatter_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
 use crate::codegen::hooks::Coordinate;
@@ -455,6 +456,22 @@ fn emit_role_tile_enter(
 fn emit_role_tile_exit(body: &mut Vec<String>, role: &str, active_ctas: u32) {
     body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
     body.push(format!("bra L_{role}_PTILE;"));
+}
+
+/// Emits wrap-free ceiling tile counts `%r_tn = ceil(%r_ldo / out_tile_n)` and `%r_kt = ceil(%r_K / tile_k)`.
+pub(crate) fn emit_wo_tile_counts(body: &mut Vec<String>, out_tile_n: u32, tile_k: u32) {
+    emit_pos_ceil_div_u32(body, "%r_tn", "%r_ldo", out_tile_n);
+    emit_pos_ceil_div_u32(body, "%r_kt", "%r_K", tile_k);
+}
+
+/// Emits wrap-free full-tile `out_tile_n` bounds guard branching to `fallback_label` on partial tail tiles.
+pub(crate) fn emit_wo_v4_tile_in_bounds(
+    body: &mut Vec<String>,
+    out_tile_n: u32,
+    fallback_label: &str,
+) {
+    emit_aligned_vec_in_bounds(body, "%p_v", "%r_tmp", "%r_bcol", out_tile_n, "%r_ldo");
+    body.push(format!("@!%p_v bra {fallback_label};"));
 }
 
 /// Emits the Blackwell (`sm_100a`/`sm_103a`) `tcgen05` weight-only grouped GEMM kernel.

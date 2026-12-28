@@ -37,6 +37,6 @@ case "$1" in
     while read -r name; do packages+=(-p "$name"); done < "$RUNNER_TEMP/wheel-workspace"
     "${cargo[@]}" clean --manifest-path "$manifest" --release --target "$(uname -m)-unknown-linux-gnu" "${packages[@]}"
     tar --format=posix -I 'zstd -T0' -cf "$archive" -C "$HOME/.cache" \
-      dew/rust/target dew/rust/highs dew/rust/cargo/registry zig
+      dew/rust/target dew/rust/highs dew/rust/cargo/registry dew/rust/cargo/git zig
     ;;
 esac

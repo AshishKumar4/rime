@@ -44,7 +44,7 @@ Key classes and functions exposed by `_rime`:
 ```sh
 # Rust clippy and release test suite
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path rust/Cargo.toml --workspace --release
+cargo test --manifest-path rust/Cargo.toml --release
 
 # Lean 4 Charon/Aeneas extraction diff + proof build + Rime.Audit
 sh tools/aeneas_lean.sh
