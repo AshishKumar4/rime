@@ -1442,59 +1442,15 @@ pub fn price_fused_equations(
                 ));
             }
         }
-        let is_dot = eq.prim_name == "dot_general";
-        if is_dot {
-            let (Some(left), Some(right)) = (eq.in_shapes.first(), eq.in_shapes.get(1)) else {
-                return Err(format!(
-                    "dot_general equation {eq_idx} requires 2 input shapes"
-                ));
-            };
-            let Some(ref prod) = eq.product else {
-                return Err(format!(
-                    "dot_general equation {eq_idx} missing 'product' metadata"
-                ));
-            };
-            if eq.in_dtypes.len() != 2
-                || eq.in_dtypes[0] != prod.lhs_dtype
-                || eq.in_dtypes[1] != prod.rhs_dtype
-            {
-                return Err(format!(
-                    "dot_general equation {eq_idx} in_dtypes {:?} disagrees with product ({:?}, {:?})",
-                    eq.in_dtypes, prod.lhs_dtype, prod.rhs_dtype
-                ));
-            }
-            if eq.out_dtypes.len() != 1 || eq.out_dtypes[0] != prod.made_dtype {
-                return Err(format!(
-                    "dot_general equation {eq_idx} out_dtypes {:?} disagrees with product made_dtype {:?}",
-                    eq.out_dtypes, prod.made_dtype
-                ));
-            }
-            let Some(expected_out) = crate::validate::kernel::dot_shape(
-                left,
-                right,
-                &prod.lhs_batch,
-                &prod.rhs_batch,
-                &prod.lhs_contracted,
-                &prod.rhs_contracted,
-            ) else {
-                return Err(format!(
-                    "dot_general equation {eq_idx} has invalid batch/contracted axes for shapes {left:?} and {right:?}"
-                ));
-            };
-            if eq.out_shapes.as_slice() != [expected_out.as_slice()] {
-                return Err(format!(
-                    "dot_general equation {eq_idx} out_shapes {:?} disagrees with dot_shape {:?}",
-                    eq.out_shapes, expected_out
-                ));
-            }
-        }
         let is_shape = matches!(
             eq.prim_name.as_str(),
             "broadcast_in_dim" | "reshape" | "transpose" | "squeeze"
         );
 
         // Semantic CSE matching `terms.py` hash-consing: canonicalize operands and deduplicate
-        // identical language equations whose full semantic parameters are present.
+        // identical language equations whose full semantic parameters are present. Because
+        // `in_shapes`, `in_dtypes`, `out_shapes`, `out_dtypes`, and `product` are in the key,
+        // malformed duplicates never collide with a valid prior entry.
         let canon_in_ids: Vec<i64> = eq
             .in_ids
             .iter()
@@ -1551,12 +1507,46 @@ pub fn price_fused_equations(
             continue;
         }
 
-        if is_dot {
-            let prod = eq.product.as_ref().expect("validated above");
-            let (w, extra, _) =
-                price_dot_work(&eq.in_shapes[0], &eq.in_shapes[1], prod, forms_table, target.spec())
+        if eq.prim_name == "dot_general" {
+            let (Some(left), Some(right)) = (eq.in_shapes.first(), eq.in_shapes.get(1)) else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} requires 2 input shapes"
+                ));
+            };
+            let Some(ref prod) = eq.product else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} missing 'product' metadata"
+                ));
+            };
+            if eq.in_dtypes.len() != 2
+                || eq.in_dtypes[0] != prod.lhs_dtype
+                || eq.in_dtypes[1] != prod.rhs_dtype
+            {
+                return Err(format!(
+                    "dot_general equation {eq_idx} in_dtypes {:?} disagrees with product ({:?}, {:?})",
+                    eq.in_dtypes, prod.lhs_dtype, prod.rhs_dtype
+                ));
+            }
+            if eq.out_dtypes.len() != 1 || eq.out_dtypes[0] != prod.made_dtype {
+                return Err(format!(
+                    "dot_general equation {eq_idx} out_dtypes {:?} disagrees with product made_dtype {:?}",
+                    eq.out_dtypes, prod.made_dtype
+                ));
+            }
+            let Some((w, extra, expected_out)) =
+                price_dot_work(left, right, prod, forms_table, target.spec())
                     .map_err(|e| e.to_string())?
-                    .expect("dot_shape validated above");
+            else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} has invalid batch/contracted axes for shapes {left:?} and {right:?}"
+                ));
+            };
+            if eq.out_shapes.as_slice() != [expected_out.as_slice()] {
+                return Err(format!(
+                    "dot_general equation {eq_idx} out_shapes {:?} disagrees with dot_shape {:?}",
+                    eq.out_shapes, expected_out
+                ));
+            }
             acc.add(&w, extra).map_err(|e| e.to_string())?;
             continue;
         }
