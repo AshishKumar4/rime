@@ -801,7 +801,7 @@ impl Graph {
 
     /// Leases the graph's shared serial workspace for one execution (mapping pages at the
     /// fixed VMM base if trimmed while idle).
-    pub(crate) fn lease_workspace(&self) -> Result<Option<crate::workspace::Lease>, RuntimeError> {
+    fn lease_workspace(&self) -> Result<Option<crate::workspace::Lease>, RuntimeError> {
         self.shared_workspace.as_ref().map(|(ws, bytes)| ws.lease(*bytes)).transpose()
     }
 
@@ -813,13 +813,18 @@ impl Graph {
         fixed.chain(given).chain(pinned)
     }
 
-    /// Makes the graph one of the step on `arguments`, and returns it.
-    pub(crate) fn give(&mut self, arguments: &[&Tensor]) -> Result<Arc<Run>, RuntimeError> {
+    /// Makes the graph one of the step on `arguments`, leasing its shared workspace across
+    /// build/rebind and returning both the executable and the active lease.
+    pub(crate) fn give(
+        &mut self,
+        arguments: &[&Tensor],
+    ) -> Result<(Arc<Run>, Option<crate::workspace::Lease>), RuntimeError> {
         let (expected, got) = (self.arguments.len(), arguments.len());
         if expected != got {
             return Err(RuntimeError::Arguments { expected, got });
         }
         self.bindings.locate(&mut self.layout, &self.arguments, arguments, self.gpu.context())?;
+        let lease = self.lease_workspace()?;
         match &mut self.state {
             State::Unbuilt(prepared) => {
                 prepared.bind(&self.layout, true)?;
@@ -839,7 +844,7 @@ impl Graph {
             State::Lost => return Err(RuntimeError::Unbuilt),
         }
         match &self.state {
-            State::Built { executable, .. } => Ok(executable.clone()),
+            State::Built { executable, .. } => Ok((executable.clone(), lease)),
             _ => Err(RuntimeError::Unbuilt),
         }
     }

@@ -105,8 +105,7 @@ impl Stream {
         host: Option<&dyn Host>,
     ) -> Result<(), RuntimeError> {
         graph.check_communicators()?;
-        let ws_lease = graph.lease_workspace()?;
-        let executable = graph.give(arguments)?;
+        let (executable, ws_lease) = graph.give(arguments)?;
         let buffers = graph.buffers(arguments, &executable);
         let network = graph.network.as_ref();
         let turn = network
@@ -142,8 +141,7 @@ impl Stream {
         ranks: Option<(&Rendezvous, usize)>,
     ) -> Result<MutexGuard<'q, Self>, RuntimeError> {
         graph.check_communicators()?;
-        let ws_lease = graph.lease_workspace()?;
-        let executable = graph.give(arguments)?;
+        let (executable, ws_lease) = graph.give(arguments)?;
         let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
         let mut work = lock();
         let stream = work.raw.cu_stream();

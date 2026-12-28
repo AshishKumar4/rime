@@ -107,14 +107,7 @@ impl Gpu {
 
     /// Releases idle physical workspace pages not held by any in-flight execution back to the driver.
     pub fn trim_workspace(&self) -> Result<bool, RuntimeError> {
-        Ok(self.trim_workspace_driver()?)
-    }
-
-    pub(crate) fn trim_workspace_driver(&self) -> Result<bool, DriverError> {
-        match self.shared_workspace() {
-            Some(workspace) => workspace.trim(),
-            None => Ok(false),
-        }
+        Ok(self.shared_workspace().map_or(Ok(false), |workspace| workspace.trim())?)
     }
 
     pub fn context(&self) -> &Arc<Context> {
@@ -507,7 +500,7 @@ impl Gpu {
                 let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool.raw, stream) };
                 let reclaim = || -> Result<bool, DriverError> {
                     let pool = self.kept.free()?;
-                    let ws = self.trim_workspace_driver()?;
+                    let ws = self.shared_workspace().map_or(Ok(false), |workspace| workspace.trim())?;
                     Ok(pool || ws)
                 };
                 match asked() {
