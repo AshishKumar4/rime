@@ -41,6 +41,7 @@ import Rime.Ptx.Attention
 import Rime.Ptx.Recurrence
 import Rime.Ptx.Tma
 import Rime.Ptx.Semantics
+import Rime.Ptx.Floats
 import Rime.Schedule.Pipeline
 import Rime.Schedule.Plan
 import Rime.Schedule.Protocol
@@ -779,6 +780,10 @@ def guarantees : List Guarantee := [
     trusts := [`core.num.I128.rem_euclid] },
   { entry := `rime_ptx.codegen.semantics.mul_lo, proof := `Rime.Ptx.Semantics.mul_lo_refines
     domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.mul .lo" },
+  { entry := `rime_ptx.codegen.semantics.mul_hi, proof := `Rime.Ptx.Semantics.mul_hi_refines
+    domain := "every unsigned integer type of 8, 16, 32 or 64 bits and pair of words: NV.PTX.Sem.Int.mul .hi" },
+  { entry := `rime_ptx.codegen.semantics.mul_wide, proof := `Rime.Ptx.Semantics.mul_wide_refines
+    domain := "every pair of 32-bit unsigned words: NV.PTX.Sem.Int.mul .wide" },
   { entry := `rime_ptx.codegen.semantics.mad_lo, proof := `Rime.Ptx.Semantics.mad_lo_refines
     domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and three words: NV.PTX.Sem.Int.mad .lo unsaturated"
     trusts := [`core.num.I128.rem_euclid] },
@@ -815,8 +820,64 @@ def guarantees : List Guarantee := [
     domain := "every pair of 32-bit words and 32-bit amount: NV.PTX.Sem.Int.shf .r .clamp" },
   { entry := `rime_ptx.codegen.semantics.popc, proof := `Rime.Ptx.Semantics.popc_refines
     domain := "every integer width of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.Int.popc of the width's bits" },
+  { entry := `rime_ptx.codegen.semantics.clz, proof := `Rime.Ptx.Semantics.clz_refines
+    domain := "every integer width of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.Int.clz of the width's bits" },
   { entry := `rime_ptx.codegen.semantics.low, proof := `Rime.Ptx.Semantics.low_refines
     domain := "every width up to 64 and word: NV.PTX.Sem.mask" },
+  { entry := `rime_ptx.codegen.semantics.accumulator_place, proof := `Rime.Ptx.Semantics.accumulator_place_refines
+    domain := "every warpgroup warp < 4, lane < 32 and accumulator slot < 128: NV.Async.Wgmma.accPos" },
+  { entry := `rime_ptx.codegen.semantics.fragment_place, proof := `Rime.Ptx.Semantics.fragment_place_refines
+    domain := "every warpgroup warp < 4, lane < 32 and 32-bit word < 4: NV.Async.Wgmma.aPos .tf32" },
+  { entry := `rime_ptx.codegen.semantics.product_lane, proof := `Rime.Ptx.Semantics.product_lane_refines
+    domain := "every tcgen05 product of 64 or 128 rows: NV.Async.Tcgen05.rowLane" },
+  { entry := `rime_ptx.codegen.semantics.tmem_lane, proof := `Rime.Ptx.Semantics.tmem_lane_refines
+    domain := "every 32-bit TMEM address: NV.Async.Tcgen05.laneOf" },
+  { entry := `rime_ptx.codegen.semantics.tmem_column, proof := `Rime.Ptx.Semantics.tmem_column_refines
+    domain := "every 32-bit TMEM address: NV.Async.Tcgen05.colOf" },
+  { entry := `rime_ptx.codegen.semantics.row_scale, proof := `Rime.Ptx.Semantics.row_scale_refines
+    domain := "every TMEM scale base and row < 128: NV.Async.Tcgen05.sfaByte" },
+  { entry := `rime_ptx.codegen.semantics.column_scale, proof := `Rime.Ptx.Semantics.column_scale_refines
+    domain := "every TMEM scale base, row < 128 and column < 512: NV.Async.Tcgen05.sfbByte" },
+  { entry := `rime_ptx.codegen.semantics.operand_address, proof := `Rime.Ptx.Semantics.operand_address_refines
+    domain := "every standard descriptor (abs_lbo=false), 1/2/4-byte InType, swizzle and orientation: NV.Async.Wgmma.Desc.addrOf" },
+  { entry := `rime_ptx.codegen.semantics.has_ended, proof := `Rime.Ptx.Semantics.has_ended_refines
+    domain := "every phase count and 1-bit parity: NV.PTX.MBarrier.parityDone" },
+  { entry := `rime_ptx.codegen.semantics.arrive, proof := `Rime.Ptx.Semantics.arrive_refines
+    domain := "every mbarrier arrival, expect-tx and complete-tx: NV.PTX.MBarrier" },
+  { entry := `rime_ptx.codegen.semantics.shuffle_source, proof := `Rime.Ptx.Semantics.shuffle_source_refines
+    domain := "every shuffle mode, lane < 32 and 32-bit offset/limit: NV.Collective.shflSource" },
+  { entry := `rime_ptx.codegen.semantics.flushed, proof := `Rime.Ptx.Floats.flushed_refines
+    domain := "every valid float format and in-width encoding: NV.Num.Format.flush" },
+  { entry := `rime_ptx.codegen.semantics.abs, proof := `Rime.Ptx.Floats.abs_refines
+    domain := "every valid float format and 64-bit word: NV.Num.abs (ftz=false)" },
+  { entry := `rime_ptx.codegen.semantics.neg, proof := `Rime.Ptx.Floats.neg_refines
+    domain := "every valid float format and 64-bit word: NV.Num.neg (ftz=false)" },
+  { entry := `rime_ptx.codegen.semantics.min_max, proof := `Rime.Ptx.Floats.min_max_refines
+    domain := "every valid float format, direction, NaN-propagation flag and operands: NV.Num.minMax" },
+  { entry := `rime_ptx.codegen.semantics.compare, proof := `Rime.Ptx.Floats.compare_refines
+    domain := "every valid float format, ordered/unordered comparison and operands: NV.Num.cmp" },
+  { entry := `rime_ptx.codegen.semantics.convert, proof := `Rime.Ptx.Floats.convert_refines
+    domain := "every pair of valid float formats, rounding, saturation and operand: NV.Num.cvt" },
+  { entry := `rime_ptx.codegen.semantics.whole, proof := `Rime.Ptx.Floats.whole_refines
+    domain := "every valid float format, rounding and in-width encoding: NV.Num.roundInt" },
+  { entry := `rime_ptx.codegen.semantics.float_to_int, proof := `Rime.Ptx.Floats.float_to_int_refines
+    domain := "every valid float format, rounding, signedness and 8/16/32/64-bit integer width: NV.Num.toInt" },
+  { entry := `rime_ptx.codegen.semantics.int_to_float, proof := `Rime.Ptx.Floats.int_to_float_refines
+    domain := "every valid float format, rounding, signedness and 8/16/32/64-bit integer width: NV.Num.ofInt"
+    trusts := [`core.num.I128.unsigned_abs] },
+  { entry := `rime_ptx.codegen.semantics.mul, proof := `Rime.Ptx.Floats.mul_refines
+    domain := "every valid float format, rounding and operands: NV.Num.mul" },
+  { entry := `rime_ptx.codegen.semantics.div, proof := `Rime.Ptx.Floats.div_refines
+    domain := "every valid float format, rounding and operands: NV.Num.div" },
+  { entry := `rime_ptx.codegen.semantics.sqrt, proof := `Rime.Ptx.Floats.sqrt_refines
+    domain := "every valid float format, rounding and operand: NV.Num.sqrt"
+    trusts := [`core.num.I32.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.add, proof := `Rime.Ptx.Floats.add_refines
+    domain := "every valid float format, rounding and operands: NV.Num.add" },
+  { entry := `rime_ptx.codegen.semantics.sub, proof := `Rime.Ptx.Floats.sub_refines
+    domain := "every valid float format, rounding and operands: NV.Num.sub" },
+  { entry := `rime_ptx.codegen.semantics.fma, proof := `Rime.Ptx.Floats.fma_refines
+    domain := "every valid float format, rounding and operands: NV.Num.fma" },
   { entry := `rime_cute.swizzle.swizzle_lbo_sbo,
     proof := `Rime.Ptx.k_major_swizzled_descriptor_reads_tma_rows
     domain := "every swizzle and 16-byte start below 256 KiB: a K-major tcgen05 descriptor reads each element where a TMA copy of rows one span wide stored it"

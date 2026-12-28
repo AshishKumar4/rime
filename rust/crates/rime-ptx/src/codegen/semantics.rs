@@ -789,14 +789,13 @@ pub const fn shuffle_source(shuffle: Shuffle, lane: u32, by: u32, limit: u32) ->
     let (by, end, segment) = (by % 32, limit % 32, limit / 256 % 32);
     let least = lane & segment;
     let most = least | end & (31 - segment);
-    let (from, is_inside) = match shuffle {
-        Shuffle::Up if lane < by => (0, false),
-        Shuffle::Up => (lane - by, lane - by >= most),
-        Shuffle::Down => (lane + by, lane + by <= most),
-        Shuffle::Butterfly => (lane ^ by, lane ^ by <= most),
-        Shuffle::Index => (least | by & (31 - segment), least | by & (31 - segment) <= most),
-    };
-    if is_inside { (from, true) } else { (lane, false) }
+    match shuffle {
+        Shuffle::Up if lane >= by && lane - by >= most => (lane - by, true),
+        Shuffle::Down if lane + by <= most => (lane + by, true),
+        Shuffle::Butterfly if (lane ^ by) <= most => (lane ^ by, true),
+        Shuffle::Index if (least | by & (31 - segment)) <= most => (least | by & (31 - segment), true),
+        _ => (lane, false),
+    }
 }
 
 #[cfg(test)]

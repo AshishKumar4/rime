@@ -1,5 +1,9 @@
 import RimePtx.Funs
+import Rime.Ptx.Descriptors
 import NV.PTX.Sem.Int
+import NV.PTX.Async.MBarrier
+import NV.Machine.Collective
+import NV.Async.Tcgen05
 
 /-!
 # Rime's instruction semantics are nvgpu-lean's
@@ -1363,5 +1367,1009 @@ theorem popc_refines (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
       hti, Nat.mod_eq_of_lt hi64, hm, Nat.shiftRight_eq_div_pow, UInt64.toNat_one, Nat.and_one_is_mod]
   rw [List.filter_congr hbit, ← setBits_eq_filter width.val _ (Nat.mod_lt _ (by positivity)), ← hr,
     Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by scalar_tac)]
+
+/-- `mul_hi(width, a, b)`: the upper `width` bits of the unsigned product of the last `width` bits of `a` and `b`. -/
+theorem mul_hi_spec (width : Std.U32) (a b : Std.U64) (hw : width.val ≤ 64) :
+    codegen.semantics.mul_hi width a b ⦃ r =>
+      r.val = a.val % 2 ^ width.val * (b.val % 2 ^ width.val) / 2 ^ width.val ⦄ := by
+  unfold codegen.semantics.mul_hi
+  simp only [lift, bind_ok]
+  apply WP.spec_bind (shl_one_u128_spec width hw)
+  intro i1 hi1
+  have hnz : i1.val ≠ 0 := by rw [hi1]; positivity
+  apply WP.spec_bind (U128.rem_spec (UScalar.cast .U128 a) hnz)
+  intro i2 hi2
+  apply WP.spec_bind (U128.rem_spec (UScalar.cast .U128 b) hnz)
+  intro i4 hi4
+  have hpw : (2 : Nat) ^ width.val ≤ 2 ^ 64 := Nat.pow_le_pow_right (by norm_num) hw
+  have ha : a.val % 2 ^ width.val < 2 ^ width.val := Nat.mod_lt _ (by positivity)
+  have hb : b.val % 2 ^ width.val < 2 ^ width.val := Nat.mod_lt _ (by positivity)
+  rw [u64_cast_u128, hi1] at hi2
+  rw [u64_cast_u128, hi1] at hi4
+  have hprod : i2.val * i4.val ≤ UScalar.max .U128 := by
+    rw [hi2, hi4]
+    have : a.val % 2 ^ width.val * (b.val % 2 ^ width.val) ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) :=
+      Nat.mul_le_mul (by omega) (by omega)
+    simp only [UScalar.max, UScalarTy.numBits]; omega
+  apply WP.spec_bind (UScalar.mul_spec (x := i2) (y := i4) hprod)
+  intro all hall
+  obtain ⟨i5, hd, hi5⟩ := UScalar.div_spec all hnz
+  rw [hd]
+  simp only [bind_ok, WP.spec_ok]
+  rw [UScalar.cast_val_eq, hi5, hall, hi2, hi4, hi1]
+  apply Nat.mod_eq_of_lt
+  have hlt : a.val % 2 ^ width.val * (b.val % 2 ^ width.val) < 2 ^ width.val * 2 ^ width.val :=
+    Nat.mul_lt_mul_of_lt_of_lt ha hb
+  have hdiv : a.val % 2 ^ width.val * (b.val % 2 ^ width.val) / 2 ^ width.val < 2 ^ width.val :=
+    Nat.div_lt_of_lt_mul hlt
+  simp only [UScalarTy.numBits]; omega
+
+open NV.PTX.Sem NV.PTX.Sem.Int in
+/-- `mul_hi` is nvgpu-lean's unsigned `mul.hi` on every unsigned integer type of 8, 16, 32 or 64 bits. -/
+theorem mul_hi_refines (t : NV.PTX.Ty) (width : Std.U32) (a b : Std.U64) (hw : IntWidth width.val)
+    (hs : t.isSigned = false) (hb : t.bits = width.val) :
+    codegen.semantics.mul_hi width a b ⦃ r =>
+      UInt64.ofNat r.val = NV.PTX.Sem.Int.mul t .hi (UInt64.ofNat a.val) (UInt64.ofNat b.val) ⦄ := by
+  apply WP.spec_mono (mul_hi_spec width a b hw.le_64)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val]
+  unfold NV.PTX.Sem.Int.mul NV.PTX.Sem.Int.prod
+  dsimp only
+  rw [hs, hb, toInt_unsigned _ _ hw.le_64, toInt_unsigned _ _ hw.le_64, toNat_ofNat_val, toNat_ofNat_val]
+  have hsh : (((a.val % 2 ^ width.val : Nat) : Int) * (b.val % 2 ^ width.val : Nat)) >>> width.val =
+      ((a.val % 2 ^ width.val * (b.val % 2 ^ width.val) / 2 ^ width.val : Nat) : Int) := by
+    rw [Int.shiftRight_eq_div_pow]
+    norm_cast
+  rw [hsh]
+  have h := ofInt_toNat width.val ((a.val % 2 ^ width.val * (b.val % 2 ^ width.val) / 2 ^ width.val : Nat) : Int) hw.le_64
+  have hlt : a.val % 2 ^ width.val * (b.val % 2 ^ width.val) / 2 ^ width.val < 2 ^ width.val :=
+    Nat.div_lt_of_lt_mul (Nat.mul_lt_mul_of_lt_of_lt (Nat.mod_lt _ (by positivity)) (Nat.mod_lt _ (by positivity)))
+  have hmod : (((a.val % 2 ^ width.val * (b.val % 2 ^ width.val) / 2 ^ width.val : Nat) : Int)) % 2 ^ width.val =
+      ((a.val % 2 ^ width.val * (b.val % 2 ^ width.val) / 2 ^ width.val : Nat) : Int) :=
+    Int.emod_eq_of_lt (by positivity) (by exact_mod_cast hlt)
+  rw [hmod] at h
+  exact_mod_cast (show (r.val : Int) = _ by exact_mod_cast hr).trans h.symm
+
+/-- `mul_wide(a, b)`: all 64 bits of the unsigned product of the low 32 bits of `a` and `b`. -/
+theorem mul_wide_spec (a b : Std.U64) :
+    codegen.semantics.mul_wide a b ⦃ r => r.val = a.val % 2 ^ 32 * (b.val % 2 ^ 32) ⦄ := by
+  unfold codegen.semantics.mul_wide
+  apply WP.spec_bind two32_spec
+  intro i hi
+  have hnz : i.val ≠ 0 := by rw [hi]; positivity
+  apply WP.spec_bind (U64.rem_spec a hnz)
+  intro i1 hi1
+  apply WP.spec_bind (U64.rem_spec b hnz)
+  intro i2 hi2
+  have ha : i1.val < 2 ^ 32 := by rw [hi1, hi]; exact Nat.mod_lt _ (by positivity)
+  have hb : i2.val < 2 ^ 32 := by rw [hi2, hi]; exact Nat.mod_lt _ (by positivity)
+  have hprod : i1.val * i2.val ≤ UScalar.max .U64 := by
+    have : i1.val * i2.val ≤ (2 ^ 32 - 1) * (2 ^ 32 - 1) := Nat.mul_le_mul (by omega) (by omega)
+    simp only [UScalar.max, UScalarTy.numBits]; omega
+  apply WP.spec_mono (UScalar.mul_spec (x := i1) (y := i2) hprod)
+  intro r hr
+  rw [hr, hi1, hi2, hi]
+
+open NV.PTX.Sem NV.PTX.Sem.Int in
+/-- `mul_wide` is nvgpu-lean's unsigned 32-bit `mul.wide`. -/
+theorem mul_wide_refines (a b : Std.U64) :
+    codegen.semantics.mul_wide a b ⦃ r =>
+      UInt64.ofNat r.val = NV.PTX.Sem.Int.mul .u32 .wide (UInt64.ofNat a.val) (UInt64.ofNat b.val) ⦄ := by
+  apply WP.spec_mono (mul_wide_spec a b)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val]
+  unfold NV.PTX.Sem.Int.mul NV.PTX.Sem.Int.prod
+  dsimp only
+  have hs : (NV.PTX.Ty.u32).isSigned = false := rfl
+  have hb : (NV.PTX.Ty.u32).bits = 32 := rfl
+  rw [hs, hb, toInt_unsigned _ _ (by norm_num), toInt_unsigned _ _ (by norm_num), toNat_ofNat_val, toNat_ofNat_val]
+  have h := ofInt_toNat 64 (((a.val % 2 ^ 32 * (b.val % 2 ^ 32) : Nat) : Int)) (by norm_num)
+  have hlt : a.val % 2 ^ 32 * (b.val % 2 ^ 32) < 2 ^ 64 := by
+    have ha : a.val % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by positivity)
+    have hb : b.val % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by positivity)
+    have : a.val % 2 ^ 32 * (b.val % 2 ^ 32) < 2 ^ 32 * 2 ^ 32 := Nat.mul_lt_mul_of_lt_of_lt ha hb
+    omega
+  have hmod : (((a.val % 2 ^ 32 * (b.val % 2 ^ 32) : Nat) : Int)) % 2 ^ 64 =
+      ((a.val % 2 ^ 32 * (b.val % 2 ^ 32) : Nat) : Int) :=
+    Int.emod_eq_of_lt (by positivity) (by exact_mod_cast hlt)
+  rw [hmod] at h
+  have hcast : ((a.val % 2 ^ 32 : Nat) : Int) * (b.val % 2 ^ 32 : Nat) =
+      ((a.val % 2 ^ 32 * (b.val % 2 ^ 32) : Nat) : Int) := by norm_cast
+  rw [show 2 * 32 = 64 from rfl, hcast]
+  exact_mod_cast (show (r.val : Int) = _ by exact_mod_cast hr).trans h.symm
+
+/-- Binary digit length of a natural number: 0 for 0, `log2 n + 1` for `n > 0`. -/
+def bitLen (n : ℕ) : ℕ := if n = 0 then 0 else Nat.log2 n + 1
+
+private theorem bitLen_zero : bitLen 0 = 0 := rfl
+private theorem bitLen_one : bitLen 1 = 1 := by decide
+
+private theorem bitLen_le_of_lt {n w : ℕ} (h : n < 2 ^ w) : bitLen n ≤ w := by
+  unfold bitLen
+  split_ifs with hz
+  · exact Nat.zero_le _
+  · have hlog : Nat.log2 n < w := Nat.log2_lt hz |>.mpr h
+    omega
+
+private theorem bitLen_div_pow2 {n k : ℕ} (hge : 2 ^ k ≤ n) : bitLen n = bitLen (n / 2 ^ k) + k := by
+  have hn : n ≠ 0 := by have : 0 < 2 ^ k := Nat.two_pow_pos k; omega
+  have hq : n / 2 ^ k ≠ 0 := (Nat.div_pos hge (Nat.two_pow_pos k)).ne'
+  unfold bitLen
+  rw [ite_not hn, ite_not hq]
+  have h1 : 2 ^ (Nat.log2 (n / 2 ^ k) + k) ≤ n := by
+    have := Nat.log2_self_le hq
+    rw [pow_add]
+    exact le_trans (Nat.mul_le_mul_right _ this) (Nat.div_mul_le_self n (2 ^ k))
+  have h2 : n < 2 ^ (Nat.log2 (n / 2 ^ k) + 1 + k) := by
+    have := (Nat.log2_lt hq).mp (Nat.lt_succ_self _)
+    rw [pow_add]
+    have hmul : (n / 2 ^ k + 1) * 2 ^ k ≤ 2 ^ (Nat.log2 (n / 2 ^ k) + 1) * 2 ^ k :=
+      Nat.mul_le_mul_right _ this
+    have hrem : n < (n / 2 ^ k + 1) * 2 ^ k := by
+      rw [Nat.add_mul, Nat.one_mul]
+      have hdm := Nat.div_add_mod n (2 ^ k)
+      rw [Nat.mul_comm (2 ^ k)] at hdm
+      have := Nat.mod_lt n (Nat.two_pow_pos k)
+      omega
+    omega
+  have hlo : Nat.log2 (n / 2 ^ k) + k ≤ Nat.log2 n := Nat.le_log2 hn |>.mpr h1
+  have hhi : Nat.log2 n < Nat.log2 (n / 2 ^ k) + 1 + k := (Nat.log2_lt hn).mpr h2
+  omega
+
+/-- `length(val)`: binary digit length of `val` (`0` for `0`, `log2 val + 1` for `val > 0`). -/
+theorem length_spec (val : Std.U128) :
+    codegen.semantics.length val ⦃ r => r.val = bitLen val.val ⦄ := by
+  unfold codegen.semantics.length codegen.semantics.length_loop
+  have hbl_val : bitLen val.val ≤ 128 := bitLen_le_of_lt (by scalar_tac : val.val < 2 ^ 128)
+  have hloop : loop (fun (left1, found1, by1) => codegen.semantics.length_loop.body left1 found1 by1)
+      (val, 0#u32, 64#u32)
+      ⦃ p => p.1.val ≤ 1 ∧ p.2.val + p.1.val = bitLen val.val ⦄ := by
+    apply loop.spec_decr_nat (fun s : Std.U128 × Std.U32 × Std.U32 => s.2.2.val)
+      (fun s => (s.2.2.val = 0 ∨ ∃ k ≤ 6, s.2.2.val = 2 ^ k) ∧
+        (s.2.2.val = 0 → s.1.val ≤ 1) ∧
+        (s.2.2.val > 0 → s.1.val < 2 ^ (2 * s.2.2.val)) ∧
+        s.2.1.val + bitLen s.1.val = bitLen val.val)
+    · rintro ⟨left, found, by_⟩ ⟨hpow, hz, hlt, hinv⟩
+      dsimp only at hpow hz hlt hinv ⊢
+      unfold codegen.semantics.length_loop.body
+      by_cases hby : 0 < by_.val
+      · rw [ite_is (show by_ > 0#u32 from (UScalar.lt_equiv _ _).mpr (by simpa using hby))]
+        rcases hpow with h0 | ⟨k, hk, hbk⟩
+        · omega
+        have hby_le : by_.val ≤ 64 := by rw [hbk]; exact Nat.pow_le_pow_right (by decide) hk
+        apply WP.spec_bind (U128.ShiftLeft_spec 1#u128 by_ (by omega))
+        intro i ⟨hi, _⟩
+        have hi_eq : i.val = 2 ^ by_.val := by
+          rw [hi, show (1#u128 : Std.U128).val = 1 from rfl, Nat.one_shiftLeft]
+          apply Nat.mod_eq_of_lt
+          have : (2 : Nat) ^ by_.val ≤ 2 ^ 64 := Nat.pow_le_pow_right (by decide) hby_le
+          simp only [U128.size, U128.numBits, UScalarTy.numBits]; omega
+        have hstep : (if left >= i then do let l2 ← left / i; let f2 ← found + by_; ok (l2, f2) else ok (left, found))
+            ⦃ p => p.1.val < 2 ^ by_.val ∧ p.2.val + bitLen p.1.val = bitLen val.val ⦄ := by
+          by_cases hge : 2 ^ by_.val ≤ left.val
+          · rw [ite_is (show left >= i from (UScalar.le_equiv _ _).mpr (by rwa [hi_eq]))]
+            apply WP.spec_bind (U128.div_spec left (by rw [hi_eq]; positivity))
+            intro l2 hl2
+            have hbl_div := bitLen_div_pow2 (n := left.val) (k := by_.val) hge
+            apply WP.spec_bind (UScalar.add_spec (x := found) (y := by_) (by
+              simp only [UScalar.max, UScalarTy.numBits]; omega))
+            intro f2 hf2
+            rw [WP.spec_ok]; dsimp only
+            refine ⟨?_, ?_⟩
+            · rw [hl2, hi_eq]; apply Nat.div_lt_of_lt_mul
+              rw [← pow_add, show by_.val + by_.val = 2 * by_.val by omega]; exact hlt hby
+            · rw [hf2, hl2, hi_eq]; omega
+          · rw [ite_not (show ¬ left >= i from fun h => hge (by have := (UScalar.le_equiv _ _).mp h; rwa [hi_eq] at this)), WP.spec_ok]
+            dsimp only
+            exact ⟨by omega, hinv⟩
+        apply WP.spec_bind hstep
+        rintro ⟨l1, f1⟩ ⟨hl1, hf1⟩
+        dsimp only at hl1 hf1 ⊢
+        apply WP.spec_bind (U32.div_spec by_ (by decide : (2#u32 : Std.U32).val ≠ 0))
+        intro by1 hby1
+        rw [WP.spec_ok]
+        dsimp only
+        have h2 : (2#u32 : Std.U32).val = 2 := rfl
+        rw [h2] at hby1
+        refine ⟨⟨?_, ?_, ?_, hf1⟩, ?_⟩
+        · rcases k with _ | k'
+          · left; rw [hby1, hbk]; rfl
+          · right; refine ⟨k', by omega, ?_⟩; rw [hby1, hbk, pow_succ]; omega
+        · intro hb10
+          rcases k with _ | k'
+          · rw [hbk] at hl1; omega
+          · rw [hby1, hbk, pow_succ] at hb10; have := Nat.two_pow_pos k'; omega
+        · intro hb1p
+          rcases k with _ | k'
+          · rw [hby1, hbk] at hb1p; omega
+          · have : 2 * by1.val = by_.val := by rw [hby1, hbk, pow_succ]; omega
+            rwa [this]
+        · rw [hby1]; omega
+      · have h0 : by_.val = 0 := by omega
+        rw [ite_not (show ¬ by_ > 0#u32 from fun h => hby (by simpa using (UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
+        dsimp only
+        have hl1 := hz h0
+        refine ⟨hl1, ?_⟩
+        rcases Nat.le_one_iff_eq_zero_or_eq_one.mp hl1 with h | h
+        · rw [h, bitLen_zero] at hinv; omega
+        · rw [h, bitLen_one] at hinv; omega
+    · dsimp only
+      refine ⟨Or.inr ⟨6, le_rfl, rfl⟩, ?_, ?_, ?_⟩
+      · intro h; change 64 = 0 at h; omega
+      · intro _; change val.val < 2 ^ (2 * 64); exact show val.val < 2 ^ 128 by scalar_tac
+      · change 0 + bitLen val.val = bitLen val.val; omega
+  apply WP.spec_bind hloop
+  rintro ⟨left, found⟩ ⟨hl1, hsum⟩
+  dsimp only at hl1 hsum
+  simp only [lift, bind_ok]
+  have hc : (UScalar.cast .U32 left).val = left.val := by
+    rw [UScalar.cast_val_eq]; apply Nat.mod_eq_of_lt; simp only [UScalarTy.numBits]; omega
+  apply WP.spec_mono (UScalar.add_spec (x := found) (y := UScalar.cast .U32 left)
+    (by rw [hc]; simp only [UScalar.max, UScalarTy.numBits]; omega))
+  intro r hr
+  rw [hr, hc, hsum]
+
+/-- `clz(width, a)`: leading zeros in the low `width` bits of `a`. -/
+theorem clz_spec (width : Std.U32) (a : Std.U64) (hw : width.val ≤ 64) :
+    codegen.semantics.clz width a ⦃ r => r.val = width.val - bitLen (a.val % 2 ^ width.val) ⦄ := by
+  unfold codegen.semantics.clz
+  apply WP.spec_bind (low_spec width a hw)
+  intro i hi
+  simp only [lift, bind_ok]
+  apply WP.spec_bind (length_spec (UScalar.cast .U128 i))
+  intro i2 hi2
+  rw [u64_cast_u128, hi] at hi2
+  have hle : i2.val ≤ width.val := by rw [hi2]; exact bitLen_le_of_lt (Nat.mod_lt _ (by positivity))
+  apply WP.spec_bind (UScalar.sub_spec (x := width) (y := i2) hle)
+  intro i3 hi3
+  rw [WP.spec_ok, UScalar.cast_val_eq, hi3.1, hi2]
+  apply Nat.mod_eq_of_lt
+  simp only [UScalarTy.numBits]; omega
+
+private theorem takeWhile_leading_zeros (w x : ℕ) :
+    ((List.range w).reverse.takeWhile (fun i => decide (x / 2 ^ i % 2 = 0))).length =
+      w - bitLen (x % 2 ^ w) := by
+  induction w with
+  | zero => simp
+  | succ w ih =>
+    rw [List.range_succ, List.reverse_append, List.reverse_cons, List.reverse_nil, List.nil_append,
+      List.singleton_append, List.takeWhile_cons]
+    have hsplit : x % 2 ^ (w + 1) = (x / 2 ^ w % 2) * 2 ^ w + x % 2 ^ w := by
+      have h1 : x % (2 ^ w * 2) = x % 2 ^ w + 2 ^ w * (x / 2 ^ w % 2) := Nat.mod_mul
+      rw [pow_succ, h1]; ring
+    have hrem : x % 2 ^ w < 2 ^ w := Nat.mod_lt _ (by positivity)
+    have hbit : x / 2 ^ w % 2 = 0 ∨ x / 2 ^ w % 2 = 1 := by omega
+    rcases hbit with h0 | h1
+    · simp only [h0, decide_true, ↓reduceIte, List.length_cons, ih]
+      rw [hsplit, h0, Nat.zero_mul, Nat.zero_add]
+      have hle : bitLen (x % 2 ^ w) ≤ w := bitLen_le_of_lt hrem
+      omega
+    · simp only [h1, show decide (1 = 0) = false from rfl, Bool.false_eq_true, ↓reduceIte, List.length_nil]
+      have hge : 2 ^ w ≤ x % 2 ^ (w + 1) := by rw [hsplit, h1, Nat.one_mul]; omega
+      have hlt : x % 2 ^ (w + 1) < 2 ^ (w + 1) := Nat.mod_lt _ (by positivity)
+      have hbl : bitLen (x % 2 ^ (w + 1)) = w + 1 := by
+        have hnz : x % 2 ^ (w + 1) ≠ 0 := by have : 0 < 2 ^ w := Nat.two_pow_pos w; omega
+        unfold bitLen
+        rw [ite_not hnz]
+        have hlo : w ≤ Nat.log2 (x % 2 ^ (w + 1)) := (Nat.le_log2 hnz).mpr hge
+        have hhi : Nat.log2 (x % 2 ^ (w + 1)) < w + 1 := (Nat.log2_lt hnz).mpr hlt
+        omega
+      rw [hbl]; omega
+
+open NV.PTX.Sem in
+/-- `clz` is nvgpu-lean's `clz` of every integer width of PTX, of the register's bits of that width. -/
+theorem clz_refines (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
+    codegen.semantics.clz width a ⦃ r =>
+      UInt64.ofNat r.val = Int.clz width.val (mask width.val (UInt64.ofNat a.val)) ⦄ := by
+  apply WP.spec_mono (clz_spec width a hw.le_64)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val]
+  unfold Int.clz
+  have hm : (mask width.val (UInt64.ofNat a.val)).toNat = a.val % 2 ^ width.val := by
+    rw [mask_toNat _ _ hw.le_64, toNat_ofNat_val]
+  have hbit : ∀ i ∈ (List.range width.val).reverse,
+      ((mask width.val (UInt64.ofNat a.val) >>> i.toUInt64) &&& 1 == 0) =
+        decide (a.val % 2 ^ width.val / 2 ^ i % 2 = 0) := by
+    intro i hi
+    have hi64 : i < 64 := by have := List.mem_range.mp (List.mem_reverse.mp hi); have := hw.le_64; omega
+    have hti : i.toUInt64.toNat = i := by rw [Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+    rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_iff, ← UInt64.toNat_inj, UInt64.toNat_and, UInt64.toNat_shiftRight,
+      hti, Nat.mod_eq_of_lt hi64, hm, Nat.shiftRight_eq_div_pow, UInt64.toNat_one, UInt64.toNat_zero, Nat.and_one_is_mod]
+  have htw : (List.range width.val).reverse.takeWhile
+      (fun i => (mask width.val (UInt64.ofNat a.val) >>> i.toUInt64) &&& 1 == 0) =
+      (List.range width.val).reverse.takeWhile (fun i => decide (a.val % 2 ^ width.val / 2 ^ i % 2 = 0)) := by
+    generalize (List.range width.val).reverse = l at hbit ⊢
+    induction l with
+    | nil => rfl
+    | cons x xs ih =>
+      simp only [List.takeWhile_cons]
+      have hx := hbit x (List.mem_cons_self ..)
+      rw [hx]
+      split_ifs with h
+      · congr 1
+        exact ih (fun i hi => hbit i (List.mem_cons_of_mem _ hi))
+      · rfl
+  rw [htw, takeWhile_leading_zeros, Nat.mod_mod, ← hr, Nat.toUInt64_eq, UInt64.toNat_ofNat',
+    Nat.mod_eq_of_lt (by scalar_tac)]
+
+/-! ## Tensor-core layouts, barriers and warp shuffles against `NV` -/
+
+/-- `accumulator_place` is nvgpu-lean's `NV.Async.Wgmma.accPos` for every warpgroup warp, lane and accumulator slot. -/
+theorem accumulator_place_refines (warp lane nth : Std.U32)
+    (hw : warp.val < 4) (hl : lane.val < 32) (hn : nth.val < 128) :
+    codegen.semantics.accumulator_place warp lane nth ⦃ p =>
+      (p.1.val, p.2.val) = NV.Async.Wgmma.accPos warp.val lane.val nth.val ⦄ := by
+  unfold codegen.semantics.accumulator_place NV.Async.Wgmma.accPos
+  step*
+
+/-- `fragment_place` is nvgpu-lean's 32-bit word layout `NV.Async.Wgmma.aPos .tf32` for every warp, lane and word. -/
+theorem fragment_place_refines (warp lane nth : Std.U32)
+    (hw : warp.val < 4) (hl : lane.val < 32) (hn : nth.val < 4) :
+    codegen.semantics.fragment_place warp lane nth ⦃ p =>
+      (p.1.val, p.2.val) = NV.Async.Wgmma.aPos .tf32 warp.val lane.val nth.val ⦄ := by
+  unfold codegen.semantics.fragment_place NV.Async.Wgmma.aPos
+  have hbits : NV.Async.Wgmma.InType.bits .tf32 = 32 := rfl
+  rw [hbits]
+  step*
+
+/-- `product_lane` is nvgpu-lean's `NV.Async.Tcgen05.rowLane` for every `tcgen05` product of 64 or 128 rows. -/
+theorem product_lane_refines (rows first row : Std.U32)
+    (hrows : rows.val = 64 ∨ rows.val = 128) (hfirst : first.val < 128) (hrow : row.val < rows.val) :
+    codegen.semantics.product_lane rows first row ⦃ r =>
+      r.val = NV.Async.Tcgen05.rowLane rows.val first.val row.val ⦄ := by
+  unfold codegen.semantics.product_lane NV.Async.Tcgen05.rowLane
+  rcases hrows with h64 | h128
+  · rw [ite_is (show rows = 64#u32 by scalar_tac), h64]
+    simp only [show (64 == 128) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+    step*
+  · rw [ite_not (show ¬ rows = 64#u32 by scalar_tac), h128]
+    simp only [beq_self_eq_true, ↓reduceIte]
+    step*
+
+private theorem u32_shl16_spec : (1#u32 <<< 16#i32) ⦃ i => i.val = 2 ^ 16 ⦄ := by
+  apply WP.spec_mono (U32.ShiftLeft_IScalar_spec 1#u32 16#i32 (by decide) (by decide))
+  intro i ⟨hi, _⟩
+  rw [hi, show (1#u32 : Std.U32).val = 1 from rfl, show (16#i32 : Std.I32).toNat = 16 from rfl, Nat.one_shiftLeft]
+  exact Nat.mod_eq_of_lt (by simp only [U32.size, U32.numBits, UScalarTy.numBits]; norm_num)
+
+/-- `tmem_lane` is nvgpu-lean's `NV.Async.Tcgen05.laneOf` for every 32-bit TMEM address. -/
+theorem tmem_lane_refines (at_ : Std.U32) :
+    codegen.semantics.tmem_lane at_ ⦃ r => r.val = NV.Async.Tcgen05.laneOf at_.val ⦄ := by
+  unfold codegen.semantics.tmem_lane NV.Async.Tcgen05.laneOf
+  apply WP.spec_bind u32_shl16_spec
+  intro i hi
+  obtain ⟨q, hd, hq⟩ := UScalar.div_spec at_ (by rw [hi]; positivity)
+  rw [hd, WP.spec_ok, hq, hi, Nat.shiftRight_eq_div_pow]
+  have hlt : at_.val / 2 ^ 16 < 2 ^ 16 := by
+    have : at_.val < 2 ^ 32 := by scalar_tac
+    omega
+  exact (Nat.mod_eq_of_lt hlt).symm
+
+/-- `tmem_column` is nvgpu-lean's `NV.Async.Tcgen05.colOf` for every 32-bit TMEM address. -/
+theorem tmem_column_refines (at_ : Std.U32) :
+    codegen.semantics.tmem_column at_ ⦃ r => r.val = NV.Async.Tcgen05.colOf at_.val ⦄ := by
+  unfold codegen.semantics.tmem_column NV.Async.Tcgen05.colOf
+  apply WP.spec_bind u32_shl16_spec
+  intro i hi
+  apply WP.spec_mono (U32.rem_spec at_ (by rw [hi]; positivity))
+  intro r hr
+  rw [hr, hi]
+
+/-- `row_scale` gives the lane and column of nvgpu-lean's `NV.Async.Tcgen05.sfaByte`. -/
+theorem row_scale_refines (first row : Std.U32)
+    (hfirst : NV.Async.Tcgen05.laneOf first.val < 128 ∧ NV.Async.Tcgen05.colOf first.val < 512)
+    (hrow : row.val < 128) :
+    codegen.semantics.row_scale first row ⦃ p =>
+      NV.Async.Tcgen05.byteAt p.1.val p.2.val = NV.Async.Tcgen05.sfaByte first.val row.val ⦄ := by
+  unfold codegen.semantics.row_scale NV.Async.Tcgen05.sfaByte
+  apply WP.spec_bind (tmem_lane_refines first)
+  intro l hl
+  apply WP.spec_bind (UScalar.add_spec (x := l) (y := row) (by rw [hl]; simp only [UScalar.max, UScalarTy.numBits]; omega))
+  intro l1 hl1
+  apply WP.spec_bind (tmem_column_refines first)
+  intro c hc
+  obtain ⟨q, hd, hq⟩ := UScalar.div_spec row (by decide : (32#u32 : Std.U32).val ≠ 0)
+  rw [hd]; simp only [bind_ok]
+  have h32 : (32#u32 : Std.U32).val = 32 := rfl
+  apply WP.spec_bind (UScalar.add_spec (x := c) (y := q) (by rw [hc, hq, h32]; simp only [UScalar.max, UScalarTy.numBits]; omega))
+  intro c1 hc1
+  rw [WP.spec_ok, hl1, hl, hc1, hc, hq, h32]
+
+/-- `column_scale` gives the lane and column of nvgpu-lean's `NV.Async.Tcgen05.sfbByte`. -/
+theorem column_scale_refines (first row column : Std.U32)
+    (hfirst : NV.Async.Tcgen05.laneOf first.val < 128 ∧ NV.Async.Tcgen05.colOf first.val < 512)
+    (hrow : row.val < 128) (hcol : column.val < 512) :
+    codegen.semantics.column_scale first row column ⦃ p =>
+      NV.Async.Tcgen05.byteAt p.1.val p.2.val = NV.Async.Tcgen05.sfbByte first.val row.val column.val ⦄ := by
+  unfold codegen.semantics.column_scale NV.Async.Tcgen05.sfbByte
+  apply WP.spec_bind (tmem_lane_refines first)
+  intro l hl
+  obtain ⟨qr, hdr, hqr⟩ := UScalar.div_spec row (by decide : (32#u32 : Std.U32).val ≠ 0)
+  rw [hdr]; simp only [bind_ok]
+  have h32 : (32#u32 : Std.U32).val = 32 := rfl
+  apply WP.spec_bind (UScalar.mul_spec (x := 32#u32) (y := qr) (by rw [hqr, h32]; simp only [UScalar.max, UScalarTy.numBits]; omega))
+  intro m hm
+  apply WP.spec_bind (UScalar.add_spec (x := l) (y := m) (by rw [hl, hm, hqr, h32]; simp only [UScalar.max, UScalarTy.numBits]; omega))
+  intro lm hlm
+  apply WP.spec_bind (U32.rem_spec column (by decide : (32#u32 : Std.U32).val ≠ 0))
+  intro cr hcr
+  apply WP.spec_bind (UScalar.add_spec (x := lm) (y := cr) (by rw [hlm, hl, hm, hqr, hcr, h32]; simp only [UScalar.max, UScalarTy.numBits]; omega))
+  intro lout hlout
+  apply WP.spec_bind (tmem_column_refines first)
+  intro c hc
+  obtain ⟨qc, hdc, hqc⟩ := UScalar.div_spec column (by decide : (32#u32 : Std.U32).val ≠ 0)
+  rw [hdc]; simp only [bind_ok]
+  apply WP.spec_bind (UScalar.add_spec (x := c) (y := qc) (by rw [hc, hqc, h32]; simp only [UScalar.max, UScalarTy.numBits]; omega))
+  intro cout hcout
+  rw [WP.spec_ok, hlout, hlm, hl, hm, hqr, hcr, hcout, hc, hqc, h32]
+
+/-- `rime_ptx`'s extracted `SwizzleMode` as nvgpu-lean's `NV.Async.Swizzle`. -/
+def nvSwizzlePtx : rime_ptx.rime_cute.swizzle.SwizzleMode → NV.Async.Swizzle
+  | .None => .none
+  | .B32 => .b32
+  | .B64 => .b64
+  | .B128 => .b128
+
+/-- `SwizzleMode.apply` on a `u32` agrees with `(nvSwizzlePtx mode).apply`. -/
+private theorem swizzle_mode_apply_u32 (mode : rime_ptx.rime_cute.swizzle.SwizzleMode) (x : Std.U32) :
+    rime_ptx.rime_cute.swizzle.SwizzleMode.apply mode x ⦃ y =>
+      y.val = (nvSwizzlePtx mode).apply x.val ⦄ := by
+  have hx32 : x.val < 2 ^ 32 := by scalar_tac
+  have hx64 : (UScalar.cast .U64 x).val = x.val := by
+    rw [UScalar.cast_val_eq]; exact Nat.mod_eq_of_lt (by simp only [UScalarTy.numBits]; omega)
+  unfold rime_ptx.rime_cute.swizzle.SwizzleMode.apply rime_ptx.rime_cute.swizzle.SwizzleMode.swizzle
+    rime_ptx.rime_cute.swizzle.Swizzle.apply rime_ptx.rime_cute.swizzle.Swizzle.apply_u64
+  cases mode
+  · simp only [nvSwizzlePtx, NV.Async.Swizzle.apply, rime_ptx.rime_cute.swizzle.Swizzle.NONE, bind_ok, lift, ↓reduceIte, WP.spec_ok]
+    rw [UScalar.cast_val_eq, hx64]; exact Nat.mod_eq_of_lt (by simp only [UScalarTy.numBits]; exact hx32)
+  · simp only [nvSwizzlePtx, NV.Async.Swizzle.apply, rime_ptx.rime_cute.swizzle.Swizzle.B32, bind_ok, lift, show (1#u8 = 0#u8) ↔ False by decide, ↓reduceIte]
+    step as ⟨i, hi⟩; step as ⟨mask, hmask⟩; step as ⟨i1, hi1⟩; step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
+    rw [UScalar.cast_val_eq, UScalar.val_xor, hx64]
+    have hhi : ((i2 &&& mask).val) = (x.val >>> 7) &&& 1 := by
+      rw [UScalar.val_and, hi2, hx64, hmask, hi, hi1]; simp [U64.size, U64.numBits, UScalarTy.numBits]
+    have h3 : i3.val = ((x.val >>> 7) &&& 1) <<< 4 := by
+      rw [hi3, hhi]; apply Nat.mod_eq_of_lt
+      have : (x.val >>> 7) &&& 1 ≤ 1 := Nat.and_le_right
+      rw [Nat.shiftLeft_eq]; simp only [U64.size, U64.numBits, UScalarTy.numBits]; omega
+    rw [h3]; apply Nat.mod_eq_of_lt
+    have h1 : (((x.val >>> 7) &&& 1) <<< 4) < 2 ^ 32 := by
+      rw [Nat.shiftLeft_eq]; have : (x.val >>> 7) &&& 1 ≤ 1 := Nat.and_le_right; omega
+    simpa [UScalarTy.numBits] using Nat.xor_lt_two_pow hx32 h1
+  · simp only [nvSwizzlePtx, NV.Async.Swizzle.apply, rime_ptx.rime_cute.swizzle.Swizzle.B64, bind_ok, lift, show (2#u8 = 0#u8) ↔ False by decide, ↓reduceIte]
+    step as ⟨i, hi⟩; step as ⟨mask, hmask⟩; step as ⟨i1, hi1⟩; step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
+    rw [UScalar.cast_val_eq, UScalar.val_xor, hx64]
+    have hhi : ((i2 &&& mask).val) = (x.val >>> 7) &&& 3 := by
+      rw [UScalar.val_and, hi2, hx64, hmask, hi, hi1]; simp [U64.size, U64.numBits, UScalarTy.numBits]
+    have h3 : i3.val = ((x.val >>> 7) &&& 3) <<< 4 := by
+      rw [hi3, hhi]; apply Nat.mod_eq_of_lt
+      have : (x.val >>> 7) &&& 3 ≤ 3 := Nat.and_le_right
+      rw [Nat.shiftLeft_eq]; simp only [U64.size, U64.numBits, UScalarTy.numBits]; omega
+    rw [h3]; apply Nat.mod_eq_of_lt
+    have h1 : (((x.val >>> 7) &&& 3) <<< 4) < 2 ^ 32 := by
+      rw [Nat.shiftLeft_eq]; have : (x.val >>> 7) &&& 3 ≤ 3 := Nat.and_le_right; omega
+    simpa [UScalarTy.numBits] using Nat.xor_lt_two_pow hx32 h1
+  · simp only [nvSwizzlePtx, NV.Async.Swizzle.apply, rime_ptx.rime_cute.swizzle.Swizzle.B128, bind_ok, lift, show (3#u8 = 0#u8) ↔ False by decide, ↓reduceIte]
+    step as ⟨i, hi⟩; step as ⟨mask, hmask⟩; step as ⟨i1, hi1⟩; step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
+    rw [UScalar.cast_val_eq, UScalar.val_xor, hx64]
+    have hhi : ((i2 &&& mask).val) = (x.val >>> 7) &&& 7 := by
+      rw [UScalar.val_and, hi2, hx64, hmask, hi, hi1]; simp [U64.size, U64.numBits, UScalarTy.numBits]
+    have h3 : i3.val = ((x.val >>> 7) &&& 7) <<< 4 := by
+      rw [hi3, hhi]; apply Nat.mod_eq_of_lt
+      have : (x.val >>> 7) &&& 7 ≤ 7 := Nat.and_le_right
+      rw [Nat.shiftLeft_eq]; simp only [U64.size, U64.numBits, UScalarTy.numBits]; omega
+    rw [h3]; apply Nat.mod_eq_of_lt
+    have h1 : (((x.val >>> 7) &&& 7) <<< 4) < 2 ^ 32 := by
+      rw [Nat.shiftLeft_eq]; have : (x.val >>> 7) &&& 7 ≤ 7 := Nat.and_le_right; omega
+    simpa [UScalarTy.numBits] using Nat.xor_lt_two_pow hx32 h1
+
+private theorem swizzle_apply_ge_mul128 (mode : rime_ptx.rime_cute.swizzle.SwizzleMode) (x m : ℕ) (hm : 128 * m ≤ x) :
+    128 * m ≤ (nvSwizzlePtx mode).apply x := by
+  have hdiv : ((nvSwizzlePtx mode).apply x) / 128 = x / 128 := by
+    cases mode <;> simp only [nvSwizzlePtx, NV.Async.Swizzle.apply]
+    all_goals
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [show (128 : Nat) = 2 ^ 7 from rfl, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow]
+      show (x ^^^ (((x >>> 7) &&& _) <<< 4)).testBit (i + 7) = x.testBit (i + 7)
+      rw [Nat.testBit_xor, Nat.testBit_shiftLeft]
+      have hge4 : 4 ≤ i + 7 := by omega
+      simp only [hge4, decide_true, Bool.true_and, Nat.testBit_and]
+      have hzero : ∀ c < 8, Nat.testBit c (i + 7 - 4) = false := by
+        intro c hc
+        apply Nat.testBit_lt_two_pow
+        have : 2 ^ 3 ≤ 2 ^ (i + 7 - 4) := Nat.pow_le_pow_right (by norm_num) (by omega)
+        omega
+      first
+      | rw [hzero 1 (by decide), Bool.and_false, Bool.xor_false]
+      | rw [hzero 3 (by decide), Bool.and_false, Bool.xor_false]
+      | rw [hzero 7 (by decide), Bool.and_false, Bool.xor_false]
+  have := Nat.div_mul_le_self ((nvSwizzlePtx mode).apply x) 128
+  rw [hdiv] at this
+  have : m ≤ x / 128 := (Nat.le_div_iff_mul_le (by decide)).mpr (by omega)
+  omega
+
+/-- Rime's `Matrix` as nvgpu-lean's `NV.Async.Wgmma.Desc`. -/
+def nvMatrix (m : codegen.semantics.Matrix) : NV.Async.Wgmma.Desc :=
+  { start := m.start.val, lbo := m.leading.val, sbo := m.stride.val,
+    baseOffset := m.first_line.val, swizzle := nvSwizzlePtx m.swizzle }
+
+private theorem operand_address_tail (sw : rime_ptx.rime_cute.swizzle.SwizzleMode)
+    (start first_line at_ : Std.U32) (hfit : start.val + at_.val + 896 < 2 ^ 32) :
+    (do
+      let i ← first_line % 8#u32
+      let i1 ← 8#u32 - i
+      let i2 ← i1 % 8#u32
+      let before ← 128#u32 * i2
+      let i3 ← start + at_
+      let i4 ← i3 + before
+      let i5 ← rime_ptx.rime_cute.swizzle.SwizzleMode.apply sw i4
+      i5 - before) ⦃ r =>
+      let shift := 128 * ((8 - first_line.val % 8) % 8)
+      r.val = (nvSwizzlePtx sw).apply (start.val + at_.val + shift) - shift ⦄ := by
+  step as ⟨i, hi⟩
+  step as ⟨i1, hi1⟩
+  step as ⟨i2, hi2⟩
+  step as ⟨before, hbef⟩
+  step as ⟨i3, hi3⟩
+  step as ⟨i4, hi4⟩
+  apply WP.spec_bind (swizzle_mode_apply_u32 sw i4)
+  intro i5 hi5
+  have hge : before.val ≤ i5.val := by
+    rw [hi5]
+    have hb128 : before.val = 128 * ((8 - first_line.val % 8) % 8) := by omega
+    rw [hb128]
+    exact swizzle_apply_ge_mul128 sw i4.val _ (by omega)
+  apply WP.spec_mono (UScalar.sub_spec (x := i5) (y := before) hge)
+  intro r hr
+  simp only [hr.1, hi5, hi4, hi3, hbef, hi2, hi1, hi]
+
+private theorem u32_two_dim_spec (a d1 m1 s1 b d2 m2 s2 : Std.U32)
+    (ha : a.val < 1024) (hb : b.val < 1024) (hd1 : 0 < d1.val) (hd2 : 0 < d2.val)
+    (hm1 : m1.val ≤ 128) (hm2 : m2.val ≤ 128) (hs1 : s1.val < 2 ^ 20) (hs2 : s2.val < 2 ^ 20) :
+    (do let i ← a % d1; let i1 ← i * m1; let i2 ← a / d1; let i3 ← i2 * s1; let i4 ← i1 + i3
+        let i5 ← b % d2; let i6 ← i5 * m2; let i7 ← i4 + i6; let i8 ← b / d2; let i9 ← i8 * s2; i7 + i9)
+    ⦃ r => r.val = a.val % d1.val * m1.val + a.val / d1.val * s1.val + b.val % d2.val * m2.val + b.val / d2.val * s2.val ⦄ := by
+  have hmax : UScalar.max .U32 = 2 ^ 32 - 1 := by simp [U32.max, U32.numBits]
+  apply WP.spec_bind (U32.rem_spec a (by omega)); intro i hi
+  have hi_le : i.val ≤ 1023 := by rw [hi]; have := Nat.mod_le a.val d1.val; omega
+  have hi1_bd : i.val * m1.val ≤ 1023 * 128 := Nat.mul_le_mul hi_le hm1
+  apply WP.spec_bind (UScalar.mul_spec (x := i) (y := m1) (by omega)); intro i1 hi1
+  apply WP.spec_bind (U32.div_spec a (by omega)); intro i2 hi2
+  have hi2_le : i2.val ≤ 1023 := by rw [hi2]; have := Nat.div_le_self a.val d1.val; omega
+  have hi3_bd : i2.val * s1.val ≤ 1023 * 2 ^ 20 := Nat.mul_le_mul hi2_le (by omega)
+  apply WP.spec_bind (UScalar.mul_spec (x := i2) (y := s1) (by omega)); intro i3 hi3
+  apply WP.spec_bind (UScalar.add_spec (x := i1) (y := i3) (by rw [hi1, hi3]; omega)); intro i4 hi4
+  apply WP.spec_bind (U32.rem_spec b (by omega)); intro i5 hi5
+  have hi5_le : i5.val ≤ 1023 := by rw [hi5]; have := Nat.mod_le b.val d2.val; omega
+  have hi6_bd : i5.val * m2.val ≤ 1023 * 128 := Nat.mul_le_mul hi5_le hm2
+  apply WP.spec_bind (UScalar.mul_spec (x := i5) (y := m2) (by omega)); intro i6 hi6
+  apply WP.spec_bind (UScalar.add_spec (x := i4) (y := i6) (by rw [hi4, hi1, hi3, hi6]; omega)); intro i7 hi7
+  apply WP.spec_bind (U32.div_spec b (by omega)); intro i8 hi8
+  have hi8_le : i8.val ≤ 1023 := by rw [hi8]; have := Nat.div_le_self b.val d2.val; omega
+  have hi9_bd : i8.val * s2.val ≤ 1023 * 2 ^ 20 := Nat.mul_le_mul hi8_le (by omega)
+  apply WP.spec_bind (UScalar.mul_spec (x := i8) (y := s2) (by omega)); intro i9 hi9
+  apply WP.spec_mono (UScalar.add_spec (x := i7) (y := i9) (by rw [hi7, hi4, hi1, hi3, hi6, hi9]; omega))
+  intro r hr; rw [hr, hi7, hi4, hi1, hi3, hi6, hi9, hi, hi2, hi5, hi8]
+
+private theorem u32_k_swizzled_spec (a m1 s1 b m2 : Std.U32)
+    (ha : a.val < 1024) (hb : b.val < 1024) (hm1 : m1.val ≤ 128) (hm2 : m2.val ≤ 128) (hs1 : s1.val < 2 ^ 20) :
+    (do let i ← a % 8#u32; let i1 ← i * m1; let i2 ← a / 8#u32; let i3 ← i2 * s1; let i4 ← i1 + i3
+        let i5 ← b * m2; i4 + i5)
+    ⦃ r => r.val = a.val % 8 * m1.val + a.val / 8 * s1.val + b.val * m2.val ⦄ := by
+  have hmax : UScalar.max .U32 = 2 ^ 32 - 1 := by simp [U32.max, U32.numBits]
+  have h8 : (8#u32 : Std.U32).val = 8 := rfl
+  apply WP.spec_bind (U32.rem_spec a (by rw [h8]; omega)); intro i hi
+  have hi_le : i.val ≤ 7 := by rw [hi, h8]; omega
+  have hi1_bd : i.val * m1.val ≤ 7 * 128 := Nat.mul_le_mul hi_le hm1
+  apply WP.spec_bind (UScalar.mul_spec (x := i) (y := m1) (by omega)); intro i1 hi1
+  apply WP.spec_bind (U32.div_spec a (by rw [h8]; omega)); intro i2 hi2
+  have hi2_le : i2.val ≤ 127 := by rw [hi2, h8]; omega
+  have hi3_bd : i2.val * s1.val ≤ 127 * 2 ^ 20 := Nat.mul_le_mul hi2_le (by omega)
+  apply WP.spec_bind (UScalar.mul_spec (x := i2) (y := s1) (by omega)); intro i3 hi3
+  apply WP.spec_bind (UScalar.add_spec (x := i1) (y := i3) (by rw [hi1, hi3]; omega)); intro i4 hi4
+  have hi5_bd : b.val * m2.val ≤ 1023 * 128 := Nat.mul_le_mul (by omega) hm2
+  apply WP.spec_bind (UScalar.mul_spec (x := b) (y := m2) (by omega)); intro i5 hi5
+  apply WP.spec_mono (UScalar.add_spec (x := i4) (y := i5) (by rw [hi4, hi1, hi3, hi5]; omega))
+  intro r hr; rw [hr, hi4, hi1, hi3, hi5, hi, hi2, h8]
+
+/-- `operand_address` (standard descriptor mode, `abs_lbo = false`) is nvgpu-lean's `NV.Async.Wgmma.Desc.addrOf`
+for every 1-, 2- or 4-byte `wgmma`/`tcgen05` element type and every swizzle mode. -/
+theorem operand_address_refines (of : codegen.semantics.Matrix) (t : NV.Async.Wgmma.InType)
+    (bytes : Std.U32) (by_row : Bool) (row k : Std.U32)
+    (habs : of.abs_lbo = false)
+    (hbits : t.bits = 8 ∨ t.bits = 16 ∨ t.bits = 32)
+    (hbytes : bytes.val = t.bits / 8)
+    (hstart : of.start.val < 2 ^ 20) (hlead : of.leading.val < 2 ^ 20) (hstride : of.stride.val < 2 ^ 20)
+    (hrow : row.val < 1024) (hk : k.val < 1024) :
+    codegen.semantics.operand_address of bytes by_row row k ⦃ r =>
+      r.val = (nvMatrix of).addrOf t by_row row.val k.val ⦄ := by
+  have hesz : bytes.val = 1 ∨ bytes.val = 2 ∨ bytes.val = 4 := by rcases hbits with h | h | h <;> omega
+  have hbytes_pos : 0 < bytes.val := by rcases hesz with h | h | h <;> omega
+  have hbytes_le : bytes.val ≤ 4 := by rcases hesz with h | h | h <;> omega
+  rcases of with ⟨start, leading, stride, first_line, swizzle, abs_lbo⟩
+  subst habs
+  dsimp only at hstart hlead hstride
+  have h_rs : row.val * stride.val < 2 ^ 30 := by simpa [show (1024 : Nat) * 2 ^ 20 = 2 ^ 30 by decide] using Nat.mul_lt_mul'' hrow hstride
+  have h_rl : row.val * leading.val < 2 ^ 30 := by simpa [show (1024 : Nat) * 2 ^ 20 = 2 ^ 30 by decide] using Nat.mul_lt_mul'' hrow hlead
+  have h_ks : k.val * stride.val < 2 ^ 30 := by simpa [show (1024 : Nat) * 2 ^ 20 = 2 ^ 30 by decide] using Nat.mul_lt_mul'' hk hstride
+  have h_kl : k.val * leading.val < 2 ^ 30 := by simpa [show (1024 : Nat) * 2 ^ 20 = 2 ^ 30 by decide] using Nat.mul_lt_mul'' hk hlead
+  have h_r8s : row.val / 8 * stride.val ≤ row.val * stride.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+  have h_k8s : k.val / 8 * stride.val ≤ k.val * stride.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+  have h_k8l : k.val / 8 * leading.val ≤ k.val * leading.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+  have h_kb : k.val * bytes.val < 4096 := by rcases hesz with h | h | h <;> (rw [h]; omega)
+  have h_rb : row.val * bytes.val < 4096 := by rcases hesz with h | h | h <;> (rw [h]; omega)
+  unfold codegen.semantics.operand_address NV.Async.Wgmma.Desc.addrOf nvMatrix
+  dsimp only
+  cases swizzle <;>
+    (unfold rime_ptx.rime_cute.swizzle.SwizzleMode.span rime_ptx.rime_cute.swizzle.SwizzleMode.bytes
+     simp only [bind_ok, nvSwizzlePtx, NV.Async.Swizzle.span])
+  all_goals
+    apply WP.spec_bind (U32.div_spec (x := 16#u32) (y := bytes) (by omega))
+    intro ic hicv
+    have h16 : (16#u32 : Std.U32).val = 16 := rfl
+    rw [h16] at hicv
+    have hic_pos : 0 < ic.val := by rw [hicv]; rcases hesz with h | h | h <;> rw [h] <;> decide
+    have h_rics : row.val / ic.val * stride.val ≤ row.val * stride.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+    have h_kicl : k.val / ic.val * leading.val ≤ k.val * leading.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    cases by_row
+  · -- None, MN-major
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (u32_two_dim_spec row ic bytes stride k 8#u32 16#u32 leading hrow hk hic_pos (by decide) (by omega) (by decide) hstride hlead)
+    intro at_ hat
+    change at_.val = row.val % ic.val * bytes.val + row.val / ic.val * stride.val + k.val % 8 * 16 + k.val / 8 * leading.val at hat
+    have h_mod : row.val % ic.val * bytes.val ≤ row.val * bytes.val := Nat.mul_le_mul_right _ (Nat.mod_le _ _)
+    apply WP.spec_mono (operand_address_tail .None start first_line at_ (by omega))
+    intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]; simp only [beq_self_eq_true, ↓reduceIte]
+    congr 1; congr 1; rw [← hbytes, hat, hicv]
+  · -- None, K-major
+    simp only [↓reduceIte]
+    apply WP.spec_bind (u32_two_dim_spec row 8#u32 16#u32 stride k ic bytes leading hrow hk (by decide) hic_pos (by decide) (by omega) hstride hlead)
+    intro at_ hat
+    change at_.val = row.val % 8 * 16 + row.val / 8 * stride.val + k.val % ic.val * bytes.val + k.val / ic.val * leading.val at hat
+    have h_mod : k.val % ic.val * bytes.val ≤ k.val * bytes.val := Nat.mul_le_mul_right _ (Nat.mod_le _ _)
+    apply WP.spec_mono (operand_address_tail .None start first_line at_ (by omega))
+    intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]; simp only [beq_self_eq_true, ↓reduceIte]
+    congr 1; congr 1; rw [← hbytes, hat, hicv]
+  · -- B32, MN-major
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (Pₘ := fun at_ =>
+      at_.val = row.val % (32 / bytes.val) * bytes.val + row.val / (32 / bytes.val) * leading.val + k.val % 8 * 32 + k.val / 8 * stride.val)
+    · apply WP.spec_bind (U32.div_spec (x := 32#u32) (y := bytes) (by omega)); intro inl hinl
+      have hinlv : inl.val = 32 / bytes.val := hinl
+      have hinl_pos : 0 < inl.val := by rw [hinlv]; rcases hesz with h | h | h <;> rw [h] <;> decide
+      apply WP.spec_mono (u32_two_dim_spec row inl bytes leading k 8#u32 32#u32 stride hrow hk hinl_pos (by decide) (by omega) (by decide) hlead hstride)
+      intro r hr; rw [hr, hinlv]; rfl
+    · intro at_ hat
+      have h_mod : row.val % (32 / bytes.val) * bytes.val ≤ row.val * bytes.val := Nat.mul_le_mul_right _ (Nat.mod_le _ _)
+      have h_div : row.val / (32 / bytes.val) * leading.val ≤ row.val * leading.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+      apply WP.spec_mono (operand_address_tail .B32 start first_line at_ (by omega))
+      intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]
+      simp only [show (32 == 0) = false from rfl, show (NV.Async.Swizzle.b32 == NV.Async.Swizzle.b128Atom32) = false from rfl,
+        Bool.false_eq_true, ↓reduceIte]
+      congr 1; congr 1; rw [← hbytes, hat]; rcases hesz with h | h | h <;> (simp only [h]; norm_num; omega)
+  · -- B32, K-major
+    simp only [↓reduceIte]
+    apply WP.spec_bind (u32_k_swizzled_spec row 32#u32 stride k bytes hrow hk (by decide) (by omega) hstride)
+    intro at_ hat
+    change at_.val = row.val % 8 * 32 + row.val / 8 * stride.val + k.val * bytes.val at hat
+    apply WP.spec_mono (operand_address_tail .B32 start first_line at_ (by omega))
+    intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]
+    simp only [show (32 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+    congr 1; congr 1; rw [← hbytes, hat]
+  · -- B64, MN-major
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (Pₘ := fun at_ =>
+      at_.val = row.val % (64 / bytes.val) * bytes.val + row.val / (64 / bytes.val) * leading.val + k.val % 8 * 64 + k.val / 8 * stride.val)
+    · apply WP.spec_bind (U32.div_spec (x := 64#u32) (y := bytes) (by omega)); intro inl hinl
+      have hinlv : inl.val = 64 / bytes.val := hinl
+      have hinl_pos : 0 < inl.val := by rw [hinlv]; rcases hesz with h | h | h <;> rw [h] <;> decide
+      apply WP.spec_mono (u32_two_dim_spec row inl bytes leading k 8#u32 64#u32 stride hrow hk hinl_pos (by decide) (by omega) (by decide) hlead hstride)
+      intro r hr; rw [hr, hinlv]; rfl
+    · intro at_ hat
+      have h_mod : row.val % (64 / bytes.val) * bytes.val ≤ row.val * bytes.val := Nat.mul_le_mul_right _ (Nat.mod_le _ _)
+      have h_div : row.val / (64 / bytes.val) * leading.val ≤ row.val * leading.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+      apply WP.spec_mono (operand_address_tail .B64 start first_line at_ (by omega))
+      intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]
+      simp only [show (64 == 0) = false from rfl, show (NV.Async.Swizzle.b64 == NV.Async.Swizzle.b128Atom32) = false from rfl,
+        Bool.false_eq_true, ↓reduceIte]
+      congr 1; congr 1; rw [← hbytes, hat]; rcases hesz with h | h | h <;> (simp only [h]; norm_num; omega)
+  · -- B64, K-major
+    simp only [↓reduceIte]
+    apply WP.spec_bind (u32_k_swizzled_spec row 64#u32 stride k bytes hrow hk (by decide) (by omega) hstride)
+    intro at_ hat
+    change at_.val = row.val % 8 * 64 + row.val / 8 * stride.val + k.val * bytes.val at hat
+    apply WP.spec_mono (operand_address_tail .B64 start first_line at_ (by omega))
+    intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]
+    simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+    congr 1; congr 1; rw [← hbytes, hat]
+  · -- B128, MN-major
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (Pₘ := fun at_ =>
+      at_.val = row.val % (128 / bytes.val) * bytes.val + row.val / (128 / bytes.val) * leading.val + k.val % 8 * 128 + k.val / 8 * stride.val)
+    · apply WP.spec_bind (U32.div_spec (x := 128#u32) (y := bytes) (by omega)); intro inl hinl
+      have hinlv : inl.val = 128 / bytes.val := hinl
+      have hinl_pos : 0 < inl.val := by rw [hinlv]; rcases hesz with h | h | h <;> rw [h] <;> decide
+      apply WP.spec_mono (u32_two_dim_spec row inl bytes leading k 8#u32 128#u32 stride hrow hk hinl_pos (by decide) (by omega) (by decide) hlead hstride)
+      intro r hr; rw [hr, hinlv]; rfl
+    · intro at_ hat
+      have h_mod : row.val % (128 / bytes.val) * bytes.val ≤ row.val * bytes.val := Nat.mul_le_mul_right _ (Nat.mod_le _ _)
+      have h_div : row.val / (128 / bytes.val) * leading.val ≤ row.val * leading.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+      apply WP.spec_mono (operand_address_tail .B128 start first_line at_ (by omega))
+      intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]
+      simp only [show (128 == 0) = false from rfl, show (NV.Async.Swizzle.b128 == NV.Async.Swizzle.b128Atom32) = false from rfl,
+        Bool.false_eq_true, ↓reduceIte]
+      congr 1; congr 1; rw [← hbytes, hat]; rcases hesz with h | h | h <;> (simp only [h]; norm_num; omega)
+  · -- B128, K-major
+    simp only [↓reduceIte]
+    apply WP.spec_bind (u32_k_swizzled_spec row 128#u32 stride k bytes hrow hk (by decide) (by omega) hstride)
+    intro at_ hat
+    change at_.val = row.val % 8 * 128 + row.val / 8 * stride.val + k.val * bytes.val at hat
+    apply WP.spec_mono (operand_address_tail .B128 start first_line at_ (by omega))
+    intro r hr; rw [hr]; dsimp only [nvSwizzlePtx]
+    simp only [show (128 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+    congr 1; congr 1; rw [← hbytes, hat]
+
+/-- Rime's `Barrier` as nvgpu-lean's `NV.PTX.MBarrier` (at an observed phase). -/
+def nvBarrier (b : codegen.semantics.Barrier) : NV.PTX.MBarrier :=
+  { phase := b.phases.val, pending := b.left.val, expected := b.count.val, tx := b.bytes.val, observed := true }
+
+/-- `has_ended` is nvgpu-lean's `NV.PTX.MBarrier.parityDone` for every phase count and 1-bit parity. -/
+theorem has_ended_refines (phases parity : Std.U32) (b : NV.PTX.MBarrier)
+    (hp : b.phase = phases.val) (hpar : parity.val < 2) :
+    codegen.semantics.has_ended phases parity ⦃ r => r = b.parityDone parity.val ⦄ := by
+  unfold codegen.semantics.has_ended NV.PTX.MBarrier.parityDone
+  apply WP.spec_bind (U32.rem_spec phases (by decide : (2#u32 : Std.U32).val ≠ 0))
+  intro i hi
+  rw [WP.spec_ok, hp, Nat.mod_eq_of_lt hpar]
+  have : (i != parity) = (phases.val % 2 != parity.val) := by
+    by_cases h : phases.val % 2 = parity.val
+    · have : i = parity := by scalar_tac
+      rw [this, h]; simp
+    · have hne : i ≠ parity := by intro heq; apply h; rw [← heq]; exact hi.symm
+      rw [bne_iff_ne.mpr hne, bne_iff_ne.mpr h]
+  exact this
+
+private theorem barrier_most_spec :
+    codegen.semantics.BARRIER_MOST ⦃ m => m.val = NV.PTX.MBarrier.countMax ⦄ := by
+  unfold codegen.semantics.BARRIER_MOST NV.PTX.MBarrier.countMax
+  apply WP.spec_bind (U32.ShiftLeft_IScalar_spec 1#u32 20#i32 (by decide) (by decide))
+  intro i ⟨hi, _⟩
+  have hi' : i.val = 2 ^ 20 := by
+    rw [hi, show (1#u32 : Std.U32).val = 1 from rfl, show (20#i32 : Std.I32).toNat = 20 from rfl, Nat.one_shiftLeft]
+    exact Nat.mod_eq_of_lt (by simp only [U32.size, U32.numBits, UScalarTy.numBits]; norm_num)
+  apply WP.spec_mono (UScalar.sub_spec (x := i) (y := 1#u32) (by rw [hi']; norm_num))
+  intro m hm
+  rw [hm.1, hi']; rfl
+
+/-- `arrive` refines nvgpu-lean's `NV.PTX.MBarrier` (`arrive`, `arriveExpectTx`, `completeTx`): arrival overflow,
+transaction-count bounds `±(2²⁰ - 1)`, and phase completion when both `left = 0` and `tx = 0`. -/
+theorem arrive_refines (of : codegen.semantics.Barrier) (arrivals : Std.U32) (bytes : Std.I64)
+    (hph : of.phases.val < UScalar.max .U32)
+    (htx : -(NV.PTX.MBarrier.countMax : Int) ≤ of.bytes.val ∧ of.bytes.val ≤ NV.PTX.MBarrier.countMax)
+    (hsum : IScalar.min .I64 ≤ of.bytes.val + bytes.val ∧ of.bytes.val + bytes.val ≤ IScalar.max .I64) :
+    codegen.semantics.arrive of arrivals bytes ⦃ r =>
+      (bytes.val = 0 → match r, (nvBarrier of).arrive arrivals.val with
+        | .Err .Arrivals, .error .overArrival => True
+        | .Ok b', .ok nb =>
+            b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+        | _, _ => False) ∧
+      (arrivals.val = 0 ∧ bytes.val ≤ 0 → match r, (nvBarrier of).completeTx (-bytes.val).toNat with
+        | .Err .Bytes, .error .txRange => True
+        | .Ok b', .ok nb =>
+            b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+        | _, _ => False) ∧
+      (arrivals.val = 1 ∧ 0 ≤ bytes.val ∧ arrivals.val ≤ of.left.val →
+        match r, (nvBarrier of).arriveExpectTx bytes.val.toNat with
+        | .Err .Bytes, .error .txRange => True
+        | .Ok b', .ok nb =>
+            b'.phases.val = nb.phase ∧ b'.left.val = nb.pending ∧ b'.count.val = nb.expected ∧ b'.bytes.val = nb.tx
+        | _, _ => False) ⦄ := by
+  unfold codegen.semantics.arrive
+  by_cases hov : of.left.val < arrivals.val
+  · rw [ite_is (show arrivals > of.left from (UScalar.lt_equiv _ _).mpr hov), WP.spec_ok]
+    refine ⟨?_, ?_, ?_⟩
+    · intro _; simp [NV.PTX.MBarrier.arrive, nvBarrier, show ¬ arrivals.val ≤ of.left.val by omega]
+    · intro ⟨ha0, _⟩; omega
+    · intro ⟨_, _, hle⟩; omega
+  · have hle : arrivals.val ≤ of.left.val := by omega
+    rw [ite_not (show ¬ arrivals > of.left from fun h => hov ((UScalar.lt_equiv _ _).mp h))]
+    apply WP.spec_bind (UScalar.sub_spec (x := of.left) (y := arrivals) hle)
+    intro left hleft
+    apply WP.spec_bind (IScalar.add_spec (x := of.bytes) (y := bytes) hsum.1 hsum.2)
+    intro bytes1 hbytes1
+    apply WP.spec_bind barrier_most_spec
+    intro m hm
+    simp only [lift, bind_ok]
+    have hm64 : (UScalar.hcast .I64 m).val = (NV.PTX.MBarrier.countMax : Int) := by
+      rw [UScalar.hcast_val_eq, hm, NV.PTX.MBarrier.countMax, Int.bmod_def]
+      simp only [IScalarTy.numBits, Nat.cast_pow, Nat.cast_ofNat]; norm_num
+    by_cases hgt : (NV.PTX.MBarrier.countMax : Int) < bytes1.val
+    · rw [ite_is (show bytes1 > UScalar.hcast .I64 m from (IScalar.lt_equiv _ _).mpr (by rw [hm64]; exact hgt)),
+        WP.spec_ok]
+      have hbad : NV.PTX.MBarrier.txOk bytes1.val = false := by
+        rw [NV.PTX.MBarrier.txOk]; simp; omega
+      refine ⟨?_, ?_, ?_⟩
+      · intro h0; exfalso; omega
+      · intro ⟨_, hneg⟩; exfalso; omega
+      · intro ⟨_, hpos, _⟩
+        have heq : (nvBarrier of).tx + (bytes.val.toNat : Int) = bytes1.val := by dsimp [nvBarrier]; omega
+        unfold NV.PTX.MBarrier.arriveExpectTx NV.PTX.MBarrier.expectTx
+        rw [heq, hbad]; simp [Bind.bind, Except.bind]
+    · rw [ite_not (show ¬ bytes1 > UScalar.hcast .I64 m from fun h => hgt (by have := (IScalar.lt_equiv _ _).mp h; rwa [hm64] at this))]
+      apply WP.spec_bind (IScalar.neg_step (UScalar.hcast .I64 m) (by rw [hm64, NV.PTX.MBarrier.countMax]; simp only [IScalar.min, IScalarTy.numBits]; norm_num))
+      intro negm hnegm
+      have hnegm' : negm.val = -(NV.PTX.MBarrier.countMax : Int) := by rw [hnegm, hm64]
+      by_cases hlt : bytes1.val < -(NV.PTX.MBarrier.countMax : Int)
+      · rw [ite_is (show bytes1 < negm from (IScalar.lt_equiv _ _).mpr (by rw [hnegm']; exact hlt)), WP.spec_ok]
+        have hbad : NV.PTX.MBarrier.txOk bytes1.val = false := by
+          rw [NV.PTX.MBarrier.txOk]; simp; omega
+        refine ⟨?_, ?_, ?_⟩
+        · intro h0; exfalso; omega
+        · intro ⟨_, hneg⟩
+          have heq : (nvBarrier of).tx - ((-bytes.val).toNat : Int) = bytes1.val := by dsimp [nvBarrier]; omega
+          unfold NV.PTX.MBarrier.completeTx
+          rw [heq, hbad]; simp
+        · intro ⟨_, hpos, _⟩; exfalso; omega
+      · rw [ite_not (show ¬ bytes1 < negm from fun h => hlt (by have := (IScalar.lt_equiv _ _).mp h; rwa [hnegm'] at this))]
+        have hok : NV.PTX.MBarrier.txOk bytes1.val = true := by
+          rw [NV.PTX.MBarrier.txOk_iff]; omega
+        by_cases hdone : left.val = 0 ∧ bytes1.val = 0
+        · rw [ite_is (show left = 0#u32 by scalar_tac), ite_is (show bytes1 = 0#i64 by scalar_tac)]
+          apply WP.spec_bind (UScalar.add_spec (x := of.phases) (y := 1#u32) (by change of.phases.val + 1 ≤ _; omega))
+          intro ph1 hph1
+          rw [WP.spec_ok]
+          refine ⟨?_, ?_, ?_⟩
+          · intro h0
+            rw [NV.PTX.MBarrier.arrive_eq rfl hle, NV.PTX.MBarrier.settle_of_done (by dsimp [nvBarrier]; omega) (by dsimp [nvBarrier]; omega)]
+            exact ⟨by simpa [nvBarrier] using hph1, rfl, rfl, by dsimp [nvBarrier]; omega⟩
+          · intro ⟨ha0, hneg⟩
+            have htx_c : NV.PTX.MBarrier.txOk ((nvBarrier of).tx - ((-bytes.val).toNat : Int)) = true := by
+              rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
+            rw [NV.PTX.MBarrier.completeTx_eq htx_c, NV.PTX.MBarrier.settle_of_done (by dsimp [nvBarrier]; omega) (by dsimp [nvBarrier]; omega)]
+            exact ⟨by simpa [nvBarrier] using hph1, rfl, rfl, by dsimp [nvBarrier]; omega⟩
+          · intro ⟨ha1, hpos, _⟩
+            have htx_e : NV.PTX.MBarrier.txOk ((nvBarrier of).tx + (bytes.val.toNat : Int)) = true := by
+              rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
+            unfold NV.PTX.MBarrier.arriveExpectTx
+            rw [NV.PTX.MBarrier.expectTx_eq htx_e]
+            dsimp only [Bind.bind, Except.bind]
+            rw [NV.PTX.MBarrier.arrive_eq rfl (by dsimp [nvBarrier]; omega),
+              NV.PTX.MBarrier.settle_of_done (by dsimp [nvBarrier]; omega) (by dsimp [nvBarrier]; omega)]
+            exact ⟨by simpa [nvBarrier] using hph1, rfl, rfl, by dsimp [nvBarrier]; omega⟩
+        · have hstep_ok : (if left = 0#u32 then if bytes1 = 0#i64 then
+              (do let i4 ← of.phases + 1#u32; ok (core.result.Result.Ok { of with phases := i4, left := of.count, bytes := bytes1 }))
+              else ok (core.result.Result.Ok { of with left := left, bytes := bytes1 })
+            else ok (core.result.Result.Ok { of with left := left, bytes := bytes1 })) =
+              (ok (core.result.Result.Ok { of with left := left, bytes := bytes1 }) :
+                Result (core.result.Result codegen.semantics.Barrier codegen.semantics.Overrun)) := by
+            by_cases hl0 : left = 0#u32
+            · have hb0 : bytes1 ≠ 0#i64 := by intro hb; apply hdone; exact ⟨by rw [hl0]; rfl, by rw [hb]; rfl⟩
+              simp [hl0, hb0]
+            · simp [hl0]
+          rw [hstep_ok, WP.spec_ok]
+          refine ⟨?_, ?_, ?_⟩
+          · intro h0
+            rw [NV.PTX.MBarrier.arrive_eq rfl hle, NV.PTX.MBarrier.settle_of_not (by dsimp [nvBarrier]; omega)]
+            exact ⟨rfl, by dsimp [nvBarrier]; omega, rfl, by dsimp [nvBarrier]; omega⟩
+          · intro ⟨ha0, hneg⟩
+            have htx_c : NV.PTX.MBarrier.txOk ((nvBarrier of).tx - ((-bytes.val).toNat : Int)) = true := by
+              rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
+            rw [NV.PTX.MBarrier.completeTx_eq htx_c, NV.PTX.MBarrier.settle_of_not (by dsimp [nvBarrier]; omega)]
+            exact ⟨rfl, by dsimp [nvBarrier]; omega, rfl, by dsimp [nvBarrier]; omega⟩
+          · intro ⟨ha1, hpos, _⟩
+            have htx_e : NV.PTX.MBarrier.txOk ((nvBarrier of).tx + (bytes.val.toNat : Int)) = true := by
+              rw [NV.PTX.MBarrier.txOk_iff]; dsimp [nvBarrier]; omega
+            unfold NV.PTX.MBarrier.arriveExpectTx
+            rw [NV.PTX.MBarrier.expectTx_eq htx_e]
+            dsimp only [Bind.bind, Except.bind]
+            rw [NV.PTX.MBarrier.arrive_eq rfl (by dsimp [nvBarrier]; omega),
+              NV.PTX.MBarrier.settle_of_not (by dsimp [nvBarrier]; omega)]
+            exact ⟨rfl, by dsimp [nvBarrier]; omega, rfl, by dsimp [nvBarrier]; omega⟩
+
+/-- Rime's `Shuffle` as nvgpu-lean's `NV.ShflMode`. -/
+def nvShuffle : codegen.semantics.Shuffle → NV.ShflMode
+  | .Up => .up
+  | .Down => .down
+  | .Butterfly => .bfly
+  | .Index => .idx
+
+private theorem u32_and_31_eq_mod (x : Std.U32) : (UInt32.ofNat x.val &&& 31).toNat = x.val % 32 := by
+  rw [UInt32.toNat_and, UInt32.toNat_ofNat', Nat.mod_eq_of_lt (by scalar_tac : x.val < 2 ^ 32),
+    show (31 : UInt32).toNat = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+private theorem u32_shr8_and_31_eq (x : Std.U32) : ((UInt32.ofNat x.val >>> 8) &&& 31).toNat = x.val / 256 % 32 := by
+  rw [UInt32.toNat_and, UInt32.toNat_shiftRight, UInt32.toNat_ofNat',
+    Nat.mod_eq_of_lt (by scalar_tac : x.val < 2 ^ 32), show (8 : UInt32).toNat % 32 = 8 from rfl,
+    Nat.shiftRight_eq_div_pow, show (31 : UInt32).toNat = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- `shuffle_source` is nvgpu-lean's `NV.Collective.shflSource` for every shuffle mode, lane `< 32` and 32-bit `by`/`limit`. -/
+theorem shuffle_source_refines (shuffle : codegen.semantics.Shuffle) (lane by_ limit : Std.U32)
+    (hl : lane.val < 32) :
+    codegen.semantics.shuffle_source shuffle lane by_ limit ⦃ p =>
+      (p.1.val, p.2) = NV.Collective.shflSource (nvShuffle shuffle) lane.val
+        (UInt32.ofNat by_.val) (UInt32.ofNat limit.val) ⦄ := by
+  unfold codegen.semantics.shuffle_source
+  apply WP.spec_bind (U32.rem_spec by_ (by decide : (32#u32 : Std.U32).val ≠ 0))
+  intro by1 hby1
+  apply WP.spec_bind (U32.rem_spec limit (by decide : (32#u32 : Std.U32).val ≠ 0))
+  intro end_ hend
+  obtain ⟨i, hd, hi⟩ := UScalar.div_spec limit (by decide : (256#u32 : Std.U32).val ≠ 0)
+  rw [hd]; simp only [bind_ok]
+  apply WP.spec_bind (U32.rem_spec i (by decide : (32#u32 : Std.U32).val ≠ 0))
+  intro seg hseg
+  simp only [lift, bind_ok]
+  have hseg_lt : seg.val < 32 := by rw [hseg]; exact Nat.mod_lt _ (by decide)
+  apply WP.spec_bind (UScalar.sub_spec (x := 31#u32) (y := seg) (by change seg.val ≤ 31; omega))
+  intro mask_ hmask
+  have hby_eq : (UInt32.ofNat by_.val &&& 31).toNat = by1.val := by rw [u32_and_31_eq_mod, hby1]; rfl
+  have hend_eq : (UInt32.ofNat limit.val &&& 31).toNat = end_.val := by rw [u32_and_31_eq_mod, hend]; rfl
+  have hseg_eq : ((UInt32.ofNat limit.val >>> 8) &&& 31).toNat = seg.val := by rw [u32_shr8_and_31_eq, hseg, hi]; rfl
+  have hleast : (lane &&& seg).val = lane.val &&& seg.val := UScalar.val_and lane seg
+  have hpart : (end_ &&& mask_).val = end_.val &&& (31 - seg.val) := by rw [UScalar.val_and, hmask.1]; rfl
+  have hmost : ((lane &&& seg) ||| (end_ &&& mask_)).val = (lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)) := by
+    rw [UScalar.val_or, hleast, hpart]
+  have hby_lt : by1.val < 32 := by rw [hby1]; exact Nat.mod_lt _ (by decide)
+  cases shuffle
+  · -- Up
+    simp only [nvShuffle, NV.Collective.shflSource, hby_eq, hend_eq, hseg_eq]
+    by_cases hge : by1.val ≤ lane.val
+    · rw [ite_is (show lane >= by1 from (UScalar.le_equiv _ _).mpr hge)]
+      apply WP.spec_bind (UScalar.sub_spec (x := lane) (y := by1) hge)
+      intro sub hsub
+      by_cases hin : ((lane &&& seg) ||| (end_ &&& mask_)).val ≤ sub.val
+      · rw [ite_is (show sub >= ((lane &&& seg) ||| (end_ &&& mask_)) from (UScalar.le_equiv _ _).mpr hin), WP.spec_ok]
+        have hok : decide (((lane.val : Int) - by1.val) ≥ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = true := by
+          rw [decide_eq_true_eq]; rw [hmost, hsub.1] at hin; omega
+        simp only [hok, ↓reduceIte, Prod.mk.injEq, and_true]; rw [hsub.1]; omega
+      · rw [ite_not (show ¬ sub >= ((lane &&& seg) ||| (end_ &&& mask_)) from fun h => hin ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
+        have hok : decide (((lane.val : Int) - by1.val) ≥ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = false := by
+          rw [decide_eq_false_iff_not]; rw [hmost, hsub.1] at hin; omega
+        simp only [hok, Bool.false_eq_true, ↓reduceIte]
+    · rw [ite_not (show ¬ lane >= by1 from fun h => hge ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
+      have hok : decide (((lane.val : Int) - by1.val) ≥ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = false := by
+        rw [decide_eq_false_iff_not]; omega
+      simp only [hok, Bool.false_eq_true, ↓reduceIte]
+  · -- Down
+    simp only [nvShuffle, NV.Collective.shflSource, hby_eq, hend_eq, hseg_eq]
+    apply WP.spec_bind (UScalar.add_spec (x := lane) (y := by1) (by simp only [UScalar.max, UScalarTy.numBits]; omega))
+    intro sum hsum
+    by_cases hin : sum.val ≤ ((lane &&& seg) ||| (end_ &&& mask_)).val
+    · rw [ite_is (show sum <= ((lane &&& seg) ||| (end_ &&& mask_)) from (UScalar.le_equiv _ _).mpr hin), WP.spec_ok]
+      have hok : decide (lane.val + by1.val ≤ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = true := by
+        rw [decide_eq_true_eq]; rwa [hmost, hsum] at hin
+      simp only [hok, ↓reduceIte, Prod.mk.injEq, and_true, hsum]; rfl
+    · rw [ite_not (show ¬ sum <= ((lane &&& seg) ||| (end_ &&& mask_)) from fun h => hin ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
+      have hok : decide (lane.val + by1.val ≤ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = false := by
+        rw [decide_eq_false_iff_not]; rwa [hmost, hsum] at hin
+      simp only [hok, Bool.false_eq_true, ↓reduceIte]
+  · -- Butterfly
+    simp only [nvShuffle, NV.Collective.shflSource, hby_eq, hend_eq, hseg_eq]
+    have hxor : (lane ^^^ by1).val = lane.val ^^^ by1.val := UScalar.val_xor lane by1
+    by_cases hin : (lane ^^^ by1).val ≤ ((lane &&& seg) ||| (end_ &&& mask_)).val
+    · rw [ite_is (show (lane ^^^ by1) <= ((lane &&& seg) ||| (end_ &&& mask_)) from (UScalar.le_equiv _ _).mpr hin), WP.spec_ok]
+      have hok : decide ((lane.val ^^^ by1.val) ≤ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = true := by
+        rw [decide_eq_true_eq]; rwa [hmost, hxor] at hin
+      simp only [hok, ↓reduceIte, Prod.mk.injEq, and_true, hxor]; rfl
+    · rw [ite_not (show ¬ (lane ^^^ by1) <= ((lane &&& seg) ||| (end_ &&& mask_)) from fun h => hin ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
+      have hok : decide ((lane.val ^^^ by1.val) ≤ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = false := by
+        rw [decide_eq_false_iff_not]; rwa [hmost, hxor] at hin
+      simp only [hok, Bool.false_eq_true, ↓reduceIte]
+  · -- Index
+    simp only [nvShuffle, NV.Collective.shflSource, hby_eq, hend_eq, hseg_eq]
+    have hidx : ((lane &&& seg) ||| (by1 &&& mask_)).val = (lane.val &&& seg.val) ||| (by1.val &&& (31 - seg.val)) := by
+      rw [UScalar.val_or, hleast, UScalar.val_and, hmask.1]; rfl
+    by_cases hin : ((lane &&& seg) ||| (by1 &&& mask_)).val ≤ ((lane &&& seg) ||| (end_ &&& mask_)).val
+    · rw [ite_is (show ((lane &&& seg) ||| (by1 &&& mask_)) <= ((lane &&& seg) ||| (end_ &&& mask_)) from (UScalar.le_equiv _ _).mpr hin), WP.spec_ok]
+      have hok : decide (((lane.val &&& seg.val) ||| (by1.val &&& (31 - seg.val))) ≤ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = true := by
+        rw [decide_eq_true_eq]; rwa [hmost, hidx] at hin
+      simp only [hok, ↓reduceIte, Prod.mk.injEq, and_true, hidx]; rfl
+    · rw [ite_not (show ¬ ((lane &&& seg) ||| (by1 &&& mask_)) <= ((lane &&& seg) ||| (end_ &&& mask_)) from fun h => hin ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
+      have hok : decide (((lane.val &&& seg.val) ||| (by1.val &&& (31 - seg.val))) ≤ ((lane.val &&& seg.val) ||| (end_.val &&& (31 - seg.val)))) = false := by
+        rw [decide_eq_false_iff_not]; rwa [hmost, hidx] at hin
+      simp only [hok, Bool.false_eq_true, ↓reduceIte]
 
 end Rime.Ptx.Semantics
