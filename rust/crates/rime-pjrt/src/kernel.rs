@@ -14,7 +14,7 @@ pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
-use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
+use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
     COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
     COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
@@ -552,7 +552,8 @@ pub(crate) fn admits_single_group_tgmm(
     let Ok(request) = plan_request(wanted, (device, deterministic))? else {
         return Ok(false);
     };
-    let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+    let admitted = plan_region_standalone_with_output_dims(&request)
+        .map_err(|why| Error::invalid(why.to_string()))?;
     let PlanOutcome::Accepted(plan) = admitted.outcome else {
         return Ok(false);
     };
@@ -764,8 +765,8 @@ impl Kernel {
             .encode()
             .map_err(|why| Error::invalid(format!("{}: {why}", narrow_req.composite_name)))?;
         let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key), move || {
-            let wide_admitted =
-                plan_region_with_output_dims(&wide_req).map_err(|why| Error::invalid(why.to_string()))?;
+            let wide_admitted = plan_region_standalone_with_output_dims(&wide_req)
+                .map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(wide_plan) = &wide_admitted.outcome else {
                 return Ok(false);
             };
@@ -774,8 +775,8 @@ impl Kernel {
             {
                 return Ok(false);
             }
-            let narrow_admitted =
-                plan_region_with_output_dims(&narrow_req).map_err(|why| Error::invalid(why.to_string()))?;
+            let narrow_admitted = plan_region_standalone_with_output_dims(&narrow_req)
+                .map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(narrow_plan) = &narrow_admitted.outcome else {
                 return Ok(false);
             };
@@ -827,7 +828,8 @@ impl Kernel {
     fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
-        let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+        let admitted = plan_region_standalone_with_output_dims(&request)
+            .map_err(|why| Error::invalid(why.to_string()))?;
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,

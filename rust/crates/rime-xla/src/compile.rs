@@ -822,7 +822,7 @@ mod tests {
     fn describes_native_plans_and_rejects_malformed_payloads() {
         let b300 = sm_target(10, 3, 8, 8);
         let plan_for = |req: RegionPlanRequest| -> Vec<u8> {
-            match plan_region(&req).unwrap() {
+            match crate::plan::plan_region_standalone(&req).unwrap() {
                 PlanOutcome::Accepted(plan) => plan.backend_config,
                 PlanOutcome::Declined(why) => {
                     panic!("expected accepted plan for {}, declined: {why}", req.composite_name)

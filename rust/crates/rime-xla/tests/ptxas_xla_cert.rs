@@ -510,7 +510,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         KernelArgBinding::Scratch { index: 0, byte_offset: 0 }, Res(0),
         ScalarU32(256), ScalarU32(256), ScalarU32(512),
     ];
-    let kn_b300 = CertCase {
+    let mut kn_b300 = CertCase {
         label: "gemm_bf16_b_layout_kn_b300",
         target: b300,
         operands: vec![tensor(Dtype::Bf16, &[2048, 512]), tensor(Dtype::Bf16, &[512, 2048])],
@@ -519,6 +519,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(2048), ScalarU32(2048), ScalarU32(512)],
         ..kn.clone()
     };
+    kn_b300.attrs.push(("requested_tile_m".into(), AttrValue::I64(256)));
     let mut kn_b300_split = CertCase {
         label: "gemm_bf16_b_layout_kn_b300_split",
         target: b300,
@@ -3028,7 +3029,11 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[320, 32768]),
             ],
             results: vec![tensor(Dtype::F32, &[8192, 320])],
-            attrs: vec![("output_dtype".into(), AttrValue::Str("f32".into())), ("persistent".into(), AttrValue::Bool(true))],
+            attrs: vec![
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+                ("persistent".into(), AttrValue::Bool(true)),
+                ("requested_tile_m".into(), AttrValue::I64(256)),
+            ],
             has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(8192), ScalarU32(320), ScalarU32(32768)],
         },
@@ -3042,7 +3047,11 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[8192, 32768]),
             ],
             results: vec![tensor(Dtype::F32, &[320, 8192])],
-            attrs: vec![("output_dtype".into(), AttrValue::Str("f32".into())), ("persistent".into(), AttrValue::Bool(true))],
+            attrs: vec![
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+                ("persistent".into(), AttrValue::Bool(true)),
+                ("requested_tile_m".into(), AttrValue::I64(64)),
+            ],
             has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(320), ScalarU32(8192), ScalarU32(32768)],
         },

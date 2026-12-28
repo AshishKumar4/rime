@@ -11,7 +11,7 @@ use rime_fusion::ir::{
 };
 
 use crate::XlaError;
-use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region};
+use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region, plan_region_standalone};
 use crate::stage4_bridge::device_facts;
 use crate::wire::{
     AttrValue, DeviceTarget, Dtype as WireDtype, RegionPlanRequest, RegionPlanResponse,
@@ -72,14 +72,27 @@ fn row_major_layout(rank: usize) -> Vec<u32> {
 /// [`plan_region`] at those exact shapes, attributes, and hardware target, returning `Ok(Some(plan))`
 /// iff accepted, `Ok(None)` iff declined (or unsupported dtype), and propagating real planning or
 /// contract errors as `Err`.
-pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Result<Option<RegionPlanResponse>, XlaError> {
+fn plan_replacement_for(
+    target: DeviceTarget,
+    rep: &Replacement,
+    standalone: bool,
+) -> Result<Option<RegionPlanResponse>, XlaError> {
     let Some(request) = replacement_request(target, rep) else {
         return Ok(None);
     };
-    match plan_region(&request)? {
+    let outcome = if standalone {
+        plan_region_standalone(&request)?
+    } else {
+        plan_region(&request)?
+    };
+    match outcome {
         PlanOutcome::Accepted(plan) => Ok(Some(plan)),
         PlanOutcome::Declined(_) => Ok(None),
     }
+}
+
+pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Result<Option<RegionPlanResponse>, XlaError> {
+    plan_replacement_for(target, rep, false)
 }
 
 fn replacement_request(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanRequest> {
@@ -110,14 +123,11 @@ pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> Resul
     Ok(plan_replacement(target, rep)?.is_some())
 }
 
-/// Runs `rime_fusion::rewrite_graph_with_admission` gated by BOTH [`plan_region`] AND a caller
-/// predicate `also(rep, plan)` (e.g. checking row-major operand/result layouts in `rime-pjrt`
-/// without calling `plan_region` twice), leaving declined candidates' nodes unclaimed while
-/// surfacing any real planning or contract error.
-pub fn rewrite_graph_admitted_with(
+fn rewrite_graph_admitted_mode(
     graph: &Graph,
     target: DeviceTarget,
     options: &RewriteOptions,
+    standalone: bool,
     also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
     graph.validate().map_err(XlaError::Wire)?;
@@ -136,7 +146,7 @@ pub fn rewrite_graph_admitted_with(
         if failure.borrow().is_some() {
             return false;
         }
-        match plan_replacement(target, rep) {
+        match plan_replacement_for(target, rep, standalone) {
             Ok(Some(plan)) => also(rep, &plan),
             Ok(None) => false,
             Err(err) => {
@@ -149,6 +159,29 @@ pub fn rewrite_graph_admitted_with(
         return Err(err);
     }
     Ok(plan)
+}
+
+/// Runs `rime_fusion::rewrite_graph_with_admission` gated by BOTH [`plan_region`] AND a caller
+/// predicate `also(rep, plan)`, leaving declined candidates' nodes unclaimed while surfacing any
+/// real planning or contract error.
+pub fn rewrite_graph_admitted_with(
+    graph: &Graph,
+    target: DeviceTarget,
+    options: &RewriteOptions,
+    also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
+) -> Result<RewritePlan, XlaError> {
+    rewrite_graph_admitted_mode(graph, target, options, false, also)
+}
+
+/// Standalone equivalent of [`rewrite_graph_admitted_with`] for `rime-pjrt`, using
+/// [`plan_region_standalone`] so plain dense BF16 products still lower natively.
+pub fn rewrite_graph_admitted_standalone_with(
+    graph: &Graph,
+    target: DeviceTarget,
+    options: &RewriteOptions,
+    also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
+) -> Result<RewritePlan, XlaError> {
+    rewrite_graph_admitted_mode(graph, target, options, true, also)
 }
 
 /// Runs [`rewrite_graph_admitted_with`] accepting every [`plan_region`]-admitted composite.
@@ -804,7 +837,10 @@ mod tests {
         );
         g_dot.outputs = vec![gd[0]];
         assert_eq!(g_dot.replaced_dot_flops(&[dot_id]), 2.0 * 128.0 * 256.0 * 512.0);
-        let plan_dot = rewrite_graph_admitted(&g_dot, target, &RewriteOptions::default()).expect("rewrite dot");
+        let plan_dot_xla = rewrite_graph_admitted(&g_dot, target, &RewriteOptions::default()).expect("rewrite dot xla");
+        assert!(plan_dot_xla.replacements.is_empty(), "plain BF16 dot on sm_103a defers to XLA reference");
+        let plan_dot = rewrite_graph_admitted_standalone_with(&g_dot, target, &RewriteOptions::default(), |_, _| true)
+            .expect("rewrite dot standalone");
         assert_eq!(plan_dot.replacements.len(), 1);
         assert_eq!(plan_dot.replacements[0].model_flops, 2.0 * 128.0 * 256.0 * 512.0);
         assert_eq!(plan_dot.replacements[0].hardware_flops, 2.0 * 128.0 * 256.0 * 512.0);
@@ -1192,10 +1228,31 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [128, 256])],
         );
         hg.outputs = vec![r17_s[0], hdot[0]];
-        let hreq = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: hg };
-        let henc = hreq.encode().expect("encode rank-17 RXGW");
+        // Plain BF16 Op::Dot on sm_103a defers to XLA's reference (0 replacements), while the same
+        // rank-17 RXGW payload rewrites to `rime.gemm` on Hopper (`sm_90a`).
+        let hreq_b300 = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: hg.clone() };
+        let henc = hreq_b300.encode().expect("encode rank-17 RXGW");
         let hdec = GraphRewriteRequest::decode(&henc).expect("decode rank-17 RXGW without static cap");
-        let hresp = rewrite_computation(&hdec).expect("rewrite rank-17 computation");
+        let hresp_b300 = rewrite_computation(&hdec).expect("rewrite rank-17 computation on sm_103a");
+        assert!(hresp_b300.plan.replacements.is_empty(), "plain BF16 dot on sm_103a must defer to XLA");
+
+        let h100_t = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 132,
+            clock_mhz: 1980,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 50 * 1024 * 1024,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 0,
+        };
+        let hresp = rewrite_computation(&GraphRewriteRequest {
+            target: h100_t,
+            options: RewriteOptions::default(),
+            graph: hg,
+        })
+        .expect("rewrite rank-17 computation on sm_90a");
         assert_eq!(hresp.plan.replacements.len(), 1);
         assert_eq!(hresp.plan.replacements[0].composite_name, "rime.gemm");
 
@@ -3044,8 +3101,8 @@ mod tests {
 
         let target = sm103_target();
         let opts = RewriteOptions::default();
-        let compile_rep = |rep: &rime_fusion::ir::Replacement| {
-            let plan = plan_replacement(target, rep)
+        let compile_rep_mode = |rep: &rime_fusion::ir::Replacement, standalone: bool| {
+            let plan = plan_replacement_for(target, rep, standalone)
                 .expect("Stage 4 plan_replacement must not error")
                 .expect("Stage 4 must admit replacement");
             let compiled = compile_kernel(&CompileKernelRequest {
@@ -3061,6 +3118,7 @@ mod tests {
             assert!(!compiled.launches.is_empty());
             (plan, compiled)
         };
+        let compile_rep = |rep: &rime_fusion::ir::Replacement| compile_rep_mode(rep, false);
 
         // 1. Pass ordering: `rime.attention(O_f32) -> Convert(bf16) -> Reshape -> Op::Dot(W_o)`
         //    must narrow `O` in `rime.attention` FIRST so `W_o` receives pure BF16 with NO
@@ -3102,9 +3160,14 @@ mod tests {
             let attn_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.attention").expect("fused attention");
             assert!(attn_rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
             assert_eq!(attn_rep.results[0].dtype, FusionDtype::Bf16);
-            let gemm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused W_o gemm");
+            assert!(
+                !plan.replacements.iter().any(|r| r.composite_name == "rime.gemm"),
+                "plain BF16 W_o on sm_103a defers to XLA reference while keeping narrowed BF16 attention"
+            );
+            let standalone = rewrite_graph_admitted_standalone_with(&g, target, &opts, |_, _| true).unwrap();
+            let gemm_rep = standalone.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("standalone W_o gemm");
             assert!(!gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "W_o must stay TMA-clean without prologue_a");
-            let (_, gemm_k) = compile_rep(gemm_rep);
+            let (_, gemm_k) = compile_rep_mode(gemm_rep, true);
             assert!(
                 gemm_k.launches[0].tma_descriptors.iter().any(|d| !d.is_result && d.buffer_index == 0)
                     && gemm_k.launches[0].tma_descriptors.iter().any(|d| !d.is_result && d.buffer_index == 1),

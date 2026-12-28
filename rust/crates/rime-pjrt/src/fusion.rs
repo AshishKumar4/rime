@@ -11,7 +11,7 @@ use rime_fusion::ir::{
     AttrVal, BinaryOp, CompareOp, DotDims, Dtype, Graph, Op as Fused, ReduceKind, Replacement, ScalarConst,
     Shape as Dims, UnaryOp, ValueId,
 };
-use rime_xla::fusion_wire::rewrite_graph_admitted_with;
+use rime_xla::fusion_wire::rewrite_graph_admitted_standalone_with;
 use rime_xla::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
 use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
 
@@ -30,7 +30,7 @@ pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, determinis
         let admitted = |found: &Replacement, plan: &RegionPlanResponse| {
             stored_by_rows(plan) && read.can_splice(program, found)
         };
-        let plan = rewrite_graph_admitted_with(&read.graph, *device, &options, admitted)
+        let plan = rewrite_graph_admitted_standalone_with(&read.graph, *device, &options, admitted)
             .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
         if plan.replacements.is_empty() {
             continue;

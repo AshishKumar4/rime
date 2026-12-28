@@ -354,7 +354,7 @@ fn gemm_chains(
     let row_k = 1024 / req.dtype.element_bits();
     let k_units = f64::from(plan.tile_k) / f64::from(row_k);
     // Hopper `wgmma` chain latencies are calibrated at one 128-byte K-row; Blackwell and Ampere
-    // retain `rc.9`'s per-step chain calibration until fitted to native B300 silicon measurements.
+    // retain per-step chain calibration until fitted to native silicon measurements.
     let hopper_mma_steps = steps * k_units;
     let columns = steps * f64::from(plan.tile_n);
     let hopper_columns = hopper_mma_steps * f64::from(plan.tile_n);
@@ -447,7 +447,7 @@ fn gemm_chains(
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             // Aux warps (`L_AUX_K` in `ring.rs`) settle non-TMA staged rows in parallel with
             // Warp 1's `tcgen05.mma` across multi-stage rings, serializing only at `stages == 1`.
-            // Plain TMA dense products have `fenced == 0 && !settles` and match `rc.9` exactly.
+            // Plain TMA dense products have `fenced == 0 && !settles`.
             let (fenced, settles) = if req.kind.is_tgmm() {
                 (0.0, false)
             } else {
@@ -994,8 +994,10 @@ fn remaining_sm_l1_bytes(
 fn staged_producer_chain(
     facts: &NvidiaTargetFacts,
     programs: i64,
+    resident: i64,
     producer_work: &Work,
     copier_threads: u32,
+    copier_ilp: f64,
     l1_stall_ops: f64,
     l2_stall_ops: f64,
 ) -> Option<Chain> {
@@ -1012,20 +1014,30 @@ fn staged_producer_chain(
     }
     let target = priced_target(facts).ok()?;
     let at = target.core_rates();
-    let schedulers = (target.spec().architecture().multiprocessor?.issue_per_clock as f64) / 32.0;
+    let mp = target.spec().architecture().multiprocessor?;
+    let schedulers = (mp.issue_per_clock as f64) / 32.0;
     if !(schedulers.is_finite() && schedulers > 0.0) {
         return None;
     }
     let copier_warps = (f64::from(copier_threads) / 32.0).max(1.0);
     let warp_scale = (schedulers / copier_warps).max(1.0);
+    let held_copier_warps =
+        (1.0 + mp.resident_issue_share * (resident.max(1) - 1) as f64) * copier_warps;
     let cta_programs = programs.max(1) as u64;
     let cta_work = producer_work
         .scaled_per_program(NonZeroU64::new(cta_programs).unwrap_or(NonZeroU64::MIN));
     let pu = units(&cta_work, at).0;
+    let lat = rime_facts::work::latency_bound(
+        &cta_work,
+        at,
+        target.spec(),
+        held_copier_warps * copier_ilp.max(1.0),
+    );
     let mut prod_secs = (pu.cuda * warp_scale)
         .max(pu.special * warp_scale)
         .max(pu.integer * warp_scale)
         .max(pu.issue * warp_scale)
+        .max(lat)
         .max(pu.on_chip)
         .max(pu.device);
     if (l1_stall_ops > 0.0 || l2_stall_ops > 0.0)
@@ -1323,6 +1335,7 @@ fn gemm_work(
     let mut extra_l2_bytes = 0.0;
     let mut producer_work = Work::default();
     let mut copier_threads = 0u32;
+    let mut copier_ilp = f64::from(per_piece_prod);
     let mut l1_stall_ops = 0.0;
     let mut l2_stall_ops = 0.0;
     let l1_cap_bytes = remaining_sm_l1_bytes(facts, plan, resident);
@@ -1457,6 +1470,8 @@ fn gemm_work(
                         l2_miss_frac,
                     );
                     let (widen_int, widen_fp, widen_conv) = if let Some(sc) = scaled_e2m1 {
+                        // `staging::emit_scaled_e2m1_codes` serializes every pair through `%r_sg_pa`/`%r_sg_pb` (ILP = 1).
+                        copier_ilp = 1.0;
                         scaled_e2m1_elem_work(sc, hold_piece)
                     } else {
                         // Exact `staging::emit_widen` ops (`staging.rs:1580-1615`).
@@ -1695,8 +1710,10 @@ fn gemm_work(
     if let Some(prod_chain) = staged_producer_chain(
         facts,
         programs,
+        resident,
         &producer_work,
         copier_threads,
+        copier_ilp,
         l1_stall_ops,
         l2_stall_ops,
     ) {
@@ -8214,7 +8231,7 @@ mod tests {
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
 
         // 1. B200 carries measured launch/fixed/handoff; B300 keeps its native pinned clock
-        //    without inferred B200 launch overhead (preserving rc.9 B300 split-K crossovers).
+        //    without inferred B200 launch overhead (preserving B300 split-K crossovers).
         let b200_hw = target_for_sm(TargetSm::Sm100a).unwrap();
         assert!(b200_hw.launch_seconds().is_some_and(|s| s > 0.0));
         assert!(b200_hw.fixed_seconds().is_some_and(|s| s > 0.0));
@@ -8922,6 +8939,54 @@ mod tests {
             clc_z > stat_z * 1.5,
             "CLC full-grid (256 tiles = 2 waves/SM) must charge 2x static persistent (148 CTAs = 1 wave/SM): clc={clc_z:?} stat={stat_z:?}",
         );
+
+        // (7) NVFP4 bank decode vs prefill routing (`staged_producer_chain` latency_bound):
+        //     on H100, small decode stays in-place while prefill (`4x512x128 @ 4096` and
+        //     `4x2048x768 @ 512..4096`) prices decoded BF16 WGMMA + decode below both
+        //     `prologue_b` and `nvfp4_w`; on B300, `4x512x128` stays in-place through 2048 rows.
+        for (gpu, facts, g, k, n, each, want_decoded) in [
+            ("H100", h100, 4u32, 512u32, 128u32, 128u32, false),
+            ("H100", h100, 4, 512, 128, 1024, false),
+            ("H100", h100, 4, 512, 128, 4096, true),
+            ("H100", h100, 4, 2048, 768, 512, true),
+            ("H100", h100, 4, 2048, 768, 1024, true),
+            ("H100", h100, 4, 2048, 768, 4096, true),
+            ("B300", b300, 4, 512, 128, 128, false),
+            ("B300", b300, 4, 512, 128, 2048, false),
+            ("B300", b300, 4, 512, 128, 4096, true),
+        ] {
+            let m = g * each;
+            let (_, pb_s, _, wo_s) = price_pair(facts, g, m, n, k, false, true);
+            let ord_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm, groups: g, output_dtype: GemmOutputDType::F32,
+                persistent: true, uses_pdl: false, ..request(m, n, k)
+            };
+            let ord_spec = crate::codegen::gemm::GroupedGemmSpec {
+                target_sm: facts.target_sm, req: ord_req, b_kn: false, b_parts: 1,
+                epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let ord_plan = crate::codegen::gemm::plan_grouped_gmm_called(
+                ord_spec, facts, crate::codegen::gemm::GroupedCall::default(),
+            )
+                .unwrap()
+                .launch_plan
+                .unwrap();
+            let ord_s = gemm_product_seconds(&ord_req, &ord_plan, &facts, false, Hooks::default(), false)
+                .unwrap()
+                .unwrap();
+            let target = priced_target(&facts).unwrap();
+            let rate = target.spec().memory_rate().unwrap();
+            let launch_s = target.spec().launch_seconds().unwrap_or_default();
+            let dec_s = launch_s + (f64::from(g) * f64::from(k) * f64::from(n) * (4.5 / 8.0 + 2.0)) / rate;
+            let best_packed = pb_s.min(wo_s);
+            let decoded_wins = ord_s + dec_s < best_packed;
+            assert_eq!(
+                decoded_wins, want_decoded,
+                "{gpu} {g}x{k}x{n} each={each}: wo={:.2}us pb={:.2}us ord+dec={:.2}us",
+                wo_s * 1e6, pb_s * 1e6, (ord_s + dec_s) * 1e6,
+            );
+        }
     }
 
     #[test]

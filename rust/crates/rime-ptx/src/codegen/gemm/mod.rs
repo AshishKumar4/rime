@@ -12634,10 +12634,11 @@ mod tests {
         let bw_k = emit_stage4_gemm_ptx_with_facts(bw_few, sm100).expect("Blackwell few-row A-box kernel");
         let tmap_a = bw_k.formal_abi.tma_expectations.iter().find(|t| t.param_index == 0).unwrap();
         assert_eq!(tmap_a.box_dim[1], 8, "Blackwell dense A-box clamps to req.m=8");
-        let bw_req8 = base_req(GemmKernelKind::Dense, 8, 4096, 4096, 1);
-        let bw_req64 = base_req(GemmKernelKind::Dense, 64, 4096, 4096, 1);
+        let bw_req8 = base_req(GemmKernelKind::Dense, 8, 128, 8192, 1);
+        let bw_req64 = base_req(GemmKernelKind::Dense, 64, 128, 8192, 1);
         let bw_p8 = derive_gemm_plan(bw_req8, sm100).unwrap();
         let bw_p64 = derive_gemm_plan(bw_req64, sm100).unwrap();
+        assert_eq!(super::persistent::dense_a_box_rows(&bw_req8, &bw_p8), 8);
         let s8 = gemm_product_seconds(&bw_req8, &bw_p8, &sm100, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
         let s64 = gemm_product_seconds(&bw_req64, &bw_p64, &sm100, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
         assert!(s8 < s64, "Blackwell A-box pricing should price 8 rows ({s8}) below 64 rows ({s64})");
