@@ -26,17 +26,14 @@ case "$crate" in
   rime-py)
     library=_rime
     extension=$library.abi3.so
-    manifest=rust/Cargo.toml
     ;;
   rime-xla)
     library=rime_xla
     extension=lib$library.so
-    manifest=rust/Cargo.toml
     ;;
   rime-pjrt-cuda)
     library=rime_pjrt_cuda
     extension=lib$library.so
-    manifest=rust/crates/rime-pjrt-cuda/Cargo.toml
     ;;
   *)
     echo "build_rust.sh: unsupported DEW_RUST_CRATE=$crate" >&2
@@ -382,7 +379,7 @@ while [ "$pinned" -eq 0 ]; do
   else
     rm -f "$home/src/licenses/highs-LICENSE"
   fi
-  set -- -q --release --locked --manifest-path "$manifest" -p "$crate"
+  set -- -q --release --locked --manifest-path rust/Cargo.toml -p "$crate"
   if [ -n "${DEW_RUST_GLIBC:-}" ]; then
     triple=$(uname -m)-unknown-linux-gnu
     set -- zigbuild "$@" --target "$triple.$DEW_RUST_GLIBC"

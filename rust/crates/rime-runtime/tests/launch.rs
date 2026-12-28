@@ -310,11 +310,15 @@ fn a_split_k_gemm_starts_from_zeros_and_reads_through_tensor_maps() {
         .filter(|param| param.len() == 128)
         .map(|map| (word(map, 0), [word(map, 16), word(map, 24)]))
         .collect();
-    // Innermost dimension first.
-    assert_eq!(
-        maps,
-        [(address(&a), [SPLIT_K[2], 128]), (address(&b), [SPLIT_K[2], 128])]
-    );
+    // Innermost dimension first: input maps A, B plus Blackwell TMA reduce-add output map Y when emitted.
+    let mut want = vec![
+        (address(&a), [SPLIT_K[2], 128]),
+        (address(&b), [SPLIT_K[2], 128]),
+    ];
+    if emitted.formal_abi.tma_expectations.len() == 3 {
+        want.push((address(&y), [SPLIT_K[1], SPLIT_K[0]]));
+    }
+    assert_eq!(maps, want);
     driver.assert_no_misuse();
 }
 

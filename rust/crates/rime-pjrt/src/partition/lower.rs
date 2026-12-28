@@ -141,14 +141,20 @@ impl Writer<'_> {
         own
     }
 
+    /// Transfers `from`'s origin metadata (source location, remat path, checkpoint labels) onto
+    /// `to` if `to` does not already carry one.
+    fn copy_origin(&mut self, from: Value, to: Value) {
+        if let Some(origin) = self.from.origins.get(&from) {
+            self.to.origins.entry(to).or_insert_with(|| origin.clone());
+        }
+    }
+
     /// That what the device has of `value`, split as `held` says, is `own`, which was made where `value` was, unless it
     /// is what was made before.
     fn know(&mut self, value: Value, held: Held, own: Value) {
         let innermost = self.innermost();
         self.scopes[innermost].known.insert((value, held), own);
-        if let Some(origin) = self.from.origins.get(&value) {
-            self.to.origins.entry(own).or_insert_with(|| origin.clone());
-        }
+        self.copy_origin(value, own);
     }
 
     /// What `held` says that the device has of `value`.
@@ -583,6 +589,7 @@ impl Writer<'_> {
                 None => shape.dims.clone(),
             });
             let own = writer.value(element, dims);
+            writer.copy_origin(*value, own);
             names.insert(*value, own);
             own
         };

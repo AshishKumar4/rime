@@ -21,7 +21,8 @@ jobs:
     env:
       RIME_AUDIT: "1"
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
     steps:
       - &checkout
         uses: actions/checkout@v4
@@ -30,8 +31,14 @@ jobs:
         with:
           enable-cache: false
 
+      - id: lock
+        name: Name the crates it downloads
+        run: |
+          digest=$(python3 tools/rust_inputs.py lock-digest rust/Cargo.lock)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - &cache
-        name: Cache runtime Rust toolchain and registry
+        name: Cache shared Rust toolchain, registry, and HiGHS
         uses: actions/cache@v4
         with:
           path: |
@@ -39,18 +46,17 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}
-          restore-keys: runtime-${{ runner.os }}-
+            ~/.cache/dew/rust/highs
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ steps.lock.outputs.digest }}
+          restore-keys: rime-rust-base-
 
       - name: Restore the runtime's Cargo target
         id: runtime-target
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target-runtime
-          key: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}-
-            runtime-target-${{ runner.os }}-
+          key: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
 
       - name: Give unchanged sources the times they were built with
         run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target-runtime/source-times.json
@@ -134,15 +140,16 @@ jobs:
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target-runtime/source-times.json
 
-      - name: Keep the runtime's Cargo target, on main or where there was none
-        if: (github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true') || steps.runtime-target.outputs.cache-matched-key == ''
+      - name: Keep main's runtime target for every branch
+        if: github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target-runtime
           key: ${{ steps.runtime-target.outputs.cache-primary-key }}
 
-      - name: Keep the emulated GPUs' recorded launches, on main or where there were none
-        if: steps.jax-cuda.outputs.recorded != '0' && (github.ref == 'refs/heads/main' || steps.launch-cache.outputs.cache-matched-key == '')
+      # Some 30 MB, and most of what a branch's next run has to do again.
+      - name: Keep the emulated GPUs' recorded launches
+        if: steps.jax-cuda.outputs.recorded != '0'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/nvgpu-launch-cache

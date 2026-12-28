@@ -616,6 +616,9 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             "requested_splits" if !grouped => {
                 let AttrVal::I64(_) = v else { return None };
             }
+            "explicit" if !grouped => {
+                let AttrVal::Bool(_) = v else { return None };
+            }
             "out_tensor_scale" if !grouped => {
                 let AttrVal::F64(_) = v else { return None };
             }

@@ -99,6 +99,8 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
     expected_1 = rime.facts_launch_seconds(work, 74, b200, resident=1, warps=4.0)
     assert quoted["total"] == pytest.approx(expected_0 + expected_1)
     assert quoted["by_kernel"] == {"gemm": pytest.approx(quoted["total"])}
+    assert "per_kernel" not in quoted
+    assert quoted["launch_inputs"][0]["work"] is work
     assert quoted["launch_inputs"][0]["live_regs"] == 128.0
     assert quoted["launch_inputs"][0]["shared_bytes_cta"] == 65536
     assert "shared_bytes_cta" not in quoted["launch_inputs"][1]
@@ -107,6 +109,22 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
             b200, "gemm", quoted["launch_inputs"], quoted["total"], profile=prof
         )
     )
+    minimal = rime.facts_quote_emitted(launches, b200, by_kernel=False)
+    assert minimal["total"] == pytest.approx(quoted["total"])
+    assert "by_kernel" not in minimal and "per_kernel" not in minimal
+    nameless = rime.facts_quote_emitted(
+        [{"work": work, "programs": 148, "resident": 2, "warps": 8.0, "live_regs": 128.0, "shared_bytes_cta": 65536}],
+        b200,
+        family="gemm",
+        profile=prof,
+        by_kernel=False,
+    )
+    assert nameless["total"] == pytest.approx(expected_0)
+    assert nameless["launch_inputs"][0]["work"] is work
+    assert "by_kernel" not in nameless and "per_kernel" not in nameless
+    ordered = rime.facts_quote_emitted(launches, b200, by_kernel=False, per_kernel=True)
+    assert "by_kernel" not in ordered
+    assert ordered["per_kernel"] == [("gemm", pytest.approx(expected_0)), ("gemm", pytest.approx(expected_1))]
     assert rime.facts_calibrated_seconds("unknown-device", "gemm", quoted["launch_inputs"], 0.003) == 0.003
 
     # Direct fused-equation pricing applies min_kernels launch floor, semantic CSE dedup, and strict validation.

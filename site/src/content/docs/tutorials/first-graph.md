@@ -10,7 +10,7 @@ This tutorial walks through Stage 1 of Rime (`rime-facts` and `rime-canon`): que
 ```sh
 git clone https://github.com/AshishKumar4/rime.git
 cd rime
-cargo test --manifest-path rust/Cargo.toml --workspace --release
+cargo test --manifest-path rust/Cargo.toml --release
 ```
 
 The workspace pins its Rust toolchain in `rust-toolchain.toml` and builds identically on Linux x86-64 and aarch64.

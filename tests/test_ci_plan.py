@@ -15,20 +15,17 @@ from unittest import TestCase
 from tools.ci.plan import (
     JOB_NAME_TO_CELL,
     RUST_SHARD_COUNT,
-    _diff_paths_no_renames,
     compute_ci_plan,
+    credit,
     extract_passed_cells,
-    merged_branch,
-    unread,
+    seeds,
 )
 from tools.ci import source_times
 from tools.ci.setup_env import build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
-    collect_active_cargo_hashes,
     pack_bundle,
     parse_cargo_messages,
     partition_manifest,
-    prune_stale_target_artifacts,
     run_bundle,
 )
 
@@ -82,15 +79,11 @@ class MergeCreditTests(TestCase):
         _git(repo, "checkout", "-q", "main")
         write(main)
         _git(repo, "commit", "-qm", "main")
-        before = _git(repo, "rev-parse", "HEAD")
         _git(repo, "merge", "-q", "--no-ff", "--no-edit", "topic")
         if amend:
             write(amend)
             _git(repo, "commit", "-q", "--amend", "--no-edit")
-        head = _git(repo, "rev-parse", "HEAD")
-        self.assertEqual(merged_branch(repo, head, before), branch)
-        self.assertIsNone(merged_branch(repo, before, branch))
-        return unread(_diff_paths_no_renames(repo, branch, head), self.CELLS)
+        return credit(repo, "HEAD", [("1", branch), ("2", "0" * 40)], lambda _: JOB_NAME_TO_CELL)
 
     def test_a_branchs_run_is_credited_for_the_cells_that_read_nothing_main_changed(self):
         # In the first, main changes a method and the branch calls it from a file of another crate: each compiles alone and
@@ -120,6 +113,27 @@ class MergeCreditTests(TestCase):
                 repo = Path(tmp)
                 _init_repo(repo, {old: module})
                 self.assertEqual(self.credited(repo, topic=topic, main=main, amend=amend) & {"rust-1", "rust-clippy"}, set())
+
+    def test_a_branch_runs_again_only_the_cells_that_read_what_it_changed_since_each_passed(self):
+        jobs = {"1": ["Miri UB checks", "Verus SMT verification", "Build, test & package (linux-x86_64, packages)"],
+                "2": ["Aeneas Lean 4 proofs & audit"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            first = _init_repo(repo, {"rust/lib.rs": "a\n", "rust/lean/Rime.lean": "a\n", "tests/test_calibrator.py": "a\n"})
+            for path in ("rust/lean/Rime.lean", "tests/test_calibrator.py"):
+                (repo / path).write_text("b\n")
+                _git(repo, "commit", "-qam", path)
+            second = _git(repo, "rev-parse", "HEAD~1")
+            runs = [("2", second), ("1", first)]
+            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), {"lean", "miri", "verus"})
+            (repo / "rust/lib.rs").write_text("b\n")
+            _git(repo, "commit", "-qam", "lib")
+            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), set())
+
+    def test_main_builds_what_a_new_lock_leaves_no_branch_to_start_from(self):
+        self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "docs/a.md"}), set())
+        for path in ("rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"):
+            self.assertEqual(seeds({path}), {"rust-1", "rust-2", "rust-3", "rust-4", "rust-5", "rust-clippy", "runtime"}, path)
 
 
 class CiMatrixDerivationTests(TestCase):
@@ -637,65 +651,6 @@ raise SystemExit(1 if failed else 0)
                     helpers={},
                     out_path=root / "empty.tar.zst",
                 )
-
-    def test_prune_stale_target_artifacts_keeps_active_and_reclaims_old_hashes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "target"
-            rel = target / "release"
-            active_lib = "0123456789abcdef"
-            active_bs = "fedcba9876543210"
-            stale_hash = "aaaaaaaaaaaaaaaa"
-
-            for p in (
-                rel / "deps" / f"librime_ptx-{active_lib}.rlib",
-                rel / "deps" / f"rime_ptx-{active_lib}.d",
-                rel / "deps" / f"librime_ptx-{stale_hash}.rlib",
-                rel / "deps" / "unhashed_keep.txt",
-                rel / "build" / f"rime-highs-{active_bs}" / "out" / "libhighs.a",
-                rel / "build" / f"rime-highs-{stale_hash}" / "out" / "libhighs.a",
-                rel / ".fingerprint" / f"rime-ptx-{active_lib}" / "lib-rime_ptx",
-                rel / ".fingerprint" / f"rime-ptx-{stale_hash}" / "lib-rime_ptx",
-            ):
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(b"payload")
-
-            lines = [
-                json.dumps(
-                    {
-                        "reason": "compiler-artifact",
-                        "filenames": [str(rel / "deps" / f"librime_ptx-{active_lib}.rlib")],
-                    }
-                ),
-                json.dumps(
-                    {
-                        "reason": "build-script-executed",
-                        "out_dir": str(rel / "build" / f"rime-highs-{active_bs}" / "out"),
-                    }
-                ),
-            ]
-            active = collect_active_cargo_hashes(lines)
-            self.assertEqual(active, {active_lib, active_bs})
-
-            # Below safety threshold, nothing is deleted.
-            removed0, _ = prune_stale_target_artifacts(
-                target, profile="release", active_hashes=active, min_active_hashes=5
-            )
-            self.assertEqual(removed0, 0)
-            self.assertTrue((rel / "deps" / f"librime_ptx-{stale_hash}.rlib").exists())
-
-            removed, reclaimed = prune_stale_target_artifacts(
-                target, profile="release", active_hashes=active, min_active_hashes=2
-            )
-            self.assertEqual(removed, 3)
-            self.assertGreater(reclaimed, 0)
-            self.assertTrue((rel / "deps" / f"librime_ptx-{active_lib}.rlib").exists())
-            self.assertTrue((rel / "deps" / f"rime_ptx-{active_lib}.d").exists())
-            self.assertTrue((rel / "deps" / "unhashed_keep.txt").exists())
-            self.assertTrue((rel / "build" / f"rime-highs-{active_bs}" / "out" / "libhighs.a").exists())
-            self.assertTrue((rel / ".fingerprint" / f"rime-ptx-{active_lib}" / "lib-rime_ptx").exists())
-            self.assertFalse((rel / "deps" / f"librime_ptx-{stale_hash}.rlib").exists())
-            self.assertFalse((rel / "build" / f"rime-highs-{stale_hash}").exists())
-            self.assertFalse((rel / ".fingerprint" / f"rime-ptx-{stale_hash}").exists())
 
 
 class SourceTimesTests(TestCase):

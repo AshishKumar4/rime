@@ -4175,16 +4175,6 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
-        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
-            for (tag, tm, tn, ep, b_kn, want_cl) in [
-                ("bw_amcast_g1_cl4_bkn", 64u32, 64u32, GemmEpilogue::Plain, true, 4u32),
-                ("bw_amcast_g2_cl8_kminor", 256, 128, GemmEpilogue::Plain, false, 8),
-                ("bw_amcast_g2_cl8_bkn", 256, 64, GemmEpilogue::Plain, true, 8),
-                ("bw_amcast_g2_cl8_swiglu", 256, 128, GemmEpilogue::SwigluPacked, true, 8),
-            ] {
-                cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
-            }
-        }
         report
     });
     if ptxas_supports_target(version, TargetSm::Sm86) {
