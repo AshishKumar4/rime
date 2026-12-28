@@ -219,12 +219,48 @@ impl IndexerScoresSpec {
         Self { target_sm, dtype, rows, queries, heads, width, total_keys, chunk, paged, live, offset, uses_pdl }
     }
 
+    const fn m_ladder(self, backend: IndexerBackend, pack_heads: bool) -> &'static [u32] {
+        match backend {
+            IndexerBackend::MmaSync => {
+                if pack_heads || self.queries <= 16 {
+                    &[16]
+                } else if self.queries <= 32 {
+                    &[32, 16]
+                } else {
+                    &[64, 32, 16]
+                }
+            }
+            IndexerBackend::HopperWgmma | IndexerBackend::BlackwellTcgen05 => {
+                if pack_heads {
+                    &[]
+                } else if self.queries > 64 {
+                    &[128, 64]
+                } else {
+                    &[64]
+                }
+            }
+        }
+    }
+
     fn try_layout_candidate(
         self,
         backend: IndexerBackend,
         (pack_heads, h_step, head_iters): (bool, u32, u32),
         (block_m, block_k, k_chunk, k_resident, d_pad): (u32, u32, u32, bool, u32),
     ) -> Result<IndexerLayout, AttentionPlanError> {
+        if !matches!(block_k, 64 | 128)
+            || k_chunk == 0
+            || !k_chunk.is_multiple_of(16)
+            || !self.m_ladder(backend, pack_heads).contains(&block_m)
+        {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        let checked_align = |bytes: u32, align: u32| -> Result<u32, AttentionPlanError> {
+            bytes
+                .checked_add(align - 1)
+                .map(|v| v & !(align - 1))
+                .ok_or(AttentionPlanError::SmemBudgetExceeded)
+        };
         let q_tiles = if pack_heads { 1 } else { self.queries.div_ceil(block_m) };
         let k_tiles = self.chunk.div_ceil(block_k);
         let (grid_axis_x, grid) = select_grid(self.rows, q_tiles, k_tiles)?;
@@ -243,18 +279,27 @@ impl IndexerScoresSpec {
         match backend {
             IndexerBackend::MmaSync => {
                 let (m_warps, n_warps) = match (block_m, block_k) {
-                    (16, _) => (1u32, 4u32),
-                    (_, 128) => (2u32, 4u32),
-                    (_, 64) => (2u32, 2u32),
+                    (16, 64 | 128) => (1u32, 4u32),
+                    (32 | 64, 128) => (2u32, 4u32),
+                    (32 | 64, 64) => (2u32, 2u32),
                     _ => return Err(AttentionPlanError::TileUnsupportedOnFamily),
                 };
                 let threads = m_warps * n_warps * 32;
                 let m_tiles = (block_m / m_warps) / 16;
                 let n_tiles = (block_k / n_warps) / 8;
                 // Odd multiple of 16 bytes (`+8` 16-bit elements = `+16 B`) avoids bank conflicts on `ldmatrix` and `cp.async.cg`.
-                let stride_bytes = (k_chunk + 8) * 2;
-                let k_stage_bytes = align_up(block_k * stride_bytes, 16);
-                let q_stage_bytes = align_up(block_m * stride_bytes, 16);
+                let stride_bytes = k_chunk
+                    .checked_add(8)
+                    .and_then(|e| e.checked_mul(2))
+                    .ok_or(AttentionPlanError::SmemBudgetExceeded)?;
+                let k_stage_bytes = checked_align(
+                    block_k.checked_mul(stride_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
+                    16,
+                )?;
+                let q_stage_bytes = checked_align(
+                    block_m.checked_mul(stride_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
+                    16,
+                )?;
                 let mut sm = SmemStorage::new(16).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let k_off = sm.tile(k_stages, k_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let q_off = sm.tile(q_stages, q_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
@@ -271,12 +316,10 @@ impl IndexerScoresSpec {
                 })
             }
             IndexerBackend::HopperWgmma | IndexerBackend::BlackwellTcgen05 => {
-                if pack_heads || !matches!(block_m, 64 | 128) || !matches!(block_k, 64 | 128) || !k_chunk.is_multiple_of(16) {
-                    return Err(AttentionPlanError::TileUnsupportedOnFamily);
-                }
                 let swizzle = derive_gemm_swizzle(backend.isa_family(), self.dtype, k_chunk);
                 let atom_bytes = tma_atom_bytes(self.dtype, swizzle, k_chunk);
-                if atom_bytes < 16 || !(k_chunk * 2).is_multiple_of(atom_bytes) {
+                let row_bytes = k_chunk.checked_mul(2).ok_or(AttentionPlanError::SmemBudgetExceeded)?;
+                if atom_bytes < 16 || !row_bytes.is_multiple_of(atom_bytes) {
                     return Err(AttentionPlanError::TileUnsupportedOnFamily);
                 }
                 let threads = match backend {
@@ -303,20 +346,20 @@ impl IndexerScoresSpec {
                 let meta0_off = valid_off + block_k * 4;
                 let meta1_off = if self.paged.is_some() { meta0_off + block_k * 4 } else { meta0_off };
                 let hdr_bytes = align_up(meta1_off + block_k * 4, 1024);
-                let k_stage_bytes = align_up(
-                    block_k.checked_mul(k_chunk).and_then(|e| e.checked_mul(2)).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
+                let k_stage_bytes = checked_align(
+                    block_k.checked_mul(row_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
                     1024,
-                );
-                let q_stage_bytes = align_up(
-                    block_m.checked_mul(k_chunk).and_then(|e| e.checked_mul(2)).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
+                )?;
+                let q_stage_bytes = checked_align(
+                    block_m.checked_mul(row_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
                     1024,
-                );
+                )?;
                 let mut sm = SmemStorage::new(1024).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let _ = sm.tile(1, hdr_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let k_off = sm.tile(k_stages, k_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let q_off = sm.tile(q_stages, q_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 Ok(IndexerLayout {
-                    swizzle, atom_bytes, threads, tmem_columns, s_slots, stride_bytes: k_chunk * 2,
+                    swizzle, atom_bytes, threads, tmem_columns, s_slots, stride_bytes: row_bytes,
                     k_stage_bytes, q_stage_bytes, k_full_off, q_full_off, q_empty_off, s_full_off, s_empty_off,
                     tmem_slot_off, k_off, q_off, valid_off, meta0_off, meta1_off, smem_bytes: sm.bytes(), ..base
                 })
@@ -403,18 +446,7 @@ impl IndexerScoresSpec {
 
     fn layout(self, facts: NvidiaTargetFacts) -> Result<IndexerLayout, AttentionPlanError> {
         let (d_pad_16, pack_heads, h_step, head_iters) = self.validate_dimensions()?;
-        let pref_m = if pack_heads || self.queries <= 16 {
-            16u32
-        } else if self.queries <= 32 {
-            32u32
-        } else {
-            64u32
-        };
-        let m_ladder: &[u32] = match pref_m {
-            64 => &[64, 32, 16],
-            32 => &[32, 16],
-            _ => &[16],
-        };
+        let m_ladder = self.m_ladder(IndexerBackend::MmaSync, pack_heads);
         let d_pad_64 = align_up(self.width, 64);
         // Generate all K-resident and 2-stage 64-col streaming candidates across `MmaSync` and the
         // target's native `wgmma`/`tcgen05` tensor-core backend, filter by hardware SMEM/TMEM/thread
@@ -438,7 +470,7 @@ impl IndexerScoresSpec {
             _ => None,
         };
         if let Some(nb) = native_backend {
-            let native_m: &[u32] = if self.queries > 64 { &[128, 64] } else { &[64] };
+            let native_m = self.m_ladder(nb, pack_heads);
             for &bk in &[128u32, 64] {
                 for &bm in native_m {
                     candidates.push((nb, bm, bk, d_pad_16, true, d_pad_16));

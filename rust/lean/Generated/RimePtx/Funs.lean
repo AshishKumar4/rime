@@ -8748,13 +8748,12 @@ def codegen.attention.plan.prefill_ring_stages
       let i4 ← codegen.legalize.ring_stages step
       codegen.attention.plan.at_most i4 refilled
 
-/-- [rime_ptx::codegen::attention::plan::blackwell_fwd_promote_2cta_threads]:
+/-- [rime_ptx::codegen::attention::plan::blackwell_fwd_fits_2cta]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
-def codegen.attention.plan.blackwell_fwd_promote_2cta_threads
+def codegen.attention.plan.blackwell_fwd_fits_2cta
   (facts : codegen.legalize.NvidiaTargetFacts) (cta_div : Std.U32)
-  (block_kv : Std.U32) (threads_per_block : Std.U32) (tmem_columns : Std.U32)
-  (smem_bytes : Std.U32) :
-  Result Std.U32
+  (block_kv : Std.U32) (tmem_columns : Std.U32) (smem_bytes : Std.U32) :
+  Result Bool
   := do
   let b ←
     match facts.family with
@@ -8768,21 +8767,45 @@ def codegen.attention.plan.blackwell_fwd_promote_2cta_threads
     then
       if block_kv <= 64#u32
       then
-        if threads_per_block = 192#u32
+        if tmem_columns <= 256#u32
         then
-          if tmem_columns <= 256#u32
-          then
-            let i ← lift (UScalar.cast .U64 smem_bytes)
-            let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
-            let i2 ← i + i1
-            let i3 ← i2 * 2#u64
-            let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
-            if i3 <= i4
-            then ok 256#u32
-            else ok threads_per_block
-          else ok threads_per_block
-        else ok threads_per_block
-      else ok threads_per_block
+          let i ← lift (UScalar.cast .U64 smem_bytes)
+          let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
+          let i2 ← i + i1
+          let i3 ← i2 * 2#u64
+          let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
+          ok (i3 <= i4)
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [rime_ptx::codegen::attention::plan::blackwell_fwd_promote_2cta_threads]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.blackwell_fwd_promote_2cta_threads
+  (facts : codegen.legalize.NvidiaTargetFacts) (cta_div : Std.U32)
+  (block_kv : Std.U32) (threads_per_block : Std.U32) (tmem_columns : Std.U32)
+  (smem_bytes : Std.U32) :
+  Result Std.U32
+  := do
+  if threads_per_block = 192#u32
+  then
+    let b ←
+      codegen.attention.plan.blackwell_fwd_fits_2cta facts cta_div block_kv
+        tmem_columns smem_bytes
+    if b
+    then
+      if tmem_columns <= 128#u32
+      then
+        let i ← lift (UScalar.cast .U64 smem_bytes)
+        let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
+        let i2 ← i + i1
+        let i3 ← i2 * 3#u64
+        let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
+        if i3 <= i4
+        then ok threads_per_block
+        else ok 256#u32
+      else ok 256#u32
     else ok threads_per_block
   else ok threads_per_block
 

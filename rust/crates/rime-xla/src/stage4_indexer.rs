@@ -484,9 +484,20 @@ mod tests {
             dense_compiled.launches[0].tma_descriptors.is_empty(),
             "alternate carried backend must compile directly instead of re-ranking to the original backend"
         );
-        alt_dec.selection.backend = IndexerBackend::HopperWgmma;
-        alt_compile.backend_config = alt_dec.encode();
-        assert!(compile_kernel(&alt_compile).is_err(), "illegal target backend in carried selection must fail");
+        // Reject malformed wire selections without panicking: zero dims, off-ladder tiles, and wrong target backend.
+        for bad_sel in [
+            IndexerSelectedLayout { block_m: 0, ..alt_dec.selection },
+            IndexerSelectedLayout { block_k: 0, ..alt_dec.selection },
+            IndexerSelectedLayout { k_chunk: 0, ..alt_dec.selection },
+            IndexerSelectedLayout { backend: IndexerBackend::MmaSync, block_m: 24, block_k: 64, k_chunk: 64, k_resident: true },
+            IndexerSelectedLayout { backend: IndexerBackend::MmaSync, block_m: 16, block_k: 32, k_chunk: 64, k_resident: true },
+            IndexerSelectedLayout { backend: IndexerBackend::BlackwellTcgen05, block_m: 128, block_k: 64, k_chunk: 64, k_resident: true },
+            IndexerSelectedLayout { backend: IndexerBackend::HopperWgmma, block_m: 64, block_k: 64, k_chunk: 64, k_resident: true },
+        ] {
+            alt_dec.selection = bad_sel;
+            alt_compile.backend_config = alt_dec.encode();
+            assert!(compile_kernel(&alt_compile).is_err(), "malformed selection {bad_sel:?} must fail");
+        }
 
         // 2. Paged F16 single-token decode (head-packed) with boundary-split `per=6, size=32` (`ceil(32/6)=6` entries/page,
         // `count = 8*32/6 = 42` default total_keys) + live + unaligned D=20.
@@ -520,6 +531,17 @@ mod tests {
         let paged_compiled = compile_kernel(&with_layouts(&paged_req, &paged_plan)).unwrap();
         assert_eq!(paged_compiled.launches.len(), 1);
         assert_eq!(paged_compiled.launches[0].grid_dims, [1, 1, 4]);
+        // Packed-head decode (`S=1, H=8`) must reject non-16 MmaSync tiles and non-MmaSync backends.
+        for bad_packed in [
+            IndexerSelectedLayout { backend: IndexerBackend::MmaSync, block_m: 32, block_k: 64, k_chunk: 32, k_resident: true },
+            IndexerSelectedLayout { backend: IndexerBackend::BlackwellTcgen05, block_m: 64, block_k: 64, k_chunk: 32, k_resident: true },
+        ] {
+            let mut bad_pg = paged_dec;
+            bad_pg.selection = bad_packed;
+            let mut bad_req = with_layouts(&paged_req, &paged_plan);
+            bad_req.backend_config = bad_pg.encode();
+            assert!(compile_kernel(&bad_req).is_err(), "packed decode selection {bad_packed:?} must fail");
+        }
 
         // 3. Low-SMEM L4 (`101,376 B`) D=256 S=64 H=2 and large-batch B=65,536 + U32 live/offset roundtrip.
         let l4 = DeviceTarget {

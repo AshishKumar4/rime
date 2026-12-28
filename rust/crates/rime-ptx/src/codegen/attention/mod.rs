@@ -739,6 +739,9 @@ impl AttentionCodegenSpec {
             max_smem_bytes: facts.max_smem_bytes.saturating_sub(hopper_hdr_extra),
         })
         .map_err(|err| self.plan_error(err))?;
+        if is_blackwell_dc && let Some(single) = self.single_visit() {
+            res.tmem_columns = single.columns;
+        }
         if self.persistent_decode() {
             // 4 softmax warps (WG0) + 4 dedicated producer/MMA warps (WG1: Q, K, V, MMA) with zero warp divergence.
             res.threads_per_block = 256;
@@ -751,9 +754,9 @@ impl AttentionCodegenSpec {
             if let Some(choice) = blackwell_fwd_choice(input) {
                 res.smem_bytes = choice.smem_bytes;
             }
-            // When a 1-consumer Blackwell forward CTA (`192` threads) fits 2 CTAs/SM in SMEM + TMEM
-            // with `block_kv <= 64`, round the producer group to a full warpgroup (`256` threads) so
-            // `setmaxnreg (40, 208)` + `.minnctapersm 2` sustains 2 CTAs/SM with zero spills.
+            // When a 1-consumer Blackwell forward CTA (`192` threads) has exact 2-CTA/SM residency
+            // in SMEM + TMEM with `block_kv <= 64`, round the producer group to a full warpgroup
+            // (`256` threads) so `setmaxnreg (40, 208)` + `.minnctapersm 2` sustains 2 CTAs/SM.
             let unused_codes_192 =
                 codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
             if plan::blackwell_fwd_promote_2cta_threads(
@@ -799,9 +802,6 @@ impl AttentionCodegenSpec {
                     .checked_add(hdr_extra)
                     .ok_or(IsaLegalityError::ArithmeticOverflow)?;
             }
-        }
-        if is_blackwell_dc && let Some(single) = self.single_visit() {
-            res.tmem_columns = single.columns;
         }
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
@@ -1381,7 +1381,7 @@ pub fn emit_attention_ptx_with_facts(
     let threads_per_block = planned.threads_per_block;
     let mut kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            build_blackwell_tcgen05_attn_kernel(spec, &plan, planned.smem_bytes, tmem_columns, threads_per_block)
+            build_blackwell_tcgen05_attn_kernel(spec, &plan, facts, planned.smem_bytes, tmem_columns, threads_per_block)
         }
         (AttentionDirection::Forward, NvidiaIsaFamily::HopperWgmmaTma) => {
             build_hopper_wgmma_attn_kernel(spec, threads_per_block)
@@ -5077,6 +5077,28 @@ fn emit_publish_fwd_sparse_meta(
     body.push("bar.warp.sync 0xffffffff;".into());
 }
 
+/// Shared predicate for whether a 1-CTA Blackwell forward CTA runs in 2-CTA/SM `setmaxnreg (40, 208)`
+/// mode (persistent decode whenever `>= 2` CTAs/SM fit; non-persistent only when promoted at exact 2 CTAs/SM).
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn blackwell_fwd_two_cta_resident(
+    facts: NvidiaTargetFacts,
+    cta_div: u32,
+    persistent: bool,
+    block_kv: u32,
+    consumers: u32,
+    threads_per_block: u32,
+    tmem_columns: u32,
+    smem_bytes: u32,
+) -> bool {
+    threads_per_block == 256
+        && consumers == 1
+        && if persistent {
+            plan::blackwell_fwd_fits_2cta(facts, cta_div, block_kv, tmem_columns, smem_bytes)
+        } else {
+            plan::blackwell_fwd_promote_2cta_threads(facts, cta_div, block_kv, 192, tmem_columns, smem_bytes) == 256
+        }
+}
+
 /// Shared `setmaxnreg` `(producer, consumer)` register budgets for 1-CTA Blackwell forward
 /// (`persistent_decode`, 2-CTA-resident promoted `256`-thread CTAs, and multi-consumer `idle_warps > 0` CTAs).
 pub(crate) fn blackwell_fwd_setmaxnreg(
@@ -5109,6 +5131,7 @@ pub(crate) fn blackwell_fwd_setmaxnreg(
 fn build_blackwell_tcgen05_attn_kernel(
     spec: &AttentionCodegenSpec,
     plan: &LegalizedIsaPlan,
+    facts: NvidiaTargetFacts,
     smem_bytes: u32,
     tmem_columns: u32,
     threads_per_block: u32,
@@ -5181,11 +5204,16 @@ fn build_blackwell_tcgen05_attn_kernel(
     let q_off = smem_cfg.q_off;
     let kv_base = smem_cfg.kv_base;
     let v_base = smem_cfg.v_base;
-    let two_cta_resident = threads_per_block == 256
-        && consumers == 1
-        && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
-            plan::blackwell_fwd_promote_2cta_threads(f, cta_group, spec.block_kv, 192, tmem_columns, smem_bytes) == 256
-        });
+    let two_cta_resident = blackwell_fwd_two_cta_resident(
+        facts,
+        cta_group,
+        persistent,
+        spec.block_kv,
+        consumers,
+        threads_per_block,
+        tmem_columns,
+        smem_bytes,
+    );
     // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
     let codes = codes::CodeStage::of(spec, kv_base + k_stages * kv_stage_stride);
     let refills = walked > k_stages || persistent || (skip_bits && walked >= k_stages);
@@ -13725,6 +13753,16 @@ pub(crate) mod tests {
             let emitted = emit_attention_ptx(&pdec).unwrap_or_else(|e| panic!("persistent decode {tag}: {e}"));
             if tag == "st32_d16" {
                 assert!(emitted.smem_bytes >= 135_168, "st=32 persistent header must reserve >=2 KiB");
+            }
+            if tag == "unpaged_full" {
+                assert_eq!(emitted.module.kernels[0].directives.minnctapersm, Some(2));
+                let tight = NvidiaTargetFacts { smem_per_sm: 150 * 1024, ..b200 };
+                let tight_em = emit_attention_ptx_with_facts(&pdec, tight).unwrap();
+                assert_eq!(
+                    tight_em.module.kernels[0].directives.minnctapersm,
+                    Some(1),
+                    "tighter supplied smem_per_sm must drop persistent decode to .minnctapersm 1"
+                );
             }
             assert!(matches!(
                 emitted.formal_abi.grid_rules[1],

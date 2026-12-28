@@ -5313,15 +5313,17 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             }
         }
         // Single-query decode (`S=1`, head-packed `block_q=16`) stages no more shared bytes than a 16-query tile
-        // (`S=16`), dense and paged, and strictly less than a saturated 64-row prefill tile (`H=8` long context).
+        // (`S=16`: native `block_q=64` on Hopper/Blackwell DC, `block_q=16` on `mma.sync`), dense and paged, and
+        // strictly less than a saturated long-context tile (`H=8` long context).
         let (s1_smem, s1_bq, _, s1_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
         let (s1_pg_smem, _, _, s1_pg_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
         let (s16_smem, s16_bq, _, _, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
         let (s64_smem, _, _, _, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
         let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
-        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == 16 && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
+        let want_s16_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 64 } else { 16 };
+        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == want_s16_bq && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
             report.failures.push(format!(
-                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
+                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}, bq={s16_bq} want {want_s16_bq}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
             ));
         }
         if sm == TargetSm::Sm103a {

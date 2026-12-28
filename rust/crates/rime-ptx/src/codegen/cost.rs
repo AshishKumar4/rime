@@ -2274,27 +2274,25 @@ fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) ->
 
 fn blackwell_fwd_reg_resident_cap(
     facts: &NvidiaTargetFacts,
+    plan: &AttentionLaunchPlan,
     persistent: bool,
-    uses_cta_group_2: bool,
-    block_kv: u32,
     consumers: u32,
     threads: u32,
-    tmem_columns: u32,
     smem_bytes: u32,
 ) -> u32 {
-    if !matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || uses_cta_group_2 {
+    if !matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || plan.uses_cta_group_2 {
         return u32::MAX;
     }
-    let two_cta = threads == 256
-        && consumers == 1
-        && crate::codegen::attention::plan::blackwell_fwd_promote_2cta_threads(
-            *facts,
-            1,
-            block_kv,
-            192,
-            tmem_columns,
-            smem_bytes,
-        ) == 256;
+    let two_cta = crate::codegen::attention::blackwell_fwd_two_cta_resident(
+        *facts,
+        1,
+        persistent,
+        plan.block_kv,
+        consumers,
+        threads,
+        plan.tmem_columns,
+        smem_bytes,
+    );
     let Some((prod_r, cons_r)) =
         crate::codegen::attention::blackwell_fwd_setmaxnreg(persistent, two_cta, consumers, threads)
     else {
@@ -2405,8 +2403,7 @@ pub fn persistent_decode_batch_ctas(
     if p_choice.smem_bytes > facts.max_smem_bytes {
         return 0;
     }
-    let reg_cap =
-        blackwell_fwd_reg_resident_cap(facts, true, false, plan.block_kv, 1, 256, plan.tmem_columns, p_choice.smem_bytes);
+    let reg_cap = blackwell_fwd_reg_resident_cap(facts, plan, true, 1, 256, p_choice.smem_bytes);
     let resident = attention_cta_resident(256, p_choice.smem_bytes, plan.tmem_columns, facts)
         .min(reg_cap)
         .max(1);
@@ -3234,12 +3231,10 @@ fn attention_launch_entries_with_grid(
                 };
                 let reg_cap = blackwell_fwd_reg_resident_cap(
                     facts,
+                    &eff_plan,
                     p_ctas > 0,
-                    eff_plan.uses_cta_group_2,
-                    eff_plan.block_kv,
                     consumers,
                     threads,
-                    eff_plan.tmem_columns,
                     final_smem,
                 );
                 // Single-warpgroup decode CTAs (`consumers == 1`) serialize tensor + issue unless 2+ CTAs/SM overlap;
@@ -8042,9 +8037,13 @@ mod tests {
             assert_eq!((lp.uses_tensor_core, lp.stages, lp.block_kv), (accurate, 1, 64));
         }
 
-        // 5. Promoted Blackwell forward register residency cap: plain BF16 128x64 D=Dv=64 st=2 fits 4 CTAs in
-        //    SMEM (49 KiB) & TMEM (128 cols), but `setmaxnreg (48, 200)` allocates 31,744 regs/CTA -> 2 CTAs/SM.
-        let promo_req = AttentionPlanRequest {
+        // 5. Blackwell forward 2-CTA promotion and register residency cap:
+        //    - 4-CTA-capable `128x64 D=Dv=64 st=2` (49 KiB, TMEM 128) stays 192 threads -> 4 CTAs/SM.
+        //    - Exact 2-CTA `128x64 D=128 Dv=64 st=2` (81 KiB, TMEM 128) promotes to 256 threads -> 2 CTAs/SM.
+        //    - Persistent decode `64x64 D=Dv=64 st=2` (TMEM 128, 4-CTA SMEM) runs 256 threads with
+        //      `setmaxnreg (40, 208)` (31,744 regs/CTA) -> capped at 2 CTAs/SM, not 4.
+        //    - `block_kv = 128` stays 192 threads.
+        let quad_req = AttentionPlanRequest {
             batch: 2,
             num_q_heads: 16,
             num_kv_heads: 16,
@@ -8053,6 +8052,19 @@ mod tests {
             requested_stages: 2,
             ..prefill(1024, 64, AttentionMask::Causal)
         };
+        let quad_plan = derive_attention_plan(quad_req, sm103).unwrap();
+        let quad_entries = attention_launch_entries_with_grid(
+            &quad_req,
+            &quad_plan,
+            (1, 1),
+            AttentionCostSurface::default(),
+            &sm103,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(quad_entries[0].1.2, 192, "4-CTA-capable 128x64 D=64 st=2 must stay 192 threads");
+        assert_eq!(quad_entries[0].1.1, 4, "4-CTA-capable 128x64 D=64 st=2 must retain 4 CTAs/SM");
+        let promo_req = AttentionPlanRequest { head_dim: 128, ..quad_req };
         let promo_plan = derive_attention_plan(promo_req, sm103).unwrap();
         let promo_entries = attention_launch_entries_with_grid(
             &promo_req,
@@ -8063,8 +8075,35 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(promo_entries[0].1.2, 256, "128x64 D=64 st=2 must promote to 256 threads");
-        assert_eq!(promo_entries[0].1.1, 2, "setmaxnreg (40, 208) = 31,744 regs/CTA caps residency at 2 CTAs/SM, not 4");
+        assert_eq!(promo_entries[0].1.2, 256, "exact 2-CTA 128x64 D=128 Dv=64 st=2 must promote to 256 threads");
+        assert_eq!(promo_entries[0].1.1, 2, "promoted 256-thread CTA must sustain 2 CTAs/SM");
+        let pdec_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect,
+            batch: 1024,
+            seq_q: 1,
+            seq_kv: 512,
+            num_q_heads: 4,
+            num_kv_heads: 1,
+            head_dim: 32,
+            value_dim: 64,
+            mask: AttentionMask::Full,
+            requested_block_q: 64,
+            requested_block_kv: 32,
+            requested_stages: 3,
+            ..quad_req
+        };
+        let pdec_plan = derive_attention_plan(pdec_req, sm103).unwrap();
+        let pdec_entries = attention_launch_entries_with_grid(
+            &pdec_req,
+            &pdec_plan,
+            (1, 1),
+            AttentionCostSurface { persistent_decode: true, ..AttentionCostSurface::default() },
+            &sm103,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pdec_entries[0].1.2, 256, "persistent decode must run 256 threads");
+        assert_eq!(pdec_entries[0].1.1, 2, "persistent setmaxnreg (40, 208) = 31,744 regs/CTA caps residency at 2 CTAs/SM, not 4");
         let wide_kv_req = AttentionPlanRequest { requested_block_kv: 128, ..promo_req };
         let wide_kv_plan = derive_attention_plan(wide_kv_req, sm103).unwrap();
         assert_eq!(wide_kv_plan.threads_per_block, 192, "block_kv=128 score bank must stay 192 threads to avoid spills");
@@ -8079,26 +8118,19 @@ mod tests {
             ..AttentionSurface::default()
         };
         let pk_fwd_spec = AttentionCodegenSpec {
-            symbol: "packed_prefill_fwd_cost".into(),
-            target_sm: TargetSm::Sm103a,
             direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 128,
-            block_kv: 64,
-            head_dim: 128,
-            value_dim: 128,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Causal,
-            softcap: false,
-            gqa_ratio: 8,
-            swizzle: SwizzleMode::B128,
-            surface: AttentionSurface { separate_dq: false, ..pk_surf },
-            kv_splits: 1,
             packed_heads: 8,
+            ..mk_bwd_spec(
+                "packed_prefill_fwd_cost".into(),
+                TargetSm::Sm103a,
+                (128, 64, 2),
+                (128, 128),
+                false,
+                8,
+                SwizzleMode::B128,
+                AttentionMask::Causal,
+                AttentionSurface { separate_dq: false, ..pk_surf },
+            )
         };
         let grid_ctas = |abi: &crate::codegen::abi::FormalKernelAbi, arg0_dims: &[u64]| -> i64 {
             abi.grid_rules
