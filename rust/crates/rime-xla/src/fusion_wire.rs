@@ -2944,11 +2944,7 @@ mod tests {
         use rime_fusion::ir::{AttrVal, BinaryOp, DotDims, Dtype as FusionDtype, Graph, Op, Shape, UnaryOp};
         use rime_fusion::RewriteOptions;
 
-        let target = DeviceTarget {
-            target_sm: TargetSm::Sm103a,
-            sm_count: 148,
-            smem_per_block_optin: 228 * 1024,
-        };
+        let target = sm103_target();
         let opts = RewriteOptions::default();
         let compile_rep = |rep: &rime_fusion::ir::Replacement| {
             let plan = plan_replacement(target, rep)
@@ -3027,7 +3023,11 @@ mod tests {
             let gemm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused W_o gemm");
             assert!(!gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "W_o must stay TMA-clean without prologue_a");
             let (_, gemm_k) = compile_rep(gemm_rep);
-            assert!(!gemm_k.launches[0].tma_descriptors.is_empty(), "W_o must keep hardware TMA");
+            assert!(
+                gemm_k.launches[0].tma_descriptors.iter().any(|d| !d.is_result && d.buffer_index == 0)
+                    && gemm_k.launches[0].tma_descriptors.iter().any(|d| !d.is_result && d.buffer_index == 1),
+                "W_o must keep hardware TMA on BOTH A (buffer 0) and B (buffer 1)"
+            );
             compile_rep(attn_rep);
         }
 
@@ -3193,6 +3193,42 @@ mod tests {
             assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("mxfp8".into())));
             assert_eq!(rep.operands.len(), 3);
             compile_rep(rep);
+
+            // 5b. Grouped split gate/up `rime.grouped_gmm` + `rime.swiglu(layout="apart")` ->
+            //     ONE `rime.grouped_gmm(b_parts=2, epilogue="swiglu")` compiled to B300 PTX.
+            let mut gg = Graph::default();
+            let (_, ga) = gg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, gwg) = gg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 256, 256])]);
+            let (_, gwu) = gg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 256, 256])]);
+            let (_, goff) = gg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+            let (_, gdg) = gg.push_node(
+                Op::Composite { name: "rime.grouped_gmm".into(), version: 1, attrs: vec![] },
+                vec![ga[0], gwg[0], goff[0]],
+                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+            );
+            let (_, gdu) = gg.push_node(
+                Op::Composite { name: "rime.grouped_gmm".into(), version: 1, attrs: vec![] },
+                vec![ga[0], gwu[0], goff[0]],
+                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+            );
+            let (_, gsw) = gg.push_node(
+                Op::Composite {
+                    name: "rime.swiglu".into(),
+                    version: 1,
+                    attrs: vec![("layout".into(), AttrVal::Str("apart".into())), ("backward".into(), AttrVal::Bool(false))],
+                },
+                vec![gdg[0], gdu[0]],
+                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+            );
+            gg.outputs = gsw;
+            let gplan = rewrite_graph_admitted(&gg, target, &opts).unwrap();
+            assert_eq!(gplan.replacements.len(), 1);
+            let grep = &gplan.replacements[0];
+            assert_eq!(grep.composite_name, "rime.grouped_gmm");
+            assert!(grep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+            assert!(grep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+            assert_eq!(grep.operands.len(), 4, "grouped b_parts=2 must carry [A, B_gate, B_up, offsets]");
+            compile_rep(grep);
         }
 
         // 6. `rime.block_quantize(prologue=...)` with `prologue_sides` (`x * inv_rms * weight`).
@@ -3270,6 +3306,62 @@ mod tests {
             assert_eq!(bq_rep.operands.len(), 3, "must carry [x, msq, weight]");
             compile_rep(norm_rep);
             compile_rep(bq_rep);
+        }
+
+        // 8. Real admitted E2E `rime.recurrence_step_staged` -> `rime.row_norm_fwd(gate_form="gate_first")`
+        //    -> `Convert(bf16)` compiled to B300 PTX, plus `gate_first_rounded` keeping F32 output.
+        {
+            let build_staged = |gate_form: &str| {
+                let mut g = Graph::default();
+                let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 1, 4, 64])]);
+                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 1, 4, 64])]);
+                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 1, 4, 64])]);
+                let (_, st) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2, 4, 64, 64])]);
+                let (_, dec) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [2, 1, 4])]);
+                let (_, beta) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::F32, [2, 1, 4])]);
+                let (_, z) = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 1, 4, 64])]);
+                let (_, w) = g.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::F32, [64])]);
+                let (_, step) = g.push_node(
+                    Op::Composite {
+                        name: "rime.recurrence_step_staged".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("decay".into(), AttrVal::Str("per_head".into())),
+                            ("delta_rule".into(), AttrVal::Bool(true)),
+                            ("has_output".into(), AttrVal::Bool(true)),
+                        ],
+                    },
+                    vec![q[0], k[0], v[0], st[0], dec[0], beta[0]],
+                    vec![Shape::new(FusionDtype::F32, [2, 1, 4, 64]), Shape::new(FusionDtype::F32, [2, 4, 64, 64])],
+                );
+                let (_, norm) = g.push_node(
+                    Op::Composite {
+                        name: "rime.row_norm_fwd".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                            ("gate_form".into(), AttrVal::Str(gate_form.into())),
+                            ("eps".into(), AttrVal::F64(1e-6)),
+                        ],
+                    },
+                    vec![step[0], w[0], z[0]],
+                    vec![Shape::new(FusionDtype::F32, [2, 1, 4, 64])],
+                );
+                let (_, cast) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(FusionDtype::Bf16, [2, 1, 4, 64])]);
+                g.outputs = vec![cast[0], step[1]];
+                g
+            };
+            let ok = rewrite_graph_admitted(&build_staged("gate_first"), target, &opts).unwrap();
+            assert_eq!(ok.replacements.len(), 1);
+            let rep = &ok.replacements[0];
+            assert_eq!(rep.composite_name, "rime.recurrence_step_staged");
+            assert_eq!(rep.results[0].dtype, FusionDtype::Bf16);
+            compile_rep(rep);
+
+            let rounded = rewrite_graph_admitted(&build_staged("gate_first_rounded"), target, &opts).unwrap();
+            assert_eq!(rounded.replacements.len(), 1);
+            assert_eq!(rounded.replacements[0].results[0].dtype, FusionDtype::F32);
+            compile_rep(&rounded.replacements[0]);
         }
     }
 }

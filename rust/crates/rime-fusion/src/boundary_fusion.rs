@@ -23,6 +23,8 @@
 use std::collections::HashSet;
 
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::rows::BlockQuantFormat;
 use rime_ptx::codegen::rows::hooked::validate_row_program;
 
 use crate::hook_build::{TileGrid, compile_hook_subgraph};
@@ -353,28 +355,84 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
     })
 }
 
+/// Parsed strict allow-list attributes for a bare `rime.block_quantize` consumer eligible to
+/// absorb an upstream prologue (`rms_split_fusion`, `boundary_fusion`) or packed SwiGLU.
+pub(crate) struct ParsedBqAttrs {
+    pub(crate) format: BlockQuantFormat,
+    pub(crate) transpose: bool,
+    pub(crate) tiled_scales: bool,
+    pub(crate) tiled_scales_col: bool,
+    pub(crate) dynamic_tensor_scale: bool,
+    pub(crate) accurate: bool,
+    pub(crate) uses_pdl: bool,
+    pub(crate) threads_per_block: u32,
+    pub(crate) scale_group_blocks: u32,
+    pub(crate) decoded_dtype: Option<ReductionIoDType>,
+    pub(crate) kept_dtype: Option<ReductionIoDType>,
+}
+
 /// Shared strict allow-list parser for `rime.block_quantize` absorbing either packed `rime.swiglu`
-/// (`BqUpstream::Swiglu`: requires MXFP8 + `transpose=false`) or an elementwise prologue
-/// (`BqUpstream::Prologue`: allows any format/transpose, requires `batched=false` and `has_live=false`).
-/// Both decline `rounded_to` because the fused kernels round pre-op inputs rather than post-op output.
-fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) -> Option<bool> {
-    let for_swiglu = upstream == BqUpstream::Swiglu;
-    let mut format_mxfp8 = false;
+/// (`for_swiglu == true`: requires MXFP8 + `transpose=false`) or an elementwise/RMSNorm prologue
+/// (`for_swiglu == false`: allows any format/transpose, requires `batched=false` and `has_live=false`).
+/// Both decline `rounded_to` because fused kernels round pre-op inputs rather than post-op output.
+pub(crate) fn parse_block_quantize_attrs(
+    attrs: &[(String, AttrVal)],
+    for_swiglu: bool,
+) -> Option<ParsedBqAttrs> {
+    let parse_io = |s: &str| match s {
+        "bf16" => Some(ReductionIoDType::Bf16),
+        "f16" => Some(ReductionIoDType::F16),
+        "f32" => Some(ReductionIoDType::F32),
+        _ => None,
+    };
+    let mut format: Option<BlockQuantFormat> = None;
+    let mut transpose = false;
+    let mut tiled_scales = false;
+    let mut tiled_scales_col = false;
+    let mut dynamic_tensor_scale = false;
     let mut accurate = false;
+    let mut uses_pdl = false;
+    let mut threads_per_block = 0u32;
+    let mut scale_group_blocks = 1u32;
+    let mut decoded_dtype = None;
+    let mut kept_dtype = None;
     for (k, v) in attrs {
         match k.as_str() {
             "format" => {
                 let AttrVal::Str(s) = v else { return None };
-                if for_swiglu && s != "mxfp8" {
+                let parsed = match s.as_str() {
+                    "mxfp8" => BlockQuantFormat::MxFp8,
+                    "nvfp4" => BlockQuantFormat::NvFp4,
+                    _ => return None,
+                };
+                if for_swiglu && parsed != BlockQuantFormat::MxFp8 {
                     return None;
                 }
-                format_mxfp8 = s == "mxfp8";
+                format = Some(parsed);
             }
-            "decoded_dtype" | "kept_dtype" if !for_swiglu => {
-                let AttrVal::Str(_) = v else { return None };
+            "decoded_dtype" if !for_swiglu => {
+                let AttrVal::Str(s) = v else { return None };
+                decoded_dtype = Some(parse_io(s)?);
             }
-            "tiled_scales" | "tiled_scales_col" | "dynamic_tensor_scale" | "uses_pdl" => {
-                let AttrVal::Bool(_) = v else { return None };
+            "kept_dtype" if !for_swiglu => {
+                let AttrVal::Str(s) = v else { return None };
+                kept_dtype = Some(parse_io(s)?);
+            }
+            "tiled_scales" => {
+                let AttrVal::Bool(b) = v else { return None };
+                tiled_scales = *b;
+            }
+            "tiled_scales_col" => {
+                let AttrVal::Bool(b) = v else { return None };
+                tiled_scales_col = *b;
+            }
+            "dynamic_tensor_scale" => {
+                let AttrVal::Bool(b) = v else { return None };
+                dynamic_tensor_scale = *b;
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = v else { return None };
+                uses_pdl = *b;
             }
             "batched" | "has_live" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -387,16 +445,24 @@ fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) ->
                 if for_swiglu && *b {
                     return None;
                 }
+                transpose = *b;
             }
             "accurate" => {
                 let AttrVal::Bool(b) = v else { return None };
                 accurate = *b;
             }
             "tensor_scale" => {
-                let AttrVal::F64(_) = v else { return None };
+                if !matches!(v, AttrVal::F64(_)) {
+                    return None;
+                }
             }
-            "scale_group_blocks" | "threads_per_block" => {
-                let AttrVal::I64(_) = v else { return None };
+            "scale_group_blocks" => {
+                let AttrVal::I64(x) = v else { return None };
+                scale_group_blocks = u32::try_from(*x).ok()?;
+            }
+            "threads_per_block" => {
+                let AttrVal::I64(x) = v else { return None };
+                threads_per_block = u32::try_from(*x).ok()?;
             }
             "fused_gated_swiglu" | "dual_orientation" | "keep_activation" => {
                 if *v != AttrVal::Bool(false) {
@@ -416,10 +482,23 @@ fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) ->
             _ => return None,
         }
     }
-    if for_swiglu && !format_mxfp8 {
-        return None;
-    }
-    Some(accurate)
+    Some(ParsedBqAttrs {
+        format: format?,
+        transpose,
+        tiled_scales,
+        tiled_scales_col,
+        dynamic_tensor_scale,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        scale_group_blocks,
+        decoded_dtype,
+        kept_dtype,
+    })
+}
+
+fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) -> Option<bool> {
+    parse_block_quantize_attrs(attrs, upstream == BqUpstream::Swiglu).map(|p| p.accurate)
 }
 
 /// Strict allow-list parser for `rime.gemm` / `rime.grouped_gmm` eligible to flip `b_layout`
@@ -2363,22 +2442,15 @@ fn try_fuse_recurrence_step_staged(
                         operands.push(SlotShape::bound(weight_val, w_sh.dtype, w_sh.dims.clone()));
                         results[0] = SlotShape::bound(norm_y, y_sh.dtype, out_sh.dims.clone());
                         set_attr(&mut attrs, "has_gated_rmsnorm", AttrVal::Bool(true));
-                        if out_sh.dtype != Dtype::F32 {
-                            set_attr(&mut attrs, "norm_round_in", AttrVal::Bool(true));
-                        }
-                        if parsed_norm.gate_first {
-                            set_attr(&mut attrs, "gate_first", AttrVal::Bool(true));
-                        }
-                        if parsed_norm.norm_rounded {
-                            set_attr(&mut attrs, "norm_rounded", AttrVal::Bool(true));
-                        }
-                        if parsed_norm.gate_activation != "silu" {
-                            set_attr(
-                                &mut attrs,
-                                "gate_activation",
-                                AttrVal::Str(parsed_norm.gate_activation.to_owned()),
-                            );
-                        }
+                        // Overwrite all gated-norm attrs explicitly so dormant pre-norm fields never leak.
+                        set_attr(&mut attrs, "norm_round_in", AttrVal::Bool(out_sh.dtype != Dtype::F32));
+                        set_attr(&mut attrs, "gate_first", AttrVal::Bool(parsed_norm.gate_first));
+                        set_attr(&mut attrs, "norm_rounded", AttrVal::Bool(parsed_norm.norm_rounded));
+                        set_attr(
+                            &mut attrs,
+                            "gate_activation",
+                            AttrVal::Str(parsed_norm.gate_activation.to_owned()),
+                        );
                         set_attr(&mut attrs, "norm_eps", AttrVal::F64(parsed_norm.eps));
                         saved_bytes = saved_bytes.saturating_add(out_sh.byte_size().unwrap_or(0).saturating_mul(2));
                         saved_launches += 1;
@@ -2391,8 +2463,12 @@ fn try_fuse_recurrence_step_staged(
     }
 
     // Step B: Optional trailing narrowing `Convert(f32 -> bf16|f16)` on the active output.
-    if let Some((cast_id, cast_out, cast_dt, out_bytes)) =
-        match_trailing_narrow_cast(graph, index, claimed, active_out, None)
+    // Decline whenever `norm_rounded=true` because `recurrence/step.rs:3511-3518` rounds
+    // intermediate `y` and `out_weight` to `out_dtype`, so narrowing `results[0]` would alter
+    // intermediate rounding semantics.
+    if !attr_bool(&attrs, "norm_rounded").unwrap_or(false)
+        && let Some((cast_id, cast_out, cast_dt, out_bytes)) =
+            match_trailing_narrow_cast(graph, index, claimed, active_out, None)
     {
         results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
         replaced_nodes.push(cast_id);
@@ -2424,12 +2500,14 @@ struct Conv1dFwdAttrs {
     has_bias: bool,
     has_silu: bool,
     has_state_out: bool,
+    has_valid: bool,
 }
 
 fn parse_depthwise_conv1d_fwd_attrs(attrs: &[(String, AttrVal)]) -> Option<Conv1dFwdAttrs> {
     let mut has_bias = false;
     let mut has_silu = false;
     let mut has_state_out = false;
+    let mut has_valid = false;
     for (k, v) in attrs {
         match k.as_str() {
             "has_bias" => {
@@ -2444,7 +2522,11 @@ fn parse_depthwise_conv1d_fwd_attrs(attrs: &[(String, AttrVal)]) -> Option<Conv1
                 let AttrVal::Bool(b) = v else { return None };
                 has_state_out = *b;
             }
-            "has_state_in" | "has_valid" | "has_documents" | "accurate" | "uses_pdl" => {
+            "has_valid" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_valid = *b;
+            }
+            "has_state_in" | "has_documents" | "accurate" | "uses_pdl" => {
                 if !matches!(v, AttrVal::Bool(_)) {
                     return None;
                 }
@@ -2464,7 +2546,7 @@ fn parse_depthwise_conv1d_fwd_attrs(attrs: &[(String, AttrVal)]) -> Option<Conv1
             _ => return None,
         }
     }
-    Some(Conv1dFwdAttrs { has_bias, has_silu, has_state_out })
+    Some(Conv1dFwdAttrs { has_bias, has_silu, has_state_out, has_valid })
 }
 
 /// Unwraps a broadcast/reshape + optional lossless widening `Convert(bf16/f16 -> f32)` yielding a
@@ -2565,10 +2647,13 @@ fn try_fuse_depthwise_conv1d_fwd(
     let mut active_val = out0;
     let mut changed = false;
 
-    // Step A: Optional channel bias `y + b[C]` (only when `has_bias=false` and `has_silu=false`,
-    // because `conv1d.rs` adds bias BEFORE SiLU).
+    // Step A: Optional channel bias `y + b[C]` (only when `has_bias=false`, `has_silu=false`, and
+    // `has_valid=false`: `conv1d.rs:528-530,849-872` adds bias before SiLU and masks invalid
+    // tokens to 0 AFTER bias/SiLU, so an external `+ bias` after a masked conv produces `bias`
+    // rather than `0` on invalid tokens).
     if !parsed.has_bias
         && !parsed.has_silu
+        && !parsed.has_valid
         && !index.is_graph_output(active_val)
         && let &[add_id] = index.users_of(active_val)
         && !claimed.contains(&add_id)
@@ -3762,47 +3847,69 @@ mod tests {
             assert_eq!(rep.results[0].dtype, Dtype::F32);
         }
         // 6. Chained `rime.recurrence_step_staged` (gated RMSNorm F32 -> trailing BF16 cast) and
-        //    negative guards on `depthwise_conv1d_fwd` (BF16 pre-act / normalized `piece_heads`).
+        //    negative guards on `norm_rounded=true` & `depthwise_conv1d_fwd` (`has_valid=true`, `piece_heads`).
         {
-            let mut g = Graph::default();
-            let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
-            let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
-            let v = g.add_param(2, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
-            let z = g.add_param(3, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
-            let w = g.add_param(4, Shape::new(Dtype::F32, [64]));
-            let step = g.add_node(
-                Op::Composite {
-                    name: "rime.recurrence_step_staged".into(),
-                    version: 1,
-                    attrs: vec![("has_output".into(), AttrVal::Bool(true))],
-                },
-                vec![q, k, v],
-                vec![Shape::new(Dtype::F32, [2, 1, 4, 64])],
-            );
-            let norm = g.add_node(
-                Op::Composite {
-                    name: "rime.row_norm_fwd".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                        ("gate_form".into(), AttrVal::Str("gate_first".into())),
-                        ("eps".into(), AttrVal::F64(1e-6)),
-                    ],
-                },
-                vec![step[0], w, z],
-                vec![Shape::new(Dtype::F32, [2, 1, 4, 64])],
-            );
-            let cast = g.add_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [2, 1, 4, 64])]);
-            g.outputs = cast;
-            let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
-            assert_eq!(plan.replacements.len(), 1);
-            let rep = &plan.replacements[0];
+            let build_staged = |gate_form: &str, dormant_gate_first: bool| {
+                let mut g = Graph::default();
+                let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+                let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+                let v = g.add_param(2, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+                let st = g.add_param(3, Shape::new(Dtype::F32, [2, 4, 64, 64]));
+                let dec = g.add_param(4, Shape::new(Dtype::F32, [2, 1, 4]));
+                let beta = g.add_param(5, Shape::new(Dtype::F32, [2, 1, 4]));
+                let z = g.add_param(6, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+                let w = g.add_param(7, Shape::new(Dtype::F32, [64]));
+                let mut s_attrs = vec![
+                    ("decay".into(), AttrVal::Str("per_head".into())),
+                    ("delta_rule".into(), AttrVal::Bool(true)),
+                    ("has_output".into(), AttrVal::Bool(true)),
+                ];
+                if dormant_gate_first {
+                    s_attrs.push(("gate_first".into(), AttrVal::Bool(true)));
+                    s_attrs.push(("norm_round_in".into(), AttrVal::Bool(true)));
+                }
+                let step = g.add_node(
+                    Op::Composite { name: "rime.recurrence_step_staged".into(), version: 1, attrs: s_attrs },
+                    vec![q, k, v, st, dec, beta],
+                    vec![Shape::new(Dtype::F32, [2, 1, 4, 64]), Shape::new(Dtype::F32, [2, 4, 64, 64])],
+                );
+                let norm = g.add_node(
+                    Op::Composite {
+                        name: "rime.row_norm_fwd".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                            ("gate_form".into(), AttrVal::Str(gate_form.into())),
+                            ("eps".into(), AttrVal::F64(1e-6)),
+                        ],
+                    },
+                    vec![step[0], w, z],
+                    vec![Shape::new(Dtype::F32, [2, 1, 4, 64])],
+                );
+                let cast = g.add_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [2, 1, 4, 64])]);
+                g.outputs = vec![cast[0], step[1]];
+                g
+            };
+            // `gate_after` overwrites dormant `gate_first=true`/`norm_round_in=true` and chains BF16 cast.
+            let ok = rewrite_graph(&build_staged("gate_after", true), b300_facts(), &RewriteOptions::default());
+            assert_eq!(ok.replacements.len(), 1);
+            let rep = &ok.replacements[0];
             assert_eq!(rep.composite_name, "rime.recurrence_step_staged");
             assert_eq!(attr_bool(&rep.attrs, "has_gated_rmsnorm"), Some(true));
+            assert_eq!(attr_bool(&rep.attrs, "gate_first"), Some(false));
+            assert_eq!(attr_bool(&rep.attrs, "norm_round_in"), Some(false));
+            assert_eq!(attr_bool(&rep.attrs, "norm_rounded"), Some(false));
             assert_eq!(rep.results[0].dtype, Dtype::Bf16);
             assert_eq!(rep.replaced_nodes.len(), 3);
 
-            // Normalized conv (`piece_heads=[64]`) declines post-conv SiLU fusion (L2 norm runs after SiLU).
+            // `gate_first_rounded` sets `norm_rounded=true` so Step B declines trailing BF16 narrowing.
+            let rounded = rewrite_graph(&build_staged("gate_first_rounded", false), b300_facts(), &RewriteOptions::default());
+            assert_eq!(rounded.replacements.len(), 1);
+            assert_eq!(attr_bool(&rounded.replacements[0].attrs, "norm_rounded"), Some(true));
+            assert_eq!(rounded.replacements[0].results[0].dtype, Dtype::F32);
+            assert_eq!(rounded.replacements[0].replaced_nodes.len(), 2);
+
+            // Normalized conv (`piece_heads=[64]`) declines post-conv SiLU fusion.
             let mut gc = Graph::default();
             let x = gc.add_param(0, Shape::new(Dtype::Bf16, [2, 64, 128]));
             let wt = gc.add_param(1, Shape::new(Dtype::F32, [128, 4]));
@@ -3818,6 +3925,27 @@ mod tests {
             let silu = gc.add_node(Op::Unary(UnaryOp::Silu), vec![cv[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
             gc.outputs = silu;
             assert!(rewrite_graph(&gc, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+
+            // Masked conv (`has_valid=true`) must keep external bias external (mask zeros invalid tokens
+            // after bias), while still permitting SiLU (`SiLU(0) == 0`).
+            let mut gm = Graph::default();
+            let xm = gm.add_param(0, Shape::new(Dtype::Bf16, [2, 64, 128]));
+            let wtm = gm.add_param(1, Shape::new(Dtype::F32, [128, 4]));
+            let valid = gm.add_param(2, Shape::new(Dtype::S32, [2, 64]));
+            let bias = gm.add_param(3, Shape::new(Dtype::F32, [128]));
+            let cvm = gm.add_node(
+                Op::Composite {
+                    name: "rime.depthwise_conv1d_fwd".into(),
+                    version: 1,
+                    attrs: vec![("has_valid".into(), AttrVal::Bool(true))],
+                },
+                vec![xm, wtm, valid],
+                vec![Shape::new(Dtype::F32, [2, 64, 128])],
+            );
+            let bb = gm.add_node(Op::Broadcast { dims: vec![2] }, vec![bias], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            let added = gm.add_node(Op::Binary(BinaryOp::Add), vec![cvm[0], bb[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            gm.outputs = added;
+            assert!(rewrite_graph(&gm, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
         }
     }
 }

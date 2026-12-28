@@ -15,7 +15,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    RowPriceSpec, gated_read_price_opts, gemm_product_seconds, resolve_row_plan_seconds,
+    BlockQuantizePriceOpts, RowPriceSpec, block_quantize_price_opts, gated_read_price_opts,
+    gemm_product_seconds, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{
@@ -887,6 +888,8 @@ fn try_split_row_norm(
                 };
                 let bq_rows = u32::try_from(*rows).ok()?;
                 let bq_cols = u32::try_from(*cols).ok()?;
+                let fused_bq_price_opts =
+                    block_quantize_price_opts(Some(&hook.program), bq_rows, bq_cols);
                 let (fused_chosen, fused_bq_s) = resolve_row_plan_seconds(
                     RowPriceSpec::BlockQuantize {
                         spec: base_spec,
@@ -894,6 +897,7 @@ fn try_split_row_norm(
                         decoded_dtype: *decoded_dtype,
                         kept_dtype: *kept_dtype,
                         scale_group_blocks: *scale_group_blocks,
+                        prologue: fused_bq_price_opts,
                     },
                     bq_rows,
                     bq_cols,
@@ -913,7 +917,7 @@ fn try_split_row_norm(
                     slices: &[],
                 };
                 plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
-                let (rep, side_bytes) = build_norm_row_consumer_replacement(
+                let (rep, _side_bytes) = build_norm_row_consumer_replacement(
                     graph,
                     consumer.node_id,
                     "rime.block_quantize",
@@ -941,13 +945,15 @@ fn try_split_row_norm(
                         decoded_dtype: *decoded_dtype,
                         kept_dtype: *kept_dtype,
                         scale_group_blocks: *scale_group_blocks,
+                        prologue: BlockQuantizePriceOpts::default(),
                     },
                     bq_rows,
                     bq_cols,
                     &target,
                 )
                 .ok()?;
-                let bq_delta_s = (fused_bq_s - bare_bq_s) + (side_bytes as f64) / bw;
+                // `fused_bq_s` already includes both `prologue_side_bytes` and per-element hook work.
+                let bq_delta_s = fused_bq_s - bare_bq_s;
                 (rep, bq_delta_s)
             }
         };
@@ -1363,8 +1369,6 @@ fn match_block_quantize(
     attrs: &[(String, AttrVal)],
     consumed_val: ValueId,
 ) -> Option<ConsumerKind> {
-    use rime_ptx::codegen::reduction::ReductionIoDType;
-
     let node = graph.node(node_id);
     if node.operands.is_empty() || node.operands[0] != consumed_val || node.results.is_empty() {
         return None;
@@ -1373,116 +1377,25 @@ fn match_block_quantize(
     if x_sh.rank() != 2 {
         return None;
     }
-    let parse_io = |s: &str| match s {
-        "bf16" => Some(ReductionIoDType::Bf16),
-        "f16" => Some(ReductionIoDType::F16),
-        "f32" => Some(ReductionIoDType::F32),
-        _ => None,
-    };
-    let mut format: Option<BlockQuantFormat> = None;
-    let mut transpose = false;
-    let mut tiled_scales = false;
-    let mut tiled_scales_col = false;
-    let mut dynamic_tensor_scale = false;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut scale_group_blocks = 1u32;
-    let mut decoded_dtype = None;
-    let mut kept_dtype = None;
-    for (k, v) in attrs {
-        match k.as_str() {
-            "format" => {
-                let AttrVal::Str(s) = v else { return None };
-                format = Some(match s.as_str() {
-                    "mxfp8" => BlockQuantFormat::MxFp8,
-                    "nvfp4" => BlockQuantFormat::NvFp4,
-                    _ => return None,
-                });
-            }
-            "transpose" => {
-                let AttrVal::Bool(b) = v else { return None };
-                transpose = *b;
-            }
-            "tiled_scales" => {
-                let AttrVal::Bool(b) = v else { return None };
-                tiled_scales = *b;
-            }
-            "tiled_scales_col" => {
-                let AttrVal::Bool(b) = v else { return None };
-                tiled_scales_col = *b;
-            }
-            "dynamic_tensor_scale" => {
-                let AttrVal::Bool(b) = v else { return None };
-                dynamic_tensor_scale = *b;
-            }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
-            }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "scale_group_blocks" => {
-                let AttrVal::I64(x) = v else { return None };
-                scale_group_blocks = u32::try_from(*x).ok()?;
-            }
-            "decoded_dtype" => {
-                let AttrVal::Str(s) = v else { return None };
-                decoded_dtype = Some(parse_io(s)?);
-            }
-            "kept_dtype" => {
-                let AttrVal::Str(s) = v else { return None };
-                kept_dtype = Some(parse_io(s)?);
-            }
-            "tensor_scale" => {
-                if !matches!(v, AttrVal::F64(_)) {
-                    return None;
-                }
-            }
-            "batched" | "has_live" | "dual_orientation" | "fused_gated_swiglu"
-            | "keep_activation" => {
-                if *v != AttrVal::Bool(false) {
-                    return None;
-                }
-            }
-            "input_parts" => {
-                if *v != AttrVal::I64(1) {
-                    return None;
-                }
-            }
-            "slices" => {
-                if !matches!(v, AttrVal::I64List(xs) if xs.is_empty() || xs.as_slice() == [0]) {
-                    return None;
-                }
-            }
-            // Decline existing `prologue`, `rounded_to`, or any unknown attr.
-            _ => return None,
-        }
-    }
     let rows = x_sh.dims[0];
     let cols = x_sh.dims[1];
     if rows == 0 || cols == 0 {
         return None;
     }
+    let parsed = crate::boundary_fusion::parse_block_quantize_attrs(attrs, false)?;
     Some(ConsumerKind::BlockQuantize {
         attrs: attrs.to_vec(),
-        format: format?,
-        transpose,
-        tiled_scales,
-        tiled_scales_col,
-        dynamic_tensor_scale,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        scale_group_blocks,
-        decoded_dtype,
-        kept_dtype,
+        format: parsed.format,
+        transpose: parsed.transpose,
+        tiled_scales: parsed.tiled_scales,
+        tiled_scales_col: parsed.tiled_scales_col,
+        dynamic_tensor_scale: parsed.dynamic_tensor_scale,
+        accurate: parsed.accurate,
+        uses_pdl: parsed.uses_pdl,
+        threads_per_block: parsed.threads_per_block,
+        scale_group_blocks: parsed.scale_group_blocks,
+        decoded_dtype: parsed.decoded_dtype,
+        kept_dtype: parsed.kept_dtype,
         rows,
         cols,
     })

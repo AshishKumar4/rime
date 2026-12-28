@@ -511,6 +511,109 @@ pub fn gated_read_price_opts(
     opts
 }
 
+/// Per-element and side-traffic prologue pricing summary for [`RowPriceSpec::BlockQuantize`],
+/// derived from the hook `Program` via [`block_quantize_price_opts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BlockQuantizePriceOpts {
+    pub prologue_side_bytes: u64,
+    pub prologue_fp_ops_per_elem: f64,
+    pub prologue_special_ops_per_elem: f64,
+    pub prologue_int_ops_per_elem: f64,
+    pub prologue_convs_per_elem: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookNodeWork {
+    Fp,
+    Special,
+    Int,
+    Conv,
+    None,
+}
+
+fn classify_hook_node(node: &Node) -> HookNodeWork {
+    match node {
+        Node::Unary(
+            Unary::Rsqrt
+            | Unary::Exp
+            | Unary::Exp2
+            | Unary::Log
+            | Unary::Log2
+            | Unary::Tanh
+            | Unary::Recip
+            | Unary::Sqrt
+            | Unary::Sigmoid
+            | Unary::Silu
+            | Unary::GeluTanh
+            | Unary::Erf,
+            _,
+        )
+        | Node::Binary(Binary::Div, _, _) => HookNodeWork::Special,
+        Node::Unary(
+            Unary::Abs
+            | Unary::Neg
+            | Unary::Floor
+            | Unary::Ceil
+            | Unary::RoundEven
+            | Unary::Trunc,
+            _,
+        )
+        | Node::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Min | Binary::Max, _, _) => {
+            HookNodeWork::Fp
+        }
+        Node::Round(HookDtype::F32, _) => HookNodeWork::None,
+        Node::Round(_, _) | Node::Convert(_, _) => HookNodeWork::Conv,
+        Node::Bits(..)
+        | Node::Compare(..)
+        | Node::Logic(..)
+        | Node::Not(_)
+        | Node::Select(..)
+        | Node::Coordinate(_)
+        | Node::Index(_) => HookNodeWork::Int,
+        Node::Side(_) | Node::Entry(..) | Node::Lane(_) | Node::Constant(_) | Node::Integer(_) => {
+            HookNodeWork::None
+        }
+    }
+}
+
+/// Derives exact [`BlockQuantizePriceOpts`] for an optional `block_quantize` prologue over
+/// `[rows, cols]`, sharing [`side_footprint_bytes`] and [`classify_hook_node`].
+pub fn block_quantize_price_opts(
+    prologue: Option<&crate::codegen::hooks::Program>,
+    rows: u32,
+    cols: u32,
+) -> BlockQuantizePriceOpts {
+    let Some(prog) = prologue else {
+        return BlockQuantizePriceOpts::default();
+    };
+    let mut opts = BlockQuantizePriceOpts {
+        prologue_side_bytes: side_footprint_bytes(prog, [rows, cols], 1),
+        ..BlockQuantizePriceOpts::default()
+    };
+    let mut seen_narrow_sides: HashSet<(u8, Option<u16>)> = HashSet::new();
+    for node in prog.nodes() {
+        match classify_hook_node(node) {
+            HookNodeWork::Fp => opts.prologue_fp_ops_per_elem += 1.0,
+            HookNodeWork::Special => opts.prologue_special_ops_per_elem += 1.0,
+            HookNodeWork::Int => opts.prologue_int_ops_per_elem += 1.0,
+            HookNodeWork::Conv => opts.prologue_convs_per_elem += 1.0,
+            HookNodeWork::None => {}
+        }
+        let side_key = match *node {
+            Node::Side(s) => Some((s, None)),
+            Node::Entry(s, at) => Some((s, Some(at))),
+            _ => None,
+        };
+        if let Some((s, entry)) = side_key
+            && seen_narrow_sides.insert((s, entry))
+            && prog.sides().get(usize::from(s)).is_some_and(|side| side.dtype.bytes() < 4)
+        {
+            opts.prologue_convs_per_elem += 1.0;
+        }
+    }
+    opts
+}
+
 /// Distinct side-operand bytes touched by a program across its domain and groups.
 fn side_footprint_bytes(program: &crate::codegen::hooks::Program, total: [u32; 2], groups: u32) -> u64 {
     let [total_rows, total_cols] = total;
@@ -580,75 +683,42 @@ impl HookReadProfile {
             let mut out = Self::default();
             for (idx, node) in read.program.nodes().iter().enumerate() {
                 let w = if held[idx] { per_element } else { 1.0 };
-                match node {
-                    Node::Unary(
-                        Unary::Rsqrt
-                        | Unary::Exp
-                        | Unary::Exp2
-                        | Unary::Log
-                        | Unary::Log2
-                        | Unary::Tanh
-                        | Unary::Recip
-                        | Unary::Sqrt
-                        | Unary::Sigmoid
-                        | Unary::Silu
-                        | Unary::GeluTanh
-                        | Unary::Erf,
-                        _,
-                    )
-                    | Node::Binary(Binary::Div, _, _) => out.special_ops += w,
-                    Node::Unary(
-                        Unary::Abs
-                        | Unary::Neg
-                        | Unary::Floor
-                        | Unary::Ceil
-                        | Unary::RoundEven
-                        | Unary::Trunc,
-                        _,
-                    )
-                    | Node::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Min | Binary::Max, _, _) => {
-                        out.fp_ops += w;
-                    }
-                    Node::Round(HookDtype::F32, _) => {}
-                    Node::Round(_, _) | Node::Convert(_, _) => out.convs += w,
-                    Node::Bits(..)
-                    | Node::Compare(..)
-                    | Node::Logic(..)
-                    | Node::Not(_)
-                    | Node::Select(..)
-                    | Node::Coordinate(_)
-                    | Node::Index(_) => out.int_ops += w,
-                    Node::Side(s) | Node::Entry(s, _) => {
-                        let entry = match *node {
-                            Node::Entry(_, at) => Some(at),
-                            _ => None,
+                match classify_hook_node(node) {
+                    HookNodeWork::Special => out.special_ops += w,
+                    HookNodeWork::Fp => out.fp_ops += w,
+                    HookNodeWork::Conv => out.convs += w,
+                    HookNodeWork::Int => out.int_ops += w,
+                    HookNodeWork::None => {}
+                }
+                if let Node::Side(s) | Node::Entry(s, _) = node {
+                    let entry = match *node {
+                        Node::Entry(_, at) => Some(at),
+                        _ => None,
+                    };
+                    if let Some(side) = read.program.sides().get(usize::from(*s)) {
+                        let (row_ax, col_ax) = resolved_side_axes(side, entry);
+                        let bytes = f64::from(side.dtype.bytes());
+                        // Distinct L2 bytes fetched per CTA tile along each axis.
+                        let axis_l2_scale = |axis, extent| axis_touched_extent(axis, extent) as f64 / f64::from(extent);
+                        let l2_scale = axis_l2_scale(row_ax, tile_rows) * axis_l2_scale(col_ax, columns);
+                        out.side_bytes += bytes * l2_scale;
+                        let l1_per_elem = if held[idx] {
+                            per_element
+                        } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
+                            vector_share * bytes / 16.0 + (1.0 - vector_share)
+                        } else {
+                            1.0
                         };
-                        if let Some(side) = read.program.sides().get(usize::from(*s)) {
-                            let (row_ax, col_ax) = resolved_side_axes(side, entry);
-                            let bytes = f64::from(side.dtype.bytes());
-                            // Distinct L2 bytes fetched per CTA tile along each axis.
-                            let axis_l2_scale = |axis, extent| axis_touched_extent(axis, extent) as f64 / f64::from(extent);
-                            let l2_scale = axis_l2_scale(row_ax, tile_rows) * axis_l2_scale(col_ax, columns);
-                            out.side_bytes += bytes * l2_scale;
-                            let l1_per_elem = if held[idx] {
-                                per_element
-                            } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
-                                vector_share * bytes / 16.0 + (1.0 - vector_share)
-                            } else {
-                                1.0
-                            };
-                            out.l1_stall_ops = out.l1_stall_ops.max(l1_per_elem);
-                            if l2_miss_frac > 0.0 {
-                                // Plain global loads fetch individual sectors. In
-                                // particular, a warp loading four F32 columns per
-                                // lane can touch four sectors of the same line.
-                                let sectors = column_sectors(col_ax, columns, side.dtype.bytes());
-                                let l2_per_elem = sectors as f64 / f64::from(columns);
-                                out.l2_stall_ops += l2_miss_frac * l2_per_elem.min(l1_per_elem);
-                            }
+                        out.l1_stall_ops = out.l1_stall_ops.max(l1_per_elem);
+                        if l2_miss_frac > 0.0 {
+                            // Plain global loads fetch individual sectors. In
+                            // particular, a warp loading four F32 columns per
+                            // lane can touch four sectors of the same line.
+                            let sectors = column_sectors(col_ax, columns, side.dtype.bytes());
+                            let l2_per_elem = sectors as f64 / f64::from(columns);
+                            out.l2_stall_ops += l2_miss_frac * l2_per_elem.min(l1_per_elem);
                         }
                     }
-                    Node::Lane(_) | Node::Constant(_) | Node::Integer(_) => {}
                 }
             }
             out
@@ -3496,6 +3566,7 @@ pub enum RowPriceSpec {
         decoded_dtype: Option<ReductionIoDType>,
         kept_dtype: Option<ReductionIoDType>,
         scale_group_blocks: u32,
+        prologue: BlockQuantizePriceOpts,
     },
     Router(RouterSpec, RouterOptions),
     GatherRow(GatherRowSpec),
@@ -3560,12 +3631,14 @@ impl RowPriceSpec {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                prologue,
             } => Self::BlockQuantize {
                 spec: BlockQuantizeSpec { threads_per_block: threads, ..spec },
                 input_parts,
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                prologue,
             },
             Self::Router(spec, opts) => {
                 Self::Router(RouterSpec { threads_per_block: threads, ..spec }, opts)
@@ -4263,6 +4336,7 @@ fn row_launch_work(
             decoded_dtype,
             kept_dtype,
             scale_group_blocks,
+            prologue,
         } => {
             let group_blocks = if scale_group_blocks == 0 { 1 } else { scale_group_blocks };
             let base_spec = BlockQuantizeSpec {
@@ -4297,7 +4371,8 @@ fn row_launch_work(
             } else {
                 copies * (elems * code_bytes_per_elem + elems / block_sz)
             };
-            let device_bytes = parts * elems * elem + out_bytes + kept_bytes;
+            let device_bytes =
+                parts * elems * elem + out_bytes + kept_bytes + prologue.prologue_side_bytes as f64;
             let (programs, shared, shared_traffic) = if spec.dual_orientation {
                 let p = i64::from(rows.div_ceil(32)) * i64::from(cols.div_ceil(32));
                 (p, BLOCK_QUANT_DUAL_SMEM_BYTES, elems * 8.0)
@@ -4312,9 +4387,18 @@ fn row_launch_work(
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes: shared_traffic,
-                operations: elems * (5.0 * copies + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }),
-                exponentials: if spec.fused_gated_swiglu { elems } else { 0.0 },
-                conversions: elems * (2.0 * copies + if elem < 4.0 { parts } else { 0.0 }),
+                operations: elems
+                    * (5.0 * copies
+                        + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }
+                        + prologue.prologue_fp_ops_per_elem),
+                exponentials: elems
+                    * (if spec.fused_gated_swiglu { 1.0 } else { 0.0 }
+                        + prologue.prologue_special_ops_per_elem),
+                integer_operations: elems * prologue.prologue_int_ops_per_elem,
+                conversions: elems
+                    * (2.0 * copies
+                        + if elem < 4.0 { parts } else { 0.0 }
+                        + prologue.prologue_convs_per_elem),
                 shuffles: elems * 4.0 * copies,
                 kernels: 1.0,
                 ..Work::default()
@@ -5766,6 +5850,7 @@ mod tests {
                         decoded_dtype: None,
                         kept_dtype: None,
                         scale_group_blocks: 1,
+                        prologue: BlockQuantizePriceOpts::default(),
                     },
                     1024,
                     4096,
@@ -5916,6 +6001,7 @@ mod tests {
                 decoded_dtype: None,
                 kept_dtype: None,
                 scale_group_blocks: 4,
+                prologue: BlockQuantizePriceOpts::default(),
             },
             1024,
             2048,
