@@ -4621,3 +4621,113 @@ fn blackwell_split_kv_d256_and_fwd_sparse_meta_match_fp64() {
         }
     }
 }
+
+/// Emulated GPU FP64 witness for `rime.indexer_scores`: dense BF16 prefill (`S=64, H=8, D=64`) with `live`
+/// fast-skip + `offset` + sliced `chunk`, and head-packed F16 decode (`S=1, H=8, D=128`) over a paged pool.
+#[test]
+fn indexer_scores_dense_paged_and_decode_match_fp64() {
+    use rime_ptx::codegen::attention::indexer::{
+        IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+    };
+    use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+
+    let (gpu, mut stream, target_sm) = device();
+    let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+    let cases: &[(&str, MmaDType, usize, usize, usize, usize, usize, usize, Option<usize>, i32)] = &[
+        ("prefill_dense_bf16", MmaDType::Bf16, 2, 64, 8, 64, 192, 160, None, 16),
+        ("decode_paged_f16", MmaDType::F16, 4, 1, 8, 128, 120, 112, Some(32), 8),
+    ];
+    for &(tag, dtype, b, sq, hq, d, total, chunk, page_size, offset) in cases {
+        let paged = page_size.map(|ps| IndexerPages {
+            num_pages: (b * total.div_ceil(ps) + 1) as u32,
+            page_size: ps as u32,
+            max_pages: total.div_ceil(ps) as u32,
+        });
+        let spec = IndexerScoresSpec {
+            target_sm,
+            dtype,
+            rows: b as u32,
+            queries: sq as u32,
+            heads: hq as u32,
+            width: d as u32,
+            total_keys: total as u32,
+            chunk: chunk as u32,
+            paged,
+            has_live: true,
+            has_offset: true,
+            uses_pdl: false,
+        };
+        let emitted = emit_indexer_scores_ptx_with_facts(spec, facts).unwrap();
+        let scale = 0.125f32;
+        let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 29 + 5) % 17) as f32 - 8.0) * 0.125).collect();
+        let q_buf = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_h, dtype);
+        let live_h: Vec<i32> = (0..b).map(|r| if r == 0 { 12 } else { (total - 9 * r) as i32 }).collect();
+        let live_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &live_h).unwrap();
+        let off_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[1]), &[offset]).unwrap();
+        let out_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, sq, chunk]), &vec![f32::NAN; b * sq * chunk]).unwrap();
+
+        let dense_k: Vec<f32>;
+        let k_buf: Tensor;
+        let tbl_buf: Option<Tensor>;
+        if let Some(p) = paged {
+            let (np, ps, mp) = (p.num_pages as usize, p.page_size as usize, p.max_pages as usize);
+            let pool_h: Vec<f32> = (0..np * ps * d).map(|i| (((i * 19 + 3) % 15) as f32 - 7.0) * 0.125).collect();
+            let mut tbl_h = vec![0i32; b * mp];
+            for r in 0..b {
+                for c in 0..mp {
+                    tbl_h[r * mp + c] = (r * mp + (mp - 1 - c) + 1) as i32;
+                }
+            }
+            let mut dk = vec![0.0f32; b * total * d];
+            for r in 0..b {
+                for t in 0..total {
+                    let pg = tbl_h[r * mp + t / ps] as usize;
+                    let ipg = t % ps;
+                    dk[(r * total + t) * d..(r * total + t + 1) * d]
+                        .copy_from_slice(&pool_h[(pg * ps + ipg) * d..(pg * ps + ipg + 1) * d]);
+                }
+            }
+            dense_k = dk;
+            k_buf = upload_as(&gpu, &mut stream, &sizes(&[np, ps, d]), &pool_h, dtype);
+            tbl_buf = Some(gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, mp]), &tbl_h).unwrap());
+        } else {
+            dense_k = (0..b * total * d).map(|i| (((i * 19 + 3) % 15) as f32 - 7.0) * 0.125).collect();
+            k_buf = upload_as(&gpu, &mut stream, &sizes(&[b, total, d]), &dense_k, dtype);
+            tbl_buf = None;
+        }
+        let mut args: Vec<&Tensor> = vec![&q_buf, &k_buf];
+        if let Some(ref tb) = tbl_buf {
+            args.push(tb);
+        }
+        args.extend([&live_buf, &off_buf]);
+        stream.run(load(&gpu, &emitted).launch(&args, &[&out_buf], &[Scalar::F32(scale)]).unwrap()).unwrap();
+        let got = values(&mut stream, &out_buf);
+        let mut want = vec![0.0f64; b * sq * chunk];
+        for r in 0..b {
+            for s in 0..sq {
+                for lk in 0..chunk {
+                    let key = i64::from(offset) + lk as i64;
+                    if key < 0 || key >= total as i64 || key >= i64::from(live_h[r]) {
+                        let actual = got[(r * sq + s) * chunk + lk];
+                        assert_eq!(actual, 0.0, "{tag}: OOB r={r} s={s} lk={lk} must be exact 0.0, got {actual}");
+                        continue;
+                    }
+                    let ku = key as usize;
+                    let mut acc = 0.0f64;
+                    for h in 0..hq {
+                        let mut dot = 0.0f64;
+                        for c in 0..d {
+                            dot += f64::from(q_h[(((r * sq + s) * hq + h) * d) + c])
+                                * f64::from(dense_k[(r * total + ku) * d + c]);
+                        }
+                        if dot > 0.0 {
+                            acc += dot;
+                        }
+                    }
+                    want[(r * sq + s) * chunk + lk] = acc * f64::from(scale);
+                }
+            }
+        }
+        assert_near(&format!("indexer_scores {tag}"), &got, &want, 0.02);
+    }
+}

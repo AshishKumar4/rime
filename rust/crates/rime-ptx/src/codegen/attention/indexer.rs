@@ -1,0 +1,1230 @@
+//! Lightning indexer scores on GPU (`rime.indexer_scores`): `scale * sum_{h=0..H-1} relu(query[:, :, h] @ keys^T)`
+//! `[B, S, chunk]` in FP32 from 16-bit (`bf16`/`f16`) queries `[B, S, H, D]` and dense `[B, T, D]` or paged
+//! `(pool [P, page_size, D], table [B, max_pages])` keys, `#![forbid(unsafe_code)]`.
+//!
+//! Keeps all head agreements in FP32 accumulators (never materializing `[B, S, H, chunk]` in HBM), holds the key
+//! tile resident in shared memory across all `H` heads up to `D <= 256` with a 2-stage double-buffered `cp.async.cg`
+//! query ring overlapping HBM fetches with `mma.sync.aligned.m16n8k16` tensor-core compute, falls back to exact
+//! zero-padded `u16` staging for arbitrary unaligned `D >= 1`, packs up to 16 heads into `M = 16` on single-token
+//! decode (`S == 1`), and fast-skips key blocks past `live[b]`.
+
+use rime_cute::SmemStorage;
+use rime_facts::TargetSm;
+
+use crate::codegen::abi::{
+    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
+};
+use crate::codegen::attention::decode::{PlannedAttentionKernel, legalize_attention_request};
+use crate::codegen::attention::plan::{AttentionLaunchPlan, AttentionPlanError, CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ};
+use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ir::{
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
+    align_up,
+};
+use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::ratchet::Emitter;
+use crate::codegen::tma::BufferDType;
+
+/// Paged key pool geometry for [`IndexerScoresSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IndexerPages {
+    pub num_pages: u32,
+    pub page_size: u32,
+    pub max_pages: u32,
+}
+
+/// Complete specification of a `rime.indexer_scores` kernel launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IndexerScoresSpec {
+    pub target_sm: TargetSm,
+    pub dtype: MmaDType,
+    pub rows: u32,
+    pub queries: u32,
+    pub heads: u32,
+    pub width: u32,
+    pub total_keys: u32,
+    pub chunk: u32,
+    pub paged: Option<IndexerPages>,
+    pub has_live: bool,
+    pub has_offset: bool,
+    pub uses_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndexerLayout {
+    pack_heads: bool,
+    block_m: u32,
+    block_k: u32,
+    d_pad: u32,
+    k_chunk: u32,
+    k_resident: bool,
+    h_step: u32,
+    head_iters: u32,
+    n_warps: u32,
+    threads: u32,
+    m_tiles: u32,
+    n_tiles: u32,
+    stride_bytes: u32,
+    k_stage_bytes: u32,
+    q_stage_bytes: u32,
+    k_off: u32,
+    q_off: u32,
+    valid_off: u32,
+    meta0_off: u32,
+    meta1_off: u32,
+    smem_bytes: u32,
+    q_tiles: u32,
+    k_tiles: u32,
+    grid_x: u32,
+}
+
+impl IndexerScoresSpec {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        target_sm: TargetSm,
+        dtype: MmaDType,
+        (rows, queries, heads, width): (u32, u32, u32, u32),
+        (total_keys, chunk): (u32, u32),
+        paged: Option<IndexerPages>,
+        (has_live, has_offset, uses_pdl): (bool, bool, bool),
+    ) -> Self {
+        Self { target_sm, dtype, rows, queries, heads, width, total_keys, chunk, paged, has_live, has_offset, uses_pdl }
+    }
+
+    fn layout(self) -> Result<IndexerLayout, AttentionPlanError> {
+        if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16) {
+            return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        }
+        if self.rows == 0
+            || self.queries == 0
+            || self.heads == 0
+            || self.width == 0
+            || self.total_keys == 0
+            || self.chunk == 0
+            || self.total_keys > i32::MAX as u32
+            || self.chunk > i32::MAX as u32
+        {
+            return Err(AttentionPlanError::InvalidDimensions);
+        }
+        if let Some(p) = self.paged {
+            if p.num_pages == 0
+                || p.page_size == 0
+                || p.max_pages == 0
+                || u64::from(self.total_keys) > u64::from(p.max_pages).saturating_mul(u64::from(p.page_size))
+            {
+                return Err(AttentionPlanError::InvalidDimensions);
+            }
+        }
+        let d_pad_16 = align_up(self.width, 16);
+        if d_pad_16 == 0 || d_pad_16 < self.width {
+            return Err(AttentionPlanError::InvalidDimensions);
+        }
+        let pack_heads = self.queries == 1 && self.heads > 1;
+        let h_step = if pack_heads { 16u32 } else { 1u32 };
+        let head_iters = self.heads.div_ceil(h_step);
+        let (block_k, k_chunk, k_resident, d_pad) = if d_pad_16 <= 128 {
+            (128u32, d_pad_16, true, d_pad_16)
+        } else if d_pad_16 <= 256 {
+            (64u32, d_pad_16, true, d_pad_16)
+        } else {
+            let d_pad_64 = align_up(self.width, 64);
+            if d_pad_64 == 0 || d_pad_64 < self.width {
+                return Err(AttentionPlanError::InvalidDimensions);
+            }
+            (64u32, 64u32, false, d_pad_64)
+        };
+        let block_m = if pack_heads || self.queries <= 16 {
+            16u32
+        } else if self.queries <= 32 {
+            32u32
+        } else {
+            64u32
+        };
+        let (m_warps, n_warps) = match (block_m, block_k) {
+            (16, _) => (1u32, 4u32),
+            (_, 128) => (2u32, 4u32),
+            (_, 64) => (2u32, 2u32),
+            _ => unreachable!(),
+        };
+        let threads = m_warps * n_warps * 32;
+        let m_tiles = (block_m / m_warps) / 16;
+        let n_tiles = (block_k / n_warps) / 8;
+        // Odd multiple of 16 bytes (`+8` 16-bit elements = `+16 B`) avoids bank conflicts on `ldmatrix` and `cp.async.cg`.
+        let stride_bytes = (k_chunk + 8) * 2;
+        let k_stage_bytes = align_up(block_k * stride_bytes, 16);
+        let q_stage_bytes = align_up(block_m * stride_bytes, 16);
+        let k_stages = if k_resident { 1u32 } else { 2u32 };
+        let q_stages = if !k_resident || head_iters > 1 { 2u32 } else { 1u32 };
+        let mut sm = SmemStorage::new(16).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
+        let k_off = sm.tile(k_stages, k_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
+        let q_off = sm.tile(q_stages, q_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
+        let valid_off = sm.tile(block_k, 4, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
+        let meta0_off = sm.tile(block_k, 4, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
+        let meta1_off = if self.paged.is_some() {
+            sm.tile(block_k, 4, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?
+        } else {
+            meta0_off
+        };
+        let smem_bytes = sm.bytes();
+        let q_tiles = if pack_heads { 1 } else { self.queries.div_ceil(block_m) };
+        let k_tiles = self.chunk.div_ceil(block_k);
+        let grid_x = q_tiles
+            .checked_mul(k_tiles)
+            .filter(|&g| g <= CUDA_MAX_GRID_X && self.rows <= CUDA_MAX_GRID_YZ)
+            .ok_or(AttentionPlanError::InvalidDimensions)?;
+        Ok(IndexerLayout {
+            pack_heads,
+            block_m,
+            block_k,
+            d_pad,
+            k_chunk,
+            k_resident,
+            h_step,
+            head_iters,
+            n_warps,
+            threads,
+            m_tiles,
+            n_tiles,
+            stride_bytes,
+            k_stage_bytes,
+            q_stage_bytes,
+            k_off,
+            q_off,
+            valid_off,
+            meta0_off,
+            meta1_off,
+            smem_bytes,
+            q_tiles,
+            k_tiles,
+            grid_x,
+        })
+    }
+}
+
+fn fixed_buffer(mask: u16, dims: &[u32]) -> FormalBufferSpec {
+    let mut all = [DimConstraint::AnyPos; 5];
+    dims.iter().zip(&mut all).for_each(|(d, at)| *at = DimConstraint::Fixed((*d).into()));
+    FormalBufferSpec { dtype_mask: mask, rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
+}
+
+fn mma_sync_facts(facts: NvidiaTargetFacts) -> NvidiaTargetFacts {
+    NvidiaTargetFacts { family: NvidiaIsaFamily::AmpereAdaMmaSync, ..facts }
+}
+
+fn buffer_dtype(dtype: MmaDType) -> BufferDType {
+    match dtype {
+        MmaDType::Bf16 => BufferDType::Bf16,
+        _ => BufferDType::F16,
+    }
+}
+
+/// Plans `spec` on `facts` without emitting PTX.
+pub fn plan_indexer_scores_with_facts(
+    spec: IndexerScoresSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
+    let lay = spec.layout()?;
+    let in_mask = dtype_bit(buffer_dtype(spec.dtype));
+    let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
+    let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+    let mut operands: Vec<(&str, FormalBufferSpec)> =
+        vec![("p_q", fixed_buffer(in_mask, &[spec.rows, spec.queries, spec.heads, spec.width]))];
+    if let Some(p) = spec.paged {
+        operands.push(("p_k", fixed_buffer(in_mask, &[p.num_pages, p.page_size, spec.width])));
+        operands.push(("p_table", fixed_buffer(i32_mask, &[spec.rows, p.max_pages])));
+    } else {
+        operands.push(("p_k", fixed_buffer(in_mask, &[spec.rows, spec.total_keys, spec.width])));
+    }
+    if spec.has_live {
+        operands.push(("p_live", fixed_buffer(i32_mask, &[spec.rows])));
+    }
+    if spec.has_offset {
+        operands.push(("p_offset", fixed_buffer(i32_mask, &[1])));
+    }
+    let mut params: Vec<PtxParam> = operands.iter().map(|(n, _)| pointer(n)).collect();
+    params.push(pointer("p_out"));
+    params.push(PtxParam { name: "scale".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
+    let mut param_roles: Vec<FormalParamRole> = (0..operands.len() as u8).map(FormalParamRole::DeviceArg).collect();
+    param_roles.push(FormalParamRole::DeviceRet(0));
+    param_roles.push(FormalParamRole::ScalarF32);
+    let formal_abi = FormalKernelAbi {
+        scalar_rules: vec![ScalarParamRule::Any; param_roles.len()],
+        param_roles,
+        arg_specs: operands.into_iter().map(|(_, s)| s).collect(),
+        ret_specs: vec![fixed_buffer(dtype_bit(BufferDType::F32), &[spec.rows, spec.queries, spec.chunk])],
+        scratch_specs: Vec::new(),
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [lay.threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [GridDimRule::Fixed(lay.grid_x), GridDimRule::Fixed(spec.rows), GridDimRule::Fixed(1)],
+        smem_bytes: lay.smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0; 32],
+    };
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.dtype,
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: if !lay.k_resident || lay.head_iters > 1 { 2 } else { 1 },
+        smem_bytes: lay.smem_bytes,
+        tmem_columns: 0,
+        threads_per_block: lay.threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: true,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: spec.uses_pdl,
+    };
+    let isa_plan = legalize_attention_request(legalize_req, mma_sync_facts(facts))?;
+    let launch_plan = AttentionLaunchPlan {
+        family: NvidiaIsaFamily::AmpereAdaMmaSync,
+        block_q: lay.block_m,
+        block_kv: lay.block_k,
+        head_dim: spec.width,
+        value_dim: 0,
+        gqa_ratio: 1,
+        gqa_packed_q: lay.pack_heads,
+        gqa_group_tile: if lay.pack_heads { spec.heads.min(16) } else { 1 },
+        uses_tensor_core: true,
+        stages: legalize_req.stages,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block: lay.threads,
+        smem_bytes: lay.smem_bytes,
+        tmem_columns: 0,
+        kv_splits: 1,
+        page_size: spec.paged.map_or(0, |p| p.page_size),
+        swizzle: SwizzleMode::None,
+    };
+    let kernel_name = format!(
+        "rime_indexer_scores_{}_{}b_{}s_{}h_{}d_{}t_{}c{}{}{}",
+        if spec.dtype == MmaDType::Bf16 { "bf16" } else { "f16" },
+        spec.rows,
+        spec.queries,
+        spec.heads,
+        spec.width,
+        spec.total_keys,
+        spec.chunk,
+        if spec.paged.is_some() { "_pg" } else { "" },
+        if spec.has_live { "_lv" } else { "" },
+        if spec.has_offset { "_off" } else { "" },
+    );
+    Ok(PlannedAttentionKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan,
+        tmem_columns: 0,
+        threads_per_block: lay.threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+fn emit_div_rem_const(body: &mut Vec<String>, dst_q: &str, dst_r: &str, src: &str, denom: u32) {
+    if denom == 1 {
+        body.push(format!("mov.u32 {dst_q}, {src};"));
+        body.push(format!("mov.u32 {dst_r}, 0;"));
+    } else if denom.is_power_of_two() {
+        let sh = denom.trailing_zeros();
+        body.push(format!("shr.u32 {dst_q}, {src}, {sh};"));
+        body.push(format!("and.b32 {dst_r}, {src}, {};", denom - 1));
+    } else {
+        body.push(format!("div.u32 {dst_q}, {src}, {denom};"));
+        body.push(format!("mul.lo.u32 {dst_r}, {dst_q}, {denom};"));
+        body.push(format!("sub.u32 {dst_r}, {src}, {dst_r};"));
+    }
+}
+
+/// Shared tiled SMEM staging loop (`cp.async.cg` 16 B DMA when `width % 8 == 0`, else `u16` fallback).
+/// `emit_row_ok` sets `%p_ok` for row `%r_r`; `emit_row_idx` computes the 64-bit row index `%rd_row64`.
+#[allow(clippy::too_many_arguments)]
+fn emit_stage_tile(
+    body: &mut Vec<String>,
+    spec: IndexerScoresSpec,
+    lay: IndexerLayout,
+    rows_n: u32,
+    smem_base_reg: &str,
+    base_ptr: &str,
+    d_base: Option<&str>,
+    prefix: &str,
+    emit_row_ok: impl FnOnce(&mut Vec<String>),
+    emit_row_idx: impl FnOnce(&mut Vec<String>),
+) {
+    let vec8 = spec.width.is_multiple_of(8);
+    let cols_per_row = if vec8 { lay.k_chunk / 8 } else { lay.k_chunk };
+    let total = rows_n * cols_per_row;
+    let elem_bytes = if vec8 { 16u32 } else { 2u32 };
+    let needs_loop = total > lay.threads;
+    let store_lbl = format!("L_{prefix}_ST");
+    body.push("mov.u32 %r_idx, %r_tid;".into());
+    if needs_loop {
+        body.push(format!("L_{prefix}:"));
+    }
+    if !total.is_multiple_of(lay.threads) {
+        body.push(format!("setp.lt.u32 %p_in, %r_idx, {total};"));
+        body.push(format!("@!%p_in bra L_{prefix}_DONE;"));
+    }
+    emit_div_rem_const(body, "%r_r", "%r_c", "%r_idx", cols_per_row);
+    emit_row_ok(body);
+    if vec8 {
+        body.push("shl.b32 %r_col, %r_c, 3;".into());
+    } else {
+        body.push("mov.u32 %r_col, %r_c;".into());
+    }
+    if let Some(db) = d_base {
+        body.push(format!("add.u32 %r_col, %r_col, {db};"));
+    }
+    if lay.d_pad > spec.width {
+        body.extend([
+            format!("setp.lt.u32 %p_col, %r_col, {};", spec.width),
+            "and.pred %p_ok, %p_ok, %p_col;".into(),
+        ]);
+    }
+    if vec8 {
+        body.push(format!("mov.u64 %rd_ptr, {base_ptr};"));
+    } else {
+        body.push("mov.u16 %h_v, 0;".into());
+    }
+    body.push(format!("@!%p_ok bra {store_lbl};"));
+    emit_row_idx(body);
+    body.extend([
+        format!("mul.lo.u64 %rd_row64, %rd_row64, {};", spec.width),
+        "cvt.u64.u32 %rd_tmp, %r_col;".into(),
+        "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+        "shl.b64 %rd_row64, %rd_row64, 1;".into(),
+        format!("add.u64 %rd_ptr, {base_ptr}, %rd_row64;"),
+    ]);
+    if vec8 {
+        body.extend([
+            format!("{store_lbl}:"),
+            format!("mad.lo.u32 %r_smem, %r_r, {}, {smem_base_reg};", lay.stride_bytes),
+            "mad.lo.u32 %r_smem, %r_c, 16, %r_smem;".into(),
+            "selp.u32 %r_src, 16, 0, %p_ok;".into(),
+            "cp.async.cg.shared.global [%r_smem], [%rd_ptr], 16, %r_src;".into(),
+        ]);
+    } else {
+        body.extend([
+            "ld.global.u16 %h_v, [%rd_ptr];".into(),
+            format!("{store_lbl}:"),
+            format!("mad.lo.u32 %r_smem, %r_r, {}, {smem_base_reg};", lay.stride_bytes),
+            format!("mad.lo.u32 %r_smem, %r_c, {elem_bytes}, %r_smem;"),
+            "st.shared.u16 [%r_smem], %h_v;".into(),
+        ]);
+    }
+    if !total.is_multiple_of(lay.threads) {
+        body.push(format!("L_{prefix}_DONE:"));
+    }
+    if needs_loop {
+        body.extend([
+            format!("add.u32 %r_idx, %r_idx, {};", lay.threads),
+            format!("setp.lt.u32 %p_loop, %r_idx, {total};"),
+            format!("@%p_loop bra L_{prefix};"),
+        ]);
+    }
+}
+
+fn emit_out_store(body: &mut Vec<String>, queries: u32, chunk: u32, val: &str) {
+    body.extend([
+        format!("mul.wide.u32 %rd_row64, %r_batch, {queries};"),
+        "cvt.u64.u32 %rd_tmp, %r_row;".into(),
+        "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+        format!("mul.lo.u64 %rd_row64, %rd_row64, {chunk};"),
+        "cvt.u64.u32 %rd_tmp, %r_lk;".into(),
+        "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+        "shl.b64 %rd_row64, %rd_row64, 2;".into(),
+        "add.u64 %rd_ptr, %rd_out, %rd_row64;".into(),
+        format!("st.global.f32 [%rd_ptr], {val};"),
+    ]);
+}
+
+fn emit_stage_k(
+    body: &mut Vec<String>,
+    spec: IndexerScoresSpec,
+    lay: IndexerLayout,
+    k_base_reg: &str,
+    d_base: Option<&str>,
+    tag: &str,
+) {
+    emit_stage_tile(
+        body,
+        spec,
+        lay,
+        lay.block_k,
+        k_base_reg,
+        "%rd_k",
+        d_base,
+        &format!("SK_{tag}"),
+        |b| {
+            b.extend([
+                "shl.b32 %r_sm_r, %r_r, 2;".into(),
+                format!("add.u32 %r_smem, %r_sm_r, {};", lay.valid_off),
+                "ld.shared.u32 %r_valid, [%r_smem];".into(),
+                "setp.ne.u32 %p_ok, %r_valid, 0;".into(),
+            ]);
+        },
+        |b| {
+            if let Some(p) = spec.paged {
+                b.extend([
+                    format!("add.u32 %r_smem, %r_sm_r, {};", lay.meta0_off),
+                    "ld.shared.u32 %r_pg, [%r_smem];".into(),
+                    format!("add.u32 %r_smem, %r_sm_r, {};", lay.meta1_off),
+                    "ld.shared.u32 %r_ipg, [%r_smem];".into(),
+                    format!("mul.wide.u32 %rd_row64, %r_pg, {};", p.page_size),
+                    "cvt.u64.u32 %rd_tmp, %r_ipg;".into(),
+                    "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+                ]);
+            } else {
+                b.extend([
+                    format!("add.u32 %r_smem, %r_sm_r, {};", lay.meta0_off),
+                    "ld.shared.u32 %r_k, [%r_smem];".into(),
+                    format!("mul.wide.u32 %rd_row64, %r_batch, {};", spec.total_keys),
+                    "cvt.u64.u32 %rd_tmp, %r_k;".into(),
+                    "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+                ]);
+            }
+        },
+    );
+}
+
+fn emit_stage_q(
+    body: &mut Vec<String>,
+    spec: IndexerScoresSpec,
+    lay: IndexerLayout,
+    q_base_reg: &str,
+    h_reg: &str,
+    d_base: Option<&str>,
+    tag: &str,
+) {
+    emit_stage_tile(
+        body,
+        spec,
+        lay,
+        lay.block_m,
+        q_base_reg,
+        "%rd_q",
+        d_base,
+        &format!("SQ_{tag}"),
+        |b| {
+            if lay.pack_heads {
+                b.extend([
+                    format!("add.u32 %r_row, {h_reg}, %r_r;"),
+                    format!("setp.lt.u32 %p_ok, %r_row, {};", spec.heads),
+                ]);
+            } else {
+                b.extend([
+                    "add.u32 %r_row, %r_s0, %r_r;".into(),
+                    format!("setp.lt.u32 %p_ok, %r_row, {};", spec.queries),
+                ]);
+            }
+        },
+        |b| {
+            if lay.pack_heads {
+                b.extend([
+                    format!("mul.wide.u32 %rd_row64, %r_batch, {};", spec.heads),
+                    "cvt.u64.u32 %rd_tmp, %r_row;".into(),
+                    "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+                ]);
+            } else {
+                b.extend([
+                    format!("mul.wide.u32 %rd_row64, %r_batch, {};", spec.queries),
+                    "cvt.u64.u32 %rd_tmp, %r_row;".into(),
+                    "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+                    format!("mul.lo.u64 %rd_row64, %rd_row64, {};", spec.heads),
+                    format!("cvt.u64.u32 %rd_tmp, {h_reg};"),
+                    "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+                ]);
+            }
+        },
+    );
+}
+
+fn emit_mma_chunk(
+    body: &mut Vec<String>,
+    spec: IndexerScoresSpec,
+    lay: IndexerLayout,
+    q_base_reg: &str,
+    k_base_reg: &str,
+) {
+    let mma_ty = if spec.dtype == MmaDType::Bf16 { "bf16" } else { "f16" };
+    let k_steps = lay.k_chunk / 16;
+    for ks in 0..k_steps {
+        let k_byte_off = ks * 32;
+        for mt in 0..lay.m_tiles {
+            body.extend([
+                format!("mad.lo.u32 %r_sm_r, %r_mw, {}, {};", lay.m_tiles * 16, mt * 16),
+                "add.u32 %r_sm_r, %r_sm_r, %r_lm_ar;".into(),
+                format!("mad.lo.u32 %r_smem, %r_sm_r, {}, {q_base_reg};", lay.stride_bytes),
+                format!("add.u32 %r_smem, %r_smem, {k_byte_off};"),
+                "add.u32 %r_smem, %r_smem, %r_lm_ac;".into(),
+                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_smem];".into(),
+            ]);
+            for nt in 0..lay.n_tiles {
+                let d0 = (mt * lay.n_tiles + nt) * 4;
+                body.extend([
+                    format!("mad.lo.u32 %r_sm_r, %r_nw, {}, {};", lay.n_tiles * 8, nt * 8),
+                    "add.u32 %r_sm_r, %r_sm_r, %r_lm_br;".into(),
+                    format!("mad.lo.u32 %r_smem, %r_sm_r, {}, {k_base_reg};", lay.stride_bytes),
+                    format!("add.u32 %r_smem, %r_smem, {k_byte_off};"),
+                    "add.u32 %r_smem, %r_smem, %r_lm_bc;".into(),
+                    "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_smem];".into(),
+                    format!(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.{mma_ty}.{mma_ty}.f32 \
+                         {{%f_d{d0}, %f_d{}, %f_d{}, %f_d{}}}, \
+                         {{%r_a0, %r_a1, %r_a2, %r_a3}}, \
+                         {{%r_b0, %r_b1}}, \
+                         {{%f_d{d0}, %f_d{}, %f_d{}, %f_d{}}};",
+                        d0 + 1,
+                        d0 + 2,
+                        d0 + 3,
+                        d0 + 1,
+                        d0 + 2,
+                        d0 + 3,
+                    ),
+                ]);
+            }
+        }
+    }
+}
+
+/// Emits and certifies PTX for `spec` on `facts`.
+pub fn emit_indexer_scores_ptx_with_facts(
+    spec: IndexerScoresSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_indexer_scores_with_facts(spec, facts)?;
+    let lay = spec.layout()?;
+    let vec8 = spec.width.is_multiple_of(8);
+    let dot_regs = lay.m_tiles * lay.n_tiles * 4;
+    let sum_regs = if lay.pack_heads { lay.n_tiles * 2 } else { dot_regs };
+
+    let mut body: Vec<String> = Vec::with_capacity(640);
+    if spec.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    body.extend([
+        "mov.u32 %r_tid, %tid.x;".into(),
+        "shr.u32 %r_warp, %r_tid, 5;".into(),
+        "and.b32 %r_lane, %r_tid, 31;".into(),
+        "shr.u32 %r_grp, %r_lane, 2;".into(),
+        "and.b32 %r_t4, %r_lane, 3;".into(),
+        "and.b32 %r_lm_ar, %r_lane, 15;".into(),
+        "shr.u32 %r_lm_ac, %r_lane, 4;".into(),
+        "shl.b32 %r_lm_ac, %r_lm_ac, 4;".into(),
+        "and.b32 %r_lm_br, %r_lane, 7;".into(),
+        "shr.u32 %r_lm_bc, %r_lane, 3;".into(),
+        "and.b32 %r_lm_bc, %r_lm_bc, 1;".into(),
+        "shl.b32 %r_lm_bc, %r_lm_bc, 4;".into(),
+        "mov.u32 %r_bx, %ctaid.x;".into(),
+        "mov.u32 %r_batch, %ctaid.y;".into(),
+    ]);
+    emit_div_rem_const(&mut body, "%r_mw", "%r_nw", "%r_warp", lay.n_warps);
+    if lay.q_tiles == 1 {
+        body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
+    } else {
+        emit_div_rem_const(&mut body, "%r_qblk", "%r_kblk", "%r_bx", lay.k_tiles);
+    }
+    if lay.pack_heads {
+        body.push("mov.u32 %r_s0, 0;".into());
+    } else {
+        body.push(format!("mul.lo.u32 %r_s0, %r_qblk, {};", lay.block_m));
+    }
+    body.extend([
+        format!("mul.lo.u32 %r_k0, %r_kblk, {};", lay.block_k),
+        "ld.param.u64 %rd_q, [p_q];".into(),
+        "cvta.to.global.u64 %rd_q, %rd_q;".into(),
+        "ld.param.u64 %rd_k, [p_k];".into(),
+        "cvta.to.global.u64 %rd_k, %rd_k;".into(),
+        "ld.param.u64 %rd_out, [p_out];".into(),
+        "cvta.to.global.u64 %rd_out, %rd_out;".into(),
+        "ld.param.f32 %f_scale, [scale];".into(),
+    ]);
+    if spec.paged.is_some() {
+        body.extend([
+            "ld.param.u64 %rd_tbl, [p_table];".into(),
+            "cvta.to.global.u64 %rd_tbl, %rd_tbl;".into(),
+        ]);
+    }
+    if spec.has_offset {
+        body.extend([
+            "ld.param.u64 %rd_off_p, [p_offset];".into(),
+            "cvta.to.global.u64 %rd_off_p, %rd_off_p;".into(),
+            "ld.global.u32 %r_off, [%rd_off_p];".into(),
+            "cvt.s64.s32 %rd_off64, %r_off;".into(),
+        ]);
+    } else {
+        body.push("mov.u64 %rd_off64, 0;".into());
+    }
+    if spec.has_live {
+        body.extend([
+            "ld.param.u64 %rd_live, [p_live];".into(),
+            "cvta.to.global.u64 %rd_live, %rd_live;".into(),
+            "mul.wide.u32 %rd_tmp, %r_batch, 4;".into(),
+            "add.u64 %rd_ptr, %rd_live, %rd_tmp;".into(),
+            "ld.global.u32 %r_live, [%rd_ptr];".into(),
+            "cvt.s64.s32 %rd_live64, %r_live;".into(),
+            "cvt.u64.u32 %rd_tmp, %r_k0;".into(),
+            "add.u64 %rd_base64, %rd_off64, %rd_tmp;".into(),
+            "setp.ge.s64 %p_skip, %rd_base64, %rd_live64;".into(),
+            "@%p_skip bra L_ZERO_OUT;".into(),
+        ]);
+    }
+
+    // Populate per-key validity and dense key index / paged `(page, in_page)` metadata in SMEM once.
+    body.extend([
+        format!("setp.lt.u32 %p_in, %r_tid, {};", lay.block_k),
+        "@!%p_in bra L_META_DONE;".into(),
+        "add.u32 %r_lk, %r_k0, %r_tid;".into(),
+        format!("setp.lt.u32 %p_ok, %r_lk, {};", spec.chunk),
+        "cvt.u64.u32 %rd_tmp, %r_lk;".into(),
+        "add.u64 %rd_key64, %rd_off64, %rd_tmp;".into(),
+        "setp.ge.s64 %p_col, %rd_key64, 0;".into(),
+        "and.pred %p_ok, %p_ok, %p_col;".into(),
+        format!("setp.lt.s64 %p_col, %rd_key64, {};", spec.total_keys),
+        "and.pred %p_ok, %p_ok, %p_col;".into(),
+    ]);
+    if spec.has_live {
+        body.extend([
+            "setp.lt.s64 %p_col, %rd_key64, %rd_live64;".into(),
+            "and.pred %p_ok, %p_ok, %p_col;".into(),
+        ]);
+    }
+    body.push("shl.b32 %r_sm_r, %r_tid, 2;".into());
+    if let Some(p) = spec.paged {
+        body.extend([
+            "mov.u32 %r_pg, 0;".into(),
+            "mov.u32 %r_ipg, 0;".into(),
+            "@!%p_ok bra L_META_ST;".into(),
+            "cvt.u32.u64 %r_k, %rd_key64;".into(),
+        ]);
+        emit_div_rem_const(&mut body, "%r_col", "%r_ipg", "%r_k", p.page_size);
+        body.extend([
+            format!("mul.wide.u32 %rd_row64, %r_batch, {};", p.max_pages),
+            "cvt.u64.u32 %rd_tmp, %r_col;".into(),
+            "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+            "shl.b64 %rd_row64, %rd_row64, 2;".into(),
+            "add.u64 %rd_ptr, %rd_tbl, %rd_row64;".into(),
+            "ld.global.u32 %r_pg, [%rd_ptr];".into(),
+            format!("setp.lt.u32 %p_pg, %r_pg, {};", p.num_pages),
+            "and.pred %p_ok, %p_ok, %p_pg;".into(),
+            "selp.u32 %r_pg, %r_pg, 0, %p_ok;".into(),
+            "L_META_ST:".into(),
+            "selp.u32 %r_valid, 1, 0, %p_ok;".into(),
+            format!("add.u32 %r_smem, %r_sm_r, {};", lay.valid_off),
+            "st.shared.u32 [%r_smem], %r_valid;".into(),
+            format!("add.u32 %r_smem, %r_sm_r, {};", lay.meta0_off),
+            "st.shared.u32 [%r_smem], %r_pg;".into(),
+            format!("add.u32 %r_smem, %r_sm_r, {};", lay.meta1_off),
+            "st.shared.u32 [%r_smem], %r_ipg;".into(),
+        ]);
+    } else {
+        body.extend([
+            "cvt.u32.u64 %r_k, %rd_key64;".into(),
+            "selp.u32 %r_k, %r_k, 0, %p_ok;".into(),
+            "selp.u32 %r_valid, 1, 0, %p_ok;".into(),
+            format!("add.u32 %r_smem, %r_sm_r, {};", lay.valid_off),
+            "st.shared.u32 [%r_smem], %r_valid;".into(),
+            format!("add.u32 %r_smem, %r_sm_r, {};", lay.meta0_off),
+            "st.shared.u32 [%r_smem], %r_k;".into(),
+        ]);
+    }
+    body.extend(["L_META_DONE:".into(), "bar.sync 0;".into()]);
+
+    for i in 0..sum_regs {
+        body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
+    }
+
+    let emit_relu_accum = |body: &mut Vec<String>| {
+        if lay.pack_heads {
+            for nt in 0..lay.n_tiles {
+                let d = nt * 4;
+                let s = nt * 2;
+                for j in 0..4 {
+                    body.push(format!("max.f32 %f_d{}, %f_d{}, 0f00000000;", d + j, d + j));
+                }
+                body.extend([
+                    format!("add.f32 %f_tmp, %f_d{d}, %f_d{};", d + 2),
+                    format!("add.f32 %f_s{s}, %f_s{s}, %f_tmp;"),
+                    format!("add.f32 %f_tmp, %f_d{}, %f_d{};", d + 1, d + 3),
+                    format!("add.f32 %f_s{}, %f_s{}, %f_tmp;", s + 1, s + 1),
+                ]);
+            }
+        } else {
+            for i in 0..dot_regs {
+                body.extend([
+                    format!("max.f32 %f_d{i}, %f_d{i}, 0f00000000;"),
+                    format!("add.f32 %f_s{i}, %f_s{i}, %f_d{i};"),
+                ]);
+            }
+        }
+    };
+
+    if lay.k_resident && lay.head_iters == 1 {
+        body.extend([
+            format!("mov.u32 %r_kbase, {};", lay.k_off),
+            format!("mov.u32 %r_qbase, {};", lay.q_off),
+            "mov.u32 %r_h, 0;".into(),
+        ]);
+        emit_stage_k(&mut body, spec, lay, "%r_kbase", None, "S0");
+        emit_stage_q(&mut body, spec, lay, "%r_qbase", "%r_h", None, "S0");
+        if vec8 {
+            body.extend(["cp.async.commit_group;".into(), "cp.async.wait_group 0;".into()]);
+        }
+        body.push("bar.sync 0;".into());
+        for i in 0..dot_regs {
+            body.push(format!("mov.f32 %f_d{i}, 0f00000000;"));
+        }
+        emit_mma_chunk(&mut body, spec, lay, "%r_qbase", "%r_kbase");
+        emit_relu_accum(&mut body);
+    } else if lay.k_resident {
+        // 2-stage double-buffered `Q` ring over resident `K`: prefetch head `h + 1` in flight during MMA of head `h`.
+        body.extend([
+            format!("mov.u32 %r_kbase, {};", lay.k_off),
+            format!("mov.u32 %r_qbase, {};", lay.q_off),
+            "mov.u32 %r_h, 0;".into(),
+            "mov.u32 %r_stage, 0;".into(),
+        ]);
+        emit_stage_k(&mut body, spec, lay, "%r_kbase", None, "K0");
+        emit_stage_q(&mut body, spec, lay, "%r_qbase", "%r_h", None, "P0");
+        if vec8 {
+            body.push("cp.async.commit_group;".into());
+        }
+        body.extend([
+            format!("mov.u32 %r_h_pf, {};", lay.h_step),
+            format!("mov.u32 %r_qbase_pf, {};", lay.q_off + lay.q_stage_bytes),
+        ]);
+        emit_stage_q(&mut body, spec, lay, "%r_qbase_pf", "%r_h_pf", None, "P1");
+        if vec8 {
+            body.extend(["cp.async.commit_group;".into(), "cp.async.wait_group 1;".into()]);
+        }
+        body.extend(["bar.sync 0;".into(), "L_HEAD_LOOP:".into()]);
+        for i in 0..dot_regs {
+            body.push(format!("mov.f32 %f_d{i}, 0f00000000;"));
+        }
+        emit_mma_chunk(&mut body, spec, lay, "%r_qbase", "%r_kbase");
+        emit_relu_accum(&mut body);
+        body.push("bar.sync 0;".into());
+        if lay.head_iters > 2 {
+            body.extend([
+                format!("add.u32 %r_h_pf, %r_h, {};", 2 * lay.h_step),
+                format!("setp.lt.u32 %p_pf, %r_h_pf, {};", spec.heads),
+                "@!%p_pf bra L_NO_HPF;".into(),
+            ]);
+            emit_stage_q(&mut body, spec, lay, "%r_qbase", "%r_h_pf", None, "PF");
+            if vec8 {
+                body.push("cp.async.commit_group;".into());
+            }
+            body.push("L_NO_HPF:".into());
+        }
+        body.extend([
+            format!("add.u32 %r_h, %r_h, {};", lay.h_step),
+            format!("setp.lt.u32 %p_loop, %r_h, {};", spec.heads),
+            "@!%p_loop bra L_HEAD_DONE;".into(),
+            "xor.b32 %r_stage, %r_stage, 1;".into(),
+            format!("mad.lo.u32 %r_qbase, %r_stage, {}, {};", lay.q_stage_bytes, lay.q_off),
+        ]);
+        if vec8 {
+            if lay.head_iters > 2 {
+                body.extend([
+                    "@%p_pf cp.async.wait_group 1;".into(),
+                    "@!%p_pf cp.async.wait_group 0;".into(),
+                ]);
+            } else {
+                body.push("cp.async.wait_group 0;".into());
+            }
+        }
+        body.extend(["bar.sync 0;".into(), "bra L_HEAD_LOOP;".into(), "L_HEAD_DONE:".into()]);
+    } else {
+        // Wide `D > 256`: 2-stage double-buffered `(K, Q)` `D`-chunk ring (64 cols/stage) per head.
+        body.push("mov.u32 %r_h, 0;".into());
+        if lay.head_iters > 1 {
+            body.push("L_HEAD_LOOP:".into());
+        }
+        for i in 0..dot_regs {
+            body.push(format!("mov.f32 %f_d{i}, 0f00000000;"));
+        }
+        body.extend([
+            "mov.u32 %r_d0, 0;".into(),
+            "mov.u32 %r_stage, 0;".into(),
+            format!("mov.u32 %r_kbase, {};", lay.k_off),
+            format!("mov.u32 %r_qbase, {};", lay.q_off),
+        ]);
+        emit_stage_k(&mut body, spec, lay, "%r_kbase", Some("%r_d0"), "D0");
+        emit_stage_q(&mut body, spec, lay, "%r_qbase", "%r_h", Some("%r_d0"), "D0");
+        if vec8 {
+            body.push("cp.async.commit_group;".into());
+        }
+        body.extend([
+            format!("mov.u32 %r_d_pf, {};", lay.k_chunk),
+            format!("mov.u32 %r_kbase_pf, {};", lay.k_off + lay.k_stage_bytes),
+            format!("mov.u32 %r_qbase_pf, {};", lay.q_off + lay.q_stage_bytes),
+        ]);
+        emit_stage_k(&mut body, spec, lay, "%r_kbase_pf", Some("%r_d_pf"), "D1");
+        emit_stage_q(&mut body, spec, lay, "%r_qbase_pf", "%r_h", Some("%r_d_pf"), "D1");
+        if vec8 {
+            body.extend(["cp.async.commit_group;".into(), "cp.async.wait_group 1;".into()]);
+        }
+        body.extend(["bar.sync 0;".into(), "L_D_LOOP:".into()]);
+        emit_mma_chunk(&mut body, spec, lay, "%r_qbase", "%r_kbase");
+        body.extend([
+            "bar.sync 0;".into(),
+            format!("add.u32 %r_d_pf, %r_d0, {};", 2 * lay.k_chunk),
+            format!("setp.lt.u32 %p_pf, %r_d_pf, {};", lay.d_pad),
+            "@!%p_pf bra L_NO_DPF;".into(),
+        ]);
+        emit_stage_k(&mut body, spec, lay, "%r_kbase", Some("%r_d_pf"), "DPF");
+        emit_stage_q(&mut body, spec, lay, "%r_qbase", "%r_h", Some("%r_d_pf"), "DPF");
+        if vec8 {
+            body.push("cp.async.commit_group;".into());
+        }
+        body.extend([
+            "L_NO_DPF:".into(),
+            format!("add.u32 %r_d0, %r_d0, {};", lay.k_chunk),
+            format!("setp.lt.u32 %p_loop, %r_d0, {};", lay.d_pad),
+            "@!%p_loop bra L_D_DONE;".into(),
+            "xor.b32 %r_stage, %r_stage, 1;".into(),
+            format!("mad.lo.u32 %r_kbase, %r_stage, {}, {};", lay.k_stage_bytes, lay.k_off),
+            format!("mad.lo.u32 %r_qbase, %r_stage, {}, {};", lay.q_stage_bytes, lay.q_off),
+        ]);
+        if vec8 {
+            body.extend([
+                "@%p_pf cp.async.wait_group 1;".into(),
+                "@!%p_pf cp.async.wait_group 0;".into(),
+            ]);
+        }
+        body.extend(["bar.sync 0;".into(), "bra L_D_LOOP;".into(), "L_D_DONE:".into()]);
+        emit_relu_accum(&mut body);
+        if lay.head_iters > 1 {
+            body.extend([
+                "bar.sync 0;".into(),
+                format!("add.u32 %r_h, %r_h, {};", lay.h_step),
+                format!("setp.lt.u32 %p_loop, %r_h, {};", spec.heads),
+                "@%p_loop bra L_HEAD_LOOP;".into(),
+            ]);
+        }
+    }
+
+    // Epilogue: scale, mask invalid keys to exact `0.0`, and store `[B, S, chunk]` FP32.
+    if lay.pack_heads {
+        for s in 0..sum_regs {
+            for delta in [16u32, 8, 4] {
+                body.extend([
+                    format!("mov.b32 %r_shfl, %f_s{s};"),
+                    format!("shfl.sync.bfly.b32 %r_shfl, %r_shfl, {delta}, 31, 0xffffffff;"),
+                    "mov.b32 %f_tmp, %r_shfl;".into(),
+                    format!("add.f32 %f_s{s}, %f_s{s}, %f_tmp;"),
+                ]);
+            }
+        }
+        body.extend(["setp.ne.u32 %p_out, %r_grp, 0;".into(), "@%p_out bra L_EXIT;".into()]);
+        for nt in 0..lay.n_tiles {
+            for c_off in 0..2u32 {
+                let s = nt * 2 + c_off;
+                let tag = format!("P_{nt}_{c_off}");
+                body.extend([
+                    format!("mad.lo.u32 %r_c, %r_nw, {}, {};", lay.n_tiles * 8, nt * 8 + c_off),
+                    "shl.b32 %r_col, %r_t4, 1;".into(),
+                    "add.u32 %r_c, %r_c, %r_col;".into(),
+                    "add.u32 %r_lk, %r_k0, %r_c;".into(),
+                    format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
+                    format!("@!%p_out bra L_ST_{tag};"),
+                    "shl.b32 %r_smem, %r_c, 2;".into(),
+                    format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
+                    "ld.shared.u32 %r_valid, [%r_smem];".into(),
+                    "setp.ne.u32 %p_ok, %r_valid, 0;".into(),
+                    format!("mul.f32 %f_out, %f_s{s}, %f_scale;"),
+                    "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
+                    format!("mul.wide.u32 %rd_row64, %r_batch, {};", spec.chunk),
+                    "cvt.u64.u32 %rd_tmp, %r_lk;".into(),
+                    "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+                    "shl.b64 %rd_row64, %rd_row64, 2;".into(),
+                    "add.u64 %rd_ptr, %rd_out, %rd_row64;".into(),
+                    "st.global.f32 [%rd_ptr], %f_out;".into(),
+                    format!("L_ST_{tag}:"),
+                ]);
+            }
+        }
+    } else {
+        for mt in 0..lay.m_tiles {
+            for nt in 0..lay.n_tiles {
+                let base_s = (mt * lay.n_tiles + nt) * 4;
+                for r_half in 0..2u32 {
+                    for c_off in 0..2u32 {
+                        let s = base_s + r_half * 2 + c_off;
+                        let tag = format!("G_{mt}_{nt}_{r_half}_{c_off}");
+                        body.extend([
+                            format!("mad.lo.u32 %r_row, %r_mw, {}, {};", lay.m_tiles * 16, mt * 16 + r_half * 8),
+                            "add.u32 %r_row, %r_row, %r_grp;".into(),
+                            "add.u32 %r_row, %r_row, %r_s0;".into(),
+                            format!("mad.lo.u32 %r_c, %r_nw, {}, {};", lay.n_tiles * 8, nt * 8 + c_off),
+                            "shl.b32 %r_col, %r_t4, 1;".into(),
+                            "add.u32 %r_c, %r_c, %r_col;".into(),
+                            "add.u32 %r_lk, %r_k0, %r_c;".into(),
+                            format!("setp.lt.u32 %p_row, %r_row, {};", spec.queries),
+                            format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
+                            "and.pred %p_out, %p_out, %p_row;".into(),
+                            format!("@!%p_out bra L_ST_{tag};"),
+                            "shl.b32 %r_smem, %r_c, 2;".into(),
+                            format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
+                            "ld.shared.u32 %r_valid, [%r_smem];".into(),
+                            "setp.ne.u32 %p_ok, %r_valid, 0;".into(),
+                            format!("mul.f32 %f_out, %f_s{s}, %f_scale;"),
+                            "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
+                        ]);
+                        emit_out_store(&mut body, spec.queries, spec.chunk, "%f_out");
+                        body.push(format!("L_ST_{tag}:"));
+                    }
+                }
+            }
+        }
+    }
+    if spec.has_live {
+        let out_rows = if lay.pack_heads { 1 } else { lay.block_m };
+        let z_total = out_rows * lay.block_k;
+        let z_loop = z_total > lay.threads;
+        body.extend(["bra L_EXIT;".into(), "L_ZERO_OUT:".into(), "mov.u32 %r_idx, %r_tid;".into()]);
+        if z_loop {
+            body.push("L_Z_LOOP:".into());
+        }
+        if !z_total.is_multiple_of(lay.threads) {
+            body.extend([format!("setp.lt.u32 %p_in, %r_idx, {z_total};"), "@!%p_in bra L_Z_NEXT;".into()]);
+        }
+        emit_div_rem_const(&mut body, "%r_r", "%r_c", "%r_idx", lay.block_k);
+        body.extend([
+            "add.u32 %r_row, %r_s0, %r_r;".into(),
+            "add.u32 %r_lk, %r_k0, %r_c;".into(),
+            format!("setp.lt.u32 %p_row, %r_row, {};", spec.queries),
+            format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
+            "and.pred %p_out, %p_out, %p_row;".into(),
+            "@!%p_out bra L_Z_NEXT;".into(),
+        ]);
+        emit_out_store(&mut body, spec.queries, spec.chunk, "0f00000000");
+        body.push("L_Z_NEXT:".into());
+        if z_loop {
+            body.extend([
+                format!("add.u32 %r_idx, %r_idx, {};", lay.threads),
+                format!("setp.lt.u32 %p_loop, %r_idx, {z_total};"),
+                "@%p_loop bra L_Z_LOOP;".into(),
+            ]);
+        }
+    }
+    body.push("L_EXIT:".into());
+    if spec.uses_pdl {
+        body.extend(["bar.sync 0;".into(), "griddepcontrol.launch_dependents;".into()]);
+    }
+    body.push("ret;".into());
+
+    let mut f32_regs: Vec<String> = vec!["%f_scale".into(), "%f_tmp".into(), "%f_out".into()];
+    f32_regs.extend((0..dot_regs).map(|i| format!("%f_d{i}")));
+    f32_regs.extend((0..sum_regs).map(|i| format!("%f_s{i}")));
+    let mut reg_decls = vec![
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &["%p_skip", "%p_in", "%p_ok", "%p_row", "%p_col", "%p_pg", "%p_out", "%p_loop", "%p_pf"],
+        ),
+        PtxRegDecl::named(
+            PtxType::B32,
+            &[
+                "%r_tid", "%r_warp", "%r_lane", "%r_mw", "%r_nw", "%r_grp", "%r_t4", "%r_bx", "%r_batch", "%r_qblk",
+                "%r_kblk", "%r_s0", "%r_k0", "%r_off", "%r_live", "%r_idx", "%r_r", "%r_c", "%r_k", "%r_col", "%r_pg",
+                "%r_ipg", "%r_h", "%r_h_pf", "%r_d0", "%r_d_pf", "%r_stage", "%r_kbase", "%r_qbase", "%r_kbase_pf",
+                "%r_qbase_pf", "%r_src", "%r_smem", "%r_sm_r", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
+                "%r_shfl", "%r_valid", "%r_row", "%r_lk", "%r_lm_ar", "%r_lm_ac", "%r_lm_br", "%r_lm_bc",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::B64,
+            &[
+                "%rd_q", "%rd_k", "%rd_tbl", "%rd_live", "%rd_off_p", "%rd_out", "%rd_ptr", "%rd_tmp", "%rd_off64",
+                "%rd_live64", "%rd_key64", "%rd_base64", "%rd_row64",
+            ],
+        ),
+        PtxRegDecl::Named { ty: PtxType::F32, names: f32_regs },
+    ];
+    if !vec8 {
+        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%h_v"]));
+    }
+    let kernel = PtxKernel {
+        name: planned.kernel_name,
+        params: planned.params,
+        directives: KernelDirectives {
+            reqntid: Some([lay.threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: None,
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: Some("smem".into()),
+        reg_decls,
+        body: body.into(),
+    };
+    certify_kernel(
+        Emitter::AttentionForward,
+        mma_sync_facts(facts),
+        planned.isa_plan,
+        0,
+        kernel,
+        planned.formal_abi,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::numbers::{self, Argument};
+    use crate::codegen::semantics::{self, BF16, F16, F32, Rounding};
+
+    fn to_narrow_bytes(vals: &[f32], dtype: MmaDType) -> (Vec<u8>, Vec<f64>) {
+        let fmt = if dtype == MmaDType::Bf16 { BF16 } else { F16 };
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        let mut rounded = Vec::with_capacity(vals.len());
+        for &v in vals {
+            let bits = semantics::convert(F32, fmt, Rounding::Nearest, false, u64::from(v.to_bits())) as u16;
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            let back = semantics::convert(fmt, F32, Rounding::Nearest, false, u64::from(bits)) as u32;
+            rounded.push(f64::from(f32::from_bits(back)));
+        }
+        (bytes, rounded)
+    }
+
+    fn i32_bytes(vals: &[i32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn indexer_scores_dense_paged_decode_unaligned_and_streaming_match_f64() {
+        let cases: &[(&str, TargetSm, MmaDType, u32, u32, u32, u32, u32, u32, Option<u32>, bool, i32)] = &[
+            // Dense BF16 prefill with live skip + non-zero offset + chunk < total_keys (2-stage Q cp.async ring).
+            ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 2, 20, 4, 32, 160, 140, None, true, 12),
+            // Head-packed F16 decode (S=1, H=6 <= 16) over paged pool with live + offset.
+            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 2, 1, 6, 32, 72, 64, Some(16), true, 4),
+            // Head-packed BF16 decode with H=20 (> 16, 2-stage Q ring) + non-pow2 page_size=12 + unaligned D=20.
+            ("decode_bf16_h20_d20_pg12", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some(12), false, 0),
+            // Wide D=272 (> 256) 2-stage streaming (K, Q) cp.async ring on Sm100a.
+            ("stream_bf16_d272", TargetSm::Sm100a, MmaDType::Bf16, 1, 16, 2, 272, 70, 70, None, false, 0),
+        ];
+        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_size, has_live, offset) in cases {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let paged = page_size.map(|ps| {
+                let max_pages = total_keys.div_ceil(ps);
+                IndexerPages { num_pages: rows * max_pages + 1, page_size: ps, max_pages }
+            });
+            let spec = IndexerScoresSpec::new(
+                sm,
+                dtype,
+                (rows, queries, heads, width),
+                (total_keys, chunk),
+                paged,
+                (has_live, offset != 0, false),
+            );
+            let emitted = emit_indexer_scores_ptx_with_facts(spec, facts)
+                .unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+
+            let q_raw: Vec<f32> = (0..(rows * queries * heads * width) as usize)
+                .map(|i| (((i * 29 + 3) % 19) as f32 - 9.0) * 0.125)
+                .collect();
+            let (q_bytes, q64) = to_narrow_bytes(&q_raw, dtype);
+            let scale = 0.25f32;
+            let live: Vec<i32> = (0..rows as usize)
+                .map(|b| if b == 0 { 10 } else { (total_keys - 5) as i32 })
+                .collect();
+
+            let mut buffers = vec![q_bytes];
+            let mut args: Vec<(&str, Argument)> = vec![("p_q", Argument::Buffer { buffer: 0, first: 0 })];
+            let k64: Vec<f64>;
+            if let Some(p) = paged {
+                let pool_raw: Vec<f32> = (0..(p.num_pages * p.page_size * width) as usize)
+                    .map(|i| (((i * 17 + 7) % 15) as f32 - 7.0) * 0.125)
+                    .collect();
+                let (pool_bytes, pool64) = to_narrow_bytes(&pool_raw, dtype);
+                let mut table = vec![0i32; (rows * p.max_pages) as usize];
+                for b in 0..rows as usize {
+                    for c in 0..p.max_pages as usize {
+                        table[b * p.max_pages as usize + c] =
+                            ((b * p.max_pages as usize + (p.max_pages as usize - 1 - c)) as i32) + 1;
+                    }
+                }
+                let mut dense_k64 = vec![0.0f64; (rows * total_keys * width) as usize];
+                for b in 0..rows as usize {
+                    for t in 0..total_keys as usize {
+                        let pg = table[b * p.max_pages as usize + t / p.page_size as usize] as usize;
+                        let ipg = t % p.page_size as usize;
+                        for d in 0..width as usize {
+                            dense_k64[(b * total_keys as usize + t) * width as usize + d] =
+                                pool64[(pg * p.page_size as usize + ipg) * width as usize + d];
+                        }
+                    }
+                }
+                k64 = dense_k64;
+                args.push(("p_k", Argument::Buffer { buffer: buffers.len(), first: 0 }));
+                buffers.push(pool_bytes);
+                args.push(("p_table", Argument::Buffer { buffer: buffers.len(), first: 0 }));
+                buffers.push(i32_bytes(&table));
+            } else {
+                let k_raw: Vec<f32> = (0..(rows * total_keys * width) as usize)
+                    .map(|i| (((i * 17 + 7) % 15) as f32 - 7.0) * 0.125)
+                    .collect();
+                let (k_bytes, dk64) = to_narrow_bytes(&k_raw, dtype);
+                k64 = dk64;
+                args.push(("p_k", Argument::Buffer { buffer: buffers.len(), first: 0 }));
+                buffers.push(k_bytes);
+            }
+            if has_live {
+                args.push(("p_live", Argument::Buffer { buffer: buffers.len(), first: 0 }));
+                buffers.push(i32_bytes(&live));
+            }
+            if offset != 0 {
+                args.push(("p_offset", Argument::Buffer { buffer: buffers.len(), first: 0 }));
+                buffers.push(i32_bytes(&[offset]));
+            }
+            let out_idx = buffers.len();
+            args.push(("p_out", Argument::Buffer { buffer: out_idx, first: 0 }));
+            buffers.push(vec![0xabu8; (rows * queries * chunk * 4) as usize]);
+            args.push(("scale", Argument::Word(u64::from(scale.to_bits()))));
+
+            let outcome = numbers::launch(&emitted, &args, buffers).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            let got: Vec<f32> =
+                outcome.buffers[out_idx].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+
+            for b in 0..rows as usize {
+                for s in 0..queries as usize {
+                    for lk in 0..chunk as usize {
+                        let key = i64::from(offset) + lk as i64;
+                        let within = key >= 0
+                            && key < i64::from(total_keys)
+                            && (!has_live || key < i64::from(live[b]));
+                        let mut acc = 0.0f64;
+                        if within {
+                            let ku = key as usize;
+                            for h in 0..heads as usize {
+                                let mut dot = 0.0f64;
+                                for d in 0..width as usize {
+                                    let qv = q64[(((b * queries as usize + s) * heads as usize + h) * width as usize) + d];
+                                    let kv = k64[(b * total_keys as usize + ku) * width as usize + d];
+                                    dot += qv * kv;
+                                }
+                                if dot > 0.0 {
+                                    acc += dot;
+                                }
+                            }
+                            acc *= f64::from(scale);
+                        }
+                        let actual = got[(b * queries as usize + s) * chunk as usize + lk];
+                        if !within {
+                            assert_eq!(actual, 0.0, "{tag}: out-of-bounds b={b} s={s} lk={lk} must be exact 0.0");
+                        } else {
+                            let err = (f64::from(actual) - acc).abs();
+                            assert!(err <= 1e-4 * acc.abs().max(1.0), "{tag}: b={b} s={s} lk={lk} got {actual} want {acc}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -5209,6 +5209,29 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 left = pass.left(left);
             }
         }
+        // Lightning indexer scores (`rime.indexer_scores`): dense BF16 prefill + head-packed F16 paged decode.
+        for (label, dtype, shape, keys_chunk, paged) in [
+            ("indexer_prefill_bf16", MmaDType::Bf16, (2, 64, 8, 64), (256, 192), None),
+            (
+                "indexer_decode_f16_pg",
+                MmaDType::F16,
+                (4, 1, 8, 128),
+                (128, 128),
+                Some(rime_ptx::codegen::attention::indexer::IndexerPages { num_pages: 32, page_size: 32, max_pages: 4 }),
+            ),
+        ] {
+            let spec = rime_ptx::codegen::attention::indexer::IndexerScoresSpec::new(
+                sm,
+                dtype,
+                shape,
+                keys_chunk,
+                paged,
+                (true, true, false),
+            );
+            let k = rime_ptx::codegen::attention::indexer::emit_indexer_scores_ptx_with_facts(spec, facts)
+                .unwrap_or_else(|why| panic!("{label} ({sm}): {why:?}"));
+            check_clean_cubin(label, &k, sm, &k.symbol, ptxas, &scratch, &mut report);
+        }
     }
     report
 }

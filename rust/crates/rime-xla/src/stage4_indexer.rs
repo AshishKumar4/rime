@@ -1,0 +1,408 @@
+//! Stage 5.2 in-process XLA:GPU bridge for lightning indexer scores (`rime.indexer_scores`):
+//! `rime_ptx::codegen::attention::indexer`, `#![forbid(unsafe_code)]`.
+//!
+//! Computes `scale * sum_{h=0..H-1} relu(query[:, :, h] @ keys^T)` `[B, S, chunk]` in FP32 from
+//! 16-bit (`bf16`/`f16`) `query [B, S, H, D]` and either dense `keys [B, T, D]` (`paged = false`)
+//! or paged `pool [P, page_size, D]` + `table [B, max_pages]` (`paged = true`), with optional
+//! `live [B]` (`has_live`) and `offset [1]` (`has_offset`) S32/U32 operands.
+
+#![forbid(unsafe_code)]
+
+use rime_facts::TargetSm;
+use rime_ptx::codegen::attention::indexer::{
+    IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts, plan_indexer_scores_with_facts,
+};
+use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::ir::MmaDType;
+
+use crate::compile::CompiledKernel;
+use crate::plan::PlanResult;
+use crate::stage4_bridge::{
+    AttrMap, PlanCursor, check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
+    finalize_stage4_compile, finalize_stage4_plan_abi, positive_u32_dim,
+};
+use crate::wire::{CompileKernelRequest, Dtype, RegionPlanRequest};
+use crate::{RIME_XLA_ABI_VERSION, XlaError};
+
+pub use crate::schema::COMPOSITE_INDEXER_SCORES;
+
+/// Binary magic header for encoded Stage 4 indexer-scores plans (`"RXI4"`).
+pub const MAGIC_STAGE4_INDEXER_PLAN: &[u8; 4] = b"RXI4";
+
+/// Planned `rime.indexer_scores` launch carried in `backend_config` from plan to compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexerPlan {
+    pub(crate) spec: IndexerScoresSpec,
+    scale_bits: u32,
+    max_smem_bytes: u32,
+    sm_count: u32,
+}
+
+impl IndexerPlan {
+    fn encode(&self) -> Vec<u8> {
+        let s = self.spec;
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(MAGIC_STAGE4_INDEXER_PLAN);
+        out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
+        out.extend_from_slice(&s.target_sm.as_u16().to_le_bytes());
+        out.push(u8::from(s.dtype == MmaDType::F16));
+        out.push(u8::from(s.paged.is_some()));
+        out.push(u8::from(s.has_live));
+        out.push(u8::from(s.has_offset));
+        out.push(u8::from(s.uses_pdl));
+        let (num_pages, page_size, max_pages) = s.paged.map_or((0, 0, 0), |p| (p.num_pages, p.page_size, p.max_pages));
+        for v in [
+            s.rows,
+            s.queries,
+            s.heads,
+            s.width,
+            s.total_keys,
+            s.chunk,
+            num_pages,
+            page_size,
+            max_pages,
+            self.scale_bits,
+            self.max_smem_bytes,
+            self.sm_count,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_INDEXER_PLAN, "Stage4IndexerPlan")?;
+        let sm_code = cur.read_u16()?;
+        let target_sm =
+            TargetSm::from_u16(sm_code).ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
+        let dtype = if cur.read_bool()? { MmaDType::F16 } else { MmaDType::Bf16 };
+        let is_paged = cur.read_bool()?;
+        let has_live = cur.read_bool()?;
+        let has_offset = cur.read_bool()?;
+        let uses_pdl = cur.read_bool()?;
+        let mut d = [0u32; 12];
+        for slot in &mut d {
+            *slot = cur.read_u32()?;
+        }
+        if cur.remaining() != 0 {
+            return Err(XlaError::Wire("trailing bytes after Stage4IndexerPlan".into()));
+        }
+        let [rows, queries, heads, width, total_keys, chunk, num_pages, page_size, max_pages, scale_bits, max_smem_bytes, sm_count] = d;
+        let paged = if is_paged {
+            Some(IndexerPages { num_pages, page_size, max_pages })
+        } else if num_pages != 0 || page_size != 0 || max_pages != 0 {
+            return Err(XlaError::Wire("dense Stage4IndexerPlan carries non-zero paging dims".into()));
+        } else {
+            None
+        };
+        Ok(Self {
+            spec: IndexerScoresSpec::new(
+                target_sm,
+                dtype,
+                (rows, queries, heads, width),
+                (total_keys, chunk),
+                paged,
+                (has_live, has_offset, uses_pdl),
+            ),
+            scale_bits,
+            max_smem_bytes,
+            sm_count,
+        })
+    }
+}
+
+fn narrow_mma_dtype(dtype: Dtype) -> Option<MmaDType> {
+    match dtype {
+        Dtype::Bf16 => Some(MmaDType::Bf16),
+        Dtype::F16 => Some(MmaDType::F16),
+        _ => None,
+    }
+}
+
+fn is_i32_like(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::S32 | Dtype::U32)
+}
+
+fn build_indexer_plan(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    results_optional: bool,
+) -> Result<Result<IndexerPlan, String>, XlaError> {
+    let name = COMPOSITE_INDEXER_SCORES;
+    let mut attrs = AttrMap::build(name, &req.attrs)?;
+    let scale_f64 = attrs.take_req_f64("scale")?;
+    let paged = attrs.take_bool("paged", false)?;
+    let has_live = attrs.take_bool("has_live", false)?;
+    let has_offset = attrs.take_bool("has_offset", false)?;
+    let total_keys_attr = attrs.take_u32("total_keys", 0)?;
+    let uses_pdl = attrs.take_bool("uses_pdl", false)?;
+    if let Err(reason) = attrs.ensure_empty() {
+        return Ok(Err(reason));
+    }
+    let scale_f32 = scale_f64 as f32;
+    if !scale_f32.is_finite() {
+        return Ok(Err(format!("{name}: scale {scale_f64} is not finite in f32")));
+    }
+    let expected_ops = 2 + usize::from(paged) + usize::from(has_live) + usize::from(has_offset);
+    if req.operands.len() != expected_ops {
+        return Ok(Err(format!("{name}: expected {expected_ops} operands, got {}", req.operands.len())));
+    }
+    let q = &req.operands[0];
+    let k = &req.operands[1];
+    let Some(dtype) = narrow_mma_dtype(q.dtype) else {
+        return Ok(Err(format!("{name}: query dtype {:?} is not bf16/f16", q.dtype)));
+    };
+    if k.dtype != q.dtype {
+        return Ok(Err(format!("{name}: keys dtype {:?} != query dtype {:?}", k.dtype, q.dtype)));
+    }
+    if q.dims.len() != 4 || k.dims.len() != 3 {
+        return Ok(Err(format!("{name}: query must be [B, S, H, D] and keys/pool rank 3")));
+    }
+    let (Ok(rows), Ok(queries), Ok(heads), Ok(width)) = (
+        positive_u32_dim(q.dims[0], "rows"),
+        positive_u32_dim(q.dims[1], "queries"),
+        positive_u32_dim(q.dims[2], "heads"),
+        positive_u32_dim(q.dims[3], "width"),
+    ) else {
+        return Ok(Err(format!("{name}: query dims exceed u32 or are zero")));
+    };
+    if k.dims[2] != u64::from(width) {
+        return Ok(Err(format!("{name}: keys width {} != query width {width}", k.dims[2])));
+    }
+    let mut op_idx = 2usize;
+    let (paged_spec, total_keys) = if paged {
+        let tbl = &req.operands[op_idx];
+        op_idx += 1;
+        if !is_i32_like(tbl.dtype) || tbl.dims.len() != 2 || tbl.dims[0] != u64::from(rows) {
+            return Ok(Err(format!("{name}: paged table must be [B, max_pages] s32/u32")));
+        }
+        let (Ok(num_pages), Ok(page_size), Ok(max_pages)) = (
+            positive_u32_dim(k.dims[0], "num_pages"),
+            positive_u32_dim(k.dims[1], "page_size"),
+            positive_u32_dim(tbl.dims[1], "max_pages"),
+        ) else {
+            return Ok(Err(format!("{name}: paging dims exceed u32 or are zero")));
+        };
+        let capacity = u64::from(max_pages).saturating_mul(u64::from(page_size));
+        let total = if total_keys_attr == 0 {
+            match u32::try_from(capacity) {
+                Ok(v) => v,
+                Err(_) => return Ok(Err(format!("{name}: paged capacity {capacity} exceeds u32"))),
+            }
+        } else if u64::from(total_keys_attr) <= capacity {
+            total_keys_attr
+        } else {
+            return Ok(Err(format!("{name}: total_keys {total_keys_attr} exceeds paged capacity {capacity}")));
+        };
+        (Some(IndexerPages { num_pages, page_size, max_pages }), total)
+    } else {
+        if k.dims[0] != u64::from(rows) {
+            return Ok(Err(format!("{name}: keys batch {} != query batch {rows}", k.dims[0])));
+        }
+        let Ok(t_dim) = positive_u32_dim(k.dims[1], "total_keys") else {
+            return Ok(Err(format!("{name}: keys length exceeds u32 or is zero")));
+        };
+        if total_keys_attr != 0 && total_keys_attr != t_dim {
+            return Ok(Err(format!("{name}: dense total_keys {total_keys_attr} != keys length {t_dim}")));
+        }
+        (None, t_dim)
+    };
+    if has_live {
+        let lv = &req.operands[op_idx];
+        op_idx += 1;
+        if !is_i32_like(lv.dtype) || lv.dims.as_slice() != [u64::from(rows)] {
+            return Ok(Err(format!("{name}: live must be [B] s32/u32")));
+        }
+    }
+    if has_offset {
+        let off = &req.operands[op_idx];
+        if !is_i32_like(off.dtype) || off.dims.as_slice() != [1] {
+            return Ok(Err(format!("{name}: offset must be [1] s32/u32")));
+        }
+    }
+    let chunk = if results_optional && req.results.is_empty() {
+        total_keys
+    } else if req.results.len() == 1
+        && req.results[0].dtype == Dtype::F32
+        && req.results[0].dims.len() == 3
+        && req.results[0].dims[0] == u64::from(rows)
+        && req.results[0].dims[1] == u64::from(queries)
+    {
+        match positive_u32_dim(req.results[0].dims[2], "chunk") {
+            Ok(c) => c,
+            Err(_) => return Ok(Err(format!("{name}: result chunk dim exceeds u32 or is zero"))),
+        }
+    } else {
+        return Ok(Err(format!("{name}: expected one f32 [B, S, chunk] result")));
+    };
+    Ok(Ok(IndexerPlan {
+        spec: IndexerScoresSpec::new(
+            target_sm,
+            dtype,
+            (rows, queries, heads, width),
+            (total_keys, chunk),
+            paged_spec,
+            (has_live, has_offset, uses_pdl),
+        ),
+        scale_bits: scale_f32.to_bits(),
+        max_smem_bytes: req.target.smem_per_block_optin,
+        sm_count: req.target.sm_count,
+    }))
+}
+
+/// Plans one `rime.indexer_scores` request without emitting PTX.
+pub(crate) fn plan_stage4_indexer_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    let target_sm = match check_plan_target(req) {
+        Ok(sm) => sm,
+        Err(reason) => return Ok(PlanResult::declined(reason)),
+    };
+    if req.has_inplace_accumulator {
+        return Ok(PlanResult::declined(format!("{COMPOSITE_INDEXER_SCORES} aliases no operand")));
+    }
+    let plan = match build_indexer_plan(req, target_sm, results_optional)? {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(PlanResult::declined(reason)),
+    };
+    let facts = match device_facts(target_sm, plan.max_smem_bytes, plan.sm_count) {
+        Ok(facts) => facts,
+        Err(reason) => return Ok(PlanResult::declined(reason)),
+    };
+    let planned = match plan_indexer_scores_with_facts(plan.spec, facts) {
+        Ok(planned) => planned,
+        Err(reason) => return Ok(PlanResult::declined(format!("Stage 4 {COMPOSITE_INDEXER_SCORES} rejected: {reason:?}"))),
+    };
+    finalize_stage4_plan_abi(
+        req,
+        target_sm,
+        &planned.formal_abi,
+        planned.isa_plan.ptx_version,
+        Vec::new(),
+        &[plan.scale_bits],
+        plan.encode(),
+        b"rime.xla.plan.stage4_indexer.v1",
+        COMPOSITE_INDEXER_SCORES,
+        results_optional,
+    )
+}
+
+/// Compiles a planned `rime.indexer_scores` custom call into certified PTX.
+pub fn compile_stage4_indexer_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
+    let plan = IndexerPlan::decode(&req.backend_config)?;
+    let target_sm = check_compile_target(req, plan.spec.target_sm, COMPOSITE_INDEXER_SCORES)?;
+    let facts = device_facts(target_sm, plan.max_smem_bytes, plan.sm_count)
+        .map_err(|reason| emission_failure(COMPOSITE_INDEXER_SCORES, EmitError::Internal(reason)))?;
+    let emitted = emit_indexer_scores_ptx_with_facts(plan.spec, facts)
+        .map_err(|err| emission_failure(COMPOSITE_INDEXER_SCORES, emit_reason(err)))?;
+    finalize_stage4_compile(req, target_sm, emitted, &[plan.scale_bits], plan.spec.uses_pdl, COMPOSITE_INDEXER_SCORES)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::compile::compile_kernel;
+    use crate::plan::{PlanOutcome, plan_region};
+    use crate::wire::{AttrValue, DeviceTarget, TensorDesc};
+
+    fn td(dtype: Dtype, dims: &[u64]) -> TensorDesc {
+        TensorDesc { dtype, dims: dims.to_vec(), minor_to_major: Vec::new() }
+    }
+
+    fn with_layouts(req: &RegionPlanRequest, plan: &crate::wire::RegionPlanResponse) -> CompileKernelRequest {
+        let apply = |ts: &[TensorDesc], ls: &[Vec<u32>]| {
+            ts.iter().zip(ls).map(|(t, l)| TensorDesc { minor_to_major: l.clone(), ..t.clone() }).collect()
+        };
+        CompileKernelRequest {
+            backend_config: plan.backend_config.clone(),
+            target: req.target,
+            operands: apply(&req.operands, &plan.operand_layouts),
+            results: apply(&req.results, &plan.result_layouts),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        }
+    }
+
+    #[test]
+    fn stage4_indexer_scores_plans_roundtrips_compiles_and_declines_invalid() {
+        let dev = DeviceTarget::B300;
+        // 1. Dense BF16 prefill with live + offset + sliced chunk (< T).
+        let dense_req = RegionPlanRequest {
+            composite_name: COMPOSITE_INDEXER_SCORES.into(),
+            composite_version: 1,
+            target: dev,
+            operands: vec![
+                td(Dtype::Bf16, &[2, 64, 8, 64]),
+                td(Dtype::Bf16, &[2, 256, 64]),
+                td(Dtype::S32, &[2]),
+                td(Dtype::S32, &[1]),
+            ],
+            results: vec![td(Dtype::F32, &[2, 64, 192])],
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("has_offset".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(dense_plan) = plan_region(&dense_req).unwrap() else {
+            panic!("dense indexer_scores must be accepted");
+        };
+        assert_eq!(IndexerPlan::decode(&dense_plan.backend_config).unwrap().encode(), dense_plan.backend_config);
+        let dense_compiled = compile_kernel(&with_layouts(&dense_req, &dense_plan)).unwrap();
+        assert_eq!(dense_compiled.launches.len(), 1);
+        assert_eq!(dense_compiled.launches[0].grid_dims, [2, 2, 1]);
+
+        // 2. Paged F16 single-token decode (head-packed) with live + total_keys < max_pages * page_size + unaligned D=20.
+        let paged_req = RegionPlanRequest {
+            composite_name: COMPOSITE_INDEXER_SCORES.into(),
+            composite_version: 1,
+            target: dev,
+            operands: vec![
+                td(Dtype::F16, &[4, 1, 8, 20]),
+                td(Dtype::F16, &[32, 16, 20]),
+                td(Dtype::S32, &[4, 8]),
+                td(Dtype::S32, &[4]),
+            ],
+            results: vec![td(Dtype::F32, &[4, 1, 100])],
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.25)),
+                ("paged".into(), AttrValue::Bool(true)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("total_keys".into(), AttrValue::I64(120)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(paged_plan) = plan_region(&paged_req).unwrap() else {
+            panic!("paged decode indexer_scores must be accepted");
+        };
+        assert_eq!(IndexerPlan::decode(&paged_plan.backend_config).unwrap().encode(), paged_plan.backend_config);
+        let paged_compiled = compile_kernel(&with_layouts(&paged_req, &paged_plan)).unwrap();
+        assert_eq!(paged_compiled.launches.len(), 1);
+        assert_eq!(paged_compiled.launches[0].grid_dims, [1, 4, 1]);
+
+        // 3. Invalid contracts decline cleanly: FP32 input, mismatched dtypes, total_keys > capacity.
+        let fp32_req = RegionPlanRequest {
+            operands: vec![td(Dtype::F32, &[2, 64, 8, 64]), td(Dtype::F32, &[2, 256, 64]), td(Dtype::S32, &[2]), td(Dtype::S32, &[1])],
+            ..dense_req.clone()
+        };
+        let mismatch_req = RegionPlanRequest {
+            operands: vec![td(Dtype::Bf16, &[2, 64, 8, 64]), td(Dtype::F16, &[2, 256, 64]), td(Dtype::S32, &[2]), td(Dtype::S32, &[1])],
+            ..dense_req
+        };
+        let overflow_total = RegionPlanRequest {
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.25)),
+                ("paged".into(), AttrValue::Bool(true)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("total_keys".into(), AttrValue::I64(129)),
+            ],
+            ..paged_req
+        };
+        for bad in [fp32_req, mismatch_req, overflow_total] {
+            assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
+        }
+    }
+}

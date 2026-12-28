@@ -19,6 +19,7 @@ pub mod bits;
 mod bwd;
 mod codes;
 pub mod decode;
+pub mod indexer;
 pub mod plan;
 mod surface;
 

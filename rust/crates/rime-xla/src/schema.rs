@@ -74,6 +74,7 @@ pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
 pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
 pub const COMPOSITE_PACKED_BITS: &str = "rime.packed_bits";
 pub const COMPOSITE_PACKED_SLOT_BITS: &str = "rime.packed_slot_bits";
+pub const COMPOSITE_INDEXER_SCORES: &str = "rime.indexer_scores";
 pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
 pub const COMPOSITE_SELECTIVE_SCAN: &str = "rime.selective_scan";
 pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
@@ -92,6 +93,7 @@ pub enum CompositeFamily {
     RecurrenceStep,
     ChannelWalk,
     BitPacking,
+    IndexerScores,
 }
 
 impl CompositeFamily {
@@ -106,6 +108,7 @@ impl CompositeFamily {
             Self::RecurrenceStep => "recurrence_step",
             Self::ChannelWalk => "channel_walk",
             Self::BitPacking => "bit_packing",
+            Self::IndexerScores => "indexer_scores",
         }
     }
 }
@@ -934,6 +937,15 @@ const SELECTIVE_SCAN_ATTRS: &[AttrSpec] = &[
 
 /// QSA's packing: whether it launches as its grid's dependent.
 const PACKED_BITS_ATTRS: &[AttrSpec] = &[opt_bool("uses_pdl", false)];
+
+const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
+    req_f64("scale"),
+    opt_bool("paged", false),
+    opt_bool("has_live", false),
+    opt_bool("has_offset", false),
+    opt_u32("total_keys", 0),
+    opt_bool("uses_pdl", false),
+];
 
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.so`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
@@ -1877,6 +1889,20 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         attrs: PACKED_BITS_ATTRS,
         operands: &[req_slot("slots"), req_slot("count"), req_slot("query_ids"), req_slot("key_ids")],
         results: &[req_slot("words")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_INDEXER_SCORES,
+        family: CompositeFamily::IndexerScores,
+        version: COMPOSITE_VERSION,
+        attrs: INDEXER_SCORES_ATTRS,
+        operands: &[
+            req_slot("query"),
+            req_slot("keys_or_pool"),
+            opt_slot("table", "paged"),
+            opt_slot("live", "has_live"),
+            opt_slot("offset", "has_offset"),
+        ],
+        results: &[req_slot("scores")],
     },
 ];
 
