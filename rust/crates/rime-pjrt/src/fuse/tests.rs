@@ -5782,8 +5782,8 @@ fn compact_zero_scatter_add_is_bit_exact_and_cuts_workspace() {
             let v = ((i % 11) as f32 - 5.0) * 0.5;
             upd_bf_bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
         }
-        let x_i_bytes: Vec<u8> = (0..(128 * 16) as i32).flat_map(|v| (v * 3 - 500).to_le_bytes()).collect();
-        let upd_i_bytes: Vec<u8> = (0..(8 * 16) as i32).flat_map(|v| (v * 7 - 200).to_le_bytes()).collect();
+        let x_i_bytes: Vec<u8> = (0..128i32 * 16).flat_map(|v| (v * 3 - 500).to_le_bytes()).collect();
+        let upd_i_bytes: Vec<u8> = (0..8i32 * 16).flat_map(|v| (v * 7 - 200).to_le_bytes()).collect();
         let inputs = vec![vec![
             x_bf_bytes,
             idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),

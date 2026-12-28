@@ -2157,13 +2157,10 @@ fn compact_zero_scatter_adds(program: &mut Program) {
                 if let (Op::Binary(Binary::Add), [a, b], [y]) = (&node.op, &node.operands[..], &node.results[..])
                     && !hosted.contains(y)
                 {
-                    let hit = if let Some(entry) = scatters.get(a) {
-                        Some((entry, *b, true))
-                    } else if let Some(entry) = scatters.get(b) {
-                        Some((entry, *a, false))
-                    } else {
-                        None
-                    };
+                    let hit = scatters
+                        .get(a)
+                        .map(|entry| (entry, *b, true))
+                        .or_else(|| scatters.get(b).map(|entry| (entry, *a, false)));
                     if let Some(((s_idx, zero_val, starts, updates, scatter), x, s_on_left)) = hit
                         && !hosted.contains(&x)
                     {
