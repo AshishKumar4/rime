@@ -31,8 +31,9 @@ use crate::ir::{
     SlotShape, UnaryOp, ValueId,
 };
 
-/// Recognizes plain HLO patterns in `graph` into verified `rime.*` composites.
-pub fn recognize_all(
+/// Runs structural attention and RMSNorm/LayerNorm recognition BEFORE product/boundary fusion
+/// so attention dots and norm reductions are claimed before adjacent matmul passes run.
+pub(crate) fn recognize_attention_and_norms(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
@@ -76,7 +77,20 @@ pub fn recognize_all(
             }
         }
     }
-    // 2. SwiGLU anchored on `Mul`.
+    out
+}
+
+/// Recognizes remaining standalone raw SwiGLU regions after product boundary and product fusion
+/// have had first chance to absorb raw SwiGLU directly into `rime.gemm` / `rime.grouped_gmm`.
+pub(crate) fn recognize_swiglu(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
+    claimed: &mut HashSet<NodeId>,
+) -> Vec<Replacement> {
+    let mut out = Vec::new();
     for node in &graph.nodes {
         if claimed.contains(&node.id) {
             continue;
@@ -94,6 +108,82 @@ pub fn recognize_all(
     out
 }
 
+/// Recognizes plain HLO patterns in `graph` into verified `rime.*` composites.
+pub fn recognize_all(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
+    claimed: &mut HashSet<NodeId>,
+) -> Vec<Replacement> {
+    let mut out = recognize_attention_and_norms(graph, index, target, options, admit, claimed);
+    out.extend(recognize_swiglu(graph, index, target, options, admit, claimed));
+    out
+}
+
+/// Structural match of raw `silu(gate) * up` (`UnaryOp::Silu`, `g * sigmoid(g)`, or
+/// `g / (1 + exp(-g))`, in either operand order), with optional lossless `bf16/f16 -> f32`
+/// input upcasts and optional `f32 -> bf16/f16` narrowing downcast.
+pub(crate) struct RawSwiglu {
+    pub anchor: NodeId,
+    pub out_val: ValueId,
+    pub gate_val: ValueId,
+    pub up_val: ValueId,
+    pub nodes: Vec<NodeId>,
+}
+
+/// Matches raw `silu(gate) * up` anchored on the outer `Mul`, shared between standalone
+/// `rime.swiglu` recognition and `boundary_fusion`'s fused GEMM/GMM `epilogue="swiglu"` pass.
+pub(crate) fn match_raw_swiglu(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    mul_id: NodeId,
+) -> Option<RawSwiglu> {
+    let mul = graph.node(mul_id);
+    if !matches!(mul.op, Op::Binary(BinaryOp::Mul))
+        || mul.operands.len() != 2
+        || mul.results.len() != 1
+    {
+        return None;
+    }
+    let mul_res = mul.results[0];
+
+    // Allow optional final narrowing cast from f32 to bf16/f16 when mul ran in f32.
+    let (out_val, anchor, mut nodes) = unwrap_optional_downcast(graph, index, claimed, mul_id, mul_res);
+    let out_shape = graph.value_shape(out_val);
+    let _ = out_shape.dtype.to_row_io_dtype()?;
+
+    // Check either operand order: silu(gate) * up OR up * silu(gate).
+    let (gate_raw, up_raw, silu_nodes) = match_silu_operand(graph, index, claimed, mul.operands[0])
+        .map(|(g, ns)| (g, mul.operands[1], ns))
+        .or_else(|| {
+            match_silu_operand(graph, index, claimed, mul.operands[1])
+                .map(|(g, ns)| (g, mul.operands[0], ns))
+        })?;
+
+    // Unwrap optional lossless widening upcasts (bf16/f16 -> f32) matching the output dtype.
+    let (up_val, up_cast_node) = unwrap_f32_upcast(graph, index, claimed, up_raw, out_shape.dtype);
+    let (gate_val, gate_cast_node) = unwrap_f32_upcast(graph, index, claimed, gate_raw, out_shape.dtype);
+
+    if graph.value_shape(up_val).dims != out_shape.dims
+        || graph.value_shape(gate_val).dims != out_shape.dims
+    {
+        return None;
+    }
+
+    nodes.extend(silu_nodes);
+    if let Some(n) = up_cast_node {
+        nodes.push(n);
+    }
+    if let Some(n) = gate_cast_node {
+        nodes.push(n);
+    }
+
+    Some(RawSwiglu { anchor, out_val, gate_val, up_val, nodes })
+}
+
 /// Matches `silu(g) * u` (either `UnaryOp::Silu`, `g * sigmoid(g)`, or `g / (1 + exp(-g))`),
 /// optional FP32 upcast/downcast around the activation, and optional packed split slices.
 fn try_recognize_swiglu(
@@ -104,46 +194,21 @@ fn try_recognize_swiglu(
     claimed: &HashSet<NodeId>,
     mul_id: NodeId,
 ) -> Option<Replacement> {
-    let mul = graph.node(mul_id);
-    if mul.operands.len() != 2 || mul.results.len() != 1 {
-        return None;
-    }
-    let mul_res = mul.results[0];
-
-    // Allow optional final cast from f32 back to bf16/f16 if mul ran in f32.
-    let (out_val, out_node, mut region) = unwrap_optional_downcast(graph, index, claimed, mul_id, mul_res);
+    let raw = match_raw_swiglu(graph, index, claimed, mul_id)?;
+    let out_val = raw.out_val;
+    let out_node = raw.anchor;
+    let region = raw.nodes;
     let out_shape = graph.value_shape(out_val);
     let io_dtype = out_shape.dtype.to_row_io_dtype()?;
     let grid = TileGrid::from_shape(out_shape)?;
 
-    // Check either operand order: silu(gate) * up OR up * silu(gate).
-    let (gate_val, up_val, silu_nodes) = match_silu_operand(graph, index, claimed, mul.operands[0])
-        .map(|(g, ns)| (g, mul.operands[1], ns))
-        .or_else(|| {
-            match_silu_operand(graph, index, claimed, mul.operands[1])
-                .map(|(g, ns)| (g, mul.operands[0], ns))
-        })?;
-
-    // Unwrap optional upcast on `up_val` (e.g. bf16 -> f32) to match `gate_val`'s IO dtype.
-    let (up_io, up_cast_node) = unwrap_f32_upcast(graph, index, claimed, up_val, out_shape.dtype);
-    let (gate_io, gate_cast_node) = unwrap_f32_upcast(graph, index, claimed, gate_val, out_shape.dtype);
-
+    let gate_io = raw.gate_val;
+    let up_io = raw.up_val;
     let up_shape = graph.value_shape(up_io);
     let gate_shape = graph.value_shape(gate_io);
-    if up_shape.dims != out_shape.dims || gate_shape.dims != out_shape.dims {
-        return None;
-    }
     let up_dtype = up_shape.dtype.to_row_io_dtype()?;
     if gate_shape.dtype != out_shape.dtype {
         return None;
-    }
-
-    region.extend(silu_nodes);
-    if let Some(n) = up_cast_node {
-        region.push(n);
-    }
-    if let Some(n) = gate_cast_node {
-        region.push(n);
     }
 
     // Check if `gate_io` and `up_io` are exact left/right contiguous half-slices of one packed tensor.
@@ -924,10 +989,17 @@ fn unwrap_optional_downcast(
     mul_res: ValueId,
 ) -> (ValueId, NodeId, Vec<NodeId>) {
     let users = index.users_of(mul_res);
-    if users.len() == 1 && !index.is_graph_output(mul_res) {
+    if graph.value_shape(mul_res).dtype == Dtype::F32
+        && users.len() == 1
+        && !index.is_graph_output(mul_res)
+    {
         let u = users[0];
-        if !claimed.contains(&u) && matches!(graph.node(u).op, Op::Convert) {
-            return (graph.node(u).results[0], u, vec![mul_id, u]);
+        if !claimed.contains(&u)
+            && matches!(graph.node(u).op, Op::Convert)
+            && let Some(&dst) = graph.node(u).results.first()
+            && matches!(graph.value_shape(dst).dtype, Dtype::Bf16 | Dtype::F16)
+        {
+            return (dst, u, vec![mul_id, u]);
         }
     }
     (mul_res, mul_id, vec![mul_id])
@@ -1075,7 +1147,7 @@ fn unwrap_f32_upcast(
     (v, None)
 }
 
-fn match_packed_halves(
+pub(crate) fn match_packed_halves(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
