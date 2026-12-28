@@ -25410,87 +25410,27 @@ def codegen.gemm.plan.weight_only_tile
       if req.requested_tile_m > 0#u32
       then ok req.requested_tile_m
       else
-        if tcgen05
+        do
+        let i1 ← core.num.U32.saturating_mul req.groups 48#u32
+        if req.m > i1
         then
-          do
-          let i1 ← core.num.U32.saturating_mul req.groups 96#u32
-          if req.m > i1
+          if tcgen05
           then
-            if facts1.max_smem_bytes >= 196608#u32
-            then ok 128#u32
+            if facts1.max_smem_bytes >= 65536#u32
+            then ok 64#u32
             else
-              let i2 ← core.num.U32.saturating_mul req.groups 48#u32
+              let i2 ← core.num.U32.saturating_mul req.groups 16#u32
               if req.m > i2
-              then
-                if tcgen05
-                then
-                  if facts1.max_smem_bytes >= 65536#u32
-                  then ok 64#u32
-                  else
-                    let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-                    if req.m > i3
-                    then ok 32#u32
-                    else ok 16#u32
-                else
-                  if is_gated
-                  then
-                    let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-                    if req.m > i3
-                    then ok 32#u32
-                    else ok 16#u32
-                  else
-                    if facts1.max_smem_bytes >= 65536#u32
-                    then ok 64#u32
-                    else
-                      let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-                      if req.m > i3
-                      then ok 32#u32
-                      else ok 16#u32
-              else
-                let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-                if req.m > i3
-                then ok 32#u32
-                else ok 16#u32
-          else
-            let i2 ← core.num.U32.saturating_mul req.groups 48#u32
-            if req.m > i2
-            then
-              if tcgen05
-              then
-                if facts1.max_smem_bytes >= 65536#u32
-                then ok 64#u32
-                else
-                  let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-                  if req.m > i3
-                  then ok 32#u32
-                  else ok 16#u32
-              else
-                if is_gated
-                then
-                  let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-                  if req.m > i3
-                  then ok 32#u32
-                  else ok 16#u32
-                else
-                  if facts1.max_smem_bytes >= 65536#u32
-                  then ok 64#u32
-                  else
-                    let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-                    if req.m > i3
-                    then ok 32#u32
-                    else ok 16#u32
-            else
-              let i3 ← core.num.U32.saturating_mul req.groups 16#u32
-              if req.m > i3
               then ok 32#u32
               else ok 16#u32
-        else
-          do
-          let i1 ← core.num.U32.saturating_mul req.groups 48#u32
-          if req.m > i1
-          then
-            if tcgen05
+          else
+            if is_gated
             then
+              let i2 ← core.num.U32.saturating_mul req.groups 16#u32
+              if req.m > i2
+              then ok 32#u32
+              else ok 16#u32
+            else
               if facts1.max_smem_bytes >= 65536#u32
               then ok 64#u32
               else
@@ -25498,26 +25438,11 @@ def codegen.gemm.plan.weight_only_tile
                 if req.m > i2
                 then ok 32#u32
                 else ok 16#u32
-            else
-              if is_gated
-              then
-                let i2 ← core.num.U32.saturating_mul req.groups 16#u32
-                if req.m > i2
-                then ok 32#u32
-                else ok 16#u32
-              else
-                if facts1.max_smem_bytes >= 65536#u32
-                then ok 64#u32
-                else
-                  let i2 ← core.num.U32.saturating_mul req.groups 16#u32
-                  if req.m > i2
-                  then ok 32#u32
-                  else ok 16#u32
-          else
-            let i2 ← core.num.U32.saturating_mul req.groups 16#u32
-            if req.m > i2
-            then ok 32#u32
-            else ok 16#u32
+        else
+          let i2 ← core.num.U32.saturating_mul req.groups 16#u32
+          if req.m > i2
+          then ok 32#u32
+          else ok 16#u32
     let b1 ← codegen.gemm.plan.weight_only_tile_m_ok pref_m is_gated tcgen05
     if b1
     then
