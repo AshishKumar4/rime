@@ -33,8 +33,8 @@ use crate::extract::{
     extract_greedy_dag_with_choices, extract_multiple_with,
 };
 use crate::milp::{
-    MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry,
-    certify_region_globally_optimal,
+    MilpOptionValue, MilpOracle, RegionCertPricing, VerdictCache, VerdictTelemetry,
+    certify_globally_optimal,
 };
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
@@ -476,10 +476,14 @@ pub fn native_extract_from_egraph(
                 {
                     false
                 } else {
-                    certify_region_globally_optimal(
+                    let pricing = RegionCertPricing {
+                        graph: &bundle.graph,
+                        region_works: &bundle.node_works,
+                        spec: price_spec,
+                        root_class: root_cls,
+                    };
+                    certify_globally_optimal(
                         &bundle.graph,
-                        &bundle.node_works,
-                        price_spec,
                         root_cls,
                         &final_choices,
                         &final_cost,
@@ -487,6 +491,7 @@ pub fn native_extract_from_egraph(
                         exact_trace.as_ref(),
                         cert_node_budget,
                         exact_step_budget,
+                        &pricing,
                     )?
                 };
             }

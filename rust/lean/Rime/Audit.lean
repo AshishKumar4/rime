@@ -634,25 +634,25 @@ def guarantees : List Guarantee := [
     domain := "every shape slice: non-empty FlatLayoutOk with exact row-major reverse-prefix-product strides and cosize = size" },
   { entry := `rime_cute.layout.FlatLayout.contiguous_stride,
     proof := `Rime.Cute.flat_layout_contiguous_stride_spec
-    domain := "every FlatLayout: accepted some s > 0 proves FlatLayoutOk, spanSum = s*(size-1), and exact bijection crd2idx : [0, size) <-> {0, s, ..., (size-1)*s}" },
+    domain := "every FlatLayout: sound and complete — Err only on invalid layout or u64 overflow, Ok none iff no stride makes crd2idx a bijection onto multiples of s, Ok (some s) iff FlatLayoutOk, spanSum = s*(size-1), and crd2idx is a bijection [0, size) <-> {0, s, ..., (size-1)*s}" },
   { entry := `rime_cute.layout.FlatLayout.is_contiguous,
     proof := `Rime.Cute.flat_layout_is_contiguous_spec
-    domain := "every FlatLayout: accepted true proves FlatLayoutOk, cosize = size, and crd2idx is a bijection [0, size) <-> [0, size)"
+    domain := "every FlatLayout: sound and complete — Err only on invalid layout or u64 overflow, Ok b proves FlatLayoutOk, b = true iff crd2idx is a bijection [0, size) <-> [0, size), and cosize = size when true"
     trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   { entry := `rime_cute.layout.FlatLayout.is_bijective,
     proof := `Rime.Cute.flat_layout_is_bijective_spec
-    domain := "every FlatLayout: accepted true proves FlatLayoutOk, cosize = size, and crd2idx is a bijection [0, size) <-> [0, size)"
+    domain := "every FlatLayout: sound and complete — Err only on invalid layout or u64 overflow, Ok b proves FlatLayoutOk, b = true iff crd2idx is a bijection [0, size) <-> [0, size), and cosize = size when true"
     trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   { entry := `rime_cute.layout.FlatLayout.coalesce,
     proof := `Rime.Cute.flat_layout_coalesce_spec
-    domain := "every FlatLayout: preserves FlatLayoutOk, exact size, exact cosize, and exact crd2idx on every idx < size"
+    domain := "every FlatLayout: Err only on invalid layout or size > u64::MAX; Ok preserves FlatLayoutOk, exact size, exact cosize, and exact crd2idx on every idx < size"
     trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   { entry := `rime_cute.layout.FlatLayout.complement,
     proof := `Rime.Cute.flat_layout_complement_spec
-    domain := "every FlatLayout (len < Usize.max) and cotarget: rejects 0, produces valid non-empty complement satisfying exact disjoint-tiling spanSum(self)+spanSum(c)+1 = posModeSize(self)*size(c) >= cotarget"
+    domain := "every FlatLayout (len < Usize.max) and cotarget: characterizes every error variant, produces valid non-empty complement c satisfying exact disjoint-tiling bijection (posModes self, c) <-> [0, posModeSize(self)*size(c)) (and concatenated (self, c) bijection when self has positive strides), spanSum(self)+spanSum(c)+1 = posModeSize(self)*size(c) >= cotarget"
     trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   { entry := `rime_cute.layout.AxisProjection.project,
