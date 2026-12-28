@@ -286,7 +286,7 @@ def blackwell128x4Modes (m_tiles k_sf_tiles m_stride : U64) : List layout.Mode :
     { shape := 4#u64, stride := 1#u64 },
     { shape := k_sf_tiles, stride := 512#u64 } ]
 
-private theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ)
+theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ)
     (hm : 0 < m_tiles.val) (_hk : 0 < k_sf_tiles.val) (hstr : m_stride.val = k_sf_tiles.val * 512)
     (hidx : idx < 512 * m_tiles.val * k_sf_tiles.val) :
     let ms := blackwell128x4Modes m_tiles k_sf_tiles m_stride
@@ -875,5 +875,161 @@ theorem tma_inner_extent_elems_roundtrip (dt : copy.TmaDataType) (elems : U64)
     | Ok out =>
       dsimp only at hres2 ⊢
       rw [hres2.2.2, hdiv_back]
+
+/-- `TmaDataType::element_bytes` returns `none` iff the dtype is a sub-byte packed Blackwell
+format (`tmaGroupElemsNat = 16`), and `some gb` matching `tmaGroupBytesNat` for dense types. -/
+theorem tma_data_type_element_bytes_spec (dt : copy.TmaDataType) :
+    copy.TmaDataType.element_bytes dt ⦃ r =>
+      match r with
+      | none => tmaGroupElemsNat dt = 16
+      | some b => tmaGroupElemsNat dt = 1 ∧ b.val = tmaGroupBytesNat dt ⦄ := by
+  cases dt <;> simp [copy.TmaDataType.element_bytes, tmaGroupElemsNat, tmaGroupBytesNat, WP.spec_ok]
+
+/-- `TmaDataType::inner_box_bytes` computes exact inner box width for `u32` box extents by
+widening to `u64` and delegating to `inner_extent_bytes`. -/
+theorem tma_data_type_inner_box_bytes_spec (dt : copy.TmaDataType) (box_dim_0 : U32) :
+    copy.TmaDataType.inner_box_bytes dt box_dim_0 ⦃ r =>
+      let ge := tmaGroupElemsNat dt
+      let gb := tmaGroupBytesNat dt
+      match r with
+      | .Err (.InnerBoxBytesInvalid b) =>
+          b = 0#u64 ∧ ge = 16 ∧ (box_dim_0.val = 0 ∨ box_dim_0.val % 16 ≠ 0)
+      | .Err .ArithmeticOverflow =>
+          (ge = 1 ∨ (0 < box_dim_0.val ∧ box_dim_0.val % 16 = 0)) ∧
+            U64.max < (box_dim_0.val / ge) * gb
+      | .Err _ => False
+      | .Ok bytes =>
+          (ge = 1 ∨ (0 < box_dim_0.val ∧ box_dim_0.val % 16 = 0)) ∧
+            bytes.val = (box_dim_0.val / ge) * gb ⦄ := by
+  unfold copy.TmaDataType.inner_box_bytes
+  simp only [lift, bind_ok]
+  have hcast : (UScalar.cast .U64 box_dim_0).val = box_dim_0.val := by scalar_tac
+  apply WP.spec_mono (tma_data_type_inner_extent_bytes_spec dt (UScalar.cast .U64 box_dim_0))
+  intro r hr
+  simpa only [hcast] using hr
+
+/-- `TmaDataType::requires_blackwell` is `true` iff the dtype is one of the 3 sub-byte packed formats. -/
+theorem tma_data_type_requires_blackwell_spec (dt : copy.TmaDataType) :
+    copy.TmaDataType.requires_blackwell dt ⦃ b =>
+      b = true ↔ tmaGroupElemsNat dt = 16 ⦄ := by
+  cases dt <;> simp [copy.TmaDataType.requires_blackwell, tmaGroupElemsNat, WP.spec_ok]
+
+/-- `TmaDataType::is_float_for_nan_oob` is `true` iff the dtype is one of the 7 CUDA float TMA formats. -/
+theorem tma_data_type_is_float_for_nan_oob_spec (dt : copy.TmaDataType) :
+    copy.TmaDataType.is_float_for_nan_oob dt ⦃ b =>
+      b = true ↔ (dt = .Float16 ∨ dt = .Float32 ∨ dt = .Float64 ∨ dt = .BFloat16 ∨
+        dt = .Float32Ftz ∨ dt = .TFloat32 ∨ dt = .TFloat32Ftz) ⦄ := by
+  cases dt <;> simp [copy.TmaDataType.is_float_for_nan_oob, WP.spec_ok]
+
+/-- `TmaDataType::from_code` is an exact bijection between `0..=15` and the 16 CUDA TMA dtypes. -/
+theorem tma_data_type_from_code_spec (code : U32) :
+    copy.TmaDataType.from_code code ⦃ r =>
+      match r with
+      | none => 15 < code.val
+      | some .Uint8 => code.val = 0
+      | some .Uint16 => code.val = 1
+      | some .Uint32 => code.val = 2
+      | some .Int32 => code.val = 3
+      | some .Uint64 => code.val = 4
+      | some .Int64 => code.val = 5
+      | some .Float16 => code.val = 6
+      | some .Float32 => code.val = 7
+      | some .Float64 => code.val = 8
+      | some .BFloat16 => code.val = 9
+      | some .Float32Ftz => code.val = 10
+      | some .TFloat32 => code.val = 11
+      | some .TFloat32Ftz => code.val = 12
+      | some .U4x16Align8B => code.val = 13
+      | some .U4x16Align16B => code.val = 14
+      | some .U6x16Align16B => code.val = 15 ⦄ := by
+  unfold copy.TmaDataType.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 ∨
+        code.val = 4 ∨ code.val = 5 ∨ code.val = 6 ∨ code.val = 7 ∨
+        code.val = 8 ∨ code.val = 9 ∨ code.val = 10 ∨ code.val = 11 ∨
+        code.val = 12 ∨ code.val = 13 ∨ code.val = 14 ∨ code.val = 15 := by omega
+    rcases hcases with hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv)
+    · exact h2 (UScalar.eq_of_val_eq hv)
+    · exact h3 (UScalar.eq_of_val_eq hv)
+    · exact h4 (UScalar.eq_of_val_eq hv)
+    · exact h5 (UScalar.eq_of_val_eq hv)
+    · exact h6 (UScalar.eq_of_val_eq hv)
+    · exact h7 (UScalar.eq_of_val_eq hv)
+    · exact h8 (UScalar.eq_of_val_eq hv)
+    · exact h9 (UScalar.eq_of_val_eq hv)
+    · exact h10 (UScalar.eq_of_val_eq hv)
+    · exact h11 (UScalar.eq_of_val_eq hv)
+    · exact h12 (UScalar.eq_of_val_eq hv)
+    · exact h13 (UScalar.eq_of_val_eq hv)
+    · exact h14 (UScalar.eq_of_val_eq hv)
+    · exact h15 (UScalar.eq_of_val_eq hv))
+
+/-- `TmaInterleave::required_addr_alignment` returns `32` for `B32` and `16` otherwise. -/
+theorem tma_interleave_required_addr_alignment_spec (il : copy.TmaInterleave) :
+    copy.TmaInterleave.required_addr_alignment il ⦃ a =>
+      a.val = match il with | .B32 => 32 | .None | .B16 => 16 ⦄ := by
+  cases il <;> simp [copy.TmaInterleave.required_addr_alignment, WP.spec_ok]
+
+/-- `TmaInterleave::from_code` is an exact bijection on `0..=2`. -/
+theorem tma_interleave_from_code_spec (code : U32) :
+    copy.TmaInterleave.from_code code ⦃ r =>
+      match r with
+      | none => 2 < code.val
+      | some .None => code.val = 0
+      | some .B16 => code.val = 1
+      | some .B32 => code.val = 2 ⦄ := by
+  unfold copy.TmaInterleave.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 h2 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 ∨ code.val = 2 := by omega
+    rcases hcases with hv | hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv)
+    · exact h2 (UScalar.eq_of_val_eq hv))
+
+/-- `TmaL2Promotion::from_code` is an exact bijection on `0..=3`. -/
+theorem tma_l2_promotion_from_code_spec (code : U32) :
+    copy.TmaL2Promotion.from_code code ⦃ r =>
+      match r with
+      | none => 3 < code.val
+      | some .None => code.val = 0
+      | some .B64 => code.val = 1
+      | some .B128 => code.val = 2
+      | some .B256 => code.val = 3 ⦄ := by
+  unfold copy.TmaL2Promotion.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 h2 h3 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 := by omega
+    rcases hcases with hv | hv | hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv)
+    · exact h2 (UScalar.eq_of_val_eq hv)
+    · exact h3 (UScalar.eq_of_val_eq hv))
+
+/-- `TmaOobFill::from_code` is an exact bijection on `0..=1`. -/
+theorem tma_oob_fill_from_code_spec (code : U32) :
+    copy.TmaOobFill.from_code code ⦃ r =>
+      match r with
+      | none => 1 < code.val
+      | some .Zero => code.val = 0
+      | some .NanRequestZeroFma => code.val = 1 ⦄ := by
+  unfold copy.TmaOobFill.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 := by omega
+    rcases hcases with hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv))
 
 end Rime.Cute

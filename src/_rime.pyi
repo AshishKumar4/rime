@@ -3124,6 +3124,8 @@ def codegen_plan_attention_launch(
     values_in_key: bool = False,
     dq_only: bool = False,
     delta_form: str | None = None,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> AttentionLaunchPlanDict: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,
@@ -3189,6 +3191,8 @@ def codegen_plan_recurrence_launch(
     uses_pdl: bool = False,
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> RecurrenceLaunchPlanDict: ...
 def codegen_emit_recurrence_step_ptx(
     target_sm: str,
@@ -3259,6 +3263,8 @@ def codegen_plan_recurrence_step_staged(
     gate_limit_hi: float | None = None,
     write_step: bool = False,
     gate_dtype: str | None = None,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> RecurrenceStepStagedPlanDict: ...
 def codegen_emit_recurrence_step_staged_ptx(
     target_sm: str,
@@ -3510,6 +3516,7 @@ def codegen_plan_channel_walk(
     uses_pdl: bool = False,
     span_tokens: int = 0,
     sm_count: int = 0,
+    smem_per_block_optin: int = 0,
     slots_given: int = 0,
     slots_held: int = 0,
 ) -> ChannelWalkPlanDict: ...

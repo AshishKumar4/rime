@@ -226,7 +226,7 @@ impl TiledMma {
     /// Canonical row-major `(tile_m, tile_n)` accumulator output [`Layout`].
     pub fn accum_layout(self) -> Result<Layout, LayoutError> {
         let [tm, tn, _] = self.tile_mnk().ok_or(LayoutError::Overflow)?;
-        Layout::row_major(&[u64::from(tm), u64::from(tn)])
+        Layout::row_major(&[tm as u64, tn as u64])
     }
 }
 

@@ -1617,7 +1617,6 @@ fn emit_router_non_softmax_score(
                 "%f_sp_c",
                 "%f_sp_a",
                 ["%f_sp_m", "%f_sp_lu", "%f_sp_du"],
-                "%p_sp_sm",
                 ex2,
                 false,
             );
@@ -2573,7 +2572,7 @@ pub fn emit_router_ptx_with_options(
         pred_regs.push("%p_wgrp");
     }
     if matches!(opts.score_function, RouterScore::SqrtSoftplus) {
-        pred_regs.extend(["%p_sp_lo", "%p_sp_sm"]);
+        pred_regs.push("%p_sp_lo");
     }
 
     let mut reg_decls = vec![

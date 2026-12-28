@@ -19,11 +19,13 @@ pub mod bits;
 mod bwd;
 mod codes;
 pub mod decode;
+pub mod indexer;
 pub mod plan;
 mod surface;
 
 pub use bwd::{caller_two_passes, two_passes};
-pub(crate) use bwd::{WarpGrid, hopper_bwd_two_walk_wide};
+pub(crate) use bwd::{WarpGrid, hopper_bwd_kv_split, hopper_bwd_staged_dk_rope_fits, hopper_bwd_two_walk_wide};
+pub(crate) use plan::hopper_reduces_dq;
 pub use decode::{
     DecodeMergeSpec, FlashDecodeSpec, emit_decode_merge_ptx, emit_decode_merge_ptx_with_facts,
     emit_flash_decode_direct_ptx, emit_flash_decode_direct_ptx_with_facts, plan_decode_merge_with_facts,
@@ -452,6 +454,7 @@ impl AttentionCodegenSpec {
             && (self.stages == 1 || self.stages == 2)
             && self.makes_key_grads()
             && !self.surface.delta
+            && !self.surface.separate_dq
             && !self.surface.split_grads
             && !self.surface.bias_grads
             && self.surface.bias.is_none()
@@ -697,6 +700,22 @@ impl AttentionCodegenSpec {
         let is_bwd = self.backward();
         let local_q = self.block_q / cta_div;
         let local_dv = self.pv_cols(cta_div) / cta_div;
+        let bwd_hdr_extra = |threads: u32| -> u32 {
+            if is_bwd && !self.uses_cta_group_2 && (self.surface.spans.is_some() || self.surface.bias_grads) {
+                let base_hdr = align_up(self.stages.saturating_mul(16).saturating_add(288), 1024);
+                let actual_hdr = bwd::bwd_header_bytes(self, family, threads);
+                actual_hdr.saturating_sub(base_hdr)
+            } else {
+                0
+            }
+        };
+        let hopper_hdr_extra = if is_bwd && matches!(family, NvidiaIsaFamily::HopperWgmmaTma) {
+            let wide = plan::wide_heads(self.dtype, self.head_cols(), self.value_cols());
+            let threads = 128 * (1 + plan::hopper_bwd_consumers(self.walks_keys(), wide, self.block_kv));
+            bwd_hdr_extra(threads)
+        } else {
+            0
+        };
         let mut res = derive_prefill_resources(PrefillTileConfig {
             family,
             is_bwd,
@@ -717,6 +736,7 @@ impl AttentionCodegenSpec {
             values_in_key: self.surface.values_in_key,
             split_grads: self.surface.split_grads,
             ordered_band: is_bwd && !self.walks_keys() && self.surface.orders_band_grads(),
+            max_smem_bytes: facts.max_smem_bytes.saturating_sub(hopper_hdr_extra),
         })
         .map_err(|err| self.plan_error(err))?;
         if self.persistent_decode() {
@@ -769,16 +789,12 @@ impl AttentionCodegenSpec {
                     res.smem_bytes = smem256;
                 }
             }
-        } else if is_bwd
-            && !self.uses_cta_group_2
-            && (self.surface.spans.is_some() || self.surface.bias_grads)
-        {
-            let base_hdr = align_up(self.stages.saturating_mul(16).saturating_add(288), 1024);
-            let actual_hdr = bwd::bwd_header_bytes(self, family, res.threads_per_block);
-            if actual_hdr > base_hdr {
+        } else {
+            let hdr_extra = bwd_hdr_extra(res.threads_per_block);
+            if hdr_extra > 0 {
                 res.smem_bytes = res
                     .smem_bytes
-                    .checked_add(actual_hdr - base_hdr)
+                    .checked_add(hdr_extra)
                     .ok_or(IsaLegalityError::ArithmeticOverflow)?;
             }
         }
@@ -885,6 +901,36 @@ pub struct PlannedAttentionKernel {
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
+}
+
+impl PlannedAttentionKernel {
+    /// Converts this legalized attention kernel plan into the cost-model's [`AttentionLaunchPlan`]
+    /// using the exact normalized tile extents, SMEM/TMEM budgets, and cluster geometry.
+    pub fn to_launch_plan(&self) -> AttentionLaunchPlan {
+        let norm = &self.normalized_spec;
+        let output_delta = norm.surface.delta && !norm.delta_walks();
+        let packed = norm.packed_heads.max(1);
+        AttentionLaunchPlan {
+            family: self.isa_plan.family,
+            block_q: norm.block_q,
+            block_kv: if output_delta { norm.block_kv.min(norm.block_q) } else { norm.block_kv },
+            head_dim: norm.head_cols(),
+            value_dim: norm.value_cols(),
+            gqa_ratio: norm.gqa_ratio,
+            gqa_packed_q: packed > 1,
+            gqa_group_tile: packed,
+            uses_tensor_core: !output_delta || norm.surface.accurate,
+            stages: if output_delta { 1 } else { norm.stages },
+            cluster_ctas: if output_delta { 1 } else { norm.cluster_ctas },
+            uses_cta_group_2: !output_delta && norm.uses_cta_group_2,
+            threads_per_block: self.threads_per_block,
+            smem_bytes: self.smem_bytes,
+            tmem_columns: self.tmem_columns,
+            kv_splits: norm.kv_splits,
+            page_size: norm.surface.cache.and_then(|c| c.pages).map_or(0, |p| p.size),
+            swizzle: norm.swizzle,
+        }
+    }
 }
 
 /// Tensor memory when there is no live accumulator coming from an
@@ -1356,7 +1402,7 @@ pub fn emit_attention_ptx_with_facts(
             bwd::build_blackwell_tcgen05_attn_dq_kernel(spec, tmem_columns, threads_per_block)
         }
         (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::HopperWgmmaTma) => {
-            bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block)
+            bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
         }
         (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
             bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)

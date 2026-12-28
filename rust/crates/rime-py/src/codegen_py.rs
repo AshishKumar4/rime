@@ -1188,16 +1188,10 @@ fn codegen_plan_row_launch<'py>(
         d.set_item("persistent_ctas", py.None())?;
         Ok(d)
     };
-    let mut facts = match NvidiaTargetFacts::for_sm(sm) {
+    let facts = match rime_xla::device_facts(sm, smem_per_block_optin, sm_count) {
         Ok(facts) => facts,
-        Err(e) => return declined(format!("target {target_sm} unavailable: {e:?}")),
+        Err(reason) => return declined(reason),
     };
-    if sm_count > 0 {
-        facts.multiprocessors = sm_count;
-    }
-    if smem_per_block_optin > 0 {
-        facts.max_smem_bytes = smem_per_block_optin;
-    }
     let plan = match derive_row_launch_plan(
         dt,
         width_hint,
@@ -2889,6 +2883,8 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     values_in_key=false,
     dq_only=false,
     delta_form=None,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_attention_launch<'py>(
@@ -2919,9 +2915,11 @@ fn codegen_plan_attention_launch<'py>(
     values_in_key: bool,
     dq_only: bool,
     delta_form: Option<&str>,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
     // gradient alone or every gradient.
     let makes = match delta_form {
@@ -3270,6 +3268,8 @@ fn parse_decay_kind_str(s: &str) -> PyResult<DecayKind> {
     uses_pdl=false,
     requested_chunk_size=0,
     requested_value_block=0,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_recurrence_launch<'py>(
@@ -3294,9 +3294,11 @@ fn codegen_plan_recurrence_launch<'py>(
     uses_pdl: bool,
     requested_chunk_size: u32,
     requested_value_block: u32,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     let parsed_kind = parse_recurrence_kind(kind)?;
     let is_conv = matches!(
         parsed_kind,
@@ -3637,6 +3639,8 @@ fn build_recurrence_step_staged_spec(
     gate_limit_hi=None,
     write_step=false,
     gate_dtype=None,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_recurrence_step_staged<'py>(
@@ -3685,6 +3689,8 @@ fn codegen_plan_recurrence_step_staged<'py>(
     gate_limit_hi: Option<f32>,
     write_step: bool,
     gate_dtype: Option<&str>,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_recurrence_step_staged_spec(
         target_sm,
@@ -3732,7 +3738,7 @@ fn codegen_plan_recurrence_step_staged<'py>(
         write_step,
         gate_dtype,
     )?;
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(spec.target_sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     let d = PyDict::new(py);
     match plan_recurrence_step_staged_with_facts(spec, facts) {
         Ok(_) => {
@@ -4300,6 +4306,7 @@ fn codegen_emit_selective_scan_ptx<'py>(
     uses_pdl=false,
     span_tokens=0,
     sm_count=0,
+    smem_per_block_optin=0,
     slots_given=0,
     slots_held=0,
 ))]
@@ -4322,6 +4329,7 @@ fn codegen_plan_channel_walk<'py>(
     uses_pdl: bool,
     span_tokens: u32,
     sm_count: u32,
+    smem_per_block_optin: u32,
     slots_given: u32,
     slots_held: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -4337,7 +4345,7 @@ fn codegen_plan_channel_walk<'py>(
         WalkShape::Selective { states, rows_dtype, biased, slots_given, slots_held }
     };
     let spec = walk.spec(shape)?;
-    let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
+    let facts = rime_xla::device_facts(spec.target_sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     // The planner's verdict, a refusal its reason, as the launch planners give theirs: no exception for a
     // call it declines.
     match plan_channel_walk_with_facts(spec, facts, backward) {

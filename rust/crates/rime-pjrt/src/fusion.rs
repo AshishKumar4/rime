@@ -12,14 +12,14 @@ use rime_fusion::ir::{
     Shape as Dims, UnaryOp, ValueId,
 };
 use rime_xla::fusion_wire::rewrite_graph_admitted_with;
-use rime_xla::schema::{COMPOSITE_GROUPED_TGMM, COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
+use rime_xla::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
 use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
 
 use crate::Error;
 use crate::flat::value as fresh;
 use crate::kernel::{on_tensor_cores, stored_by_rows};
 use crate::number::{Element, Number};
-use crate::program::{Binary, Body, Compare, Composite, Function, Grouped, Literal, Node, Op, Param, Program, Setting, Shape, Space, Unary, Value};
+use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Origin, Param, Program, Setting, Shape, Space, Unary, Value};
 
 /// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`; each
 /// product summing its depth in one part where runs are to agree to the bit (`deterministic`).
@@ -248,8 +248,77 @@ impl Read {
         let at = *removed.last().ok_or_else(|| broken("it replaces nothing"))?;
         let mut inside: Vec<_> = self.definition_nodes(program, found)
             .ok_or_else(|| broken("the admitted definition changed"))?.into_iter().cloned().collect();
-        // What the composite makes anew was made where the region's own was, or else where the region's root was.
-        let root = program.bodies[self.body].nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
+        // What the composite makes anew was made where the region's own was, or else where the
+        // region's root was. When a replacement covers one or more FLOP-bearing work ops (`Dot`,
+        // `Grouped`, or Stage 4 GEMM/attention/recurrence composites), resolve provenance across
+        // ALL replaced work ops so fused casts/epilogues never drop or overwrite remat provenance
+        // and mixed/missing multi-product regions (e.g. recognized attention QK + PV) omit
+        // `model_flops` while preserving every output's `checkpoint_name` labels.
+        let body_nodes = &program.bodies[self.body].nodes;
+        let root = body_nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
+        let surviving_values: HashSet<Value> = found
+            .results
+            .iter()
+            .filter_map(|slot| slot.value.map(|v| self.values[v.0 as usize]))
+            .collect();
+        let def_in_removed: HashMap<Value, usize> = removed
+            .iter()
+            .copied()
+            .flat_map(|idx| body_nodes[idx].results.iter().copied().map(move |v| (v, idx)))
+            .collect();
+        let mut work_origins: Vec<Option<Origin>> = Vec::new();
+        for &idx in &removed {
+            if !crate::kernel::is_work_op(&body_nodes[idx].op) {
+                continue;
+            }
+            let mut node_origin: Option<Origin> = None;
+            for &v in &body_nodes[idx].results {
+                if let Some(o) = program.origins.get(&v) {
+                    let entry = node_origin.get_or_insert_with(Origin::default);
+                    if entry.name.is_none() {
+                        entry.name.clone_from(&o.name);
+                    }
+                    if entry.source.is_none() {
+                        entry.source.clone_from(&o.source);
+                    }
+                }
+            }
+            work_origins.push(node_origin);
+        }
+        // Collect checkpoint labels eliminated along each surviving result's own lineage inside
+        // `removed` (stopping at replaced work ops) so labels transfer only to the slot that
+        // replaced them and never leak onto sibling outputs (e.g. `O`'s label onto `lse`/`max`).
+        let mut slot_lineage_labels: HashMap<Value, Vec<String>> = HashMap::new();
+        for &slot_val in &surviving_values {
+            let Some(&start_idx) = def_in_removed.get(&slot_val) else { continue };
+            if crate::kernel::is_work_op(&body_nodes[start_idx].op) {
+                continue;
+            }
+            let mut labels = Vec::new();
+            let mut seen = HashSet::from([slot_val]);
+            let mut stack: Vec<Value> = body_nodes[start_idx].operands.clone();
+            while let Some(v) = stack.pop() {
+                if !seen.insert(v) {
+                    continue;
+                }
+                let Some(&idx) = def_in_removed.get(&v) else { continue };
+                if !surviving_values.contains(&v)
+                    && let Some(o) = program.origins.get(&v)
+                {
+                    for label in &o.names {
+                        if !labels.contains(label) {
+                            labels.push(label.clone());
+                        }
+                    }
+                }
+                if !crate::kernel::is_work_op(&body_nodes[idx].op) {
+                    stack.extend(&body_nodes[idx].operands);
+                }
+            }
+            if !labels.is_empty() {
+                slot_lineage_labels.insert(slot_val, labels);
+            }
+        }
         let mut before = Vec::new();
         let mut operands = Vec::with_capacity(found.operands.len());
         for slot in &found.operands {
@@ -290,7 +359,11 @@ impl Read {
         for value in inside.iter_mut().flat_map(|node| node.results.iter_mut()) {
             let shape = program.values[*value].clone();
             let renamed = fresh(program, shape);
-            own.insert(std::mem::replace(value, renamed), renamed);
+            let old = std::mem::replace(value, renamed);
+            if let Some(origin) = program.origins.get(&old).cloned() {
+                program.origins.insert(renamed, origin);
+            }
+            own.insert(old, renamed);
         }
         for value in inside.iter_mut().flat_map(|node| node.operands.iter_mut().chain(node.captures.iter_mut())) {
             *value = own.get(value).copied().unwrap_or(*value);
@@ -304,12 +377,37 @@ impl Read {
             let shape = Shape { element, dims: slot.composite_dims.clone() };
             match slot.value.map(|value| self.values[value.0 as usize]) {
                 Some(value) if program.values[value].dims == slot.composite_dims => {
+                    if !work_origins.is_empty() {
+                        let extra = slot_lineage_labels.get(&value).cloned().unwrap_or_default();
+                        match Origin::resolve_products(
+                            work_origins.iter().cloned(),
+                            program.origins.get(&value).cloned(),
+                            extra,
+                        ) {
+                            Some(merged) => {
+                                program.origins.insert(value, merged);
+                            }
+                            None => {
+                                program.origins.remove(&value);
+                            }
+                        }
+                    }
                     results.push(value);
                     defined.push(mine(value)?);
                 }
                 Some(value) => {
                     let (made, reshaped) = (fresh(program, shape.clone()), fresh(program, shape));
-                    if let Some(origin) = program.origins.get(&value).or(root.as_ref()).cloned() {
+                    let origin = if !work_origins.is_empty() {
+                        let extra = slot_lineage_labels.get(&value).cloned().unwrap_or_default();
+                        Origin::resolve_products(
+                            work_origins.iter().cloned(),
+                            program.origins.get(&value).cloned(),
+                            extra,
+                        )
+                    } else {
+                        program.origins.get(&value).or(root.as_ref()).cloned()
+                    };
+                    if let Some(origin) = origin {
                         program.origins.insert(made, origin);
                     }
                     after.push(node(Op::Reshape, vec![made], vec![value]));
@@ -320,7 +418,12 @@ impl Read {
                 // A result nothing reads, which the kernel writes and its definition has as zeros.
                 None => {
                     let made = fresh(program, shape.clone());
-                    if let Some(origin) = root.clone() {
+                    let origin = if !work_origins.is_empty() {
+                        Origin::resolve_products(work_origins.iter().cloned(), None, [])
+                    } else {
+                        root.clone()
+                    };
+                    if let Some(origin) = origin {
                         program.origins.insert(made, origin);
                     }
                     let zero = fresh(program, Shape { element, dims: Vec::new() });
@@ -519,11 +622,11 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
             ([_, start], [_]) => reduction(&program.bodies[*body], constants.get(start)).map(|kind| Fused::Reduce { dims: dims.clone(), kind }),
             _ => None,
         },
-        Op::Grouped(Grouped::Weight) if node.captures.is_empty() => Some(Fused::Composite {
-            name: COMPOSITE_GROUPED_TGMM.to_owned(),
-            version: COMPOSITE_VERSION,
-            attrs: Vec::new(),
-        }),
+        Op::Grouped(kind) if node.captures.is_empty() => {
+            let (name, layout) = kind.composite();
+            let attrs = layout.map(|l| ("b_layout".to_owned(), AttrVal::Str(l.to_owned()))).into_iter().collect();
+            Some(Fused::Composite { name: name.to_owned(), version: COMPOSITE_VERSION, attrs })
+        }
         Op::Composite(Composite { name, version, attrs, .. }) if node.captures.is_empty() => {
             Some(Fused::Composite { name: name.clone(), version: *version, attrs: attrs.iter().map(|(name, value)| (name.clone(), attr(value))).collect() })
         }

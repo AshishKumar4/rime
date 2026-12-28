@@ -181,20 +181,12 @@ pub fn blackwell_scale_factor_layout_128x4(
     }
     let m_tile_stride = k_sf_tiles.checked_mul(512).ok_or(LayoutError::Overflow)?;
     let shape = IntTuple::pair(
-        IntTuple::tuple(vec![
-            IntTuple::Leaf(32),
-            IntTuple::Leaf(4),
-            IntTuple::Leaf(m_tiles),
-        ]),
-        IntTuple::tuple(vec![IntTuple::Leaf(4), IntTuple::Leaf(k_sf_tiles)]),
+        IntTuple::leaves(&[32, 4, m_tiles]),
+        IntTuple::leaves(&[4, k_sf_tiles]),
     );
     let stride = IntTuple::pair(
-        IntTuple::tuple(vec![
-            IntTuple::Leaf(16),
-            IntTuple::Leaf(4),
-            IntTuple::Leaf(m_tile_stride),
-        ]),
-        IntTuple::tuple(vec![IntTuple::Leaf(1), IntTuple::Leaf(512)]),
+        IntTuple::leaves(&[16, 4, m_tile_stride]),
+        IntTuple::leaves(&[1, 512]),
     );
     Layout::new(shape, stride)
 }

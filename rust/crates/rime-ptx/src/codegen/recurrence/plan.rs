@@ -966,7 +966,7 @@ pub fn derive_chunk_bwd_smem_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, false)
+    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true)
 }
 
 /// Count the registers still available beside the largest live row and product
@@ -1017,16 +1017,7 @@ pub(super) fn resident_backward_tiles_mode(
     // lanes even when all operands are resident. Input reuse is independent.
     let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
     let ahead = wy_copies_ahead(facts, vb, req.value_dim);
-    let two_cta_cap = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
-    let compact_unlocks_2cta = is_wy_key
-        && ahead
-        && two_cta_cap > 0
-        && full.total_bytes > two_cta_cap
-        && backward_tiles(
-            is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers, overlay_h_ds, single, uses_tmem,
-        )
-        .is_ok_and(|c| c.total_bytes <= two_cta_cap);
-    let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && (!ahead || compact_unlocks_2cta));
+    let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && !ahead);
     backward_tiles(
         is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem,
     )
@@ -1054,13 +1045,11 @@ fn backward_tiles(
         Some(v) => v,
         None => return Err(RecurrencePlanError::SmemBudgetExceeded),
     };
-    let mut tiles = SmemStorage::new(if uses_tmem { 1024 } else { 128 })?;
-    // `mma.sync` chunked backward kernels (`ChunkBwdWyKey` and `ChunkBwdDqDh` via `chunk_facts`)
-    // use no TMEM/mbarrier header below `g_off`; omitting the unused 1,024 B header + alignment
-    // fits both `C=64, Dk=Dv=128` backward kernels within B300's 115,712 B 2-CTA/SM budget.
-    if uses_tmem {
-        tiles.tile(1, 1024, 1)?;
-    }
+    let mut tiles = SmemStorage::new(if is_wy_key { 128 } else { 1024 })?;
+    // `ChunkBwdWyKey` off tcgen05 uses no TMEM/mbarrier header; its empty header plus an empty `dW` tile
+    // (`single` stores `dW` directly from registers) fits `C=64, Dk=Dv=128` in 114,944 B <= 115,712 B
+    // (`smem_per_sm / 2 - reserved_smem_per_cta` on B300 -> 2 CTAs/SM).
+    tiles.tile(1, if !is_wy_key || uses_tmem { 1024 } else { 0 }, 1)?;
     let g_off = tiles.tile(chunk_size, gate_columns(decay, key_dim, 1), 4)?;
     if !is_wy_key {
         let g_bytes = tiles.bytes() - g_off;
@@ -1088,8 +1077,7 @@ fn backward_tiles(
     } else if overlay_h_ds {
         let dq_off = tiles.tile(chunk_size, key_dim, 4)?;
         let dk_off = tiles.tile(chunk_size, key_dim, 4)?;
-        let dw_cols = if delta_rule && !single { key_dim } else { 0 };
-        let dw_off = if dw_cols > 0 { tiles.tile(chunk_size, dw_cols, 4)? } else { 0 };
+        let dw_off = tiles.tile(chunk_size, if delta_rule && !single { key_dim } else { 0 }, 4)?;
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
         let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
         let mut h_tile = tiles;
@@ -1098,22 +1086,16 @@ fn backward_tiles(
         let b_rows = if chunk_size > key_dim { chunk_size } else { key_dim };
         h_tile.tile(b_rows, value_block, 2)?;
         tiles.overlay(h_tile)?;
-        let qk = chunk_tile_bytes(chunk_size, key_dim, 2)?;
-        let q_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
-        let k_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
-        let output = chunk_tile_bytes(chunk_size, value_block, 2)?;
-        let do_off = tiles.tile(1, prefetched_bytes(reuse, output, output), 1)?;
         Ok(ChunkBwdSmemLayout {
             total_bytes: tiles.bytes(),
-            g_off, q_off, k_off, do_off, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
+            g_off, q_off: 0, k_off: 0, do_off: 0, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
             ds_off, dq_off, dk_off, dw_off, sa_off, sb_off,
         })
     } else {
         let ds_off = tiles.tile(chunk_size, chunk_size, 4)?;
         let dq_off = tiles.tile(chunk_size, key_dim, 4)?;
         let dk_off = tiles.tile(chunk_size, key_dim, 4)?;
-        let dw_cols = if delta_rule && !single { key_dim } else { 0 };
-        let dw_off = if dw_cols > 0 { tiles.tile(chunk_size, dw_cols, 4)? } else { 0 };
+        let dw_off = tiles.tile(chunk_size, if delta_rule && !single { key_dim } else { 0 }, 4)?;
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
         let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
         // Stage B holds the state or token values first, then the key rows.

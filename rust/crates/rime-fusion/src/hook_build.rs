@@ -981,9 +981,12 @@ pub fn compile_hook_subgraph(
         }
         let res = node.results[0];
         let res_shape = graph.value_shape(res);
-        // Allow element-grid and row-major total-element reshapes/broadcasts inside the region.
+        // Allow element-grid / row-major total-element reshapes, dtype-preserving bitcasts, and broadcasts.
         match &node.op {
-            Op::Reshape => {
+            Op::Reshape | Op::Bitcast
+                if matches!(node.op, Op::Reshape)
+                    || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
+            {
                 if !grid.matches_element_grid(res_shape) && !grid.matches_total_elements(res_shape) {
                     return None;
                 }

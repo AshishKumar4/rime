@@ -14,9 +14,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::gemm_product_seconds;
-use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
+use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called, plan_grouped_tgmm_called,
+    plan_grouped_tgmm_pair,
 };
 use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
 use rime_ptx::codegen::gemm::persistent::{
@@ -115,6 +116,42 @@ pub(crate) struct DenseMatmul {
     pub(crate) b_kn: bool,
     pub(crate) mma_dtype: MmaDType,
     pub(crate) controls: GemmControls,
+}
+
+impl DenseMatmul {
+    pub(crate) fn plan_request(
+        &self,
+        output_dtype: GemmOutputDType,
+        epilogue: GemmEpilogue,
+        b_parts: u8,
+        tiled_scales: bool,
+        accurate: bool,
+    ) -> Option<GemmPlanRequest> {
+        let grouped = self.grouped.is_some();
+        Some(GemmPlanRequest {
+            kind: if grouped { GemmKernelKind::GroupedGmm } else { GemmKernelKind::Dense },
+            dtype: self.mma_dtype,
+            output_dtype,
+            epilogue,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: u32::try_from(self.m).ok()?,
+            n: u32::try_from(self.n.checked_mul(u64::from(b_parts))?).ok()?,
+            k: u32::try_from(self.k).ok()?,
+            groups: self.grouped.map_or(1, |(_, g)| g),
+            accumulate: false,
+            tiled_scales,
+            persistent: self.controls.persistent,
+            uses_pdl: self.controls.uses_pdl,
+            uses_clc: self.controls.uses_clc,
+            accurate,
+            requested_tile_m: self.controls.requested_tile_m,
+            requested_tile_n: self.controls.requested_tile_n,
+            requested_tile_k: self.controls.requested_tile_k,
+            requested_stages: self.controls.requested_stages,
+            requested_splits: if grouped { 0 } else { self.controls.requested_splits },
+        })
+    }
 }
 
 /// Parsed 3D batched matrix multiplication geometry extracted from a batched `Op::Dot`.
@@ -824,28 +861,14 @@ fn try_fuse_matmul_inner(
             )
         });
 
-        let base_req = GemmPlanRequest {
-            kind: if mm.grouped.is_some() { GemmKernelKind::GroupedGmm } else { GemmKernelKind::Dense },
-            dtype: mm.mma_dtype,
+        let Some(base_req) = mm.plan_request(
             output_dtype,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m: mm.m as u32,
-            n: mm.n as u32,
-            k: mm.k as u32,
-            groups: mm.grouped.map_or(1, |(_, g)| g),
-            accumulate: false,
-            tiled_scales: false,
-            persistent: mm.controls.persistent,
-            uses_pdl: mm.controls.uses_pdl,
-            uses_clc: mm.controls.uses_clc,
-            accurate: options.accurate || mm.controls.accurate,
-            requested_tile_m: mm.controls.requested_tile_m,
-            requested_tile_n: mm.controls.requested_tile_n,
-            requested_tile_k: mm.controls.requested_tile_k,
-            requested_stages: mm.controls.requested_stages,
-            requested_splits: if mm.grouped.is_some() { 0 } else { mm.controls.requested_splits },
+            GemmEpilogue::Plain,
+            1,
+            false,
+            options.accurate || mm.controls.accurate,
+        ) else {
+            continue;
         };
 
         let a_is_identity = ca.is_some_and(|a| is_identity_prologue(a, mm.mma_dtype));
@@ -856,44 +879,8 @@ fn try_fuse_matmul_inner(
         let read_b = cb
             .filter(|_| !b_is_identity)
             .map(|b| Read { stored: b.root_stored, program: &b.hook.program });
-        let plan_dense_actual = |spec: Stage4GemmSpec, h: Hooks<'_>| match plan_stage4_gemm_pair(spec, target, h) {
-            Ok(Some(pair)) => Ok((pair.sums, true)),
-            Ok(None) => plan_stage4_gemm_hooked(spec, target, h).map(|p| (p, false)),
-            Err(e) => Err(e),
-        };
         let try_plan = |plan_req: GemmPlanRequest, plan_hooks: Hooks<'_>| {
-            if plan_hooks.lies(mm.b_kn).is_err() {
-                return None;
-            }
-            if mm.grouped.is_some() {
-                let gspec = GroupedGemmSpec {
-                    target_sm: target.target_sm,
-                    req: plan_req,
-                    b_kn: mm.b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                };
-                plan_grouped_gmm_called(
-                    gspec,
-                    target,
-                    GroupedCall { hooks: plan_hooks, first: false, scatter: false },
-                )
-                .ok()
-                .map(|p| (p, false))
-            } else {
-                let dense_spec = Stage4GemmSpec {
-                    target_sm: target.target_sm,
-                    req: plan_req,
-                    b_kn: mm.b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                };
-                plan_dense_actual(dense_spec, plan_hooks).ok()
-            }
+            plan_gemm_launch(target, plan_req, GemmLaunchOptions::plain(mm.b_kn), plan_hooks)
         };
 
         let acc_attempt = inplace_acc_slot.as_ref().and_then(|_| {
@@ -1730,7 +1717,85 @@ fn try_fuse_grouped_tgmm(
     admit(&candidate).then_some(candidate)
 }
 
-const fn wire_to_gemm_out_dtype(dt: Dtype) -> Option<GemmOutputDType> {
+/// Extra layout, split-weight, and grouped-call options shared across `Dense`, `GroupedGmm`,
+/// and `GroupedTgmm` planning in [`plan_gemm_launch`].
+#[derive(Clone, Copy)]
+pub(crate) struct GemmLaunchOptions {
+    pub(crate) b_kn: bool,
+    pub(crate) b_parts: u8,
+    pub(crate) epilogue_scales: GemmEpilogueScales,
+    pub(crate) round_pre_act: bool,
+    pub(crate) first: bool,
+    pub(crate) scatter: bool,
+}
+
+impl GemmLaunchOptions {
+    pub(crate) fn plain(b_kn: bool) -> Self {
+        Self {
+            b_kn,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            round_pre_act: false,
+            first: false,
+            scatter: false,
+        }
+    }
+}
+
+/// Plans a `Dense` (`rime.gemm`), `GroupedGmm` (`rime.grouped_gmm`), or `GroupedTgmm`
+/// (`rime.grouped_tgmm`) launch (including split-K pairs) against `target`, returning
+/// `(planned_kernel, is_split_pair)` when admitted.
+pub(crate) fn plan_gemm_launch(
+    target: NvidiaTargetFacts,
+    req: GemmPlanRequest,
+    opts: GemmLaunchOptions,
+    hooks: Hooks<'_>,
+) -> Option<(PlannedGemmKernel, bool)> {
+    if hooks.lies(opts.b_kn).is_err() {
+        return None;
+    }
+    match req.kind {
+        GemmKernelKind::GroupedGmm => {
+            let gspec = GroupedGemmSpec {
+                target_sm: target.target_sm, req, b_kn: opts.b_kn, b_parts: opts.b_parts,
+                epilogue_scales: opts.epilogue_scales, input_tiled_scales: false,
+                round_pre_act: opts.round_pre_act,
+            };
+            plan_grouped_gmm_called(
+                gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
+            )
+            .ok()
+            .map(|p| (p, false))
+        }
+        GemmKernelKind::GroupedTgmm => {
+            let gspec = GroupedGemmSpec {
+                target_sm: target.target_sm, req, b_kn: opts.b_kn, b_parts: opts.b_parts,
+                epilogue_scales: opts.epilogue_scales, input_tiled_scales: false,
+                round_pre_act: opts.round_pre_act,
+            };
+            match plan_grouped_tgmm_pair(gspec, target, hooks) {
+                Ok(Some(pair)) => Some((pair.sums, true)),
+                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, false)),
+                Err(_) => None,
+            }
+        }
+        GemmKernelKind::Dense => {
+            let dense_spec = Stage4GemmSpec {
+                target_sm: target.target_sm, req, b_kn: opts.b_kn, b_parts: opts.b_parts,
+                epilogue_scales: opts.epilogue_scales, input_tiled_scales: false,
+                round_pre_act: opts.round_pre_act,
+            };
+            match plan_stage4_gemm_pair(dense_spec, target, hooks) {
+                Ok(Some(pair)) => Some((pair.sums, true)),
+                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(|p| (p, false)),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) const fn wire_to_gemm_out_dtype(dt: Dtype) -> Option<GemmOutputDType> {
     match dt {
         Dtype::Bf16 => Some(GemmOutputDType::Bf16),
         Dtype::F16 => Some(GemmOutputDType::F16),

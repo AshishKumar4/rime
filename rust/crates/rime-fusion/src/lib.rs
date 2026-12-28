@@ -90,19 +90,22 @@ impl Default for RewriteOptions {
 /// `target`, returning disjoint, cycle-free composite replacements in topological order.
 ///
 /// Order matches Dew's algebraic pass contract:
-/// 1. Structural recognition (attention, RMSNorm/LayerNorm, SwiGLU) claims high-level patterns
-///    first so a norm's or softmax's reductions are not partially torn apart by adjacent ops.
+/// 1. Structural attention and RMSNorm/LayerNorm recognition claims high-level patterns first so
+///    a norm's or softmax's reductions are not partially torn apart by adjacent ops.
 /// 2. Split-RMSNorm fusion splits shared pre-GEMM norms into downstream GEMM prologues.
 /// 3. Producer boundary fusion narrows attention/recurrence/conv outputs, unwraps BSHD transposes,
 ///    and absorbs query norms, output gates, and conv bias/SiLU BEFORE downstream GEMMs run so
 ///    output projections (`W_o`) see narrowed inputs and keep full hardware TMA.
-/// 4. Product boundary fusion absorbs packed and split (`b_parts=2`) SwiGLU + post-GEMM
-///    MXFP8/NVFP4 quantization into `rime.gemm` / `rime.grouped_gmm`.
+/// 4. Product boundary fusion absorbs explicit and raw packed/split (`b_parts=2`) SwiGLU +
+///    post-GEMM MXFP8/NVFP4 quantization into `rime.gemm` / `rime.grouped_gmm`.
 /// 5. Product-region fusion absorbs remaining entrywise/scale/norm-inv-rms prologues and
-///    bias/activation/cast/residual epilogues into `rime.gemm` hooks, priced with CM02.
-/// 6. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
+///    bias/activation/cast/residual epilogues into `rime.gemm` / `rime.grouped_gmm` /
+///    `rime.grouped_tgmm` hooks, priced with CM02.
+/// 6. Standalone SwiGLU recognition claims any remaining unfused raw SwiGLU regions into
+///    `rime.swiglu`.
+/// 7. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
 ///    `rime.mhc_collapsed_norm` outputs into their `hook=` programs.
-/// 7. Post-product boundary fusion absorbs remaining GEMM weight transposes, `rime.swiglu` ->
+/// 8. Post-product boundary fusion absorbs remaining GEMM weight transposes, `rime.swiglu` ->
 ///    `rime.block_quantize`, and `rime.block_quantize` elementwise prologues (with side buffers).
 pub fn rewrite_graph(
     graph: &Graph,
@@ -180,9 +183,10 @@ where
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
-        for rep in recognize::recognize_all(graph, &index, target, options, &safe_admit, &mut claimed) {
-            replacements.push(rep);
-        }
+        replacements.extend(recognize::recognize_stage(
+            recognize::RecognizeStage::AttentionAndNorms,
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_products {
         for rep in rms_split_fusion::split_row_norms(
@@ -222,6 +226,12 @@ where
         for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
+    }
+    if options.recognize_patterns {
+        replacements.extend(recognize::recognize_stage(
+            recognize::RecognizeStage::Swiglu,
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
@@ -906,7 +916,9 @@ mod tests {
         let (_, c1) = g.push_node(Op::Constant(ScalarConst::from_f32(1.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
         let (_, denom) = g.push_node(Op::Binary(BinaryOp::Add), vec![c1[0], eg[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
         let (_, silu) = g.push_node(Op::Binary(BinaryOp::Div), vec![g32[0], denom[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
-        let (_, sw32) = g.push_node(Op::Binary(BinaryOp::Mul), vec![silu[0], u32[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
+        let (_, silu_bf16) = g.push_node(Op::Convert, vec![silu[0]], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+        let (_, silu_f32) = g.push_node(Op::Convert, vec![silu_bf16[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
+        let (_, sw32) = g.push_node(Op::Binary(BinaryOp::Mul), vec![silu_f32[0], u32[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
         let (_, sw_out) = g.push_node(Op::Convert, vec![sw32[0]], vec![Shape::new(Dtype::Bf16, [64, 256])]);
 
         // 3. `rime.row_norm_bwd` + residual cotangent sum `dx + d_res` absorbed into `hook=`

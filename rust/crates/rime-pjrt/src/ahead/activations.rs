@@ -191,6 +191,7 @@ impl Releases {
                 writes: joined,
                 definitions: Vec::new(),
                 assembling: Vec::new(),
+                recomputed: false,
             });
             let mut names = HashMap::new();
             before.push(replay(step, &mut names, tensors, memory));

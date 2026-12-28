@@ -3585,7 +3585,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_wqk", "%p_done", "%p_sdone", "%p_kdone", "%p_act", "%p_fin",
-                "%p_sig_zero", "%p_lane0", "%p_w0", "%p_inw", "%p_gl",
+                "%p_sig_zero", "%p_lane0", "%p_w0", "%p_inw",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
