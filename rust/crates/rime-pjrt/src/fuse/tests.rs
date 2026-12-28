@@ -4462,7 +4462,7 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
     // compile cleanly across Ampere, Hopper, and Blackwell, and evaluating the emitted PTX tile-grid
     // setup produces positive non-wrapping `%r_tm`, `%r_tn`, and `%r_total_tiles`.
     for (spec, m_dim, n_dim) in [
-        ("a100:1", u64::from(u32::MAX), 2u64),
+        ("sm_80:1", u64::from(u32::MAX), 2u64),
         ("h100:1", u64::from(u32::MAX), 2u64),
         ("b300:1", u64::from(u32::MAX), 2u64),
         ("h100:1", 2u64, u64::from(u32::MAX)),
