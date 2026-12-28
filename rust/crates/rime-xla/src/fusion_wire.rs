@@ -1663,13 +1663,10 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])],
                     );
                     g.outputs = vec![out[0]];
-                    // GroupedGmm hardcodes `tile_k=64` (no tile search yet), so test structural
-                    // split-norm + grouped_gmm composition with `use_cost_gate: false`.
-                    let p = assert_all_plan_and_compile_declined(
+                    let p = assert_all_plan_and_compile(
                         "experts",
                         &g,
                         &["rime.row_norm_fwd", "rime.grouped_gmm"],
-                        &[],
                     );
                     assert_eq!(p.replacements[1].operands.len(), 5);
                 }

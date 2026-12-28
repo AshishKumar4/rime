@@ -3196,6 +3196,40 @@ pub fn blackwell_gmm_uses_prefix(req: GemmPlanRequest, plan: GemmLaunchPlan) -> 
     blackwell_gmm_prefix_smem_bytes(req, plan.exec_family(), ep_slack.saturating_sub(ep_need)) > 0
 }
 
+/// Tries one Blackwell `tcgen05` epilogue SMEM row width (`rb ∈ {32, 64, 128}` B/row) inside
+/// `avail_smem`: returns `(rb, bufs, smem_bytes)` with `bufs = 2` when `want_double` and multiple
+/// row-width sub-chunks fit in `avail_smem`, `1` when single-buffered fits, or `(0, 0, 0)` otherwise.
+fn blackwell_ep_try_row(
+    out_row_bytes: u64,
+    seg_bytes: u64,
+    local_m: u32,
+    avail_smem: u32,
+    rb: u32,
+    want_double: bool,
+) -> (u32, u32, u32) {
+    if rb == 0
+        || rb > 128
+        || local_m == 0
+        || local_m > 128
+        || out_row_bytes < (rb as u64)
+        || seg_bytes < (rb as u64)
+        || !seg_bytes.is_multiple_of(rb as u64)
+    {
+        return (0, 0, 0);
+    }
+    let one = local_m * rb;
+    if one > avail_smem {
+        return (0, 0, 0);
+    }
+    if want_double && seg_bytes > (rb as u64) {
+        let two = one * 2;
+        if two <= avail_smem {
+            return (rb, 2, two);
+        }
+    }
+    (rb, 1, one)
+}
+
 /// Derives the Blackwell `tcgen05` SMEM epilogue staging geometry `(row_bytes, bufs, smem_bytes)`
 /// inside `avail_smem` (`row_bytes ∈ {128, 64, 32}`, `bufs ∈ {1, 2}`, zero bank conflicts):
 /// double-buffered `bufs = 2` for dense 2D `TmaStore` / `TmaReduceAdd` (`allow_double = true`),
@@ -3253,52 +3287,22 @@ pub fn blackwell_epilogue_smem_box(
         return (0, 0, 0);
     }
     let want_double = allow_double && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    let try_rb = |rb: u32| -> Option<(u32, u32, u32)> {
-        if out_row_bytes < (rb as u64)
-            || seg_bytes < (rb as u64)
-            || !seg_bytes.is_multiple_of(rb as u64)
-        {
-            return None;
-        }
-        let one = local_m.checked_mul(rb)?;
-        if want_double && seg_bytes > (rb as u64) {
-            if let Some(two) = one.checked_mul(2)
-                && two <= avail_smem
-            {
-                return Some((rb, 2, two));
-            }
-        }
-        (one <= avail_smem).then_some((rb, 1, one))
-    };
     if matches!(req.output_dtype, GemmOutputDType::F32) && !is_gated {
-        if let Some(r) = try_rb(128) {
-            return r;
+        let r128 = blackwell_ep_try_row(out_row_bytes, seg_bytes, local_m, avail_smem, 128, want_double);
+        if r128.0 > 0 {
+            return r128;
         }
     }
     if matches!(
         req.output_dtype,
         GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
     ) {
-        if let Some(r) = try_rb(64) {
-            return r;
+        let r64 = blackwell_ep_try_row(out_row_bytes, seg_bytes, local_m, avail_smem, 64, want_double);
+        if r64.0 > 0 {
+            return r64;
         }
     }
-    if let Some(r) = try_rb(32) {
-        return r;
-    }
-    (0, 0, 0)
-}
-
-/// SMEM bytes reserved for the Blackwell `tcgen05` epilogue staging buffer inside `avail_smem`.
-pub fn blackwell_epilogue_smem_bytes(
-    req: GemmPlanRequest,
-    exec_family: NvidiaIsaFamily,
-    tile_m: u32,
-    tile_n: u32,
-    cta_group: u32,
-    avail_smem: u32,
-) -> u32 {
-    blackwell_epilogue_smem_box(req, exec_family, tile_m, tile_n, cta_group, 1, avail_smem, false).2
+    blackwell_ep_try_row(out_row_bytes, seg_bytes, local_m, avail_smem, 32, want_double)
 }
 
 /// Free SMEM per CTA within the same resident-CTA occupancy tier as `base_smem` on `max_smem_bytes`.

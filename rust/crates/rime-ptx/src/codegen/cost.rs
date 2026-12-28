@@ -268,16 +268,41 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
                 (0.0, 0.0, drain, out_bytes * drain, drain)
             }
         } else if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && crate::codegen::gemm::persistent::blackwell_smem_epilogue(*req, *plan, family).is_some()
+            && matches!(
+                req.kind,
+                GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+            )
+            && !req.output_dtype.is_block_quant()
         {
-            let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+            let out_tile_n = if !req.kind.is_tgmm() && req.epilogue.is_gated_packed() {
+                plan.tile_n / 2
+            } else {
+                plan.tile_n
+            };
             let local_m = plan.tile_m / cta_div;
             let out_bytes =
                 f64::from(local_m) * f64::from(out_tile_n) * f64::from(req.output_dtype.element_bytes());
-            let total_tiles = gemm_tiles(req, plan)?;
-            let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
-            let drain = 1.0 / tiles_per_cta;
-            (0.0, 0.0, drain, out_bytes * drain, drain)
+            if crate::codegen::gemm::persistent::blackwell_smem_epilogue(*req, *plan, family).is_some() {
+                let total_tiles = gemm_tiles(req, plan)?;
+                let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
+                let drain = 1.0 / tiles_per_cta;
+                (0.0, 0.0, drain, out_bytes * drain, drain)
+            } else {
+                let base_off = plan
+                    .stage_stride_bytes
+                    .saturating_mul(plan.stages)
+                    .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+                let ep_slack = plan.smem_bytes.saturating_sub(base_off);
+                let (bw_rb, _, _) = crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                    *req, family, plan.tile_m, plan.tile_n, cta_div, plan.splits, ep_slack, false,
+                );
+                let stores = if bw_rb > 0 {
+                    out_bytes / (128.0 * 16.0)
+                } else {
+                    f64::from(local_m * out_tile_n) / 128.0
+                };
+                (stores, out_bytes / 128.0, 0.0, 0.0, 0.0)
+            }
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0)
         };
@@ -6444,8 +6469,11 @@ mod tests {
             let fused = plan_stage4_gemm_hooked(spec, b300, rms_hooks).unwrap().launch_plan.unwrap();
             let c_bare = gemm_chains(&req, &bare, b300.family, GemmReads::NONE).unwrap();
             let c_fused = gemm_chains(&req, &fused, b300.family, rms_hooks.reads()).unwrap();
-            assert!(!c_bare.iter().any(|c| c.fences > 0.0 || c.barriers > 0.0));
-            assert!(c_fused.iter().any(|c| c.fences > 0.0 && c.barriers > 0.0));
+            // Bare TMA GEMM carries only the consumer chain (with amortized <= 1.0 TMA store drain);
+            // staged RMSNorm adds a dedicated producer settle chain charging per-step fences/barriers.
+            assert_eq!(c_bare.len(), 1);
+            assert!(c_bare[0].fences <= 1.0 && c_bare[0].barriers <= 1.0);
+            assert!(c_fused.len() >= 2 && c_fused[0].fences >= 2.0 && c_fused[0].barriers >= 1.0);
             let s_bare = gemm_product_seconds(&req, &bare, &b300, true, Hooks::default(), false).unwrap().unwrap();
             let s_fused = gemm_product_seconds(&req, &fused, &b300, true, rms_hooks, false).unwrap().unwrap();
             assert!(
