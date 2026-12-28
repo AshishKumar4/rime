@@ -7673,3 +7673,362 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         );
     }
 }
+
+/// Verifies barrier-preserving pure forwarding and native recurrent step FLOP accounting:
+/// 1. Forwarding static `Slice` through `DynamicUpdateSlice` (contained, stacked, and disjoint) or
+///    `Concatenate` carries ordering edges of discarded operands without retaining materialized banks.
+/// 2. Native recurrent steps (`rime.recurrence_step_staged`) derive scheduler `turns` and
+///    `cost_analysis()` FLOPs (including `bounded_flops` on `has_active=true` and remat provenance)
+///    from one launch work description.
+#[test]
+fn barrier_preserving_forwarding_and_native_recurrent_step_cost() {
+    use crate::program::{Composite, Origin, Setting};
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+
+    // 1a. Return fenced `exp` separately and feed `Dot` only the overwritten bank row plus an
+    //     independent matrix. `bank` must NOT materialize, while an `Action::Barrier` must still
+    //     order `Dot` after `exp`'s barrier.
+    {
+        let mut m = Maker::new(19010);
+        let seed = m.param(Element::Bf16, &[2, 16, 16]);
+        let exp_in = m.param(Element::Bf16, &[16, 16]);
+        let upd = m.param(Element::Bf16, &[1, 16, 16]);
+        let w = m.param(Element::Bf16, &[16, 16]);
+        let e = m.op(0, Op::Unary(Unary::Exp), &[exp_in], (Element::Bf16, &[16, 16]));
+        let seed_b = m.value(Element::Bf16, &[2, 16, 16]);
+        let exp_b = m.value(Element::Bf16, &[16, 16]);
+        m.node(0, Op::Barrier, &[seed, e], vec![seed_b, exp_b]);
+        let z0 = m.op(0, Op::Constant(Literal { bytes: 0i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
+        let bank = m.op(0, Op::DynamicUpdateSlice, &[seed_b, upd, z0, z0, z0], (Element::Bf16, &[2, 16, 16]));
+        let row3 = m.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[bank], (Element::Bf16, &[1, 16, 16]));
+        let row = m.op(0, Op::Reshape, &[row3], (Element::Bf16, &[16, 16]));
+        let out = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[row, w],
+            (Element::Bf16, &[16, 16]),
+        );
+
+        let prog = m.returns(&[out, exp_b]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host dus fence");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev dus fence");
+        // No materialized `[2, 16, 16]` DUS bank buffer or DUS launch remains.
+        assert_eq!(dev.workspace, 0, "forwarded DUS bank must not allocate workspace");
+        let dot_pos = dev.steps.iter().position(|s| {
+            matches!(s.action, Action::Launch(_)) && s.writes.contains(&dev.outputs[0])
+        }).expect("dot step");
+        let dot_reads = &dev.steps[dot_pos].reads;
+        let carry_barrier = dev.steps[..dot_pos].iter().any(|s| {
+            matches!(s.action, Action::Barrier)
+                && s.reads.iter().any(|r| dot_reads.contains(r))
+                && s.reads.contains(&dev.inputs[0])
+        });
+        assert!(
+            carry_barrier,
+            "forwarded slice must retain an Action::Barrier tying Dot's operand to seed_b before Dot"
+        );
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 1b. Stacked DUS (`bank1 = DUS(seed_b, upd1, [0..]); bank2 = DUS(bank1, upd2, [1..])`) +
+    //     sibling `Concatenate(a_b, b)` forwarding both keep zero materialized bank AND preserve barrier.
+    {
+        let mut m = Maker::new(19011);
+        let seed = m.param(Element::F32, &[2, 8]);
+        let upd1 = m.param(Element::F32, &[1, 8]);
+        let upd2 = m.param(Element::F32, &[1, 8]);
+        let other = m.param(Element::F32, &[1, 8]);
+        let seed_b = m.value(Element::F32, &[2, 8]);
+        m.node(0, Op::Barrier, &[seed], vec![seed_b]);
+        let z0 = m.op(0, Op::Constant(Literal { bytes: 0i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
+        let z1 = m.op(0, Op::Constant(Literal { bytes: 1i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
+        let bank1 = m.op(0, Op::DynamicUpdateSlice, &[seed_b, upd1, z0, z0], (Element::F32, &[2, 8]));
+        let bank2 = m.op(0, Op::DynamicUpdateSlice, &[bank1, upd2, z1, z0], (Element::F32, &[2, 8]));
+        let cat = m.op(0, Op::Concatenate { dim: 0 }, &[bank2, other], (Element::F32, &[3, 8]));
+        let slice_other = m.op(0, Op::Slice { start: vec![2, 0], stride: vec![1, 1] }, &[cat], (Element::F32, &[1, 8]));
+        let scaled = m.op(0, Op::Binary(Binary::Add), &[slice_other, upd2], (Element::F32, &[1, 8]));
+
+        let prog = m.returns(&[scaled]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host stacked fence");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev stacked fence");
+        assert_eq!(dev.workspace, 0, "neither stacked DUS bank nor Concatenate may materialize");
+        assert!(
+            dev.steps.iter().any(|s| matches!(s.action, Action::Barrier) && s.reads.contains(&dev.inputs[3]) && s.reads.contains(&dev.inputs[0])),
+            "Concatenate/stacked-DUS forwarding must preserve seed_b barrier onto `other`"
+        );
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs));
+    }
+
+    // 1c. Zero-byte ordering root: `empty_b, exp_b = Barrier(empty[0, 16], exp(x))`,
+    //     `y = Dot(Concat(empty_b, a), w)`, return `(y, exp_b)`. Forwarding `Concat -> a` must
+    //     preserve the barrier edge on `exp(x)` both in `simplify` and in `placement` without
+    //     materializing `Concat`.
+    {
+        let mut m = Maker::new(19013);
+        let empty = m.param(Element::Bf16, &[0, 16]);
+        let x = m.param(Element::Bf16, &[16, 16]);
+        let a = m.param(Element::Bf16, &[16, 16]);
+        let w = m.param(Element::Bf16, &[16, 16]);
+        let ex = m.op(0, Op::Unary(Unary::Exp), &[x], (Element::Bf16, &[16, 16]));
+        let empty_b = m.value(Element::Bf16, &[0, 16]);
+        let exp_b = m.value(Element::Bf16, &[16, 16]);
+        m.node(0, Op::Barrier, &[empty, ex], vec![empty_b, exp_b]);
+        let cat = m.op(0, Op::Concatenate { dim: 0 }, &[empty_b, a], (Element::Bf16, &[16, 16]));
+        let y = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[cat, w],
+            (Element::Bf16, &[16, 16]),
+        );
+        let prog = m.returns(&[y, exp_b]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host zero-byte barrier");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev zero-byte barrier");
+        assert_eq!(dev.workspace, 0, "Concat(empty, a) must not materialize workspace");
+        let dot_pos = dev
+            .steps
+            .iter()
+            .position(|s| matches!(s.action, Action::Launch(_)) && s.writes.contains(&dev.outputs[0]))
+            .expect("dot step");
+        let dot_reads = &dev.steps[dot_pos].reads;
+        let carry_barrier = dev.steps[..dot_pos].iter().any(|s| {
+            matches!(s.action, Action::Barrier)
+                && s.reads.iter().any(|r| dot_reads.contains(r))
+                && s.reads.contains(&dev.outputs[1])
+        });
+        assert!(
+            carry_barrier,
+            "zero-byte barrier operand must still carry exp(x) ordering edge onto Dot"
+        );
+        let inputs: Held = vec![vec![
+            Vec::new(),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 2. Native `rime.recurrence_step_staged` (4-token B300 BF16 staged GatedDeltaNet verify)
+    //    reports FLOPs in `cost_analysis()` matching scheduler `turns`, distinguishes `has_active`
+    //    runtime masking (`bounded_flops`), and respects remat provenance (`model_flops == 0.0`).
+    {
+        let b300 = Target {
+            device: Some(DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 }),
+            devices: vec![0],
+            ..Target::default()
+        };
+        let (b, s, h, dk, dv) = (2u64, 4u64, 4u64, 64u64, 64u64);
+        for (has_active, remat) in [(false, false), (true, false), (false, true)] {
+            let mut m = Maker::new(19012);
+            let q = m.param(Element::Bf16, &[b, s, h, dk]);
+            let k = m.param(Element::Bf16, &[b, s, h, dk]);
+            let v = m.param(Element::Bf16, &[b, s, h, dv]);
+            let state_in = m.param(Element::F32, &[b, h, dk, dv]);
+            let log_g = m.param(Element::F32, &[b, s, h, dk]);
+            let own = m.param(Element::F32, &[h, dk]);
+            let mut ops = vec![q, k, v, state_in, log_g, own];
+            if has_active {
+                let act = m.param(Element::S32, &[b, s]);
+                ops.push(act);
+            }
+            let body = m.body(&ops);
+            let bo = m.op(body, Op::Convert, &[m.program.bodies[body].args[2]], (Element::F32, &[b, s, h, dv]));
+            let bs = m.program.bodies[body].args[3];
+            m.program.bodies[body].results = vec![bo, bs];
+            let f = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rime.recurrence_step_staged".into(),
+                body,
+                params: vec![Param::default(); ops.len()],
+                results: vec![None; 2],
+                spaces: vec![Space::Device; 2],
+            });
+            let out = m.value(Element::F32, &[b, s, h, dv]);
+            let state_out = m.value(Element::F32, &[b, h, dk, dv]);
+            let mut attrs = vec![
+                ("decay".into(), Setting::Text("per_key_dim".into())),
+                ("delta_rule".into(), Setting::Bool(false)),
+                ("readout".into(), Setting::Text("before".into())),
+                ("has_own".into(), Setting::Bool(true)),
+                ("last_only".into(), Setting::Bool(true)),
+            ];
+            if has_active {
+                attrs.push(("has_active".into(), Setting::Bool(true)));
+            }
+            m.node(
+                0,
+                Op::Composite(Composite {
+                    name: "rime.recurrence_step_staged".into(),
+                    version: 1,
+                    attrs,
+                    function: f,
+                }),
+                &ops,
+                vec![out, state_out],
+            );
+            m.program.origins.insert(
+                out,
+                Origin {
+                    name: Some(if remat { "jit(step)/rematted_computation/gdn".into() } else { "jit(step)/gdn".into() }),
+                    source: Some(("gdn.py".into(), 10)),
+                    names: Vec::new(),
+                },
+            );
+            let prog = m.returns(&[out, state_out]);
+            let dev = compile(prog, &Options::default(), &b300).expect("compile staged recurrence");
+            assert_eq!(launch_names(&dev), vec!["rime.recurrence_step_staged"]);
+            let launch_k = dev
+                .steps
+                .iter()
+                .find_map(|st| match &st.action {
+                    Action::Launch(k) if k.name == "rime.recurrence_step_staged" => Some(k),
+                    _ => None,
+                })
+                .expect("staged launch");
+            let expected_macs = (b * s * h * dk * dv) as f64 * 2.0;
+            assert_eq!(launch_k.turns, expected_macs);
+            let cost = crate::plan::cost_analysis(&dev);
+            assert_eq!(cost.hardware_flops, 2.0 * expected_macs);
+            assert_eq!(cost.unsized_launches, 0.0);
+            assert_eq!(cost.bounded_flops, if has_active { 2.0 * expected_macs } else { 0.0 });
+            assert_eq!(cost.model_flops, Some(if remat { 0.0 } else { 2.0 * expected_macs }));
+        }
+
+        // 2b. `rime.recurrence_step` delta skips `vhat` when `has_state_in=false` (`2` vs `3` MACs).
+        for has_state_in in [false, true] {
+            let mut m = Maker::new(19014);
+            let q = m.param(Element::Bf16, &[2, 4, 64]);
+            let k = m.param(Element::Bf16, &[2, 4, 64]);
+            let v = m.param(Element::Bf16, &[2, 4, 64]);
+            let mut ops = vec![q, k, v];
+            if has_state_in {
+                ops.push(m.param(Element::F32, &[2, 4, 64, 64]));
+            }
+            ops.push(m.param(Element::F32, &[2, 4])); // beta
+            let body = m.body(&ops);
+            let bo = m.program.bodies[body].args[2];
+            m.program.bodies[body].results = vec![bo];
+            let f = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rime.recurrence_step".into(),
+                body,
+                params: vec![Param::default(); ops.len()],
+                results: vec![None],
+                spaces: vec![Space::Device],
+            });
+            let out = m.op(
+                0,
+                Op::Composite(Composite {
+                    name: "rime.recurrence_step".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("decay".into(), Setting::Text("none".into())),
+                        ("delta_rule".into(), Setting::Bool(true)),
+                        ("has_state_in".into(), Setting::Bool(has_state_in)),
+                        ("has_state_out".into(), Setting::Bool(false)),
+                    ],
+                    function: f,
+                }),
+                &ops,
+                (Element::Bf16, &[2, 4, 64]),
+            );
+            m.program.origins.insert(
+                out,
+                Origin { name: Some("jit(step)/rec".into()), source: Some(("rec.py".into(), 1)), names: Vec::new() },
+            );
+            let dev = compile(m.returns(&[out]), &Options::default(), &b300).expect("compile rec step");
+            assert_eq!(launch_names(&dev), vec!["rime.recurrence_step"]);
+            let state = (2u64 * 4 * 64 * 64) as f64;
+            let expected_macs = state * if has_state_in { 3.0 } else { 2.0 };
+            let cost = crate::plan::cost_analysis(&dev);
+            assert_eq!(cost.hardware_flops, 2.0 * expected_macs);
+            assert_eq!(cost.model_flops, Some(2.0 * expected_macs));
+        }
+
+        // 2c. `rime.recurrence_bwd` (`decay="none"`) charges `H_t` and delta `vhat` recomputation
+        //     only to hardware FLOPs & scheduler turns (`5 vs 4` linear, `8 vs 6` delta).
+        for (delta_rule, want_hw, want_model) in [(false, 5.0, 4.0), (true, 8.0, 6.0)] {
+            let mut m = Maker::new(19015);
+            let q = m.param(Element::Bf16, &[8, 4, 64]);
+            let k = m.param(Element::Bf16, &[8, 4, 64]);
+            let v = m.param(Element::Bf16, &[8, 4, 64]);
+            let do_in = m.param(Element::Bf16, &[8, 4, 64]);
+            let states = m.param(Element::F32, &[8, 4, 4096]);
+            let dh_final = m.param(Element::F32, &[8, 4096]);
+            let mut ops = vec![q, k, v, do_in, states, dh_final];
+            if delta_rule {
+                ops.push(m.param(Element::F32, &[8, 4])); // beta
+            }
+            let body = m.body(&ops);
+            let args = &m.program.bodies[body].args;
+            let mut res_vals = vec![args[0], args[1], args[2], args[5]];
+            if delta_rule {
+                res_vals.push(args[6]);
+            }
+            m.program.bodies[body].results = res_vals;
+            let res_count = m.program.bodies[body].results.len();
+            let f = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rime.recurrence_bwd".into(),
+                body,
+                params: vec![Param::default(); ops.len()],
+                results: vec![None; res_count],
+                spaces: vec![Space::Device; res_count],
+            });
+            let dq = m.value(Element::Bf16, &[8, 4, 64]);
+            let dk = m.value(Element::Bf16, &[8, 4, 64]);
+            let dv = m.value(Element::Bf16, &[8, 4, 64]);
+            let dh0 = m.value(Element::F32, &[8, 4096]);
+            let mut outs = vec![dq, dk, dv, dh0];
+            if delta_rule {
+                outs.push(m.value(Element::F32, &[8, 4]));
+            }
+            m.node(
+                0,
+                Op::Composite(Composite {
+                    name: "rime.recurrence_bwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("decay".into(), Setting::Text("none".into())),
+                        ("delta_rule".into(), Setting::Bool(delta_rule)),
+                        ("has_state_out".into(), Setting::Bool(true)),
+                    ],
+                    function: f,
+                }),
+                &ops,
+                outs.clone(),
+            );
+            m.program.origins.insert(
+                dq,
+                Origin { name: Some("jit(step)/rec_bwd".into()), source: Some(("rec.py".into(), 2)), names: Vec::new() },
+            );
+            let dev = compile(m.returns(&outs), &Options::default(), &b300).expect("compile rec bwd");
+            assert_eq!(launch_names(&dev), vec!["rime.recurrence_bwd"]);
+            let launch_k = dev
+                .steps
+                .iter()
+                .find_map(|st| match &st.action {
+                    Action::Launch(k) if k.name == "rime.recurrence_bwd" => Some(k),
+                    _ => None,
+                })
+                .expect("bwd launch");
+            let base = (8u64 * 4 * 64 * 64) as f64;
+            assert_eq!(launch_k.turns, base * want_hw);
+            let cost = crate::plan::cost_analysis(&dev);
+            assert_eq!(cost.hardware_flops, 2.0 * base * want_hw);
+            assert_eq!(cost.model_flops, Some(2.0 * base * want_model));
+        }
+    }
+}

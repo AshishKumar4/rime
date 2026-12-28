@@ -325,10 +325,12 @@ fn bit_observed_values(nodes: &[Node], results: &[Value]) -> HashSet<Value> {
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
-    let hosted = crate::spaces::pinned(program);
+    let mut hosted = crate::spaces::pinned(program);
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
+    let mut pure_operands: HashMap<Value, Vec<Value>> = HashMap::new();
+    let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
     for body in 0..program.bodies.len() {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         // Only resolve `Slice` through `DynamicUpdateSlice` chains whose results are exclusively
@@ -385,6 +387,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
             }
             mark_order_dependent(&node, &mut order_dependent);
+            record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
             // Cancel identity casts (`T -> T`) and widening-then-narrowing round trips
             // (`T -> Wide -> T`, e.g. `bf16 -> f32 -> bf16`) so downstream fusion never wraps
             // hardware-TMA operands in no-op software-staged prologues. For IEEE floats whose
@@ -424,14 +427,29 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             // Resolve the name here, before donation and before the last-use analysis.
             if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..]) {
                 let selected = if yes == no {
-                    Some(yes)
+                    Some((*yes, vec![*predicate]))
                 } else {
                     known.get(predicate).filter(|literal| literal.splat).map(|literal| {
-                        if literal.bytes[0] == 0 { no } else { yes }
+                        if literal.bytes[0] == 0 {
+                            (*no, vec![*predicate, *yes])
+                        } else {
+                            (*yes, vec![*predicate, *no])
+                        }
                     })
                 };
-                if let Some(&value) = selected {
-                    record_same(node.results[0], value, &mut same, &mut order_dependent);
+                if let Some((value, discarded)) = selected {
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        value,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    record_same(node.results[0], fenced, &mut same, &mut order_dependent);
                     continue;
                 }
             }
@@ -470,13 +488,15 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 && node.operands.len() == 1
             {
                 let dst = node.results[0];
-                let out_dims = &program.values[dst].dims;
+                let out_dims = program.values[dst].dims.clone();
+                let mut discarded = Vec::new();
                 if !out_dims.contains(&0) {
                     loop {
                         let cur = node.operands[0];
                         if let Some((old, upd, dus_start)) = duses.get(&cur).cloned() {
                             let upd_dims = &program.values[upd].dims;
                             if upd_dims.contains(&0) {
+                                discarded.push(upd);
                                 node.operands[0] = old;
                                 continue;
                             }
@@ -504,10 +524,12 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 }
                             }
                             if disjoint {
+                                discarded.push(upd);
                                 node.operands[0] = old;
                                 continue;
                             }
                             if contained {
+                                discarded.push(old);
                                 node.operands[0] = upd;
                                 for d in 0..start.len() {
                                     start[d] -= dus_start[d];
@@ -531,6 +553,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 offset += ext;
                             }
                             if let Some((op, off)) = matched {
+                                discarded.extend(operands.iter().copied().filter(|&other| other != op));
                                 node.operands[0] = op;
                                 start[*dim] -= off;
                                 continue;
@@ -539,10 +562,24 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         break;
                     }
                 }
+                if !discarded.is_empty() {
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        node.operands[0],
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    node.operands[0] = fenced;
+                }
                 let src_after = node.operands[0];
                 if stride.iter().all(|&s| s == 1)
                     && start.iter().all(|&s| s == 0)
-                    && program.values[src_after].dims == *out_dims
+                    && program.values[src_after].dims == out_dims
                 {
                     record_same(dst, src_after, &mut same, &mut order_dependent);
                     continue;
@@ -561,7 +598,19 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let [only] = non_empty[..]
                     && program.values[only] == program.values[dst]
                 {
-                    record_same(dst, only, &mut same, &mut order_dependent);
+                    let discarded: Vec<Value> = node.operands.iter().copied().filter(|&op| op != only).collect();
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        only,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    record_same(dst, fenced, &mut same, &mut order_dependent);
                     continue;
                 }
                 if let Some(&first_op) = non_empty.first()
@@ -569,7 +618,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     && program.values[*base] == program.values[dst]
                 {
                     let base = *base;
-                    let base_dims = &program.values[base].dims;
+                    let base_dims = program.values[base].dims.clone();
                     let mut expected = 0u64;
                     let contiguous = non_empty.iter().all(|&op| {
                         let Some((op_base, op_start, op_stride)) = slices.get(&op) else {
@@ -591,7 +640,18 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         true
                     });
                     if contiguous && expected == base_dims[dim] {
-                        record_same(dst, base, &mut same, &mut order_dependent);
+                        let fenced = fence_discarded_order(
+                            program,
+                            &mut kept,
+                            base,
+                            &node.operands,
+                            &mut hosted,
+                            &mut order_dependent,
+                            &pure_operands,
+                            &mut barrier_peers,
+                            &mut gather_memo,
+                        );
+                        record_same(dst, fenced, &mut same, &mut order_dependent);
                         continue;
                     }
                 }
@@ -721,6 +781,145 @@ fn record_same(
         order_dependent.insert(to);
     }
     same.insert(from, to);
+}
+
+/// Records O(1) immediate reverse edges for pure nodes (and non-zero sibling peers for zero-byte
+/// `Op::Barrier` results) so `fence_discarded_order` can walk non-pure ordering roots lazily with
+/// a visited set only at actual discard sites (`O(|IR|)` overall instead of eager transitive sets).
+fn record_order_edges(
+    node: &Node,
+    program: &Program,
+    pure_operands: &mut HashMap<Value, Vec<Value>>,
+    barrier_peers: &mut HashMap<Value, Vec<Value>>,
+) {
+    if is_pure_value_op(&node.op) {
+        let deps: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
+        for &r in &node.results {
+            pure_operands.insert(r, deps.clone());
+        }
+    } else if matches!(node.op, Op::Barrier)
+        && node.results.iter().any(|&r| program.values[r].bytes() == 0)
+    {
+        let nonzero: Vec<Value> = node
+            .results
+            .iter()
+            .copied()
+            .filter(|&r| program.values[r].bytes() > 0)
+            .collect();
+        if !nonzero.is_empty() {
+            for &r in &node.results {
+                if program.values[r].bytes() == 0 {
+                    barrier_peers.insert(r, nonzero.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Lazily collects non-pure ordering roots reachable from `seeds` through `pure_operands` using a
+/// visited set. Zero-byte `Op::Barrier` roots also include their non-zero sibling barrier results
+/// so runtime lowering (`device.rs`, which skips 0-byte tensor handles) preserves the graph edge.
+fn collect_order_roots(
+    seeds: &[Value],
+    order_dependent: &HashSet<Value>,
+    pure_operands: &HashMap<Value, Vec<Value>>,
+    barrier_peers: &HashMap<Value, Vec<Value>>,
+) -> Vec<Value> {
+    let mut stack: Vec<Value> = seeds
+        .iter()
+        .copied()
+        .filter(|v| order_dependent.contains(v))
+        .collect();
+    let mut visited: HashSet<Value> = stack.iter().copied().collect();
+    let mut roots = Vec::new();
+    let mut seen_roots: HashSet<Value> = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if let Some(deps) = pure_operands.get(&v) {
+            for &dep in deps {
+                if order_dependent.contains(&dep) && visited.insert(dep) {
+                    stack.push(dep);
+                }
+            }
+        } else {
+            if seen_roots.insert(v) {
+                roots.push(v);
+            }
+            if let Some(peers) = barrier_peers.get(&v) {
+                for &p in peers {
+                    if seen_roots.insert(p) {
+                        roots.push(p);
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Preserves ordering edges from `discarded` operands when forwarding/canceling a pure op directly
+/// to `kept_val`: lazily resolves discarded operands to their non-pure ordering roots (including
+/// zero-byte tokens and empty tensors, plus any non-zero barrier sibling peers), excludes roots
+/// already carried by `kept_val`, and emits a zero-copy `Op::Barrier` over `(kept_val, missing...)`
+/// so discarded intermediate banks (`DUS`/`Concatenate`) can still be dead-swept cleanly.
+#[allow(clippy::too_many_arguments)]
+fn fence_discarded_order(
+    program: &mut Program,
+    kept_nodes: &mut Vec<Node>,
+    kept_val: Value,
+    discarded: &[Value],
+    hosted: &mut HashSet<Value>,
+    order_dependent: &mut HashSet<Value>,
+    pure_operands: &HashMap<Value, Vec<Value>>,
+    barrier_peers: &mut HashMap<Value, Vec<Value>>,
+    gather_memo: &mut GatherMemo,
+) -> Value {
+    if !discarded.iter().any(|d| order_dependent.contains(d)) {
+        return kept_val;
+    }
+    let kept_roots: HashSet<Value> =
+        collect_order_roots(&[kept_val], order_dependent, pure_operands, barrier_peers)
+            .into_iter()
+            .collect();
+    let discarded_roots =
+        collect_order_roots(discarded, order_dependent, pure_operands, barrier_peers);
+    let mut missing = Vec::new();
+    for r in discarded_roots {
+        if r != kept_val && !kept_roots.contains(&r) {
+            missing.push(r);
+        }
+    }
+    if missing.is_empty() {
+        return kept_val;
+    }
+    let mut operands = Vec::with_capacity(1 + missing.len());
+    let mut results = Vec::with_capacity(1 + missing.len());
+    operands.push(kept_val);
+    let fenced_kept = program.values.len();
+    program.values.push(program.values[kept_val].clone());
+    if let Some(orig) = program.origins.get(&kept_val).cloned() {
+        program.origins.insert(fenced_kept, orig);
+    }
+    if hosted.contains(&kept_val) {
+        hosted.insert(fenced_kept);
+    }
+    results.push(fenced_kept);
+    for r in missing {
+        operands.push(r);
+        let unused = program.values.len();
+        program.values.push(program.values[r].clone());
+        if hosted.contains(&r) {
+            hosted.insert(unused);
+        }
+        results.push(unused);
+    }
+    for &res in &results {
+        order_dependent.insert(res);
+    }
+    let barrier = Node { op: Op::Barrier, operands, results, captures: Vec::new() };
+    record_order_edges(&barrier, program, &mut HashMap::new(), barrier_peers);
+    kept_nodes.push(barrier);
+    gather_memo.clear();
+    fenced_kept
 }
 
 /// Records `node`'s results in `order_dependent` whenever `node` is non-pure (e.g. `Barrier`,
