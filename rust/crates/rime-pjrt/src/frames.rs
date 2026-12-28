@@ -141,8 +141,9 @@ pub(crate) fn frames(
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
     let (device, kernels) = (target.device.as_ref(), &target.kernels);
+    let narrowed_casts = device.map(|_| narrowed_cast_targets(program)).unwrap_or_default();
     if let Some(device) = device {
-        prewarm_kernels(program, main, (device, deterministic), kernels);
+        prewarm_kernels(program, main, (device, deterministic), kernels, &narrowed_casts);
     }
     let mut writer = Writer {
         program: &mut *program,
@@ -156,10 +157,50 @@ pub(crate) fn frames(
         same: HashMap::new(),
         fixed,
         shared,
+        narrowed_casts,
     };
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, local_inputs, refused);
     Ok(frame)
+}
+
+/// Maps each `f32` GEMM/GMM/TGMM composite result whose sole program-wide user is a same-body
+/// `Op::Convert` to `bf16`/`f16` to that `Convert`'s result value. Shared by `prewarm_kernels`
+/// and `Writer::frame` so neither compiles an unused wide kernel.
+fn narrowed_cast_targets(program: &Program) -> HashMap<Value, Value> {
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for node in &body.nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *uses.entry(v).or_insert(0) += 1;
+            }
+        }
+        for &v in &body.results {
+            *uses.entry(v).or_insert(0) += 1;
+        }
+    }
+    let mut targets = HashMap::new();
+    for body in &program.bodies {
+        let mut sole_convert: HashMap<Value, Value> = HashMap::new();
+        for node in &body.nodes {
+            if let (Op::Convert, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && uses.get(&src) == Some(&1)
+                && program.values[src].element == Element::F32
+                && matches!(program.values[dst].element, Element::Bf16 | Element::F16)
+            {
+                sole_convert.insert(src, dst);
+            }
+        }
+        for node in &body.nodes {
+            if let &[out] = &node.results[..]
+                && let Some(&narrow) = sole_convert.get(&out)
+                && crate::kernel::narrowed_composite_node(program, node, narrow).is_some()
+            {
+                targets.insert(out, narrow);
+            }
+        }
+    }
+    targets
 }
 
 /// Pre-warms `kernels` across all reachable composite and product nodes in parallel so `Writer::frame`
@@ -169,6 +210,7 @@ fn prewarm_kernels(
     main: usize,
     (device, deterministic): (&rime_xla::wire::DeviceTarget, bool),
     kernels: &Kernels,
+    narrowed_casts: &HashMap<Value, Value>,
 ) {
     let mut bodies = vec![main];
     let mut seen = HashSet::from([main]);
@@ -233,6 +275,15 @@ fn prewarm_kernels(
                     let Some(&node) = nodes.get(idx) else {
                         break;
                     };
+                    if let &[out] = &node.results[..]
+                        && let Some(&narrow) = narrowed_casts.get(&out)
+                        && matches!(
+                            Kernel::for_narrowed_output(program, node, narrow, (device, deterministic), kernels),
+                            Ok(Some(_))
+                        )
+                    {
+                        continue;
+                    }
                     let _ = Kernel::for_node(program, node, (device, deterministic), kernels);
                 }
             });
@@ -303,6 +354,8 @@ struct Writer<'p> {
     fixed: HashMap<Value, i128>,
     /// Loops and branches whose condition the program says is the same on all devices.
     shared: &'p BTreeSet<usize>,
+    /// Single-use `f32` composite outputs eligible for direct epilogue narrowing into their sole `Convert`.
+    narrowed_casts: HashMap<Value, Value>,
 }
 
 impl Writer<'_> {
@@ -332,10 +385,31 @@ impl Writer<'_> {
         let Body { args, nodes, results } = self.program.bodies[of].clone();
         let mut left: Vec<Node> = nodes.into_iter().rev().collect();
         let mut work = Vec::new();
+        let mut skipped_converts: HashSet<Value> = HashSet::new();
         while let Some(mut node) = left.pop() {
+            if matches!(node.op, Op::Convert)
+                && let &[narrow] = &node.results[..]
+                && skipped_converts.remove(&narrow)
+            {
+                continue;
+            }
             let captured = self.named(&node.captures);
             node.operands = self.named(&node.operands);
             if let Some(device) = self.device {
+                if let &[out] = &node.results[..]
+                    && let Some(&narrow) = self.narrowed_casts.get(&out)
+                    && let Some(kernel) = Kernel::for_narrowed_output(
+                        self.program,
+                        &node,
+                        narrow,
+                        (device, self.deterministic),
+                        self.kernels,
+                    )?
+                {
+                    skipped_converts.insert(narrow);
+                    work.push(Work { reads: node.operands, writes: vec![narrow], doing: Doing::Kernel(kernel) });
+                    continue;
+                }
                 match Kernel::for_node(self.program, &node, (device, self.deterministic), self.kernels)? {
                     Found::Kernel(kernel) => {
                         let Node { operands: reads, results: writes, .. } = node;

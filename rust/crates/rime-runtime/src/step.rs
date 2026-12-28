@@ -1135,6 +1135,11 @@ impl Step {
             tokens.dedup();
             accesses.extend(tokens.into_iter().map(read));
         }
+        if !self.innermost().assembly.is_empty()
+            && matches!(action, Action::Launch { .. } | Action::Fill { .. })
+        {
+            accesses = of_whole(&accesses, &self.slots);
+        }
         let frame = self.innermost();
         frame.assembly.apply(&mut accesses);
         frame.nodes.push(Node { accesses, action });

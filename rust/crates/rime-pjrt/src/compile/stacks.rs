@@ -256,6 +256,9 @@ pub(super) fn analyze(program: &Program) -> Stacks {
 pub(super) struct Assembly {
     pending: HashMap<Value, (usize, usize)>,
     complete: Vec<(usize, usize, usize)>,
+    /// Straight-line full-coverage banks assembled via direct `within` slice writes (possibly
+    /// mixed with retained in-place DUS launches): `(start_step, root_tensor, last_step, require_seed)`.
+    direct: Vec<(usize, usize, usize, bool)>,
 }
 
 impl Assembly {
@@ -282,10 +285,16 @@ impl Assembly {
         }
     }
 
+    pub(super) fn register_direct(&mut self, start: usize, tensor: usize, last: usize, require_seed: bool) {
+        self.direct.push((start, tensor, last, require_seed));
+    }
+
     pub(super) fn elide(self, steps: &mut Vec<Step>, tensors: &[Tensor]) {
-        if self.complete.is_empty() { return; }
+        if self.complete.is_empty() && self.direct.is_empty() { return; }
+        let direct_roots: HashSet<usize> = self.direct.iter().map(|&(_, tensor, _, _)| tensor).collect();
         let mut remove = HashSet::new();
         for (start, tensor, last) in self.complete {
+            if direct_roots.contains(&tensor) { continue; }
             let touches = |s: &Step| {
                 s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
             };
@@ -321,20 +330,7 @@ impl Assembly {
                     let Some(seed) = seed else { continue };
                     let mut writes = 0usize;
                     let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
-                        if matches!(s.action, Action::Barrier) { return true; }
-                        let Action::Launch(k) = &s.action else { return false };
-                        if k.launches.len() != 1 { return false; }
-                        let mut out_hits = s.writes.iter().enumerate().filter(|&(_, &w)| Tensor::root(tensors, w) == tensor);
-                        let Some((out_pos, &out_id)) = out_hits.next() else { return false };
-                        if out_id != tensor || out_hits.next().is_some() { return false; }
-                        let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
-                        let Some((in_pos, &in_id)) = in_hits.next() else { return false };
-                        if in_id != tensor || in_hits.next().is_some() { return false; }
-                        if !k.updates.contains(&(out_pos, in_pos)) || !k.fill_inputs.contains(&in_pos) {
-                            return false;
-                        }
-                        writes += 1;
-                        true
+                        is_whole_bank_write(s, tensor, tensors, &mut writes)
                     });
                     if !in_place || writes == 0 { continue; }
                     steps[start].assembling.push((tensor, writes - 1));
@@ -343,11 +339,92 @@ impl Assembly {
                 _ => {}
             }
         }
+        for (start, tensor, last, require_seed) in self.direct {
+            let touches = |s: &Step| {
+                s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
+            };
+            let seed = if require_seed {
+                let Some(seed) = steps[..start].iter().rposition(touches).filter(|&i| {
+                    matches!(steps[i].action, Action::Zero)
+                        && steps[i].reads.is_empty()
+                        && steps[i].writes == [tensor]
+                }) else {
+                    continue;
+                };
+                Some(seed)
+            } else {
+                if steps[..start].iter().any(touches) {
+                    continue;
+                }
+                None
+            };
+            let mut writes = 0usize;
+            let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
+                is_direct_or_dus_write(s, tensor, tensors, &mut writes)
+            });
+            if !in_place || writes == 0 { continue; }
+            steps[start].assembling.push((tensor, writes - 1));
+            if let Some(seed) = seed {
+                remove.insert(seed);
+            }
+        }
         let mut index = 0;
         steps.retain(|_| {
             let keep = !remove.contains(&index);
             index += 1;
             keep
         });
+    }
+}
+
+fn is_whole_bank_write(s: &Step, tensor: usize, tensors: &[Tensor], writes: &mut usize) -> bool {
+    if matches!(s.action, Action::Barrier) { return true; }
+    let Action::Launch(k) = &s.action else { return false };
+    if k.launches.len() != 1 { return false; }
+    let mut out_hits = s.writes.iter().enumerate().filter(|&(_, &w)| Tensor::root(tensors, w) == tensor);
+    let Some((out_pos, &out_id)) = out_hits.next() else { return false };
+    if out_id != tensor || out_hits.next().is_some() { return false; }
+    let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
+    let Some((in_pos, &in_id)) = in_hits.next() else { return false };
+    if in_id != tensor || in_hits.next().is_some() { return false; }
+    if !k.updates.contains(&(out_pos, in_pos)) || !k.fill_inputs.contains(&in_pos) {
+        return false;
+    }
+    *writes += 1;
+    true
+}
+
+fn is_direct_or_dus_write(s: &Step, tensor: usize, tensors: &[Tensor], writes: &mut usize) -> bool {
+    if matches!(s.action, Action::Barrier) { return true; }
+    match &s.action {
+        Action::Zero => {
+            if !s.reads.is_empty() || s.writes.len() != 1 { return false; }
+            let w = s.writes[0];
+            if Tensor::root(tensors, w) != tensor || w == tensor { return false; }
+            *writes += 1;
+            true
+        }
+        Action::Launch(k) => {
+            if k.launches.len() != 1 { return false; }
+            let mut out_hits = s.writes.iter().enumerate().filter(|&(_, &w)| Tensor::root(tensors, w) == tensor);
+            let Some((out_pos, &out_id)) = out_hits.next() else { return false };
+            if out_hits.next().is_some() { return false; }
+            if k.launches[0].cleared_results().any(|c| c == out_pos) { return false; }
+            let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
+            if out_id != tensor {
+                if in_hits.next().is_some() { return false; }
+                *writes += 1;
+                true
+            } else {
+                let Some((in_pos, &in_id)) = in_hits.next() else { return false };
+                if in_id != tensor || in_hits.next().is_some() { return false; }
+                if !k.updates.contains(&(out_pos, in_pos)) || !k.fill_inputs.contains(&in_pos) {
+                    return false;
+                }
+                *writes += 1;
+                true
+            }
+        }
+        _ => false,
     }
 }

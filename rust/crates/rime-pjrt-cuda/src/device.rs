@@ -845,6 +845,20 @@ impl Writer<'_> {
             }
             let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
             let (reads, writes) = (of(&operation.reads), of(&operation.writes));
+            if !operation.assembling.is_empty()
+                && matches!(operation.action, Action::Launch(_) | Action::Zero)
+            {
+                let stacks: Vec<_> = operation
+                    .assembling
+                    .iter()
+                    .filter_map(|&(t, rem)| Some((values[t]?, rem)))
+                    .collect();
+                // SAFETY: compile::stacks / direct_parts prove full coverage without reading
+                // incoming bytes before the first observer, and trace every write-only
+                // contributing launch/fill through placement.
+                #[allow(unsafe_code)]
+                unsafe { step.begin_assembling(&stacks)?; }
+            }
             match &operation.action {
                 Action::Barrier => step.barrier(&reads)?,
                 Action::Copy => {
@@ -853,21 +867,7 @@ impl Writer<'_> {
                     }
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
-                Action::Launch(kernel) => {
-                    if !operation.assembling.is_empty() {
-                        let stacks: Vec<_> = operation
-                            .assembling
-                            .iter()
-                            .filter_map(|&(t, rem)| Some((values[t]?, rem)))
-                            .collect();
-                        // SAFETY: compile::stacks proves full row coverage without reading
-                        // incoming bytes before the first observer, and traces every write-only
-                        // in-place launch through placement.
-                        #[allow(unsafe_code)]
-                        unsafe { step.begin_assembling(&stacks)?; }
-                    }
-                    self.launch(step, kernel, operation, values)?;
-                }
+                Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
                 Action::Peer(what, shapes) => {
                     let Some(among) = self.joined.get(what.group(self.own)) else {
                         for (from, to) in reads.into_iter().zip(writes) { step.copy(from, to)?; }

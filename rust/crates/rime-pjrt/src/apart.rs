@@ -124,9 +124,83 @@ fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
     slice.is_contiguous().expect("a slice fits its source") && view_bytes(stride, of.element.bytes() as u64).is_some()
 }
 
-/// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`; and says
-/// whether it did. The bodies within copies of its turn are as those they are copies of in whether all devices agree on
-/// them.
+/// Whether `turn` builds at least one stack via `DynamicUpdateSlice` along axis 0 at the loop
+/// counter whose result in `parent` is exclusively unpacked by static stride-1 axis-0 slices
+/// covering at least `turns` distinct positions. Unrolling such a loop lets `simplify` resolve
+/// each slice directly to its turn's producer and eliminates the entire intermediate stack buffer.
+fn builds_sliced_stacks(
+    program: &Program,
+    parent_idx: usize,
+    node: &Node,
+    turn: &Body,
+    counter: usize,
+    turns: u64,
+) -> bool {
+    if turns == 0 {
+        return false;
+    }
+    let counted = counted_on(turn, counter);
+    let gathers =
+        |n: &Node| matches!(n.op, Op::Exchange(_)) && n.results.iter().all(|at| counted.contains(at));
+    if turn.nodes.iter().any(gathers) {
+        return false;
+    }
+    let made: HashMap<Value, &Node> =
+        turn.nodes.iter().flat_map(|n| n.results.iter().map(move |&at| (at, n))).collect();
+    let parent = &program.bodies[parent_idx];
+    for (slot, (&arg, &res_in_turn)) in turn.args.iter().zip(&turn.results).enumerate() {
+        let res = node.results[slot];
+        let res_shape = &program.values[res];
+        if res_shape.count() == 0 || res_shape.dims.is_empty() {
+            continue;
+        }
+        let Some(Node { op: Op::DynamicUpdateSlice, operands, .. }) = made.get(&res_in_turn) else {
+            continue;
+        };
+        let [old, upd, starts @ ..] = operands.as_slice() else { continue };
+        if *old != arg
+            || starts.is_empty()
+            || !counted.contains(&starts[0])
+            || program.values[*upd].dims[1..] != res_shape.dims[1..]
+        {
+            continue;
+        }
+        if parent.results.contains(&res) {
+            continue;
+        }
+        let mut distinct = BTreeSet::new();
+        let mut all_slices = true;
+        for user in &parent.nodes {
+            if user.captures.contains(&res) {
+                all_slices = false;
+                break;
+            }
+            if !user.operands.contains(&res) {
+                continue;
+            }
+            let (Op::Slice { start, stride }, [src]) = (&user.op, user.operands.as_slice()) else {
+                all_slices = false;
+                break;
+            };
+            let out_dims = &program.values[user.results[0]].dims;
+            let full_inner = (1..res_shape.dims.len())
+                .all(|d| start[d] == 0 && out_dims[d] == res_shape.dims[d]);
+            if *src != res || !stride.iter().all(|&s| s == 1) || !full_inner {
+                all_slices = false;
+                break;
+            }
+            distinct.insert(start[0]);
+        }
+        if all_slices && distinct.len() as u64 >= turns {
+            return true;
+        }
+    }
+    false
+}
+
+/// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`
+/// or build stacks that the parent unpacks statically; and says whether it did. The bodies within copies of its
+/// turn are as those they are copies of in whether all devices agree on them.
 fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Value>) -> bool {
     let program = &local.program;
     let node = program.bodies[at].nodes[nth].clone();
@@ -138,7 +212,9 @@ fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Valu
         return false;
     };
     let turn = &program.bodies[body];
-    if !takes_layers(turn, slot, (viewable, &program.values)) {
+    if !takes_layers(turn, slot, (viewable, &program.values))
+        && !builds_sliced_stacks(program, at, &node, turn, slot, turns)
+    {
         return false;
     }
     let (args, nodes, results) = (turn.args.clone(), turn.nodes.clone(), turn.results.clone());
