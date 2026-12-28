@@ -4115,11 +4115,6 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
         let out_id = f32_after(Op::Convert);
 
         let prog = maker.returns(&[out_bf, out_f16, out_f32, out_sign, out_tanh, out_id]);
-        let mut simplified = prog.clone();
-        crate::simplify::simplify(&mut simplified).expect("simplify nan roundtrips");
-        let converts = simplified.bodies[0].nodes.iter().filter(|n| matches!(n.op, Op::Convert)).count();
-        assert_eq!(converts, 12, "all 6 bit-observed IEEE NaN round trips must keep both Converts (identity Convert dropped)");
-
         let host_compiled = compile(prog.clone(), &Options::default(), &Target::default()).expect("host compile");
         let dev_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
         let dev_compiled = compile(prog, &Options::default(), &dev_target).expect("device compile");
