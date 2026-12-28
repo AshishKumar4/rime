@@ -12,14 +12,14 @@ use rime_fusion::ir::{
     Shape as Dims, UnaryOp, ValueId,
 };
 use rime_xla::fusion_wire::rewrite_graph_admitted_with;
-use rime_xla::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
+use rime_xla::schema::{COMPOSITE_GROUPED_TGMM, COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
 use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
 
 use crate::Error;
 use crate::flat::value as fresh;
 use crate::kernel::{on_tensor_cores, stored_by_rows};
 use crate::number::{Element, Number};
-use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Param, Program, Setting, Shape, Space, Unary, Value};
+use crate::program::{Binary, Body, Compare, Composite, Function, Grouped, Literal, Node, Op, Param, Program, Setting, Shape, Space, Unary, Value};
 
 /// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`; each
 /// product summing its depth in one part where runs are to agree to the bit (`deterministic`).
@@ -519,6 +519,11 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
             ([_, start], [_]) => reduction(&program.bodies[*body], constants.get(start)).map(|kind| Fused::Reduce { dims: dims.clone(), kind }),
             _ => None,
         },
+        Op::Grouped(Grouped::Weight) if node.captures.is_empty() => Some(Fused::Composite {
+            name: COMPOSITE_GROUPED_TGMM.to_owned(),
+            version: COMPOSITE_VERSION,
+            attrs: Vec::new(),
+        }),
         Op::Composite(Composite { name, version, attrs, .. }) if node.captures.is_empty() => {
             Some(Fused::Composite { name: name.clone(), version: *version, attrs: attrs.iter().map(|(name, value)| (name.clone(), attr(value))).collect() })
         }

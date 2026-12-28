@@ -24,11 +24,11 @@ use rime_algebra::pricing::{ChunkPriceSpec, RootContractSpec};
 use rime_algebra::scan_rules::ChunkSpec;
 use rime_algebra::schema::{ALL_CTORS, ALL_FUNCS, ALL_RELS, CtorId};
 use rime_algebra::validate::{CheckedDag, CheckedOp, build_term_contract_for_equivalence};
-use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
+use rime_facts::op_work::DotArithmeticSpec;
 
 use crate::algebra_py::{
-    alg_err, build_price_spec, cost_to_py, parse_leaves, parse_params, parse_schedule,
-    report_to_py,
+    alg_err, apply_price_mode, build_base_price_spec, cost_to_py, parse_leaves, parse_params,
+    parse_schedule, report_to_py,
 };
 use crate::errors::val_err;
 use crate::facts_py::{PyWork, extract_target};
@@ -693,17 +693,8 @@ impl PyRimeNativeSession {
         let parsed_extras = parse_extra_rulesets(extra_rulesets)?;
         let parsed_opts = parse_milp_options(oracle_options)?;
         let cache = build_verdict_cache(verdict_writable_dir, verdict_fallback_dirs);
-        let mut spec = build_price_spec(
-            target,
-            "walk",
-            false,
-            true,
-            None,
-            leaves,
-            params,
-            literals,
-            expected_roots,
-        )?;
+        let mut spec = build_base_price_spec(target, leaves, params, literals, expected_roots)?;
+        apply_price_mode(&mut spec, "walk", false, true, None)?;
         if let Some(st) = states {
             spec.states = st;
         }
@@ -853,16 +844,13 @@ fn native_algebra_saturate_and_extract<'py>(
     let parsed_extras = parse_extra_rulesets(extra_rulesets)?;
     let parsed_opts = parse_milp_options(oracle_options)?;
     let cache = build_verdict_cache(verdict_writable_dir, verdict_fallback_dirs);
-    let price_spec = build_price_spec(
-        target,
+    let mut price_spec = build_base_price_spec(target, leaves, params, literals, expected_roots)?;
+    apply_price_mode(
+        &mut price_spec,
         schedule,
         stable,
         forbid_derivation_markers,
         forms_kind,
-        leaves,
-        params,
-        literals,
-        expected_roots,
     )?;
     let res = py
         .allow_threads(move || {
@@ -952,9 +940,7 @@ fn native_algebra_saturate_and_extract_multi<'py>(
     let parsed_opts = parse_milp_options(oracle_options)?;
     let cache = build_verdict_cache(verdict_writable_dir, verdict_fallback_dirs);
     // Parse shared target, leaves, params, and literals tables ONCE across all root extractions.
-    let shared_spec = build_price_spec(
-        target, "fused", false, false, None, leaves, params, literals, None,
-    )?;
+    let shared_spec = build_base_price_spec(target, leaves, params, literals, None)?;
     let mut parsed_ext = Vec::with_capacity(extractions.len());
     for item in extractions.iter() {
         let d = item.downcast::<PyDict>()?;
@@ -999,10 +985,13 @@ fn native_algebra_saturate_and_extract_multi<'py>(
             _ => None,
         };
         let mut price_spec = shared_spec.clone();
-        price_spec.schedule = parse_schedule(&schedule)?;
-        price_spec.stable = stable;
-        price_spec.forbid_derivation_markers = forbid_derivation_markers;
-        price_spec.forms_table = FormsTable::from_name(forms_kind.as_deref());
+        apply_price_mode(
+            &mut price_spec,
+            &schedule,
+            stable,
+            forbid_derivation_markers,
+            forms_kind.as_deref(),
+        )?;
         price_spec.expected_roots = expected_roots;
         parsed_ext.push(MultiRootExtractionSpec {
             root_name,
@@ -1058,6 +1047,7 @@ fn native_algebra_saturate_and_extract_multi<'py>(
     forms_kind=None,
     literals=None,
     expected_roots=None,
+    min_kernels=0.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn native_algebra_price_traced_region<'py>(
@@ -1075,6 +1065,7 @@ fn native_algebra_price_traced_region<'py>(
     forms_kind: Option<&str>,
     literals: Option<Vec<(Vec<usize>, String)>>,
     expected_roots: Option<Vec<RootContractSpec>>,
+    min_kernels: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let job = TypedRegionJob {
         nodes: parse_typed_nodes(nodes)?,
@@ -1085,19 +1076,12 @@ fn native_algebra_price_traced_region<'py>(
         admitted_rulesets: Vec::new(),
         saturation: DEFAULT_SATURATION,
     };
-    let spec = build_price_spec(
-        target,
-        schedule,
-        stable,
-        forbid_derivation_markers,
-        forms_kind,
-        leaves,
-        params,
-        literals,
-        expected_roots,
-    )?;
+    let mut spec = build_base_price_spec(target, leaves, params, literals, expected_roots)?;
+    apply_price_mode(&mut spec, schedule, stable, forbid_derivation_markers, forms_kind)?;
     let res = py
-        .allow_threads(move || native_price_traced_region(&job, &spec, root_name.as_deref()))
+        .allow_threads(move || {
+            native_price_traced_region(&job, &spec, root_name.as_deref(), min_kernels)
+        })
         .map_err(alg_err)?;
     let d = PyDict::new(py);
     d.set_item("cost", cost_to_py(py, &res.total_cost)?)?;

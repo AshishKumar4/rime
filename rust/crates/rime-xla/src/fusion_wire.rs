@@ -2929,6 +2929,111 @@ mod tests {
         }
     }
 
+    /// Hooked single-launch `rime.grouped_tgmm` epilogue fusion pins `requested_splits = 1` so
+    /// Stage 4's `plan_tgmm_pair` does not replan an auto-split FP32 sums pair + scratch buffer
+    /// on a bare BF16 TGMM (e.g. Sm80 `M=1024, N=K=128, G=2`), while explicit `requested_splits > 1`
+    /// is declined.
+    #[cfg(not(miri))]
+    #[test]
+    fn grouped_tgmm_epilogue_pins_single_split_across_stage4_planning() {
+        let sm80 = DeviceTarget {
+            sm_major: 8,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Base,
+            sm_count: 108,
+            smem_per_block_optin: 163 * 1024,
+            l2_bytes: 40 * 1024 * 1024,
+            clock_mhz: 1410,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 7,
+        };
+        let build_tgmm_graph = |out_dt: FusionDtype, req_splits: Option<i64>| {
+            let mut g = Graph::default();
+            let (_, dy) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 128])]);
+            let (_, x) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 128])]);
+            let (_, offs) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [3])]);
+            let (_, scale) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [0u64; 0])]);
+            let mut attrs = vec![("output_dtype".into(), AttrVal::Str(out_dt.wire_tag().into()))];
+            if let Some(s) = req_splits {
+                attrs.push(("requested_splits".into(), AttrVal::I64(s)));
+            }
+            let (_, dw) = g.push_node(
+                Op::Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs },
+                vec![dy[0], x[0], offs[0]],
+                vec![Shape::new(out_dt, [2, 128, 128])],
+            );
+            let dw_f32 = if out_dt == FusionDtype::F32 {
+                dw[0]
+            } else {
+                g.push_node(Op::Convert, vec![dw[0]], vec![Shape::new(FusionDtype::F32, [2, 128, 128])]).1[0]
+            };
+            let (_, sb) = g.push_node(
+                Op::Broadcast { dims: vec![] },
+                vec![scale[0]],
+                vec![Shape::new(FusionDtype::F32, [2, 128, 128])],
+            );
+            let (_, scaled) = g.push_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![dw_f32, sb[0]],
+                vec![Shape::new(FusionDtype::F32, [2, 128, 128])],
+            );
+            let (_, out) = g.push_node(Op::Convert, vec![scaled[0]], vec![Shape::new(FusionDtype::Bf16, [2, 128, 128])]);
+            g.outputs = vec![out[0]];
+            g
+        };
+
+        // Auto and deterministic modes on bare BF16 TGMM both admit a single-launch zero-scratch plan.
+        for deterministic in [false, true] {
+            let g = build_tgmm_graph(FusionDtype::Bf16, None);
+            let opts = RewriteOptions { deterministic, use_cost_gate: false, ..RewriteOptions::default() };
+            let plan = rewrite_graph_admitted(&g, sm80, &opts).expect("rewrite sm80 tgmm");
+            assert_eq!(plan.replacements.len(), 1, "deterministic={deterministic}");
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.grouped_tgmm");
+            assert!(
+                rep.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(1)),
+                "deterministic={deterministic}: fused TGMM must pin requested_splits=1, got {:?}",
+                rep.attrs
+            );
+            let plan_req = replacement_request(sm80, rep).expect("replacement_request");
+            let PlanOutcome::Accepted(stage4) = plan_region(&plan_req).expect("stage4 plan") else {
+                panic!("deterministic={deterministic}: admitted replacement must plan");
+            };
+            assert!(
+                stage4.scratch_buffers.is_empty(),
+                "deterministic={deterministic}: single-split TGMM must allocate zero scratch, got {:?}",
+                stage4.scratch_buffers
+            );
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target: sm80,
+                backend_config: stage4.backend_config,
+                operands: plan_req.operands,
+                results: plan_req.results,
+                output_aliases: stage4.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("compile pinned single-split TGMM");
+            assert_eq!(
+                compiled.launches.len(),
+                1,
+                "deterministic={deterministic}: pinned single-split TGMM must emit 1 launch (no split pair)"
+            );
+        }
+
+        // Explicit `requested_splits > 1` must never be serialized to 1 launch by epilogue fusion.
+        for out_dt in [FusionDtype::F32, FusionDtype::Bf16] {
+            let g = build_tgmm_graph(out_dt, Some(2));
+            let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+            let plan = rewrite_graph_admitted(&g, sm80, &opts).expect("rewrite explicit splits>1");
+            assert!(
+                plan.replacements.is_empty(),
+                "out_dt={out_dt:?} explicit requested_splits=2 must be declined, got {:?}",
+                plan.replacements
+            );
+        }
+    }
+
     fn slot_descs(slots: &[rime_fusion::ir::SlotShape]) -> Vec<TensorDesc> {
         slots
             .iter()

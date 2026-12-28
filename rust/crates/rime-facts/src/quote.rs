@@ -6,15 +6,18 @@
 //! rows) and the dispatch windows' kernels joined to the launches they make, 1396 timings of 23 (SKU, family) cells,
 //! at the settings whose held-out MAPE and within-group top-1 regret were least over 48, without the ranking loss.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use crate::bounds::{BoundsError, ResidualCalibrator};
+use crate::bounds::{BoundsError, ResidualCalibrator, ResidualEstimate};
 use crate::TargetSm;
 use crate::catalog::{
     DEVICE_KIND_SKU_ALIASES, TargetSpec, default_sku, device_prefix_matches, pinned_facts_for,
     skus,
 };
-use crate::gbdt::{LaunchFeatureInput, launch_features};
+use crate::gbdt::{LaunchFeatureInput, RESIDUAL_FEATURE_COUNT, launch_features};
+use crate::online_cal::NodeSiliconProfile;
+use crate::work::{self, PricedTarget, Work};
 
 /// The calibration Rime ships.
 pub fn shipped() -> &'static ResidualCalibrator {
@@ -156,6 +159,21 @@ pub fn quote_tiled(sku: &str, family: &str, launches: &[LaunchFeatureInput], ana
     quote_demand(sku, family, launches, analytic, |work| work.l2_bytes.min(work.device_bytes))
 }
 
+fn quote_demand_with_features(
+    sku: &str,
+    family: &str,
+    launches: &[LaunchFeatureInput],
+    analytic: f64,
+    compulsory_l2: impl Fn(&crate::work::Work) -> f64,
+) -> Result<(f64, Option<[f64; RESIDUAL_FEATURE_COUNT]>), BoundsError> {
+    let Some(facts) = pinned_facts_for(sku) else {
+        return Ok((analytic, None));
+    };
+    let (physics, features) = launch_features(facts, launches, Some(analytic), None, compulsory_l2)?;
+    let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
+    Ok((estimate.mu_seconds.max(physics), Some(features)))
+}
+
 fn quote_demand(
     sku: &str,
     family: &str,
@@ -163,12 +181,7 @@ fn quote_demand(
     analytic: f64,
     compulsory_l2: impl Fn(&crate::work::Work) -> f64,
 ) -> Result<f64, BoundsError> {
-    let Some(facts) = pinned_facts_for(sku) else {
-        return Ok(analytic);
-    };
-    let (physics, features) = launch_features(facts, launches, Some(analytic), None, compulsory_l2)?;
-    let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
-    Ok(estimate.mu_seconds.max(physics))
+    Ok(quote_demand_with_features(sku, family, launches, analytic, compulsory_l2)?.0)
 }
 
 /// What a planner ranks `launches` by among the other candidates of one decision, the lowest first: comparable within
@@ -176,6 +189,123 @@ fn quote_demand(
 /// by its quote.
 pub fn rank_key(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
     quote(sku, family, launches, analytic)
+}
+
+/// One emitted native launch quoted by [`quote_emitted`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmittedLaunchInput {
+    pub name: String,
+    pub work: Work,
+    pub programs: u64,
+    pub resident: u64,
+    pub warps: f64,
+    pub live_regs: f64,
+    pub shared_bytes_cta: Option<u64>,
+}
+
+/// Complete analytical and optional calibrated quote for a sequence of emitted launches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmittedQuoteResult {
+    pub total: f64,
+    pub calibrated: Option<f64>,
+    pub per_kernel: Vec<(String, f64)>,
+    pub by_kernel: BTreeMap<String, f64>,
+    pub launch_inputs: Vec<(LaunchFeatureInput, Option<u64>)>,
+}
+
+/// Calibrated seconds for `launches` of `family` on `device_kind` given their analytic
+/// `physics_seconds`, adjusted onto a measured `profile` when provided.
+///
+/// Mirrors `quote` and falls back cleanly to `physics_seconds` when `physics_seconds <= 0`,
+/// `launches` is empty, or `device_kind` maps to no catalog SKU.
+pub fn quote_calibrated(
+    device_kind: &str,
+    family: &str,
+    launches: &[LaunchFeatureInput],
+    physics_seconds: f64,
+    profile: Option<&NodeSiliconProfile>,
+) -> Result<f64, BoundsError> {
+    let Some(sku) = sku_of_device(device_kind, None, false) else {
+        return Ok(physics_seconds);
+    };
+    if physics_seconds <= 0.0 || launches.is_empty() {
+        return Ok(physics_seconds);
+    }
+    let (seconds, extracted_features) =
+        quote_demand_with_features(&sku, family, launches, physics_seconds, |w| w.l2_bytes)?;
+    let Some(prof) = profile else {
+        return Ok(seconds);
+    };
+    let features = extracted_features.filter(|_| launches.iter().any(|l| l.work.has_lean_work()));
+    let estimate = ResidualEstimate::from_lognormal(seconds, seconds.ln(), 0.0)?;
+    Ok(prof
+        .adjust_estimate(
+            &estimate,
+            features.as_ref().map(|f| f.as_slice()),
+            launches.len() as u64,
+        )?
+        .mu_seconds)
+}
+
+/// Prices each emitted launch on `target` once, returning total analytic seconds, optional
+/// calibrated seconds (when `family` is given), canonical residual feature inputs (preserving
+/// `shared_bytes_cta: None` distinctly from `Some(0)`), and per-kernel breakdowns.
+pub fn quote_emitted(
+    launches: &[EmittedLaunchInput],
+    target: &PricedTarget,
+    family: Option<&str>,
+    profile: Option<&NodeSiliconProfile>,
+) -> Result<EmittedQuoteResult, BoundsError> {
+    let mut total = 0.0;
+    let mut per_kernel = Vec::with_capacity(launches.len());
+    let mut by_kernel: BTreeMap<String, f64> = BTreeMap::new();
+    let mut launch_inputs = Vec::with_capacity(launches.len());
+    let mut feature_inputs = Vec::with_capacity(launches.len());
+
+    for launch in launches {
+        let programs = launch.programs.max(1);
+        let resident = launch.resident.max(1);
+        let secs = work::launch_seconds(
+            &launch.work,
+            programs as i64,
+            target,
+            resident as i64,
+            launch.warps,
+            None,
+        );
+        total += secs;
+        per_kernel.push((launch.name.clone(), secs));
+        *by_kernel.entry(launch.name.clone()).or_insert(0.0) += secs;
+        let feat = LaunchFeatureInput {
+            work: launch.work.clone(),
+            programs,
+            resident,
+            warps: launch.warps,
+            live_regs: launch.live_regs,
+            shared_bytes_cta: launch.shared_bytes_cta.unwrap_or(0),
+        };
+        feature_inputs.push(feat.clone());
+        launch_inputs.push((feat, launch.shared_bytes_cta));
+    }
+
+    let calibrated = match family {
+        Some(fam) => Some(quote_calibrated(
+            &target.spec().device_kind,
+            fam,
+            &feature_inputs,
+            total,
+            profile,
+        )?),
+        None => None,
+    };
+
+    Ok(EmittedQuoteResult {
+        total,
+        calibrated,
+        per_kernel,
+        by_kernel,
+        launch_inputs,
+    })
 }
 
 #[cfg(test)]
@@ -317,5 +447,73 @@ mod tests {
         let analytic = 2e-2;
         let [whole, tailed] = [launch(148, 1), launch(149, 1)].map(|launch| quote("b200", "gemm", &[launch], analytic).expect("a quote"));
         assert!(whole != tailed && whole > 0.0, "{whole} {tailed}");
+    }
+
+    #[test]
+    fn quote_emitted_and_calibrated_match_single_launch_contract() {
+        use crate::catalog::catalog_skus;
+        let b200 = catalog_skus()
+            .into_iter()
+            .find_map(|((sku, _isa), spec)| (sku == "b200").then_some(spec))
+            .expect("b200 catalog target");
+        let priced = PricedTarget::new(b200).expect("priced b200");
+
+        let zero = Work { kernels: 1.0, ..Work::default() };
+        assert!(!zero.has_lean_work());
+        let excess_only = Work { issue_excess: 4.0, ..Work::default() };
+        assert!(!excess_only.has_lean_work());
+        let real = Work { device_bytes: 2e8, flops: 2e12, kernels: 1.0, ..Work::default() };
+        assert!(real.has_lean_work());
+        assert!(Work { operations: 8.0, ..Work::default() }.has_lean_work());
+
+        let launches = vec![
+            EmittedLaunchInput {
+                name: "gemm".into(),
+                work: real.clone(),
+                programs: 148,
+                resident: 2,
+                warps: 8.0,
+                live_regs: 128.0,
+                shared_bytes_cta: Some(65536),
+            },
+            EmittedLaunchInput {
+                name: "gemm".into(),
+                work: real.clone(),
+                programs: 74,
+                resident: 1,
+                warps: 4.0,
+                live_regs: 0.0,
+                shared_bytes_cta: None,
+            },
+        ];
+        let uncal = quote_emitted(&launches, &priced, None, None).expect("uncalibrated quote");
+        assert!(uncal.calibrated.is_none());
+        assert_eq!(uncal.per_kernel.len(), 2);
+        assert_eq!(uncal.launch_inputs[0].1, Some(65536));
+        assert_eq!(uncal.launch_inputs[1].1, None);
+        let expected_0 = work::launch_seconds(&real, 148, &priced, 2, 8.0, None);
+        let expected_1 = work::launch_seconds(&real, 74, &priced, 1, 4.0, None);
+        assert!((uncal.total - (expected_0 + expected_1)).abs() < 1e-15);
+        assert!((uncal.by_kernel["gemm"] - uncal.total).abs() < 1e-15);
+
+        let prof = NodeSiliconProfile::catalog("b200").expect("b200 profile");
+        let cal = quote_emitted(&launches, &priced, Some("gemm"), Some(&prof)).expect("calibrated");
+        let cal_s = cal.calibrated.expect("calibrated seconds");
+        assert!(cal_s.is_finite() && cal_s > 0.0);
+
+        let cal_direct = quote_calibrated(
+            &priced.spec().device_kind,
+            "gemm",
+            &[cal.launch_inputs[0].0.clone(), cal.launch_inputs[1].0.clone()],
+            cal.total,
+            Some(&prof),
+        )
+        .expect("direct calibrated");
+        assert!((cal_s - cal_direct).abs() < 1e-15);
+
+        // Unknown SKU falls back cleanly to analytic physics seconds.
+        let unk = quote_calibrated("unknown-part", "gemm", &[cal.launch_inputs[0].0.clone()], 0.005, Some(&prof))
+            .expect("unknown fallback");
+        assert_eq!(unk, 0.005);
     }
 }
