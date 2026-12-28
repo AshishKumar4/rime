@@ -405,7 +405,8 @@ pub fn derive_planar_snake_band(
 }
 
 /// How many steps' loads as many bytes as a tile's output are, in FP32.
-const fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) -> u32 {
+/// Output-store steps per tile relative to one K-step (`output_bytes / stage_bytes`, rounded up).
+pub(crate) const fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) -> u32 {
     let loaded_bits = (tile_m as u128 + tile_n as u128) * tile_k as u128 * dtype.element_bits() as u128;
     let written_bits = tile_m as u128 * tile_n as u128 * 32;
     if loaded_bits == 0 || written_bits == 0 {

@@ -49,8 +49,10 @@ pub use linear_ce::{
 };
 pub use hooked::{Hooks, Packing, Plane, Read, Stored};
 pub use persistent::{
-    SplitPair, Stage4GemmSpec, emit_stage4_gemm_pair, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked,
-    emit_stage4_gemm_ptx_overwrite, emit_stage4_gemm_ptx_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
+    SplitPair, Stage4GemmSpec, emit_stage4_gemm_pair, emit_stage4_gemm_pair_for,
+    emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_ptx_overwrite,
+    emit_stage4_gemm_ptx_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
+    plan_stage4_gemm_pair_for,
     plan_stage4_gemm_with_facts,
 };
 pub use plan::{
@@ -2406,6 +2408,196 @@ mod tests {
             .unwrap()
             .expect("wide quantized split pair");
             assert_eq!(wide_pair.finish.formal_abi.grid_rules[1], crate::codegen::abi::GridDimRule::Fixed(2));
+        }
+    }
+
+    #[test]
+    fn ordered_split_pair_reduces_planes_deterministically_without_memset_behavioral_ptx_eval() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
+        };
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let make = |sm, m, n, k, out_dt, ep, splits| Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                m,
+                n,
+                k,
+                output_dtype: out_dt,
+                epilogue: ep,
+                persistent: true,
+                uses_pdl: false,
+                requested_splits: splits,
+                ..base_stage4_req()
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+
+        // 1. Underfilled H100 shapes auto-select ordered partial-plane SplitPair under deterministic=true
+        //    (including K=256/tile64=4 steps and plain F32), with zero memset and zero atomics; explicit
+        //    requested_splits=1 stays unsplit.
+        let p256 = emit_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 256, 384, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("256x384x256 H100 deterministic must select ordered SplitPair");
+        assert!(!p256.zero_scratch && !p256.sums.formal_abi.scratch_specs[0].needs_initialized);
+        assert!(!p256.sums.ptx_text.contains("red.global"), "ordered sums must emit zero atomics");
+        assert_eq!(p256.scratch_bytes, 4 * 256 * 384 * 4);
+
+        let p192 = emit_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 192, 128, 512, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("192x128x512 H100 deterministic must select ordered SplitPair");
+        assert!(!p192.zero_scratch);
+        assert_eq!(p192.scratch_bytes, 8 * 192 * 128 * 4);
+
+        let pf32 = plan_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 192, 128, 512, GemmOutputDType::F32, GemmEpilogue::Plain, 0),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("plain F32 under deterministic=true must also admit ordered SplitPair");
+        assert!(!pf32.zero_scratch);
+        assert!(
+            plan_stage4_gemm_pair_for(
+                make(TargetSm::Sm90a, 192, 128, 512, GemmOutputDType::Bf16, GemmEpilogue::Plain, 1),
+                h100,
+                Hooks::default(),
+                true,
+            )
+            .unwrap()
+            .is_none(),
+            "explicit requested_splits=1 must remain unsplit under deterministic=true",
+        );
+
+        // 2. End-to-end PTX evaluation on BOTH Hopper (Sm90a) and Blackwell (Sm100a) with DIRTY
+        //    non-zero scratch (proving zero-memset soundness across normal splits AND oversplit
+        //    empty splits `S=4 > k_tiles=2`), covering plain F32, plain BF16 (vec4), and SwiGLU.
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
+            let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            facts.multiprocessors = 4;
+            for (m, n, k, out_dt, ep, splits) in [
+                (64usize, 64usize, 128usize, GemmOutputDType::F32, GemmEpilogue::Plain, 4u32),
+                (64, 64, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, 4),
+                (64, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::SwigluPacked, 4),
+            ] {
+                let spec = Stage4GemmSpec {
+                    req: GemmPlanRequest {
+                        requested_tile_m: 64,
+                        requested_tile_n: if ep.is_gated_packed() { 128 } else { 64 },
+                        requested_tile_k: 64,
+                        requested_stages: 2,
+                        ..make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits).req
+                    },
+                    ..make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits)
+                };
+                let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("ordered split pair");
+                assert!(!pair.zero_scratch);
+                assert!(!pair.sums.ptx_text.contains("red.global"));
+                assert_eq!(pair.scratch_bytes, (splits as u64) * (m as u64) * (n as u64) * 4);
+
+                let a: Vec<f32> = (0..m * k)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.125)))
+                    .collect();
+                let b: Vec<f32> = (0..n * k)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.125)))
+                    .collect();
+                let out_cols = if ep.is_gated_packed() { n / 2 } else { n };
+                let out_eb = out_dt.element_bytes() as usize;
+                let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
+                let run = |kernel: &GeneratedKernel, out_idx: usize, bufs: Vec<Vec<u8>>| {
+                    let grid = [
+                        match kernel.formal_abi.grid_rules[0] {
+                            crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                            _ => m as u32,
+                        },
+                        match kernel.formal_abi.grid_rules[1] {
+                            crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                            _ => 1,
+                        },
+                        match kernel.formal_abi.grid_rules[2] {
+                            crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                            _ => 1,
+                        },
+                    ];
+                    let params: Vec<(&str, ParamVal)> = kernel
+                        .module
+                        .kernels[0]
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(index, p)| {
+                            let tma = |buf_idx: usize, rows: usize| {
+                                let exp = kernel
+                                    .formal_abi
+                                    .tma_expectations
+                                    .iter()
+                                    .find(|t| usize::from(t.param_index) == index)
+                                    .expect("tma expectation");
+                                ParamVal::Tma2d {
+                                    buf: buf_idx,
+                                    rows: rows as u32,
+                                    cols: k as u32,
+                                    box_rows: exp.box_dim[1],
+                                    box_cols: exp.box_dim[0],
+                                    elem_bytes: 2,
+                                }
+                            };
+                            let val = match p.name.as_str() {
+                                "tmap_a" => tma(0, m),
+                                "tmap_b" => tma(1, n),
+                                "p_sums" => ParamVal::Buf(2),
+                                "p_out" => ParamVal::Buf(out_idx),
+                                "p_m" => ParamVal::U32(m as u32),
+                                "p_n" => ParamVal::U32(n as u32),
+                                "p_k" => ParamVal::U32(k as u32),
+                                other => panic!("unexpected param {other}"),
+                            };
+                            (p.name.as_str(), val)
+                        })
+                        .collect();
+                    run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, bufs)
+                };
+                let sums_res = run(&pair.sums, 2, vec![bf16_bytes(&a), bf16_bytes(&b), dirty_sums, vec![0u8; m * out_cols * out_eb]]);
+                let fin_res = run(&pair.finish, 3, vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), vec![0u8; m * out_cols * out_eb]]);
+                let got: Vec<f32> = if out_eb == 4 { read_f32s(&fin_res.buffers[3]) } else { read_bf16s(&fin_res.buffers[3]) };
+                for r in (0..m).step_by(5) {
+                    for c in (0..out_cols).step_by(3) {
+                        let dot = |col: usize| -> f64 {
+                            (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[col * k + kk])).sum()
+                        };
+                        let want = if ep.is_gated_packed() {
+                            let g = dot(c);
+                            let u = dot(c + out_cols);
+                            (g / (1.0 + (-g).exp())) * u
+                        } else {
+                            dot(c)
+                        };
+                        let gval = f64::from(got[r * out_cols + c]);
+                        let tol = if out_eb == 4 { 1e-4 } else { 2e-2 };
+                        assert!(
+                            (gval - want).abs() <= tol * want.abs().max(1.0),
+                            "{sm:?} {m}x{n}x{k} {out_dt:?} {ep:?} sp={splits} ({r},{c}): got={gval} want={want}",
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -7111,6 +7111,7 @@ fn plan_tgmm_pair<'a>(
         sums_operands,
         finish_operands,
         scratch_bytes: tgmm_sums_bytes(req)?,
+        zero_scratch: true,
     };
     Ok(Some((pair, sums_spec, sums_hooks)))
 }
@@ -7134,12 +7135,12 @@ pub fn emit_grouped_tgmm_pair(
     let Some((pair, sums_spec, sums_hooks)) = plan_tgmm_pair(spec, facts, hooks)? else {
         return Ok(None);
     };
-    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
+    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, zero_scratch } = pair;
     let sums = emit_tgmm_from_planned(sums_spec, facts, sums_hooks, sums)?;
     let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
     let kernel = build_tgmm_finish(spec, hooks, threads_per_block, kernel_name, params);
     let finish = certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, 0, kernel, formal_abi)?;
-    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
+    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, zero_scratch }))
 }
 
 fn build_tgmm_finish(

@@ -13,10 +13,10 @@ use rime_ptx::codegen::gemm::{
     GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
     SplitKGemvSpec, SplitPair, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_pair,
     emit_grouped_tgmm_ptx_called, emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
-    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_hooked, emit_stage4_gemm_pair,
+    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_hooked, emit_stage4_gemm_pair_for,
     emit_stage4_gemm_ptx_hooked, plan_grouped_gmm_called, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
     plan_linear_ce_fwd_with_facts, plan_linear_ce_merge_with_facts, plan_splitk_gemv_hooked,
-    plan_splitk_gemv_merge_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair, validate_gemm_round_pre_act,
+    plan_splitk_gemv_merge_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair_for, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::gemm::{Hooks, Packing, Plane, Read, Stored};
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
@@ -224,6 +224,9 @@ pub struct Stage4GemmPlan {
     /// Whether a grouped GEMM's rows lie where its last operand `scatter` says (`GroupedCall::scatter`), its
     /// composite's `scatter` attribute.
     pub scatter: bool,
+    /// Whether a dense GEMM requires bit-exact deterministic accumulation (forbids unordered atomic
+    /// split-K; routes split-K through ordered `[S, M, N]` partial-plane `SplitPair`).
+    pub deterministic: bool,
 }
 
 /// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
@@ -679,7 +682,12 @@ impl Stage4GemmPlan {
     pub(crate) fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4GemmKernelSpec::Dense(s, hooks) => plan_stage4_gemm_hooked(s, facts, hooks),
+            Stage4GemmKernelSpec::Dense(mut s, hooks) => {
+                if self.deterministic {
+                    s.req.requested_splits = 1;
+                }
+                plan_stage4_gemm_hooked(s, facts, hooks)
+            }
             Stage4GemmKernelSpec::GroupedGmm(s, call) => plan_grouped_gmm_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => plan_grouped_tgmm_called(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemv(s, hooks) => {
@@ -700,7 +708,9 @@ impl Stage4GemmPlan {
     /// or a product planned whole.
     fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
-            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => plan_stage4_gemm_pair(s, facts, hooks).map_err(emit_reason),
+            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
+                plan_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+            }
             (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
                 plan_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
             }
@@ -711,7 +721,9 @@ impl Stage4GemmPlan {
     /// The split pair `plan_pair` plans, emitted.
     fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
-            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => emit_stage4_gemm_pair(s, facts, hooks).map_err(emit_reason),
+            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
+                emit_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+            }
             (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
                 emit_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
             }
@@ -722,7 +734,12 @@ impl Stage4GemmPlan {
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4GemmKernelSpec::Dense(s, hooks) => emit_stage4_gemm_ptx_hooked(s, facts, hooks),
+            Stage4GemmKernelSpec::Dense(mut s, hooks) => {
+                if self.deterministic {
+                    s.req.requested_splits = 1;
+                }
+                emit_stage4_gemm_ptx_hooked(s, facts, hooks)
+            }
             Stage4GemmKernelSpec::GroupedGmm(s, call) => emit_grouped_gmm_ptx_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => emit_grouped_tgmm_ptx_called(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemv(s, hooks) => emit_splitk_gemv_ptx_hooked(s, facts, hooks),
@@ -1227,6 +1244,11 @@ fn build_gemm_plan(
             let tiled_scales = attrs.take_bool("tiled_scales", false)?;
             let persistent = attrs.take_bool("persistent", true)?;
             let uses_clc = attrs.take_bool("uses_clc", false)?;
+            let deterministic = if matches!(kind, GemmKernelKind::Dense) {
+                attrs.take_bool("deterministic", false)?
+            } else {
+                false
+            };
             let requested_tile_m = attrs.take_u32("requested_tile_m", 0)?;
             let requested_tile_n = attrs.take_u32("requested_tile_n", 0)?;
             let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
@@ -1562,6 +1584,7 @@ fn build_gemm_plan(
                 hooks,
                 first,
                 scatter,
+                deterministic,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1781,6 +1804,7 @@ fn build_gemm_plan(
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
                 first: false,
                 scatter: false,
+                deterministic: false,
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1931,6 +1955,7 @@ fn build_gemm_plan(
                 hooks: PlanHooks::default(),
                 first: false,
                 scatter: false,
+                deterministic: false,
             }
         }
         GemmKernelKind::LinearCe => {
@@ -2017,6 +2042,7 @@ fn build_gemm_plan(
                 hooks: PlanHooks::default(),
                 first: false,
                 scatter: false,
+                deterministic: false,
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -2085,6 +2111,7 @@ fn build_gemm_plan(
                 hooks: PlanHooks::default(),
                 first: false,
                 scatter: false,
+                deterministic: false,
             }
         }
     };
@@ -2265,10 +2292,14 @@ struct PairLaunch {
 /// of the `results`.
 fn pair_launches<K>(pair: &SplitPair<K>, results: usize, plan: &Stage4GemmPlan) -> (Vec<ScratchBufferSpec>, [PairLaunch; 2]) {
     let sums = ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 };
-    let zeroed = ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes };
+    let zeroed = if pair.zero_scratch {
+        vec![ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes }]
+    } else {
+        Vec::new()
+    };
     let launches = [
         PairLaunch {
-            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed: vec![zeroed],
+            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed,
             scale: None, pdl: plan.req.uses_pdl,
         },
         PairLaunch {

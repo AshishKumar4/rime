@@ -20,7 +20,7 @@ use rime_ptx::codegen::gemm::grouped::{
 };
 use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
 use rime_ptx::codegen::gemm::persistent::{
-    Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
+    Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair_for,
 };
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -238,11 +238,6 @@ pub fn fuse_products(
             }
             _ => continue,
         };
-        // Where runs are to agree, a dense product sums its depth in one part; one that asks for more stays as it is.
-        if options.deterministic && mm.grouped.is_none() {
-            let Some(splits) = deterministic_splits(mm.controls.requested_splits) else { continue };
-            mm.controls.requested_splits = splits;
-        }
         if let Some(found) = try_fuse_matmul_inner(
             graph,
             index,
@@ -700,10 +695,7 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
     mm: &DenseMatmul,
     synthetic_a: PrologueCapture,
 ) -> Option<SyntheticGemmCandidate> {
-    let mut mm_adj = mm.clone();
-    if options.deterministic && mm_adj.grouped.is_none() {
-        mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
-    }
+    let mm_adj = mm.clone();
     try_fuse_matmul_inner(
         graph,
         index,
@@ -856,10 +848,17 @@ fn try_fuse_matmul_inner(
         let read_b = cb
             .filter(|_| !b_is_identity)
             .map(|b| Read { stored: b.root_stored, program: &b.hook.program });
-        let plan_dense_actual = |spec: Stage4GemmSpec, h: Hooks<'_>| match plan_stage4_gemm_pair(spec, target, h) {
-            Ok(Some(pair)) => Ok((pair.sums, true)),
-            Ok(None) => plan_stage4_gemm_hooked(spec, target, h).map(|p| (p, false)),
-            Err(e) => Err(e),
+        let plan_dense_actual = |mut spec: Stage4GemmSpec, h: Hooks<'_>| {
+            match plan_stage4_gemm_pair_for(spec, target, h, options.deterministic) {
+                Ok(Some(pair)) => Ok((pair.sums, true)),
+                Ok(None) => {
+                    if options.deterministic {
+                        spec.req.requested_splits = 1;
+                    }
+                    plan_stage4_gemm_hooked(spec, target, h).map(|p| (p, false))
+                }
+                Err(e) => Err(e),
+            }
         };
         let try_plan = |plan_req: GemmPlanRequest, plan_hooks: Hooks<'_>| {
             if plan_hooks.lies(mm.b_kn).is_err() {
@@ -1150,6 +1149,9 @@ fn try_fuse_matmul_inner(
             ("b_layout".to_owned(), AttrVal::Str(if mm.b_kn { "kn" } else { "nk" }.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
         ];
+        if options.deterministic && mm.grouped.is_none() {
+            attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+        }
         mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
         if use_inplace_acc {
             accumulate_in_place(&mut attrs);
@@ -1452,7 +1454,6 @@ fn reuse_add_operand(
     let mut kept = Vec::with_capacity(attrs.len() + 2);
     let mut trailing = 0;
     let deterministic = name == "rime.gemm" && options.deterministic;
-    let mut splits = 0;
     for (key, value) in attrs {
         match (key.as_str(), value) {
             ("hook", _) | ("accumulate", AttrVal::Bool(false)) => continue,
@@ -1462,10 +1463,7 @@ fn reuse_add_operand(
             ("prologue_a" | "prologue_b", AttrVal::Str(text)) => {
                 trailing += HookProgram::parse(text).ok()?.sides().len();
             }
-            ("requested_splits", AttrVal::I64(n)) if deterministic => {
-                splits = u32::try_from(*n).ok()?;
-                continue;
-            }
+            ("deterministic", _) if deterministic => continue,
             ("accurate", _) if options.accurate => continue,
             _ => {}
         }
@@ -1479,10 +1477,8 @@ fn reuse_add_operand(
     {
         return None;
     }
-    // Either representation can finish split FP32 sums by adding
-    // the operand. Keep the caller's split policy in both cases.
     if deterministic {
-        kept.push(("requested_splits".to_owned(), AttrVal::I64(deterministic_splits(splits)?.into())));
+        kept.push(("deterministic".to_owned(), AttrVal::Bool(true)));
     }
     if options.accurate {
         kept.push(("accurate".to_owned(), AttrVal::Bool(true)));

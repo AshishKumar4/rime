@@ -35,7 +35,7 @@ use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, match_dense_matmul, match_plain_gemm_composite,
     parse_b_layout_str,
 };
-use crate::{RewriteOptions, deterministic_splits, dram_bytes_per_sec, kernel_launch_seconds};
+use crate::{RewriteOptions, dram_bytes_per_sec, kernel_launch_seconds};
 
 fn record_admitted(
     rep: Option<Replacement>,
@@ -1000,6 +1000,9 @@ fn finalize_gemm_swiglu_and_quant(
     if b_parts.len() == 2 {
         attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
     }
+    if options.deterministic && mm_adj.grouped.is_none() {
+        attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+    }
     mm_adj.controls.push_attrs(&mut attrs, mm_adj.grouped.is_some());
     if swiglu_fused {
         attrs.push(("epilogue".to_owned(), AttrVal::Str("swiglu".to_owned())));
@@ -1041,10 +1044,7 @@ fn try_fuse_gemm_swiglu_and_quant(
     anchor_id: NodeId,
     mm: &DenseMatmul,
 ) -> Option<Replacement> {
-    let mut mm_adj = mm.clone();
-    if options.deterministic && mm_adj.grouped.is_none() {
-        mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
-    }
+    let mm_adj = mm.clone();
     let (after_dot, dot_views) = walk_view_chain(graph, index, claimed, mm_adj.out_val, WalkDir::Forward);
     if index.is_graph_output(after_dot) {
         return None;
@@ -1168,7 +1168,7 @@ fn try_fuse_apart_gemm_swiglu_and_quant(
     {
         return None;
     }
-    let mut mm_gate = match_plain_product(graph, dot_gate)?;
+    let mm_gate = match_plain_product(graph, dot_gate)?;
     let mm_up = match_plain_product(graph, dot_up)?;
     if mm_gate.a_val != mm_up.a_val
         || mm_gate.grouped != mm_up.grouped
@@ -1179,9 +1179,6 @@ fn try_fuse_apart_gemm_swiglu_and_quant(
         || mm_gate.controls != mm_up.controls
     {
         return None;
-    }
-    if options.deterministic && mm_gate.grouped.is_none() {
-        mm_gate.controls.requested_splits = deterministic_splits(mm_gate.controls.requested_splits)?;
     }
     let dot_out_dt = graph.value_shape(mm_gate.out_val).dtype;
     if graph.value_shape(mm_up.out_val).dtype != dot_out_dt {

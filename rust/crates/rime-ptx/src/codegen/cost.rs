@@ -1437,6 +1437,25 @@ impl GemmPlanRequest {
 
 /// The product as launched. A split pair clears its FP32 scratch, adds
 /// each part to it at L2, then reads the sums once to finish the output.
+/// How a split-K dense product combines its per-split FP32 sums: whole single launch, unordered
+/// atomic single-plane scratch `[M, N]` + finish, or ordered partial-plane scratch `[S, M, N]` +
+/// fixed-order FP32 finish (bit-exact deterministic, zero atomics, zero memset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PairMode {
+    Whole,
+    Atomic,
+    Ordered,
+}
+
+impl PairMode {
+    pub(crate) const fn is_pair(self) -> bool {
+        !matches!(self, Self::Whole)
+    }
+}
+
+/// The product as launched. A split pair either clears its `[M, N]` FP32 scratch and atomically
+/// adds each part into it at L2 (`Atomic`), or writes disjoint `[S, M, N]` FP32 planes with no
+/// clear or atomics (`Ordered`), then reads the sums once to finish the output.
 /// A GEMV exposes its partials and merge as separate composites.
 pub fn gemm_product_seconds(
     req: &GemmPlanRequest,
@@ -1446,7 +1465,19 @@ pub fn gemm_product_seconds(
     hooks: Hooks<'_>,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), pair, rime_facts::quote::quote_tiled)
+    let mode = if pair { PairMode::Atomic } else { PairMode::Whole };
+    product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), mode, rime_facts::quote::quote_tiled)
+}
+
+pub(crate) fn gemm_product_seconds_mode(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    mode: PairMode,
+) -> Result<Option<f64>, GemmPlanError> {
+    product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), mode, rime_facts::quote::quote_tiled)
 }
 
 fn product_price<E>(
@@ -1455,9 +1486,10 @@ fn product_price<E>(
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
-    pair: bool,
+    mode: PairMode,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
+    let pair = mode.is_pair();
     let product = if pair { req.fp32_sums() } else { *req };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
         &product, plan, facts, reads, OperandReadHooks::from_hooks(hooks), b_kn,
@@ -1492,66 +1524,75 @@ fn product_price<E>(
     if reduced {
         let scratch = elements * 4.0;
         let updates = scratch * f64::from(plan.splits);
-        let family = plan.exec_family();
-        let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
-        let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
-            plan.cluster_ctas
-        } else if plan.uses_cta_group_2 {
-            2
-        } else {
-            1
-        };
-        let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(tile_ctas);
-        let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
-        let (reduced_stores, extra_barriers) = if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
-            let subtiles = f64::from(ep.subtiles * consumers);
-            work.bulk_reductions += updates;
-            work.shared_bytes += 2.0 * updates;
-            work.l2_bytes += 2.0 * updates - scratch;
-            (subtiles, 2.0 * subtiles)
-        } else {
-            // A Hopper scratch pointer cannot carry a TMA map. It
-            // takes scalar reductions. Its grouped kernel coalesces
-            // through shared memory when an epilogue fits.
-            let vector = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                || (req.kind.is_tgmm() && hopper.is_some());
-            if vector {
-                work.quad_reductions += updates / 512.0;
-                work.control += updates / 16.0;
-                work.l2_bytes += 2.0 * updates - scratch;
-            } else {
-                work.global_reductions += updates / 128.0;
-                // Each group of four lanes owns eight adjacent columns,
-                // one pair per lane. Its two scalar reductions visit
-                // alternate words of the same sector. Charge both
-                // read-modify-write transactions.
-                work.l2_bytes += 4.0 * updates - scratch;
-                work.partial_reductions += updates / 128.0;
-                // Row/column bounds, the address and the reduction.
-                work.control += updates / 4.0;
-                work.integer_operations += 8.0 * updates / 4.0;
-            }
-            (bytes / (128.0 * if vector { 16.0 } else { 4.0 }), 0.0)
-        };
-        for chain in work.chains.iter_mut().filter(|c| c.products > 0.0 || c.mma_products > 0.0) {
-            chain.stores = 0.0;
-            chain.store_bytes = 0.0;
-            chain.reduced_stores = reduced_stores;
-            chain.reduced_store_bytes = bytes;
-            chain.barriers += extra_barriers;
-        }
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
         let spec = target.spec();
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
         let launch = spec.launch_seconds().unwrap_or_default();
         let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
-        if !product.accumulate {
-            let zero = spec.step_seconds().unwrap_or(fixed).max(launch);
-            auxiliary += zero + handoff + scratch / rate;
-        }
-        if pair {
-            auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
+        if mode == PairMode::Ordered {
+            // Ordered partial-plane split-K: each split writes its disjoint `[M, N]` FP32 plane
+            // with plain non-atomic stores (zero memset, zero atomic reductions), and the finish
+            // launch reduces all `S` planes in fixed ascending order before running the epilogue.
+            work.device_bytes += updates - scratch;
+            work.l2_bytes += updates - scratch;
+            auxiliary += fixed.max(launch) + handoff + (updates + output + extra) / rate;
+        } else {
+            let family = plan.exec_family();
+            let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
+            let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
+                plan.cluster_ctas
+            } else if plan.uses_cta_group_2 {
+                2
+            } else {
+                1
+            };
+            let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(tile_ctas);
+            let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
+            let (reduced_stores, extra_barriers) = if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
+                let subtiles = f64::from(ep.subtiles * consumers);
+                work.bulk_reductions += updates;
+                work.shared_bytes += 2.0 * updates;
+                work.l2_bytes += 2.0 * updates - scratch;
+                (subtiles, 2.0 * subtiles)
+            } else {
+                // A Hopper scratch pointer cannot carry a TMA map. It
+                // takes scalar reductions. Its grouped kernel coalesces
+                // through shared memory when an epilogue fits.
+                let vector = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                    || (req.kind.is_tgmm() && hopper.is_some());
+                if vector {
+                    work.quad_reductions += updates / 512.0;
+                    work.control += updates / 16.0;
+                    work.l2_bytes += 2.0 * updates - scratch;
+                } else {
+                    work.global_reductions += updates / 128.0;
+                    // Each group of four lanes owns eight adjacent columns,
+                    // one pair per lane. Its two scalar reductions visit
+                    // alternate words of the same sector. Charge both
+                    // read-modify-write transactions.
+                    work.l2_bytes += 4.0 * updates - scratch;
+                    work.partial_reductions += updates / 128.0;
+                    // Row/column bounds, the address and the reduction.
+                    work.control += updates / 4.0;
+                    work.integer_operations += 8.0 * updates / 4.0;
+                }
+                (bytes / (128.0 * if vector { 16.0 } else { 4.0 }), 0.0)
+            };
+            for chain in work.chains.iter_mut().filter(|c| c.products > 0.0 || c.mma_products > 0.0) {
+                chain.stores = 0.0;
+                chain.store_bytes = 0.0;
+                chain.reduced_stores = reduced_stores;
+                chain.reduced_store_bytes = bytes;
+                chain.barriers += extra_barriers;
+            }
+            if !product.accumulate {
+                let zero = spec.step_seconds().unwrap_or(fixed).max(launch);
+                auxiliary += zero + handoff + scratch / rate;
+            }
+            if pair {
+                auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
+            }
         }
     }
     let seconds = score_launch(facts, "gemm", work, geometry, 0, scorer)
@@ -1572,7 +1613,7 @@ pub fn gemm_plan_rank_key_hooked(
     // The split count differs by tile. Rank with the same reduction
     // and clear costs included in the selected launch's quote.
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    product_price(req, plan, facts, b_kn, (reads, hooks), false, rank_key)
+    product_price(req, plan, facts, b_kn, (reads, hooks), PairMode::Whole, rank_key)
 }
 
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`, its operands read as `reads` says.
@@ -1587,13 +1628,14 @@ pub fn gemm_plan_rank_key(
 
 type DenseGemmCacheKey = (
     GemmPlanRequest,
-    Option<GemmPlanRequest>,
+    Option<(GemmPlanRequest, bool)>,
     NvidiaTargetFacts,
     (bool, u8),
     GemmReads,
     (Option<[u8; 8]>, Option<[u8; 8]>),
 );
 type TileTriple = (u32, u32, u32);
+type GemmTileChoice = (u32, u32, u32, u32);
 
 /// How a tile's plan walks its K steps at a tie of rank keys: the deepest in-flight K depth
 /// `(stages * tile_k).min(req.k)` first (so fixed SMEM does not penalize wider K tiles for holding
@@ -1605,11 +1647,11 @@ struct RankedGemmTiles {
     /// Legal `part_rows == false` tile overrides sorted stably by CM02 rank key, then by the
     /// deepest in-flight K depth and the fewer K steps (`None` denotes the planner's own
     /// un-overridden `req`, inserted first so it stands at a full tie).
-    tiles: Vec<Option<TileTriple>>,
+    tiles: Vec<Option<GemmTileChoice>>,
     /// Whether any `part_rows == true` fallback candidates exist; scored lazily in `part_rows`
     /// only if no tile in `tiles` is admitted.
     has_part_rows: bool,
-    part_rows: OnceLock<Result<Vec<Option<TileTriple>>, GemmPlanError>>,
+    part_rows: OnceLock<Result<Vec<Option<GemmTileChoice>>, GemmPlanError>>,
 }
 
 const RANK_CACHE_CAPACITY: usize = 4096;
@@ -1779,8 +1821,44 @@ fn gemm_tile(
     Ok((plan, swizzle))
 }
 
-type ScoredTile = (f64, KWalk, Option<TileTriple>);
-type RankedPass = (Option<GemmPlanError>, Vec<Option<TileTriple>>, bool);
+type ScoredTile = (f64, KWalk, Option<GemmTileChoice>);
+type RankedPass = (Option<GemmPlanError>, Vec<Option<GemmTileChoice>>, bool);
+
+/// Ordered partial-plane split count for `plan`, priced through `rime-facts`'s `split_parts`
+/// with `PARTS_MERGED_AT_ONCE` (covering underfilled `k_tiles >= 2` grids without the `k_tiles >= 8`
+/// atomic cliff while preserving explicit `requested_splits > 0`).
+pub(crate) fn ordered_split_count(
+    req: &GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+    plan: &GemmLaunchPlan,
+) -> u32 {
+    if !req.kind.is_dense()
+        || req.requested_splits > 0
+        || req.uses_clc
+        || req.scale_mode.is_per_step()
+    {
+        return req.requested_splits;
+    }
+    let k_tiles = req.k.div_ceil(plan.tile_k);
+    if k_tiles < 2 {
+        return 1;
+    }
+    let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(req.n.div_ceil(plan.tile_n));
+    let out_steps = crate::codegen::gemm::plan::output_steps(
+        req.dtype,
+        plan.tile_m,
+        plan.tile_n,
+        plan.tile_k,
+    );
+    let wave = (facts.multiprocessors / plan.cluster_ctas.max(1)).max(1);
+    rime_facts::work::split_parts(
+        outputs,
+        k_tiles,
+        out_steps,
+        crate::codegen::gemm::plan::PARTS_MERGED_AT_ONCE,
+        wave,
+    )
+}
 
 fn rank_dense_gemm_tiles_pass(
     req: GemmPlanRequest,
@@ -1788,7 +1866,7 @@ fn rank_dense_gemm_tiles_pass(
     b_layout: (bool, u8),
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
-    finish: Option<GemmPlanRequest>,
+    finish: Option<(GemmPlanRequest, bool)>,
     part_rows_only: bool,
 ) -> Result<RankedPass, GemmPlanError> {
     // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
@@ -1819,16 +1897,35 @@ fn rank_dense_gemm_tiles_pass(
         let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
         (std::cmp::Reverse(in_flight_k), k_steps)
     };
+    let pair_mode = match finish {
+        None => PairMode::Whole,
+        Some((_, false)) => PairMode::Atomic,
+        Some((_, true)) => PairMode::Ordered,
+    };
+    let ordered = pair_mode == PairMode::Ordered;
+    let finish_req = finish.map(|(r, _)| r);
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
     let price = |tile: &GemmLaunchPlan| product_price(
-        finish.as_ref().unwrap_or(&req), tile, facts, b_layout.0, (reads, hooks), finish.is_some(), rank_key,
+        finish_req.as_ref().unwrap_or(&req), tile, facts, b_layout.0, (reads, hooks), pair_mode, rank_key,
     );
-    let derive = |asked| gemm_tile(asked, *facts, b_layout, reads, finish.is_some());
-    let mut derived: Vec<(GemmLaunchPlan, Option<TileTriple>)> = Vec::new();
+    let derive = |asked: GemmPlanRequest| -> Result<(GemmLaunchPlan, Option<SwizzleMode>, u32), GemmPlanError> {
+        let (plan, swz) = gemm_tile(asked, *facts, b_layout, reads, pair_mode.is_pair())?;
+        if ordered && asked.requested_splits == 0 {
+            let s = ordered_split_count(&asked, facts, &plan);
+            if s > 1 && s != plan.splits {
+                let split_asked = GemmPlanRequest { requested_splits: s, ..asked };
+                if let Ok((splan, sswz)) = gemm_tile(split_asked, *facts, b_layout, reads, true) {
+                    return Ok((splan, sswz, s));
+                }
+            }
+        }
+        Ok((plan, swz, asked.requested_splits))
+    };
+    let mut derived: Vec<(GemmLaunchPlan, Option<GemmTileChoice>)> = Vec::new();
     let mut has_part_rows = false;
     let mut own_priced_key: Option<f64> = None;
     let (own_err, own_tma) = match derive(req) {
-        Ok((plan, b_swizzle)) => {
+        Ok((plan, b_swizzle, own_splits)) => {
             let own_part = part_rows(&plan, b_swizzle);
             let own_tma = (plan.uses_tma, plan.b_uses_tma);
             if !part_rows_only {
@@ -1840,7 +1937,12 @@ fn rank_dense_gemm_tiles_pass(
                 }
             }
             if own_part == part_rows_only {
-                derived.push((plan, None));
+                let own_tag = if own_splits != req.requested_splits {
+                    Some((req.requested_tile_m, req.requested_tile_n, req.requested_tile_k, own_splits))
+                } else {
+                    None
+                };
+                derived.push((plan, own_tag));
             } else if !part_rows_only {
                 has_part_rows = true;
             }
@@ -1942,7 +2044,7 @@ fn rank_dense_gemm_tiles_pass(
                     requested_tile_k: tile_k,
                     ..req
                 };
-                let (plan, b_swizzle) = match derive(asked) {
+                let (plan, b_swizzle, chosen_splits) = match derive(asked) {
                     Ok(v) => v,
                     // `raw_stage` strictly increases with `tile_k` for fixed `(tile_m, tile_n)`;
                     // once a `tile_k` exceeds SMEM, no larger `tile_k` can fit.
@@ -1959,7 +2061,7 @@ fn rank_dense_gemm_tiles_pass(
                     }
                     continue;
                 }
-                derived.push((plan, Some((tile_m, tile_n, tile_k))));
+                derived.push((plan, Some((tile_m, tile_n, tile_k, chosen_splits))));
             }
         }
     }
@@ -1973,7 +2075,7 @@ fn rank_dense_gemm_tiles_pass(
         return Ok((own_err, tiles, has_part_rows));
     }
 
-    let score_slice = |slice: &[(GemmLaunchPlan, Option<TileTriple>)]|
+    let score_slice = |slice: &[(GemmLaunchPlan, Option<GemmTileChoice>)]|
      -> Result<Vec<ScoredTile>, GemmPlanError> {
         let mut local = Vec::with_capacity(slice.len());
         for &(ref plan, tile) in slice {
@@ -2053,7 +2155,7 @@ fn rank_dense_gemm_tiles(
     b_layout: (bool, u8),
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
-    finish: Option<GemmPlanRequest>,
+    finish: Option<(GemmPlanRequest, bool)>,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
     let (own_err, tiles, has_part_rows) =
         rank_dense_gemm_tiles_pass(req, facts, b_layout, reads, read_hooks, finish, false)?;
@@ -2087,17 +2189,30 @@ pub(crate) fn cheapest_gemm_launch(
     b_layout: (bool, u8),
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
-    finish: Option<GemmPlanRequest>,
+    finish: Option<(GemmPlanRequest, bool)>,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    let ordered = finish.is_some_and(|(_, ord)| ord);
     if !matches!(
         req.kind,
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
     ) || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
     {
-        let (plan, swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some())?;
+        let (mut plan, mut swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some())?;
+        let mut asked = req;
+        if ordered && req.requested_splits == 0 {
+            let s = ordered_split_count(&req, facts, &plan);
+            if s > 1 && s != plan.splits {
+                let split_req = GemmPlanRequest { requested_splits: s, ..req };
+                if let Ok((splan, sswz)) = gemm_tile(split_req, *facts, b_layout, reads, true) {
+                    asked = split_req;
+                    plan = splan;
+                    swz = sswz;
+                }
+            }
+        }
         admit(&plan, swz)?;
-        return Ok((req, plan, swz));
+        return Ok((asked, plan, swz));
     }
 
     let cache_key: DenseGemmCacheKey = (req, finish, *facts, b_layout, reads, read_hooks.cache_key());
@@ -2106,14 +2221,15 @@ pub(crate) fn cheapest_gemm_launch(
     })?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
-    let mut try_tiles = |tiles: &[Option<TileTriple>]| {
+    let mut try_tiles = |tiles: &[Option<GemmTileChoice>]| {
         for &tile in tiles {
             let asked = match tile {
                 None => req,
-                Some((tm, tn, tk)) => GemmPlanRequest {
+                Some((tm, tn, tk, sp)) => GemmPlanRequest {
                     requested_tile_m: tm,
                     requested_tile_n: tn,
                     requested_tile_k: tk,
+                    requested_splits: sp,
                     ..req
                 },
             };
@@ -5020,7 +5136,7 @@ mod tests {
             &facts,
             false,
             (GemmReads::NONE, Hooks::default()),
-            false,
+            PairMode::Whole,
             |_, _, launches, _| -> Result<f64, ()> {
                 let chains = &launches[0].work.chains;
                 assert_eq!(chains.len(), 2);

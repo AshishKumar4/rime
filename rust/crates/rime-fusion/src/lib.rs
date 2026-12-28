@@ -814,13 +814,19 @@ mod tests {
         assert_eq!(rep.results.len(), 1);
         assert_eq!(rep.results[0].value, Some(out[0]));
 
-        // Where runs are to agree to the bit, the product sums its depth in one part; else as its planner chooses.
-        let splits = |options: &RewriteOptions| {
+        // Where runs are to agree to the bit, dense `rime.gemm` sets `deterministic=true` (routing
+        // split-K through bit-exact ordered partial planes without clamping `requested_splits=1`).
+        let det_attr = |options: &RewriteOptions| {
             let plan = rewrite_graph(&g, sm103_facts(), options);
-            plan.replacements[0].attrs.iter().find(|(k, _)| k == "requested_splits").map(|(_, v)| v.clone())
+            let det = plan.replacements[0].attrs.iter().find(|(k, _)| k == "deterministic").map(|(_, v)| v.clone());
+            let sp = plan.replacements[0].attrs.iter().find(|(k, _)| k == "requested_splits").map(|(_, v)| v.clone());
+            (det, sp)
         };
-        assert_eq!(splits(&RewriteOptions::default()), None);
-        assert_eq!(splits(&RewriteOptions { deterministic: true, ..RewriteOptions::default() }), Some(AttrVal::I64(1)));
+        assert_eq!(det_attr(&RewriteOptions::default()), (None, None));
+        assert_eq!(
+            det_attr(&RewriteOptions { deterministic: true, ..RewriteOptions::default() }),
+            (Some(AttrVal::Bool(true)), None),
+        );
     }
 
     #[test]
