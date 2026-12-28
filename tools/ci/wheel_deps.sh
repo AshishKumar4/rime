@@ -30,13 +30,20 @@ case "$1" in
     # version bump. Keep their dependencies and the independently keyed HiGHS build.
     # Cargo owns the paths of all outputs (including build scripts and static archives).
     manifest=$DEW_RUST_HOME/src/rust/Cargo.toml
+    cuda_manifest=$DEW_RUST_HOME/src/rust/crates/rime-pjrt-cuda/Cargo.toml
     cargo=(sh tools/rust_toolchain.sh cargo)
     "${cargo[@]}" metadata --locked --offline --format-version 1 --no-deps --manifest-path "$manifest" \
       | jq -r '.packages[].name' > "$RUNNER_TEMP/wheel-workspace"
     packages=()
     while read -r name; do packages+=(-p "$name"); done < "$RUNNER_TEMP/wheel-workspace"
     "${cargo[@]}" clean --manifest-path "$manifest" --release --target "$(uname -m)-unknown-linux-gnu" "${packages[@]}"
-    tar --format=posix -I 'zstd -T0' -cf "$archive" -C "$HOME/.cache" \
-      dew/rust/target dew/rust/highs dew/rust/cargo/registry zig
+    if [ -f "$cuda_manifest" ]; then
+      "${cargo[@]}" clean --manifest-path "$cuda_manifest" --release --target "$(uname -m)-unknown-linux-gnu" -p rime-pjrt-cuda -p rime-runtime
+    fi
+    cache_paths=(dew/rust/target dew/rust/highs dew/rust/cargo/registry zig)
+    if [ -d "$HOME/.cache/dew/rust/cargo/git" ]; then
+      cache_paths+=(dew/rust/cargo/git)
+    fi
+    tar --format=posix -I 'zstd -T0' -cf "$archive" -C "$HOME/.cache" "${cache_paths[@]}"
     ;;
 esac

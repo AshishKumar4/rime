@@ -122,20 +122,29 @@ def _build_synthetic_elf64_cdylib(
     e_machine: int = 62,
     soname: bytes = b"librime_xla.so",
     syms: tuple[bytes, ...] | None = None,
+    needed: tuple[bytes, ...] = (),
 ) -> bytes:
     """Builds a minimal ELF64 `ET_DYN` shared object with `.text`, `.dynstr`, `.dynsym`, and
-    `.dynamic` (`DT_SONAME`), exercising `verify_xla_cdylib` across host platforms."""
+    `.dynamic` (`DT_SONAME` + optional `DT_NEEDED`), exercising cdylib validators across hosts."""
     if syms is None:
         syms = tuple(s.encode("ascii") for s in _C_ABI_SYMBOLS)
     dynstr = bytearray(b"\x00")
     soname_off = len(dynstr)
     dynstr.extend(soname + b"\x00")
+    needed_offs: list[int] = []
+    for dep in needed:
+        needed_offs.append(len(dynstr))
+        dynstr.extend(dep + b"\x00")
     dynsym = bytearray(24)  # null symbol 0
     for name in syms:
         name_off = len(dynstr)
         dynstr.extend(name + b"\x00")
         dynsym.extend(struct.pack("<IBBHQQ", name_off, (1 << 4) | 2, 0, 1, 0, 4))
-    dynamic = struct.pack("<qQ", 14, soname_off) + struct.pack("<qQ", 0, 0)
+    dynamic = bytearray()
+    for dep_off in needed_offs:
+        dynamic.extend(struct.pack("<qQ", 1, dep_off))  # DT_NEEDED
+    dynamic.extend(struct.pack("<qQ", 14, soname_off))  # DT_SONAME
+    dynamic.extend(struct.pack("<qQ", 0, 0))  # DT_NULL
     dynstr_off = 64
     dynsym_off = dynstr_off + len(dynstr)
     dynamic_off = dynsym_off + len(dynsym)
@@ -151,15 +160,25 @@ def _build_synthetic_elf64_cdylib(
         b"\x7fELF\x02\x01\x01" + b"\x00" * 9
         + struct.pack("<HHIQQQIHHHHHH", 3, e_machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 5, 0)
     )
-    return ehdr + bytes(dynstr) + bytes(dynsym) + dynamic + shdrs
+    return ehdr + bytes(dynstr) + bytes(dynsym) + bytes(dynamic) + shdrs
 
 
 def _host_xla_cdylib_args(tmp_path: Path) -> list[str]:
     e_machine = 62 if platform.machine().lower() in ("x86_64", "amd64") else 183
-    so_path = tmp_path / f"synth_librime_xla_{e_machine}.so"
-    if not so_path.is_file():
-        so_path.write_bytes(_build_synthetic_elf64_cdylib(e_machine=e_machine))
-    return ["--prebuilt-xla-lib", str(so_path)]
+    xla_path = tmp_path / f"synth_librime_xla_{e_machine}.so"
+    if not xla_path.is_file():
+        xla_path.write_bytes(_build_synthetic_elf64_cdylib(e_machine=e_machine))
+    cuda_path = tmp_path / f"synth_librime_pjrt_cuda_{e_machine}.so"
+    if not cuda_path.is_file():
+        cuda_path.write_bytes(
+            _build_synthetic_elf64_cdylib(
+                e_machine=e_machine,
+                soname=b"librime_pjrt_cuda.so",
+                syms=(b"GetPjrtApi",),
+                needed=(b"libc.so.6", b"libdl.so.2"),
+            )
+        )
+    return ["--prebuilt-xla-lib", str(xla_path), "--prebuilt-pjrt-cuda-lib", str(cuda_path)]
 
 
 def _assert_wheel_isolated_and_coexistence_pickle(
@@ -397,9 +416,32 @@ def _assert_versions_and_binaries_are_validated(ext_path: Path, tmp_path: Path) 
     # An extension is no `librime_xla.so`: its SONAME and exports are not that library's.
     rc_xla, _, _ = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_xla"),
-        "--prebuilt-ext", str(ext_path), "--prebuilt-xla-lib", str(ext_path), check=False,
+        "--prebuilt-ext", str(ext_path), "--prebuilt-xla-lib", str(ext_path),
+        "--prebuilt-pjrt-cuda-lib", xla_args[3], check=False,
     )
     assert rc_xla != 0
+    # A `librime_pjrt_cuda.so` carrying a hard DT_NEEDED on libcuda.so.1 must be rejected.
+    e_machine = 62 if platform.machine().lower() in ("x86_64", "amd64") else 183
+    bad_cuda = tmp_path / "bad_cuda_needed.so"
+    bad_cuda.write_bytes(
+        _build_synthetic_elf64_cdylib(
+            e_machine=e_machine,
+            soname=b"librime_pjrt_cuda.so",
+            syms=(b"GetPjrtApi",),
+            needed=(b"libc.so.6", b"libcuda.so.1"),
+        )
+    )
+    rc_cuda_dep, _, err_cuda_dep = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_cuda_dep"),
+        "--prebuilt-ext", str(ext_path), "--prebuilt-xla-lib", xla_args[1],
+        "--prebuilt-pjrt-cuda-lib", str(bad_cuda), check=False,
+    )
+    assert rc_cuda_dep != 0 and "DT_NEEDED" in err_cuda_dep
+    rc_no_cuda, _, err_no_cuda = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "missing_cuda_so"),
+        "--prebuilt-ext", str(ext_path), "--prebuilt-xla-lib", xla_args[1], check=False,
+    )
+    assert rc_no_cuda != 0 and "requires --prebuilt-pjrt-cuda-lib" in err_no_cuda
 
     # PEP 440 normalization: local `+` tags and Cargo prereleases succeed; invalid fails.
     rc_badv, _, _ = _run_release(
@@ -541,16 +583,22 @@ def test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without
         assert {
             "rime/_rime.abi3.so",
             "rime/librime_xla.so",
+            "rime/librime_pjrt_cuda.so",
+            "rime/_pjrt_cuda.py",
             "rime/__init__.py",
             "rime/__init__.pyi",
             "rime/_rime.pyi",
             "rime/py.typed",
             f"{dist_info}/METADATA",
             f"{dist_info}/WHEEL",
+            f"{dist_info}/entry_points.txt",
             f"{dist_info}/RECORD",
             f"{dist_info}/licenses/LICENSE",
             f"{dist_info}/licenses/highs-LICENSE",
         }.issubset(names)
+        assert zf.read(f"{dist_info}/entry_points.txt").decode("utf-8") == (
+            "[jax_plugins]\nrime_cuda = rime._pjrt_cuda\n"
+        )
         init_pyi = zf.read("rime/__init__.pyi").decode("utf-8")
         ast.parse(init_pyi)
         assert "from ._rime import (" in init_pyi and "import _rime" not in init_pyi
@@ -608,7 +656,14 @@ def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) 
     import parts
 
     copied = tmp_path / "repo"
-    for rel in ("rust-toolchain.toml", "src/_rime.pyi", "rust/Cargo.toml", "rust/Cargo.lock", "rust/packaging/rime/__init__.py"):
+    for rel in (
+        "rust-toolchain.toml",
+        "src/_rime.pyi",
+        "rust/Cargo.toml",
+        "rust/Cargo.lock",
+        "rust/packaging/rime/__init__.py",
+        "rust/packaging/rime/_pjrt_cuda.py",
+    ):
         (copied / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / rel, copied / rel)
     shutil.copytree(ROOT / "rust" / "crates", copied / "rust" / "crates", ignore=shutil.ignore_patterns("target"))
@@ -643,7 +698,14 @@ def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
     import parts
 
     copied = tmp_path / "repo"
-    for rel in ("rust-toolchain.toml", "src/_rime.pyi", "rust/Cargo.toml", "rust/Cargo.lock", "rust/packaging/rime/__init__.py"):
+    for rel in (
+        "rust-toolchain.toml",
+        "src/_rime.pyi",
+        "rust/Cargo.toml",
+        "rust/Cargo.lock",
+        "rust/packaging/rime/__init__.py",
+        "rust/packaging/rime/_pjrt_cuda.py",
+    ):
         (copied / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / rel, copied / rel)
     shutil.copytree(ROOT / "rust" / "crates", copied / "rust" / "crates", ignore=shutil.ignore_patterns("target"))

@@ -360,13 +360,19 @@ class CiMatrixDerivationTests(TestCase):
             venv_py.symlink_to(base_py)
 
             zig_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "ziglang"
+            cuda_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "nvidia" / "cu13"
+            clang_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "clang" / "native"
             env_lines, path_entries = build_env_and_path(
                 mode="packages",
                 venv_python=venv_py,
                 rust_home=root / "rust-home",
                 zig_dir=zig_dir,
+                cuda_toolkit=cuda_dir,
+                libclang_dir=clang_dir,
             )
             self.assertIn(f"PYO3_PYTHON={venv_py}", env_lines)
+            self.assertIn(f"CUDA_TOOLKIT_PATH={cuda_dir}", env_lines)
+            self.assertIn(f"LIBCLANG_PATH={clang_dir}", env_lines)
             self.assertNotIn(str(base_py), "\n".join(env_lines))
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)
