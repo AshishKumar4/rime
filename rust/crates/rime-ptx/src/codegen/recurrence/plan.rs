@@ -966,7 +966,7 @@ pub fn derive_chunk_bwd_smem_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0)
+    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true)
 }
 
 /// Count the registers still available beside the largest live row and product
@@ -1001,13 +1001,26 @@ pub(super) fn wy_copies_ahead(facts: NvidiaTargetFacts, value_block: u32, value_
 pub(super) fn resident_backward_tiles(
     req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    let full = derive_chunk_bwd_smem_layout(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb)?;
+    resident_backward_tiles_mode(req, facts, is_wy_key, chunk, vb, false)
+}
+
+pub(super) fn resident_backward_tiles_mode(
+    req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32, striped: bool,
+) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
+    let single = is_wy_key && vb == req.value_dim;
+    let overlay_h_ds = single && !striped;
+    let uses_tmem = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let full = backward_tiles(
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem,
+    )?;
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
     let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
     let ahead = wy_copies_ahead(facts, vb, req.value_dim);
     let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && !ahead);
-    backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers)
+    backward_tiles(
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem,
+    )
 }
 
 fn prefetched_bytes(reuse: bool, need: u32, retired: u32) -> u32 {
@@ -1024,13 +1037,19 @@ fn backward_tiles(
     value_block: u32,
     reuse: bool,
     register_bytes: u32,
+    overlay_h_ds: bool,
+    single: bool,
+    uses_tmem: bool,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
     let dk_pad = match checked_align_up(key_dim, 64) {
         Some(v) => v,
         None => return Err(RecurrencePlanError::SmemBudgetExceeded),
     };
-    let mut tiles = SmemStorage::new(1024)?;
-    tiles.tile(1, 1024, 1)?;
+    let mut tiles = SmemStorage::new(if is_wy_key { 128 } else { 1024 })?;
+    // `ChunkBwdWyKey` off tcgen05 uses no TMEM/mbarrier header; its empty header plus an empty `dW` tile
+    // (`single` stores `dW` directly from registers) fits `C=64, Dk=Dv=128` in 114,944 B <= 115,712 B
+    // (`smem_per_sm / 2 - reserved_smem_per_cta` on B300 -> 2 CTAs/SM).
+    tiles.tile(1, if !is_wy_key || uses_tmem { 1024 } else { 0 }, 1)?;
     let g_off = tiles.tile(chunk_size, gate_columns(decay, key_dim, 1), 4)?;
     if !is_wy_key {
         let g_bytes = tiles.bytes() - g_off;
@@ -1055,12 +1074,28 @@ fn backward_tiles(
             g_off, q_off, k_off, do_off, w_off, s_off, dh_f32_off, dh_16_off,
             ds_off: 0, dq_off: 0, dk_off: 0, dw_off: 0, sa_off: 0, sb_off: 0,
         })
+    } else if overlay_h_ds {
+        let dq_off = tiles.tile(chunk_size, key_dim, 4)?;
+        let dk_off = tiles.tile(chunk_size, key_dim, 4)?;
+        let dw_off = tiles.tile(chunk_size, if delta_rule && !single { key_dim } else { 0 }, 4)?;
+        let a_cols = if value_block > key_dim { value_block } else { key_dim };
+        let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
+        let mut h_tile = tiles;
+        let sb_off = tiles.tile(chunk_size, a_cols, 2)?;
+        let ds_off = tiles.tile(chunk_size, chunk_size, 4)?;
+        let b_rows = if chunk_size > key_dim { chunk_size } else { key_dim };
+        h_tile.tile(b_rows, value_block, 2)?;
+        tiles.overlay(h_tile)?;
+        Ok(ChunkBwdSmemLayout {
+            total_bytes: tiles.bytes(),
+            g_off, q_off: 0, k_off: 0, do_off: 0, w_off: 0, s_off: 0, dh_f32_off: 0, dh_16_off: 0,
+            ds_off, dq_off, dk_off, dw_off, sa_off, sb_off,
+        })
     } else {
         let ds_off = tiles.tile(chunk_size, chunk_size, 4)?;
         let dq_off = tiles.tile(chunk_size, key_dim, 4)?;
         let dk_off = tiles.tile(chunk_size, key_dim, 4)?;
-        let dw_cols = if delta_rule { key_dim } else { 0 };
-        let dw_off = tiles.tile(chunk_size, dw_cols, 4)?;
+        let dw_off = tiles.tile(chunk_size, if delta_rule && !single { key_dim } else { 0 }, 4)?;
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
         let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
         // Stage B holds the state or token values first, then the key rows.
@@ -1128,11 +1163,12 @@ fn chunk_bwd_tmem_cols(
     chunk_size: u32,
     vb: u32,
     stages: u32,
+    striped: bool,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
     if vb < 16 || vb > 128 || !vb.is_multiple_of(16) || !req.value_dim.is_multiple_of(vb) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    let layout = resident_backward_tiles(req, facts, is_wy_key, chunk_size, vb)?;
+    let layout = resident_backward_tiles_mode(req, facts, is_wy_key, chunk_size, vb, striped)?;
     let smem_bytes = chunk_bwd_smem_bytes(layout, stages)?;
     if smem_bytes > facts.max_smem_bytes {
         return Err(RecurrencePlanError::SmemBudgetExceeded);
@@ -1155,23 +1191,24 @@ fn pick_chunk_bwd_vb(
     facts: NvidiaTargetFacts,
     is_wy_key: bool,
     chunk_size: u32,
+    striped: bool,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
     if req.requested_value_block > 0 {
-        return try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.requested_value_block, 1);
+        return try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.requested_value_block, 1, striped);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 128, 1) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 128, 1, striped) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.value_dim, 1) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.value_dim, 1, striped) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 64, 1) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 64, 1, striped) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 32, 1) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 32, 1, striped) {
         return Ok(found);
     }
-    try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 16, 1)
+    try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 16, 1, striped)
 }
 
 /// The widest value block that fits, for every CTA of a head repeats the work on its keys. `ChunkBwdDqDh` copies
@@ -1183,21 +1220,31 @@ fn pick_chunk_bwd_stages(
     facts: NvidiaTargetFacts,
     is_wy_key: bool,
     chunk_size: u32,
+    striped: bool,
 ) -> Result<(u32, u32, u32, u32), RecurrencePlanError> {
-    let (vb, smem, tmem) = pick_chunk_bwd_vb(req, facts, is_wy_key, chunk_size)?;
+    let (vb, smem, tmem) = pick_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, striped)?;
     if !is_wy_key {
-        if let Ok((vb, smem, tmem)) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, vb, 2) {
+        if let Ok((vb, smem, tmem)) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, vb, 2, striped) {
             return Ok((2, vb, smem, tmem));
         }
     }
     Ok((1, vb, smem, tmem))
 }
 
+pub(super) fn plan_chunk_bwd_wy_key(
+    req: RecurrencePlanRequest,
+    facts: NvidiaTargetFacts,
+    striped: bool,
+) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
+    derive_recurrence_plan_mode(req, facts, striped)
+}
+
 #[allow(clippy::manual_range_contains)]
-fn plan_chunk_bwd(
+fn plan_chunk_bwd_mode(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
     is_wy_key: bool,
+    striped: bool,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
     if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
@@ -1240,7 +1287,7 @@ fn plan_chunk_bwd(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     let (stages, value_block, smem_bytes, tmem_columns) =
-        pick_chunk_bwd_stages(req, facts, is_wy_key, chunk_size)?;
+        pick_chunk_bwd_stages(req, facts, is_wy_key, chunk_size, striped)?;
     if !is_wy_key && (req.value_dim / value_block) > CUDA_MAX_GRID_YZ {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
@@ -1414,6 +1461,14 @@ pub fn derive_recurrence_plan(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
+    derive_recurrence_plan_mode(req, facts, false)
+}
+
+fn derive_recurrence_plan_mode(
+    req: RecurrencePlanRequest,
+    facts: NvidiaTargetFacts,
+    striped: bool,
+) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
     if req.batch == 0 || req.seq_len == 0 {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
@@ -1434,8 +1489,8 @@ pub fn derive_recurrence_plan(
             let (plan, _) = derive_staged_step_plan(req, 4, 2, facts)?;
             Ok(plan)
         }
-        RecurrenceKernelKind::ChunkBwdDqDh => plan_chunk_bwd(req, facts, false),
-        RecurrenceKernelKind::ChunkBwdWyKey => plan_chunk_bwd(req, facts, true),
+        RecurrenceKernelKind::ChunkBwdDqDh => plan_chunk_bwd_mode(req, facts, false, false),
+        RecurrenceKernelKind::ChunkBwdWyKey => plan_chunk_bwd_mode(req, facts, true, striped),
         RecurrenceKernelKind::ChunkIntra => plan_chunked(req, facts, RecurrenceStage::IntraChunkSolve),
         RecurrenceKernelKind::ChunkState => plan_chunked(req, facts, RecurrenceStage::InterChunkState),
         RecurrenceKernelKind::ChunkOutput => plan_chunked(req, facts, RecurrenceStage::ChunkOutput),
