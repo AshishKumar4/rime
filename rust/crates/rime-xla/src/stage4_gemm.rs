@@ -330,7 +330,9 @@ impl Stage4GemmPlan {
     /// Whether the launch computes more than its product: an epilogue, an element program of its own, a sum onto an
     /// accumulator, its result's block scales or a head's loss, which a product launched alone leaves to other kernels.
     pub(crate) fn computes_more_than_its_product(&self) -> bool {
-        !matches!(self.req.epilogue, GemmEpilogue::Plain)
+        // A split GEMV's launch stores its partial sums: its epilogue is the merge's.
+        let partial = matches!(self.req.kind, GemmKernelKind::SplitKGemv) && self.req.requested_splits > 1;
+        (!partial && !matches!(self.req.epilogue, GemmEpilogue::Plain))
             || !self.hooks.is_empty()
             || self.req.accumulate
             || self.req.output_dtype.is_block_quant()

@@ -1102,7 +1102,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("f32"),
-                fused: Some(true),
+                fused: Some(false),
             })
         );
         let mut bad_gemv = Stage4GemmPlan::decode(&vec_gemv).unwrap();
