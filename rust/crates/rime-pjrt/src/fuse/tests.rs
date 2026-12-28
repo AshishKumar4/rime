@@ -6836,16 +6836,24 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
     {
         let conv_mlir = r#"
         "builtin.module"() ({
-          "func.func"() <{sym_name = "main", function_type = (tensor<1x16x64xbf16>, tensor<3x64x64xbf16>) -> (tensor<1x14x64xf32>)}> ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<1x16x64xbf16>, tensor<3x64x64xbf16>) -> (tensor<1x14x64xbf16>)}> ({
           ^bb0(%x: tensor<1x16x64xbf16>, %k: tensor<3x64x64xbf16>):
             %y = "stablehlo.convolution"(%x, %k) <{
               batch_group_count = 1 : i64,
-              dimension_numbers = #stablehlo.conv<[b, 0, f]x[0, i, o]->[b, 0, f]>,
               feature_group_count = 1 : i64,
+              input_batch_dimension = 0 : i64,
+              input_feature_dimension = 2 : i64,
+              input_spatial_dimensions = array<i64: 1>,
+              kernel_input_feature_dimension = 1 : i64,
+              kernel_output_feature_dimension = 2 : i64,
+              kernel_spatial_dimensions = array<i64: 0>,
+              output_batch_dimension = 0 : i64,
+              output_feature_dimension = 2 : i64,
+              output_spatial_dimensions = array<i64: 1>,
               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>],
               window_strides = array<i64: 1>
-            }> : (tensor<1x16x64xbf16>, tensor<3x64x64xbf16>) -> tensor<1x14x64xf32> loc("jit(step)/rematted_computation/conv1d")
-            "func.return"(%y) : (tensor<1x14x64xf32>) -> ()
+            }> : (tensor<1x16x64xbf16>, tensor<3x64x64xbf16>) -> tensor<1x14x64xbf16> loc("jit(step)/rematted_computation/conv1d")
+            "func.return"(%y) : (tensor<1x14x64xbf16>) -> ()
           }) : () -> ()
         }) : () -> ()
         "#;
