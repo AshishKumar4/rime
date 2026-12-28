@@ -5,11 +5,11 @@
 //! each compute a part of the results, or something that all of them together make results of. Where that is by adding
 //! it up, it is shares of the results, and some operations can do with shares what they do with their sums.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::exchange::{Exchange, Kind, reduced_as};
 use crate::number::{Class, Element, Number};
-use crate::program::{Binary, Body, Composite, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Binary, Body, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// The factors of each dimension of a tensor.
 pub(super) type Dims = Vec<Vec<usize>>;
@@ -46,7 +46,7 @@ pub(super) enum Role {
 }
 
 impl Rule {
-    fn factor(&mut self, size: u64, role: Role) -> usize {
+    pub(super) fn factor(&mut self, size: u64, role: Role) -> usize {
         self.factors.push(Factor { size, role });
         self.factors.len() - 1
     }
@@ -468,7 +468,7 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                 }
             }
         }
-        Op::Composite(Composite { function, .. }) => composite(&mut rule, program, *function),
+        Op::Composite(composite) => super::composite::composite(&mut rule, program, composite),
         _ => {}
     }
     rule.by = combined_by(program, node);
@@ -613,113 +613,3 @@ fn puts(rule: &mut Rule, scatter: &Scatter, [into, starts, updates]: [&Shape; 3]
     }
 }
 
-/// The dimensions of a composite's operands and results that its definition computes each element along by itself. Any
-/// other of them would take it apart.
-fn composite(rule: &mut Rule, program: &Program, function: usize) {
-    let body = program.body_of(function);
-    let mut groups = Groups::default();
-    let mut values: Vec<Value> = body.args.clone();
-    // What composites in it have inside, and where each of their factors is out here.
-    let mut nested: Vec<(HashMap<Value, Dims>, Places)> = Vec::new();
-    for node in &body.nodes {
-        values.extend(&node.results);
-        let own = self::rule(program, node);
-        let known = node.op.bodies().is_empty() || matches!(node.op, Op::Reduce { .. } | Op::Sort { .. });
-        // Bodies in it are computed as they are, with all of what they use from around them.
-        for value in &node.captures {
-            (0..program.values[*value].dims.len()).for_each(|dim| groups.bar((*value, dim)));
-        }
-        let tensors = || node.operands.iter().chain(&node.results).zip(own.tensors());
-        let mut firsts = Places::new();
-        for (value, dims) in tensors() {
-            for (dim, factors) in dims.iter().enumerate() {
-                let place = (*value, dim);
-                match factors[..] {
-                    [factor] if known => {
-                        let first = *firsts.entry(factor).or_insert(place);
-                        groups.join(first, place);
-                        // Where it is counted, a device would have to know its part.
-                        let counted = matches!(node.op, Op::Iota { dim: along } if along == dim);
-                        if own.factors[factor].role != Role::Each || counted {
-                            groups.bar(place);
-                        }
-                    }
-                    _ if program.values[*value].dims[dim] > 1 => groups.bar(place),
-                    _ => {}
-                }
-            }
-        }
-        if !own.inside.is_empty() {
-            nested.push((own.inside, firsts));
-        }
-    }
-    let mut factors: BTreeMap<(Value, usize), usize> = BTreeMap::new();
-    let mut inside: HashMap<Value, Dims> = HashMap::new();
-    // One that a tensor has twice cannot be split in both.
-    for value in &values {
-        let rank = program.values[*value].dims.len();
-        let firsts: Vec<_> = (0..rank).map(|dim| groups.first((*value, dim))).collect();
-        for (nth, first) in firsts.iter().enumerate() {
-            if firsts[..nth].contains(first) {
-                groups.bar(*first);
-            }
-        }
-    }
-    for value in values {
-        let dims = program.values[value].dims.clone();
-        let factors = dims.iter().enumerate().map(|(dim, size)| {
-            let first = groups.first((value, dim));
-            if *size == 1 || groups.barred.contains(&first) {
-                return Vec::new();
-            }
-            vec![*factors.entry(first).or_insert_with(|| rule.factor(*size, Role::Each))]
-        });
-        inside.insert(value, factors.collect());
-    }
-    for (theirs, places) in nested {
-        for (value, dims) in theirs {
-            // A factor that is only in there is not divided.
-            let here = |factor: &usize| places.get(factor).map(|(value, dim)| inside[value][*dim].clone()).unwrap_or_default();
-            let dims = dims.iter().map(|factors| factors.iter().flat_map(here).collect()).collect();
-            inside.insert(value, dims);
-        }
-    }
-    rule.operands = body.args.iter().map(|value| inside[value].clone()).collect();
-    rule.results = body.results.iter().map(|value| inside[value].clone()).collect();
-    rule.inside = inside;
-}
-
-/// A dimension of a value for each factor.
-type Places = BTreeMap<usize, (Value, usize)>;
-
-/// Dimensions of values that go together, by the first of them.
-#[derive(Default)]
-struct Groups {
-    before: BTreeMap<(Value, usize), (Value, usize)>,
-    /// The first of those that cannot be split.
-    barred: BTreeSet<(Value, usize)>,
-}
-
-impl Groups {
-    fn first(&self, mut place: (Value, usize)) -> (Value, usize) {
-        while let Some(before) = self.before.get(&place) {
-            place = *before;
-        }
-        place
-    }
-
-    fn join(&mut self, a: (Value, usize), b: (Value, usize)) {
-        let (a, b) = (self.first(a), self.first(b));
-        if a != b {
-            self.before.insert(b, a);
-            if self.barred.remove(&b) {
-                self.barred.insert(a);
-            }
-        }
-    }
-
-    fn bar(&mut self, place: (Value, usize)) {
-        let first = self.first(place);
-        self.barred.insert(first);
-    }
-}
