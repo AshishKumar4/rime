@@ -1820,45 +1820,24 @@ impl<'a, 'p, 'c> LoopSimEnv<'a, 'p, 'c> {
         let mut regs = regs_start.to_vec();
         let mut batch = AccessBatch::default();
         let mut pass_written = LoopScratchSpans::new();
-        let setp_operands = if let Some(exit_pc) = self.info.top_exit_pc {
-            let Some(pre_setp) = self.simulate_range(
-                self.info.header,
-                exit_pc,
-                &mut regs,
-                k_pre_max,
-                &mut pass_written,
-                &mut batch,
-            )?
-            else {
-                return Ok(None);
-            };
-            let Some(_) = self.simulate_range(
-                exit_pc + 1,
-                self.info.latch,
-                &mut regs,
-                k_post_max,
-                &mut pass_written,
-                &mut batch,
-            )?
-            else {
-                return Ok(None);
-            };
-            pre_setp
-        } else {
+        let (tail_start, pre_setp) = if let Some(exit_pc) = self.info.top_exit_pc {
             let Some(s) = self.simulate_range(
-                self.info.header,
-                self.info.latch,
-                &mut regs,
-                k_post_max,
-                &mut pass_written,
-                &mut batch,
+                self.info.header, exit_pc, &mut regs, k_pre_max, &mut pass_written, &mut batch,
             )?
             else {
                 return Ok(None);
             };
-            s
+            (exit_pc + 1, Some(s))
+        } else {
+            (self.info.header, None)
         };
-        let Some((lhs, rhs)) = setp_operands else {
+        let Some(tail_setp) = self.simulate_range(
+            tail_start, self.info.latch, &mut regs, k_post_max, &mut pass_written, &mut batch,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some((lhs, rhs)) = pre_setp.unwrap_or(tail_setp) else {
             return Ok(None);
         };
         Ok(Some((regs, lhs, rhs, batch)))
