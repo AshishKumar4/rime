@@ -12,7 +12,7 @@ use rime_fusion::ir::{
     Shape as Dims, UnaryOp, ValueId,
 };
 use rime_xla::fusion_wire::rewrite_graph_admitted_with;
-use rime_xla::schema::{COMPOSITE_GROUPED_TGMM, COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
+use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
 use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
 
 use crate::Error;
@@ -622,10 +622,20 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
             ([_, start], [_]) => reduction(&program.bodies[*body], constants.get(start)).map(|kind| Fused::Reduce { dims: dims.clone(), kind }),
             _ => None,
         },
-        Op::Grouped(Grouped::Weight) if node.captures.is_empty() => Some(Fused::Composite {
-            name: COMPOSITE_GROUPED_TGMM.to_owned(),
-            version: COMPOSITE_VERSION,
-            attrs: Vec::new(),
+        Op::Grouped(kind) if node.captures.is_empty() => Some(match kind {
+            Grouped::Weight => Fused::Composite {
+                name: COMPOSITE_GROUPED_TGMM.to_owned(),
+                version: COMPOSITE_VERSION,
+                attrs: Vec::new(),
+            },
+            Grouped::Forward | Grouped::Input => Fused::Composite {
+                name: COMPOSITE_GROUPED_GMM.to_owned(),
+                version: COMPOSITE_VERSION,
+                attrs: vec![(
+                    "b_layout".to_owned(),
+                    AttrVal::Str(if *kind == Grouped::Forward { "kn" } else { "nk" }.to_owned()),
+                )],
+            },
         }),
         Op::Composite(Composite { name, version, attrs, .. }) if node.captures.is_empty() => {
             Some(Fused::Composite { name: name.clone(), version: *version, attrs: attrs.iter().map(|(name, value)| (name.clone(), attr(value))).collect() })

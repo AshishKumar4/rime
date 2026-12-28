@@ -953,6 +953,7 @@ impl Builder {
     fn composed(&mut self, op: OpId, node: Node) -> Result<Vec<Node>, Error> {
         let shape = |builder: &Self, value: Value| builder.values[value].clone();
         let known = self.values.len();
+        let known_bodies = self.bodies.len();
         let mut done = None;
         if let Op::Grouped(kind) = node.op {
             let attrs = self.composite_attrs(op).expect("a parsed ragged product");
@@ -1242,6 +1243,30 @@ impl Builder {
                 done = Some(maker.nodes);
             }
             _ => {}
+        }
+        // Propagate the source op's location name/source (without duplicating checkpoint labels
+        // onto intermediates) onto any newly synthesized work ops (`Op::Dot` / `Op::Grouped`) so
+        // `chlo.ragged_dot`, `stablehlo.convolution`, `qr`/`eigh`, and expanded `dot_general`
+        // retain `model_flops` remat provenance across both Host and Device.
+        if let Some(nodes) = &done
+            && let Some(origin) = node.results.iter().find_map(|r| self.origins.get(r)).cloned()
+        {
+            let propagated = Origin { name: origin.name, source: origin.source, names: Vec::new() };
+            if propagated != Origin::default() {
+                let mut propagate_slice = |slice: &[Node]| {
+                    for inner in slice {
+                        if crate::kernel::is_work_op(&inner.op) {
+                            for &r in &inner.results {
+                                self.origins.entry(r).or_insert_with(|| propagated.clone());
+                            }
+                        }
+                    }
+                };
+                propagate_slice(nodes);
+                for body in &self.bodies[known_bodies..] {
+                    propagate_slice(&body.nodes);
+                }
+            }
         }
         // What is in between may be larger than what goes in and comes out.
         self.values[known..].iter().try_for_each(Shape::check)?;
