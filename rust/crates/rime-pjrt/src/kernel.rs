@@ -25,6 +25,8 @@ use rime_xla::stage4_gemm_ext::{
     COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
+use rime_xla::stage4_rows::MAGIC_STAGE4_ROWS_PLAN;
+use rime_xla::stage4_walk::is_stage4_walk_composite;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -33,6 +35,56 @@ use rime_xla::wire::{
 use crate::Error;
 use crate::number::Element;
 use crate::program::{Composite, Dot, Grouped, Node, Op, Program, Setting, Shape, Value};
+
+/// Static per-launch FLOP accounting derived from the compiled Stage 4 plan (or folded dot group).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KernelCost {
+    /// Hardware FLOPs executed per launch (`2 * MACs`), counting internal recomputations
+    /// (such as FlashAttention backward's recomputed score matrix).
+    pub hardware_flops: f64,
+    /// Model FLOPs per launch excluding kernel-internal recomputations (and, when
+    /// `folded_provenance` is set on folded dot loops, excluding rematted dots).
+    pub model_flops: f64,
+    /// True when `hardware_flops` is a declared upper bound (ragged grouped GEMM over runtime
+    /// offsets or packed/paged attention) rather than an exact count.
+    pub bounded: bool,
+    /// True when the kernel is an unrecognized composite whose work cannot be sized.
+    pub unsized: bool,
+    /// When `Some(known)`, call-site remat provenance was already resolved per-op during loop
+    /// fusion (`false` if any folded dot lacked location provenance). `None` defers remat check
+    /// to the step's `definitions` / tensor origins (keeping cached Stage 4 kernels call-site free).
+    pub folded_provenance: Option<bool>,
+}
+
+impl KernelCost {
+    pub(crate) const fn exact(flops: f64) -> Self {
+        Self {
+            hardware_flops: flops,
+            model_flops: flops,
+            bounded: false,
+            unsized: false,
+            folded_provenance: None,
+        }
+    }
+
+    pub(crate) fn merge_folded(self, other: Self) -> Self {
+        if self.hardware_flops == 0.0 && !self.unsized {
+            return other;
+        }
+        if other.hardware_flops == 0.0 && !other.unsized {
+            return self;
+        }
+        Self {
+            hardware_flops: self.hardware_flops + other.hardware_flops,
+            model_flops: self.model_flops + other.model_flops,
+            bounded: self.bounded || other.bounded,
+            unsized: self.unsized || other.unsized,
+            folded_provenance: Some(
+                self.folded_provenance.unwrap_or(false) && other.folded_provenance.unwrap_or(false),
+            ),
+        }
+    }
+}
 
 /// Kernels that compute one operation, or many in one loop, launched one after the other, with all a launch of them needs.
 #[derive(Clone, Debug)]
@@ -50,6 +102,8 @@ pub struct Kernel {
     /// The operations that the device's own cores take, of loops: each turn of a fold one at least, as a product folded
     /// in loops multiplies and adds.
     pub turns: f64,
+    /// Per-launch FLOP accounting reported through `PJRT_Executable_GetCostAnalysis`.
+    pub cost: KernelCost,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
     /// Aliased inputs that provide storage without contributing data.
@@ -100,6 +154,14 @@ impl Kernel {
         let mut cloned = self.clone();
         cloned.launches[0].scalars = scalars;
         Ok(Arc::new(cloned))
+    }
+
+    /// Returns a clone of this kernel sharing its compiled `Arc<Code>` with per-step folded-dot
+    /// FLOP accounting attached.
+    pub(crate) fn with_cost(&self, cost: KernelCost) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.cost = cost;
+        Arc::new(cloned)
     }
 }
 
@@ -601,7 +663,16 @@ impl Kernel {
             Plain::Sort(_) => 0.0,
         };
         let fill_inputs = fill_inputs(plain, &updates);
-        Ok(Self { name: name.into(), launches: vec![code.try_into()?], scratch: Vec::new(), products: 0.0, turns, updates, fill_inputs })
+        Ok(Self {
+            name: name.into(),
+            launches: vec![code.try_into()?],
+            scratch: Vec::new(),
+            products: 0.0,
+            turns,
+            cost: KernelCost::default(),
+            updates,
+            fill_inputs,
+        })
     }
 
     /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before; one that
@@ -746,11 +817,12 @@ impl Kernel {
             scratch_dir: None,
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-        let (products, turns) = work_of(&name, &request.backend_config, &request.operands, &compiled.response.launches)
-            .map_err(|why| Error::internal(format!("{name}: {why}")))?;
+        let (products, turns, cost) =
+            work_of(&name, &request.backend_config, &request.operands, &compiled.response.launches)
+                .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::try_from).collect::<Result<_, _>>()?;
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates, fill_inputs: Vec::new() })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, cost, updates, fill_inputs: Vec::new() })))
     }
 }
 
@@ -785,28 +857,35 @@ fn fill_inputs(plain: &Plain, updates: &[(usize, usize)]) -> Vec<usize> {
     }).collect()
 }
 
-/// Logical multiply-adds on tensor cores and on CUDA cores. These are for
-/// the overlap schedule. A tile's padding is not part of a logical product.
+/// Logical multiply-adds on tensor cores and on CUDA cores (for overlap scheduling), plus exact
+/// per-launch FLOP accounting (`KernelCost`). A tile's padding is not part of a logical product.
 fn work_of(
     name: &str, config: &[u8], operands: &[TensorDesc], launches: &[KernelLaunchSpec],
-) -> Result<(f64, f64), XlaError> {
+) -> Result<(f64, f64, KernelCost), XlaError> {
     use rime_xla::schema::{COMPOSITE_LINEAR_CE_MERGE, COMPOSITE_SPLITK_GEMV_MERGE};
     let (config, _) = rime_xla::compile::plan_config(config)?;
     if config.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
         return Ok(family_work(Stage4FamilyPlan::decode(config)?, operands));
     }
-    let products = match name {
+    if config.starts_with(MAGIC_STAGE4_ROWS_PLAN) || is_stage4_walk_composite(name) {
+        return Ok((0.0, 0.0, KernelCost::default()));
+    }
+    let (products, cost) = match name {
         COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE => {
-            return Ok((0.0, operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum()));
+            let turns = operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum();
+            return Ok((0.0, turns, KernelCost::default()));
         }
         // The plan restores packed depths and pre-gate widths. In both
         // grouped directions its rows already count every group's tokens.
         _ if is_stage4_gemm_composite(name) => {
             let req = Stage4GemmPlan::decode(config)?.req;
-            f64::from(req.m) * f64::from(req.n) * f64::from(req.k)
+            let products = f64::from(req.m) * f64::from(req.n) * f64::from(req.k);
+            let flops = 2.0 * products;
+            let bounded = matches!(name, COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM);
+            (products, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unsized: false, folded_provenance: None })
         }
         _ if is_stage4_gemm_ext_composite(name) => {
-            match Stage4GemmExtPlan::decode(config)?.kind {
+            let products = match Stage4GemmExtPlan::decode(config)?.kind {
                 Stage4GemmExtKind::BatchedGemm { batch, m, n, k, .. } =>
                     f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k),
                 Stage4GemmExtKind::Syrk { m, k, .. } =>
@@ -815,17 +894,23 @@ fn work_of(
                     let columns: f64 = n_dims[..usize::from(num_outputs)].iter().copied().map(f64::from).sum();
                     f64::from(m) * f64::from(k) * columns
                 }
-            }
+            };
+            (products, KernelCost::exact(2.0 * products))
         }
         _ if is_stage4_attention_composite(name) => {
             let p = Stage4AttentionPlan::decode(config)?;
             let [b, h, q, n, d, v] = [p.batch, p.num_q_heads, p.seq_q, p.seq_kv, p.head_dim, p.value_dim].map(f64::from);
-            let turns = match p.kind {
-                Attention::DecodeDirect | Attention::DecodeSplitKv => b * h * q * n * (d + v),
+            let (turns, cost) = match p.kind {
+                Attention::DecodeDirect | Attention::DecodeSplitKv => {
+                    let macs = b * h * q * n * (d + v);
+                    let flops = 2.0 * macs;
+                    let bounded = p.has_spans || p.page_size > 0;
+                    (macs, KernelCost { hardware_flops: flops, model_flops: flops, bounded, unsized: false, folded_provenance: None })
+                }
                 // The merge receives [B·H, Sq, splits, Dv].
-                Attention::DecodeMerge => b * q * v * f64::from(p.requested_splits),
+                Attention::DecodeMerge => (b * q * v * f64::from(p.requested_splits), KernelCost::default()),
             };
-            return Ok((0.0, turns));
+            return Ok((0.0, turns, cost));
         }
         _ if is_stage4_recurrence_composite(name) => {
             let p = Stage4RecurrencePlan::decode(config)?;
@@ -848,11 +933,11 @@ fn work_of(
             let work = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
-                    return Ok((0.0, passes * rows * v * f64::from(p.conv_width)));
+                    return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
                 }
                 Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
-                    return Ok((0.0, rows * state * (2.0 + delta))),
-                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta))),
+                    return Ok((0.0, rows * state * (2.0 + delta), KernelCost::default())),
+                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta), KernelCost::default())),
                 // Per token, multiply by the state (K×V) or the chunk's
                 // rows (C×K, C×V). The WY solve also contracts across C.
                 Recurrence::ChunkFwdWu => c * (2.0 * k + v + c),
@@ -866,11 +951,12 @@ fn work_of(
                 }
                 Recurrence::ChunkBwdWyKey => (2.0 + delta) * state + c * (2.0 * k + v),
             };
-            rows * work
+            let products = rows * work;
+            (products, KernelCost::exact(2.0 * products))
         }
-        _ => 0.0,
+        _ => (0.0, KernelCost { hardware_flops: 0.0, model_flops: 0.0, bounded: false, unsized: true, folded_provenance: None }),
     };
-    Ok((products, 0.0))
+    Ok((products, 0.0, cost))
 }
 
 fn pairs(queries: f64, keys: f64, mask: AttentionMask) -> f64 {
@@ -888,9 +974,9 @@ fn pairs(queries: f64, keys: f64, mask: AttentionMask) -> f64 {
 /// Unified prefill, decode on the forward kernel, and chunked recurrence.
 /// The launch plan holds the tile choices. Its sequence lengths are ABI
 /// parameters and come from the concrete operands of the planned call.
-fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64) {
-    let products = match plan {
-        Stage4FamilyPlan::Reduction { .. } => 0.0,
+fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64, KernelCost) {
+    match plan {
+        Stage4FamilyPlan::Reduction { .. } => (0.0, 0.0, KernelCost::default()),
         Stage4FamilyPlan::Attention { direction, surface, mask, head_dim, value_dim, .. } => {
             let q = &operands[0].dims;
             let tokens = q[1] as f64;
@@ -913,23 +999,39 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64) {
                 pairs(tokens, keys, mask)
             };
             let grad = if surface.split_grads { 2.0 * v } else { v };
-            let per_head = match direction {
-                AttentionDirection::Forward => scores * (d + v),
-                _ if surface.delta && !surface.delta_products => tokens * grad,
-                _ if surface.delta => scores * (d + grad),
-                AttentionDirection::BackwardDq => scores * (2.0 * d + grad),
+            let (per_head, hw_per_head, model_per_head) = match direction {
+                AttentionDirection::Forward => {
+                    let macs = scores * (d + v);
+                    (macs, macs, macs)
+                }
+                _ if surface.delta && !surface.delta_products => (tokens * grad, 0.0, 0.0),
+                _ if surface.delta => {
+                    let macs = scores * (d + grad);
+                    (macs, macs, 0.0)
+                }
+                AttentionDirection::BackwardDq => (scores * (2.0 * d + grad), scores * (2.0 * d + grad), scores * (d + grad)),
                 AttentionDirection::BackwardDkvDq => {
                     let scores_and_dp = d + grad;
                     let dk_dv = if surface.dq_only { 0.0 } else { d + grad };
                     let walks_keys = !surface.dq_only || surface.bias_grads;
                     let again = if two_passes(&surface) && walks_keys { scores_and_dp } else { 0.0 };
-                    scores * (scores_and_dp + d + dk_dv + again)
+                    let hw = scores * (scores_and_dp + d + dk_dv + again);
+                    let model = scores * if surface.dq_only { d + grad } else { 2.0 * (d + grad) };
+                    (hw, hw, model)
                 }
             };
-            heads * per_head
+            let products = heads * per_head;
+            let bounded = surface.spans.is_some() || surface.cache.and_then(|c| c.pages).is_some();
+            let cost = KernelCost {
+                hardware_flops: 2.0 * heads * hw_per_head,
+                model_flops: 2.0 * heads * model_per_head,
+                bounded,
+                unsized: false,
+                folded_provenance: None,
+            };
+            (products, 0.0, cost)
         }
-    };
-    (products, 0.0)
+    }
 }
 
 /// Even when the partial sums are in private scratch, a second

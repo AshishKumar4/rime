@@ -5236,3 +5236,152 @@ fn sliced_stack_while_and_concat_simplifications() {
     );
     assert_eq!(compiled.workspace, 0, "sliced-stack init must allocate zero intermediate stack workspace");
 }
+
+/// Verifies per-call FLOP accounting (`plan::cost_analysis`) across dense GEMM, remat
+/// (`rematted_computation`) vs stripped provenance, counted vs dynamic `While` loops, exact
+/// 1-group vs bounded multi-group `Grouped`, tiny folded `Op::Dot` in `rime_loops`, and
+/// serialization roundtrip.
+#[test]
+fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() {
+    let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+
+    // 1. Dense GEMM (original + rematted_computation) + tiny folded dot + serialization roundtrip.
+    {
+        let mut maker = Maker::new(208471);
+        let a1 = maker.param(Element::Bf16, &[64, 128]);
+        let a2 = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let ta = maker.param(Element::F32, &[4, 4]);
+        let tb = maker.param(Element::F32, &[4, 4]);
+        let fwd = maker.op(0, Op::Dot(dot_n.clone()), &[a1, w], (Element::F32, &[64, 128]));
+        let remat = maker.op(0, Op::Dot(dot_n.clone()), &[a2, w], (Element::F32, &[64, 128]));
+        let tiny = maker.op(0, Op::Dot(dot_n.clone()), &[ta, tb], (Element::F32, &[4, 4]));
+        maker.program.origins.insert(fwd, crate::program::Origin {
+            name: Some("jit(step)/forward/dot".into()),
+            ..Default::default()
+        });
+        maker.program.origins.insert(remat, crate::program::Origin {
+            name: Some("jit(step)/transpose/checkpoint/rematted_computation/forward/dot".into()),
+            ..Default::default()
+        });
+        maker.program.origins.insert(tiny, crate::program::Origin {
+            name: Some("jit(step)/forward/tiny_dot".into()),
+            ..Default::default()
+        });
+        let prog = maker.returns(&[fwd, remat, tiny]);
+        let compiled = compile(prog.clone(), &Options::default(), &b200).expect("compile gemm+remat+folded");
+        let cost = crate::plan::cost_analysis(&compiled);
+        let gemm_flops = 2.0 * 64.0 * 128.0 * 128.0;
+        let tiny_flops = 2.0 * 4.0 * 4.0 * 4.0;
+        assert_eq!(cost.hardware_flops, 2.0 * gemm_flops + tiny_flops);
+        assert_eq!(cost.model_flops, Some(gemm_flops + tiny_flops));
+        assert_eq!(cost.bounded_flops, 0.0);
+        assert_eq!(cost.unsized_launches, 0.0);
+
+        let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], b200.device.as_ref()).expect("serialize");
+        let (reloaded, _) = crate::serial::read(&bytes, b200.device.as_ref()).expect("deserialize");
+        assert_eq!(crate::plan::cost_analysis(&reloaded), cost);
+
+        // Stripping locations omits `model_flops` (never guesses) while keeping exact `hardware_flops`.
+        let mut stripped = prog;
+        stripped.origins.clear();
+        let stripped_compiled = compile(stripped, &Options::default(), &b200).expect("compile stripped");
+        let stripped_cost = crate::plan::cost_analysis(&stripped_compiled);
+        assert_eq!(stripped_cost.hardware_flops, cost.hardware_flops);
+        assert_eq!(stripped_cost.model_flops, None);
+        assert_eq!(stripped_cost.bounded_flops, 0.0);
+        assert_eq!(stripped_cost.unsized_launches, 0.0);
+    }
+
+    // 2. Counted `While` loop (`Until::Count(4)`) multiplies matmul FLOPs by 4, while a dynamic
+    //    `Until::Zero` loop containing a matmul reports `unsized_launches == 1.0` instead of guessing.
+    {
+        let mut maker = Maker::new(208472);
+        let x = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let zero = maker.splat(0, Element::S32, &[], 0);
+
+        // Counted 4-turn loop.
+        let c_cond = maker.body(&[zero, x]);
+        let ci = maker.program.bodies[c_cond].args[0];
+        let c4 = maker.splat(c_cond, Element::S32, &[], 4);
+        let clt = maker.op(c_cond, Op::Compare(Compare::Lt), &[ci, c4], (Element::Pred, &[]));
+        maker.program.bodies[c_cond].results = vec![clt];
+        let c_body = maker.body(&[zero, x]);
+        let (bi, bx) = (maker.program.bodies[c_body].args[0], maker.program.bodies[c_body].args[1]);
+        let bprod = maker.op(c_body, Op::Dot(dot_n.clone()), &[bx, w], (Element::Bf16, &[64, 128]));
+        maker.program.origins.insert(bprod, crate::program::Origin {
+            name: Some("jit(step)/scan/dot".into()),
+            ..Default::default()
+        });
+        let b1 = maker.splat(c_body, Element::S32, &[], 1);
+        let bi_next = maker.op(c_body, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        maker.program.bodies[c_body].results = vec![bi_next, bprod];
+        let r_ci = maker.value(Element::S32, &[]);
+        let r_cx = maker.value(Element::Bf16, &[64, 128]);
+        maker.node(0, Op::While { condition: c_cond, body: c_body }, &[zero, x], vec![r_ci, r_cx]);
+        maker.program.bodies[0].nodes.last_mut().unwrap().captures.push(w);
+
+        let counted_compiled = compile(maker.returns(&[r_cx]), &Options::default(), &b200).expect("compile counted");
+        let counted_cost = crate::plan::cost_analysis(&counted_compiled);
+        assert_eq!(counted_cost.hardware_flops, 4.0 * 2.0 * 64.0 * 128.0 * 128.0);
+        assert_eq!(counted_cost.model_flops, Some(counted_cost.hardware_flops));
+        assert_eq!(counted_cost.bounded_flops, 0.0);
+        assert_eq!(counted_cost.unsized_launches, 0.0);
+
+        // Dynamic `Until::Zero` loop (bound is runtime parameter `lim`).
+        let mut maker2 = Maker::new(208473);
+        let x = maker2.param(Element::Bf16, &[64, 128]);
+        let w = maker2.param(Element::Bf16, &[128, 128]);
+        let lim = maker2.param(Element::S32, &[]);
+        let zero = maker2.splat(0, Element::S32, &[], 0);
+        let d_cond = maker2.body(&[zero, x]);
+        let di = maker2.program.bodies[d_cond].args[0];
+        let dlt = maker2.op(d_cond, Op::Compare(Compare::Lt), &[di, lim], (Element::Pred, &[]));
+        maker2.program.bodies[d_cond].results = vec![dlt];
+        let d_body = maker2.body(&[zero, x]);
+        let (bi, bx) = (maker2.program.bodies[d_body].args[0], maker2.program.bodies[d_body].args[1]);
+        let bprod = maker2.op(d_body, Op::Dot(dot_n), &[bx, w], (Element::Bf16, &[64, 128]));
+        let b1 = maker2.splat(d_body, Element::S32, &[], 1);
+        let bi_next = maker2.op(d_body, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        maker2.program.bodies[d_body].results = vec![bi_next, bprod];
+        let r_di = maker2.value(Element::S32, &[]);
+        let r_dx = maker2.value(Element::Bf16, &[64, 128]);
+        maker2.node(0, Op::While { condition: d_cond, body: d_body }, &[zero, x], vec![r_di, r_dx]);
+        maker2.program.bodies[0].nodes.last_mut().unwrap().captures.extend([lim, w]);
+        let dyn_compiled = compile(maker2.returns(&[r_dx]), &Options::default(), &b200).expect("compile dynamic");
+        let dyn_cost = crate::plan::cost_analysis(&dyn_compiled);
+        assert_eq!(dyn_cost.hardware_flops, 0.0);
+        assert_eq!(dyn_cost.unsized_launches, 1.0);
+    }
+
+    // 3. Multi-group runtime-offset `Grouped::Forward` counts as `bounded_flops == hardware_flops`,
+    //    whereas 1-group constant `[0, M]` `Grouped::Weight` is exact (`bounded_flops == 0.0`).
+    {
+        let mut maker = Maker::new(208474);
+        let a = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[2, 128, 128]);
+        let offs = maker.param(Element::S32, &[3]);
+        let gmm = maker.op(0, Op::Grouped(crate::program::Grouped::Forward), &[a, w, offs], (Element::Bf16, &[64, 128]));
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let mut exact_bytes = Vec::with_capacity(8);
+        exact_bytes.extend_from_slice(&0i32.to_le_bytes());
+        exact_bytes.extend_from_slice(&64i32.to_le_bytes());
+        let exact_offs = maker.op(0, Op::Constant(Literal { bytes: exact_bytes, splat: false }), &[], (Element::S32, &[2]));
+        let tgmm = maker.op(0, Op::Grouped(crate::program::Grouped::Weight), &[a, b, exact_offs], (Element::F32, &[1, 128, 128]));
+        for v in [gmm, tgmm] {
+            maker.program.origins.insert(v, crate::program::Origin {
+                name: Some("jit(step)/moe".into()),
+                ..Default::default()
+            });
+        }
+        let compiled = compile(maker.returns(&[gmm, tgmm]), &Options::default(), &b200).expect("compile grouped");
+        let cost = crate::plan::cost_analysis(&compiled);
+        let one = 2.0 * 64.0 * 128.0 * 128.0;
+        assert_eq!(cost.hardware_flops, 2.0 * one);
+        assert_eq!(cost.model_flops, Some(2.0 * one));
+        assert_eq!(cost.bounded_flops, one, "runtime-offset multi-group GMM is bounded; constant 1-group TGMM is exact");
+        assert_eq!(cost.unsized_launches, 0.0);
+    }
+}

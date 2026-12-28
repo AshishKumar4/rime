@@ -1480,7 +1480,7 @@ impl Placer<'_> {
         assembly: &mut stacks::Assembly,
     ) -> Result<(), Error> {
         let updates = work.updates();
-        let Work { reads, writes, doing } = work;
+        let Work { reads, writes, doing, folded } = work;
         if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
             return Ok(());
         }
@@ -1507,14 +1507,22 @@ impl Placer<'_> {
                 to.extend(scratch.iter().map(|shape| self.workspace(shape)));
                 Action::Launch(kernel)
             }
-            Doing::Loops(loops) => match parameterized {
-                Some((plain, scalars)) => Action::Launch(self.kernel(plain)?.with_scalars(scalars)?),
-                None => Action::Launch(self.kernel(Plain::Loops(*loops))?),
-            },
-            Doing::Phases(phases) => match parameterized {
-                Some((plain, scalars)) => Action::Launch(self.kernel(plain)?.with_scalars(scalars)?),
-                None => Action::Launch(self.kernel(Plain::Phases(*phases))?),
-            },
+            Doing::Loops(loops) => {
+                let kernel = match parameterized {
+                    Some((plain, scalars)) => self.kernel(plain)?.with_scalars(scalars)?,
+                    None => self.kernel(Plain::Loops(*loops))?,
+                };
+                let kernel = if folded.hardware_flops > 0.0 { kernel.with_cost(folded) } else { kernel };
+                Action::Launch(kernel)
+            }
+            Doing::Phases(phases) => {
+                let kernel = match parameterized {
+                    Some((plain, scalars)) => self.kernel(plain)?.with_scalars(scalars)?,
+                    None => self.kernel(Plain::Phases(*phases))?,
+                };
+                let kernel = if folded.hardware_flops > 0.0 { kernel.with_cost(folded) } else { kernel };
+                Action::Launch(kernel)
+            }
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();

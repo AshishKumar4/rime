@@ -17,6 +17,7 @@ use rime_xla::loops::{
 };
 
 use crate::frames::{Doing, Frame, Turns, Work};
+use crate::kernel::KernelCost;
 use crate::number::Element;
 use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Space, Unary, Value};
 
@@ -70,6 +71,8 @@ struct Group {
     updates: Option<Value>,
     /// The values its parts ask for, but for those they compute.
     asks: BTreeSet<Value>,
+    /// FLOP accounting for `Op::Dot`s folded into this loop group.
+    folded: KernelCost,
 }
 
 /// A loop that others may still join.
@@ -719,7 +722,7 @@ impl Fuser<'_> {
             stores: vec![Store::new(0, Index::dim(0), 0)],
         };
         let loops = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new(), scalars: Vec::new() };
-        Work { reads: vec![value], writes: vec![copy], doing: Doing::Loops(Box::new(loops)) }
+        Work::new(vec![value], vec![copy], Doing::Loops(Box::new(loops)))
     }
 
     /// Whether a loop can compute `node`.
@@ -826,7 +829,7 @@ impl Fuser<'_> {
                     if let Doing::Node(node) = &mut next.doing {
                         node.operands[input] = initial;
                     }
-                    work.push(Work { reads: vec![], writes: vec![initial], doing: Doing::Zero });
+                    work.push(Work::new(vec![], vec![initial], Doing::Zero));
                 }
             }
             work.push(next);
@@ -1041,7 +1044,7 @@ impl Fuser<'_> {
                 return None;
             }
         }
-        Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)) })
+        Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)), folded: group.folded })
     }
 }
 
@@ -1479,7 +1482,12 @@ fn phase_after(before: Work, next: Work, fresh: &mut HashMap<Value, Value>) -> W
     writes.extend(own);
     phases.phases.push(*loops);
     phases.bound.push(bound);
-    Work { reads, writes, doing: Doing::Phases(Box::new(phases)) }
+    Work {
+        reads,
+        writes,
+        doing: Doing::Phases(Box::new(phases)),
+        folded: before.folded.merge_folded(next.folded),
+    }
 }
 
 /// Whether loops of `before` and `next` together have no more buffers than one kernel may.
@@ -1511,7 +1519,12 @@ fn join(before: Work, next: Work) -> Work {
         inputs.push(at);
     }
     let writes = [before.writes, next.writes].concat();
-    Work { reads, writes, doing: Doing::Loops(Box::new(mine.beside(*theirs, &inputs))) }
+    Work {
+        reads,
+        writes,
+        doing: Doing::Loops(Box::new(mine.beside(*theirs, &inputs))),
+        folded: before.folded.merge_folded(next.folded),
+    }
 }
 
 impl Fuser<'_> {
@@ -1811,7 +1824,7 @@ impl Pass<'_, '_> {
         let ([(group, part, at)], [result]) = (asked, &node.results[..]) else {
             return false;
         };
-        let Group { parts, results, updates, asks } = &self.groups[*group];
+        let Group { parts, results, updates, asks, .. } = &self.groups[*group];
         let open = &parts[*part];
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
         let few = asks.len() + more + results.len() <= MOST_BUFFERS;
@@ -1883,7 +1896,13 @@ impl Pass<'_, '_> {
 
     /// A group of `parts` for `results`, which are all it has.
     fn group(&mut self, parts: Vec<Open>, results: &[Value]) -> usize {
-        self.groups.push(Group { parts, results: results.to_vec(), updates: None, asks: BTreeSet::new() });
+        self.groups.push(Group {
+            parts,
+            results: results.to_vec(),
+            updates: None,
+            asks: BTreeSet::new(),
+            folded: KernelCost::default(),
+        });
         self.groups.len() - 1
     }
 
@@ -1891,10 +1910,35 @@ impl Pass<'_, '_> {
     fn root(&mut self, node: &Node, results: &[Shape]) {
         match &node.op {
             Op::Reduce { .. } | Op::Dot(_) => {
+                let first_group = self.groups.len();
                 let Some(Folds { folding, inputs, inits, over, place, zero }) = self.folds(node) else {
                     unreachable!("reductions and products fold")
                 };
                 self.fold(&folding, (&inputs, &inits), (&results[0].dims, &over), &*place, &node.results);
+                if let Op::Dot(dot) = &node.op
+                    && self.groups.len() > first_group
+                {
+                    let flops = 2.0 * dot.products(self.shape(node.operands[0]), &results[0]);
+                    let origin_name = self
+                        .fuser
+                        .program
+                        .origins
+                        .get(&node.results[0])
+                        .and_then(|o| o.name.as_deref());
+                    let (model_flops, known) = match origin_name {
+                        Some(name) if name.contains("rematted_computation") => (0.0, true),
+                        Some(_) => (flops, true),
+                        None => (flops, false),
+                    };
+                    let cost = KernelCost {
+                        hardware_flops: flops,
+                        model_flops,
+                        bounded: false,
+                        unsized: false,
+                        folded_provenance: Some(known),
+                    };
+                    self.groups[first_group].folded = self.groups[first_group].folded.merge_folded(cost);
+                }
                 zero.iter().for_each(|zero| self.node(zero));
             }
             Op::Concatenate { dim } => self.concatenate(*dim, node, &results[0]),

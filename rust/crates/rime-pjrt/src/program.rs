@@ -2147,6 +2147,12 @@ impl Dot {
         let b = (0..b).filter(|j| pairs().all(|(_, paired)| paired != j)).collect();
         (a, b)
     }
+
+    /// Total multiply-add count of this dot product given LHS shape `a` and result shape `to`.
+    pub(crate) fn products(&self, a: &Shape, to: &Shape) -> f64 {
+        let over = self.contract.iter().map(|(dim, _)| a.dims[*dim] as f64);
+        to.count() as f64 * over.product::<f64>()
+    }
 }
 
 /// What the result of an elementwise operation holds, by what its operand does.

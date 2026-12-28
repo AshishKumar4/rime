@@ -482,7 +482,7 @@ impl Shardings {
 }
 
 /// Owned array of PJRT cost-analysis properties pointing at `ExecutableHandle::plan_report`.
-struct CostProperties([PJRT_NamedValue; 1]);
+struct CostProperties(Vec<PJRT_NamedValue>);
 
 // SAFETY: `CostProperties` holds immutable pointers to a `'static` key and to the immutable buffer
 // owned by `ExecutableHandle::plan_report` (which drops after `cost_properties`).
@@ -845,10 +845,22 @@ impl ExecutableHandle {
 
     fn cost_analysis(&self) -> &[PJRT_NamedValue] {
         let properties = self.cost_properties.get_or_init(|| {
+            let compiled = self.executable.compiled();
             let report = self.plan_report.get_or_init(|| {
-                crate::plan::encode_report(&crate::plan::of(self.executable.compiled()))
+                crate::plan::encode_report(&crate::plan::of(compiled))
             });
-            CostProperties([PJRT_NamedValue {
+            let cost = crate::plan::cost_analysis(compiled);
+            let float_prop = |name: &'static str, value: f64| PJRT_NamedValue {
+                struct_size: size_of::<PJRT_NamedValue>(),
+                extension_start: null_mut(),
+                name: name.as_ptr().cast(),
+                name_size: name.len(),
+                type_: PJRT_NamedValue_kFloat,
+                value: PJRT_NamedValue_Value { float_value: value as f32 },
+                value_size: 1,
+            };
+            let mut props = Vec::with_capacity(6);
+            props.push(PJRT_NamedValue {
                 struct_size: size_of::<PJRT_NamedValue>(),
                 extension_start: null_mut(),
                 name: crate::plan::COST_ANALYSIS_KEY.as_ptr().cast(),
@@ -856,7 +868,15 @@ impl ExecutableHandle {
                 type_: PJRT_NamedValue_kString,
                 value: PJRT_NamedValue_Value { string_value: report.as_ptr().cast() },
                 value_size: report.len(),
-            }])
+            });
+            props.push(float_prop(crate::plan::FLOPS_KEY, cost.hardware_flops));
+            props.push(float_prop(crate::plan::HARDWARE_FLOPS_KEY, cost.hardware_flops));
+            props.push(float_prop(crate::plan::BOUNDED_FLOPS_KEY, cost.bounded_flops));
+            props.push(float_prop(crate::plan::UNSIZED_LAUNCHES_KEY, cost.unsized_launches));
+            if let Some(model_flops) = cost.model_flops {
+                props.push(float_prop(crate::plan::MODEL_FLOPS_KEY, model_flops));
+            }
+            CostProperties(props)
         });
         &properties.0
     }
