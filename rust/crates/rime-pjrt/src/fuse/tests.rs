@@ -4376,3 +4376,91 @@ fn copack_does_not_delay_view_read_past_intervening_donated_gemm() {
         "defer_alias_writers must not reorder recv (channel 1) after send (channel 2)"
     );
 }
+
+/// Unbatched `[K, M] × [K, N]` contractions (`A^T @ B`, such as weight-gradient dots) route
+/// directly to 1-group `rime.grouped_tgmm` with zero operand transposes and zero transpose
+/// workspace, while tiny L2-resident contractions keep folding into `rime_loops` and non-K-major
+/// LHS contractions preserve a K-major RHS (`b_kn`) without transposing `b`.
+#[test]
+fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
+    use rime_xla::schema::COMPOSITE_GROUPED_TGMM;
+    use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+
+    let launch_names = |compiled: &Compiled| -> Vec<&str> {
+        compiled
+            .steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(k.name.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Direct `[K, M] × [K, N]` (`64 × 128 × 128`) and multi-dim contracting `[2, 32, 128] × [2, 32, 64]`
+    // execute bit-exact against `Op::Dot` through 1-group `rime.grouped_tgmm` with zero `loops` transposes.
+    for (seed, a_dims, b_dims, out_dims, contract, deterministic) in [
+        (207325, vec![64u64, 128], vec![64u64, 128], vec![128u64, 128], vec![(0, 0)], false),
+        (207326, vec![2u64, 32, 128], vec![2u64, 32, 64], vec![128u64, 64], vec![(0, 0), (1, 1)], true),
+    ] {
+        let mut maker = Maker::new(seed);
+        let a = maker.param(Element::Bf16, &a_dims);
+        let b = maker.param(Element::Bf16, &b_dims);
+        let dot = Dot { batch: Vec::new(), contract, accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &out_dims));
+        let prog = maker.returns(&[y]);
+        let (compiled, found, want) = both_as(&prog, &mut maker.random, B200, deterministic);
+        assert_eq!(found, want, "seed {seed}: TGMM output diverged from Op::Dot");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "seed {seed}: expected single TGMM launch");
+        assert_eq!(compiled.workspace, 0, "seed {seed}: expected zero transpose workspace");
+    }
+
+    // 2. Production vocab-head weight gradient `[2048, 248320] × [2048, 2560]` on real H100 and B300
+    // targets compiles to 1 `rime.grouped_tgmm` launch with zero transpose launches or transpose workspace.
+    for spec in ["h100:1", "b300:1"] {
+        let mut maker = Maker::new(207327);
+        let dlogits = maker.param(Element::Bf16, &[2048, 248320]);
+        let hidden = maker.param(Element::Bf16, &[2048, 2560]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let dw = maker.op(0, Op::Dot(dot), &[dlogits, hidden], (Element::F32, &[248320, 2560]));
+        let prog = maker.returns(&[dw]);
+        let target = Target::cuda_offline(spec, &[]).expect("offline target");
+        let compiled = compile(prog, &Options::default(), &target).expect("compile vocab dW");
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected 1 TGMM launch");
+        assert_eq!(compiled.workspace, 0, "{spec}: expected zero transpose workspace");
+    }
+
+    // 3. Tiny L2-resident `[16, 16] × [16, 16]` on H100 must keep folding into `loops`, not launch TGMM.
+    {
+        let mut maker = Maker::new(207328);
+        let a = maker.param(Element::Bf16, &[16, 16]);
+        let b = maker.param(Element::Bf16, &[16, 16]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[16, 16]));
+        let prog = maker.returns(&[y]);
+        let target = Target::cuda_offline("h100:1", &[]).expect("h100 target");
+        let compiled = compile(prog, &Options::default(), &target).expect("compile tiny dot");
+        assert_eq!(launch_names(&compiled), vec!["loops"], "tiny dot must remain folded in loops");
+    }
+
+    // 4. Non-K-major LHS `[4, 64, 32]` (contract dim 1) with K-major RHS `[64, 128]` (contract dim 0)
+    // must transpose only LHS and keep RHS untransposed (`b_kn`) for `rime.gemm`.
+    {
+        let mut maker = Maker::new(207329);
+        let a = maker.param(Element::Bf16, &[4, 64, 32]);
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[4, 32, 128]));
+        let prog = maker.returns(&[y]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "b_kn fallback diverged from Op::Dot");
+        assert_eq!(launch_names(&compiled), vec!["loops", COMPOSITE_STAGE4_GEMM]);
+        let b_tensor = compiled.inputs[1];
+        let loop_step = compiled
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+            .expect("lhs transpose loop");
+        assert!(!loop_step.reads.contains(&b_tensor), "K-major RHS must not be transposed");
+    }
+}

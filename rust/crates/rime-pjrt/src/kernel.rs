@@ -399,6 +399,66 @@ fn in_one_part(name: &str, attrs: &mut Vec<(String, AttrValue)>) -> Result<(), E
     Ok(())
 }
 
+/// Whether an unbatched `[K, M] × [K, N]` contraction (`A^T @ B`) can run directly as a 1-group
+/// `rime.grouped_tgmm` kernel on `device` without transposing either operand, excluding tiny
+/// L2-resident products that [`folded`] keeps in `rime_loops`.
+pub(crate) fn admits_single_group_tgmm(
+    device: &DeviceTarget,
+    deterministic: bool,
+    [k, m, n]: [u64; 3],
+    [input, output]: [Element; 2],
+) -> bool {
+    if i32::try_from(k).is_err() || u32::try_from(m).is_err() || u32::try_from(n).is_err() {
+        return false;
+    }
+    let Some(operands) = tensors(
+        [
+            Shape { element: input, dims: vec![k, m] },
+            Shape { element: input, dims: vec![k, n] },
+            Shape { element: Element::S32, dims: vec![2] },
+        ]
+        .iter(),
+    ) else {
+        return false;
+    };
+    let Some(results) = tensors([Shape { element: output, dims: vec![1, m, n] }].iter()) else {
+        return false;
+    };
+    let mut attrs = Vec::new();
+    if deterministic && in_one_part(COMPOSITE_GROUPED_TGMM, &mut attrs).is_err() {
+        return false;
+    }
+    let request = RegionPlanRequest {
+        composite_name: COMPOSITE_GROUPED_TGMM.to_owned(),
+        composite_version: COMPOSITE_VERSION,
+        target: *device,
+        operands,
+        results,
+        attrs,
+        has_inplace_accumulator: false,
+    };
+    let Ok(admitted) = plan_region_with_output_dims(&request) else {
+        return false;
+    };
+    let PlanOutcome::Accepted(plan) = admitted.outcome else {
+        return false;
+    };
+    if !stored_by_rows(&plan) {
+        return false;
+    }
+    if let Some(tile) = admitted.gemm_launch {
+        let rows = m.div_ceil(u64::from(tile.tile_m));
+        let cols = n.div_ceil(u64::from(tile.tile_n));
+        let blocks = rows.saturating_mul(cols).saturating_mul(u64::from(tile.splits.max(1)));
+        let rereads = (2u128 * u128::from(k) * u128::from(m) * u128::from(n) * input.bytes() as u128)
+            .min(u64::MAX as u128) as u64;
+        if blocks < u64::from(device.sm_count) && rereads <= device.l2_bytes {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `plan` keeps every tensor stored by rows, as they are here.
 pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
