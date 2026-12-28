@@ -4,7 +4,7 @@
 //! Zero `String`, zero `Vec`, zero floats, zero panics: derives chunk size, value-block tiling,
 //! conv1d workspace budgets, exact SMEM/TMEM layouts, CUDA grid bounds, per-operand TMA swizzle
 //! legality, and per-family legality from `NvidiaTargetFacts` (`rime-facts`), shared as the
-//! single source of truth with `RecurrenceCodegenSpec::to_isa_request`, `step.rs`, and `conv1d.rs`,
+//! single source of truth with the chunked launches (`chunk_fwd.rs`, `chunk_bwd.rs`), `step.rs`, and `conv1d.rs`,
 //! and verified unboundedly in Lean 4 (`Rime/Ptx/Recurrence.lean`).
 
 use rime_cute::SmemStorage;
@@ -115,7 +115,7 @@ pub struct RecurrenceLaunchPlan {
     pub v_outer_box: u32,
 }
 
-/// Tile configuration shared between `derive_recurrence_plan` and `RecurrenceCodegenSpec`.
+/// Tile configuration of a chunked plan (`derive_recurrence_plan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkedRecurrenceConfig {
     pub family: NvidiaIsaFamily,
@@ -298,7 +298,7 @@ pub fn derive_chunked_v_swizzle(
 }
 
 /// Validates chunked recurrence `(stage, dtype, decay, chunk_size, key_dim, value_block, stages)`
-/// legality per NVIDIA ISA family (shared single source of truth with `RecurrenceCodegenSpec`).
+/// legality per NVIDIA ISA family (`derive_recurrence_plan`'s).
 pub fn validate_chunked_recurrence_tiles(
     cfg: ChunkedRecurrenceConfig,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
@@ -533,7 +533,7 @@ pub fn derive_chunked_smem_layout(cfg: ChunkedRecurrenceConfig) -> Result<Chunke
 }
 
 /// Single source of truth for chunked recurrence SMEM, TMEM, tile legality, and thread count,
-/// called identically by both `derive_recurrence_plan` and `RecurrenceCodegenSpec::to_isa_request`.
+/// as `derive_recurrence_plan` derives them.
 pub fn derive_chunked_recurrence_resources(
     cfg: ChunkedRecurrenceConfig,
 ) -> Result<ChunkedRecurrenceResources, RecurrencePlanError> {
@@ -866,7 +866,7 @@ fn plan_chunked(
     if req.conv_width > 0 {
         return Err(RecurrencePlanError::InvalidConvWidth);
     }
-    // Chunked schedules (`RecurrenceCodegenSpec`) do not carry external initial/final state or
+    // Chunked plans do not carry external initial/final state or
     // separate `accurate` mode; reject unsupported options explicitly rather than silently dropping them.
     if req.has_silu
         || req.has_bias

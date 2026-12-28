@@ -62,7 +62,7 @@ fn each(dims: &[u64], nodes: Vec<Node>) -> Part {
 }
 
 fn one(inputs: Vec<Buffer>, output: Buffer, part: Part) -> Loops {
-    Loops { inputs, outputs: vec![output], parts: vec![part], in_place: Vec::new() }
+    Loops { inputs, outputs: vec![output], parts: vec![part], in_place: Vec::new(), scalars: Vec::new() }
 }
 
 /// Aligned to a vector, and not.
@@ -102,6 +102,7 @@ fn a_middle_warp_fold_is_audited_without_sweeping_the_grid() {
         outputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count), buffer(Ty::F32, rows)],
         parts: vec![doubled(0), summed, doubled(1)],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let kernel = emit(&loops, target).expect("a kernel");
     let GridDimRule::Fixed(grid) = kernel.formal_abi.grid_rules[0] else { unreachable!("loops have a grid of their own") };
@@ -300,7 +301,7 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
     let loops = one(vec![buffer(Ty::Bf16, rows * columns)], buffer(Ty::F32, columns), part);
-    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &[] };
+    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &[], scalars: &[] };
     let mut sums = vec![0.0; columns as usize];
     let input: Vec<_> = (0..rows * columns).flat_map(|at| {
         let x = ((at * 19) % 137) as f32;
@@ -371,7 +372,7 @@ fn folds_go_over_every_element_once() {
             let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined, then: Vec::new() };
             let part = Part { dims: extents, nodes, fold: Some(fold), stores: vec![store(0, 3), store(1, 4), store(2, 12)] };
             let outputs = vec![buffer(Ty::F32, count); 3];
-            let loops = Loops { inputs: vec![buffer(Ty::F32, 270)], outputs, parts: vec![part], in_place: Vec::new() };
+            let loops = Loops { inputs: vec![buffer(Ty::F32, 270)], outputs, parts: vec![part], in_place: Vec::new(), scalars: Vec::new() };
             let mut want = vec![vec![0f32; count as usize], vec![-1.0; count as usize], vec![0.0; count as usize]];
             for (nth, val) in vals.iter().enumerate() {
                 let index = [nth as u64 / (dims[1] * dims[2]), nth as u64 / dims[2] % dims[1], nth as u64 % dims[2]];
@@ -418,7 +419,7 @@ fn what_comes_after_a_fold_goes_over_its_row_again() {
             let stores = vec![Store::new(0, place(&column), 7), Store::new(1, Index::dim(0), 1)];
             let part = Part { dims: vec![rows], nodes, fold: Some(fold), stores };
             let outputs = vec![buffer(Ty::F32, rows * columns), buffer(Ty::F32, rows)];
-            let loops = Loops { inputs: vec![buffer(Ty::F32, rows * columns)], outputs, parts: vec![part], in_place: Vec::new() };
+            let loops = Loops { inputs: vec![buffer(Ty::F32, rows * columns)], outputs, parts: vec![part], in_place: Vec::new(), scalars: Vec::new() };
             for shift in SHIFTS {
                 let found = run(&loops, &[floats(&vals)], shift);
                 assert_eq!((read(&found[0]), read(&found[1])), (want.clone(), sums.clone()), "{then:?} {shift}");
@@ -438,6 +439,7 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let last = Index::constant(count as i64 - 1).plus(&Index::dim(0).times(-1));
     let turned = Loops {
@@ -445,12 +447,14 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, last), load(1, Index::dim(0)), Node::Binary(Binary::Add, 0, 1)])],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let both = Loops {
         inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count)],
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Multiply, 0, 1)])],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let phases = Phases {
         phases: vec![doubled, turned, both],
@@ -475,6 +479,7 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let wide = Phases { phases: vec![doubling(1028), doubling(1028)], bound: vec![vec![None], vec![Some((0, 0))]] };
     assert!(emit_phases(&Phases { phases: vec![doubling(1024), doubling(1024)], ..wide.clone() }, TargetSm::Sm90a).is_ok());
@@ -491,12 +496,14 @@ fn a_phase_updates_what_the_kernel_is_given_in_place() {
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let added = Loops {
         inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count)],
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Add, 0, 1)])],
         in_place: vec![(0, 1)],
+        scalars: Vec::new(),
     };
     let phases = Phases { phases: vec![doubled, added], bound: vec![vec![None], vec![Some((0, 0)), None]] };
     assert_eq!(phases.in_place(), vec![(1, 1)]);
@@ -521,12 +528,14 @@ fn a_phase_updates_in_place_what_one_before_it_stored() {
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Add, 0, 1)])],
         in_place,
+        scalars: Vec::new(),
     };
     let copied = Loops {
         inputs: vec![buffer(Ty::F32, count)],
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0))])],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let both = vec![buffer(Ty::F32, count); 2];
     let phases = Phases {
@@ -554,7 +563,7 @@ fn a_fold_turns_with_none_of_what_comes_after_it() {
     let nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, Index::dim(2)), Node::Binary(Binary::Add, 1, 2)];
     let fold = Fold { then: vec![8], ..Fold::alone(vec![8], vec![0], vec![3]) };
     let part = Part { dims: vec![1], nodes, fold: Some(fold), stores: vec![Store::new(0, Index::dim(0), 1)] };
-    let loops = Loops { inputs: vec![buffer(Ty::F32, 8)], outputs: vec![buffer(Ty::F32, 1)], parts: vec![part], in_place: Vec::new() };
+    let loops = Loops { inputs: vec![buffer(Ty::F32, 8)], outputs: vec![buffer(Ty::F32, 1)], parts: vec![part], in_place: Vec::new(), scalars: Vec::new() };
     assert!(emit(&loops, TargetSm::Sm90a).is_err());
 }
 
@@ -593,7 +602,7 @@ fn loops_that_walk_no_memory_run_whole() {
     assert_eq!(found[0], ((turns * (turns - 1) / 2) as u32).to_le_bytes());
     let product = Store { by: Some(Binary::Multiply), ..Store::new(0, Index::default(), 0) };
     let part = Part { dims: vec![32], nodes: vec![Node::Const(Ty::U32, 3)], fold: None, stores: vec![product] };
-    let tripled = Loops { inputs: vec![buffer(Ty::U32, 1)], outputs: vec![buffer(Ty::U32, 1)], parts: vec![part], in_place: vec![(0, 0)] };
+    let tripled = Loops { inputs: vec![buffer(Ty::U32, 1)], outputs: vec![buffer(Ty::U32, 1)], parts: vec![part], in_place: vec![(0, 0)], scalars: Vec::new() };
     let found = run(&tripled, &[1u32.to_le_bytes().to_vec()], 0);
     assert_eq!(found[0], 3u32.wrapping_pow(32).to_le_bytes());
 }
@@ -629,6 +638,7 @@ fn parts_fill_one_output_and_update_another_in_place() {
         outputs: vec![buffer(Ty::F32, 16)],
         parts: vec![slice(0, 3, 6, 0), slice(1, 1, 10, 6)],
         in_place: Vec::new(),
+        scalars: Vec::new(),
     };
     let want: Vec<f32> = a[3..9].iter().chain(&b[1..11]).copied().collect();
     for shift in SHIFTS {
@@ -645,6 +655,7 @@ fn parts_fill_one_output_and_update_another_in_place() {
             outputs: vec![buffer(Ty::F32, 12)],
             parts: vec![part],
             in_place: vec![(0, 0)],
+            scalars: Vec::new(),
         };
         for (start, first) in [(0i64, 0usize), (5, 5), (9, 9), (200, 9), (-1, if ty == Ty::U8 { 9 } else { 0 })] {
             let mut want = a.clone();
@@ -890,6 +901,7 @@ fn scattered(ty: Ty, (rows, width): (u64, u64), count: u64, by: Option<Binary>) 
         outputs: vec![buffer(ty, rows * width)],
         parts: vec![Part { dims: vec![count, width], nodes, fold: None, stores: vec![store] }],
         in_place: vec![(0, 0)],
+        scalars: Vec::new(),
     }
 }
 
@@ -965,6 +977,7 @@ fn steps_that_may_meet_do_not_load_what_they_update() {
         outputs: vec![buffer(Ty::F32, 2)],
         parts: vec![Part { dims: vec![2], nodes: vec![load(0, Index::dim(0)), load(1, Index::dim(0))], fold: None, stores }],
         in_place: vec![(0, 0)],
+        scalars: Vec::new(),
     };
     assert!(both(vec![own(0), own(1)]).can_update(0, 0));
     for stores in [vec![own(0), others.clone()], vec![others, own(0)]] {
@@ -1008,7 +1021,7 @@ fn a_step_can_load_what_it_updates() {
     ] {
         let part = Part { dims: vec![37], nodes, fold: None, stores };
         let f32s = vec![buffer(Ty::F32, 37); 2];
-        let loops = Loops { inputs: f32s.clone(), outputs: f32s, parts: vec![part], in_place };
+        let loops = Loops { inputs: f32s.clone(), outputs: f32s, parts: vec![part], in_place, scalars: Vec::new() };
         for shift in SHIFTS {
             let found = run(&loops, &[floats(&vals), floats(&others)], shift);
             assert_eq!([&read(&found[0]), &read(&found[1])], want);
@@ -1020,11 +1033,12 @@ fn a_step_can_load_what_it_updates() {
         outputs: vec![buffer(Ty::U8, 64)],
         parts: vec![each(&[16], vec![load(0, Index::dim(0)), Node::Convert(Ty::U8, 0)])],
         in_place: vec![(0, 0)],
+        scalars: Vec::new(),
     };
     // One input is the memory of two outputs.
     let f32s = |count| vec![buffer(Ty::F32, 37); count];
     let part = Part { dims: vec![37], nodes: vec![Node::Const(Ty::F32, 0)], fold: None, stores: vec![of(0, 0), of(1, 0)] };
-    let twice = Loops { inputs: f32s(1), outputs: f32s(2), parts: vec![part], in_place: vec![(0, 0), (1, 0)] };
+    let twice = Loops { inputs: f32s(1), outputs: f32s(2), parts: vec![part], in_place: vec![(0, 0), (1, 0)], scalars: Vec::new() };
     for refused in [bytes, twice] {
         assert!(matches!(emit(&refused, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_)))));
     }
@@ -1078,6 +1092,7 @@ fn loops_that_make_no_sense_are_refused() {
             outputs: vec![buffer(if of >= 9 { Ty::U64 } else { Ty::S32 }, 1)],
             parts: vec![Part { dims: vec![1], nodes, fold, stores: vec![Store::new(0, Index::dim(0), of % 9)] }],
             in_place: Vec::new(),
+            scalars: Vec::new(),
         };
         matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_))))
     };
@@ -1244,5 +1259,75 @@ fn every_target_has_the_kernels_of_a_long_sort() {
         assert!((left, count <= 10) == (1 << 20, true), "{count} passes on {target:?}");
         // The first few of many are found by as few passes as leave them.
         assert_eq!(passes(1 << 20, 50, 8, &facts).expect("passes").len(), 3, "{target:?}");
+    }
+}
+
+#[test]
+fn parameterized_loops_share_one_kernel_across_layer_offsets_and_scalars() {
+    // Four layers reading slice `[layer, 0..16]` of a `[4, 16]` weight bank plus writing
+    // `layer` as an S32 index must collapse to one kernel with a single shared S32 scalar.
+    let width = 16u64;
+    let layers = 4u64;
+    let per_layer: Vec<Loops> = (0..layers)
+        .map(|layer| {
+            let offset = (layer * width) as i64;
+            let part = Part {
+                dims: vec![width],
+                nodes: vec![
+                    load(0, Index::dim(0)),
+                    load(1, Index::constant(offset).plus(&Index::dim(0))),
+                    Node::Binary(Binary::Multiply, 0, 1),
+                    Node::Const(Ty::S32, layer),
+                ],
+                fold: None,
+                stores: vec![Store::new(0, Index::dim(0), 2), Store::new(1, Index::dim(0), 3)],
+            };
+            Loops {
+                inputs: vec![buffer(Ty::F32, width), buffer(Ty::F32, layers * width)],
+                outputs: vec![buffer(Ty::F32, width), buffer(Ty::S32, width)],
+                parts: vec![part],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            }
+        })
+        .collect();
+    let refs: Vec<&Loops> = per_layer.iter().collect();
+    let bound = parameterize_loops(&refs);
+    let (template, _) = bound[0].as_ref().expect("layers must parameterize");
+    // Both the S32 layer constant and the `layer * 16` load offset reuse one scalar parameter.
+    assert_eq!(template.scalars, vec![Ty::S32]);
+    for (layer, item) in bound.iter().enumerate() {
+        let (tpl, scalars) = item.as_ref().expect("each layer parameterized");
+        assert_eq!(tpl, template);
+        assert_eq!(scalars, &[layer as u64]);
+    }
+    let kernel = emit(template, TargetSm::Sm103a).expect("parameterized kernel emits");
+    for target in TARGETS {
+        emit(template, target).expect("parameterized kernel emits on every target");
+    }
+    let x: Vec<f32> = (0..width).map(|i| (i as f32) + 1.0).collect();
+    let weights: Vec<f32> = (0..layers * width).map(|i| ((i % 13) as f32) * 0.25 + 0.5).collect();
+    for (layer, item) in bound.iter().enumerate() {
+        let (_, scalars) = item.as_ref().unwrap();
+        let mut memory = vec![
+            floats(&x),
+            floats(&weights),
+            vec![0xa5; (width * 4) as usize],
+            vec![0xa5; (width * 4) as usize],
+        ];
+        let args = vec![
+            ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+            ("in1", Argument::Buffer { buffer: 1, first: 0 }),
+            ("out0", Argument::Buffer { buffer: 2, first: 0 }),
+            ("out1", Argument::Buffer { buffer: 3, first: 0 }),
+            ("s0", Argument::Word(scalars[0])),
+        ];
+        let out = numbers::launch(&kernel, &args, memory.clone()).expect("run parameterized kernel");
+        memory.iter_mut().zip(out.buffers).for_each(|(dst, src)| dst.copy_from_slice(&src));
+        let got_y = read(&memory[2]);
+        let want_y: Vec<f32> = (0..width as usize).map(|i| x[i] * weights[layer * width as usize + i]).collect();
+        assert_eq!(got_y, want_y, "layer {layer} product");
+        let got_idx: Vec<i32> = memory[3].as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
+        assert_eq!(got_idx, vec![layer as i32; width as usize], "layer {layer} index");
     }
 }

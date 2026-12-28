@@ -19,9 +19,9 @@ use crate::codegen::rows::plan::{
     validate_row_chain_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel,
-    io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
+    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32,
+    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
 };
 
 /// One pure elementwise instruction inside a composable `RowChainSpec` prologue or epilogue.
@@ -469,19 +469,12 @@ fn plan_row_chain_inner(
     scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads,
-        [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        plan.total_smem_bytes,
-    );
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: threads,
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: plan.total_smem_bytes,
+    });
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,

@@ -444,25 +444,14 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
             [],
         )
 
-    # Attention forward + backward + F4 FP16 per-key-dim intra_chunk_solve emit cleanly.
+    # Attention forward + backward emit cleanly.
     attn_fwd = rime.codegen_emit_attention_ptx(
         "rime_attn_fwd_sm100", "sm_100a", direction="forward", dtype="bf16"
     )
     attn_bwd = rime.codegen_emit_attention_ptx(
         "rime_attn_bwd_sm100", "sm_100a", direction="backward", dtype="bf16"
     )
-    rec_pkd_f16 = rime.codegen_emit_recurrence_ptx(
-        "rime_rec_intra_pkd_f16_sm100",
-        "sm_100a",
-        stage="intra_chunk_solve",
-        decay="per_key_dim",
-        delta_rule=True,
-        dtype="f16",
-        chunk_size=64,
-        key_dim=64,
-        value_block=64,
-    )
-    for gen in (attn_fwd, attn_bwd, rec_pkd_f16):
+    for gen in (attn_fwd, attn_bwd):
         assert ".visible .entry" in gen["ptx_text"]
         assert len(gen["abi_spec"]) > 0
         assert (
@@ -1190,56 +1179,34 @@ def unemitted(walk: dict) -> dict:
 
 
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
-    # Canonical lowercase swizzle + plan -> emit chunked recurrence round-trip across SMs,
-    # including coherent unpinned C=64 matching chunk_bwd, explicit requested_chunk_size=128,
-    # and asymmetric K/V TMA swizzles.
-    for sm, stage, seq_len, dk, dv, req_c, exp_c, exp_swz, exp_vswz in (
-        ("sm_103a", "chunk_intra", 2048, 128, 128, 0, 64, "b128", "b128"),
-        ("sm_103a", "chunk_intra", 2048, 128, 128, 128, 128, "b128", "b128"),
-        ("sm_103a", "chunk_intra", 192, 128, 128, 0, 64, "b128", "b128"),
-        ("sm_103a", "chunk_intra", 2048, 128, 32, 0, 64, "b128", "b64"),
-        ("sm_103a", "chunk_state", 2048, 128, 8, 0, 64, "b128", "none"),
-        ("sm_103a", "chunk_out", 64, 384, 64, 0, 64, "b128", "b128"),
-        ("sm_90a", "chunk_state", 2048, 64, 96, 0, 64, "b128", "b64"),
-        ("sm_89", "chunk_out", 2048, 64, 64, 0, 64, "none", "none"),
+    # A chunked forward launch's plan is the kernel its emitter makes, across SMs, a tail chunk (T=193) and a value
+    # block of a head's whole 256 columns, which the output launch lays in 64-column slices.
+    for sm, stage, kind, seq_len, dk, dv, block in (
+        ("sm_103a", "wu", "chunk_intra", 2048, 128, 128, 0),
+        ("sm_103a", "wu", "chunk_intra", 193, 128, 128, 0),
+        ("sm_103a", "h", "chunk_state", 2048, 128, 16, 0),
+        ("sm_103a", "o", "chunk_out", 256, 64, 256, 256),
+        ("sm_90a", "h", "chunk_state", 2048, 64, 96, 0),
+        ("sm_89", "o", "chunk_out", 2048, 64, 64, 0),
     ):
         plan_rec = rime.codegen_plan_recurrence_launch(
-            sm, 2, seq_len, 16, dk, dv, kind=stage, decay="per_key_dim", requested_chunk_size=req_c
+            sm, 2, seq_len, 8, dk, dv, kind=kind, decay="per_key_dim", requested_value_block=block
         )
-        assert plan_rec["chunk_size"] == exp_c
-        assert plan_rec["swizzle"] == exp_swz
-        assert plan_rec["v_swizzle"] == exp_vswz
-        assert 1 <= plan_rec["k_outer_box"] <= 256
-        assert 1 <= plan_rec["v_outer_box"] <= 256
-        if stage == "chunk_out" and dk == 384:
-            assert plan_rec["v_outer_box"] == 128
-        assert seq_len % plan_rec["chunk_size"] == 0
-        assert dv % plan_rec["value_block"] == 0
-        stage_name = {
-            "chunk_intra": "intra_chunk_solve",
-            "chunk_state": "inter_chunk_state",
-            "chunk_out": "chunk_output",
-        }[stage]
-        rec_gen = rime.codegen_emit_recurrence_ptx(
-            f"rime_rec_rt_{sm}_{stage}_{seq_len}_{dv}",
-            sm,
-            stage=stage_name,
-            decay="per_key_dim",
-            dtype="bf16",
-            chunk_size=plan_rec["chunk_size"],
-            key_dim=plan_rec["key_dim"],
-            value_block=plan_rec["value_block"],
-            stages=plan_rec["stages"],
-            swizzle=plan_rec["swizzle"],
+        emitted = rime.codegen_emit_recurrence_chunk_fwd_ptx(
+            sm, 2, seq_len, 8, dk, dv, stage=stage, decay="per_key_dim", requested_value_block=block
         )
-        assert rec_gen["smem_bytes"] == plan_rec["smem_bytes"]
-        assert rec_gen["tmem_columns"] == plan_rec["tmem_columns"]
+        assert plan_rec["admitted"] is True and plan_rec["chunk_size"] == 64
+        assert plan_rec["smem_bytes"] == emitted["smem_bytes"]
+        assert plan_rec["tmem_columns"] == emitted["tmem_columns"] == 0
+        assert plan_rec["threads_per_block"] == emitted["threads_per_block"]
+        assert dv % plan_rec["value_block"] == 0 and plan_rec["value_block"] == (block or plan_rec["value_block"])
 
     # Explicit scope enforcement (verdict `{admitted: False, reason: ...}`) & arbitrary long-tap conv1d (W=31).
     for bad_rec in (
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True),
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", has_state_in=True),
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_out", has_skip=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_intra", conv_width=4),
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False),
         rime.codegen_plan_recurrence_launch(
             "sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra", requested_chunk_size=100
@@ -1345,21 +1312,22 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
             uses_pdl=True, requested_value_block=128,
         )
+        # A tcgen05 part's chunked launches run on warp tensor cores (`chunk_facts`): no tensor memory.
         assert pinned["chunk_size"] == 64 and pinned["value_block"] == 128
-        assert pinned["tmem_columns"] >= 64
+        assert pinned["tmem_columns"] == 0
         assert pinned["stages"] == stages
         auto = rime.codegen_plan_recurrence_launch(
             "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
             uses_pdl=True,
         )
         assert auto["chunk_size"] == 64 and 128 % auto["value_block"] == 0
-        assert auto["tmem_columns"] >= min(64, auto["value_block"])
+        assert auto["tmem_columns"] == 0
 
     bwd_wy_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True, uses_pdl=True
     )
     assert bwd_wy_plan["chunk_size"] == 64 and bwd_wy_plan["value_block"] == 128
-    assert bwd_wy_plan["tmem_columns"] == 64
+    assert bwd_wy_plan["tmem_columns"] == 0
 
     striped = rime.codegen_plan_recurrence_launch(
         "sm_86", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True
@@ -1430,9 +1398,10 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         ),
     ]
     assert "ld.global.v4.f32" in t8_kernels[0]["ptx_text"]
-    # Each chunk's product reads the state the last one summed, which the walk keeps in registers.
-    assert "mma.sync" in t8_kernels[1]["ptx_text"] and "tcgen05.mma" not in t8_kernels[1]["ptx_text"]
-    assert "tcgen05.mma" in t8_kernels[2]["ptx_text"]
+    # Every chunked launch's products run on warp tensor cores on a tcgen05 part (`chunk_facts`): the walk's,
+    # which keeps the state it sums in registers, and the WY-key backward's alike.
+    for walk in t8_kernels[1:3]:
+        assert "mma.sync" in walk["ptx_text"] and "tcgen05.mma" not in walk["ptx_text"]
     for gen in t8_kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]

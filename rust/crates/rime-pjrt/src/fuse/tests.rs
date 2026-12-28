@@ -66,7 +66,7 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
     tensors.dedup();
     let buffer = |tensor: &usize| tensors.binary_search(tensor).expect("one of them");
     let code = &kernel.code;
-    let scalars: Vec<KernelParamBinding> = kernel.scalars.iter().copied().map(KernelParamBinding::ScalarF32Bits).collect();
+    let scalars = kernel.free_scalar_bindings().unwrap_or_else(|why| refused(&code.symbol, why.to_string()));
     let abi = &code.abi;
     let certified = (abi.eval_launch(code.target, &kernel.args, &kernel.rets, &scalars, None))
         .unwrap_or_else(|why| refused(&code.symbol, format!("{why:?}")));
@@ -2047,7 +2047,7 @@ fn column_vectors_use_the_devices_own_processor_count() {
         fold: Some(loops::Fold::alone(vec![2], vec![0], vec![3])),
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
-    let fold_op = Loops { inputs: vec![input], outputs: vec![out], parts: vec![folding], in_place: Vec::new() };
+    let fold_op = Loops { inputs: vec![input], outputs: vec![out], parts: vec![folding], in_place: Vec::new(), scalars: Vec::new() };
     let grid_threads = |op: &Loops, sm_count| {
         let target = DeviceTarget { sm_major: 9, sm_count, ..B200 };
         let launch = loops::compile_loops(op, &target).unwrap();
@@ -2071,7 +2071,7 @@ fn column_vectors_use_the_devices_own_processor_count() {
         fold: None,
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
-    let plain_op = Loops { inputs: vec![layout_buf], outputs: vec![layout_buf], parts: vec![plain], in_place: Vec::new() };
+    let plain_op = Loops { inputs: vec![layout_buf], outputs: vec![layout_buf], parts: vec![plain], in_place: Vec::new(), scalars: Vec::new() };
     assert_eq!(grid_threads(&plain_op, 114), layout_count / 8);
     assert_eq!(grid_threads(&plain_op, 132), layout_count / 8);
 }
@@ -4070,6 +4070,94 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
     assert_eq!(got[0], 1.0, "lossy f32->bf16->f32 must still round 1.0001 to 1.0");
     assert_ne!(got[2], std::f32::consts::PI, "lossy f32->bf16->f32 must still round pi");
     assert_ne!(&out[0][1][0..2], &input_b[0..2], "lossy bf16->f16->bf16 must still overflow 1e10");
+}
+
+/// Unrolled multi-layer loops that slice per-layer weights and stamp the layer index into
+/// output buffers must compile to a single parameterized loop kernel across all layers,
+/// preserve exact GPU results, and deduplicate their `Arc<Code>` across AOT serialization.
+#[test]
+fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once() {
+    let mlir = r#"
+"builtin.module"() <{sym_name = "jit_unrolled_layer_loops"}> ({
+  "func.func"() <{arg_attrs = [{}, {tf.aliasing_output = 0 : i32}, {tf.aliasing_output = 1 : i32}], function_type = (tensor<4x16xf32>, tensor<16xf32>, tensor<4x16xi32>) -> (tensor<16xf32>, tensor<4x16xi32>), sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%weights: tensor<4x16xf32>, %x0: tensor<16xf32>, %ids0: tensor<4x16xi32>):
+    %z0 = "stablehlo.constant"() <{value = dense<0> : tensor<i32>}> : () -> tensor<i32>
+    %c1 = "stablehlo.constant"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
+    %c2 = "stablehlo.constant"() <{value = dense<2> : tensor<i32>}> : () -> tensor<i32>
+    %c3 = "stablehlo.constant"() <{value = dense<3> : tensor<i32>}> : () -> tensor<i32>
+
+    %w0 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 0, 0>, limit_indices = array<i64: 1, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
+    %w0r = "stablehlo.reshape"(%w0) : (tensor<1x16xf32>) -> tensor<16xf32>
+    %x1 = "stablehlo.multiply"(%x0, %w0r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
+    %x1b = "stablehlo.optimization_barrier"(%x1) : (tensor<16xf32>) -> tensor<16xf32>
+    %i0 = "stablehlo.broadcast_in_dim"(%z0) <{broadcast_dimensions = array<i64>}> : (tensor<i32>) -> tensor<1x16xi32>
+    %ids1 = "stablehlo.dynamic_update_slice"(%ids0, %i0, %z0, %z0) : (tensor<4x16xi32>, tensor<1x16xi32>, tensor<i32>, tensor<i32>) -> tensor<4x16xi32>
+    %ids1b = "stablehlo.optimization_barrier"(%ids1) : (tensor<4x16xi32>) -> tensor<4x16xi32>
+
+    %w1 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 1, 0>, limit_indices = array<i64: 2, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
+    %w1r = "stablehlo.reshape"(%w1) : (tensor<1x16xf32>) -> tensor<16xf32>
+    %x2 = "stablehlo.multiply"(%x1b, %w1r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
+    %x2b = "stablehlo.optimization_barrier"(%x2) : (tensor<16xf32>) -> tensor<16xf32>
+    %i1 = "stablehlo.broadcast_in_dim"(%c1) <{broadcast_dimensions = array<i64>}> : (tensor<i32>) -> tensor<1x16xi32>
+    %ids2 = "stablehlo.dynamic_update_slice"(%ids1b, %i1, %c1, %z0) : (tensor<4x16xi32>, tensor<1x16xi32>, tensor<i32>, tensor<i32>) -> tensor<4x16xi32>
+    %ids2b = "stablehlo.optimization_barrier"(%ids2) : (tensor<4x16xi32>) -> tensor<4x16xi32>
+
+    %w2 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 2, 0>, limit_indices = array<i64: 3, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
+    %w2r = "stablehlo.reshape"(%w2) : (tensor<1x16xf32>) -> tensor<16xf32>
+    %x3 = "stablehlo.multiply"(%x2b, %w2r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
+    %x3b = "stablehlo.optimization_barrier"(%x3) : (tensor<16xf32>) -> tensor<16xf32>
+    %i2 = "stablehlo.broadcast_in_dim"(%c2) <{broadcast_dimensions = array<i64>}> : (tensor<i32>) -> tensor<1x16xi32>
+    %ids3 = "stablehlo.dynamic_update_slice"(%ids2b, %i2, %c2, %z0) : (tensor<4x16xi32>, tensor<1x16xi32>, tensor<i32>, tensor<i32>) -> tensor<4x16xi32>
+    %ids3b = "stablehlo.optimization_barrier"(%ids3) : (tensor<4x16xi32>) -> tensor<4x16xi32>
+
+    %w3 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 3, 0>, limit_indices = array<i64: 4, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
+    %w3r = "stablehlo.reshape"(%w3) : (tensor<1x16xf32>) -> tensor<16xf32>
+    %x4 = "stablehlo.multiply"(%x3b, %w3r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
+    %i3 = "stablehlo.broadcast_in_dim"(%c3) <{broadcast_dimensions = array<i64>}> : (tensor<i32>) -> tensor<1x16xi32>
+    %ids4 = "stablehlo.dynamic_update_slice"(%ids3b, %i3, %c3, %z0) : (tensor<4x16xi32>, tensor<1x16xi32>, tensor<i32>, tensor<i32>) -> tensor<4x16xi32>
+    "func.return"(%x4, %ids4) : (tensor<16xf32>, tensor<4x16xi32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let prog = Program::read(mlir.as_bytes()).expect("program parses");
+    let mut rng = Maker::new(20727).random;
+    let (compiled, found, want) = both_on(&prog, &mut rng, B200);
+    assert_eq!(found, want);
+
+    let loop_launches: Vec<&crate::kernel::Launch> = compiled
+        .steps
+        .iter()
+        .filter_map(|s| match &s.action {
+            Action::Launch(k) if k.name == "loops" => Some(&k.launches[0]),
+            _ => None,
+        })
+        .collect();
+    assert!(loop_launches.len() >= 4, "expected at least 4 per-layer loop launches, got {}", loop_launches.len());
+    let distinct_symbols: std::collections::HashSet<&str> =
+        loop_launches.iter().map(|l| l.code.symbol.as_str()).collect();
+    assert!(
+        distinct_symbols.len() <= 3 && distinct_symbols.len() < loop_launches.len(),
+        "4 unrolled layers must collapse into parameterized loop kernels, got {} distinct symbols across {} launches: {:?}",
+        distinct_symbols.len(),
+        loop_launches.len(),
+        distinct_symbols
+    );
+    assert!(
+        loop_launches.iter().any(|l| !l.scalars.is_empty()),
+        "expected hoisted runtime scalar arguments on parameterized loop launches"
+    );
+    // Serialized round-trip must preserve shared `Arc<Code>` identity and scalar bindings.
+    let bytes = crate::serial::write(&compiled, (mlir.as_bytes(), &[]), &[0], Some(&B200)).unwrap();
+    let (reloaded, _) = crate::serial::read(&bytes, Some(&B200)).unwrap();
+    let reloaded_ptrs: std::collections::HashSet<*const crate::kernel::Code> = reloaded
+        .steps
+        .iter()
+        .filter_map(|s| match &s.action {
+            Action::Launch(k) if k.name == "loops" => Some(std::sync::Arc::as_ptr(&k.launches[0].code)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reloaded_ptrs.len(), distinct_symbols.len(), "deserialized Arc<Code> must stay deduplicated");
 }
 
 /// Raw JAX StableHLO exports before CHLO legalization carry `chlo.square`; lowering it to

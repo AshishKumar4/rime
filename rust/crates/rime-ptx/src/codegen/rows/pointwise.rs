@@ -24,7 +24,7 @@ use crate::codegen::rows::plan::{
     validate_mixed_sources_spec, validate_sinkhorn_spec, validate_swiglu_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32,
+    PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32,
     emit_results_store, emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
@@ -224,15 +224,12 @@ fn plan_swiglu_inner(
         ),
     };
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        plan.threads_per_block,
-        [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        0,
-    );
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: plan.threads_per_block,
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: 0,
+    });
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.up_dtype]);
     let planned = plan_row_kernel(
         spec.target_sm,
@@ -903,15 +900,12 @@ fn plan_mhc_collapsed_norm_inner(
         Some(ret_idx) => GridDimRule::EqRetDim { ret: ret_idx, dim: 0 },
         None => GridDimRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim },
     };
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        plan.threads_per_block,
-        [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        final_smem,
-    );
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: plan.threads_per_block,
+        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: final_smem,
+    });
     let legalize_dtype = row_legalize_dtype(
         spec.io_dtype,
         &[out_dtype, if spec.has_weight { weight_dtype } else { spec.io_dtype }],
@@ -2345,15 +2339,12 @@ fn plan_mhc_stream_mix_inner(
         )
     };
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        plan.threads_per_block,
-        [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: plan.threads_per_block,
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
-    );
+    });
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.branch_dtype]);
     let planned = plan_row_kernel(
         spec.target_sm,
@@ -2804,19 +2795,12 @@ fn plan_sinkhorn_inner(
         )
     };
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads,
-        [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: threads, mul: 1 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: threads,
+        grid_rules: [GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: threads, mul: 1 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
-    );
+    });
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,
@@ -4038,15 +4022,12 @@ fn plan_mixed_sources_inner(
         GridDimRule::EqArgDim { arg: row_dim_arg, dim: 0 }
     };
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        plan.threads_per_block,
-        [grid_x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        plan.total_smem_bytes,
-    );
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: plan.threads_per_block,
+        grid_rules: [grid_x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: plan.total_smem_bytes,
+    });
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,

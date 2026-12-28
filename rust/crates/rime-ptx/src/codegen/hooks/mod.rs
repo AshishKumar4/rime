@@ -599,6 +599,33 @@ impl Program {
         }) && self.outputs.iter().all(|output| output.value != read)
     }
 
+    /// Whether the program has no side operands and emits a single unsummed output equal to
+    /// `Lane(0)` stored as `dtype`, allowing only lossless round-trips (same-dtype rounds or
+    /// 16-bit float widening to `F32` before narrowing back to `dtype`).
+    pub fn is_lane_identity(&self, dtype: Dtype) -> bool {
+        if !self.sides.is_empty() {
+            return false;
+        }
+        let [out] = self.outputs.as_slice() else {
+            return false;
+        };
+        if out.summed.is_some() || out.dtype != dtype {
+            return false;
+        }
+        let mut cur = out.value;
+        loop {
+            match self.nodes[cur.index()] {
+                Node::Lane(0) => return true,
+                Node::Round(dt, inner)
+                    if dt == dtype || (dt == Dtype::F32 && matches!(dtype, Dtype::Bf16 | Dtype::F16)) =>
+                {
+                    cur = inner;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// The bits `value` takes where lane `lane` holds the unsigned `code`, bit for bit as the family's PTX makes
     /// them: none where its node reads anything else (a side, a coordinate, another lane) or makes what the host
     /// does not reproduce exactly (an approximate function, a division, a rounding to a narrower type, a NaN). A

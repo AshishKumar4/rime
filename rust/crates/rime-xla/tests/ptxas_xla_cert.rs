@@ -24,7 +24,7 @@ use rime_xla::stage4_attention::{
     COMPOSITE_ATTENTION_DECODE_DIRECT, COMPOSITE_ATTENTION_DECODE_MERGE,
     COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
 };
-use rime_xla::stage4_families::{COMPOSITE_ATTENTION, COMPOSITE_RECURRENCE, COMPOSITE_REDUCTION};
+use rime_xla::stage4_families::{COMPOSITE_ATTENTION, COMPOSITE_REDUCTION};
 use rime_xla::stage4_gemm::{
     COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE, COMPOSITE_LINEAR_CE_MERGE,
     COMPOSITE_SPLITK_GEMV, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_STAGE4_GEMM,
@@ -847,39 +847,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(256),
                 ScalarU32(256),
                 ScalarF32Bits(attn_scale_log2e),
-            ],
-        },
-        // 6. Stage 4 recurrence (B300 intra-chunk solve 2-TMA).
-        CertCase {
-            label: "recurrence_b300_tma",
-            composite: COMPOSITE_RECURRENCE,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::F32, &[4, 4, 64, 64]),
-                tensor(Dtype::F32, &[4, 4, 64]),
-            ],
-            results: vec![tensor(Dtype::F32, &[4, 4, 64, 64])],
-            attrs: vec![
-                ("stage".into(), AttrValue::Str("intra_chunk_solve".into())),
-                ("decay".into(), AttrValue::Str("per_key_dim".into())),
-                ("delta_rule".into(), AttrValue::Bool(true)),
-                ("chunk_size".into(), AttrValue::I64(64)),
-                ("key_dim".into(), AttrValue::I64(64)),
-                ("value_block".into(), AttrValue::I64(64)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Res(0),
-                ScalarU32(256),
-                Operand(3),
             ],
         },
         // 7. Stage 4 reduction (H100 RMSNorm + FP8 row-quantize epilogue).
@@ -2234,81 +2201,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(1),
                 Res(2),
             ],
-        },
-        CertCase {
-            label: "rec_chunked_autoderive_b300_tma",
-            composite: COMPOSITE_RECURRENCE,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::F32, &[4, 4, 64, 64]),
-                tensor(Dtype::F32, &[4, 4, 64]),
-            ],
-            results: vec![tensor(Dtype::F32, &[4, 4, 64, 64])],
-            attrs: vec![
-                ("stage".into(), AttrValue::Str("intra_chunk_solve".into())),
-                ("decay".into(), AttrValue::Str("per_key_dim".into())),
-                ("delta_rule".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Res(0),
-                ScalarU32(256),
-                Operand(3),
-            ],
-        },
-        // Gated delta rule chunked plans (128-wide keys and values, 64-token chunks,
-        // 32 rows of heads over 4,096 tokens) as the plan chooses them, spill-free.
-        CertCase {
-            label: "rec_inter_state_b300_gdn_chunked",
-            composite: COMPOSITE_RECURRENCE,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[32, 4096, 128]),
-                tensor(Dtype::Bf16, &[32, 4096, 128]),
-                tensor(Dtype::F32, &[32, 64, 64]),
-                tensor(Dtype::F32, &[32, 64, 64]),
-            ],
-            results: vec![tensor(Dtype::F32, &[32, 64, 128, 128])],
-            attrs: vec![
-                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
-                ("decay".into(), AttrValue::Str("per_head".into())),
-                ("delta_rule".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(4096), Operand(3)],
-        },
-        CertCase {
-            label: "rec_chunk_output_b300_gdn_lab",
-            composite: COMPOSITE_RECURRENCE,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[32, 4096, 128]),
-                tensor(Dtype::Bf16, &[32, 8192, 128]),
-                tensor(Dtype::F32, &[32, 64, 64]),
-                tensor(Dtype::F32, &[32, 64, 64]),
-            ],
-            results: vec![tensor(Dtype::F32, &[32, 64, 64, 128])],
-            attrs: vec![
-                ("stage".into(), AttrValue::Str("chunk_output".into())),
-                ("decay".into(), AttrValue::Str("per_head".into())),
-                ("delta_rule".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(4096), Operand(3)],
         },
         // 30-34. Stage 5.2 multi-hop fused GEMM / GroupedGmm epilogue C ABI certs on B300.
         CertCase {

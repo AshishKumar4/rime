@@ -39,10 +39,9 @@ use rime_ptx::codegen::recurrence::walk::{
     ChannelWalkSpec, WalkKind, WalkSlots, emit_channel_walk_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
-    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
-    emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx,
-    emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
+    RecurrencePlanRequest, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
+    emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
     emit_recurrence_step_pool_ptx, emit_recurrence_step_ptx,
 };
 use rime_ptx::codegen::reduction::{
@@ -2028,45 +2027,6 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
         for launch in walk.launches {
             let kernel = launch.kernel;
             check_clean_cubin("selective_fork_bwd", &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
-        }
-        let swz = if matches!(sm, TargetSm::Sm80 | TargetSm::Sm86) {
-            SwizzleMode::None
-        } else {
-            SwizzleMode::B128
-        };
-        for (stage_tag, stage, decay, dt) in [
-            ("intra_pkd_bf16", RecurrenceStage::IntraChunkSolve, DecayKind::PerKeyDim, MmaDType::Bf16),
-            ("intra_pkd_f16", RecurrenceStage::IntraChunkSolve, DecayKind::PerKeyDim, MmaDType::F16),
-            ("intra_ph_bf16", RecurrenceStage::IntraChunkSolve, DecayKind::PerHead, MmaDType::Bf16),
-            ("inter", RecurrenceStage::InterChunkState, DecayKind::PerHead, MmaDType::Bf16),
-            ("out", RecurrenceStage::ChunkOutput, DecayKind::PerHead, MmaDType::Bf16),
-            ("out_pkd", RecurrenceStage::ChunkOutput, DecayKind::PerKeyDim, MmaDType::Bf16),
-        ] {
-            let label = format!("rec_{stage_tag}_{}", sm.ptx_arch_name().unwrap());
-            let spec = RecurrenceCodegenSpec {
-                symbol: format!("rime_{label}"),
-                target_sm: sm,
-                stage,
-                decay,
-                delta_rule: true,
-                dtype: dt,
-                chunk_size: 64,
-                key_dim: 64,
-                value_block: 64,
-                stages: 2,
-                uses_pdl: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a),
-                swizzle: swz,
-            };
-            let generated = emit_recurrence_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-            check_clean_cubin(
-                &label,
-                &generated,
-                sm,
-                &spec.symbol,
-                ptxas,
-                &scratch,
-                &mut report,
-            );
         }
     }
     report
@@ -4949,32 +4909,6 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-        // Asymmetric V-swizzle & unpadded T=192 chunked recurrence certs on Blackwell DC.
-        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
-            for (tag, stage, c, dk, vb, swz) in [
-                ("rec_s4_intra_t192_c64_dk128", RecurrenceStage::IntraChunkSolve, 64u32, 128u32, 128u32, SwizzleMode::B128),
-                ("rec_s4_intra_dk128_dv32", RecurrenceStage::IntraChunkSolve, 128, 128, 32, SwizzleMode::B128),
-                ("rec_s4_state_dk128_dv8", RecurrenceStage::InterChunkState, 64, 128, 8, SwizzleMode::B128),
-                ("rec_s4_out_dk384_dv64", RecurrenceStage::ChunkOutput, 64, 384, 64, SwizzleMode::B128),
-            ] {
-                let g = emit_recurrence_ptx(&RecurrenceCodegenSpec {
-                    symbol: format!("{tag}_{}", sm.ptx_arch_name().unwrap()),
-                    target_sm: sm,
-                    stage,
-                    decay: DecayKind::PerHead,
-                    delta_rule: true,
-                    dtype: MmaDType::Bf16,
-                    chunk_size: c,
-                    key_dim: dk,
-                    value_block: vb,
-                    stages: 2,
-                    uses_pdl: pdl,
-                    swizzle: swz,
-                })
-                .unwrap();
-                check_clean_cubin(tag, &g, sm, &g.module.kernels[0].name, ptxas, &scratch, &mut report);
-            }
-        }
     }
     report
 }
@@ -5031,6 +4965,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 inputs: vec![Buffer { ty, count }; 2],
                 outputs: outputs.into_iter().map(|ty| Buffer { ty, count }).collect(),
                 in_place: Vec::new(),
+                scalars: Vec::new(),
             },
         ));
         // The least of each of 5 rows.
@@ -5054,6 +4989,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 inputs: vec![Buffer { ty, count: rows * columns as u64 }],
                 outputs: vec![Buffer { ty, count: rows }],
                 in_place: Vec::new(),
+                scalars: Vec::new(),
             },
         ));
     }
@@ -5083,6 +5019,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 inputs: vec![whole, Buffer { ty: Ty::S32, count }, Buffer { ty, count: count * width }],
                 outputs: vec![whole],
                 in_place: vec![(0, 0)],
+                scalars: Vec::new(),
             },
         ));
     }
@@ -5105,6 +5042,33 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             inputs: vec![Buffer { ty: Ty::F32, count: many }, Buffer { ty: Ty::S64, count: 1 }],
             outputs: vec![Buffer { ty: Ty::F32, count: some }],
             in_place: Vec::new(),
+            scalars: Vec::new(),
+        },
+    ));
+    // Parameterized loop with runtime scalar U32/U64 layer index + bounded affine offset.
+    kernels.push((
+        "loops_scalar_params".into(),
+        Loops {
+            parts: vec![Part {
+                dims: vec![128],
+                nodes: vec![
+                    Node::Param(0),
+                    Node::Start { of: 0, most: 35 },
+                    Node::Load { input: 0, at: Index::start(1, 35).times(128).plus(&Index::dim(0)) },
+                    Node::Param(1),
+                    Node::Convert(Ty::Bf16, 3),
+                    Node::Binary(Binary::Add, 2, 4),
+                ],
+                fold: None,
+                stores: vec![
+                    Store::new(0, Index::dim(0), 5),
+                    Store::new(1, Index::dim(0), 0),
+                ],
+            }],
+            inputs: vec![Buffer { ty: Ty::Bf16, count: 36 * 128 }],
+            outputs: vec![Buffer { ty: Ty::Bf16, count: 128 }, Buffer { ty: Ty::S32, count: 128 }],
+            in_place: Vec::new(),
+            scalars: vec![Ty::S32, Ty::F64],
         },
     ));
     // A transpose of [4, 2^30] words, whose stores go four words at once, each read a stride of gigabytes past the last.
@@ -5121,6 +5085,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             inputs: vec![Buffer { ty: Ty::F32, count: rows * columns }],
             outputs: vec![Buffer { ty: Ty::F32, count: rows * columns }],
             in_place: Vec::new(),
+            scalars: Vec::new(),
         },
     ));
     for sm in [
@@ -5159,6 +5124,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                     outputs: vec![one(Ty::Pred)],
                     parts: vec![part],
                     in_place: Vec::new(),
+                    scalars: Vec::new(),
                 };
                 let sort = Sort { of: of.clone(), lines, length: left, pass, before };
                 let kernel = loops::emit_sort(&sort, &facts).unwrap_or_else(|why| panic!("{label} ({sm}), {pass:?}: {why}"));

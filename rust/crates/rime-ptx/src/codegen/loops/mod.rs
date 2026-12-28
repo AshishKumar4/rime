@@ -22,12 +22,14 @@
 
 mod index;
 mod math;
+mod param;
 mod sort;
 mod write;
 
 use rime_facts::TargetSm;
 
 pub use index::Index;
+pub use param::{parameterize_loops, parameterize_phases};
 pub use sort::{Pass, Sort, passes};
 
 use crate::codegen::abi::{
@@ -170,6 +172,8 @@ pub enum Compare {
 pub enum Node {
     /// The number whose bits, as an element of this type, are these.
     Const(Ty, u64),
+    /// Runtime scalar parameter `scalars[idx]`, uniform across all threads of the launch.
+    Param(usize),
     /// Where the step is, as an `S64`.
     Count(Index),
     /// An integer, moved to between 0 and `most`, for [`Index::start`].
@@ -267,6 +271,8 @@ pub struct Loops {
     /// Each output that is an input's own memory, and that input. It keeps the elements that nothing stores, and
     /// only the step that stores one can load it.
     pub in_place: Vec<(usize, usize)>,
+    /// Runtime scalar parameters passed after buffer pointers, indexed by [`Node::Param`].
+    pub scalars: Vec<Ty>,
 }
 
 /// Why there is no kernel.
@@ -366,7 +372,7 @@ impl Part {
                 let mut next = node.clone();
                 let id = |i: usize| ids[i];
                 match &mut next {
-                    Node::Const(..) | Node::Held(_) | Node::Beside(_) => {}
+                    Node::Const(..) | Node::Param(_) | Node::Held(_) | Node::Beside(_) => {}
                     Node::Count(at) | Node::Load { at, .. } => *at = at.with_starts(&id),
                     Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => *a = id(*a),
                     Node::Binary(_, a, b) | Node::Compare(_, a, b) => (*a, *b) = (id(*a), id(*b)),
@@ -413,7 +419,7 @@ impl Part {
     }
 
     /// The type of each node.
-    fn types(&self, inputs: &[Buffer]) -> Result<Vec<Ty>, LoopsError> {
+    fn types(&self, inputs: &[Buffer], scalars: &[Ty]) -> Result<Vec<Ty>, LoopsError> {
         let mut types: Vec<Ty> = Vec::with_capacity(self.nodes.len());
         for (nth, node) in self.nodes.iter().enumerate() {
             // A start is an index, and a number to nothing else.
@@ -424,6 +430,10 @@ impl Part {
             };
             let ty = match *node {
                 Node::Const(ty, _) => ty,
+                Node::Param(idx) => match scalars.get(idx) {
+                    Some(ty) => *ty,
+                    None => return malformed("a node reads no scalar parameter"),
+                },
                 Node::Count(_) => Ty::S64,
                 Node::Start { of: start, .. } if !of(start)?.is_float() && of(start)? != Ty::Pred => Ty::U64,
                 Node::Load { input, .. } => match inputs.get(input) {
@@ -454,7 +464,7 @@ impl Part {
 
     /// Checks that every index is inside its buffer, and that a store is of its output's type.
     fn check(&self, loops: &Loops) -> Result<(), LoopsError> {
-        let (types, extents) = (self.types(&loops.inputs)?, self.extents());
+        let (types, extents) = (self.types(&loops.inputs, &loops.scalars)?, self.extents());
         if extents.contains(&0) {
             return malformed("a part takes no steps");
         }
@@ -642,10 +652,13 @@ impl Loops {
             }
         }
         let first = self.outputs.len();
+        let scalar_base = self.scalars.len();
         for mut part in other.parts {
             for node in &mut part.nodes {
-                if let Node::Load { input, .. } = node {
-                    *input = inputs[*input];
+                match node {
+                    Node::Load { input, .. } => *input = inputs[*input],
+                    Node::Param(idx) => *idx += scalar_base,
+                    _ => {}
                 }
             }
             part.stores.iter_mut().for_each(|store| store.output += first);
@@ -653,6 +666,7 @@ impl Loops {
         }
         self.outputs.extend(other.outputs);
         self.in_place.extend(other.in_place.into_iter().map(|(output, input)| (output + first, inputs[input])));
+        self.scalars.extend(other.scalars);
         self
     }
 
@@ -828,7 +842,7 @@ pub fn emit_planned(
     loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     check(loops)?;
-    if loops.inputs.len() + loops.outputs.len() > MOST_BUFFERS {
+    if loops.inputs.len() + loops.outputs.len() + loops.scalars.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
     if loops.parts.is_empty() || loops.outputs.is_empty() {
@@ -838,7 +852,12 @@ pub fn emit_planned(
     loops.parts.iter_mut().for_each(Part::simplify);
     let written = write::write(&loops, facts.target_sm, parallel)?;
     let threads = threads(written.steps);
-    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
+    let buffers = Buffers {
+        inputs: &loops.inputs,
+        outputs: &loops.outputs,
+        in_place: &loops.in_place,
+        scalars: &loops.scalars,
+    };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
 }
 
@@ -933,6 +952,11 @@ impl Phases {
         places.nth(given)
     }
 
+    /// All runtime scalar parameters across phases, in phase order.
+    pub fn scalars(&self) -> Vec<Ty> {
+        self.phases.iter().flat_map(|phase| phase.scalars.iter().copied()).collect()
+    }
+
     /// The phase, and its own place, of the kernel's output `stored`, of the phase whose memory it is.
     pub fn stored(&self, stored: usize) -> Option<(usize, usize)> {
         self.owned().get(stored).copied()
@@ -1002,7 +1026,8 @@ pub fn emit_phases_planned(
         loops.parts.iter_mut().for_each(Part::simplify);
     }
     let [inputs, outputs] = simple.buffers();
-    if inputs.len() + outputs.len() > MOST_BUFFERS {
+    let scalars = simple.scalars();
+    if inputs.len() + outputs.len() + scalars.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
     let written = write::write_phases(&simple, facts.target_sm, parallel)?;
@@ -1011,7 +1036,12 @@ pub fn emit_phases_planned(
     if written.steps > threads {
         return Err(LoopsError::TooLarge.into());
     }
-    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &simple.in_place() };
+    let buffers = Buffers {
+        inputs: &inputs,
+        outputs: &outputs,
+        in_place: &simple.in_place(),
+        scalars: &scalars,
+    };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
 }
 
@@ -1023,7 +1053,7 @@ pub fn emit_sort(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<GeneratedKern
         return Err(LoopsError::TooLarge.into());
     }
     let sort::Sorting { written, threads, shared_bytes } = sort::write(sort, facts)?;
-    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &[] };
+    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &[], scalars: &[] };
     certified(Emitter::Sort, written, &buffers, (threads, shared_bytes), *facts)
 }
 
@@ -1032,6 +1062,7 @@ struct Buffers<'b> {
     inputs: &'b [Buffer],
     outputs: &'b [Buffer],
     in_place: &'b [(usize, usize)],
+    scalars: &'b [Ty],
 }
 
 /// The kernel of `written`, whose blocks have so many threads and so many bytes of shared memory, once its audits accept
@@ -1039,7 +1070,7 @@ struct Buffers<'b> {
 fn certified(
     emitter: Emitter,
     written: write::Written,
-    Buffers { inputs, outputs, in_place }: &Buffers<'_>,
+    Buffers { inputs, outputs, in_place, scalars }: &Buffers<'_>,
     (threads, shared_bytes): (u64, u64),
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
@@ -1056,12 +1087,15 @@ fn certified(
     let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Vec<_>>();
     let (arg_specs, ret_specs) = (specs(inputs), specs(outputs));
     let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
-    let mut param_roles = Vec::with_capacity(inputs.len() + outputs.len());
+    let mut param_roles = Vec::with_capacity(inputs.len() + outputs.len() + scalars.len());
     for nth in 0..inputs.len() {
         param_roles.push(FormalParamRole::DeviceArg(place(nth)?));
     }
     for nth in 0..outputs.len() {
         param_roles.push(FormalParamRole::DeviceRet(place(nth)?));
+    }
+    for ty in *scalars {
+        param_roles.push(if ty.bytes() == 8 { FormalParamRole::ScalarU64 } else { FormalParamRole::ScalarU32 });
     }
     let alias = |(output, input): &(usize, usize)| -> Result<AliasRule, LoopsError> {
         Ok(AliasRule { arg_index: place(*input)?, ret_index: place(*output)?, required: true })
@@ -1112,10 +1146,21 @@ fn certified(
     // short folds can therefore share a single probe.
     body.samples.fold_blocks = written.fold_edges.into_iter().map(|thread| (thread / threads) as u32).collect();
     body.samples.fold_blocks.dedup();
-    let pointer = |name: String| PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) };
+    let params = written
+        .params
+        .into_iter()
+        .zip(&abi.param_roles)
+        .map(|(name, role)| {
+            let ty = match role {
+                FormalParamRole::ScalarU32 => PtxType::U32,
+                _ => PtxType::U64,
+            };
+            PtxParam { name, kind: PtxParamKind::Scalar(ty) }
+        })
+        .collect();
     let kernel = PtxKernel {
         name: format!("rime_{kind}_{}", &digest[..16]),
-        params: written.params.into_iter().map(pointer).collect(),
+        params,
         directives: KernelDirectives { reqntid: Some([threads as u32, 1, 1]), ..KernelDirectives::default() },
         extern_shared_sym: (smem_bytes > 0).then(|| sort::SHARED.into()),
         reg_decls: written.registers,

@@ -242,24 +242,6 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
                     "f32"
                 }),
             }),
-            Stage4FamilyPlan::Recurrence {
-                stage,
-                decay,
-                dtype,
-                ..
-            } => {
-                let arithmetic = if rime_ptx::codegen::recurrence::recurrence_stage_uses_direct_pkd_intra_gram(
-                    stage, decay,
-                ) {
-                    "f32"
-                } else {
-                    mma_dtype_arithmetic(dtype)
-                };
-                Some(PlanDescription {
-                    family: "recurrence",
-                    arithmetic: Some(arithmetic),
-                })
-            }
         }
     } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
         let plan = Stage4AttentionPlan::decode(inner).ok()?;
@@ -1001,40 +983,7 @@ mod tests {
             })
         );
 
-        // 4a. Recurrence `IntraChunkSolve`: `PerKeyDim` uses direct FP32 Gram (`"f32"`), while
-        // `PerHead` uses tensor cores (`"bf16"`).
-        let mut rec_plan = Stage4FamilyPlan::Recurrence {
-            target_sm: TargetSm::Sm103a,
-            stage: rime_ptx::codegen::recurrence::RecurrenceStage::IntraChunkSolve,
-            decay: rime_ptx::codegen::recurrence::DecayKind::PerKeyDim,
-            delta_rule: true,
-            dtype: MmaDType::Bf16,
-            chunk_size: 64,
-            key_dim: 64,
-            value_block: 64,
-            stages: 2,
-            uses_pdl: false,
-            swizzle: rime_ptx::codegen::ir::SwizzleMode::B128,
-        };
-        assert_eq!(
-            describe_plan_bytes(&rec_plan.encode()),
-            Some(PlanDescription {
-                family: "recurrence",
-                arithmetic: Some("f32"),
-            })
-        );
-        if let Stage4FamilyPlan::Recurrence { ref mut decay, .. } = rec_plan {
-            *decay = rime_ptx::codegen::recurrence::DecayKind::PerHead;
-        }
-        assert_eq!(
-            describe_plan_bytes(&rec_plan.encode()),
-            Some(PlanDescription {
-                family: "recurrence",
-                arithmetic: Some("bf16"),
-            })
-        );
-
-        // 4b. Admitted SplitKGemv: tensor GEMV (`m=4`) -> `"bf16"`, vector GEMV (`m=1`) -> `"f32"`,
+        // 4. Admitted SplitKGemv: tensor GEMV (`m=4`) -> `"bf16"`, vector GEMV (`m=1`) -> `"f32"`,
         //     and mutating only `requested_tile_k=3` (unadmitted tile) propagates `None`.
         let tensor_gemv = plan_for(RegionPlanRequest {
             composite_name: crate::stage4_gemm::COMPOSITE_SPLITK_GEMV.into(),

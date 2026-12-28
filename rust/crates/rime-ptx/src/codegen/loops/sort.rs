@@ -133,12 +133,12 @@ impl Sort {
         }
         let pairs = self.of.iter().flat_map(|ty| [Buffer { ty: *ty, count: 1 }; 2]);
         let truth = [Buffer { ty: Ty::Pred, count: 1 }];
-        let Loops { inputs, outputs, parts, in_place } = &self.before;
+        let Loops { inputs, outputs, parts, in_place, scalars } = &self.before;
         let one = match &parts[..] {
             [part] => part.dims.is_empty() && part.fold.is_none() && part.stores.len() == 1,
             _ => false,
         };
-        if !one || !in_place.is_empty() || outputs[..] != truth || !pairs.eq(inputs.iter().copied()) {
+        if !one || !in_place.is_empty() || !scalars.is_empty() || outputs[..] != truth || !pairs.eq(inputs.iter().copied()) {
             return malformed("what says which element comes first is no truth of two of them");
         }
         parts[0].check(&self.before)
@@ -196,7 +196,7 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     // Where all there is fits in a smaller tile, it is that.
     let tile = if inside { largest.min((runs * to).next_power_of_two().max(32 * OWN)) } else { largest };
     let tensors = sort.of.len();
-    let (body, params) = Body::new(&sort.before, (tensors, tensors), count > i32::MAX as u64, facts.target_sm);
+    let (body, params) = Body::new(&sort.before, (tensors, tensors), &[], count > i32::MAX as u64, facts.target_sm);
     let offsets = sort.of.iter().scan(0, |next, ty| {
         let own = *next;
         *next += tile * ty.bytes();

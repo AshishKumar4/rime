@@ -645,33 +645,20 @@ pub(super) const fn token_stride(heads: u32, width: u32) -> u64 {
     heads as u64 * width as u64
 }
 
-/// A column of a row (`emit_row_address`): a register's, or one the emitter knows.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Column<'a> {
-    Of(&'a str),
-    At(u32),
-}
-
-/// `%rd_ptr`, the address of `col` (`Column`, an element of `element` bytes) of row `row` of `base`'s rows
-/// `row_bytes` apart: the row's place in 64 bits, rows of many heads' tokens lying further apart than a u32 reaches
-/// (`[B, T, H, D]`).
+/// `%rd_ptr`, the address of the column in register `col` (an element of `element` bytes) of row `row` of `base`'s
+/// rows `row_bytes` apart: the row's place in 64 bits, rows of many heads' tokens lying further apart than a u32
+/// reaches (`[B, T, H, D]`).
 pub(super) fn emit_row_address(
     body: &mut Vec<String>,
     base: &str,
     row: &str,
     row_bytes: u64,
-    col: Column<'_>,
+    col: &str,
     element: u32,
 ) {
     body.push(format!("cvt.u64.u32 %rd_off, {row};"));
     body.push(format!("mul.lo.u64 %rd_off, %rd_off, {row_bytes};"));
     body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
-    match col {
-        Column::Of(register) => {
-            body.push(format!("mul.wide.u32 %rd_off, {register}, {element};"));
-            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
-        }
-        Column::At(0) => {}
-        Column::At(at) => body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(at) * u64::from(element))),
-    }
+    body.push(format!("mul.wide.u32 %rd_off, {col}, {element};"));
+    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
 }

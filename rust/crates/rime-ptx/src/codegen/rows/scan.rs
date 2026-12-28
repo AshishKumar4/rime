@@ -16,7 +16,7 @@ use crate::codegen::rows::plan::{
     derive_row_warps, validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
+    PlainRowAbi, PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v4_global_load_to_f32, emit_warp_argmax_key_idx, finalize_planned_row_kernel,
     io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
@@ -97,19 +97,12 @@ fn plan_top_k_mask_inner(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads,
-        [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        plan.total_smem_bytes,
-    );
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: threads,
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: plan.total_smem_bytes,
+    });
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,
@@ -1212,29 +1205,21 @@ fn plan_chunked_prefix_scan_inner(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim });
     }
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads,
-        [
+    let grid2 = if channels_last {
+        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 2, div: threads, mul: 1, max: 65_535 }
+    } else {
+        GridDimRule::Fixed(1)
+    };
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: threads,
+        grid_rules: [
             GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::CeilDivArgDimClamped {
-                arg: 0,
-                dim: 1,
-                div: tile_elems,
-                mul: 1,
-                max: 65_535,
-            },
-            if channels_last {
-                GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 2, div: threads, mul: 1, max: 65_535 }
-            } else {
-                GridDimRule::Fixed(1)
-            },
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 1, div: tile_elems, mul: 1, max: 65_535 },
+            grid2,
         ],
-        plan.total_smem_bytes,
-    );
+        smem_bytes: plan.total_smem_bytes,
+    });
     let planned = plan_row_kernel(
         spec.target_sm,
         ReductionIoDType::F32,
