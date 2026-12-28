@@ -601,6 +601,30 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
     assert digest(RUSTFLAGS="-Copt-level=1") != digest() == digest(CARGO_TERM_COLOR="never")
 
 
+def test_the_auditors_digest_moves_with_an_audit_and_not_with_an_emitter(tmp_path: Path) -> None:
+    """The digest a run's audits are kept by (`tools/rust_inputs.py auditor-digest`) moves with each module that
+    `cfg(rime_auditor)` builds and each crate it depends on, not with a module that cfg leaves out."""
+    codegen = "rust/crates/rime-ptx/src/codegen"
+    moved = {f"{codegen}/protocol.rs": True, f"{codegen}/machine/mod.rs": True, "rust/crates/facts/src/lib.rs": True,
+             f"{codegen}/rows/norm.rs": False, f"{codegen}/certify.rs": False}
+    written = {**dict.fromkeys(moved, "first"), "rust/Cargo.lock": "", "rust/crates/facts/Cargo.toml": '[package]\nname = "facts"\n',
+               "rust/crates/rime-ptx/Cargo.toml": '[package]\nname = "rime-ptx"\n[dependencies]\nfacts = { path = "../facts" }\n',
+               f"{codegen}/mod.rs": "mod machine;\npub mod protocol;\n#[cfg(not(rime_auditor))]\npub mod rows;\n"
+                                    "#[cfg(not(any(miri, rime_auditor)))]\nmod certify;\n"}
+    for name, text in written.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+
+    def digest() -> str:
+        return subprocess.run([sys.executable, str(ROOT / "tools/rust_inputs.py"), "auditor-digest"], cwd=tmp_path, check=True,
+                              stdout=subprocess.PIPE, text=True).stdout
+
+    for name, moves in moved.items():
+        before = digest()
+        (tmp_path / name).write_text("second")
+        assert (digest() != before) == moves, name
+
+
 def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) -> None:
     """`rime/parts.json`: bumping the workspace's version, where a release does (its manifest and its locks),
     moves the digests of what reads its version, and no other."""

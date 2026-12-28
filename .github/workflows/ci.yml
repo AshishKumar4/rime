@@ -164,6 +164,12 @@ jobs:
           CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked --keep-going
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --doc --release --locked --no-fail-fast
 
+      # The digest that names the audits the test shards keep leaves the emitters out. This builds the auditor without them.
+      - name: Build the auditor without the emitters
+        run: |
+          sh tools/rust_toolchain.sh cargo rustc --manifest-path rust/Cargo.toml -p rime-ptx --lib --profile check --locked -- \
+            --cfg rime_auditor -A warnings
+
       - name: Run JAX on the PJRT plugin for the host
         run: |
           set -euo pipefail
@@ -310,15 +316,44 @@ jobs:
       - name: Set up ptxas environment
         run: python3 tools/ci/setup_env.py --mode test-run
 
+      # The audits this shard's kernels passed under the same auditor. A shard's tests are the same from run to run.
+      - name: Name the auditor
+        id: auditor
+        run: |
+          mkdir -p ~/.cache/dew/audited
+          echo "audits=rime-audited-$(python3 tools/rust_inputs.py auditor-digest)-${{ matrix.share }}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore its audits
+        id: audits
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/audited
+          key: ${{ steps.auditor.outputs.audits }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.auditor.outputs.audits }}
+
       - name: Rust workspace tests
         env:
           RIME_AUDIT: "1"
         run: |
+          export RIME_AUDITED="$HOME/.cache/dew/audited"
+          echo "AUDITS=$(ls "$RIME_AUDITED" | wc -l)" >> "$GITHUB_ENV"
           python3 tools/ci/test_bundle.py run \
             --bundle "$RUNNER_TEMP/rust-test-bundle/rust-tests.tar.zst" \
             --target-dir "$CARGO_TARGET_DIR" \
             --share "${{ matrix.share }}" \
             -- --nocapture
+
+      - name: Count the audits it added
+        id: added
+        if: ${{ !cancelled() }}
+        run: echo "audits=$(($(ls ~/.cache/dew/audited | wc -l) - AUDITS))" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Keep its audits
+        if: ${{ !cancelled() && steps.added.outputs.audits > 0 }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/audited
+          key: ${{ steps.audits.outputs.cache-primary-key }}
 
   # Native manylinux wheels: linux-x86_64 on branch/main when missing, and both linux-x86_64 + linux-aarch64 on release.
   packages:

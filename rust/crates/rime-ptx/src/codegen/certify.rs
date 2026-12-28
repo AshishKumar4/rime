@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 #[cfg(not(miri))]
 use std::sync::{LazyLock, OnceLock};
 #[cfg(not(miri))]
-use crate::codegen::cache::Cache;
+use crate::codegen::{audited, cache::Cache};
 
 #[cfg(not(miri))]
 use crate::codegen::abi::encode_formal_abi;
@@ -147,8 +147,8 @@ fn audit_protocol_enabled() -> bool {
     })
 }
 
-/// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
-/// printed text, which names the target.
+/// Runs [`audit_protocol`] unless this exact kernel already passed it, in this process or in a run before it
+/// ([`audited`]): `formal_abi` holds the digest of the printed text, which names the target.
 #[cfg(not(miri))]
 fn audit_once(
     kernel: &PtxKernel,
@@ -159,7 +159,17 @@ fn audit_once(
     let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
     // A kernel's turns are its emitter's to state: the same text audited for more of them proves nothing for fewer.
     let kernel_on_device = (digest, facts.max_smem_bytes, turns, kernel.body.samples.clone());
-    AUDITED.get_or_build(kernel_on_device, || audit_protocol(kernel, formal_abi, facts, turns))
+    let key = {
+        let (digest, smem, turns, samples) = &kernel_on_device;
+        blake3::hash(format!("{digest:?} {smem} {turns} {samples:?}").as_bytes())
+    };
+    AUDITED.get_or_build(kernel_on_device, || {
+        let audit = || audit_protocol(kernel, formal_abi, facts, turns);
+        match audited::directory() {
+            Some(dir) => audited::kept(dir, &key, audit),
+            None => audit(),
+        }
+    })
 }
 
 /// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to
