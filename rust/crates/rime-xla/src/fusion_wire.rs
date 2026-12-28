@@ -3666,8 +3666,9 @@ mod tests {
                 let out = add_raw_sw(&mut g, dg[0], du[0]);
                 g.outputs = vec![out, norm[1]];
 
-                // Direct Stage 4 admission of `b_parts=2 + hook + requested_splits=2` must decline.
-                let bad_req = RegionPlanRequest {
+                // Direct Stage 4 admission: the exact same `b_parts=2 + hook` request must be
+                // accepted with `requested_splits=1` and declined with `requested_splits=2`.
+                let mut sp_req = RegionPlanRequest {
                     target,
                     composite_name: "rime.gemm".into(),
                     composite_version: 1,
@@ -3676,20 +3677,25 @@ mod tests {
                         ("b_parts".into(), crate::wire::AttrValue::I64(2)),
                         ("epilogue".into(), crate::wire::AttrValue::Str("swiglu".into())),
                         ("hook".into(), crate::wire::AttrValue::Str(
-                            "h1 l2;lane 0;lane 1;sig 0;mul 0 2;mul 3 1;o 4 bf16".into(),
+                            "h1 l2;lane 0;lane 1;sigmoid 0;mul 0 2;mul 3 1;o 4 bf16".into(),
                         )),
-                        ("requested_splits".into(), crate::wire::AttrValue::I64(2)),
+                        ("requested_splits".into(), crate::wire::AttrValue::I64(1)),
                     ],
                     operands: vec![
-                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![512, 1024] },
-                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![1024, 1024] },
-                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![1024, 1024] },
+                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![512, 1024], minor_to_major: vec![] },
+                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![1024, 1024], minor_to_major: vec![] },
+                        TensorDesc { dtype: WireDtype::Bf16, dims: vec![1024, 1024], minor_to_major: vec![] },
                     ],
-                    results: vec![TensorDesc { dtype: WireDtype::Bf16, dims: vec![512, 1024] }],
+                    results: vec![TensorDesc { dtype: WireDtype::Bf16, dims: vec![512, 1024], minor_to_major: vec![] }],
                     has_inplace_accumulator: false,
                 };
                 assert!(
-                    matches!(plan_region(&bad_req).unwrap(), PlanOutcome::Declined(_)),
+                    matches!(plan_region(&sp_req).unwrap(), PlanOutcome::Accepted(_)),
+                    "b_parts=2 + valid SwiGLU hook + requested_splits=1 must be accepted"
+                );
+                sp_req.attrs.last_mut().unwrap().1 = crate::wire::AttrValue::I64(2);
+                assert!(
+                    matches!(plan_region(&sp_req).unwrap(), PlanOutcome::Declined(_)),
                     "b_parts=2 + epilogue hook + requested_splits=2 must be declined, not downgraded to 1"
                 );
 

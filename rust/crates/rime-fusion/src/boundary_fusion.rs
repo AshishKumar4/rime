@@ -2317,6 +2317,9 @@ fn try_fuse_attention_boundary(
         b.operands.push(SlotShape::bound(qn.weight, w_sh.dtype, w_sh.dims.clone()));
         set_attr(&mut b.attrs, "query_norm", AttrVal::Bool(true));
         set_attr(&mut b.attrs, "query_norm_eps", AttrVal::F64(qn.eps));
+        if qn.uses_pdl {
+            set_attr(&mut b.attrs, "uses_pdl", AttrVal::Bool(true));
+        }
         if qn.keeps_prologued {
             b.results.push(SlotShape::bound(
                 qn.normed_q,
@@ -2752,6 +2755,7 @@ struct MatchedQueryNorm {
     normed_q: ValueId,
     weight: ValueId,
     eps: f64,
+    uses_pdl: bool,
     keeps_prologued: bool,
     nodes: Vec<NodeId>,
 }
@@ -2785,8 +2789,8 @@ fn match_attention_query_norm(
         return None;
     }
     let parsed = parse_rmsnorm_fwd_attrs(attrs, false)?;
-    // `rime.attention(query_norm=true)` always uses `rsqrt.approx.f32` and has no PDL control.
-    if parsed.accurate || parsed.uses_pdl {
+    // `rime.attention(query_norm=true)` always uses `rsqrt.approx.f32`, so decline `accurate=true`.
+    if parsed.accurate {
         return None;
     }
     let raw_q = norm.operands[0];
@@ -2827,6 +2831,7 @@ fn match_attention_query_norm(
         normed_q: norm_y,
         weight,
         eps,
+        uses_pdl: parsed.uses_pdl,
         keeps_prologued,
         nodes,
     })
