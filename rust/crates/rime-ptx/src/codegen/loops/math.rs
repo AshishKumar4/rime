@@ -540,6 +540,13 @@ impl Writer {
         self.log_edges(false, &u, &val)
     }
 
+    /// `val`, but `of` where that is so small that a series that starts with it has nothing more to say.
+    fn unless_tiny(&mut self, of: &str, val: &str) -> String {
+        let size = self.w("abs.f64", &[of]);
+        let tiny = self.p("setp.lt.f64", &[&size, &f64_bits(1e-9)]);
+        self.w("selp.b64", &[of, val, &tiny])
+    }
+
     /// The 64-bit float `size`, which is not less than zero, with the sign of `of`.
     fn with_sign(&mut self, size: &str, of: &str) -> String {
         let sign = self.w("and.b64", &[of, "0x8000000000000000"]);
