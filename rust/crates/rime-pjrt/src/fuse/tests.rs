@@ -4539,24 +4539,41 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
     );
 
     // Small `[2, 16]` zero-seeded full-coverage DUS chain fused by `phase_after` must carry its
-    // `fresh` start key (`d0 -> d1`) and still elide the private zero fill cleanly.
+    // `fresh` start/end across both static completion (`d0 -> d1`) and a subsequent dynamic-index
+    // cache-row replacement (`d2` at runtime `idx`), eliding the private zero fill while matching
+    // Host bit-exact for both `idx = 0` and `idx = 1` (row 20845).
     let mut small = Maker::new(207343);
     let sr0 = small.param(Element::F32, &[1, 16]);
     let sr1 = small.param(Element::F32, &[1, 16]);
+    let srepl = small.param(Element::F32, &[1, 16]);
+    let sidx = small.param(Element::S32, &[]);
     let sz = small.splat(0, Element::F32, &[2, 16], 0);
     let si0 = small.splat(0, Element::S32, &[], 0);
     let si1 = small.splat(0, Element::S32, &[], 1);
     let sd0 = small.op(0, Op::DynamicUpdateSlice, &[sz, sr0, si0, si0], (Element::F32, &[2, 16]));
     let sd1 = small.op(0, Op::DynamicUpdateSlice, &[sd0, sr1, si1, si0], (Element::F32, &[2, 16]));
-    let s_prog = small.returns(&[sd1]);
-    let (s_compiled, s_found, s_want) = both_on(&s_prog, &mut small.random, B200);
-    assert_eq!(s_found, s_want, "small phase-fused DUS chain diverged from reference");
+    let sd2 = small.op(0, Op::DynamicUpdateSlice, &[sd1, srepl, sidx, si0], (Element::F32, &[2, 16]));
+    let s_prog = small.returns(&[sd2]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let s_compiled = compile(s_prog.clone(), &Options::default(), &target).expect("compile small dynamic-tail DUS");
     assert!(
         s_compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy | Action::Zero)),
-        "small phase-fused full-coverage DUS chain must elide its zero seed: {:?}",
+        "phase-fused full-coverage DUS + dynamic replacement must elide its zero seed: {:?}",
         s_compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
     );
     assert_eq!(s_compiled.steps.iter().map(|s| s.assembling.len()).sum::<usize>(), 1);
+    let s_host = compile(s_prog, &Options::default(), &Target::default()).expect("host small dynamic-tail DUS");
+    let r0_bytes = small.random.tensor(&s_compiled.tensors[s_compiled.inputs[0]].shape);
+    let r1_bytes = small.random.tensor(&s_compiled.tensors[s_compiled.inputs[1]].shape);
+    let repl_bytes = small.random.tensor(&s_compiled.tensors[s_compiled.inputs[2]].shape);
+    for idx in [0i32, 1i32] {
+        let given = vec![vec![r0_bytes.clone(), r1_bytes.clone(), repl_bytes.clone(), idx.to_le_bytes().to_vec()]];
+        assert_eq!(
+            run(&s_compiled, &given),
+            run(&s_host, &given),
+            "phase-fused DUS + dynamic replacement diverged at runtime idx={idx}"
+        );
+    }
 }
 
 /// Unbatched `[K, M] × [K, N]` contractions (`A^T @ B`, such as weight-gradient dots) route
