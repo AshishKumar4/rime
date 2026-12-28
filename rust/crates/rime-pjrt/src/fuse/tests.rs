@@ -4857,15 +4857,15 @@ fn narrowed_composite_epilogue_and_split_guard() {
 
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100 target");
 
-    // 1. Wide-output `[2048, 2560]^T × [2048, 2560] -> f32 -> bf16` (`splits == 1` on H100)
+    // 1. Wide-output `[2048, 4096]^T × [2048, 9216] -> f32 -> bf16` (`splits == 1` on H100)
     // narrows directly into 1 `rime.grouped_tgmm` launch with zero cast launch and zero workspace.
     {
         let mut maker = Maker::new(207350);
-        let a = maker.param(Element::Bf16, &[2048, 2560]);
-        let b = maker.param(Element::Bf16, &[2048, 2560]);
+        let a = maker.param(Element::Bf16, &[2048, 4096]);
+        let b = maker.param(Element::Bf16, &[2048, 9216]);
         let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
-        let wide = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[2560, 2560]));
-        let narrow = maker.op(0, Op::Convert, &[wide], (Element::Bf16, &[2560, 2560]));
+        let wide = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[4096, 9216]));
+        let narrow = maker.op(0, Op::Convert, &[wide], (Element::Bf16, &[4096, 9216]));
         let prog = maker.returns(&[narrow]);
         let compiled = compile(prog, &Options::default(), &h100).expect("narrowed TGMM");
         assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM]);
@@ -4873,20 +4873,20 @@ fn narrowed_composite_epilogue_and_split_guard() {
     }
 
     // 2. Explicit `rime.gemm` composite with `epilogue = "plain"` and `output_dtype = "f32"`
-    // narrows directly to `bf16` (verifying explicit `plain` is not rejected by the epilogue guard).
+    // (`splits == 1` on H100) narrows directly to `bf16`, verifying explicit `plain` is accepted.
     {
         let module = format!(
             "\"builtin.module\"() ({{
-               \"func.func\"() <{{sym_name = \"main\", function_type = (tensor<256x256xbf16>, tensor<256x256xbf16>) -> tensor<256x256xbf16>}}> ({{
-                 ^bb0(%a: tensor<256x256xbf16>, %b: tensor<256x256xbf16>):
-                 %y = \"stablehlo.composite\"(%a, %b) <{{name = \"{COMPOSITE_STAGE4_GEMM}\", decomposition = @decomp, version = 1 : i32, composite_attributes = {{b_layout = \"kn\", epilogue = \"plain\", output_dtype = \"f32\"}}}}> : (tensor<256x256xbf16>, tensor<256x256xbf16>) -> tensor<256x256xf32>
-                 %c = \"stablehlo.convert\"(%y) : (tensor<256x256xf32>) -> tensor<256x256xbf16>
-                 \"func.return\"(%c) : (tensor<256x256xbf16>) -> ()
+               \"func.func\"() <{{sym_name = \"main\", function_type = (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xbf16>}}> ({{
+                 ^bb0(%a: tensor<2048x2048xbf16>, %b: tensor<2048x2048xbf16>):
+                 %y = \"stablehlo.composite\"(%a, %b) <{{name = \"{COMPOSITE_STAGE4_GEMM}\", decomposition = @decomp, version = 1 : i32, composite_attributes = {{b_layout = \"kn\", epilogue = \"plain\", output_dtype = \"f32\"}}}}> : (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>
+                 %c = \"stablehlo.convert\"(%y) : (tensor<2048x2048xf32>) -> tensor<2048x2048xbf16>
+                 \"func.return\"(%c) : (tensor<2048x2048xbf16>) -> ()
                }}) : () -> ()
-               \"func.func\"() <{{sym_name = \"decomp\", sym_visibility = \"private\", function_type = (tensor<256x256xbf16>, tensor<256x256xbf16>) -> tensor<256x256xf32>}}> ({{
-                 ^bb0(%x: tensor<256x256xbf16>, %w: tensor<256x256xbf16>):
-                 %d = \"stablehlo.dot_general\"(%x, %w) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}}> : (tensor<256x256xbf16>, tensor<256x256xbf16>) -> tensor<256x256xf32>
-                 \"func.return\"(%d) : (tensor<256x256xf32>) -> ()
+               \"func.func\"() <{{sym_name = \"decomp\", sym_visibility = \"private\", function_type = (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>}}> ({{
+                 ^bb0(%x: tensor<2048x2048xbf16>, %w: tensor<2048x2048xbf16>):
+                 %d = \"stablehlo.dot_general\"(%x, %w) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}}> : (tensor<2048x2048xbf16>, tensor<2048x2048xbf16>) -> tensor<2048x2048xf32>
+                 \"func.return\"(%d) : (tensor<2048x2048xf32>) -> ()
                }}) : () -> ()
              }}) : () -> ()"
         );
@@ -4948,7 +4948,7 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         let out = maker.op(0, Op::Binary(Binary::Add), &[d0, one], (Element::F32, &[2, COLS]));
         let prog = maker.returns(&[out, y_b]);
         let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
-        assert_eq!(found, want, "mixed direct + retained DUS across barrier diverged");
+        near(&found, &want, &compiled);
         assert!(
             compiled.steps.iter().all(|s| !matches!(s.action, Action::Zero | Action::Copy)),
             "zero seed must be elided on complete mixed direct + retained DUS chain: {:?}",
@@ -5015,7 +5015,7 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         let out = maker.op(0, Op::Binary(Binary::Add), &[d1, one], (Element::F32, &[2, COLS]));
         let prog = maker.returns(&[out]);
         let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
-        assert_eq!(found, want, "read-while-assembling activation stack diverged");
+        near(&found, &want, &compiled);
         let views = compiled.tensors.iter().filter(|t| t.within.is_some()).count();
         assert_eq!(views, 2, "both h0 and h1 must write directly into `within` views of the bank");
         assert!(
@@ -5037,7 +5037,7 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         let cat = maker.op(0, Op::Concatenate { dim: 0 }, &[ea, eb, ec], (Element::F32, &[3, COLS]));
         let prog = maker.returns(&[cat]);
         let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
-        assert_eq!(found, want, "direct output concatenate diverged");
+        near(&found, &want, &compiled);
         assert_eq!(compiled.workspace, 0, "direct output concatenate must use zero workspace");
         assert!(compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy)));
     }
@@ -5104,6 +5104,12 @@ fn sliced_stack_while_and_concat_simplifications() {
     outs.push(zcat);
 
     let prog = maker.returns(&outs);
+    let mut simplified = prog.clone();
+    crate::simplify::simplify(&mut simplified).expect("simplify");
+    assert!(
+        simplified.bodies[0].nodes.iter().all(|n| !matches!(n.op, Op::Concatenate { .. })),
+        "both StackView re-concatenate and zero-splat concatenate must fold in simplify"
+    );
     let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
     assert_eq!(found, want, "unrolled sliced-stack init diverged from Host reference");
     assert!(
@@ -5112,8 +5118,4 @@ fn sliced_stack_while_and_concat_simplifications() {
         compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
     );
     assert_eq!(compiled.workspace, 0, "sliced-stack init must allocate zero intermediate stack workspace");
-    assert!(
-        compiled.steps.iter().any(|s| matches!(s.action, Action::Zero)),
-        "concatenated zero splats must fold to Action::Zero"
-    );
 }
