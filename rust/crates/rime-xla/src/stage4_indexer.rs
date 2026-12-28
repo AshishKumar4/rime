@@ -400,10 +400,16 @@ mod tests {
         let PlanOutcome::Accepted(dense_plan) = plan_region(&dense_req).unwrap() else {
             panic!("dense indexer_scores must be accepted");
         };
-        assert_eq!(IndexerPlan::decode(&dense_plan.backend_config).unwrap().encode(), dense_plan.backend_config);
+        let dense_dec = IndexerPlan::decode(&dense_plan.backend_config).unwrap();
+        assert_eq!(dense_dec.encode(), dense_plan.backend_config);
+        let dense_facts = device_facts(dense_dec.spec.target_sm, dense_dec.max_smem_bytes, dense_dec.sm_count).unwrap();
+        let dense_lp = plan_indexer_scores_with_facts(dense_dec.spec, dense_facts).unwrap().launch_plan;
         let dense_compiled = compile_kernel(&with_layouts(&dense_req, &dense_plan)).unwrap();
         assert_eq!(dense_compiled.launches.len(), 1);
-        assert_eq!(dense_compiled.launches[0].grid_dims, [2, 1, 2]);
+        assert_eq!(
+            dense_compiled.launches[0].grid_dims,
+            [192u32.div_ceil(dense_lp.block_kv), 64u32.div_ceil(dense_lp.block_q), 2]
+        );
 
         // 2. Paged F16 single-token decode (head-packed) with boundary-split `per=6, size=32` (`ceil(32/6)=6` entries/page,
         // `count = 8*32/6 = 42` default total_keys) + live + unaligned D=20.
