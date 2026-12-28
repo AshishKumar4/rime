@@ -1,4 +1,4 @@
 # Paired JAX fork wheels used by Rime's PJRT host and CUDA CI workflows, and by each release wheel's smoke test: Dew's
 # own pin, which has wheels for x86_64 and aarch64.
-jax==0.12.2.post52
-jaxlib==0.12.2.post52
+jax==0.12.2.post53
+jaxlib==0.12.2.post53
