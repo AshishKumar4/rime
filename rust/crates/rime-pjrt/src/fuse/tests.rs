@@ -4349,13 +4349,15 @@ fn copack_does_not_delay_view_read_past_intervening_donated_gemm() {
     // independent `send(x)` on another token branch must never reorder `recv` after `send`.
     let mut maker = Maker::new(207324);
     let x = maker.param(Element::F32, &[16]);
-    let t_recv = maker.op(0, Op::After, &[], (Element::Token, &[]));
-    let t_send = maker.op(0, Op::After, &[], (Element::Token, &[]));
-    let received = maker.value(Element::F32, vec![16]);
-    let t_recv_out = maker.value(Element::Token, Vec::new());
+    let token = Shape::token();
+    let tok = (token.element, token.dims.as_slice());
+    let t_recv = maker.op(0, Op::After, &[], tok);
+    let t_send = maker.op(0, Op::After, &[], tok);
+    let received = maker.value(Element::F32, &[16]);
+    let t_recv_out = maker.like(t_recv);
     maker.node(0, Op::Recv { channel: 1 }, &[t_recv], vec![received, t_recv_out]);
-    let t_send_out = maker.op(0, Op::Send { channel: 2 }, &[x, t_send], (Element::Token, &[]));
-    let done = maker.op(0, Op::After, &[t_recv_out, t_send_out], (Element::Token, &[]));
+    let t_send_out = maker.op(0, Op::Send { channel: 2 }, &[x, t_send], tok);
+    let done = maker.op(0, Op::After, &[t_recv_out, t_send_out], tok);
     maker.program.functions[0].params[0].alias = Some(0);
     let prog = maker.returns(&[received, done]);
     let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
