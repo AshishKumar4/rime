@@ -11,7 +11,7 @@
 mod stacks;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_canon::framing::to_hex;
@@ -1226,20 +1226,28 @@ impl Placer<'_> {
         }
         let cursor = AtomicUsize::new(0);
         let cache = &self.target.kernels;
+        let errors: Vec<Mutex<Option<Error>>> = (0..unique.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                let (unique, cursor, sku) = (&unique, &cursor, &sku);
+                let (unique, cursor, sku, errors) = (&unique, &cursor, &sku, &errors);
                 scope.spawn(move || {
                     loop {
                         let idx = cursor.fetch_add(1, Ordering::Relaxed);
                         let Some(plain) = unique.get(idx) else {
                             break;
                         };
-                        let _ = cache.plain(plain.clone(), device_target, sku.clone(), device);
+                        if let Err(err) = cache.plain(plain.clone(), device_target, sku.clone(), device) {
+                            *errors[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
                     }
                 });
             }
         });
+        for slot in errors {
+            if let Some(err) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
+            }
+        }
         Ok(bound)
     }
 

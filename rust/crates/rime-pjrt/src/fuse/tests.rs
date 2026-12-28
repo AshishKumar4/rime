@@ -4136,7 +4136,7 @@ fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once()
     let distinct_symbols: std::collections::HashSet<&str> =
         loop_launches.iter().map(|l| l.code.symbol.as_str()).collect();
     assert!(
-        distinct_symbols.len() <= 2 && distinct_symbols.len() < loop_launches.len(),
+        distinct_symbols.len() <= 3 && distinct_symbols.len() < loop_launches.len(),
         "4 unrolled layers must collapse into parameterized loop kernels, got {} distinct symbols across {} launches: {:?}",
         distinct_symbols.len(),
         loop_launches.len(),

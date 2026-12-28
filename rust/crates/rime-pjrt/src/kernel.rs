@@ -193,7 +193,9 @@ pub enum Plain {
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
 /// kernels ([`Kernels::plain`], keyed by `(DeviceTarget, sku, Plain)`), compiled once per key
-/// across concurrent threads for the lifetime of the backend.
+/// across concurrent threads for the lifetime of the backend. Keeping `Plain` IR keys directly
+/// avoids digest collisions and stays small in practice because parameterization collapses
+/// per-layer variants to a few dozen distinct entries per model/bucket.
 #[derive(Clone, Debug, Default)]
 pub struct Kernels {
     nodes: Arc<Cache<Vec<u8>, Found, Error>>,

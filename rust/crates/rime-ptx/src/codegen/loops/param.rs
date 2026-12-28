@@ -179,21 +179,38 @@ fn shift_part(part: &mut Part, delta: usize) {
 
 /// Builds a single parameterized `Loops` template and per-instance scalar argument vectors
 /// for a group of structurally matching `Loops` instances, returning `None` if all instances
-/// are already identical or hoisting is illegal/unprofitable.
+/// are already identical, if hoisting would break 16-byte vector alignment, or if hoisting
+/// exceeds parameter limits or legality checks.
 fn hoist_loops_group(instances: &[&Loops]) -> Option<(Loops, Vec<Vec<u64>>)> {
     if instances.len() < 2 || instances.iter().all(|each| *each == instances[0]) {
-        return None;
-    }
-    // Only parameterize loops without pre-existing caller-supplied scalars.
-    if !instances[0].scalars.is_empty() {
         return None;
     }
     let mut template = instances[0].clone();
     let mut pool = ScalarPool::new(template.scalars.len());
 
     // Pass 1: hoist varying `Node::Const` payloads across all parts first so index offsets
-    // with matching integer sequences reuse the same scalar parameter.
+    // with matching integer sequences reuse the same scalar parameter. Keep constants feeding
+    // the right-hand side of division, remainder, power, or shift as immediates so ptxas can
+    // still strength-reduce them.
     for (p_idx, part) in template.parts.iter_mut().enumerate() {
+        let mut pinned_rhs = vec![false; part.nodes.len()];
+        for node in &part.nodes {
+            if let Node::Binary(
+                super::Binary::Divide
+                | super::Binary::Remainder
+                | super::Binary::Power
+                | super::Binary::ShiftLeft
+                | super::Binary::ShiftRightArithmetic
+                | super::Binary::ShiftRightLogical,
+                _,
+                rhs,
+            ) = *node
+            {
+                if let Some(slot) = pinned_rhs.get_mut(rhs) {
+                    *slot = true;
+                }
+            }
+        }
         for (n_idx, node) in part.nodes.iter_mut().enumerate() {
             let Node::Const(ty, first_bits) = *node else {
                 continue;
@@ -207,6 +224,9 @@ fn hoist_loops_group(instances: &[&Loops]) -> Option<(Loops, Vec<Vec<u64>>)> {
                 .collect();
             if vals.iter().all(|&v| v == first_bits) {
                 continue;
+            }
+            if pinned_rhs[n_idx] {
+                return None;
             }
             let param_id = pool.alloc_const(ty, vals);
             *node = Node::Param(param_id);
