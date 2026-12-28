@@ -309,8 +309,18 @@ class CiMatrixDerivationTests(TestCase):
             venv_py.symlink_to(base_py)
 
             zig_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "ziglang"
-            cuda_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "nvidia" / "cu13"
-            clang_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "clang" / "native"
+            site = root / "ci-venv" / "lib" / "python3.12" / "site-packages"
+            for sub, hdr in (("cuda_runtime", "cuda.h"), ("cuda_nvcc", "crt/host_defines.h"), ("curand", "curand.h")):
+                target = site / "nvidia" / sub / "include" / hdr
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("#define CUDA_VERSION 12080\n", encoding="utf-8")
+            from ci.setup_env import stage_cuda_headers
+
+            cuda_dir = stage_cuda_headers(site, root / "cuda-12.8")
+            self.assertTrue((cuda_dir / "include" / "cuda.h").is_file())
+            self.assertTrue((cuda_dir / "include" / "curand.h").is_file())
+            self.assertTrue((cuda_dir / "include" / "crt" / "host_defines.h").is_file())
+            clang_dir = site / "clang" / "native"
             env_lines, path_entries = build_env_and_path(
                 mode="packages",
                 venv_python=venv_py,
