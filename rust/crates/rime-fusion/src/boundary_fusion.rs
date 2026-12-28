@@ -2036,12 +2036,12 @@ fn try_fuse_attention_delta(
 
     let mut b = BoundaryBuilder::new(graph, anchor_id, orig_attrs);
 
-    // Step A: Unwrap BSHD -> BHSD on plain ungated non-deterministic output-form `delta`.
+    // Step A: Unwrap BSHD -> BHSD on non-deterministic output-form `delta` (both ungated and gated).
+    let expected_results = if has_gate { 3 } else { 1 };
     if is_bhsd
-        && !has_gate
         && !deterministic
         && node.operands.len() == delta_o_at + 2
-        && node.results.len() == 1
+        && node.results.len() == expected_results
         && let (Some(q_ch), Some(k_ch), Some(do_ch)) = (
             unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[0]),
             unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[1]),
@@ -2052,6 +2052,11 @@ fn try_fuse_attention_delta(
             None
         } else {
             unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[2])
+        };
+        let gate_ch = if has_gate {
+            unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[qkv_count])
+        } else {
+            None
         };
         let q_dt = graph.value_shape(q_ch.bshd_val).dtype;
         // `O` may carry a widening `Convert(Q.dtype -> F32)` either after or before `Transpose -> Reshape`.
@@ -2072,6 +2077,25 @@ fn try_fuse_attention_delta(
         let [batch, sq, hq, _dq] = q_ch.dims;
         let [bk, sk, hkv, _dk] = k_ch.dims;
         let dv = v_ch.as_ref().map_or(do_ch.dims[3], |v| v.dims[3]);
+        let gate_outs = if has_gate {
+            let do_un = unwrap_bhsd_to_bshd_output(graph, index, claimed, node.results[1], batch, hq);
+            let dg = unwrap_bhsd_to_bshd_output(graph, index, claimed, node.results[2], batch, hq);
+            do_un.zip(dg)
+        } else {
+            None
+        };
+        let gate_ok = match (&gate_ch, &gate_outs) {
+            (None, None) if !has_gate => true,
+            (Some(g), Some((do_un, dg))) if has_gate => {
+                g.dims[0] == batch
+                    && g.dims[1] == sq
+                    && g.dims[2] == hq
+                    && (g.dims[3] == dv || g.dims[3] == 1)
+                    && do_un.dims == [batch, sq, hq, dv]
+                    && dg.dims == g.dims
+            }
+            _ => false,
+        };
         let stats_ok = b.operands[grads_at + 1].composite_dims.as_slice() == [batch * hq, sq]
             && b.operands[grads_at + 2].composite_dims.as_slice() == [batch * hq, sq]
             && b.operands[delta_o_at + 1].composite_dims.as_slice() == [batch * hq, sq]
@@ -2081,7 +2105,8 @@ fn try_fuse_attention_delta(
             && hkv > 0
             && hq.is_multiple_of(hkv)
             && stats_ok
-            && attention_attrs_allow_bshd_rewrite(orig_attrs, hq, false)
+            && gate_ok
+            && attention_attrs_allow_bshd_rewrite(orig_attrs, hq, true)
             && v_ch.as_ref().is_none_or(|v| v.dims[0] == batch && v.dims[1] == sk && v.dims[2] == hkv)
             && do_ch.dims == [batch, sq, hq, dv]
             && let Some(ref o_ch) = o_tr
@@ -2092,19 +2117,34 @@ fn try_fuse_attention_delta(
             if let Some(ref v) = v_ch {
                 b.operands[2] = SlotShape::bound(v.bshd_val, graph.value_shape(v.bshd_val).dtype, v.dims.to_vec());
             }
+            if let Some(ref g) = gate_ch {
+                b.operands[qkv_count] =
+                    SlotShape::bound(g.bshd_val, graph.value_shape(g.bshd_val).dtype, g.dims.to_vec());
+            }
             b.operands[grads_at] = SlotShape::bound(do_ch.bshd_val, graph.value_shape(do_ch.bshd_val).dtype, do_ch.dims.to_vec());
             b.operands[grads_at + 1].composite_dims = vec![batch, hq, sq];
             b.operands[grads_at + 2].composite_dims = vec![batch, hq, sq];
             b.operands[delta_o_at] = SlotShape::bound(o_ch.bshd_val, graph.value_shape(o_ch.bshd_val).dtype, o_ch.dims.to_vec());
             b.operands[delta_o_at + 1].composite_dims = vec![batch, hq, sq];
             b.results[0].composite_dims = vec![batch, hq, sq];
+            if let Some((do_un, dg)) = gate_outs {
+                b.results[1] = SlotShape::bound(do_un.bshd_val, graph.value_shape(do_un.bshd_val).dtype, do_un.dims.to_vec());
+                b.results[2] = SlotShape::bound(dg.bshd_val, graph.value_shape(dg.bshd_val).dtype, dg.dims.to_vec());
+                b.replaced_nodes.extend(&do_un.nodes);
+                b.replaced_nodes.extend(&dg.nodes);
+                b.saved_bytes = b
+                    .saved_bytes
+                    .saturating_add(do_un.bytes.saturating_mul(2))
+                    .saturating_add(dg.bytes.saturating_mul(2));
+                b.saved_launches += 2;
+            }
             absorb_private_bshd_chains(
                 graph,
                 index,
                 &mut b.replaced_nodes,
                 &mut b.saved_bytes,
                 &mut b.saved_launches,
-                [Some(&q_ch), Some(&k_ch), v_ch.as_ref(), Some(&do_ch), Some(o_ch)],
+                [Some(&q_ch), Some(&k_ch), v_ch.as_ref(), gate_ch.as_ref(), Some(&do_ch), Some(o_ch)],
             );
             set_attr(&mut b.attrs, "layout", AttrVal::Str("bshd".to_owned()));
             set_attr(&mut b.attrs, "heads", AttrVal::I64(hq as i64));
@@ -2137,8 +2177,9 @@ fn try_fuse_attention_delta(
 }
 
 /// Absorbs BSHD<->BHSD input/output transpose chains on `rime.attention(direction="backward")`
-/// (`Q`, `K`, `[V]`, `[gate]`, `dO` inputs and `dQ`, `[dK, dV]` outputs), updating `LSE`/`lse_tail`/`D`
+/// (`Q`, `K`, `[V]`, `dO` inputs and `dQ`, `[dK, dV]` outputs), updating `LSE`/`lse_tail`/`D`
 /// and optional zero-initialized `dQ_zeros` slot dims to the `[B, Hq, Sq]` / `[B, Sq, Hq, D]` BSHD ABI.
+/// Note: gated attention routes its gate backward through `direction="delta"` (`attention/mod.rs:1060-1066`).
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_attention_backward_bshd(
     graph: &Graph,
@@ -2148,16 +2189,17 @@ fn try_fuse_attention_backward_bshd(
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
-    if !matches!(attr_str(orig_attrs, "layout"), None | Some("bhsd")) {
+    if !matches!(attr_str(orig_attrs, "layout"), None | Some("bhsd"))
+        || attr_str(orig_attrs, "gate").is_some()
+    {
         return None;
     }
     let values_in_key = attr_str(orig_attrs, "values") == Some("key");
-    let has_gate = attr_str(orig_attrs, "gate").is_some();
     let dq_only = attr_str(orig_attrs, "grads") == Some("dq");
     let node = graph.node(anchor_id);
     let qkv_count = 2 + usize::from(!values_in_key);
-    let d_out_idx = qkv_count + usize::from(has_gate);
-    // Backward handles exact Q, K, [V], [gate], dO, LSE, lse_tail, D, [dQ_zeros] operands and dQ[, dK, dV] results.
+    let d_out_idx = qkv_count;
+    // Backward handles exact Q, K, [V], dO, LSE, lse_tail, D, [dQ_zeros] operands and dQ[, dK, dV] results.
     let expected_results = if dq_only { 1 } else { 3 };
     if !(node.operands.len() == d_out_idx + 4 || node.operands.len() == d_out_idx + 5)
         || node.results.len() != expected_results
@@ -2172,11 +2214,6 @@ fn try_fuse_attention_backward_bshd(
     } else {
         Some(unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[2])?)
     };
-    let gate_ch = if has_gate {
-        Some(unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[qkv_count])?)
-    } else {
-        None
-    };
     let do_ch = unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[d_out_idx])?;
     let [b, sq, hq, dq] = q_ch.dims;
     let [bk, sk, hkv, _dk] = k_ch.dims;
@@ -2184,11 +2221,8 @@ fn try_fuse_attention_backward_bshd(
     if b != bk
         || hkv == 0
         || !hq.is_multiple_of(hkv)
-        || !attention_attrs_allow_bshd_rewrite(orig_attrs, hq, true)
+        || !attention_attrs_allow_bshd_rewrite(orig_attrs, hq, false)
         || v_ch.as_ref().is_some_and(|v| v.dims[0] != b || v.dims[1] != sk || v.dims[2] != hkv)
-        || gate_ch
-            .as_ref()
-            .is_some_and(|g| g.dims[0] != b || g.dims[1] != sq || g.dims[2] != hq || (g.dims[3] != dv && g.dims[3] != 1))
         || do_ch.dims != [b, sq, hq, dv]
     {
         return None;
@@ -2211,10 +2245,6 @@ fn try_fuse_attention_backward_bshd(
     operands[1] = SlotShape::bound(k_ch.bshd_val, graph.value_shape(k_ch.bshd_val).dtype, k_ch.dims.to_vec());
     if let Some(ref v) = v_ch {
         operands[2] = SlotShape::bound(v.bshd_val, graph.value_shape(v.bshd_val).dtype, v.dims.to_vec());
-    }
-    if let Some(ref g) = gate_ch {
-        operands[qkv_count] =
-            SlotShape::bound(g.bshd_val, graph.value_shape(g.bshd_val).dtype, g.dims.to_vec());
     }
     operands[d_out_idx] =
         SlotShape::bound(do_ch.bshd_val, graph.value_shape(do_ch.bshd_val).dtype, do_ch.dims.to_vec());
@@ -2268,14 +2298,7 @@ fn try_fuse_attention_backward_bshd(
         &mut replaced_nodes,
         &mut saved_bytes,
         &mut saved_launches,
-        [
-            Some(&q_ch),
-            Some(&k_ch),
-            v_ch.as_ref(),
-            gate_ch.as_ref(),
-            Some(&do_ch),
-            extra_dq_init_ch.as_ref(),
-        ],
+        [Some(&q_ch), Some(&k_ch), v_ch.as_ref(), Some(&do_ch), extra_dq_init_ch.as_ref()],
     );
 
     let mut attrs = orig_attrs.to_vec();
