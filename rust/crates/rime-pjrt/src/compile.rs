@@ -65,8 +65,8 @@ pub struct Target {
 }
 
 /// Default CUDA driver PTX ISA ceiling shared by live CUDA devices and offline AOT compilation
-/// when no explicit `driver_ptx` topology option is supplied.
-pub const DEFAULT_DRIVER_PTX: (u16, u16) = (9, 0);
+/// when no explicit `driver_ptx` topology option is supplied (CUDA 12.8 -> PTX 8.7).
+pub const DEFAULT_DRIVER_PTX: (u16, u16) = (8, 7);
 
 /// Parses a `"major.minor"` PTX ISA version string (such as `"9.0"` or `"8.8"`).
 fn parse_ptx_version(text: &str) -> Result<(u16, u16), Error> {

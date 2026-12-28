@@ -357,29 +357,13 @@ impl DeviceHandle {
     }
 }
 
-/// Builds the `PJRT_NamedValue` attribute list and backing capability string for one device.
-fn device_attributes_for(target: &Target, location: Location) -> (String, Vec<PJRT_NamedValue>) {
-    let dev = target.device.as_ref();
-    let capability = dev.map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
-    let mut attrs = attributes(dev, &capability);
-    if target.topology.described() {
-        attrs.push(PJRT_NamedValue {
-            struct_size: PJRT_NamedValue::SIZE,
-            extension_start: null_mut(),
-            name: b"slice_index".as_ptr().cast(),
-            name_size: b"slice_index".len(),
-            type_: PJRT_NamedValue_kInt64,
-            value: PJRT_NamedValue_Value { int64_value: location.partition.into() },
-            value_size: 1,
-        });
-    }
-    (capability, attrs)
-}
-
-/// What a device of `target` says of itself by name, as XLA's CUDA devices do: its compute capability, `major.minor`
-/// (in `capability`, whose bytes stay where they are as long as it does), and how many multiprocessors it has.
-fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_NamedValue> {
-    let named = |name: &'static str, type_, value, value_size| PJRT_NamedValue {
+fn named_attr(
+    name: &'static str,
+    type_: PJRT_NamedValue_Type,
+    value: PJRT_NamedValue_Value,
+    value_size: usize,
+) -> PJRT_NamedValue {
+    PJRT_NamedValue {
         struct_size: PJRT_NamedValue::SIZE,
         extension_start: null_mut(),
         name: name.as_ptr().cast(),
@@ -387,16 +371,45 @@ fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_Named
         type_,
         value,
         value_size,
-    };
+    }
+}
+
+/// Builds the `PJRT_NamedValue` attribute list and backing capability string for one device.
+fn device_attributes_for(target: &Target, location: Location) -> (String, Vec<PJRT_NamedValue>) {
+    let dev = target.device.as_ref();
+    let capability = dev.map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
+    let mut attrs = attributes(dev, &capability);
+    if let Some(bytes) = target.memory.filter(|&b| b > 0).and_then(|b| i64::try_from(b).ok()) {
+        attrs.push(named_attr(
+            "memory_bytes",
+            PJRT_NamedValue_kInt64,
+            PJRT_NamedValue_Value { int64_value: bytes },
+            1,
+        ));
+    }
+    if target.topology.described() {
+        attrs.push(named_attr(
+            "slice_index",
+            PJRT_NamedValue_kInt64,
+            PJRT_NamedValue_Value { int64_value: location.partition.into() },
+            1,
+        ));
+    }
+    (capability, attrs)
+}
+
+/// What a device of `target` says of itself by name, as XLA's CUDA devices do: its compute capability, `major.minor`
+/// (in `capability`, whose bytes stay where they are as long as it does), and how many multiprocessors it has.
+fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_NamedValue> {
     target.map_or_else(Vec::new, |target| {
         vec![
-            named(
+            named_attr(
                 "compute_capability",
                 PJRT_NamedValue_kString,
                 PJRT_NamedValue_Value { string_value: capability.as_ptr().cast() },
                 capability.len(),
             ),
-            named("core_count", PJRT_NamedValue_kInt64, PJRT_NamedValue_Value { int64_value: target.sm_count.into() }, 1),
+            named_attr("core_count", PJRT_NamedValue_kInt64, PJRT_NamedValue_Value { int64_value: target.sm_count.into() }, 1),
         ]
     })
 }
