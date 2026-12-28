@@ -2316,7 +2316,8 @@ impl Maker<'_> {
         );
         let oob_t = self.all(key_el, &[t], t as i64);
         let bucket = self.select(valid, raw_bucket, oob_t);
-        let is_leader = self.binary(Binary::And, valid, self.compare(Compare::Eq, bucket, iota_t));
+        let is_own = self.compare(Compare::Eq, bucket, iota_t);
+        let is_leader = self.binary(Binary::And, valid, is_own);
         let uniq_idx = self.select(is_leader, idx_flat, v_const);
 
         // 6. Accumulate duplicates into compact `zeros[T, window...]` with the original Scatter_Add
