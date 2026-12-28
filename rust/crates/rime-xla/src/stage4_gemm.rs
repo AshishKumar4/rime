@@ -2737,12 +2737,31 @@ mod tests {
         );
         assert!(b300_plan.output_aliases.is_empty());
         assert!(b300_res.entry_symbol.starts_with("rime_gemm_bf16_"));
-        assert_eq!(b300_res.tma_descriptors.len(), 3);
+        assert_eq!(
+            b300_res.tma_descriptors.iter().filter(|t| !t.is_result).count(),
+            2,
+            "symbol={} tmas={:?}",
+            b300_res.entry_symbol,
+            b300_res.tma_descriptors,
+        );
         assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2));
-        assert!(!b300_res.tma_descriptors[0].is_result && !b300_res.tma_descriptors[1].is_result);
-        assert!(b300_res.tma_descriptors[2].is_result);
         assert!(b300_res.use_pdl);
         assert!(matches!(b300_res.payload, CompiledKernelPayload::Ptx(_)));
+        // Full-SM-fill B300 dense BF16 selects a 32B-aligned tile and emits 2D TMA output store (`TmaOutput(0)`).
+        let (_, b300_full) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[4096, 1024], false),
+                tensor(Dtype::Bf16, &[4096, 1024], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[4096, 4096], false)],
+            vec![("uses_pdl".into(), AttrValue::Bool(true))],
+            false,
+        );
+        assert_eq!(b300_full.tma_descriptors.len(), 3);
+        assert!(!b300_full.tma_descriptors[0].is_result && !b300_full.tma_descriptors[1].is_result);
+        assert!(b300_full.tma_descriptors[2].is_result);
 
         // 2. H100 BF16 SwiGLU packed epilogue (`[M, 2N] -> [M, N]`) with 2D TMA.
         let (h100_swiglu_plan, h100_swiglu) = plan_and_compile(

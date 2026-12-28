@@ -837,7 +837,7 @@ mod tests {
                     .unwrap();
                 (
                     "tmap_out",
-                    ParamVal::Swizzled(
+                    ParamVal::Writable(Box::new(ParamVal::Swizzled(
                         Box::new(ParamVal::Tma2d {
                             buf,
                             rows,
@@ -847,7 +847,7 @@ mod tests {
                             elem_bytes,
                         }),
                         map.swizzle,
-                    ),
+                    ))),
                 )
             }
             None => ("p_out", ParamVal::Buf(buf)),
@@ -15214,7 +15214,7 @@ mod tests {
                 &kern.ptx_text, [lp.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
                 &[
                     ("p_a", ParamVal::Buf(0)),
-                    ("tmap_w", ParamVal::Tma3d { buf: 1, d2: g, d1: n, d0: k, box_d1: w_exp.box_dim[1], box_d0: w_exp.box_dim[0], elem_bytes: 2 }),
+                    ("tmap_w", ParamVal::Tma3d { buf: 1, batches: g, rows: n, cols: k, box_rows: w_exp.box_dim[1], box_cols: w_exp.box_dim[0], elem_bytes: 2 }),
                     ("p_offsets", ParamVal::Buf(2)),
                     ("p_gather", ParamVal::Buf(3)),
                     ("p_acc_in", ParamVal::Buf(4)),
