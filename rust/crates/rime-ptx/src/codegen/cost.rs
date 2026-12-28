@@ -27,7 +27,7 @@ use crate::codegen::attention::plan::{
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
+use crate::codegen::gemm::epilogue::{derive_gemm_plan_for_layout, derive_gemm_plan_for_layout_cluster};
 use crate::codegen::gemm::grouped::{TgmmLoads, tgmm_mn_copy_vectorizes};
 use crate::codegen::gemm::hooked::{Hooked, Hooks, Read, Role};
 use crate::codegen::gemm::plan::{
@@ -214,7 +214,7 @@ fn grouped_m_tiles(req: &GemmPlanRequest, tile_m: u32) -> u64 {
 fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
     Some(match req.kind {
         GemmKernelKind::Dense => u64::from(req.m.div_ceil(plan.tile_m))
-            * u64::from(req.n.div_ceil(plan.tile_n))
+            * u64::from(req.n.div_ceil(plan.tile_n * plan.blackwell_a_mcast_peers()))
             * u64::from(plan.splits.max(1)),
         GemmKernelKind::GroupedGmm => {
             grouped_m_tiles(req, plan.tile_m) * u64::from(req.n.div_ceil(plan.tile_n))
@@ -1227,11 +1227,17 @@ fn gemm_work(
         raw.unwrap_or(RawOperand::Elements(req.dtype)).row_bytes(depth).map(f64::from)
     };
     let b_row = |depth| if weights { Some(weight_bytes(req.scale_mode, depth)) } else { row(reads.b, depth) };
+    let bw_a_peers = i64::from(plan.blackwell_a_mcast_peers());
     let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
             let groups = product_groups(req);
             let tm = i64::try_from(grouped_m_tiles(req, plan.tile_m)).ok()?;
-            let tn = tiles(req.n, plan.tile_n);
+            let tn = i64::from(
+                req.n
+                    .div_ceil(plan.tile_n)
+                    .div_ceil(plan.blackwell_a_mcast_peers())
+                    .saturating_mul(plan.blackwell_a_mcast_peers()),
+            );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
             let ops = f64::from(req.m) * row(reads.a, req.k)?
                 + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
@@ -1287,7 +1293,7 @@ fn gemm_work(
     // clip only at global `M`.
     let (a_lying, b_lying) = match req.kind {
         GemmKernelKind::Dense => (
-            tiles_n as f64 * f64::from(req.m) * row(reads.a, req.k)?,
+            (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * row(reads.a, req.k)?,
             tiles_m as f64 * f64::from(req.n) * b_row(req.k)?,
         ),
         GemmKernelKind::GroupedGmm => {
@@ -1407,8 +1413,9 @@ fn gemm_work(
         expand_weights(req, facts, codes, &mut tensor);
     } else if stages_rows(*req, family) {
         // `staging.rs::emit_settle_read` runs on `SETTLE_THREADS` (64 threads / 2 warps) in the
-        // producer warpgroup across ALL `staged_elems` (padding elements are masked via `selp.f32`
-        // after running the hook); `Along::N` (`b_kn` on operand B) skips column-run hoisting.
+        // producer warpgroup, short-circuiting out-of-bounds padded rows (`row >= M` / `row >= N`)
+        // to zero without loading side operands or executing hook ALU; `Along::N` (`b_kn` on B)
+        // skips column-run hoisting.
         let a_staged = !plan.uses_tma;
         let b_staged = !plan.b_uses_tma;
         moved = f64::from(u8::from(a_staged)) * a_lying + f64::from(u8::from(b_staged)) * b_lying;
@@ -1416,9 +1423,13 @@ fn gemm_work(
             copier_threads = SETTLE_THREADS;
             let staged_a_elems = steps * f64::from(a_rows) * f64::from(plan.tile_k);
             let staged_b_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
-            for (is_staged, raw, hook_read, staged_elems, lying_bytes, op_rows, allow_hold) in [
-                (a_staged, reads.a, read_hooks.a, staged_a_elems, a_lying, a_rows, true),
-                (b_staged, reads.b, read_hooks.b, staged_b_elems, b_lying, plan.tile_n, !b_kn),
+            let a_row_fill = (f64::from(req.m) / (tiles_m as f64 * f64::from(a_rows)).max(1.0)).min(1.0);
+            let b_row_fill = (f64::from(req.n) / (tiles_n as f64 * f64::from(plan.tile_n)).max(1.0)).min(1.0);
+            let active_a_elems = staged_a_elems * a_row_fill;
+            let active_b_elems = staged_b_elems * b_row_fill;
+            for (is_staged, raw, hook_read, staged_elems, active_elems, lying_bytes, op_rows, allow_hold) in [
+                (a_staged, reads.a, read_hooks.a, staged_a_elems, active_a_elems, a_lying, a_rows, true),
+                (b_staged, reads.b, read_hooks.b, staged_b_elems, active_b_elems, b_lying, plan.tile_n, !b_kn),
             ] {
                 if !is_staged {
                     continue;
@@ -1442,18 +1453,18 @@ fn gemm_work(
                         RawOperand::Elements(MmaDType::Tf32) => (0.0, 0.0),
                         _ => (0.0, 1.0),
                     };
-                    let int_e = (widen_int + prof.int_ops) * staged_elems;
-                    let fp_e = prof.fp_ops * staged_elems;
-                    let sp_e = prof.special_ops * staged_elems;
-                    let cv_e = (widen_conv + narrow_conv + prof.convs) * staged_elems;
-                    let sb_e = prof.side_bytes * staged_elems;
+                    let int_e = (widen_int + prof.int_ops) * active_elems;
+                    let fp_e = prof.fp_ops * active_elems;
+                    let sp_e = prof.special_ops * active_elems;
+                    let cv_e = (widen_conv + narrow_conv + prof.convs) * active_elems;
+                    let sb_e = prof.side_bytes * active_elems;
                     producer_work.integer_operations += int_e;
                     producer_work.operations += fp_e;
                     producer_work.exponentials += sp_e;
                     producer_work.conversions += cv_e;
                     extra_l2_bytes += sb_e;
-                    l1_stall_ops += prof.l1_stall_ops * staged_elems;
-                    l2_stall_ops += prof.l2_stall_ops * staged_elems;
+                    l1_stall_ops += prof.l1_stall_ops * active_elems;
+                    l2_stall_ops += prof.l2_stall_ops * active_elems;
                 }
             }
             producer_work.l2_bytes = extra_l2_bytes;
@@ -1786,7 +1797,8 @@ fn tma_ring_service(
     });
 
     let cta_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-    let local_a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan);
+    let local_a_rows =
+        crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) / plan.blackwell_a_mcast_peers();
     let local_b_rows = plan.tile_n / cta_div;
     let placed_row = u64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
     let raw_row = |raw: Option<RawOperand>| -> Option<u64> {
@@ -1909,7 +1921,7 @@ fn tma_ring_service(
     };
     let loop_s = f64::from(triple_steps) * k96_s + f64::from(rem_steps) * k64_s;
     let total_tiles = gemm_tiles(req, plan)?;
-    let active_clusters = (plan.active_ctas / cta_div).max(1);
+    let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
     let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
     let drain_share = if plan.tmem_turns > 1 { 1.0 / tiles_per_cta } else { 1.0 };
     let ring_starved = k_steps > plan.stages
@@ -2239,6 +2251,7 @@ type DenseGemmCacheKey = (
     bool,
 );
 type TileTriple = (u32, u32, u32);
+type TileChoice = (u32, u32, u32, u32);
 
 /// How a tile's plan walks its K steps at a tie of rank keys: pipelined Hopper rings (`stages >= 3`,
 /// `wgmma.wait_group 1`) ahead of per-step draining rings (`stages < 3`, `wgmma.wait_group 0`), then
@@ -2251,11 +2264,11 @@ struct RankedGemmTiles {
     /// Legal `part_rows == false` tile overrides sorted stably by CM02 rank key, then by the
     /// deepest in-flight K depth and the fewer K steps (`None` denotes the planner's own
     /// un-overridden `req`, inserted first so it stands at a full tie).
-    tiles: Vec<Option<TileTriple>>,
+    tiles: Vec<Option<TileChoice>>,
     /// Whether any `part_rows == true` fallback candidates exist; scored lazily in `part_rows`
     /// only if no tile in `tiles` is admitted.
     has_part_rows: bool,
-    part_rows: OnceLock<Result<Vec<Option<TileTriple>>, GemmPlanError>>,
+    part_rows: OnceLock<Result<Vec<Option<TileChoice>>, GemmPlanError>>,
 }
 
 const RANK_CACHE_CAPACITY: usize = 4096;
@@ -2406,8 +2419,10 @@ fn gemm_tile(
     b_layout: (bool, u8),
     reads: GemmReads,
     scratch: bool,
+    requested_cluster: u32,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    let (mut plan, swizzle) = derive_gemm_plan_for_layout(req, facts, b_layout, reads)?;
+    let (mut plan, swizzle) =
+        derive_gemm_plan_for_layout_cluster(req, facts, b_layout, reads, requested_cluster)?;
     if req.kind.is_dense() {
         let family = plan.exec_family();
         match family {
@@ -2425,8 +2440,8 @@ fn gemm_tile(
     Ok((plan, swizzle))
 }
 
-type ScoredTile = (f64, KWalk, Option<TileTriple>);
-type RankedPass = (Option<GemmPlanError>, Vec<Option<TileTriple>>, bool);
+type ScoredTile = (f64, KWalk, Option<TileChoice>);
+type RankedPass = (Option<GemmPlanError>, Vec<Option<TileChoice>>, bool);
 
 fn rank_dense_gemm_tiles_pass(
     req: GemmPlanRequest,
@@ -2477,9 +2492,10 @@ fn rank_dense_gemm_tiles_pass(
     } else {
         u32::MAX
     };
+    let eff_tile_rows = crate::codegen::gemm::plan::hopper_tile_rows(req);
     let underfilled_bw_2cta = req.requested_tile_m == 0
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
-        && crate::codegen::gemm::plan::hopper_tile_rows(req) <= 128;
+        && eff_tile_rows <= 128;
     let ampere_dense_clean = matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
         && req.kind.is_dense()
         && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
@@ -2498,7 +2514,10 @@ fn rank_dense_gemm_tiles_pass(
             return false;
         }
         if (req.requested_tile_m == 0 && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
-            || (underfilled_bw_2cta && plan.uses_cta_group_2)
+            || (req.requested_tile_m == 0
+                && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
+                && plan.uses_cta_group_2
+                && plan.tile_m > eff_tile_rows)
             || plan.tile_n > n_fit_cap
             || plan.tile_k > k_fit_cap
         {
@@ -2548,11 +2567,11 @@ fn rank_dense_gemm_tiles_pass(
         (ep_elem_ops, finish.is_some()),
         rank_key,
     );
-    let derive = |asked| gemm_tile(asked, *facts, b_layout, reads, finish.is_some());
-    let mut derived: Vec<(GemmLaunchPlan, Option<TileTriple>)> = Vec::new();
+    let derive = |asked, cl| gemm_tile(asked, *facts, b_layout, reads, finish.is_some(), cl);
+    let mut derived: Vec<(GemmLaunchPlan, Option<TileChoice>)> = Vec::new();
     let mut has_part_rows = false;
     let mut own_priced_key: Option<f64> = None;
-    let (own_err, own_tma) = match derive(req) {
+    let (own_err, own_tma) = match derive(req, 0) {
         Ok((plan, b_swizzle)) => {
             let own_part = part_rows(&plan, b_swizzle);
             let own_tma = (plan.uses_tma, plan.b_uses_tma);
@@ -2690,48 +2709,75 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             eff_m
         };
+        let clusters: &[u32] = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && tile_m == 128
+            && matches!(req.kind, GemmKernelKind::Dense)
+        {
+            &[0, 2, 4]
+        } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && tile_m == 256
+            && matches!(req.kind, GemmKernelKind::Dense)
+        {
+            &[0, 4]
+        } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && tile_m == 128
+            && matches!(req.kind, GemmKernelKind::GroupedGmm)
+        {
+            &[0, 2]
+        } else {
+            &[0]
+        };
         let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1)));
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
         for tile_n in sides(req.requested_tile_n, n_step, max_n) {
-            let max_k = deepest(local_m, tile_n);
-            let k_iter: Vec<u32> = if ampere_pow2_k {
-                let mut ks = Vec::new();
-                let mut k = k_step;
-                while u64::from(k) <= max_k && k > 0 {
-                    ks.push(k);
-                    k = k.saturating_mul(2);
-                }
-                ks
-            } else {
-                sides(req.requested_tile_k, k_step, max_k).collect()
-            };
-            for tile_k in k_iter {
-                let asked = GemmPlanRequest {
-                    requested_tile_m: tile_m,
-                    requested_tile_n: tile_n,
-                    requested_tile_k: tile_k,
-                    ..req
+            for &cl in clusters {
+                let is_bw_2cta = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                    && (cl >= 2 || eff_m == 256);
+                let (smem_m, smem_n) = if is_bw_2cta {
+                    (eff_m / 2, tile_n / 2)
+                } else {
+                    (local_m, tile_n)
                 };
-                let (plan, b_swizzle) = match derive(asked) {
-                    Ok(v) => v,
-                    // `raw_stage` strictly increases with `tile_k` for fixed `(tile_m, tile_n)`;
-                    // once a `tile_k` exceeds SMEM, no larger `tile_k` can fit.
-                    Err(GemmPlanError::SmemBudgetExceeded) if req.requested_tile_k == 0 => break,
-                    Err(_) => continue,
-                };
-                if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
-                    continue;
-                }
-                let is_part = part_rows(&plan, b_swizzle);
-                if is_part != part_rows_only {
-                    if !part_rows_only {
-                        has_part_rows = true;
+                let max_k = deepest(smem_m, smem_n);
+                let k_iter: Vec<u32> = if ampere_pow2_k {
+                    let mut ks = Vec::new();
+                    let mut k = k_step;
+                    while u64::from(k) <= max_k && k > 0 {
+                        ks.push(k);
+                        k = k.saturating_mul(2);
                     }
-                    continue;
+                    ks
+                } else {
+                    sides(req.requested_tile_k, k_step, max_k).collect()
+                };
+                for tile_k in k_iter {
+                    let asked = GemmPlanRequest {
+                        requested_tile_m: tile_m,
+                        requested_tile_n: tile_n,
+                        requested_tile_k: tile_k,
+                        ..req
+                    };
+                    let (plan, b_swizzle) = match derive(asked, cl) {
+                        Ok(v) => v,
+                        // `raw_stage` strictly increases with `tile_k` for fixed `(tile_m, tile_n)`;
+                        // once a `tile_k` exceeds SMEM, no larger `tile_k` can fit.
+                        Err(GemmPlanError::SmemBudgetExceeded) if req.requested_tile_k == 0 => break,
+                        Err(_) => continue,
+                    };
+                    if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
+                        continue;
+                    }
+                    let is_part = part_rows(&plan, b_swizzle);
+                    if is_part != part_rows_only {
+                        if !part_rows_only {
+                            has_part_rows = true;
+                        }
+                        continue;
+                    }
+                    derived.push((plan, Some((tile_m, tile_n, tile_k, cl))));
                 }
-                derived.push((plan, Some((tile_m, tile_n, tile_k))));
             }
         }
     }
@@ -2745,7 +2791,7 @@ fn rank_dense_gemm_tiles_pass(
         return Ok((own_err, tiles, has_part_rows));
     }
 
-    let score_slice = |slice: &[(GemmLaunchPlan, Option<TileTriple>)]|
+    let score_slice = |slice: &[(GemmLaunchPlan, Option<TileChoice>)]|
      -> Result<Vec<ScoredTile>, GemmPlanError> {
         let mut local = Vec::with_capacity(slice.len());
         for &(ref plan, tile) in slice {
@@ -2870,7 +2916,7 @@ pub(crate) fn cheapest_gemm_launch(
     ) || req.scale_mode.is_weight_only()
         || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
     {
-        let (plan, swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some())?;
+        let (plan, swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some(), 0)?;
         admit(&plan, swz)?;
         return Ok((req, plan, swz));
     }
@@ -2882,18 +2928,21 @@ pub(crate) fn cheapest_gemm_launch(
     })?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
-    let mut try_tiles = |tiles: &[Option<TileTriple>]| {
+    let mut try_tiles = |tiles: &[Option<TileChoice>]| {
         for &tile in tiles {
-            let asked = match tile {
-                None => req,
-                Some((tm, tn, tk)) => GemmPlanRequest {
-                    requested_tile_m: tm,
-                    requested_tile_n: tn,
-                    requested_tile_k: tk,
-                    ..req
-                },
+            let (asked, cl) = match tile {
+                None => (req, 0),
+                Some((tm, tn, tk, cl)) => (
+                    GemmPlanRequest {
+                        requested_tile_m: tm,
+                        requested_tile_n: tn,
+                        requested_tile_k: tk,
+                        ..req
+                    },
+                    cl,
+                ),
             };
-            let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, finish.is_some()) else {
+            let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, finish.is_some(), cl) else {
                 continue;
             };
             match admit(&plan, swz) {
@@ -5630,7 +5679,7 @@ mod tests {
         for sm in [TargetSm::Sm80, TargetSm::Sm86, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let rank = |req| {
-                let (plan, _) = gemm_tile(req, facts, (false, 1), GemmReads::NONE, false).ok()?;
+                let (plan, _) = gemm_tile(req, facts, (false, 1), GemmReads::NONE, false, 0).ok()?;
                 gemm_plan_rank_key(&req, &plan, &facts, GemmReads::NONE).unwrap()
             };
             for (m, n, k) in [(1024, 1024, 64), (300, 1000, 256), (128, 4096, 4096)] {

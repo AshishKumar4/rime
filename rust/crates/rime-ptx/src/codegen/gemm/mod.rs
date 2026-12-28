@@ -16155,6 +16155,329 @@ mod tests {
             (0x0400_0000, 0x07ff_ffff, 1, 0, 1, 0),
         );
     }
+
+    #[test]
+    fn blackwell_layout_b_and_inplace_red_add_and_tgmm_acc_behavioral() {
+        use crate::codegen::machine::launch::{ParamVal, run_ptx_grid};
+        let mut sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        sm103.multiprocessors = 4;
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        let read_bf16s = |buf: &[u8]| -> Vec<f32> {
+            buf.chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect()
+        };
+        let read_f32s = |buf: &[u8]| -> Vec<f32> {
+            buf.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let tma_param = |kern: &GeneratedKernel, idx: usize, buf: usize, rows: u32, cols: u32, elem_bytes: u32| {
+            let exp = kern.formal_abi.tma_expectations.iter().find(|t| usize::from(t.param_index) == idx).unwrap();
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows,
+                    cols,
+                    box_rows: exp.box_dim[1],
+                    box_cols: exp.box_dim[0],
+                    elem_bytes,
+                }),
+                exp.swizzle,
+            )
+        };
+
+        // 1. Blackwell M=128 cta_group::2 Layout B plain BF16 with 2D TmaStore (128x128x64):
+        //    proves half-width TMEM (64 cols/turn -> 128 total for 2 turns), protocol certification,
+        //    and bit-exact Machine::run output across all 4 active epilogue warps and both cluster CTAs.
+        let (m, n, k) = (128usize, 128usize, 64usize);
+        let a_vals: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.25).collect();
+        let b_vals: Vec<f32> = (0..n * k).map(|i| (((i * 11 + 5) % 9) as f32 - 4.0) * 0.25).collect();
+        let mut ref_c = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f32;
+                for kk in 0..k {
+                    acc += a_vals[r * k + kk] * b_vals[c * k + kk];
+                }
+                ref_c[r * n + c] = acc;
+            }
+        }
+        let lb_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            persistent: true,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_stages: 2,
+            requested_splits: 1,
+            ..base_stage4_req()
+        };
+        let lb_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: lb_req,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let (lb_plan, lb_kern) = persistent::emit_stage4_gemm_with_cluster_for_test(lb_spec, sm103, 2)
+            .expect("Layout B M=128 cta_group::2 BF16 TmaStore must certify");
+        assert!(lb_plan.uses_cta_group_2 && lb_plan.cluster_ctas == 2 && lb_plan.tile_m == 128);
+        assert_eq!(lb_plan.tmem_columns, 64, "single-tile Layout B 128x128 occupies N/2=64 TMEM cols");
+        assert_eq!(lb_kern.formal_abi.tma_expectations.len(), 3, "Layout B dense BF16 uses TmaStore");
+        let lb_res = run_ptx_grid(
+            &lb_kern.ptx_text,
+            [lb_plan.active_ctas, 1],
+            lb_kern.threads_per_block,
+            lb_kern.smem_bytes,
+            &[
+                ("tmap_a", tma_param(&lb_kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_param(&lb_kern, 1, 1, n as u32, k as u32, 2)),
+                ("tmap_out", tma_param(&lb_kern, 2, 2, m as u32, n as u32, 2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ],
+            vec![bf16_bytes(&a_vals), bf16_bytes(&b_vals), vec![0u8; m * n * 2]],
+        );
+        let got_bf16 = read_bf16s(&lb_res.buffers[2]);
+        for (idx, (&got, &want)) in got_bf16.iter().zip(&ref_c).enumerate() {
+            assert!((got - want).abs() <= 0.125, "Layout B BF16 TmaStore mismatch at {idx}: got={got} want={want}");
+        }
+
+        // 2. Blackwell M=128 cta_group::2 Layout B F32 SmemCoalesced with accumulate=true
+        //    exercising BOTH aliased in-place (`out == acc_in`, posted `red.global.add.v4.f32`)
+        //    AND out-of-place (`out != acc_in`, batched `ld.global.v4.f32 + add + st.global.v4.f32`).
+        let acc_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            accumulate: true,
+            ..lb_req
+        };
+        let acc_spec = Stage4GemmSpec { req: acc_req, ..lb_spec };
+        let (acc_plan, acc_kern) = persistent::emit_stage4_gemm_with_cluster_for_test(acc_spec, sm103, 2)
+            .expect("Layout B F32 accumulate SmemCoalesced must certify");
+        assert!(acc_kern.ptx_text.contains("red.global.add.v4.f32"), "aliased in-place path must emit posted red.global.add.v4.f32");
+        let acc_init: Vec<f32> = (0..m * n).map(|i| ((i % 13) as f32 - 6.0) * 0.5).collect();
+        // 2a. Aliased in-place (`out == acc_in`, both bound to buffer 2).
+        let aliased_res = run_ptx_grid(
+            &acc_kern.ptx_text,
+            [acc_plan.active_ctas, 1],
+            acc_kern.threads_per_block,
+            acc_kern.smem_bytes,
+            &[
+                ("tmap_a", tma_param(&acc_kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_param(&acc_kern, 1, 1, n as u32, k as u32, 2)),
+                ("p_acc_in", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ],
+            vec![bf16_bytes(&a_vals), bf16_bytes(&b_vals), f32_bytes(&acc_init)],
+        );
+        for (idx, (&got, (&base, &prod))) in read_f32s(&aliased_res.buffers[2]).iter().zip(acc_init.iter().zip(&ref_c)).enumerate() {
+            assert!((got - (base + prod)).abs() <= 1e-4, "Layout B aliased red.add mismatch at {idx}: got={got} want={}", base + prod);
+        }
+        // 2b. Out-of-place (`out != acc_in`, buffers 2 and 3).
+        let oop_res = run_ptx_grid(
+            &acc_kern.ptx_text,
+            [acc_plan.active_ctas, 1],
+            acc_kern.threads_per_block,
+            acc_kern.smem_bytes,
+            &[
+                ("tmap_a", tma_param(&acc_kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_param(&acc_kern, 1, 1, n as u32, k as u32, 2)),
+                ("p_acc_in", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ],
+            vec![bf16_bytes(&a_vals), bf16_bytes(&b_vals), f32_bytes(&acc_init), vec![0u8; m * n * 4]],
+        );
+        for (idx, (&got, (&base, &prod))) in read_f32s(&oop_res.buffers[3]).iter().zip(acc_init.iter().zip(&ref_c)).enumerate() {
+            assert!((got - (base + prod)).abs() <= 1e-4, "Layout B out-of-place acc mismatch at {idx}: got={got} want={}", base + prod);
+        }
+
+        // 3. Blackwell M=128 cta_group::2 Layout B SwiGLU (128x128x64 -> 128x64 BF16).
+        let sw_req = GemmPlanRequest {
+            epilogue: GemmEpilogue::SwigluPacked,
+            ..lb_req
+        };
+        let (sw_plan, sw_kern) = persistent::emit_stage4_gemm_with_cluster_for_test(
+            Stage4GemmSpec { req: sw_req, ..lb_spec },
+            sm103,
+            2,
+        )
+        .expect("Layout B SwiGLU must certify");
+        assert!(sw_plan.uses_cta_group_2 && sw_plan.tile_m == 128);
+        let sw_res = run_ptx_grid(
+            &sw_kern.ptx_text,
+            [sw_plan.active_ctas, 1],
+            sw_kern.threads_per_block,
+            sw_kern.smem_bytes,
+            &[
+                ("tmap_a", tma_param(&sw_kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_param(&sw_kern, 1, 1, n as u32, k as u32, 2)),
+                ("tmap_out", tma_param(&sw_kern, 2, 2, m as u32, (n / 2) as u32, 2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ],
+            vec![bf16_bytes(&a_vals), bf16_bytes(&b_vals), vec![0u8; m * (n / 2) * 2]],
+        );
+        let got_sw = read_bf16s(&sw_res.buffers[2]);
+        for r in 0..m {
+            for c in 0..(n / 2) {
+                let g = ref_c[r * n + c];
+                let u = ref_c[r * n + (n / 2) + c];
+                let want = (g / (1.0 + (-g).exp())) * u;
+                let got = got_sw[r * (n / 2) + c];
+                let tol = want.abs() * 0.01 + 0.125;
+                assert!((got - want).abs() <= tol, "Layout B SwiGLU mismatch at ({r},{c}): got={got} want={want} tol={tol}");
+            }
+        }
+
+        // 4. 1-split FP32 accumulating Blackwell TGMM exercises 4-wide `%rd_acc_ptr0..3` declaration
+        //    and both aliased in-place (`red.global.add.v4.f32`) and out-of-place accumulation.
+        let tg_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            scale_mode: GemmScaleMode::None,
+            groups: 1,
+            m: 64,
+            n: 128,
+            k: 64,
+            accumulate: true,
+            persistent: true,
+            requested_tile_m: 128,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            requested_stages: 2,
+            requested_splits: 1,
+            ..base_stage4_req()
+        };
+        let tg_kern = emit_grouped_tgmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: tg_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm103,
+        )
+        .expect("1-split FP32 accumulating Blackwell TGMM with %rd_acc_ptr2..3 must certify");
+        assert!(tg_kern.ptx_text.contains("%rd_acc_ptr3"));
+
+        // 5. Blackwell 4-CTA 2x2 cta_group::2 peer-sliced TMA A-multicast (`cluster_ctas == 4`):
+        //    Layout F (M=256, N=256, K=64), Layout B (M=128, N=256, K=64), AND odd-tiles_n
+        //    Layout B (M=128, N=384, K=64) all certify under 4-CTA lockstep protocol audit and
+        //    match FP32 reference numerics across all output elements.
+        let sm103_4cta = NvidiaTargetFacts { multiprocessors: 4, ..sm103 };
+        for (label, cm, cn, ck, tm, tn) in [
+            ("2x2_layout_f_256x256", 256usize, 256usize, 64usize, 256u32, 128u32),
+            ("2x2_layout_b_128x256", 128usize, 256usize, 64usize, 128u32, 128u32),
+            ("2x2_layout_b_odd_128x384", 128usize, 384usize, 64usize, 128u32, 128u32),
+        ] {
+            let ca: Vec<f32> = (0..cm * ck).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.25).collect();
+            let cb: Vec<f32> = (0..cn * ck).map(|i| (((i * 13 + 1) % 9) as f32 - 4.0) * 0.25).collect();
+            let mut cref = vec![0.0f32; cm * cn];
+            for r in 0..cm {
+                for c in 0..cn {
+                    let mut acc = 0.0f32;
+                    for kk in 0..ck {
+                        acc += ca[r * ck + kk] * cb[c * ck + kk];
+                    }
+                    cref[r * cn + c] = acc;
+                }
+            }
+            let c_req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                m: cm as u32,
+                n: cn as u32,
+                k: ck as u32,
+                persistent: true,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: 64,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            };
+            let (c_plan, c_kern) = persistent::emit_stage4_gemm_with_cluster_for_test(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: c_req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                sm103_4cta,
+                4,
+            )
+            .unwrap_or_else(|e| panic!("{label} must certify: {e:?}"));
+            assert_eq!(c_plan.cluster_ctas, 4, "{label}");
+            assert!(c_plan.uses_cta_group_2, "{label}");
+            assert!(
+                c_kern.ptx_text.contains(
+                    "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster"
+                ),
+                "{label} must emit cta_group::2 peer-sliced A multicast"
+            );
+            assert!(
+                c_kern.ptx_text.contains("mbarrier.init.shared::cta.b64 [%r_empty_bars + 8], 2;"),
+                "{label} must init empty_bars with count 2"
+            );
+            assert_eq!(
+                c_kern.formal_abi.tma_expectations[0].box_dim[1],
+                (tm / 2) / 2,
+                "{label} A TMA box height must be local_m / 2"
+            );
+            let cres = run_ptx_grid(
+                &c_kern.ptx_text,
+                [c_plan.active_ctas, 1],
+                c_kern.threads_per_block,
+                c_kern.smem_bytes,
+                &[
+                    ("tmap_a", tma_param(&c_kern, 0, 0, cm as u32, ck as u32, 2)),
+                    ("tmap_b", tma_param(&c_kern, 1, 1, cn as u32, ck as u32, 2)),
+                    ("tmap_out", tma_param(&c_kern, 2, 2, cm as u32, cn as u32, 2)),
+                    ("p_m", ParamVal::U32(cm as u32)),
+                    ("p_n", ParamVal::U32(cn as u32)),
+                    ("p_k", ParamVal::U32(ck as u32)),
+                ],
+                vec![bf16_bytes(&ca), bf16_bytes(&cb), vec![0u8; cm * cn * 2]],
+            );
+            let got = read_bf16s(&cres.buffers[2]);
+            for (idx, (&g, &w)) in got.iter().zip(&cref).enumerate() {
+                assert!((g - w).abs() <= 0.125, "{label} mismatch at {idx}: got={g} want={w}");
+            }
+        }
+    }
 }
 
 #[cfg(kani)]

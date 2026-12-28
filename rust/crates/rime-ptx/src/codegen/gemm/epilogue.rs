@@ -686,8 +686,18 @@ pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<S
 pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
+    layout: (bool, u8),
+    reads: GemmReads,
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    derive_gemm_plan_for_layout_cluster(req, facts, layout, reads, 0)
+}
+
+pub fn derive_gemm_plan_for_layout_cluster(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
     (b_kn, b_parts): (bool, u8),
     reads: GemmReads,
+    requested_cluster: u32,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
         && (req.dtype.is_block_scaled_fp4()
@@ -713,7 +723,7 @@ pub fn derive_gemm_plan_for_layout(
     } else {
         reads
     };
-    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
+    let plan = super::plan::derive_gemm_plan_for_b_cluster(req, facts, b_kn, reads, requested_cluster)?;
     let b_kn_swz = if b_kn { gemm_kn_b_swizzle(req, plan) } else { None };
     let (tma_box_m, tma_box_n) = super::plan::derive_gemm_tma_box_mn(plan, req.epilogue);
     if plan.uses_tma {
@@ -863,6 +873,10 @@ pub enum TmaLoadCluster<'a> {
     /// Blackwell `cta_group::2` direct-arrive load onto partner-leader `shared::cluster` mbarrier
     /// (PTX §9.7.10.28.5.3; eliminates `pfull_bars` software relay).
     Paired2Cta,
+    /// Blackwell 4-CTA `2x2` `cta_group::2` peer-sliced A-multicast: each N-peer (`npeer ∈ {0,1}`)
+    /// loads its disjoint `local_m / 2` half of A and multicasts it across both pairs (`a_mask`,
+    /// `0x5 << (rank & 1)`), while B loads unicast per pair (`Paired2Cta`).
+    Paired2CtaPeerSlicedA { a_mask: &'a str, npeer: &'a str },
 }
 
 impl<'a> TmaLoadCluster<'a> {
@@ -876,6 +890,10 @@ impl<'a> TmaLoadCluster<'a> {
             Self::Paired2Cta => (
                 "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes",
                 String::new(),
+            ),
+            Self::Paired2CtaPeerSlicedA { a_mask, .. } => (
+                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster",
+                format!(", {a_mask}"),
             ),
         }
     }

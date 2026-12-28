@@ -218,8 +218,16 @@ fn blackwell_tma_epilogue_inner(
     if (out_n as u64) * (out_elem as u64) < (atom_bytes as u64) {
         return None;
     }
-    let seg_n = if req.epilogue.is_gated_packed() { (plan.tile_n / cta_group) / 2 } else { plan.tile_n };
-    let sub_bytes = local_m.checked_mul(atom_bytes)?;
+    let layout_b = super::plan::blackwell_is_layout_b(exec_family, plan.tile_m, cta_group);
+    let ep_rows = if layout_b { 128 } else { local_m };
+    let seg_n = if req.epilogue.is_gated_packed() {
+        (plan.tile_n / cta_group) / 2
+    } else if layout_b {
+        plan.tile_n / 2
+    } else {
+        plan.tile_n
+    };
+    let sub_bytes = ep_rows.checked_mul(atom_bytes)?;
     if sub_bytes > slack {
         return None;
     }
@@ -645,14 +653,28 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     };
     let a_cluster = match cluster {
         TmaLoadCluster::Paired2Cta => TmaLoadCluster::Paired2Cta,
+        TmaLoadCluster::Paired2CtaPeerSlicedA { .. } => cluster,
         _ => TmaLoadCluster::Local,
     };
-    let (a_scope, _) = a_cluster.scope_tail();
+    let (a_scope, a_tail) = a_cluster.scope_tail();
     let emit_a_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32| {
-        let a_dst = dst_at(a_base_reg, atom * a_atom_bytes);
-        body.push(format!(
-            "cp.async.bulk.tensor.2d.{a_scope} {a_dst}, [%rd_tmap_a, {{{k_cur}, {m_reg}}}], [{bar_reg}];"
-        ));
+        if let TmaLoadCluster::Paired2CtaPeerSlicedA { npeer, .. } = cluster {
+            let half_a = rows_a / 2;
+            let half_a_bytes = half_a * atom_bytes;
+            if atom == 0 {
+                body.push(format!("mad.lo.u32 %r_arow_m, {npeer}, {half_a}, {m_reg};"));
+                body.push(format!("mad.lo.u32 %r_abase_m, {npeer}, {half_a_bytes}, {a_base_reg};"));
+            }
+            let a_dst = dst_at("%r_abase_m", atom * a_atom_bytes);
+            body.push(format!(
+                "cp.async.bulk.tensor.2d.{a_scope} {a_dst}, [%rd_tmap_a, {{{k_cur}, %r_arow_m}}], [{bar_reg}]{a_tail};"
+            ));
+        } else {
+            let a_dst = dst_at(a_base_reg, atom * a_atom_bytes);
+            body.push(format!(
+                "cp.async.bulk.tensor.2d.{a_scope} {a_dst}, [%rd_tmap_a, {{{k_cur}, {m_reg}}}], [{bar_reg}];"
+            ));
+        }
     };
     let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, cl: TmaLoadCluster<'_>| {
         let (scope, tail) = cl.scope_tail();
@@ -781,7 +803,9 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         return;
     }
     let b_cluster = match cluster {
-        TmaLoadCluster::Paired2Cta => TmaLoadCluster::Paired2Cta,
+        TmaLoadCluster::Paired2Cta | TmaLoadCluster::Paired2CtaPeerSlicedA { .. } => {
+            TmaLoadCluster::Paired2Cta
+        }
         _ => TmaLoadCluster::Local,
     };
     if load_b {
@@ -844,7 +868,7 @@ fn build_stage4_gemm_abi_and_params(
     } else {
         raw_tma_box_n
     };
-    let tma_box_m = dense_a_box_rows(&req, &plan);
+    let tma_box_m = dense_a_box_rows(&req, &plan) / plan.blackwell_a_mcast_peers();
 
     let mut params = Vec::with_capacity(16);
     let mut param_roles = Vec::with_capacity(16);
@@ -3679,7 +3703,8 @@ fn plan_dense(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         let ef = plan.exec_family();
-        hooks.sums_on(ef, plan.tile_n, spec.req)?;
+        let layout_b = super::plan::blackwell_is_layout_b(ef, plan.tile_m, if plan.uses_cta_group_2 { 2 } else { 1 });
+        hooks.sums_on(ef, if layout_b { plan.tile_n / 2 } else { plan.tile_n }, spec.req)?;
         if matches!(
             ef,
             NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
@@ -3714,7 +3739,7 @@ fn plan_dense(
     let hook_tag = hooks.tag();
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -3737,6 +3762,7 @@ fn plan_dense(
         if spec.input_tiled_scales { "_its" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
+        if spec.req.accumulate { "_accum" } else { "" },
         if spec.req.accurate { "_acc" } else { "" },
         if spec.req.uses_pdl { "_pdl" } else { "" },
         hook_tag,
@@ -3780,6 +3806,40 @@ pub fn emit_stage4_gemm_ptx_hooked(
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let planned = plan_stage4_gemm_hooked(spec, facts, hooks)?;
     emit_dense(hooked_spec(spec, hooks), facts, hooks, planned)
+}
+
+#[cfg(test)]
+pub(crate) fn emit_stage4_gemm_with_cluster_for_test(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    requested_cluster: u32,
+) -> Result<(GemmLaunchPlan, GeneratedKernel), EmitError<GemmPlanError>> {
+    let hooks = Hooks::default();
+    let (plan, b_kn_swz) = super::epilogue::derive_gemm_plan_for_layout_cluster(
+        spec.req,
+        facts,
+        (spec.b_kn, spec.b_parts),
+        hooks.reads(),
+        requested_cluster,
+    )?;
+    let exec_family = plan.exec_family();
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
+    let (params, formal_abi) =
+        build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
+    let planned = PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family,
+        b_kn_swz,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name: format!("rime_gemm_test_cl{requested_cluster}"),
+        params,
+    };
+    let kernel = emit_dense(spec, facts, hooks, planned)?;
+    Ok((plan, kernel))
 }
 
 /// The kernel `planned` plans for the dense product `spec` (`plan_dense`), built for its family and certified.

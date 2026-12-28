@@ -622,7 +622,7 @@ impl Numbers {
         let bit = |at: u32| idesc >> at & 1 == 1;
         let Product { rows: m, columns: n, k, by_row, .. } = Product::of(*kind, idesc)?;
         let ctas = machine.product_ctas(c, *group)?;
-        if ctas.len() > 1 && m != 256 {
+        if ctas.len() > 1 && m != 256 && m != 128 {
             return Err(format!("{m} rows of two CTAs are not worked out"));
         }
         if scales.is_none() && idesc >> 4 & 3 != 1 {
@@ -703,10 +703,22 @@ impl Numbers {
         }
         let accumulates = machine.known_operand(place, accumulate, "whether a product is added")? != 0;
         let to = machine.shared_addr(place, dst)?;
+        let layout_b = ctas.len() == 2 && m == 128;
+        let half_n = n / 2;
+        let first_lane = semantics::tmem_lane(to);
+        let first_col = semantics::tmem_column(to);
         for (nth, row) in rows.iter().enumerate() {
-            let (c, lane, first) = row_at(to, nth as u32);
-            for (column, vals) in (first..).zip(&warps[if scales.is_some() { nth / 32 } else { 0 }]) {
-                let cell = self.cell(c, (lane, column))?;
+            let row_i = nth as u32;
+            let cta = ctas.start + (row_i / share) as usize;
+            let local_row = row_i % share;
+            for (col_idx, vals) in warps[if scales.is_some() { nth / 32 } else { 0 }].iter().enumerate() {
+                let col_i = col_idx as u32;
+                let (lane, column) = if layout_b {
+                    (first_lane + 64 * (col_i / half_n) + local_row, first_col + (col_i % half_n))
+                } else {
+                    (semantics::product_lane(share, first_lane, local_row), first_col + col_i)
+                };
+                let cell = self.cell(cta, (lane, column))?;
                 *cell = dot(if accumulates { f32::from_bits(*cell) } else { 0.0 }, row, vals).to_bits();
             }
         }
