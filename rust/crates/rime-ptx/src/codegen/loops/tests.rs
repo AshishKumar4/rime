@@ -1421,15 +1421,16 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
     }
 
     // 2. Aligned `Div`/`Mod` vectorization and vector-invariant head-broadcast hoisting:
-    //    `dims = [8, 64]` (BF16 output, lanes=8) + odd-tail `[8, 67]` parity:
-    //    - in0: F32 `[8, 4]` head-broadcast at `d0 * 4 + d1 / 16` (constant across all 8 lanes!)
+    //    `dims = [8, 64]` (pure 8-lane vector), `[1, 267]` (8-lane vector + 3-element scalar tail,
+    //    `267 > BLOCK` so `distribution` actually emits mixed vector+tail codegen), and `[8, 67]`
+    //    (unaligned row stride -> scalar fallback):
+    //    - in0: F32 `[rows, heads]` head-broadcast at `d0 * heads + d1 / 16` (vector-invariant!)
     //    - in1: BF16 `[16]` per-head weight at `d1 % 16` (16B vector load)
-    //    - in2: BF16 `[4, 8, 16]` reshaped transpose at `(d1 / 16) * 128 + d0 * 16 + (d1 % 16)` (16B vector load)
+    //    - in2: BF16 `[heads, rows, 16]` reshaped transpose at `(d1 / 16) * (rows * 16) + d0 * 16 + (d1 % 16)`
     //    - in3: F32 `[4]` cyclic wrap load at `d1 % 4` (`per = 4 < lanes = 8`: tests `step=0` vs `step=4` wrap!)
-    let rows = 8u64;
     let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90a facts");
     let parallel = Parallelism::of(&facts).expect("sm90a parallelism");
-    for cols in [64u64, 67u64] {
+    for (rows, cols) in [(8u64, 64u64), (1u64, 267u64), (8u64, 67u64)] {
         let extents = [rows, cols];
         let d0 = Index::dim(0);
         let d1 = Index::dim(1);
@@ -1472,14 +1473,20 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
             in_place: Vec::new(),
             scalars: Vec::new(),
         };
-        // Verify 8-lane vectorization via the planned step count and lane selector (without pinning
-        // PTX instruction spellings), and check that head-broadcast `rsqrt` does not unroll 8x.
-        if cols == 64 {
+        // Verify 8-lane vectorization via the planned lane selector and step count, including
+        // mixed 8-lane vector + 3-element scalar tail on `[1, 267]` (`33 + 3 = 36` steps).
+        if (rows, cols) == (8, 64) {
             assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * (cols / 8));
             let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
             let rsqrt_ops = kernel.ptx_text.lines().filter(|l| l.trim_start().starts_with("rsqrt.")).count();
             assert!(rsqrt_ops <= 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_ops}");
+        } else if (rows, cols) == (1, 267) {
+            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::steps(&loops, parallel).expect("steps"), 267 / 8 + 267 % 8);
+        } else {
+            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 1);
+            assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * cols);
         }
         let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
         let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);

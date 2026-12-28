@@ -1878,24 +1878,9 @@ impl Pass<'_, '_> {
     /// Whether `node` (a 0-D scalar) executes or depends on a heavy or SFU scalar op whose
     /// broadcast repetition across a full-GPU consumer loop should materialize in a 1-thread launch.
     fn scalar_expensive(&self, node: &Node, element: Element) -> bool {
-        if !is_cheap(&node.op, element) || is_scalar_sfu(&node.op) {
-            return true;
-        }
-        let (mut left, mut seen) = (node.operands.clone(), HashSet::new());
-        while let Some(value) = left.pop() {
-            if self.needed.contains(&value) || !seen.insert(value) {
-                continue;
-            }
-            if self.scalar_sfu.contains(&value) {
-                return true;
-            }
-            match self.makes.get(&value) {
-                Some(Making::Light(operands)) => left.extend(operands),
-                Some(Making::Heavy) => return true,
-                Some(Making::Stored) | None => {}
-            }
-        }
-        false
+        !is_cheap(&node.op, element)
+            || is_scalar_sfu(&node.op)
+            || !self.light_with(&node.operands, false)
     }
 
     /// Whether the loops that ask for elements of `node`'s result, of shape `of`, are to compute them.
@@ -1969,10 +1954,17 @@ impl Pass<'_, '_> {
 
     /// Whether what `values` are made of, down to what is in memory, is all made in a few instructions.
     fn light(&self, values: &[Value]) -> bool {
+        self.light_with(values, true)
+    }
+
+    fn light_with(&self, values: &[Value], allow_scalar_sfu: bool) -> bool {
         let (mut left, mut seen) = (values.to_vec(), HashSet::new());
         while let Some(value) = left.pop() {
             if self.needed.contains(&value) || !seen.insert(value) {
                 continue;
+            }
+            if !allow_scalar_sfu && self.scalar_sfu.contains(&value) {
+                return false;
             }
             match self.makes.get(&value) {
                 Some(Making::Light(operands)) => left.extend(operands),

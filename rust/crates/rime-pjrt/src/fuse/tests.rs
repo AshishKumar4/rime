@@ -7341,9 +7341,9 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
 ///    `parallel.resident` materialize into a 1-thread launch with zero `.f64` instructions.
 /// 2. `Reshape(Concatenate(a, b))` feeding a stored/GEMM consumer keeps `Concatenate` as a
 ///    coalesced 2-part root and aliases `Reshape` zero-copy (`views.same`) without `Select`.
-/// 3. Sole-use residual `Add` after `Op::Barrier` hoists before the barrier and fuses into
-///    `rime.gemm` and `rime.row_norm_bwd` (including through `Reshape`), while multi-use barrier
-///    inputs stay unhoisted.
+/// 3. `rime.row_norm_bwd` absorbs a same-side `Reshape` + residual `Add` into its cotangent hook,
+///    while `Op::Barrier` (`stablehlo.optimization_barrier`) strictly separates pre-barrier
+///    producers from post-barrier consumers even at sole use.
 /// 4. Non-deterministic auto-split `rime.grouped_tgmm(f32) -> Convert(bf16)` narrows directly via
 ///    CM02 cost comparison when narrow beats `wide + cast`, while deterministic and explicit
 ///    `requested_splits > 1` pins preserve their split partition.
@@ -7458,9 +7458,9 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         assert_eq!(run(&dev, &inputs), run(&host, &inputs));
     }
 
-    // 3a. Barrier-crossing residual `Add` hoisting into `rime.gemm` (single-use barrier slot) vs
-    //     multi-use barrier slot staying unhoisted.
-    for expose_barrier_out in [false, true] {
+    // 3a. `Op::Barrier` (`stablehlo.optimization_barrier`) strictly separates pre-barrier `Op::Dot`
+    //     from post-barrier `Reshape + Add` even when the barrier output has sole use.
+    {
         let mut m = Maker::new(207422);
         let a = m.param(Element::Bf16, &[128, 128]);
         let b = m.param(Element::Bf16, &[128, 128]);
@@ -7483,15 +7483,11 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         let rsh = m.op(0, Op::Reshape, &[b_out], (Element::Bf16, &[1, 128, 128]));
         let sum = m.op(0, Op::Binary(Binary::Add), &[prev, rsh], (Element::Bf16, &[1, 128, 128]));
 
-        let prog = if expose_barrier_out { m.returns(&[sum, b_out, s_out]) } else { m.returns(&[sum, s_out]) };
-        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host barrier add");
-        let dev = compile(prog, &Options::default(), &b200).expect("dev barrier add");
+        let prog = m.returns(&[sum, s_out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host barrier sep");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev barrier sep");
         let names = launch_names(&dev);
-        if expose_barrier_out {
-            assert_eq!(names.len(), 2, "multi-use barrier output must not hoist residual Add, got {names:?}");
-        } else {
-            assert_eq!(names, vec!["rime.gemm"], "residual Add after Barrier must hoist and fuse into rime.gemm, got {names:?}");
-        }
+        assert_eq!(names.len(), 2, "Op::Barrier must prevent fusing post-barrier Add into pre-barrier GEMM, got {names:?}");
         let inputs: Held = vec![vec![
             m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
             m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
@@ -7501,7 +7497,7 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
     }
 
-    // 3b. Barrier-crossing residual `Add` hoisting through `Reshape` into `rime.row_norm_bwd` hook.
+    // 3b. Same-side `Reshape` + residual `Add` after `rime.row_norm_bwd` fuses into its hook.
     {
         let (rows, cols) = (128u64, 128u64);
         let mut m = Maker::new(207424);
@@ -7511,22 +7507,15 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         let sc = m.param(Element::Bf16, &[cols]);
         let residual = m.param(Element::Bf16, &[1, rows, cols]);
         let (dx, dw) = push_row_norm_bwd(&mut m, (rows, cols), (x, dy, msq, sc));
-        let dx_b = m.value(Element::Bf16, &[rows, cols]);
-        m.program.bodies[0].nodes.push(Node {
-            op: Op::Barrier,
-            operands: vec![dx],
-            results: vec![dx_b],
-            captures: Vec::new(),
-        });
-        let dx_rsh = m.op(0, Op::Reshape, &[dx_b], (Element::Bf16, &[1, rows, cols]));
+        let dx_rsh = m.op(0, Op::Reshape, &[dx], (Element::Bf16, &[1, rows, cols]));
         let dx_sum = m.op(0, Op::Binary(Binary::Add), &[dx_rsh, residual], (Element::Bf16, &[1, rows, cols]));
         let prog = m.returns(&[dx_sum, dw]);
-        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host norm bwd barrier");
-        let dev = compile(prog, &Options::default(), &b200).expect("dev norm bwd barrier");
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host norm bwd reshape add");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev norm bwd reshape add");
         assert_eq!(
             launch_names(&dev),
             vec!["rime.row_norm_bwd"],
-            "Reshape + residual Add after Barrier must hoist and fuse into rime.row_norm_bwd hook"
+            "same-side Reshape + residual Add must fuse into rime.row_norm_bwd hook"
         );
         let msq_vals: Vec<u8> = (0..rows).flat_map(|i| (1.0f32 + (i as f32) * 0.01).to_le_bytes()).collect();
         let inputs: Held = vec![vec![

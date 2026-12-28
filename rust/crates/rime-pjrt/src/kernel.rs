@@ -818,7 +818,7 @@ impl Kernel {
             let Some(sm) = target_copy.to_target_sm() else {
                 return Ok(false);
             };
-            let Ok(facts) = rime_xla::device_facts(sm, target_copy.sm_count, target_copy.smem_per_block_optin) else {
+            let Ok(facts) = rime_xla::device_facts(sm, target_copy.smem_per_block_optin, target_copy.sm_count) else {
                 return Ok(false);
             };
             let Some(out_elems) = narrow_req

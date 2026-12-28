@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::index::Atom;
+use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
 use super::{Parallelism, StreamGrid, TargetSm};
 use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
@@ -53,15 +53,6 @@ impl Shares {
         let extent = part.dims.last().copied().unwrap_or(1);
         if self.folds { extent } else { Self::vectors(extent, self.lanes) }
     }
-}
-
-const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
 }
 
 /// Exact affine step `(stride, align)` of `atom` across an aligned block of `lanes` steps along

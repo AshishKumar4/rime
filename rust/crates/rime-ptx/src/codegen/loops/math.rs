@@ -425,7 +425,7 @@ impl Writer {
         }
     }
 
-    /// Pure-F32 `e^a - 1` accurate to `<= 1 ULP` across the entire F32 domain with zero FP64 ops.
+    /// Pure-F32 `e^a - 1` (verified `<= 1 ULP` across sampled domain and edge tests) with zero FP64 ops.
     /// Reduces `a = n ln(2) + r` (`|r| <= ln(2)/2`), evaluates a degree-7 Horner series for
     /// `expm1(r)`, and reconstructs `2^n * expm1(r) + (2^n - 1)` using exact IEEE bit powers.
     fn exp_less_one_f32(&mut self, a: &str) -> String {
@@ -485,7 +485,7 @@ impl Writer {
         self.v("selp.b32", &[&f32_bits(-1.0), &val, &neg_large])
     }
 
-    /// Pure-F32 `ln(1 + a)` accurate to `<= 1 ULP` across the entire F32 domain with zero FP64 ops.
+    /// Pure-F32 `ln(1 + a)` (verified `<= 1 ULP` across sampled domain and edge tests) with zero FP64 ops.
     /// Shares one `div.rn.f32` and odd `2*atanh(t)` series between the direct near-zero region
     /// `1 + a in [sqrt(0.5), sqrt(2)]` and the FastTwoSum-compensated range-reduced region outside it.
     fn log_plus_one_f32(&mut self, a: &str) -> String {
