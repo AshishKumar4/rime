@@ -27,7 +27,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
+    GemmEpilogueScales, PlannedGemmKernel, TileRowSource,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
@@ -4047,29 +4047,59 @@ pub fn plan_grouped_gmm_called(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let admit_plan = |plan: &GemmLaunchPlan, b_kn_swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+        let ef = if is_weight_only && plan.tmem_columns == 0 {
+            NvidiaIsaFamily::AmpereAdaMmaSync
+        } else {
+            plan.exec_family()
+        };
+        hooks.sums_on(ef, plan.tile_n, req)?;
+        hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
+        // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
+        // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
+        // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
+        let own_ring = matches!(ef, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+            && !plan.b_uses_tma
+            && plan.threads_per_block < 256;
+        if own_ring && hooks.packed_depth(req).is_some() {
+            return Err(GemmPlanError::ProgramUnfit);
+        }
+        if own_ring && matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(*plan, req.epilogue);
+        if plan.uses_tma && !has_gather {
+            derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
+                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+        }
+        if plan.b_uses_tma {
+            let tma_w = if let Some(b_swz) = b_kn_swz {
+                derive_expected_tma_spec(1, 3, plan.tile_k, tma_box_n, req.dtype, b_swz)
+            } else {
+                derive_expected_tma_spec(1, 3, tma_box_n, plan.tile_k, req.dtype, plan.swizzle)
+            };
+            tma_w.map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+        }
+        legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
+        Ok(())
+    };
+    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
+        req,
+        &facts,
+        (spec.b_kn, spec.b_parts),
+        hooks.reads(),
+        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        None,
+        admit_plan,
+    )?;
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
         plan.exec_family()
     };
-    hooks.sums_on(exec_family, plan.tile_n, req)?;
-    hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-    // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
-    // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
-    // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
-    let own_ring = matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
-        && !plan.b_uses_tma
-        && plan.threads_per_block < 256;
-    if own_ring && hooks.packed_depth(req).is_some() {
-        return Err(GemmPlanError::ProgramUnfit.into());
-    }
-    if own_ring && matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let bs_tag = if is_block_scaled_in || is_weight_only {
@@ -4090,8 +4120,9 @@ pub fn plan_grouped_gmm_called(
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
     let grp_tag = if is_tcgen05_wo { format!("_g{}", req.groups) } else { String::new() };
+    let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4099,6 +4130,7 @@ pub fn plan_grouped_gmm_called(
         bs_tag,
         if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
+        cl_tag,
         if spec.b_kn { "_kn" } else { "" },
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
@@ -6285,6 +6317,22 @@ pub fn plan_grouped_tgmm_called(
     plan_grouped_tgmm_internal(spec, facts, hooks, false)
 }
 
+fn tgmm_operand_tma_boxes(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    loads: TgmmLoads,
+) -> [Option<(u32, u32, SwizzleMode)>; 2] {
+    let (box_a, box_b) = derive_gemm_box_mn(plan, req.epilogue);
+    match loads {
+        TgmmLoads::KMajor => [Some((box_a, plan.tile_k, plan.swizzle)), Some((box_b, plan.tile_k, plan.swizzle))],
+        TgmmLoads::MnMajor { a, b } => [
+            a.tma.then_some((plan.tile_k, box_a, a.swizzle)),
+            b.tma.then_some((plan.tile_k, box_b, b.swizzle)),
+        ],
+        TgmmLoads::Transposed => [None, None],
+    }
+}
+
 fn plan_grouped_tgmm_internal(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
@@ -6313,21 +6361,39 @@ fn plan_grouped_tgmm_internal(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), hooks.reads())?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let gathers = tgmm_gathers(req.gather_mode);
+    let admit_plan = |plan: &GemmLaunchPlan, _swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+        let loads = TgmmLoads::planned(req, *plan, hooks.reads());
+        // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
+        if is_block_scaled_in
+            && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                || loads != TgmmLoads::KMajor
+                || gathers != [false, false])
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        for (arg, box_dims) in tgmm_operand_tma_boxes(req, *plan, loads).into_iter().enumerate() {
+            if let Some((outer, inner, swizzle)) = box_dims {
+                derive_expected_tma_spec(arg as u8, 2, outer, inner, req.dtype, swizzle)
+                    .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+            }
+        }
+        legalize_gemm_isa_request(spec.target_sm, req, *plan, plan.family, facts)?;
+        Ok(())
+    };
+    let (_, plan, _) = crate::codegen::cost::cheapest_gemm_launch(
+        req,
+        &facts,
+        (false, 1),
+        hooks.reads(),
+        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        None,
+        admit_plan,
+    )?;
     let splits = plan.splits.max(1);
     let loads = TgmmLoads::planned(req, plan, hooks.reads());
-    // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
-    if is_block_scaled_in
-        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            || loads != TgmmLoads::KMajor
-            || gathers != [false, false])
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
-
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, req, plan, plan.family, facts)?;
 
@@ -6360,8 +6426,9 @@ fn plan_grouped_tgmm_internal(
         }
         _ => String::new(),
     };
+    let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6376,6 +6443,7 @@ fn plan_grouped_tgmm_internal(
         bs_tag,
         if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
+        cl_tag,
         sc_tag,
         if req.uses_pdl { "_pdl" } else { "" },
         hooks.tag(),
@@ -6411,15 +6479,7 @@ fn plan_grouped_tgmm_internal(
     // Each operand's tensor map where TMA loads it, a box of its rows: `[columns, tile_k]` K-major, or `[tile_k, columns]`
     // MN-major (each CTA's columns of the pair's tile), a box an atom wide where the columns span several; its address
     // where the staging threads copy it.
-    let (box_a, box_b) = derive_gemm_box_mn(plan, req.epilogue);
-    let operands = match loads {
-        TgmmLoads::KMajor => [Some((box_a, plan.tile_k, plan.swizzle)), Some((box_b, plan.tile_k, plan.swizzle))],
-        TgmmLoads::MnMajor { a, b } => [
-            a.tma.then_some((plan.tile_k, box_a, a.swizzle)),
-            b.tma.then_some((plan.tile_k, box_b, b.swizzle)),
-        ],
-        TgmmLoads::Transposed => [None, None],
-    };
+    let operands = tgmm_operand_tma_boxes(req, plan, loads);
     for (arg, (box_dims, (map, pointer))) in operands.into_iter().zip([("tmap_a", "p_dy"), ("tmap_b", "p_x")]).enumerate() {
         let arg = arg as u8;
         if let Some((outer, inner, swizzle)) = box_dims {

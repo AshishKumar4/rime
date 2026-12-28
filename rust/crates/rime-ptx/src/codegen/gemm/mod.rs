@@ -940,8 +940,14 @@ mod tests {
             };
             let plan_t = derive_gemm_plan(tgmm_req, facts).unwrap();
             assert_eq!(plan_t.splits > 1, splits);
+            let pinned_t = GemmPlanRequest {
+                requested_tile_m: plan_t.tile_m,
+                requested_tile_n: plan_t.tile_n,
+                requested_tile_k: plan_t.tile_k,
+                ..tgmm_req
+            };
             let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
-            req: tgmm_req,
+            req: pinned_t,
             b_kn: false,
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
@@ -3929,12 +3935,14 @@ mod tests {
             uses_pdl: false,
             ..base
         };
+        let hg_spec = GroupedGemmSpec { target_sm: TargetSm::Sm90a, req: hg_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
         let hg_plan = derive_gemm_plan(hg_req, h_facts).unwrap();
-        let hg_k = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a, req: hg_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let hg_planned = plan_grouped_gmm_with_facts(hg_spec, h_facts).unwrap();
+        let hg_k = emit_grouped_gmm_ptx(hg_spec).unwrap();
         // Eight groups share the 512 rows 64 each: a tile of 64 rows, one consumer warpgroup beside the producer's.
         assert_eq!((hg_plan.tile_m, hg_plan.warpgroups, hg_plan.threads_per_block), (64, 1, 256));
-        assert_eq!(hg_k.threads_per_block, hg_plan.threads_per_block);
-        assert_eq!(hg_k.smem_bytes, hg_plan.smem_bytes);
+        assert_eq!(hg_k.threads_per_block, hg_planned.threads_per_block);
+        assert_eq!(hg_k.smem_bytes, hg_planned.launch_plan.unwrap().smem_bytes);
         assert!(hg_plan.uses_tma && hg_k.uses_tma);
         assert_eq!(hg_plan.swizzle, SwizzleMode::B128);
 
@@ -5236,13 +5244,13 @@ mod tests {
             requested_tile_k: 0,
             ..base
         };
-        let p_bw_gmm = derive_gemm_plan(gmm_gath_req, b300).unwrap();
-        assert!(p_bw_gmm.tmem_columns > 0 && p_bw_gmm.tmem_turns == 2 && p_bw_gmm.uses_tma);
-        let k_bw_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
+        let gmm_gath_spec = GroupedGemmSpec { target_sm: TargetSm::Sm103a,
         req: gmm_gath_req,
         b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
-        .unwrap();
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let p_bw_gmm = plan_grouped_gmm_with_facts(gmm_gath_spec, b300).unwrap().launch_plan.unwrap();
+        assert!(p_bw_gmm.tmem_columns > 0 && p_bw_gmm.tmem_turns == 2 && p_bw_gmm.uses_tma);
+        let k_bw_gmm = emit_grouped_gmm_ptx(gmm_gath_spec).unwrap();
         assert!(k_bw_gmm.ptx_text.contains("tcgen05.mma.cta_group::1"));
         assert!(k_bw_gmm.ptx_text.contains("cp.async.bulk.tensor.3d."));
         assert_eq!(k_bw_gmm.formal_abi.tma_expectations.len(), 1);
@@ -5292,12 +5300,12 @@ mod tests {
             epilogue: GemmEpilogue::Plain,
             ..gmm_gath_req
         };
-        let p_h_gmm = derive_gemm_plan(gmm_h_req, h100).unwrap();
-        let k_h_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a,
+        let gmm_h_spec = GroupedGemmSpec { target_sm: TargetSm::Sm90a,
         req: gmm_h_req,
         b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
-        .unwrap();
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let p_h_gmm = plan_grouped_gmm_with_facts(gmm_h_spec, h100).unwrap().launch_plan.unwrap();
+        let k_h_gmm = emit_grouped_gmm_ptx(gmm_h_spec).unwrap();
         assert!(k_h_gmm.ptx_text.contains("wgmma.mma_async"));
         assert_eq!(k_h_gmm.formal_abi.tma_expectations.len(), 2);
         let (hb_m, hb_n) = derive_gemm_tma_box_mn(p_h_gmm, gmm_h_req.epilogue);
@@ -11467,7 +11475,7 @@ mod tests {
         );
         assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (16, 64, 128));
         assert_eq!(plan.tmem_columns, 32);
-        assert_eq!(plan.threads_per_block, 256);
+        assert_eq!(plan.threads_per_block, super::plan::WEIGHT_ONLY_TCGEN05_THREADS);
         assert!(k.ptx_text.contains("tcgen05.mma.cta_group::1.kind::f16"));
         assert!(k.ptx_text.contains("cvt.rn.f16x2.e2m1x2"));
         assert!(!k.ptx_text.contains("mma.sync"));
@@ -12896,7 +12904,15 @@ mod tests {
         };
         let gmm_2cta_p = derive_gemm_plan(gmm_2cta.req, sm100).unwrap();
         assert!(gmm_2cta_p.uses_cta_group_2 && gmm_2cta_p.cluster_ctas == 2);
-        let gmm_2cta_k = emit_grouped_gmm_ptx_with_facts(gmm_2cta, sm100).expect("Blackwell GatheredRows 2-CTA");
+        let gmm_2cta_pinned = GroupedGemmSpec {
+            req: GemmPlanRequest {
+                requested_tile_m: 256,
+                requested_tile_n: 128,
+                ..gmm_2cta.req
+            },
+            ..gmm_2cta
+        };
+        let gmm_2cta_k = emit_grouped_gmm_ptx_with_facts(gmm_2cta_pinned, sm100).expect("Blackwell GatheredRows 2-CTA");
         assert_eq!(gmm_2cta_k.formal_abi.required_cluster[0], 2);
 
         let step_2cta_auto = GemmPlanRequest {

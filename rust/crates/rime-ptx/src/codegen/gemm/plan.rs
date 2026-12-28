@@ -3687,6 +3687,11 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     Ok((tile_m, tile_n, tile_k))
 }
 
+/// Thread count for Blackwell `tcgen05` weight-only grouped GEMM:
+/// Warps `0..3` (128) epilogue, Warp `4` (32) X loader, Warp `5` (32, lane 0) MMA,
+/// Warps `6..9` (128 = 4 warps) software-pipelined W loader + decoder.
+pub const WEIGHT_ONLY_TCGEN05_THREADS: u32 = 320;
+
 /// Resident CTAs per SM for weight-only grouped GEMM.
 pub const fn weight_only_ctas_per_sm(
     max_smem_bytes: u32,
@@ -3696,9 +3701,29 @@ pub const fn weight_only_ctas_per_sm(
     if smem_bytes == 0 || max_smem_bytes < smem_bytes {
         return 1;
     }
-    let max_ctas = if threads_per_block >= 256 { 3 } else { 4 };
+    let max_ctas = if threads_per_block >= 320 {
+        2
+    } else if threads_per_block >= 256 {
+        3
+    } else {
+        4
+    };
     let by_smem = max_smem_bytes / smem_bytes;
     if by_smem > max_ctas { max_ctas } else if by_smem == 0 { 1 } else { by_smem }
+}
+
+/// Reservation-aware resident CTAs per SM for weight-only grouped GEMM (single owner for
+/// planning and `minnctapersm` emission).
+pub const fn weight_only_cta_occupancy(
+    facts: NvidiaTargetFacts,
+    smem_bytes: u32,
+    threads_per_block: u32,
+) -> u32 {
+    weight_only_ctas_per_sm(
+        facts.smem_per_sm,
+        smem_bytes.saturating_add(facts.reserved_smem_per_cta),
+        threads_per_block,
+    )
 }
 
 /// Exact dynamic SMEM bytes for `stages` of Blackwell `tcgen05` weight-only grouped GEMM,
@@ -3766,6 +3791,7 @@ const fn weight_only_tcgen05_stages(
     stage_stride: u32,
     groups: u32,
     facts: NvidiaTargetFacts,
+    threads_per_block: u32,
     requested_stages: u32,
 ) -> Result<(u32, u32), GemmPlanError> {
     if requested_stages > 0 {
@@ -3781,11 +3807,13 @@ const fn weight_only_tcgen05_stages(
         };
         return Ok((requested_stages, smem_bytes));
     }
-    let cap3 = weight_only_cta_smem_cap(facts, 3);
-    if cap3 > 0
-        && let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, cap3, 2)
-    {
-        return Ok(pair);
+    if threads_per_block < 320 {
+        let cap3 = weight_only_cta_smem_cap(facts, 3);
+        if cap3 > 0
+            && let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, cap3, 2)
+        {
+            return Ok(pair);
+        }
     }
     let cap2 = weight_only_cta_smem_cap(facts, 2);
     if cap2 > 0
@@ -3803,7 +3831,7 @@ fn plan_weight_only_gmm(
     let (tile_m, tile_n, tile_k) = weight_only_tile(req, facts)?;
     let use_tcgen05 = weight_only_uses_tcgen05(facts.family, tile_n);
     let threads_per_block = if use_tcgen05 {
-        256
+        WEIGHT_ONLY_TCGEN05_THREADS
     } else {
         weight_only_warps(tile_m, tile_n).2
     };
@@ -3819,6 +3847,7 @@ fn plan_weight_only_gmm(
             stage_stride,
             req.groups,
             facts,
+            threads_per_block,
             req.requested_stages,
         )?;
         let tmem_cols = next_tmem_pow2(tile_m * WEIGHT_ONLY_TMEM_TURNS)?;
@@ -3852,8 +3881,7 @@ fn plan_weight_only_gmm(
         (stages, stage_stride_bytes, smem_bytes, 0, 1, SwizzleMode::None)
     };
     let sms = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
-    let total_cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta);
-    let ctas_per_sm = weight_only_ctas_per_sm(facts.smem_per_sm, total_cta_smem, threads_per_block);
+    let ctas_per_sm = weight_only_cta_occupancy(facts, smem_bytes, threads_per_block);
     let active_g = if req.m < req.groups { req.m } else { req.groups };
     let max_m_tiles_raw = active_g.saturating_add(req.m / tile_m);
     let max_m_tiles = if max_m_tiles_raw == 0 { 1 } else { max_m_tiles_raw };

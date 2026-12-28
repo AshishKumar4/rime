@@ -1188,10 +1188,10 @@ fn gemm_work_for(
     };
 
     if tcgen05_weights {
-        // `weight_only::build_tcgen05_weight_only`: 64-thread W loader+decoder decodes directly from
-        // global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
+        // `weight_only::build_tcgen05_weight_only`: `(threads_per_block - 192)`-thread W loader+decoder
+        // decodes directly from global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
         let w_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
-        copier_threads = 64;
+        copier_threads = plan.threads_per_block.saturating_sub(192);
         if matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) {
             if req.dtype == MmaDType::Bf16 {
                 producer_work.integer_operations = 1.5 * w_elems;
@@ -1278,12 +1278,14 @@ fn gemm_work_for(
                     family,
                     NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
                 );
+                if core_matrix {
+                    copier_threads = 128;
+                }
                 // `emit_tgmm_transpose_stage` computes transpose indices and writes zero/value SMEM on every
                 // padded slot (`staged / element`), while hooks execute only on in-bounds elements.
                 let staged_elems = staged / element;
                 producer_work.integer_operations = if core_matrix { 6.0 } else { 3.0 } * staged_elems;
-                // Scalar per-element shared stores (`st.shared.u16`/`u8`/`u32`) serialize across bank width vs TMA.
-                moved = 0.5 * staged;
+                producer_work.shared_bytes = staged;
                 for (raw, hook_read, valid, op_cols) in [
                     (reads.a, read_hooks.a, valid_a, plan.tile_m),
                     (reads.b, read_hooks.b, valid_b, plan.tile_n),
@@ -1303,8 +1305,13 @@ fn gemm_work_for(
                         producer_work.integer_operations += prof.int_ops * valid;
                         producer_work.conversions += (2.0 + prof.convs) * valid;
                         extra_l2_bytes += prof.side_bytes * valid;
+                        l1_stall_ops += prof.l1_stall_ops * valid;
+                        l2_stall_ops += prof.l2_stall_ops * valid;
                     }
                 }
+                producer_work.l2_bytes = staged + extra_l2_bytes;
+                // Scalar per-element global loads and shared stores cross the L1/SMEM crossbar (zero TMA).
+                moved = 0.5 * (staged + extra_l2_bytes);
             }
             TgmmLoads::MnMajor { a, b } if hooked_elems > 0.0 => {
                 // `emit_tgmm_mn_rows_copy` runs on 64 threads when the peer operand uses TMA (128
@@ -2185,7 +2192,8 @@ pub(crate) fn cheapest_gemm_launch(
     if !matches!(
         req.kind,
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
-    ) || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
+    ) || req.scale_mode.is_weight_only()
+        || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
     {
         let (plan, swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some())?;
         admit(&plan, swz)?;
