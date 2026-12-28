@@ -15,7 +15,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    RowPriceSpec, gated_read_price_opts, gemm_product_seconds, resolve_row_plan_seconds,
+    BlockQuantizePriceOpts, RowPriceSpec, block_quantize_price_opts, gated_read_price_opts,
+    gemm_product_seconds, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{
@@ -28,8 +29,9 @@ use rime_ptx::codegen::gemm::plan::{
 use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Program as HookProgram, Unary};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
-    CollapsedHookOut, GateActivation, GateForm, GatedReadHooks, GatedReadSpec, ResidualMode,
-    RowNormEpilogue, RowNormKind, RowNormPriceOpts, RowNormSpec, plan_gated_read_with_facts,
+    BlockQuantizeOptions, BlockQuantizeSpec, CollapsedHookOut, GateActivation, GateForm,
+    GatedReadHooks, GatedReadSpec, ResidualMode, RowNormEpilogue, RowNormKind, RowNormPriceOpts,
+    RowNormSpec, plan_block_quantize_with_options, plan_gated_read_with_facts,
     row_norm_fwd_warp_per_row,
 };
 
@@ -112,6 +114,12 @@ enum ConsumerKind {
         uses_pdl: bool,
         threads_per_block: u32,
         row_width_hint: u32,
+        rows: u64,
+        cols: u64,
+    },
+    BlockQuantize {
+        attrs: Vec<(String, AttrVal)>,
+        parsed: crate::boundary_fusion::ParsedBqAttrs,
         rows: u64,
         cols: u64,
     },
@@ -487,6 +495,9 @@ fn try_split_row_norm(
             Op::Composite { name, version: 1, attrs } if name == "rime.gated_read" => {
                 match_gated_read(graph, uid, attrs, consumed_val)?
             }
+            Op::Composite { name, version: 1, attrs } if name == "rime.block_quantize" => {
+                match_block_quantize(graph, uid, attrs, consumed_val)?
+            }
             _ => return None,
         };
         consumers.push(NormConsumer { node_id: uid, kind });
@@ -783,52 +794,19 @@ fn try_split_row_norm(
                     ..spec
                 };
                 plan_gated_read_with_facts(resolved_fused_spec, fused_hooks, target).ok()?;
-                let side_bytes: u64 = hook
-                    .sides
-                    .iter()
-                    .filter_map(|s| s.value)
-                    .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
-                    .sum();
-                let mut operands: Vec<SlotShape> = node
-                    .operands
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &val)| {
-                        if i == 1 {
-                            SlotShape::bound(source_val, source_dtype, vec![*rows, wcols])
-                        } else {
-                            let sh = graph.value_shape(val);
-                            SlotShape::bound(val, sh.dtype, sh.dims.clone())
-                        }
-                    })
-                    .collect();
-                operands.extend(hook.sides.iter().cloned());
-                let results: Vec<SlotShape> = node
-                    .results
-                    .iter()
-                    .map(|&val| {
-                        let sh = graph.value_shape(val);
-                        SlotShape::bound(val, sh.dtype, sh.dims.clone())
-                    })
-                    .collect();
-                let mut attrs: Vec<(String, AttrVal)> = orig_attrs
-                    .iter()
-                    .filter(|(k, _)| k != "accurate")
-                    .cloned()
-                    .collect();
-                attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
-                attrs.push(("streams_prologue".to_owned(), AttrVal::Str(hook.program.canonical())));
-                let rep = Replacement {
-                    anchor: consumer.node_id,
-                    replaced_nodes: vec![consumer.node_id],
-                    composite_name: "rime.gated_read".to_owned(),
-                    attrs,
-                    operands,
-                    results,
-                    estimated_saved_seconds: 0.0,
-                    model_flops: 0.0,
-                    hardware_flops: 0.0,
-                };
+                let (rep, side_bytes) = build_norm_row_consumer_replacement(
+                    graph,
+                    consumer.node_id,
+                    "rime.gated_read",
+                    1,
+                    source_val,
+                    source_dtype,
+                    vec![*rows, wcols],
+                    orig_attrs,
+                    fused_accurate,
+                    "streams_prologue",
+                    &hook,
+                );
                 if !admit_single(&rep) {
                     return None;
                 }
@@ -851,6 +829,112 @@ fn try_split_row_norm(
                 .ok()?;
                 let gr_delta_s = (fused_gr_s - bare_gr_s) + (side_bytes as f64) / bw;
                 (rep, gr_delta_s)
+            }
+            ConsumerKind::BlockQuantize {
+                attrs: orig_attrs,
+                parsed,
+                rows,
+                cols,
+            } => {
+                let hook = build_norm_prologue_hook(
+                    norm,
+                    *rows,
+                    *cols,
+                    out_dtype,
+                    out_hdt,
+                    weight_dtype,
+                    weight_hdt,
+                )?;
+                let src_io = source_dtype.to_row_io_dtype()?;
+                let bare_io = out_dtype.to_row_io_dtype()?;
+                let fused_accurate = options.accurate || norm.accurate || parsed.accurate;
+                let base_spec = BlockQuantizeSpec {
+                    target_sm: target.target_sm,
+                    io_dtype: src_io,
+                    format: parsed.format,
+                    transpose: parsed.transpose,
+                    tiled_scales: parsed.tiled_scales,
+                    dual_orientation: false,
+                    tiled_scales_col: parsed.tiled_scales_col,
+                    batched: false,
+                    has_live: false,
+                    rounded_to: None,
+                    dynamic_tensor_scale: parsed.dynamic_tensor_scale,
+                    fused_gated_swiglu: false,
+                    keep_activation: false,
+                    accurate: fused_accurate,
+                    uses_pdl: parsed.uses_pdl,
+                    threads_per_block: parsed.threads_per_block,
+                };
+                let bq_rows = u32::try_from(*rows).ok()?;
+                let bq_cols = u32::try_from(*cols).ok()?;
+                let fused_bq_price_opts =
+                    block_quantize_price_opts(Some(&hook.program), bq_rows, bq_cols);
+                let (fused_chosen, fused_bq_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::BlockQuantize {
+                        spec: base_spec,
+                        input_parts: 1,
+                        decoded_dtype: parsed.decoded_dtype,
+                        kept_dtype: parsed.kept_dtype,
+                        scale_group_blocks: parsed.scale_group_blocks,
+                        prologue: fused_bq_price_opts,
+                    },
+                    bq_rows,
+                    bq_cols,
+                    &target,
+                )
+                .ok()?;
+                let resolved_fused_spec = BlockQuantizeSpec {
+                    threads_per_block: fused_chosen.requested_threads(),
+                    ..base_spec
+                };
+                let bq_opts = BlockQuantizeOptions {
+                    prologue: Some(&hook.program),
+                    input_parts: 1,
+                    decoded_dtype: parsed.decoded_dtype,
+                    kept_dtype: parsed.kept_dtype,
+                    scale_group_blocks: parsed.scale_group_blocks,
+                    slices: &[],
+                };
+                plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
+                let (rep, _side_bytes) = build_norm_row_consumer_replacement(
+                    graph,
+                    consumer.node_id,
+                    "rime.block_quantize",
+                    0,
+                    source_val,
+                    source_dtype,
+                    vec![*rows, *cols],
+                    orig_attrs,
+                    fused_accurate,
+                    "prologue",
+                    &hook,
+                );
+                if !admit_single(&rep) {
+                    return None;
+                }
+                let bare_spec = BlockQuantizeSpec {
+                    io_dtype: bare_io,
+                    accurate: options.accurate || parsed.accurate,
+                    ..base_spec
+                };
+                let (_, bare_bq_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::BlockQuantize {
+                        spec: bare_spec,
+                        input_parts: 1,
+                        decoded_dtype: parsed.decoded_dtype,
+                        kept_dtype: parsed.kept_dtype,
+                        scale_group_blocks: parsed.scale_group_blocks,
+                        prologue: BlockQuantizePriceOpts::default(),
+                    },
+                    bq_rows,
+                    bq_cols,
+                    &target,
+                )
+                .ok()?;
+                // `fused_bq_s` already includes both `prologue_side_bytes` and per-element hook work.
+                let bq_delta_s = fused_bq_s - bare_bq_s;
+                (rep, bq_delta_s)
             }
         };
         rep.estimated_saved_seconds = 0.0;
@@ -1257,6 +1341,98 @@ fn match_gated_read(
         rows,
         cols,
     })
+}
+
+fn match_block_quantize(
+    graph: &Graph,
+    node_id: NodeId,
+    attrs: &[(String, AttrVal)],
+    consumed_val: ValueId,
+) -> Option<ConsumerKind> {
+    let node = graph.node(node_id);
+    if node.operands.is_empty() || node.operands[0] != consumed_val || node.results.is_empty() {
+        return None;
+    }
+    let x_sh = graph.value_shape(consumed_val);
+    if x_sh.rank() != 2 {
+        return None;
+    }
+    let rows = x_sh.dims[0];
+    let cols = x_sh.dims[1];
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let parsed = crate::boundary_fusion::parse_block_quantize_attrs(attrs, false)?;
+    Some(ConsumerKind::BlockQuantize {
+        attrs: attrs.to_vec(),
+        parsed,
+        rows,
+        cols,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_norm_row_consumer_replacement(
+    graph: &Graph,
+    node_id: NodeId,
+    composite_name: &str,
+    source_op_idx: usize,
+    source_val: ValueId,
+    source_dtype: Dtype,
+    source_dims: Vec<u64>,
+    orig_attrs: &[(String, AttrVal)],
+    fused_accurate: bool,
+    hook_attr_name: &str,
+    hook: &CompiledHook,
+) -> (Replacement, u64) {
+    let node = graph.node(node_id);
+    let side_bytes: u64 = hook
+        .sides
+        .iter()
+        .filter_map(|s| s.value)
+        .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+        .sum();
+    let mut operands: Vec<SlotShape> = node
+        .operands
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| {
+            if i == source_op_idx {
+                SlotShape::bound(source_val, source_dtype, source_dims.clone())
+            } else {
+                let sh = graph.value_shape(val);
+                SlotShape::bound(val, sh.dtype, sh.dims.clone())
+            }
+        })
+        .collect();
+    operands.extend(hook.sides.iter().cloned());
+    let results: Vec<SlotShape> = node
+        .results
+        .iter()
+        .map(|&val| {
+            let sh = graph.value_shape(val);
+            SlotShape::bound(val, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    let mut attrs: Vec<(String, AttrVal)> = orig_attrs
+        .iter()
+        .filter(|(k, _)| k != "accurate")
+        .cloned()
+        .collect();
+    attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
+    attrs.push((hook_attr_name.to_owned(), AttrVal::Str(hook.program.canonical())));
+    let rep = Replacement {
+        anchor: node_id,
+        replaced_nodes: vec![node_id],
+        composite_name: composite_name.to_owned(),
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds: 0.0,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    };
+    (rep, side_bytes)
 }
 
 /// Builds the exact 1-lane element `hooks::Program` matching `norm.rs::emit_fwd_norm_elem` over
