@@ -4386,7 +4386,7 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
     use rime_xla::schema::COMPOSITE_GROUPED_TGMM;
     use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 
-    let launch_names = |compiled: &Compiled| -> Vec<&str> {
+    fn launch_names(compiled: &Compiled) -> Vec<&str> {
         compiled
             .steps
             .iter()
@@ -4395,7 +4395,7 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
                 _ => None,
             })
             .collect()
-    };
+    }
 
     // 1. Direct `[K, M] × [K, N]` (`64 × 128 × 128`) and multi-dim contracting `[2, 32, 128] × [2, 32, 64]`
     // execute bit-exact against `Op::Dot` through 1-group `rime.grouped_tgmm` with zero `loops` transposes.
