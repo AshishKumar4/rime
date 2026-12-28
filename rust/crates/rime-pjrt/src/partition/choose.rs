@@ -924,7 +924,7 @@ impl Reader<'_> {
     fn site(&self, layout: &mut Layout, place: (usize, usize), node: &Node, barred: &BTreeSet<usize>, times: f64) {
         let program = self.program;
         let values = node.operands.iter().chain(&node.results);
-        let tensors = values.map(|value| layout.class(program, *value, barred, times)).collect();
+        let tensors: Vec<usize> = values.map(|value| layout.class(program, *value, barred, times)).collect();
         let mut rule = rule(program, node);
         rule.shares = shares(program, node, &rule.by, &self.floats);
         let (products, matrix) = match &node.op {
@@ -938,6 +938,11 @@ impl Reader<'_> {
             Op::Grouped(kind) => {
                 use crate::program::Grouped;
                 let [a, b, to] = [node.operands[0], node.operands[1], node.results[0]].map(|v| &program.values[v]);
+                // A narrow (`Bf16`/`F16`) folded grouped product reduces its F32 partials and
+                // narrows once at the product, never carrying rounded narrow shares downstream.
+                if matches!(to.element, Element::Bf16 | Element::F16) {
+                    layout.classes[tensors[node.operands.len()]].may_share = false;
+                }
                 let (m, n, k, rows) = match kind {
                     Grouped::Forward => (a.dims[0], b.dims[2], a.dims[1], 0..1),
                     Grouped::Input => (a.dims[0], b.dims[1], a.dims[1], 0..1),

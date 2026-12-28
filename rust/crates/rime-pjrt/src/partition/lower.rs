@@ -16,7 +16,7 @@ use crate::composed::Maker;
 use crate::exchange::{Exchange, Kind};
 use crate::number::{Element, Number};
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Program, Scatter, Shape, Value,
+    Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Origin, Program, Scatter, Shape, Value,
     is_worth_nothing, nothing,
 };
 use crate::sharding::{Grid, name};
@@ -411,20 +411,35 @@ impl Writer<'_> {
             }
             op => op.clone(),
         };
+        // Keep narrow (`Bf16`/`F16`) folded grouped products and their contracting reduction in F32
+        // so partial sums never round or overflow in 16-bit before reducing across ranks; narrow once
+        // right after the contracted axes are reduced.
+        let widen_grouped = matches!(node.op, Op::Grouped(_))
+            && folds
+            && node.results.len() == 1
+            && made[0].kept(&self.held(node.results[0])).is_empty()
+            && matches!(self.from.values[node.results[0]].element, Element::Bf16 | Element::F16);
         let parts = |writer: &mut Self, held: &Held, value: &Value| {
             let shape = &writer.from.values[*value];
-            let (element, dims) = (shape.element, writer.part(shape, &held.dims));
+            let element = if widen_grouped { Element::F32 } else { shape.element };
+            let dims = writer.part(shape, &held.dims);
             writer.value(element, dims)
         };
         let results: Vec<Value> = made.iter().zip(&node.results).map(|(held, value)| parts(self, held, value)).collect();
         self.scopes[scope].nodes.push(Node { op, operands: operands.clone(), results: results.clone(), captures: Vec::new() });
-        for (nth, (value, mut own)) in node.results.iter().zip(results).enumerate() {
+        for (nth, (value, local_res)) in node.results.iter().zip(results).enumerate() {
             let (shape, to) = (self.from.values[*value].clone(), self.held(*value).clone());
             // As it is to be, but for what are to be shares and are none yet.
             let between = Held { dims: to.dims.clone(), shares: made[nth].kept(&to) };
+            let mut own = local_res;
             if let Op::Iota { dim } = &node.op {
                 own = self.count_on(scope, own, *dim, &made[nth].dims[*dim]);
             }
+            let exchange_shape = if widen_grouped {
+                Shape { element: Element::F32, dims: shape.dims.clone() }
+            } else {
+                shape.clone()
+            };
             own = match (&node.op, found) {
                 (Op::Gather(gather), Some(has)) => {
                     let dims = self.to.values[own].dims.clone();
@@ -432,8 +447,12 @@ impl Writer<'_> {
                     let has = self.op(scope, Op::Broadcast { dims: places }, &[has], (Element::Pred, dims));
                     self.brought(scope, (own, has), shape.clone(), &made[nth], &between)?
                 }
-                _ => self.exchanged(scope, own, &shape, &made[nth], &between)?,
+                _ => self.exchanged(scope, own, &exchange_shape, &made[nth], &between)?,
             };
+            if widen_grouped {
+                let dims = self.to.values[own].dims.clone();
+                own = self.op(scope, Op::Convert, &[own], (shape.element, dims));
+            }
             if apart {
                 // It is split as the operand was to be, which is as the operation made it.
                 let before = self.get(node.operands[0], &between)?;
@@ -447,6 +466,18 @@ impl Writer<'_> {
                 own = self.op(scope, Op::Binary(by[nth]), &[own, init], (element, dims));
             }
             own = self.exchanged(scope, own, &shape, &between, &to)?;
+            if own != local_res
+                && let Some(origin) = self.from.origins.get(value)
+            {
+                let work_origin = Origin {
+                    name: origin.name.clone(),
+                    source: origin.source.clone(),
+                    names: Vec::new(),
+                };
+                if work_origin != Origin::default() {
+                    self.to.origins.entry(local_res).or_insert(work_origin);
+                }
+            }
             self.know(*value, to, own);
         }
         Ok(())

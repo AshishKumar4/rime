@@ -1473,6 +1473,20 @@ fn grouped_products_fold_contracting_axes_and_price_compute() {
     let tp = Axis { stride: 1, size: 2 };
     let over2 = |dims: Vec<Dim>| Sharding { devices: vec![0, 1], dims, ..Sharding::default() };
     let offsets_bytes: Vec<u8> = [0i32, 48, 80].into_iter().flat_map(i32::to_le_bytes).collect();
+    let run_tp_pair = |compiled: &Compiled, host: &Compiled, a_full: &[u8], b_full: &[u8]| {
+        let host_in: Held = vec![vec![a_full.to_vec(), b_full.to_vec(), offsets_bytes.clone()]];
+        let want = run(host, &host_in);
+        let dev_in: Held = (0..2)
+            .map(|r| {
+                vec![
+                    part(a_full, &host.tensors[host.inputs[0]].shape, compiled.splits.0[0].as_ref(), r),
+                    part(b_full, &host.tensors[host.inputs[1]].shape, compiled.splits.0[1].as_ref(), r),
+                    offsets_bytes.clone(),
+                ]
+            })
+            .collect();
+        (run(compiled, &dev_in), want)
+    };
     for (kind, a_dims, b_dims, out_dims, b_sharding) in [
         // Forward: A[128, 256/tp] @ W[2, 256/tp, 128] -> Out[128, 128] (fold K)
         (Grouped::Forward, [128u64, 256], [2u64, 256, 128], [128u64, 128], vec![along(&[]), along(&[tp]), along(&[])]),
@@ -1507,17 +1521,7 @@ fn grouped_products_fold_contracting_axes_and_price_compute() {
         let host = compile(alone(&program), &Options::default(), &Target::default()).expect("host grouped");
         let a_full = maker.random.tensor(&host.tensors[host.inputs[0]].shape);
         let b_full = maker.random.tensor(&host.tensors[host.inputs[1]].shape);
-        let want = run(&host, &[vec![a_full.clone(), b_full.clone(), offsets_bytes.clone()]]);
-        let dev_inputs: Held = (0..2)
-            .map(|r| {
-                vec![
-                    part(&a_full, &host.tensors[host.inputs[0]].shape, compiled.splits.0[0].as_ref(), r),
-                    part(&b_full, &host.tensors[host.inputs[1]].shape, compiled.splits.0[1].as_ref(), r),
-                    offsets_bytes.clone(),
-                ]
-            })
-            .collect();
-        let got = run(&compiled, &dev_inputs);
+        let (got, want) = run_tp_pair(&compiled, &host, &a_full, &b_full);
         assert_eq!(got[0], want[0], "{kind:?}: rank 0 TP folded Op::Grouped must match Host");
         assert_eq!(got[1], want[0], "{kind:?}: rank 1 TP folded Op::Grouped must match Host");
     }
@@ -1553,5 +1557,65 @@ fn grouped_products_fold_contracting_axes_and_price_compute() {
             vec![Kind::AllReduce(Binary::Add)],
             "2-layer TP MoE MLP must fold via one AllReduce(Add) with zero AllGather, got {found_exchanges:?}"
         );
+    }
+
+    // BF16 cancellation witness across TP-folded `Op::Grouped(Forward)` + `Reshape` + remat origin:
+    // A = 1, W[g, 0, :] = 3, W[g, 1..128, :] = 2 (rank 0 partial = 257), W[g, 128..256, :] = -2
+    // (rank 1 partial = -256). Unsharded gives 257 - 256 = 1.0 (0x3f80), whereas rounding partials
+    // to BF16 before AllReduce gives BF16(257) - 256 = 0.0. Reducing in F32 then narrowing once
+    // must match Host bit-for-bit at 0x3f80 (and 0x0000 on unrouted rows 80..128) while retaining
+    // remat provenance (`model_flops == Some(0.0)`) on the local grouped product.
+    {
+        let mut maker = Maker::new(207399);
+        let a = maker.param(Element::Bf16, &[128, 256]);
+        let w = maker.param(Element::Bf16, &[2, 256, 128]);
+        let offs = maker.param(Element::S32, &[3]);
+        let y = maker.op(0, Op::Grouped(Grouped::Forward), &[a, w, offs], (Element::Bf16, &[128, 128]));
+        maker.program.origins.insert(y, crate::program::Origin {
+            name: Some("jit(step)/rematted_computation/moe_tp".into()),
+            ..Default::default()
+        });
+        let out = maker.op(0, Op::Reshape, &[y], (Element::Bf16, &[2, 64, 128]));
+        let mut program = maker.returns(&[out]);
+        program.partitions = 2;
+        program.functions[0].params[0].sharding = Some(over2(vec![along(&[]), along(&[tp])]));
+        program.functions[0].params[1].sharding = Some(over2(vec![along(&[]), along(&[tp]), along(&[])]));
+        program.functions[0].params[2].sharding = Some(over2(vec![along(&[])]));
+        program.functions[0].results[0] = Some(over2(vec![along(&[]), along(&[]), along(&[])]));
+
+        let compiled = compile(
+            program.clone(),
+            &Options { partitions: 2, ..Options::default() },
+            &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
+        )
+        .expect("compile bf16 tp cancel");
+        assert_eq!(exchanges(&compiled.steps), vec![Kind::AllReduce(Binary::Add)]);
+        let cost = crate::plan::cost_analysis(&compiled);
+        assert_eq!(cost.model_flops, Some(0.0), "remat provenance must survive folded F32 AllReduce + Convert");
+
+        let host = compile(alone(&program), &Options::default(), &Target::default()).expect("host bf16 cancel");
+        let a_full: Vec<u8> = (0..128 * 256).flat_map(|_| 0x3f80u16.to_le_bytes()).collect();
+        let mut w_full = vec![0u8; 2 * 256 * 128 * 2];
+        for g in 0..2 {
+            for k in 0..256 {
+                let bits: u16 = if k == 0 {
+                    0x4040 // 3.0
+                } else if k < 128 {
+                    0x4000 // 2.0
+                } else {
+                    0xc000 // -2.0
+                };
+                for n in 0..128 {
+                    let at = ((g * 256 + k) * 128 + n) * 2;
+                    w_full[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        let (got, want) = run_tp_pair(&compiled, &host, &a_full, &w_full);
+        assert_eq!(got[0], want[0], "rank 0 BF16 TP cancellation must match Host (1.0, not 0.0)");
+        assert_eq!(got[1], want[0], "rank 1 BF16 TP cancellation must match Host (1.0, not 0.0)");
+        let out_u16: Vec<u16> = got[0][0].as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
+        assert!(out_u16[..80 * 128].iter().all(|&b| b == 0x3f80), "routed rows must equal 1.0 (0x3f80)");
+        assert!(out_u16[80 * 128..].iter().all(|&b| b == 0x0000), "unrouted rows must equal 0.0");
     }
 }
