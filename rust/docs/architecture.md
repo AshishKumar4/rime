@@ -17,7 +17,7 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | `librime_xla.so` and C99/C++17 binary wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) for XLA:GPU integration |
 | `rime-ffi` | Audited FFI boundary | Verus (106 proofs), Miri, Spock | XLA FFI v0.5 handlers, `.rimekb` kernel bundle codec, verified `ImageRegistry`, zero compile-time CUDA linkage |
 | `rime-highs` | Audited FFI boundary | Verus (66 proofs), C++17 `static_assert` | Static MIT HiGHS C-API solver wrapper; every solver output is untrusted and validated by `rime-algebra` |
-| `rime-fs` | Audited OS boundary | Verus (112 proofs), Miri, Spock | Root-anchored, handle-relative no-follow I/O, bounded reads, atomic rename publication, Windows DACL policy preservation |
+| `rime-fs` | Audited OS boundary | Verus, Miri, Spock | Root-anchored, handle-relative no-follow POSIX I/O, bounded reads, durable atomic rename publication |
 | `rime-py` | PyO3 `abi3-py312` bridge | Integration tests | Exposes compiled `_rime` to Python with zero CUDA or `jaxlib` linkage |
 | `rime-pjrt` | Safe core + audited `abi` | Miri on `abi`; damaged programs of every form; the host's results against JAX on XLA's CPU backend | Runs StableHLO programs behind the PJRT C API, so that JAX can use Rime as a device: reads MLIR bytecode and generic text, checks every operation, joins what `rime-ptx` can compute in one loop, and has `rime-graph` order and place it |
 | `rime-pjrt-host` | One exported function | As above | The plugin whose device is the host, which computes each operation by its definition: a reference, not a fast way to run anything |

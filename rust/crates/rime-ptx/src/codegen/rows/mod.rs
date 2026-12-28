@@ -31,7 +31,8 @@ pub use chain::{
     plan_row_chain_with_facts, validate_row_chain_ops,
 };
 pub use gated_read::{
-    GatedReadHooks, GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
+    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, emit_gated_read_ptx_with_facts,
+    plan_gated_read_with_facts,
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
@@ -113,6 +114,21 @@ mod tests {
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ];
+
+    fn assert_no_cta_barriers(ptx_text: &str, msg: &str) {
+        let parsed = crate::codegen::machine::launch::parse_ptx_kernel_body(ptx_text)
+            .expect("parse PTX kernel body");
+        assert!(
+            !parsed.stmts.iter().any(|stmt| matches!(
+                stmt,
+                crate::codegen::inst::PtxStmt::Op {
+                    inst: crate::codegen::inst::PtxInst::BarSync { .. },
+                    ..
+                }
+            )),
+            "{msg}"
+        );
+    }
 
     fn buf2(dtype: BufferDType, d0: u64, d1: u64) -> BufferContract {
         BufferContract {
@@ -693,7 +709,7 @@ mod tests {
                 }
                 ModeExpect::WprZeroSmem => {
                     assert_eq!(staged.smem_bytes, 0, "narrow warp-per-row path must use zero SMEM for cols={cols}");
-                    assert!(!staged.ptx_text.contains("bar.sync"), "narrow warp-per-row path must emit zero CTA barriers");
+                    assert_no_cta_barriers(&staged.ptx_text, "narrow warp-per-row path must emit zero CTA barriers");
                 }
             }
 
@@ -804,7 +820,7 @@ mod tests {
         };
         let wpr = emit_row_norm_fwd_ptx_with_operands(wpr_spec, wpr_ops, h100).unwrap();
         assert_eq!(wpr.smem_bytes, 0);
-        assert!(!wpr.ptx_text.contains("bar.sync"));
+        assert_no_cta_barriers(&wpr.ptx_text, "multi-row warp-per-row path must emit zero CTA barriers");
         assert_eq!(
             wpr.formal_abi.grid_rules[0],
             crate::codegen::abi::GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 4, mul: 1 }
