@@ -44,6 +44,7 @@ pub struct RowNormPriceOpts {
     pub gate_dtype: Option<ReductionIoDType>,
     pub branch_dtype: Option<ReductionIoDType>,
     pub has_total: bool,
+    pub emit_msq: bool,
     pub has_epilogue_hook: bool,
     pub has_cotangent_hook: bool,
 }
@@ -163,7 +164,7 @@ const fn norm_single_reg_col_align(
     if out_bytes < min_op_bytes {
         min_op_bytes = out_bytes;
     }
-    if spec.has_weight && w_bytes < min_op_bytes {
+    if (spec.has_weight || spec.has_bias) && w_bytes < min_op_bytes {
         min_op_bytes = w_bytes;
     }
     if spec.gate_form.is_gated() && g_bytes < min_op_bytes {
@@ -375,6 +376,7 @@ impl RowNormOperands<'_> {
             gate_dtype: self.gate_dtype,
             branch_dtype: self.branch_dtype,
             has_total: self.has_total,
+            emit_msq: self.emit_msq,
             has_epilogue_hook: self.epilogue_hook.is_some(),
             has_cotangent_hook: self.cotangent_hook.is_some(),
         }
@@ -970,24 +972,29 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
     }
 
     // Helper: emit effective scalar load of x[col] (+ residual + gate_first) into %f_val, optionally staging.
+    // On reread passes (`!write_stream_and_stage`), residual norms read the already-formed `%rd_stream_row`
+    // directly (matching `emit_vec_load_and_norm`), avoiding a duplicate `%rd_branch_row` load and add.
     let emit_load_eff_scalar = |body: &mut Vec<String>, write_stream_and_stage: bool| {
         body.push(format!("mul.wide.u32 %rd_coff, %r_col, {io_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_x_row, %rd_coff;".into());
-        emit_scalar_load_to_f32(body, "%f_val", "%rd_ptr", spec.io_dtype);
-        if has_stream {
-            if br_bytes == io_bytes {
-                body.push("add.u64 %rd_ptr2, %rd_branch_row, %rd_coff;".into());
-            } else {
-                body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {br_bytes}; add.u64 %rd_ptr2, %rd_branch_row, %rd_ptr2;"));
-            }
-            emit_scalar_load_to_f32(body, "%f_res", "%rd_ptr2", branch_dtype);
-            if has_inject {
-                body.push("mul.f32 %f_res, %f_res, %f_inj;".into());
-                emit_round_to_io_f32(body, "%f_res", spec.io_dtype);
-            }
-            body.push("add.f32 %f_val, %f_val, %f_res;".into());
-            emit_round_to_io_f32(body, "%f_val", spec.io_dtype);
-            if write_stream_and_stage {
+        if has_stream && !write_stream_and_stage {
+            body.push("add.u64 %rd_ptr, %rd_stream_row, %rd_coff;".into());
+            emit_scalar_load_to_f32(body, "%f_val", "%rd_ptr", spec.io_dtype);
+        } else {
+            body.push("add.u64 %rd_ptr, %rd_x_row, %rd_coff;".into());
+            emit_scalar_load_to_f32(body, "%f_val", "%rd_ptr", spec.io_dtype);
+            if has_stream {
+                if br_bytes == io_bytes {
+                    body.push("add.u64 %rd_ptr2, %rd_branch_row, %rd_coff;".into());
+                } else {
+                    body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {br_bytes}; add.u64 %rd_ptr2, %rd_branch_row, %rd_ptr2;"));
+                }
+                emit_scalar_load_to_f32(body, "%f_res", "%rd_ptr2", branch_dtype);
+                if has_inject {
+                    body.push("mul.f32 %f_res, %f_res, %f_inj;".into());
+                    emit_round_to_io_f32(body, "%f_res", spec.io_dtype);
+                }
+                body.push("add.f32 %f_val, %f_val, %f_res;".into());
+                emit_round_to_io_f32(body, "%f_val", spec.io_dtype);
                 body.push("add.u64 %rd_ptr2, %rd_stream_row, %rd_coff;".into());
                 emit_scalar_store_from_f32(body, "%rd_ptr2", "%f_val", spec.io_dtype);
             }
@@ -1447,6 +1454,11 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         body.push(format!("add.u32 %r_col, %r_col, {stride};"));
         body.push("bra L_p1_tail;".into());
         body.push("L_p1_tail_end:".into());
+        if has_stream && plan.warps_per_block == 1 && can_vec_p1 {
+            // Single-warp CTA-per-row reduction uses warp shuffles without `bar.sync 0`, so fence
+            // vectorized Pass 1 `%rd_stream_row` writes before scalar rereads (`L_ln_cvar`/`L_p2_tail`).
+            body.push("bar.sync 0;".into());
+        }
 
         // Block reduction & statistics computation.
         if is_ln {

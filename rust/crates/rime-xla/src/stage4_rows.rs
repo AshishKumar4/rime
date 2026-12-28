@@ -511,6 +511,7 @@ impl Stage4RowsPlan {
                     gate_dtype,
                     branch_dtype,
                     has_total,
+                    emit_msq,
                     epilogue_hook,
                     cotangent,
                     ..
@@ -534,6 +535,7 @@ impl Stage4RowsPlan {
                                 gate_dtype: *gate_dtype,
                                 branch_dtype: *branch_dtype,
                                 has_total: *has_total,
+                                emit_msq: !*backward && *emit_msq,
                                 has_epilogue_hook: epilogue_hook.is_some(),
                                 has_cotangent_hook: cotangent.is_some(),
                             },

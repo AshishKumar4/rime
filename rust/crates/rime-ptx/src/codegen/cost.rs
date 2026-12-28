@@ -3116,7 +3116,7 @@ fn row_launch_work(
                 let writes = elems * out_elem
                     + if is_fp8 { r * 4.0 } else { 0.0 }
                     + if !matches!(spec.residual, ResidualMode::None) { elems * elem } else { 0.0 }
-                    + r * if is_ln { 8.0 } else { 4.0 };
+                    + r * if is_ln || (is_stats_only && opts.emit_msq) { 8.0 } else { 4.0 };
                 let device_bytes = reads + writes;
                 let smem_staged = fwd.smem_staged_at_cols(spec, cols);
                 let cvar_passes = u32::from(!opts.has_total && is_ln && spec.accurate);
@@ -3184,6 +3184,17 @@ fn row_launch_work(
                     + f64::from(u8::from(is_gated && g_elem < 4.0))
                     + f64::from(u8::from(spec.has_weight && w_elem < 4.0))
                     + f64::from(u8::from(!matches!(spec.residual, ResidualMode::None) && br_elem < 4.0));
+                let gate_eval_passes = if !is_gated {
+                    0u32
+                } else if spec.gate_form.is_gate_first() {
+                    if reg_resident || smem_staged {
+                        u32::from(!opts.has_total)
+                    } else {
+                        total_x_passes
+                    }
+                } else {
+                    out_passes
+                };
                 let work = Work {
                     device_bytes,
                     l2_bytes,
@@ -3197,9 +3208,9 @@ fn row_launch_work(
                             4.0
                         } + if cvar_passes > 0 { 2.0 } else { 0.0 }
                             + if is_fp8 { 4.0 } else { 0.0 }
-                            + if is_gated { 5.0 } else { 0.0 }
+                            + 5.0 * f64::from(gate_eval_passes)
                             + if !matches!(spec.residual, ResidualMode::None) { 2.0 } else { 0.0 }),
-                    exponentials: if is_gated { elems } else { 0.0 },
+                    exponentials: elems * f64::from(gate_eval_passes),
                     conversions: elems * narrow_terms,
                     shuffles,
                     whole_reductions,
@@ -3253,20 +3264,17 @@ fn row_launch_work(
                 } else if single_reg {
                     // Register-resident persistent `dw`/`db`: one-shot CTA flush to global, zero SMEM traffic.
                     ((programs as f64) * partial_f * c * 4.0, 0.0)
-                } else if wpr_multi {
-                    if partial_smem_staged {
-                        // Dynamic narrow width fitting SMEM: per-warp SMEM zero-init + per-row RMW + warp-0 flush reads.
-                        let smem_init_and_flush =
-                            (programs as f64) * partial_f * f64::from(2 * plan.warps_per_block) * c * 4.0;
-                        ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0 + smem_init_and_flush)
-                    } else {
-                        // Dynamic wide width exceeding SMEM: warp-0 GMEM zero-init + per-row GMEM RMW.
-                        (((programs as f64) * 4.0 + r * 8.0) * partial_f * c, 0.0)
-                    }
                 } else if partial_smem_staged {
-                    ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0)
+                    // SMEM partial accumulation (1 slab for general backward, `warps` slabs for `wpr_multi`):
+                    // zero-init + final flush read (`2 * slabs * 4B`) plus per-row SMEM RMW (`8B`),
+                    // flushed once per CTA to global (`4B`).
+                    let slab_warps = if wpr_multi { plan.warps_per_block } else { 1 };
+                    let smem_init_and_flush =
+                        (programs as f64) * partial_f * f64::from(2 * slab_warps) * c * 4.0;
+                    ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0 + smem_init_and_flush)
                 } else {
-                    (r * partial_f * c * 8.0, 0.0)
+                    // GMEM partial accumulation: per-CTA zero-init (`4B`) + per-row GMEM RMW (`8B`).
+                    (((programs as f64) * 4.0 + r * 8.0) * partial_f * c, 0.0)
                 };
                 let writes = elems * elem
                     + if is_gated { elems * g_elem } else { 0.0 }
@@ -3286,7 +3294,7 @@ fn row_launch_work(
                     + f64::from(u8::from(!is_stats_only && y_elem < 4.0)) * 2.0
                     + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
                     + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
-                let (reduce_smem, shuffles, whole_reductions) = if wpr_fast || wpr_multi {
+                let (reduce_smem, shuffles, whole_reductions) = if plan.warps_per_block == 1 || wpr_multi {
                     let cta_flushes = if plan.warps_per_block > 1 {
                         programs as f64
                     } else {
@@ -5558,9 +5566,88 @@ mod tests {
         let (w_bwd420, ..) = row_launch_work(bwd_400, 64, 420, &sm103).unwrap();
         assert_eq!(w_bwd384.l2_bytes, w_bwd384.device_bytes);
         assert!(w_bwd385.l2_bytes > w_bwd385.device_bytes);
-        assert!(w_bwd385.shared_bytes > w_bwd384.shared_bytes);
+        // General backward SMEM partials include 8 * ctas * partials * cols init+flush traffic;
+        // GMEM partials include 4 * ctas * partials * cols init traffic.
+        let bwd385_part_smem = 64.0 * 385.0 * 8.0 + 8.0 * 385.0 * 8.0;
+        assert_eq!(w_bwd385.shared_bytes - w_bwd384.shared_bytes, bwd385_part_smem);
         assert_eq!(w_bwd420.shared_bytes, w_bwd384.shared_bytes);
-        assert!(w_bwd420.device_bytes > w_bwd385.device_bytes);
+        let bwd420_expected_part_gmem = (8.0 * 4.0 + 64.0 * 8.0) * 420.0;
+        let bwd420_no_part_w = (w_bwd420.device_bytes - bwd420_expected_part_gmem) / (64.0 * 420.0);
+        assert!(bwd420_no_part_w > 6.0 && bwd420_no_part_w < 7.0);
+        // 1-warp backward always uses warp-only stats/injection (0 CTA reductions/reduce SMEM) even when cols != hint.
+        let bwd_1w = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 32,
+                row_width_hint: 128,
+                has_weight: false,
+                ..rms_norm_spec(TargetSm::Sm103a, 128)
+            },
+            backward: true,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_bwd1w, ..) = row_launch_work(bwd_1w, 16, 96, &sm103).unwrap();
+        assert_eq!(w_bwd1w.shared_bytes, 0.0);
+        assert_eq!(w_bwd1w.whole_reductions, 0.0);
+        assert_eq!(w_bwd1w.shuffles, 16.0 * 32.0 * 5.0);
+        // Gate exponentials match actual pass count (3x gate-first streaming FP8, 2x post-gate FP8).
+        let gf_fp8 = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                gate_form: crate::codegen::rows::GateForm::GateFirst,
+                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
+                threads_per_block: 64,
+                row_width_hint: 0,
+                ..rms_norm_spec(TargetSm::Sm103a, 0)
+            },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let pg_fp8 = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                gate_form: crate::codegen::rows::GateForm::GateAfter,
+                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
+                threads_per_block: 64,
+                row_width_hint: 0,
+                ..rms_norm_spec(TargetSm::Sm103a, 0)
+            },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_gf_fp8, ..) = row_launch_work(gf_fp8, 16, 520, &sm103).unwrap();
+        let (w_pg_fp8, ..) = row_launch_work(pg_fp8, 16, 520, &sm103).unwrap();
+        assert_eq!(w_gf_fp8.exponentials, 3.0 * 16.0 * 520.0);
+        assert_eq!(w_pg_fp8.exponentials, 2.0 * 16.0 * 520.0);
+        // StatsOnly emit_msq adds 4B/row write; mixed bias-only periodic LN aligns to 8 cols.
+        let stats_base = RowNormSpec {
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            ..rms_norm_spec(TargetSm::Sm103a, 520)
+        };
+        let (w_st_no_msq, ..) = row_launch_work(
+            RowPriceSpec::RowNorm { spec: stats_base, backward: false, fixed_ctas: None, opts: RowNormPriceOpts::default() },
+            16, 520, &sm103,
+        ).unwrap();
+        let (w_st_msq, ..) = row_launch_work(
+            RowPriceSpec::RowNorm { spec: stats_base, backward: false, fixed_ctas: None, opts: RowNormPriceOpts { emit_msq: true, ..Default::default() } },
+            16, 520, &sm103,
+        ).unwrap();
+        assert_eq!(w_st_msq.device_bytes - w_st_no_msq.device_bytes, 16.0 * 4.0);
+        let bias_only_ln = RowNormSpec {
+            kind: RowNormKind::LayerNorm,
+            io_dtype: ReductionIoDType::F32,
+            has_weight: false,
+            has_bias: true,
+            weight_period: 2,
+            threads_per_block: 64,
+            row_width_hint: 132,
+            ..rms_norm_spec(TargetSm::Sm103a, 132)
+        };
+        let bias_opts = RowNormPriceOpts { weight_dtype: Some(ReductionIoDType::Bf16), ..Default::default() };
+        let bias_fwd = derive_row_norm_fwd_plan(bias_only_ln, bias_opts, sm103).unwrap();
+        assert_eq!(bias_fwd.single_reg_col_align, 8);
+        assert!(!bias_fwd.single_reg_at_cols(132));
         let gr_spec = GatedReadSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,

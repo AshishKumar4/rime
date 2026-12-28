@@ -1366,16 +1366,14 @@ fn build_norm_prologue_hook(
 }
 
 /// Quotes the unclamped CM02 time delta of replacing `rime.row_norm_fwd(Plain)` with
-/// `StatsOnly` + `emit_msq = true` (subtracting the extra `[rows]` FP32 `msq` write) and
-/// returns the `threads_per_block` to emit on the `StatsOnly` producer so its CTA-per-row
-/// reduction tree stays bit-identical to `Plain`.
+/// `StatsOnly` + `emit_msq = true` and returns the `threads_per_block` to emit on the
+/// `StatsOnly` producer so its CTA-per-row reduction tree stays bit-identical to `Plain`.
 fn estimate_row_norm_split_saved_seconds(
     graph: &Graph,
     norm: &SplittableRowNorm,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
 ) -> Option<(f64, u32)> {
-    let bw = crate::dram_bytes_per_sec(target);
     let rows = u32::try_from(norm.norm_rows).ok()?;
     let cols = u32::try_from(norm.norm_cols).ok()?;
     let io_dtype = graph.value_shape(norm.x_val).dtype.to_row_io_dtype()?;
@@ -1425,6 +1423,7 @@ fn estimate_row_norm_split_saved_seconds(
     };
     let stats_opts = RowNormPriceOpts {
         branch_dtype: br_dt,
+        emit_msq: true,
         ..Default::default()
     };
     // On warp-per-row (`row_bytes <= 512`), every warp independently reduces one 32-lane row, so
@@ -1473,6 +1472,5 @@ fn estimate_row_norm_split_saved_seconds(
     };
     let plain_s = row_plan_seconds(plain_chosen, rows, cols, &target).ok()?;
     let stats_s = row_plan_seconds(stats_chosen, rows, cols, &target).ok()?;
-    let extra_msq_write_s = (norm.norm_rows as f64 * 4.0) / bw;
-    Some((plain_s - stats_s - extra_msq_write_s, stats_threads_per_block))
+    Some((plain_s - stats_s, stats_threads_per_block))
 }
