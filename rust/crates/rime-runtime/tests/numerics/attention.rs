@@ -2959,26 +2959,13 @@ fn attention_bwd_wide_split_grads_with_skipped_bit_tiles_keeps_passes_apart() {
             64
         };
         let spec = AttentionCodegenSpec {
-            symbol: format!("{tag}_split_skip_bits_bwd"),
-            target_sm: target,
-            direction: AttentionDirection::BackwardDkvDq,
-            dtype: MmaDType::Bf16,
-            block_q: tile,
-            block_kv: tile,
-            head_dim: d as u32,
-            value_dim: d as u32,
-            stages,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: 1,
+            symbol: format!("{tag}_split_skip_bits_bwd"), target_sm: target,
+            direction: AttentionDirection::BackwardDkvDq, dtype: MmaDType::Bf16,
+            block_q: tile, block_kv: tile, head_dim: d as u32, value_dim: d as u32, stages,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 1,
             swizzle: derive_gemm_swizzle(family(target, MmaDType::Bf16), MmaDType::Bf16, d as u32),
-            surface,
-            kv_splits: 1,
-            packed_heads: 1,
+            surface, kv_splits: 1, packed_heads: 1,
         };
         let bwd = load(&gpu, &emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {tag} skip_bits: {e}")));
         let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, h, d]), &q_host, MmaDType::Bf16);

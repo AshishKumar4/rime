@@ -201,61 +201,23 @@ fn hopper_bwd_smem_regions(spec: &AttentionCodegenSpec, threads: u32) -> (u32, u
 }
 
 /// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
-/// before issuing `red.global.add.v4.f32` / `st.global.v4.f32` (shared by `supports_gqa_splits_geometry`,
-/// `build_hopper_wgmma_attn_bwd_kernel`, and `cost.rs`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn hopper_bwd_staged_dk_rope_fits(
+/// before issuing `red.global.add.v4.f32` / `st.global.v4.f32`: every admitted wide Hopper backward is `64x64`
+/// 16-bit, so `K + Q` (`64*4D`) plus `V` (`>= 64*32`) always covers `64 * query_grads_pitch(D)`.
+/// Shared by `supports_gqa_splits_geometry`, `build_hopper_wgmma_attn_bwd_kernel`, and `cost.rs`.
+pub(crate) const fn hopper_bwd_staged_dk_rope_fits(
     walks_keys: bool,
     two_walk_wide: bool,
     has_key_rope: bool,
-    dtype: MmaDType,
-    block_q: u32,
-    block_kv: u32,
-    head_cols: u32,
-    value_cols: u32,
-    stages: u32,
-    split_grads: bool,
-    ordered_band: bool,
-    delta: bool,
 ) -> bool {
-    if walks_keys || !two_walk_wide || !has_key_rope {
-        return false;
-    }
-    let (ring_a, ring_b) = query_slot_bytes(dtype, block_q, head_cols, value_cols, split_grads).unwrap_or((0, 0));
-    let held_a = align_up(dtype.checked_tile_bytes(block_kv * head_cols).unwrap_or(0), 1024);
-    let held_b = align_up(dtype.checked_tile_bytes(block_kv * value_cols).unwrap_or(0), 1024);
-    let p_bytes = align_up(dtype.checked_tile_bytes(block_q * block_kv).unwrap_or(0), 1024);
-    let band_bytes = band_scratch_bytes(ordered_band, false, block_q, block_kv).unwrap_or(0);
-    let p_tiles = if delta { 0u32 } else { 2u32 };
-    let avail = (held_a + held_b)
-        .saturating_add(stages.saturating_mul(ring_a + ring_b))
-        .saturating_add(p_tiles.saturating_mul(p_bytes))
-        .saturating_add(band_bytes);
-    block_kv.saturating_mul(query_grads_pitch(head_cols)) <= avail
+    !walks_keys && two_walk_wide && has_key_rope
 }
 
-/// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
-/// before writing out (shared between `supports_gqa_splits_geometry` and `build_hopper_wgmma_attn_bwd_kernel`).
-fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool, threads: u32) -> bool {
-    let fits = hopper_bwd_staged_dk_rope_fits(
+fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool) -> bool {
+    hopper_bwd_staged_dk_rope_fits(
         spec.walks_keys(),
         two_walk_wide,
         spec.surface.rope_pullback.is_some_and(|b| b.key),
-        spec.dtype,
-        spec.block_q,
-        spec.block_kv,
-        spec.head_cols(),
-        spec.value_cols(),
-        spec.stages,
-        spec.surface.split_grads,
-        spec.surface.orders_band_grads(),
-        spec.surface.delta,
-    );
-    if !spec.walks_keys() && two_walk_wide && spec.surface.rope_pullback.is_some_and(|b| b.key) {
-        let (_, _, _, held_off, _, _, _, _, _, dq_buf_off, _) = hopper_bwd_smem_regions(spec, threads);
-        debug_assert_eq!(fits, spec.block_kv * query_grads_pitch(spec.head_cols()) <= dq_buf_off - held_off);
-    }
-    fits
+    )
 }
 
 /// Surface-level eligibility for `spec.surface.gqa_splits`, checked before output-delta early return and
@@ -307,7 +269,7 @@ pub(super) fn supports_gqa_splits_geometry(
                 spec.softcap,
                 spec.surface.split_grads,
             );
-        let staged = two_walk && hopper_bwd_staged_dk_rope(spec, true, threads_per_block);
+        let staged = two_walk && hopper_bwd_staged_dk_rope(spec, true);
         if !staged && !rope_fits_in_regs(spec, back.rope, &d_parts) {
             return false;
         }
@@ -8033,8 +7995,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         split,
     );
     // Cross-iteration WGMMA overlap holds two ring stages (`t` and `t+1`) simultaneously, so it requires
-    // `stages >= 3` to keep a third free slot for concurrent producer TMA loads (`loads-in-flight`).
+    // `stages >= 3` (leaving a third slot for concurrent TMA loads) and post-softmax work that actually
+    // reads or stages into stage `t` (`keys_walk`, `makes_keys`, or stage-reusing `reduces && !dedicated_dq`).
+    // Bias-only and non-stage-reusing `dq_only` passes release stage `t` immediately after `S_t`+`dP_t`.
+    let post_sm_uses_stage = keys_walk || makes_keys || (reduces && !dedicated_dq);
     let overlapped_next = spec.stages >= 3
+        && post_sm_uses_stage
         && !two_walk_wide
         && !spec.surface.delta
         && !spec.surface.orders_band_grads()
@@ -9387,7 +9353,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             emit_f16_ds_scale_bank(&mut body, "%f_dk", d_regs, "%f_ds_scale", "HP_OUT_DK");
         }
     }
-    let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide, threads);
+    let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide);
     if keys_walk {
         emit_query_grads_out_bar(&mut body, spec, wg_grid, &d_parts, ("%r_ds_addr", held_off), consumer_threads, &consumer_bar);
     } else if staged_dk_rope {
