@@ -1899,21 +1899,21 @@ pub(crate) fn promote_tgmm_dots(
     device: &DeviceTarget,
     deterministic: bool,
 ) -> Result<(), Error> {
-    for body in 0..program.bodies.len() {
-        let nodes = std::mem::take(&mut program.bodies[body].nodes);
-        let mut maker = Maker {
-            values: &mut program.values,
-            bodies: &mut program.bodies,
-            nodes: Vec::with_capacity(nodes.len()),
-        };
-        for node in nodes {
-            if !maker.try_single_group_tgmm(&node, device, deterministic)? {
+    try_rewrite(
+        program,
+        |_| (),
+        |maker, (), node| {
+            let promoted = maker
+                .off_order_dot(&node)
+                .map(|dot| maker.try_single_group_tgmm(&dot, device, deterministic))
+                .transpose()?
+                .unwrap_or(false);
+            if !promoted {
                 maker.nodes.push(node);
             }
-        }
-        program.bodies[body].nodes = maker.nodes;
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
@@ -1935,22 +1935,12 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         }
     });
     // A product that tensor cores compute reads its operands in the order their kernels do.
-    for body in 0..program.bodies.len() {
-        let sole_transpose = sole_transpose_consumers(&program.bodies[body]);
-        let nodes = std::mem::take(&mut program.bodies[body].nodes);
-        let mut maker = Maker {
-            values: &mut program.values,
-            bodies: &mut program.bodies,
-            nodes: Vec::with_capacity(nodes.len()),
-        };
-        for node in nodes {
-            if !maker.in_kernel_order(&node, &sole_transpose, device, deterministic)? {
-                maker.nodes.push(node);
-            }
+    try_rewrite(program, sole_transpose_consumers, |maker, sole_transpose, node| {
+        if !maker.in_kernel_order(&node, sole_transpose, device, deterministic)? {
+            maker.nodes.push(node);
         }
-        let written = maker.nodes;
-        program.bodies[body].nodes = written;
-    }
+        Ok(())
+    })?;
     if deterministic {
         let mut failed = None;
         rewrite(program, &mut |maker, _, node| {
@@ -2004,6 +1994,28 @@ const SECTOR: u64 = 32;
 /// How far along each of its dimensions elements of a value are read.
 type Ends = HashMap<Value, Vec<u64>>;
 
+/// Fallible body-by-body rewrite sharing the `Maker` setup across passes that can fail.
+fn try_rewrite<C>(
+    program: &mut Program,
+    mut prepare: impl FnMut(&Body) -> C,
+    mut each: impl FnMut(&mut Maker<'_>, &C, Node) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for body in 0..program.bodies.len() {
+        let ctx = prepare(&program.bodies[body]);
+        let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        let mut maker = Maker {
+            values: &mut program.values,
+            bodies: &mut program.bodies,
+            nodes: Vec::with_capacity(nodes.len()),
+        };
+        for node in nodes {
+            each(&mut maker, &ctx, node)?;
+        }
+        program.bodies[body].nodes = maker.nodes;
+    }
+    Ok(())
+}
+
 /// Has `each` write what stands for every node of `program`. It is given the ends of what the same body reads.
 fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, Node)) {
     for body in 0..program.bodies.len() {
@@ -2043,37 +2055,74 @@ fn sole_transpose_consumers(body: &Body) -> HashSet<Value> {
         .collect()
 }
 
+/// Tensor-core-eligible `Op::Dot` whose operand axes are not already in kernel order.
+struct OffOrderDot<'a> {
+    dot: &'a Dot,
+    a: Value,
+    b: Value,
+    result: Value,
+    x: Shape,
+    y: Shape,
+    out: Shape,
+    rows: Vec<usize>,
+    columns: Vec<usize>,
+    over: Vec<usize>,
+    by: Vec<usize>,
+    b_kn_order: Vec<usize>,
+    b_k_major: bool,
+}
+
 impl Maker<'_> {
-    /// Promotes an unbatched K-major `Op::Dot` (`[K, M] × [K, N]`) to a 1-group `Grouped::Weight`
-    /// (`rime.grouped_tgmm`) when admitted on `device`.
-    fn try_single_group_tgmm(
-        &mut self,
-        node: &Node,
-        device: &DeviceTarget,
-        deterministic: bool,
-    ) -> Result<bool, Error> {
+    /// Parses a tensor-core-eligible off-order `Op::Dot` once so both single-group TGMM promotion
+    /// and kernel-order transposition/swapping share the same eligibility and layout analysis.
+    fn off_order_dot<'a>(&self, node: &'a Node) -> Option<OffOrderDot<'a>> {
         let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
-            return Ok(false);
+            return None;
         };
-        if !dot.batch.is_empty() {
-            return Ok(false);
-        }
         let (x, y, out) = (self.shape(*a), self.shape(*b), self.shape(*result));
         if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
-            return Ok(false);
+            return None;
         }
         let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
         let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
-        let a_kn_order = [&over[..], &rows].concat();
         let b_kn_order = [&by[..], &columns].concat();
-        let a_k_major = !matches!(Op::transpose(a_kn_order, &x.dims), Op::Transpose { .. });
-        let b_k_major = !matches!(Op::transpose(b_kn_order, &y.dims), Op::Transpose { .. });
-        if !(a_k_major && b_k_major) {
+        let b_k_major =
+            dot.batch.is_empty() && !matches!(Op::transpose(b_kn_order.clone(), &y.dims), Op::Transpose { .. });
+        Some(OffOrderDot {
+            dot,
+            a: *a,
+            b: *b,
+            result: *result,
+            x,
+            y,
+            out,
+            rows,
+            columns,
+            over,
+            by,
+            b_kn_order,
+            b_k_major,
+        })
+    }
+
+    /// Promotes an unbatched K-major `OffOrderDot` (`[K, M] × [K, N]`) to a 1-group
+    /// `Grouped::Weight` (`rime.grouped_tgmm`) when admitted on `device`.
+    fn try_single_group_tgmm(
+        &mut self,
+        info: &OffOrderDot<'_>,
+        device: &DeviceTarget,
+        deterministic: bool,
+    ) -> Result<bool, Error> {
+        if !info.b_k_major {
+            return Ok(false);
+        }
+        let a_kn_order = [&info.over[..], &info.rows].concat();
+        if matches!(Op::transpose(a_kn_order, &info.x.dims), Op::Transpose { .. }) {
             return Ok(false);
         }
         let extent = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|&d| shape.dims[d]).product() };
-        let (k, m, n) = (extent(&x, &over), extent(&x, &rows), extent(&y, &columns));
-        if !admits_single_group_tgmm(device, deterministic, [k, m, n], [x.element, out.element])? {
+        let (k, m, n) = (extent(&info.x, &info.over), extent(&info.x, &info.rows), extent(&info.y, &info.columns));
+        if !admits_single_group_tgmm(device, deterministic, [k, m, n], [info.x.element, info.out.element])? {
             return Ok(false);
         }
         let mut offsets_bytes = Vec::with_capacity(8);
@@ -2085,13 +2134,13 @@ impl Maker<'_> {
             Element::S32,
             &[2],
         );
-        let a_2d = self.reshape(*a, &[k, m]);
-        let b_2d = self.reshape(*b, &[k, n]);
-        let grouped = self.op(Op::Grouped(Grouped::Weight), &[a_2d, b_2d, offsets], out.element, &[1, m, n]);
+        let a_2d = self.reshape(info.a, &[k, m]);
+        let b_2d = self.reshape(info.b, &[k, n]);
+        let grouped = self.op(Op::Grouped(Grouped::Weight), &[a_2d, b_2d, offsets], info.out.element, &[1, m, n]);
         self.nodes.push(Node {
             op: Op::Reshape,
             operands: vec![grouped],
-            results: vec![*result],
+            results: vec![info.result],
             captures: Vec::new(),
         });
         Ok(true)
@@ -2108,23 +2157,14 @@ impl Maker<'_> {
         device: &DeviceTarget,
         deterministic: bool,
     ) -> Result<bool, Error> {
-        if self.try_single_group_tgmm(node, device, deterministic)? {
-            return Ok(true);
-        }
-        let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
+        let Some(info) = self.off_order_dot(node) else {
             return Ok(false);
         };
-        let (x, y) = (self.shape(*a), self.shape(*b));
-        let out = self.shape(*result);
-        if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
-            return Ok(false);
+        if self.try_single_group_tgmm(&info, device, deterministic)? {
+            return Ok(true);
         }
-        let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+        let OffOrderDot { dot, a, b, result, x, y, out, rows, columns, over, by, b_kn_order, b_k_major } = info;
         let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
-        let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
-        let b_kn_order = [&by[..], &columns].concat();
-        let b_k_major =
-            dot.batch.is_empty() && !matches!(Op::transpose(b_kn_order.clone(), &y.dims), Op::Transpose { .. });
         let a_order = [&a_batch[..], &rows, &over].concat();
         let b_order = [&b_batch[..], &columns, &by].concat();
         let operand_tx_bytes = (if matches!(Op::transpose(a_order.clone(), &x.dims), Op::Transpose { .. }) {
@@ -2147,7 +2187,7 @@ impl Maker<'_> {
             accumulator: dot.accumulator,
         };
         if kernel_order(&swapped, y.dims.len(), x.dims.len()).is_some()
-            && (sole_transpose.contains(result) || out.bytes() <= operand_tx_bytes)
+            && (sole_transpose.contains(&result) || out.bytes() <= operand_tx_bytes)
         {
             let nb = dot.batch.len();
             let (nr, nc) = (rows.len(), columns.len());
@@ -2155,7 +2195,7 @@ impl Maker<'_> {
             swapped_dims.extend(dot.batch.iter().map(|&(i, _)| x.dims[i]));
             swapped_dims.extend(columns.iter().map(|&j| y.dims[j]));
             swapped_dims.extend(rows.iter().map(|&i| x.dims[i]));
-            let swapped_out = self.op(Op::Dot(swapped), &[*b, *a], out.element, &swapped_dims);
+            let swapped_out = self.op(Op::Dot(swapped), &[b, a], out.element, &swapped_dims);
             let mut perm = Vec::with_capacity(nb + nr + nc);
             perm.extend(0..nb);
             perm.extend(nb + nc..nb + nc + nr);
@@ -2163,19 +2203,19 @@ impl Maker<'_> {
             self.nodes.push(Node {
                 op: Op::transpose(perm, &swapped_dims),
                 operands: vec![swapped_out],
-                results: vec![*result],
+                results: vec![result],
                 captures: Vec::new(),
             });
             return Ok(true);
         }
-        let a = self.transpose(*a, a_order);
+        let a = self.transpose(a, a_order);
         let count = dot.batch.len();
         let (b, contract) = if b_k_major {
-            let b = self.transpose(*b, b_kn_order);
+            let b = self.transpose(b, b_kn_order);
             let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, nth)).collect();
             (b, contract)
         } else {
-            let b = self.transpose(*b, b_order);
+            let b = self.transpose(b, b_order);
             let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, count + columns.len() + nth)).collect();
             (b, contract)
         };

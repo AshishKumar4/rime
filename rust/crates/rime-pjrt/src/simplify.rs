@@ -154,13 +154,12 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             }
             // Cancel byte-preserving shape round trips (`reshape` / unit-dim `broadcast`, e.g.
             // `slice -> reshape -> broadcast([1, ..])`) when the target shape matches an earlier
-            // value with identical element order, preserving any `checkpoint_name` labels on `orig`.
+            // value with identical element order.
             if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
                 && is_same_bytes(&node.op, &program.values[src], &program.values[dst])
             {
                 let orig = same_bytes.get(&src).copied().unwrap_or(src);
                 if program.values[orig] == program.values[dst] {
-                    copy_origin_names(program, dst, orig);
                     same.insert(dst, orig);
                     continue;
                 }
@@ -174,7 +173,6 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 && known.contains_key(old)
                 && starts.iter().all(|s| known.contains_key(s))
             {
-                copy_origin_names(program, *dst, *upd);
                 same.insert(*dst, *upd);
                 continue;
             }
@@ -361,6 +359,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         program.bodies[body].nodes = kept;
     }
     if !same.is_empty() {
+        propagate_same_origins(program, &same);
         let bodies: Vec<usize> = (0..program.bodies.len()).collect();
         rename(program, &bodies, &same);
     }
@@ -368,12 +367,30 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     Ok(())
 }
 
-fn copy_origin_names(program: &mut Program, from: Value, to: Value) {
-    if let Some(origin) = program.origins.get(&from).cloned()
-        && !origin.names.is_empty()
-    {
-        let entry = program.origins.entry(to).or_default();
-        for name in origin.names {
+/// Transfers `checkpoint_name` origin labels from every `same`-eliminated value to its canonical
+/// root before `rename`, covering identity converts, full slices, CSE, shape round trips, and
+/// constant full-tensor `DynamicUpdateSlice` folding uniformly.
+fn propagate_same_origins(program: &mut Program, same: &HashMap<Value, Value>) {
+    let mut pairs: Vec<(Value, Value)> = same.iter().map(|(&from, &to)| (from, to)).collect();
+    pairs.sort_unstable_by_key(|&(from, _)| from);
+    for (from, mut root) in pairs {
+        while let Some(&next) = same.get(&root) {
+            if next == root {
+                break;
+            }
+            root = next;
+        }
+        if root == from {
+            continue;
+        }
+        let Some(names) = program.origins.get(&from).map(|o| o.names.clone()) else {
+            continue;
+        };
+        if names.is_empty() {
+            continue;
+        }
+        let entry = program.origins.entry(root).or_default();
+        for name in names {
             if !entry.names.contains(&name) {
                 entry.names.push(name);
             }

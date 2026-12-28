@@ -129,6 +129,46 @@ struct BatchedMatmul {
     mma_dtype: MmaDType,
 }
 
+const fn is_materialized_op(op: &Op) -> bool {
+    !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
+}
+
+/// Computes `(boundary_saved_bytes, severed_bytes, net_eliminated_kernels)` for absorbing
+/// `epilogue` into a product producing `out_val`.
+fn epilogue_standalone_cost(
+    graph: &Graph,
+    index: &GraphIndex,
+    out_val: ValueId,
+    epilogue: &EpilogueCapture,
+    replaced_set: &HashSet<NodeId>,
+    seen_severed: &mut HashSet<ValueId>,
+    only_region_memo: &mut HashMap<ValueId, bool>,
+) -> (u64, u64, f64) {
+    let out_bytes = graph.value_shape(out_val).byte_size().unwrap_or(0);
+    // The two launch prices account for their own operands and outputs. Add the standalone
+    // element kernel's inputs and newly materialized results to the bare path.
+    let boundary_saved_bytes = out_bytes
+        + epilogue
+            .hook
+            .outputs
+            .iter()
+            .chain(&epilogue.hook.sides)
+            .filter_map(|s| s.value)
+            .filter(|&v| v != out_val)
+            .filter_map(|v| graph.value_shape(v).byte_size())
+            .sum::<u64>();
+    let (severed_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
+        graph,
+        index,
+        &epilogue.hook.sides,
+        replaced_set,
+        seen_severed,
+        only_region_memo,
+    );
+    let net_eliminated_kernels = if s_cnt == 0 { 1.0 } else { 0.0 };
+    (boundary_saved_bytes, severed_bytes, net_eliminated_kernels)
+}
+
 fn is_coordinate_free_elementwise(program: &HookProgram) -> bool {
     program.sides().is_empty()
         && !program
@@ -979,9 +1019,6 @@ fn try_fuse_matmul_inner(
         // XLA fuses an elementwise epilogue/prologue chain into one kernel (so intermediate ops
         // inside the chain never touch DRAM), while any unabsorbed private elementwise/broadcast
         // side operand severed across the opaque hook boundary forces an extra DRAM round-trip.
-        let is_materialized_op = |op: &Op| {
-            !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
-        };
         let mut saved_seconds = 0.0;
         let mut cost_delta_seconds = 0.0;
         if (options.use_cost_gate || has_synthetic_a) && (ca.is_some() || cb.is_some() || ce.is_some()) {
@@ -997,26 +1034,18 @@ fn try_fuse_matmul_inner(
             if let Some(e) = ce
                 && ce_materialized
             {
-                let out_bytes = graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
-                // The two launch prices account for their own operands
-                // and outputs. Add the standalone element kernel's
-                // inputs and newly materialized results to the bare path.
-                boundary_saved_bytes += out_bytes;
-                boundary_saved_bytes += e.hook.outputs.iter().chain(&e.hook.sides)
-                    .filter_map(|s| s.value).filter(|&v| v != mm.out_val)
-                    .filter_map(|v| graph.value_shape(v).byte_size()).sum::<u64>();
-                let (s_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
+                let (e_saved, e_sev, e_kern) = epilogue_standalone_cost(
                     graph,
                     index,
-                    &e.hook.sides,
+                    mm.out_val,
+                    e,
                     &replaced_set,
                     &mut seen_severed,
                     &mut only_region_memo,
                 );
-                severed_bytes = severed_bytes.saturating_add(s_bytes);
-                if s_cnt == 0 {
-                    net_eliminated_kernels += 1.0;
-                }
+                boundary_saved_bytes += e_saved;
+                severed_bytes = severed_bytes.saturating_add(e_sev);
+                net_eliminated_kernels += e_kern;
             }
             // Count distinct eliminated standalone prologue launches and boundary traffic
             // (deduplicating shared prologues like `h = silu(x); h @ h.T`, and skipping pure-view
@@ -1559,9 +1588,6 @@ fn try_fuse_grouped_tgmm(
     if groups > 1 && epi.hook.program.sides().iter().any(|s| s.index != HookIndex::SCALAR) {
         return None;
     }
-    let is_materialized_op = |op: &Op| {
-        !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
-    };
     if !epi.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op)) {
         return None;
     }
@@ -1570,7 +1596,7 @@ fn try_fuse_grouped_tgmm(
     let primary_out_dtype = wire_to_gemm_out_dtype(graph.value_shape(primary_out_val).dtype)?;
     let bare_out_dtype = wire_to_gemm_out_dtype(out_shape.dtype)?;
 
-    let make_req = |output_dtype| GemmPlanRequest {
+    let make_req = |output_dtype, requested_splits| GemmPlanRequest {
         kind: GemmKernelKind::GroupedTgmm,
         dtype: mma_dtype,
         output_dtype,
@@ -1591,7 +1617,7 @@ fn try_fuse_grouped_tgmm(
         requested_tile_n: controls.requested_tile_n,
         requested_tile_k: controls.requested_tile_k,
         requested_stages: controls.requested_stages,
-        requested_splits: controls.requested_splits,
+        requested_splits,
     };
     let make_spec = |req| GroupedGemmSpec {
         target_sm: target.target_sm,
@@ -1603,7 +1629,10 @@ fn try_fuse_grouped_tgmm(
         round_pre_act: false,
     };
 
-    let bare_req = make_req(bare_out_dtype);
+    if controls.requested_splits > 1 {
+        return None;
+    }
+    let bare_req = make_req(bare_out_dtype, controls.requested_splits);
     let bare_planned = plan_grouped_tgmm_called(make_spec(bare_req), target, Hooks::default()).ok()?;
     let bare_splits = bare_planned.launch_plan.as_ref()?.splits;
     // Never serialize a parallel split-K TGMM into a single split to fuse an epilogue.
@@ -1611,7 +1640,10 @@ fn try_fuse_grouped_tgmm(
         return None;
     }
 
-    let fused_req = make_req(primary_out_dtype);
+    // Pin `requested_splits = 1` on both the priced request and emitted composite attrs so
+    // Stage 4's `plan_tgmm_pair` does not replan an auto-split FP32 sums pair behind our back.
+    controls.requested_splits = 1;
+    let fused_req = make_req(primary_out_dtype, 1);
     let hooks = Hooks { epilogue: Some(&epi.hook.program), a: None, b: None };
     let fused_planned = plan_grouped_tgmm_called(make_spec(fused_req), target, hooks).ok()?;
     if fused_planned.launch_plan.as_ref()?.splits != bare_splits {
@@ -1626,28 +1658,17 @@ fn try_fuse_grouped_tgmm(
 
     let mut saved_seconds = 0.0;
     if options.use_cost_gate {
-        let out_bytes = out_shape.byte_size().unwrap_or(0);
-        let boundary_saved_bytes = out_bytes
-            + epi
-                .hook
-                .outputs
-                .iter()
-                .chain(&epi.hook.sides)
-                .filter_map(|s| s.value)
-                .filter(|&v| v != out_val)
-                .filter_map(|v| graph.value_shape(v).byte_size())
-                .sum::<u64>();
         let mut seen_severed = HashSet::new();
-        let mut only_region_memo = std::collections::HashMap::new();
-        let (severed_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
+        let mut only_region_memo = HashMap::new();
+        let (boundary_saved_bytes, severed_bytes, net_eliminated_kernels) = epilogue_standalone_cost(
             graph,
             index,
-            &epi.hook.sides,
+            out_val,
+            &epi,
             &replaced_set,
             &mut seen_severed,
             &mut only_region_memo,
         );
-        let net_eliminated_kernels = if s_cnt == 0 { 1.0 } else { 0.0 };
         let bw = crate::dram_bytes_per_sec(target);
         let launch_s = crate::kernel_launch_seconds(target);
         let unfused_extra_s = net_eliminated_kernels * launch_s

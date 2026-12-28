@@ -5277,7 +5277,7 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         let h = maker.param(Element::Bf16, &[256, 2560]);
         let w = maker.param(Element::Bf16, &[16384, 2560]);
         let inv = maker.param(Element::F32, &[]);
-        let dw = maker.op(0, Op::Dot(dot_k), &[dy, h], (Element::F32, &[16384, 2560]));
+        let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[16384, 2560]));
         let zero = maker.splat(0, Element::F32, &[16384, 2560], 0);
         let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[16384, 2560]));
         let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 16384, 2560]));
@@ -5287,7 +5287,7 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[16384, 2560]));
         let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
 
-        let dh = maker.op(0, Op::Dot(dot_n), &[dy, w], (Element::F32, &[256, 2560]));
+        let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[256, 2560]));
         let zero_dh = maker.splat(0, Element::F32, &[256, 2560], 0);
         let z0 = maker.splat(0, Element::S32, &[], 0);
         let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[256, 2560]));
@@ -5306,5 +5306,81 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
             "expected hooked rime.grouped_tgmm + rime.gemm with zero loops, got {names:?}"
         );
         assert_eq!(compiled.workspace, 0, "fused TGMM+GEMM scale+cast must allocate zero f32 workspace");
+    }
+
+    // 3. `simplify` centralizes `checkpoint_name` label transfer across ALL `same`-forwarded paths
+    //    (constant full-tensor DUS + identity Convert + full Slice + CSE), while refusing to fold
+    //    a full-tensor DUS whose seed comes through a non-constant `Op::Barrier`.
+    {
+        let mut maker = Maker::new(207372);
+        let x = maker.param(Element::F32, &[4, 8]);
+        let y = maker.param(Element::F32, &[4, 8]);
+        let zero = maker.splat(0, Element::F32, &[4, 8], 0);
+        let z0 = maker.splat(0, Element::S32, &[], 0);
+        let sum1 = maker.op(0, Op::Binary(Binary::Add), &[x, y], (Element::F32, &[4, 8]));
+        let sum2 = maker.op(0, Op::Binary(Binary::Add), &[x, y], (Element::F32, &[4, 8]));
+        let dus = maker.op(0, Op::DynamicUpdateSlice, &[zero, sum2, z0, z0], (Element::F32, &[4, 8]));
+        let id_conv = maker.op(0, Op::Convert, &[dus], (Element::F32, &[4, 8]));
+        let full_slice = maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[id_conv], (Element::F32, &[4, 8]));
+        for (val, label) in [(sum2, "from_cse"), (dus, "from_dus"), (id_conv, "from_conv"), (full_slice, "from_slice")] {
+            maker.program.origins.insert(val, crate::program::Origin { names: vec![label.into()], ..Default::default() });
+        }
+        // Non-constant barrier-seeded full-tensor DUS must NOT be folded (preserves barrier edge).
+        let bx = maker.value(Element::F32, &[4, 8]);
+        let by = maker.value(Element::F32, &[4, 8]);
+        maker.node(0, Op::Barrier, &[x, y], vec![bx, by]);
+        let barrier_dus = maker.op(0, Op::DynamicUpdateSlice, &[bx, sum1, z0, z0], (Element::F32, &[4, 8]));
+        let mut prog = maker.returns(&[full_slice, barrier_dus, by]);
+        crate::simplify::simplify(&mut prog).expect("simplify origins + barrier DUS");
+        assert_eq!(prog.bodies[0].results[0], sum1, "CSE + DUS + Convert + Slice must collapse to sum1");
+        let kept_names = &prog.origins.get(&sum1).expect("origin on canonical root").names;
+        for label in ["from_cse", "from_dus", "from_conv", "from_slice"] {
+            assert!(
+                kept_names.iter().any(|n| n == label),
+                "missing checkpoint label `{label}` on canonical root: {kept_names:?}"
+            );
+        }
+        assert_eq!(prog.bodies[0].results[1], barrier_dus, "barrier-seeded full-tensor DUS must NOT fold");
+        assert!(
+            prog.bodies[0].nodes.iter().any(|n| n.results == [barrier_dus] && matches!(n.op, Op::DynamicUpdateSlice)),
+            "barrier-seeded DUS node must stay in body"
+        );
+    }
+
+    // 4. Bounded host-vs-device numerical witnesses for (a) row-factorized `[1, 64, 128]` residual
+    //    add onto `[64, 128]` `Op::Dot` and (b) hooked 1-group TGMM (`+ 0.0 -> * scalar -> bf16`).
+    {
+        let mut maker = Maker::new(207373);
+        let a = maker.param(Element::Bf16, &[64, 128]);
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let res = maker.param(Element::Bf16, &[1, 64, 128]);
+        let inv = maker.param(Element::F32, &[]);
+        let dot_f = maker.op(0, Op::Dot(dot_n), &[a, w], (Element::F32, &[64, 128]));
+        let dot_bf = maker.op(0, Op::Convert, &[dot_f], (Element::Bf16, &[64, 128]));
+        let dot_3d = maker.op(0, Op::Reshape, &[dot_bf], (Element::Bf16, &[1, 64, 128]));
+        let sum_3d = maker.op(0, Op::Binary(Binary::Add), &[res, dot_3d], (Element::Bf16, &[1, 64, 128]));
+
+        let dw = maker.op(0, Op::Dot(dot_k), &[a, b], (Element::F32, &[128, 128]));
+        let zero = maker.splat(0, Element::F32, &[128, 128], 0);
+        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[128, 128]));
+        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 128, 128]));
+        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 128, 128]));
+        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[128, 128]));
+        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[128, 128]));
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[128, 128]));
+        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[128, 128]));
+
+        let prog = maker.returns(&[sum_3d, narrow_dw]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "hooked TGMM + row-factorized residual diverged from Host");
+        let mut names = launch_names(&compiled);
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec!["rime.gemm", "rime.grouped_tgmm"],
+            "both row-factorized residual and hooked TGMM must fuse with zero loops, got {names:?}"
+        );
+        assert_eq!(compiled.workspace, 0, "fused GEMM+TGMM numerical witness must use zero workspace");
     }
 }
