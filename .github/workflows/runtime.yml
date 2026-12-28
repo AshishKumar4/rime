@@ -37,9 +37,9 @@ jobs:
           digest=$(python3 tools/rust_inputs.py lock-digest rust/Cargo.lock)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-      - &cache
-        name: Cache shared Rust toolchain, registry, and HiGHS
-        uses: actions/cache@v4
+      # Main's (ci.yml keeps it there for every branch, of the same lock).
+      - name: Restore the shared Rust toolchain, registry, and HiGHS
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/dew/rust/rustup
