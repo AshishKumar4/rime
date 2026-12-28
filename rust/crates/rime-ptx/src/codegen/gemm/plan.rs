@@ -2409,6 +2409,19 @@ fn raw_stage_bytes(
     }
 }
 
+/// Single-operand MN-major swizzle legality for non-block-scaled TGMM (pure helper without
+/// closures so Aeneas extracts cleanly).
+fn tgmm_mn_atom_swizzle(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    columns: u32,
+) -> Option<SwizzleMode> {
+    match gemm_n_minor_swizzle(family, dtype, columns, SwizzleMode::B128) {
+        Some(swizzle) if gemm_tma_swizzle_legal(family, dtype, columns, swizzle) => Some(swizzle),
+        _ => None,
+    }
+}
+
 /// Shared single source of truth for whether a non-block-scaled TGMM tile admits MN-major swizzled
 /// atoms on `(a_cols, b_cols) = (tile_m / cta_group, tile_n / cta_group)`.
 pub(crate) fn tgmm_mn_atom_swizzles(
@@ -2417,11 +2430,9 @@ pub(crate) fn tgmm_mn_atom_swizzles(
     a_cols: u32,
     b_cols: u32,
 ) -> Option<(SwizzleMode, SwizzleMode)> {
-    let atoms = |columns: u32| {
-        gemm_n_minor_swizzle(family, dtype, columns, SwizzleMode::B128)
-            .filter(|&swizzle| gemm_tma_swizzle_legal(family, dtype, columns, swizzle))
-    };
-    Some((atoms(a_cols)?, atoms(b_cols)?))
+    let a = tgmm_mn_atom_swizzle(family, dtype, a_cols)?;
+    let b = tgmm_mn_atom_swizzle(family, dtype, b_cols)?;
+    Some((a, b))
 }
 
 /// How the operands of a tile lie in a stage: their swizzle, which of them TMA loads, and the bytes kept beside them for
@@ -2592,6 +2603,13 @@ const fn is_tensor_core_family(family: NvidiaIsaFamily) -> bool {
     matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
 }
 
+const fn tgmm_gather4_ok(exec_family: NvidiaIsaFamily, swz: SwizzleMode, tile_k: u32) -> bool {
+    matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && !matches!(swz, SwizzleMode::None)
+        && tile_k.is_multiple_of(4)
+        && tile_k <= 128
+}
+
 /// The operands of `rows` that TMA loads into a tile with `swizzle`. A TMA box is a row wide: where no swizzle fits
 /// one, the row lies in pieces of 16 bytes, which only threads write.
 fn gemm_loaded_rows(
@@ -2615,16 +2633,12 @@ fn gemm_loaded_rows(
         };
         return match atom_swz {
             Some((a_swz, b_swz)) => {
-                let [g_a, g_b] = tgmm_gathers(req.gather_mode);
-                let g4_ok = |swz: SwizzleMode| {
-                    matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                        && !matches!(swz, SwizzleMode::None)
-                        && tile_k.is_multiple_of(4)
-                        && tile_k <= 128
-                };
+                let gathers = tgmm_gathers(req.gather_mode);
+                let g_a = gathers[0];
+                let g_b = gathers[1];
                 GemmRows {
-                    a_tma: rows.a_tma && (!g_a || g4_ok(a_swz)),
-                    b_tma: rows.b_tma && (!g_b || g4_ok(b_swz)),
+                    a_tma: rows.a_tma && (!g_a || tgmm_gather4_ok(exec_family, a_swz, tile_k)),
+                    b_tma: rows.b_tma && (!g_b || tgmm_gather4_ok(exec_family, b_swz, tile_k)),
                     ..rows
                 }
             }
@@ -3882,17 +3896,17 @@ const fn weight_only_tcgen05_stages(
     }
     if threads_per_block < 320 {
         let cap3 = weight_only_cta_smem_cap(facts, 3);
-        if cap3 > 0
-            && let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, cap3, 2)
-        {
-            return Ok(pair);
+        if cap3 > 0 {
+            if let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, cap3, 2) {
+                return Ok(pair);
+            }
         }
     }
     let cap2 = weight_only_cta_smem_cap(facts, 2);
-    if cap2 > 0
-        && let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, cap2, 2)
-    {
-        return Ok(pair);
+    if cap2 > 0 {
+        if let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, cap2, 2) {
+            return Ok(pair);
+        }
     }
     weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, facts.max_smem_bytes, 1)
 }
