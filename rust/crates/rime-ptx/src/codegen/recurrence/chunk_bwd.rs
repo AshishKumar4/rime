@@ -2701,8 +2701,11 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     let sb_off = layout.sb_off;
     // The queries, the keys and the output's adjoint each have a tile of their own where every input fits beside
     // the products (`resident_backward_tiles`): their copies are issued before the state's products and land
-    // while those run. Otherwise each follows the products into the stages it replaces, as it is needed.
-    let prefetch = layout.k_off > layout.q_off && vq == dv && dk == req.key_dim;
+    // while those run, on warp tensor cores over one value block and one key stripe. A warpgroup's products
+    // (Hopper's) hold their accumulators in the registers the copies' addressing would take (ptxas spills at
+    // 255), and a streamed block or stripe would copy the same tiles once a pass, so those stage each input
+    // into the stage it replaces, as it is needed.
+    let prefetch = layout.k_off > layout.q_off && !core_matrix && vq == dv && dk == req.key_dim;
 
     let mut body = Vec::with_capacity(1100);
     body.push("// Stage 4 ChunkBwdWyKey: vq held-sum dS_qk + fused WY/Key backward (zero atomics)".into());
