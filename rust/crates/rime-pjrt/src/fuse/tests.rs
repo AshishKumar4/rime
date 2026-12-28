@@ -4230,10 +4230,10 @@ fn donated_adam_moments_survive_late_bf16_casts_past_255_slots() {
         vs.push(maker.param(Element::F32, dims));
         gs.push(maker.param(Element::F32, dims));
     }
-    let b1 = maker.splat(0, Element::F32, dims, 0.9f32.to_bits() as u64);
-    let b2 = maker.splat(0, Element::F32, dims, 0.99f32.to_bits() as u64);
-    let lr = maker.splat(0, Element::F32, dims, 0.01f32.to_bits() as u64);
-    let eps = maker.splat(0, Element::F32, dims, 1e-5f32.to_bits() as u64);
+    let b1 = maker.splat(0, Element::F32, dims, 2);
+    let b2 = maker.splat(0, Element::F32, dims, 2);
+    let lr = maker.splat(0, Element::F32, dims, 1);
+    let eps = maker.splat(0, Element::F32, dims, 1);
     let mut p_sels = Vec::with_capacity(BANKS);
     let mut m_sels = Vec::with_capacity(BANKS);
     let mut v_sels = Vec::with_capacity(BANKS);
@@ -4246,7 +4246,8 @@ fn donated_adam_moments_survive_late_bf16_casts_past_255_slots() {
         let bm = maker.op(0, Op::Binary(Binary::Multiply), &[b1, ms[i]], (Element::F32, dims));
         let m_new = maker.op(0, Op::Binary(Binary::Add), &[bm, gs[i]], (Element::F32, dims));
         let g2 = maker.op(0, Op::Binary(Binary::Multiply), &[gs[i], gs[i]], (Element::F32, dims));
-        let bv = maker.op(0, Op::Binary(Binary::Multiply), &[b2, vs[i]], (Element::F32, dims));
+        let abs_v = maker.op(0, Op::Unary(Unary::Abs), &[vs[i]], (Element::F32, dims));
+        let bv = maker.op(0, Op::Binary(Binary::Multiply), &[b2, abs_v], (Element::F32, dims));
         let v_new = maker.op(0, Op::Binary(Binary::Add), &[bv, g2], (Element::F32, dims));
         m_news.push(m_new);
         v_news.push(v_new);
