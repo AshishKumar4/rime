@@ -1,5 +1,6 @@
-//! What a compiled program holds of memory and when, as JSON for a planner to price what it would free: Dew's, which
-//! reads it of the bytes an executable is serialized as.
+//! What a compiled program holds of memory and when, exposed as a compiler-owned typed report on
+//! loaded, deserialized, and offline executables (via `PJRT_Executable_GetCostAnalysis` under
+//! [`COST_ANALYSIS_KEY`]) and as JSON ([`plan`]) for offline serialized executables.
 //!
 //! The steps are in the order they run, a loop's turn between its start and its end. Each tensor says its bytes, shape
 //! and type, whose it is, the steps between which it holds something, and where what it holds was made: the name JAX
@@ -13,87 +14,130 @@ use crate::compile::{Action, Compiled, Step, Tensor};
 use crate::number::Element;
 use crate::program::{Origin, Space, Value};
 
+/// Current memory plan report format version.
+pub const FORMAT: u32 = 1;
+
+/// Property key under which `PJRT_Executable_GetCostAnalysis` exposes the encoded memory plan.
+pub const COST_ANALYSIS_KEY: &str = "rime.memory_plan";
+
+const REPORT_MAGIC: &[u8; 4] = b"RMPL";
+
+const STEP_KINDS: [&str; 8] = [
+    "kernel",
+    "library",
+    "copy",
+    "exchange",
+    "transfer",
+    "barrier",
+    "loop_start",
+    "loop_end",
+];
+
+const TENSOR_KINDS: [&str; 4] = ["parameter", "output", "workspace", "temporary"];
+
 /// Memory plan for PJRT bytes or the IFRT serialization returned by
-/// `client.serialize_executable` on a loaded JAX executable.
+/// `client.serialize_executable` on a loaded JAX executable, rendered as JSON.
 pub fn plan(bytes: &[u8]) -> Result<String, Error> {
+    Ok(json(&of_serialized(bytes)?))
+}
+
+/// Typed memory plan decoded from PJRT or IFRT serialized executable bytes.
+pub fn of_serialized(bytes: &[u8]) -> Result<Plan, Error> {
     let compiled = crate::serial::for_plan(bytes)?;
-    Ok(json(&of(&compiled)))
+    Ok(of(&compiled))
 }
 
 /// What a program holds of memory and when.
-#[derive(Debug)]
-pub(crate) struct Plan {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub format: u32,
     /// The bytes of the workspace that its plan packs its temporaries into, with the buffers of its exchanges apart on
     /// a device ([`Compiled::workspace`](crate::compile::Compiled)).
-    pub(crate) temporary_bytes: u64,
-    pub(crate) steps: Vec<Said>,
-    pub(crate) tensors: Vec<Held>,
-    pub(crate) loops: Vec<Looped>,
+    pub temporary_bytes: u64,
+    pub steps: Vec<Said>,
+    pub tensors: Vec<Held>,
+    pub loops: Vec<Looped>,
 }
 
 /// A step, its tensors by number.
-#[derive(Debug, Default)]
-pub(crate) struct Said {
-    pub(crate) kind: &'static str,
-    pub(crate) reads: Vec<usize>,
-    pub(crate) writes: Vec<usize>,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    pub kind: &'static str,
+    pub reads: Vec<usize>,
+    pub writes: Vec<usize>,
     /// Values consumed by the computation, excluding scheduling edges
     /// and the destination pointer of an in-place fill.
-    pub(crate) data_reads: Vec<usize>,
-    pub(crate) fills: Vec<usize>,
-    definitions: Vec<(usize, Value)>,
-    write_names: Vec<Option<String>>,
+    pub data_reads: Vec<usize>,
+    pub fills: Vec<usize>,
+    pub write_names: Vec<Option<String>>,
+}
+
+impl Said {
+    /// First non-empty producer op name among this step's outputs, if any.
+    pub fn name(&self) -> Option<&str> {
+        self.write_names.iter().flatten().next().map(String::as_str)
+    }
 }
 
 /// A tensor: its bytes, shape and XLA's name of its type; whose it is (a parameter's or output's, by number, or the
 /// program's own, a library kernel's scratch among those); the first and last steps that use it; and its origin.
-#[derive(Debug)]
-pub(crate) struct Held {
-    pub(crate) storage: usize,
-    pub(crate) memory_space: Space,
-    pub(crate) in_workspace: bool,
-    pub(crate) bytes: usize,
-    pub(crate) shape: Vec<u64>,
-    pub(crate) dtype: String,
-    pub(crate) kind: &'static str,
-    pub(crate) number: Option<usize>,
-    pub(crate) used: Option<(usize, usize)>,
-    pub(crate) origin: Origin,
-    pub(crate) lifetimes: Vec<Lifetime>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub storage: usize,
+    pub memory_space: Space,
+    pub in_workspace: bool,
+    pub bytes: usize,
+    pub shape: Vec<u64>,
+    pub dtype: String,
+    pub kind: &'static str,
+    pub number: Option<usize>,
+    pub used: Option<(usize, usize)>,
+    pub origin: Origin,
+    pub lifetimes: Vec<Lifetime>,
 }
 
 /// One logical occupant of a storage root, inclusive at both ends.
-#[derive(Clone, Debug)]
-pub(crate) struct Lifetime {
-    pub(crate) storage: usize,
-    pub(crate) first: usize,
-    pub(crate) last: usize,
-    pub(crate) origin: Origin,
-    pub(crate) complete: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lifetime {
+    pub storage: usize,
+    pub first: usize,
+    pub last: usize,
+    pub origin: Origin,
+    pub complete: bool,
 }
 
 /// A loop: the steps that start and end it, and the tensors of its state that each turn writes a row of.
-#[derive(Debug)]
-pub(crate) struct Looped {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) stacked: Vec<usize>,
-    complete: Vec<bool>,
-    pub(crate) stack_lifetimes: Vec<Lifetime>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Looped {
+    pub start: usize,
+    pub end: usize,
+    pub stacked: Vec<usize>,
+    pub stack_lifetimes: Vec<Lifetime>,
+}
+
+/// Formats an [`Origin`]'s source `(file, line)` consistently across typed and JSON views.
+pub fn format_source(origin: &Origin) -> Option<String> {
+    origin.source.as_ref().map(|(file, line)| format!("{file}:{line}"))
 }
 
 /// The plan of `compiled`.
 pub(crate) fn of(compiled: &Compiled) -> Plan {
-    let (mut steps, mut loops, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-    flatten(compiled, &compiled.steps, &mut steps, &mut loops, &mut scratch);
+    let mut flat = Flattened::default();
+    flatten(compiled, &compiled.steps, &mut flat);
     // The lifetime of a backing allocation includes every read of its
     // views. Record intervals in the same traversal for all tensors.
     let mut kinds = vec![("temporary", None); compiled.tensors.len()];
-    for id in scratch { kinds[id] = ("workspace", None); }
-    for (nth, &id) in compiled.outputs.iter().enumerate() { kinds[id] = ("output", Some(nth)); }
-    for (nth, &id) in compiled.inputs.iter().enumerate() { kinds[id] = ("parameter", Some(nth)); }
+    for id in flat.scratch {
+        kinds[id] = ("workspace", None);
+    }
+    for (nth, &id) in compiled.outputs.iter().enumerate() {
+        kinds[id] = ("output", Some(nth));
+    }
+    for (nth, &id) in compiled.inputs.iter().enumerate() {
+        kinds[id] = ("parameter", Some(nth));
+    }
     let mut uses = vec![None; kinds.len()];
-    for (at, step) in steps.iter().enumerate() {
+    for (at, step) in flat.steps.iter().enumerate() {
         for &id in step.reads.iter().chain(&step.writes) {
             uses[id].get_or_insert((at, at)).1 = at;
             if let Some((root, _)) = compiled.tensors[id].within {
@@ -101,9 +145,9 @@ pub(crate) fn of(compiled: &Compiled) -> Plan {
             }
         }
     }
-    let mut lifetimes = occupants(compiled, &steps, &loops);
-    for scan in &mut loops {
-        for (&root, &complete) in scan.stacked.iter().zip(&scan.complete) {
+    let mut lifetimes = occupants(compiled, &flat.steps, &flat.definitions, &flat.loops, &flat.loop_complete);
+    for (scan, complete_flags) in flat.loops.iter_mut().zip(&flat.loop_complete) {
+        for (&root, &complete) in scan.stacked.iter().zip(complete_flags) {
             let here = lifetimes[root].iter().find(|v| v.first <= scan.start && scan.end <= v.last);
             let mut lifetime = here.expect("the owning loop spans all of its stack writes").clone();
             lifetime.complete = complete;
@@ -123,35 +167,66 @@ pub(crate) fn of(compiled: &Compiled) -> Plan {
             Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin, lifetimes }
         })
         .collect();
-    Plan { temporary_bytes: compiled.workspace, steps, tensors, loops }
+    Plan {
+        format: FORMAT,
+        temporary_bytes: compiled.workspace,
+        steps: flat.steps,
+        tensors,
+        loops: flat.loops,
+    }
+}
+
+#[derive(Default)]
+struct Flattened {
+    steps: Vec<Said>,
+    definitions: Vec<Vec<(usize, Value)>>,
+    loops: Vec<Looped>,
+    loop_complete: Vec<Vec<bool>>,
+    scratch: Vec<usize>,
 }
 
 /// Account for all external roots of a loop over its entire duration.
 /// Its internal slots live only in their turn. A fresh whole write can
 /// start a new lifetime after sharing or replay renames an allocation.
-fn occupants(compiled: &Compiled, steps: &[Said], loops: &[Looped]) -> Vec<Vec<Lifetime>> {
+fn occupants(
+    compiled: &Compiled,
+    steps: &[Said],
+    definitions: &[Vec<(usize, Value)>],
+    loops: &[Looped],
+    loop_complete: &[Vec<bool>],
+) -> Vec<Vec<Lifetime>> {
     let mut lives = vec![Vec::<Lifetime>::new(); compiled.tensors.len()];
-    let entered: HashMap<_, _> = loops.iter().map(|l| (l.start, l)).collect();
+    let entered: HashMap<_, _> = loops.iter().enumerate().map(|(i, l)| (l.start, (i, l))).collect();
     let storage = |id| Tensor::root(&compiled.tensors, id);
     for (at, step) in steps.iter().enumerate() {
-        let outer = entered.get(&at);
-        let last = outer.map_or(at, |l| l.end);
+        let outer = entered.get(&at).copied();
+        let last = outer.map_or(at, |(_, l)| l.end);
         let producer = &steps[last];
+        let producer_defs = &definitions[last];
         let mut roots = HashMap::<usize, (bool, Option<usize>)>::new();
-        for &id in &step.reads { roots.entry(storage(id)).or_default().0 = true; }
+        for &id in &step.reads {
+            roots.entry(storage(id)).or_default().0 = true;
+        }
         for (i, &id) in producer.writes.iter().enumerate() {
             let root = storage(id);
             let (read, write) = roots.entry(root).or_default();
-            if id != root { *read = true; }
+            if id != root {
+                *read = true;
+            }
             *write = Some(i);
         }
         for (root, (read, output)) in roots {
             let versions = &mut lives[root];
             // The parent summary already covered this access, including
             // the structural marker at the end of the loop.
-            if versions.last().is_some_and(|v| v.last >= at) { continue; }
-            let stack = outer.and_then(|l| l.stacked.iter().position(|&s| s == root).map(|i| l.complete[i]));
-            let origin = output.and_then(|i| producer.definitions.iter().find(|(pos, _)| *pos == i))
+            if versions.last().is_some_and(|v| v.last >= at) {
+                continue;
+            }
+            let stack = outer.and_then(|(li, l)| {
+                l.stacked.iter().position(|&s| s == root).map(|i| loop_complete[li][i])
+            });
+            let origin = output
+                .and_then(|i| producer_defs.iter().find(|(pos, _)| *pos == i))
                 .and_then(|(_, source)| compiled.program.origins.get(source));
             let tensor = &compiled.tensors[root];
             if versions.is_empty() || tensor.in_workspace && (!read || stack == Some(true)) {
@@ -160,16 +235,18 @@ fn occupants(compiled: &Compiled, steps: &[Said], loops: &[Looped]) -> Vec<Vec<L
                 versions.push(Lifetime { storage: root, first: at, last, origin, complete: stack == Some(true) });
             } else if let Some(current) = versions.last_mut() {
                 current.last = last;
-                if stack == Some(false) { current.complete = false; }
+                if stack == Some(false) {
+                    current.complete = false;
+                }
             }
         }
     }
     lives
 }
 
-/// Adds `steps` to `said` in the order they run, a loop's turn between its start and its end: each loop to `loops`, and
+/// Adds `steps` to `flat` in the order they run, a loop's turn between its start and its end: each loop to `loops`, and
 /// the tensors that only a kernel's launches use to `scratch`.
-fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mut Vec<Looped>, scratch: &mut Vec<usize>) {
+fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
     let storage = |id| Tensor::root(&compiled.tensors, id);
     for step in steps {
         let (reads, writes) = (step.reads.clone(), step.writes.clone());
@@ -183,16 +260,20 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
         let mut data_reads = reads.clone();
         let kind = match &step.action {
             Action::Launch(kernel) => {
-                scratch.extend(&step.writes[step.writes.len() - kernel.scratch.len()..]);
+                flat.scratch.extend(&step.writes[step.writes.len() - kernel.scratch.len()..]);
                 if !kernel.fill_inputs.is_empty() {
-                    data_reads = reads.iter().enumerate().filter_map(|(i, &id)| {
-                        if kernel.fill_inputs.contains(&i) {
-                            fills.push(storage(id));
-                            None
-                        } else {
-                            Some(id)
-                        }
-                    }).collect();
+                    data_reads = reads
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &id)| {
+                            if kernel.fill_inputs.contains(&i) {
+                                fills.push(storage(id));
+                                None
+                            } else {
+                                Some(id)
+                            }
+                        })
+                        .collect();
                 }
                 if matches!(kernel.name.as_str(), "loops" | "sort") { "kernel" } else { "library" }
             }
@@ -209,52 +290,590 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
                 "barrier"
             }
             Action::Loop { steps, stacks, .. } => {
-                let start = said.len();
-                said.push(Said { kind: "loop_start", reads, ..Said::default() });
-                flatten(compiled, steps, said, loops, scratch);
+                let start = flat.steps.len();
+                flat.steps.push(Said { kind: "loop_start", reads, ..Said::default() });
+                flat.definitions.push(Vec::new());
+                flatten(compiled, steps, flat);
                 let (stacked, complete) = stacks.iter().map(|s| (storage(s.tensor), s.complete)).unzip();
-                loops.push(Looped { start, end: said.len(), stacked, complete, stack_lifetimes: Vec::new() });
-                said.push(Said { kind: "loop_end", writes, write_names, definitions: step.definitions.clone(), ..Said::default() });
+                flat.loops.push(Looped {
+                    start,
+                    end: flat.steps.len(),
+                    stacked,
+                    stack_lifetimes: Vec::new(),
+                });
+                flat.loop_complete.push(complete);
+                flat.steps.push(Said { kind: "loop_end", writes, write_names, ..Said::default() });
+                flat.definitions.push(step.definitions.clone());
                 continue;
             }
         };
         let data = |&id: &usize| compiled.tensors[id].shape.bytes() != 0;
         data_reads.retain(data);
         fills.retain(data);
-        said.push(Said { kind, reads, writes, write_names, data_reads, fills, definitions: step.definitions.clone() });
+        flat.steps.push(Said { kind, reads, writes, write_names, data_reads, fills });
+        flat.definitions.push(step.definitions.clone());
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Compact UTF-8 report encoding (used by `PJRT_Executable_GetCostAnalysis` and `rime.memory_plan`)
+// ------------------------------------------------------------------------------------------------
+
+struct ReportWriter<'a> {
+    strings: Vec<&'a str>,
+    intern: HashMap<&'a str, usize>,
+    body: Vec<u8>,
+}
+
+impl<'a> ReportWriter<'a> {
+    fn new() -> Self {
+        Self { strings: Vec::new(), intern: HashMap::new(), body: Vec::new() }
+    }
+
+    fn intern(&mut self, text: &'a str) -> usize {
+        if let Some(&id) = self.intern.get(text) {
+            return id;
+        }
+        let id = self.strings.len();
+        self.strings.push(text);
+        self.intern.insert(text, id);
+        id
+    }
+
+    fn put_u8(&mut self, v: u8) {
+        self.body.push(v);
+    }
+
+    fn put_varint(&mut self, v: u64) {
+        crate::options::write_varint(&mut self.body, v);
+    }
+
+    fn put_usize(&mut self, v: usize) {
+        self.put_varint(v as u64);
+    }
+
+    fn put_str(&mut self, s: &'a str) {
+        let id = self.intern(s);
+        self.put_usize(id);
+    }
+
+    fn put_opt_str(&mut self, s: Option<&'a str>) {
+        match s {
+            None => self.put_usize(0),
+            Some(text) => {
+                let id = self.intern(text);
+                self.put_usize(id + 1);
+            }
+        }
+    }
+
+    fn put_usize_list(&mut self, list: &[usize]) {
+        self.put_usize(list.len());
+        for &item in list {
+            self.put_usize(item);
+        }
+    }
+
+    fn put_origin(&mut self, origin: &'a Origin) {
+        self.put_opt_str(origin.name.as_deref());
+        match &origin.source {
+            None => self.put_usize(0),
+            Some((file, line)) => {
+                let id = self.intern(file);
+                self.put_usize(id + 1);
+                self.put_varint(*line);
+            }
+        }
+        self.put_usize(origin.names.len());
+        for name in &origin.names {
+            self.put_str(name);
+        }
+    }
+
+    fn put_lifetime(&mut self, life: &'a Lifetime) {
+        self.put_usize(life.storage);
+        self.put_usize(life.first);
+        self.put_usize(life.last);
+        self.put_u8(u8::from(life.complete));
+        self.put_origin(&life.origin);
+    }
+
+    fn finish(self, format: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.body.len() + self.strings.len() * 16);
+        out.extend_from_slice(REPORT_MAGIC);
+        out.extend_from_slice(&format.to_le_bytes());
+        crate::options::write_varint(&mut out, self.strings.len() as u64);
+        for s in self.strings {
+            crate::options::write_varint(&mut out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+struct ReportReader<'a> {
+    rest: &'a [u8],
+    strings: Vec<String>,
+}
+
+impl<'a> ReportReader<'a> {
+    fn read_u8(&mut self) -> Result<u8, Error> {
+        let Some((&b, tail)) = self.rest.split_first() else {
+            return Err(Error::invalid("memory plan report ended early"));
+        };
+        self.rest = tail;
+        Ok(b)
+    }
+
+    fn read_varint(&mut self) -> Result<u64, Error> {
+        crate::options::read_varint(&mut self.rest)
+            .map_err(|_| Error::invalid("malformed varint in memory plan report"))
+    }
+
+    fn read_usize(&mut self) -> Result<usize, Error> {
+        usize::try_from(self.read_varint()?).map_err(|_| Error::invalid("index overflow in memory plan report"))
+    }
+
+    fn read_bool(&mut self) -> Result<bool, Error> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(Error::invalid(format!("invalid bool tag {other} in memory plan report"))),
+        }
+    }
+
+    fn read_str(&mut self) -> Result<String, Error> {
+        let id = self.read_usize()?;
+        self.strings
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::invalid(format!("string index {id} out of bounds in memory plan report")))
+    }
+
+    fn read_opt_str(&mut self) -> Result<Option<String>, Error> {
+        let raw = self.read_usize()?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let id = raw - 1;
+        self.strings
+            .get(id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| Error::invalid(format!("string index {id} out of bounds in memory plan report")))
+    }
+
+    fn read_usize_list(&mut self) -> Result<Vec<usize>, Error> {
+        let n = self.read_usize()?;
+        if n > self.rest.len() {
+            return Err(Error::invalid("list length exceeds remaining memory plan report bytes"));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.read_usize()?);
+        }
+        Ok(out)
+    }
+
+    fn read_origin(&mut self) -> Result<Origin, Error> {
+        let name = self.read_opt_str()?;
+        let source = match self.read_opt_str()? {
+            None => None,
+            Some(file) => Some((file, self.read_varint()?)),
+        };
+        let n = self.read_usize()?;
+        if n > self.rest.len() {
+            return Err(Error::invalid("origin names length exceeds remaining memory plan report bytes"));
+        }
+        let mut names = Vec::with_capacity(n);
+        for _ in 0..n {
+            names.push(self.read_str()?);
+        }
+        Ok(Origin { name, source, names })
+    }
+
+    fn read_lifetime(&mut self) -> Result<Lifetime, Error> {
+        let storage = self.read_usize()?;
+        let first = self.read_usize()?;
+        let last = self.read_usize()?;
+        let complete = self.read_bool()?;
+        let origin = self.read_origin()?;
+        Ok(Lifetime { storage, first, last, origin, complete })
+    }
+}
+
+fn step_kind_tag(kind: &str) -> u8 {
+    STEP_KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .expect("known memory plan step kind") as u8
+}
+
+fn tensor_kind_tag(kind: &str) -> u8 {
+    TENSOR_KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .expect("known memory plan tensor kind") as u8
+}
+
+/// Encodes `plan` as a compact ASCII UTF-8 report suitable for `PJRT_Executable_GetCostAnalysis`.
+pub fn encode_report(plan: &Plan) -> String {
+    let mut w = ReportWriter::new();
+    w.put_varint(plan.temporary_bytes);
+
+    w.put_usize(plan.steps.len());
+    for step in &plan.steps {
+        w.put_u8(step_kind_tag(step.kind));
+        w.put_usize_list(&step.reads);
+        w.put_usize_list(&step.writes);
+        w.put_usize_list(&step.data_reads);
+        w.put_usize_list(&step.fills);
+        w.put_usize(step.write_names.len());
+        for name in &step.write_names {
+            w.put_opt_str(name.as_deref());
+        }
+    }
+
+    w.put_usize(plan.tensors.len());
+    for t in &plan.tensors {
+        w.put_usize(t.storage);
+        w.put_u8(t.memory_space as u8);
+        w.put_u8(u8::from(t.in_workspace));
+        w.put_usize(t.bytes);
+        w.put_usize(t.shape.len());
+        for &dim in &t.shape {
+            w.put_varint(dim);
+        }
+        w.put_str(&t.dtype);
+        w.put_u8(tensor_kind_tag(t.kind));
+        match t.number {
+            None => w.put_u8(0),
+            Some(n) => {
+                w.put_u8(1);
+                w.put_usize(n);
+            }
+        }
+        match t.used {
+            None => w.put_u8(0),
+            Some((first, last)) => {
+                w.put_u8(1);
+                w.put_usize(first);
+                w.put_usize(last);
+            }
+        }
+        w.put_origin(&t.origin);
+        w.put_usize(t.lifetimes.len());
+        for life in &t.lifetimes {
+            w.put_lifetime(life);
+        }
+    }
+
+    w.put_usize(plan.loops.len());
+    for lp in &plan.loops {
+        w.put_usize(lp.start);
+        w.put_usize(lp.end);
+        w.put_usize_list(&lp.stacked);
+        w.put_usize(lp.stack_lifetimes.len());
+        for life in &lp.stack_lifetimes {
+            w.put_lifetime(life);
+        }
+    }
+
+    rime_xla::compile::encode_base64_standard(&w.finish(plan.format))
+}
+
+/// Decodes a memory plan report produced by [`encode_report`].
+pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
+    let raw = rime_xla::compile::decode_base64_standard(encoded.trim())
+        .ok_or_else(|| Error::invalid("memory plan report is not valid base64"))?;
+    if raw.len() < 8 || &raw[..4] != REPORT_MAGIC {
+        return Err(Error::invalid("bytes are not a Rime memory plan report"));
+    }
+    let format = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if format != FORMAT {
+        return Err(Error::invalid(format!(
+            "unsupported memory plan report format {format} (expected {FORMAT})"
+        )));
+    }
+    let mut r = ReportReader { rest: &raw[8..], strings: Vec::new() };
+    let n_strings = r.read_usize()?;
+    if n_strings > r.rest.len() {
+        return Err(Error::invalid("string table count exceeds remaining memory plan report bytes"));
+    }
+    r.strings.reserve(n_strings);
+    for _ in 0..n_strings {
+        let len = r.read_usize()?;
+        let Some((slice, tail)) = r.rest.split_at_checked(len) else {
+            return Err(Error::invalid("string entry exceeds memory plan report bytes"));
+        };
+        let text = std::str::from_utf8(slice)
+            .map_err(|_| Error::invalid("invalid UTF-8 string in memory plan report"))?
+            .to_owned();
+        r.rest = tail;
+        r.strings.push(text);
+    }
+
+    let temporary_bytes = r.read_varint()?;
+
+    let n_steps = r.read_usize()?;
+    if n_steps > r.rest.len() {
+        return Err(Error::invalid("step count exceeds remaining memory plan report bytes"));
+    }
+    let mut steps = Vec::with_capacity(n_steps);
+    for _ in 0..n_steps {
+        let kind_tag = r.read_u8()? as usize;
+        let kind = *STEP_KINDS
+            .get(kind_tag)
+            .ok_or_else(|| Error::invalid(format!("unknown step kind tag {kind_tag} in memory plan report")))?;
+        let reads = r.read_usize_list()?;
+        let writes = r.read_usize_list()?;
+        let data_reads = r.read_usize_list()?;
+        let fills = r.read_usize_list()?;
+        let n_names = r.read_usize()?;
+        if n_names > r.rest.len() {
+            return Err(Error::invalid("write_names length exceeds remaining memory plan report bytes"));
+        }
+        let mut write_names = Vec::with_capacity(n_names);
+        for _ in 0..n_names {
+            write_names.push(r.read_opt_str()?);
+        }
+        steps.push(Said { kind, reads, writes, data_reads, fills, write_names });
+    }
+
+    let n_tensors = r.read_usize()?;
+    if n_tensors > r.rest.len() {
+        return Err(Error::invalid("tensor count exceeds remaining memory plan report bytes"));
+    }
+    let mut tensors = Vec::with_capacity(n_tensors);
+    for _ in 0..n_tensors {
+        let storage = r.read_usize()?;
+        let memory_space = match r.read_u8()? {
+            0 => Space::Device,
+            1 => Space::PinnedHost,
+            other => {
+                return Err(Error::invalid(format!(
+                    "unknown memory space tag {other} in memory plan report"
+                )));
+            }
+        };
+        let in_workspace = r.read_bool()?;
+        let bytes = r.read_usize()?;
+        let rank = r.read_usize()?;
+        if rank > r.rest.len() {
+            return Err(Error::invalid("shape rank exceeds remaining memory plan report bytes"));
+        }
+        let mut shape = Vec::with_capacity(rank);
+        for _ in 0..rank {
+            shape.push(r.read_varint()?);
+        }
+        let dtype = r.read_str()?;
+        let kind_tag = r.read_u8()? as usize;
+        let kind = *TENSOR_KINDS
+            .get(kind_tag)
+            .ok_or_else(|| Error::invalid(format!("unknown tensor kind tag {kind_tag} in memory plan report")))?;
+        let number = if r.read_bool()? { Some(r.read_usize()?) } else { None };
+        let used = if r.read_bool()? {
+            Some((r.read_usize()?, r.read_usize()?))
+        } else {
+            None
+        };
+        let origin = r.read_origin()?;
+        let n_lives = r.read_usize()?;
+        if n_lives > r.rest.len() {
+            return Err(Error::invalid("lifetimes count exceeds remaining memory plan report bytes"));
+        }
+        let mut lifetimes = Vec::with_capacity(n_lives);
+        for _ in 0..n_lives {
+            lifetimes.push(r.read_lifetime()?);
+        }
+        tensors.push(Held {
+            storage,
+            memory_space,
+            in_workspace,
+            bytes,
+            shape,
+            dtype,
+            kind,
+            number,
+            used,
+            origin,
+            lifetimes,
+        });
+    }
+
+    let n_loops = r.read_usize()?;
+    if n_loops > r.rest.len() {
+        return Err(Error::invalid("loop count exceeds remaining memory plan report bytes"));
+    }
+    let mut loops = Vec::with_capacity(n_loops);
+    for _ in 0..n_loops {
+        let start = r.read_usize()?;
+        let end = r.read_usize()?;
+        let stacked = r.read_usize_list()?;
+        let n_sl = r.read_usize()?;
+        if n_sl > r.rest.len() {
+            return Err(Error::invalid("stack_lifetimes count exceeds remaining memory plan report bytes"));
+        }
+        let mut stack_lifetimes = Vec::with_capacity(n_sl);
+        for _ in 0..n_sl {
+            stack_lifetimes.push(r.read_lifetime()?);
+        }
+        loops.push(Looped { start, end, stacked, stack_lifetimes });
+    }
+
+    if !r.rest.is_empty() {
+        return Err(Error::invalid(format!(
+            "{} trailing bytes in memory plan report",
+            r.rest.len()
+        )));
+    }
+    let plan = Plan { format, temporary_bytes, steps, tensors, loops };
+    validate_plan(&plan)?;
+    Ok(plan)
+}
+
+fn validate_plan(plan: &Plan) -> Result<(), Error> {
+    let n_tensors = plan.tensors.len();
+    let n_steps = plan.steps.len();
+    let check_tensor = |id: usize, what: &str| {
+        if id < n_tensors {
+            Ok(())
+        } else {
+            Err(Error::invalid(format!(
+                "{what} tensor index {id} out of bounds for {n_tensors} tensors"
+            )))
+        }
+    };
+    let check_interval = |first: usize, last: usize, what: &str| {
+        if first <= last && last < n_steps {
+            Ok(())
+        } else {
+            Err(Error::invalid(format!(
+                "{what} interval [{first}, {last}] invalid for {n_steps} steps"
+            )))
+        }
+    };
+    let check_lifetime = |life: &Lifetime, what: &str| {
+        check_tensor(life.storage, what)?;
+        check_interval(life.first, life.last, what)
+    };
+
+    for (si, step) in plan.steps.iter().enumerate() {
+        if step.write_names.len() != step.writes.len() {
+            return Err(Error::invalid(format!(
+                "step {si} write_names length {} does not match writes length {}",
+                step.write_names.len(),
+                step.writes.len()
+            )));
+        }
+        for &id in step
+            .reads
+            .iter()
+            .chain(&step.writes)
+            .chain(&step.data_reads)
+            .chain(&step.fills)
+        {
+            check_tensor(id, "step operand")?;
+        }
+    }
+
+    for (ti, tensor) in plan.tensors.iter().enumerate() {
+        check_tensor(tensor.storage, "tensor storage")?;
+        if let Some((first, last)) = tensor.used {
+            check_interval(first, last, &format!("tensor {ti} used"))?;
+        }
+        for life in &tensor.lifetimes {
+            check_lifetime(life, "tensor lifetime")?;
+        }
+    }
+
+    for (li, lp) in plan.loops.iter().enumerate() {
+        if lp.start >= lp.end || lp.end >= n_steps {
+            return Err(Error::invalid(format!(
+                "loop {li} span [{}, {}] invalid for {n_steps} steps",
+                lp.start, lp.end
+            )));
+        }
+        if plan.steps[lp.start].kind != "loop_start" || plan.steps[lp.end].kind != "loop_end" {
+            return Err(Error::invalid(format!(
+                "loop {li} endpoints ({}, {}) are not loop_start/loop_end",
+                plan.steps[lp.start].kind, plan.steps[lp.end].kind
+            )));
+        }
+        if lp.stacked.len() != lp.stack_lifetimes.len() {
+            return Err(Error::invalid(format!(
+                "loop {li} stacked length {} does not match stack_lifetimes length {}",
+                lp.stacked.len(),
+                lp.stack_lifetimes.len()
+            )));
+        }
+        for (&slot, life) in lp.stacked.iter().zip(&lp.stack_lifetimes) {
+            check_tensor(slot, "loop stacked")?;
+            check_lifetime(life, "loop stack_lifetime")?;
+            if life.storage != slot || life.first > lp.start || life.last < lp.end {
+                return Err(Error::invalid(format!(
+                    "loop {li} stack lifetime {:?} does not match stacked slot {slot} spanning [{}, {}]",
+                    (life.storage, life.first, life.last),
+                    lp.start,
+                    lp.end
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `plan` as JSON, its steps and tensors by their numbers.
-pub(crate) fn json(plan: &Plan) -> String {
+pub fn json(plan: &Plan) -> String {
     let list = |items: Vec<String>| items.join(", ");
-    let steps = plan.steps.iter().map(|Said { kind, reads, writes, data_reads, fills, write_names, .. }| {
-        let name = write_names.iter().flatten().next().map_or_else(|| "null".to_owned(), |name| quoted(name));
+    let steps = plan.steps.iter().map(|step| {
+        let Said { kind, reads, writes, data_reads, fills, write_names } = step;
+        let name = step.name().map_or_else(|| "null".to_owned(), quoted);
         let names = list(write_names.iter().map(|n| n.as_deref().map_or_else(|| "null".to_owned(), quoted)).collect());
-        format!("{{\"kind\": \"{kind}\", \"reads\": {reads:?}, \"writes\": {writes:?}, \
-                   \"data_reads\": {data_reads:?}, \"fills\": {fills:?}, \"name\": {name}, \"write_names\": [{names}]}}")
+        format!(
+            "{{\"kind\": \"{kind}\", \"reads\": {reads:?}, \"writes\": {writes:?}, \
+             \"data_reads\": {data_reads:?}, \"fills\": {fills:?}, \"name\": {name}, \"write_names\": [{names}]}}"
+        )
     });
-    let lifetimes = |all: &[Lifetime]| list(all.iter().map(|v| {
-        let Lifetime { storage, first, last, origin, complete } = v;
-        format!("{{\"storage\": {storage}, \"first\": {first}, \"last\": {last}, \"complete\": {complete}, {}}}", provenance(origin))
-    }).collect());
+    let lifetimes = |all: &[Lifetime]| {
+        list(
+            all.iter()
+                .map(|v| {
+                    let Lifetime { storage, first, last, origin, complete } = v;
+                    format!(
+                        "{{\"storage\": {storage}, \"first\": {first}, \"last\": {last}, \"complete\": {complete}, {}}}",
+                        provenance(origin)
+                    )
+                })
+                .collect(),
+        )
+    };
     let tensors = plan.tensors.iter().map(|held| {
-        let Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin, lifetimes: spans } = held;
+        let Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin, lifetimes: spans } =
+            held;
         let memory_space = memory_space.name();
         let (first, last) = (used.map(|(first, _)| first), used.map(|(_, last)| last));
         format!(
             "{{\"bytes\": {bytes}, \"shape\": {shape:?}, \"dtype\": \"{dtype}\", \"kind\": \"{kind}\", \"number\": {}, \
              \"first\": {}, \"last\": {}, {}, \"storage\": {storage}, \"memory_space\": \"{memory_space}\", \
              \"in_workspace\": {in_workspace}, \"lifetimes\": [{}]}}",
-            or_null(*number), or_null(first), or_null(last), provenance(origin), lifetimes(spans),
+            or_null(*number),
+            or_null(first),
+            or_null(last),
+            provenance(origin),
+            lifetimes(spans),
         )
     });
-    let loops = plan.loops.iter().map(|Looped { start, end, stacked, stack_lifetimes, .. }| {
-        format!("{{\"start\": {start}, \"end\": {end}, \"stacked\": {stacked:?}, \"stack_lifetimes\": [{}]}}",
-            lifetimes(stack_lifetimes))
+    let loops = plan.loops.iter().map(|Looped { start, end, stacked, stack_lifetimes }| {
+        format!(
+            "{{\"start\": {start}, \"end\": {end}, \"stacked\": {stacked:?}, \"stack_lifetimes\": [{}]}}",
+            lifetimes(stack_lifetimes)
+        )
     });
     format!(
-        "{{\"format\": 1, \"temporary_bytes\": {}, \"steps\": [{}], \"tensors\": [{}], \"loops\": [{}]}}",
+        "{{\"format\": {}, \"temporary_bytes\": {}, \"steps\": [{}], \"tensors\": [{}], \"loops\": [{}]}}",
+        plan.format,
         plan.temporary_bytes,
         list(steps.collect()),
         list(tensors.collect()),
@@ -263,8 +882,8 @@ pub(crate) fn json(plan: &Plan) -> String {
 }
 
 fn provenance(origin: &Origin) -> String {
-    let Origin { name, source, names } = origin;
-    let source = source.as_ref().map(|(file, line)| format!("{file}:{line}"));
+    let Origin { name, names, .. } = origin;
+    let source = format_source(origin);
     format!(
         "\"name\": {}, \"source\": {}, \"names\": [{}]",
         name.as_deref().map_or_else(|| "null".to_owned(), quoted),
@@ -305,5 +924,157 @@ fn xla_name(element: Element) -> String {
             (None, Some(bits)) => format!("s{bits}"),
             _ => name.to_lowercase(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_codec_round_trips_empty_and_rich_plans_and_rejects_bad_format() {
+        let empty = Plan {
+            format: FORMAT,
+            temporary_bytes: 0,
+            steps: Vec::new(),
+            tensors: Vec::new(),
+            loops: Vec::new(),
+        };
+        let empty_enc = encode_report(&empty);
+        assert_eq!(decode_report(&empty_enc).unwrap(), empty);
+        assert_eq!(
+            json(&empty),
+            r#"{"format": 1, "temporary_bytes": 0, "steps": [], "tensors": [], "loops": []}"#
+        );
+
+        let origin = Origin {
+            name: Some("jit(step)/scan/dot".into()),
+            source: Some(("model.py".into(), 42)),
+            names: vec!["residual".into(), "attn".into()],
+        };
+        let life = Lifetime { storage: 2, first: 0, last: 3, origin: origin.clone(), complete: true };
+        let rich = Plan {
+            format: FORMAT,
+            temporary_bytes: 65536,
+            steps: vec![
+                Said {
+                    kind: "loop_start",
+                    reads: vec![0],
+                    writes: vec![],
+                    data_reads: vec![],
+                    fills: vec![],
+                    write_names: vec![],
+                },
+                Said {
+                    kind: "library",
+                    reads: vec![0, 1],
+                    writes: vec![2],
+                    data_reads: vec![0],
+                    fills: vec![1],
+                    write_names: vec![Some("jit(step)/scan/dot".into())],
+                },
+                Said {
+                    kind: "loop_end",
+                    reads: vec![],
+                    writes: vec![2],
+                    data_reads: vec![],
+                    fills: vec![],
+                    write_names: vec![None],
+                },
+                Said {
+                    kind: "kernel",
+                    reads: vec![2],
+                    writes: vec![1],
+                    data_reads: vec![2],
+                    fills: vec![],
+                    write_names: vec![Some("jit(step)/out".into())],
+                },
+            ],
+            tensors: vec![
+                Held {
+                    storage: 0,
+                    memory_space: Space::PinnedHost,
+                    in_workspace: false,
+                    bytes: 4096,
+                    shape: vec![32, 32],
+                    dtype: "f32".into(),
+                    kind: "parameter",
+                    number: Some(0),
+                    used: Some((0, 1)),
+                    origin: Origin::default(),
+                    lifetimes: vec![],
+                },
+                Held {
+                    storage: 1,
+                    memory_space: Space::Device,
+                    in_workspace: false,
+                    bytes: 8192,
+                    shape: vec![4, 32, 32],
+                    dtype: "bf16".into(),
+                    kind: "output",
+                    number: Some(0),
+                    used: Some((1, 3)),
+                    origin: Origin::default(),
+                    lifetimes: vec![],
+                },
+                Held {
+                    storage: 2,
+                    memory_space: Space::Device,
+                    in_workspace: true,
+                    bytes: 8192,
+                    shape: vec![4, 32, 32],
+                    dtype: "bf16".into(),
+                    kind: "temporary",
+                    number: None,
+                    used: Some((0, 3)),
+                    origin: origin.clone(),
+                    lifetimes: vec![life.clone()],
+                },
+            ],
+            loops: vec![Looped { start: 0, end: 2, stacked: vec![2], stack_lifetimes: vec![life] }],
+        };
+        let encoded = encode_report(&rich);
+        let decoded = decode_report(&encoded).unwrap();
+        assert_eq!(decoded, rich);
+        assert_eq!(json(&decoded), json(&rich));
+
+        // Wrong format version is refused explicitly.
+        let mut wrong_fmt = rich.clone();
+        wrong_fmt.format = FORMAT + 1;
+        let err = decode_report(&encode_report(&wrong_fmt)).unwrap_err();
+        assert!(err.message.contains("unsupported memory plan report format"), "got: {}", err.message);
+
+        // Structurally invalid references, intervals, paired lengths, and loop markers are refused.
+        let mut bad_tensor_ref = rich.clone();
+        bad_tensor_ref.steps[1].reads.push(99);
+        assert!(decode_report(&encode_report(&bad_tensor_ref)).is_err());
+
+        let mut bad_storage = rich.clone();
+        bad_storage.tensors[2].storage = 99;
+        assert!(decode_report(&encode_report(&bad_storage)).is_err());
+
+        let mut bad_interval = rich.clone();
+        bad_interval.tensors[2].used = Some((3, 1));
+        assert!(decode_report(&encode_report(&bad_interval)).is_err());
+
+        let mut bad_step_oob = rich.clone();
+        bad_step_oob.tensors[2].lifetimes[0].last = 4;
+        assert!(decode_report(&encode_report(&bad_step_oob)).is_err());
+
+        let mut bad_write_names = rich.clone();
+        bad_write_names.steps[1].write_names.clear();
+        assert!(decode_report(&encode_report(&bad_write_names)).is_err());
+
+        let mut bad_loop_marker = rich.clone();
+        bad_loop_marker.loops[0].end = 3;
+        assert!(decode_report(&encode_report(&bad_loop_marker)).is_err());
+
+        let mut bad_loop_pair = rich.clone();
+        bad_loop_pair.loops[0].stack_lifetimes.clear();
+        assert!(decode_report(&encode_report(&bad_loop_pair)).is_err());
+
+        // Truncated / non-base64 / bad-magic payloads are refused.
+        assert!(decode_report("not!base64").is_err());
+        assert!(decode_report(&rime_xla::compile::encode_base64_standard(b"BAD!1234")).is_err());
     }
 }
