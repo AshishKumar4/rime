@@ -572,6 +572,15 @@ struct Walk<'py> {
     stack: Vec<Frame<'py>>,
 }
 
+#[derive(Clone)]
+struct WalkTypes<'py> {
+    mapping: Bound<'py, PyAny>,
+    partial: Bound<'py, PyAny>,
+    enum_cls: Option<Bound<'py, PyAny>>,
+    numpy: Option<Numpy<'py>>,
+    jax: Option<Jax<'py>>,
+}
+
 impl<'py> Walk<'py> {
     fn load_numpy(modules: &Bound<'py, PyDict>) -> PyResult<Option<Numpy<'py>>> {
         match modules.get_item("numpy")? {
@@ -586,7 +595,6 @@ impl<'py> Walk<'py> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fresh(
         py: Python<'py>,
         mode: KeyMode<'py>,
@@ -594,15 +602,15 @@ impl<'py> Walk<'py> {
         stated_functions: Option<Bound<'py, PyAny>>,
         unstated: Option<Bound<'py, PyType>>,
         known: HashMap<usize, Bound<'py, PyAny>>,
-        mapping: Bound<'py, PyAny>,
-        partial: Bound<'py, PyAny>,
-        enum_cls: Option<Bound<'py, PyAny>>,
-        numpy: Option<Numpy<'py>>,
-        jax: Option<Jax<'py>>,
+        types: WalkTypes<'py>,
     ) -> Self {
         Self {
             py, mode, flags, stated_functions, unstated, known,
-            mapping, partial, enum_cls, numpy, jax,
+            mapping: types.mapping,
+            partial: types.partial,
+            enum_cls: types.enum_cls,
+            numpy: types.numpy,
+            jax: types.jax,
             arena: CanonArena::new(),
             pinned: Vec::new(),
             contexts: PyDict::new(py),
@@ -632,12 +640,14 @@ impl<'py> Walk<'py> {
         } else {
             (None, None)
         };
-        Ok(Self::fresh(
-            py, mode, flags, stated_functions, unstated, known,
-            py.import("collections.abc")?.getattr("Mapping")?,
-            py.import("functools")?.getattr("partial")?,
-            enum_cls, numpy, jax,
-        ))
+        let types = WalkTypes {
+            mapping: py.import("collections.abc")?.getattr("Mapping")?,
+            partial: py.import("functools")?.getattr("partial")?,
+            enum_cls,
+            numpy,
+            jax,
+        };
+        Ok(Self::fresh(py, mode, flags, stated_functions, unstated, known, types))
     }
 
     fn from_stated(py: Python<'py>, spec: &StatedWalk) -> PyResult<Self> {
@@ -681,6 +691,13 @@ impl<'py> Walk<'py> {
     }
 
     fn subwalk_plain_program(&self) -> PyResult<Self> {
+        let types = WalkTypes {
+            mapping: self.mapping.clone(),
+            partial: self.partial.clone(),
+            enum_cls: self.enum_cls.clone(),
+            numpy: self.numpy.clone(),
+            jax: self.jax.clone(),
+        };
         Ok(Self::fresh(
             self.py,
             KeyMode::param(self.py, None, true)?,
@@ -695,11 +712,7 @@ impl<'py> Walk<'py> {
             self.stated_functions.clone(),
             self.unstated.clone(),
             HashMap::new(),
-            self.mapping.clone(),
-            self.partial.clone(),
-            self.enum_cls.clone(),
-            self.numpy.clone(),
-            self.jax.clone(),
+            types,
         ))
     }
 
@@ -1807,6 +1820,7 @@ impl<'py> Walk<'py> {
         let is_open = !is_closed && value.is_instance(&jax.jaxpr_cls)?;
         if is_closed || is_open {
             if let KeyMode::Ask { refused, .. } = &self.mode {
+                let refused = refused.clone();
                 let key = value.as_ptr() as usize;
                 let context = self.context(entry, use_known)?;
                 if let KeyMode::Ask { leaves, .. } = &self.mode
@@ -1814,7 +1828,6 @@ impl<'py> Walk<'py> {
                 {
                     return self.arena.alloc_node(*kind, payload).map_err(val_err).map(Some);
                 }
-                let refused = refused.clone();
                 let mut sub = self.subwalk_plain_program()?;
                 let root = sub.run(value.clone(), at.string(self.py)?, entry.clone())?;
                 if !sub.is_portable() {
