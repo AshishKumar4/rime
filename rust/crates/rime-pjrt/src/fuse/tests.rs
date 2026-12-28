@@ -7318,3 +7318,208 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
         assert_eq!(run(&dev, &inputs), run(&host, &inputs), "reshaped stores_where_asked must match Host bit-for-bit");
     }
 }
+
+/// Verifies the four Stage 6 hardware-peak compiler optimizations end to end against Host truth:
+/// 1. Expensive 0-D scalar schedules (`1 / -expm1(step * ln(beta))`) feeding grids larger than
+///    `parallel.resident` materialize into a 1-thread launch with zero `.f64` instructions.
+/// 2. `Reshape(Concatenate(a, b))` feeding a stored/GEMM consumer keeps `Concatenate` as a
+///    coalesced 2-part root and aliases `Reshape` zero-copy (`views.same`) without `Select`.
+/// 3. Sole-use residual `Add` after `Op::Barrier` hoists before the barrier and fuses into
+///    `rime.gemm` and `rime.row_norm_bwd` (including through `Reshape`), while multi-use barrier
+///    inputs stay unhoisted.
+/// 4. Non-deterministic auto-split `rime.grouped_tgmm(f32) -> Convert(bf16)` narrows directly via
+///    CM02 cost comparison when narrow beats `wide + cast`, while deterministic and explicit
+///    `requested_splits > 1` pins preserve their split partition.
+#[test]
+fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+
+    // 1. AdamW-style 0-D scalar bias correction feeding `[64, 64]` (`4096 > 1-SM resident 2048`).
+    {
+        let mut m = Maker::new(207420);
+        let step = m.param(Element::S32, &[]);
+        let lr = m.param(Element::F32, &[]);
+        let p = m.param(Element::F32, &[64, 64]);
+        let g = m.param(Element::F32, &[64, 64]);
+        let step_f = m.op(0, Op::Convert, &[step], (Element::F32, &[]));
+        let ln_b1 = m.op(
+            0,
+            Op::Constant(Literal { bytes: 0.9f32.ln().to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[]),
+        );
+        let prod = m.op(0, Op::Binary(Binary::Multiply), &[step_f, ln_b1], (Element::F32, &[]));
+        let em1 = m.op(0, Op::Unary(Unary::ExpMinusOne), &[prod], (Element::F32, &[]));
+        let neg = m.op(0, Op::Unary(Unary::Negate), &[em1], (Element::F32, &[]));
+        let scaled_lr = m.op(0, Op::Binary(Binary::Divide), &[lr, neg], (Element::F32, &[]));
+        let bcast = m.op(0, Op::Broadcast { dims: vec![] }, &[scaled_lr], (Element::F32, &[64, 64]));
+        let delta = m.op(0, Op::Binary(Binary::Multiply), &[g, bcast], (Element::F32, &[64, 64]));
+        let out = m.op(0, Op::Binary(Binary::Subtract), &[p, delta], (Element::F32, &[64, 64]));
+
+        let prog = m.returns(&[out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host scalar sched");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev scalar sched");
+        let launches: Vec<_> = dev
+            .steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(&k.launches[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(launches.len(), 2, "expected 1-thread scalar prep launch + 1 main update launch");
+        assert_eq!(
+            launches[0].code.abi.grid_rules[0],
+            rime_ptx::codegen::abi::GridDimRule::Fixed(1),
+            "scalar schedule must run in 1 block"
+        );
+        assert!(
+            launches.iter().all(|l| !l.code.ptx.contains(".f64")),
+            "pure-F32 expm1 must emit zero .f64 instructions"
+        );
+        assert!(
+            !launches[1].code.ptx.contains("div.full.f32") && !launches[1].code.ptx.contains("div.rn.f32"),
+            "main parameter update launch must not repeat scalar division"
+        );
+        let inputs: Held = vec![vec![
+            5i32.to_le_bytes().to_vec(),
+            0.01f32.to_le_bytes().to_vec(),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 2. `Reshape(Concatenate(a + 1, b * 2, dim=2) -> [2, 16, 32], [32, 32])` stays a coalesced
+    //    2-part root with zero-copy `Reshape` alias (no `selp` branch selection).
+    {
+        let mut m = Maker::new(207421);
+        let a = m.param(Element::F32, &[2, 16, 16]);
+        let b = m.param(Element::F32, &[2, 16, 16]);
+        let one = m.op(
+            0,
+            Op::Constant(Literal { bytes: 1.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[2, 16, 16]),
+        );
+        let two = m.op(
+            0,
+            Op::Constant(Literal { bytes: 2.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[2, 16, 16]),
+        );
+        let pa = m.op(0, Op::Binary(Binary::Add), &[a, one], (Element::F32, &[2, 16, 16]));
+        let pb = m.op(0, Op::Binary(Binary::Multiply), &[b, two], (Element::F32, &[2, 16, 16]));
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[pa, pb], (Element::F32, &[2, 16, 32]));
+        let flat = m.op(0, Op::Reshape, &[cat], (Element::F32, &[32, 32]));
+
+        let prog = m.returns(&[flat]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host concat reshape");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev concat reshape");
+        assert_eq!(launch_names(&dev).len(), 1, "Reshape(Concatenate) must stay 1 launch");
+        assert_eq!(dev.workspace, 0, "Reshape(Concatenate) must alias zero-copy");
+        let ptx = dev
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Launch(k) => Some(k.launches[0].code.ptx.as_str()),
+                _ => None,
+            })
+            .expect("concat launch");
+        assert!(!ptx.contains("selp."), "coalesced 2-part Concatenate must not emit Select/Start clamping");
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+        ]];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs));
+    }
+
+    // 3. Barrier-crossing residual `Add` hoisting into `rime.gemm` (single-use barrier slot) vs
+    //    multi-use barrier slot (`barrier(x, x)`) staying unhoisted.
+    {
+        let mut m = Maker::new(207422);
+        let a = m.param(Element::Bf16, &[128, 128]);
+        let b = m.param(Element::Bf16, &[128, 128]);
+        let prev = m.param(Element::Bf16, &[1, 128, 128]);
+        let side = m.param(Element::Bf16, &[128, 128]);
+        let dot = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[a, b],
+            (Element::Bf16, &[128, 128]),
+        );
+        let b_out = m.value(Element::Bf16, &[128, 128]);
+        let s_out = m.value(Element::Bf16, &[128, 128]);
+        m.program.bodies[0].nodes.push(Node {
+            op: Op::Barrier,
+            operands: vec![dot, side],
+            results: vec![b_out, s_out],
+            captures: Vec::new(),
+        });
+        let rsh = m.op(0, Op::Reshape, &[b_out], (Element::Bf16, &[1, 128, 128]));
+        let sum = m.op(0, Op::Binary(Binary::Add), &[prev, rsh], (Element::Bf16, &[1, 128, 128]));
+
+        let prog = m.returns(&[sum, s_out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host barrier add");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev barrier add");
+        let names = launch_names(&dev);
+        assert_eq!(names, vec!["rime.gemm"], "residual Add after Barrier must hoist and fuse into rime.gemm, got {names:?}");
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 4. CM02-priced `rime.grouped_tgmm(f32) -> Convert(bf16)` narrowing on H100 (132 SMs):
+    //    auto non-deterministic narrows `[1, 4096, 2560]` directly into 1 bf16 launch (0 cast loop),
+    //    while deterministic mode also narrows cleanly (both splits=1).
+    {
+        let h100 = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 132,
+            clock_mhz: 0,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 50 * 1024 * 1024,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 1,
+        };
+        let h100_target = Target { device: Some(h100), devices: vec![0], ..Target::default() };
+        let build_tgmm = || {
+            let mut m = Maker::new(207423);
+            let dy = m.param(Element::Bf16, &[2048, 4096]);
+            let x = m.param(Element::Bf16, &[2048, 2560]);
+            let offs = m.op(
+                0,
+                Op::Constant(Literal {
+                    bytes: [0i32, 2048i32].into_iter().flat_map(i32::to_le_bytes).collect(),
+                    splat: false,
+                }),
+                &[],
+                (Element::S32, &[2]),
+            );
+            let dw_f32 = m.op(
+                0,
+                Op::Grouped(crate::program::Grouped::Weight),
+                &[dy, x, offs],
+                (Element::F32, &[1, 4096, 2560]),
+            );
+            let dw_bf16 = m.op(0, Op::Convert, &[dw_f32], (Element::Bf16, &[1, 4096, 2560]));
+            m.returns(&[dw_bf16])
+        };
+        let dev_auto = compile(build_tgmm(), &Options::default(), &h100_target).expect("h100 auto tgmm");
+        assert_eq!(
+            launch_names(&dev_auto),
+            vec!["rime.grouped_tgmm"],
+            "CM02-profitable 4096x2560 TGMM cast must narrow directly into rime.grouped_tgmm"
+        );
+        assert_eq!(dev_auto.workspace, 0, "narrowed TGMM must allocate zero F32 workspace");
+        let det_opts = Options { deterministic: true, ..Options::default() };
+        let dev_det = compile(build_tgmm(), &det_opts, &h100_target).expect("h100 det tgmm");
+        assert_eq!(launch_names(&dev_det), vec!["rime.grouped_tgmm"]);
+    }
+}

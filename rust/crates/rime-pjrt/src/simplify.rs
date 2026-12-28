@@ -12,7 +12,7 @@ use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
 use crate::number::Number;
-use crate::program::{Along, Gather, Literal, Node, Op, Program, Shape, Unary, Value};
+use crate::program::{Along, Binary, Gather, Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
 /// make. A constant is what it holds, which is not written out as text.
@@ -677,7 +677,198 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         rename(program, &bodies, &same);
     }
     sweep_dead_pure_ops(program);
+    hoist_across_barriers(program, &hosted);
     Ok(())
+}
+
+/// Whether `op` is a product or row-norm producer whose epilogue/cotangent hook can absorb a
+/// trailing residual `Op::Binary(Binary::Add)`.
+fn is_add_fusible_producer(op: &Op) -> bool {
+    match op {
+        Op::Dot(_) | Op::Grouped(_) => true,
+        Op::Composite(c) => matches!(
+            c.name.as_str(),
+            "rime.gemm"
+                | "rime.grouped_gmm"
+                | "rime.grouped_tgmm"
+                | "rime.row_norm_bwd"
+                | "rime.row_norm_fwd"
+                | "rime.mhc_collapsed_norm"
+                | "rime.gated_read"
+        ),
+        _ => false,
+    }
+}
+
+/// Hoists a sole-use pure residual `Op::Binary(Binary::Add)` (and its single-use byte-preserving
+/// shape chain) immediately before an `Op::Barrier` when:
+/// - the barrier slot output and its pre-barrier input each have program-wide use count == 1,
+/// - the pre-barrier input comes from an add-fusible product/row-norm producer (through optional
+///   single-use `is_same_bytes` reshapes),
+/// - the other `Add` operand is already defined strictly before the barrier, and
+/// - only pure ops lie between the barrier and the `Add`.
+///
+/// The `Add`'s result replaces the barrier slot, preserving exact operand order, barrier ordering,
+/// and `checkpoint_name` labels while letting downstream `rime-fusion` absorb the residual add.
+fn hoist_across_barriers(program: &mut Program, hosted: &HashSet<Value>) {
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for &r in &body.results {
+            *uses.entry(r).or_insert(0) += 1;
+        }
+        for node in &body.nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *uses.entry(v).or_insert(0) += 1;
+            }
+        }
+    }
+
+    for body_idx in 0..program.bodies.len() {
+        loop {
+            let nodes = &program.bodies[body_idx].nodes;
+            let mut def_idx: HashMap<Value, usize> = HashMap::new();
+            for (i, n) in nodes.iter().enumerate() {
+                for &r in &n.results {
+                    def_idx.insert(r, i);
+                }
+            }
+            let mut found: Option<(usize, usize, Value, Value, Vec<usize>, usize, Value)> = None;
+            'scan: for (add_idx, node) in nodes.iter().enumerate() {
+                let (Op::Binary(Binary::Add), &[lhs, rhs], &[add_dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                else {
+                    continue;
+                };
+                if hosted.contains(&add_dst) || lhs == rhs {
+                    continue;
+                }
+                for (cand, other) in [(lhs, rhs), (rhs, lhs)] {
+                    let mut cur = cand;
+                    let mut chain = Vec::new();
+                    let barrier_hit = loop {
+                        let Some(&idx) = def_idx.get(&cur) else {
+                            break None;
+                        };
+                        let def = &nodes[idx];
+                        if matches!(def.op, Op::Barrier) {
+                            let slot = def.results.iter().position(|&r| r == cur);
+                            break slot.map(|s| (idx, s, cur));
+                        }
+                        if uses.get(&cur) == Some(&1)
+                            && !hosted.contains(&cur)
+                            && let (&[src], &[dst]) = (&def.operands[..], &def.results[..])
+                            && is_same_bytes(&def.op, &program.values[src], &program.values[dst])
+                        {
+                            chain.push(idx);
+                            cur = src;
+                            continue;
+                        }
+                        break None;
+                    };
+                    let Some((barrier_idx, slot, b_out)) = barrier_hit else {
+                        continue;
+                    };
+                    if uses.get(&b_out) != Some(&1) || hosted.contains(&b_out) {
+                        continue;
+                    }
+                    if def_idx.get(&other).is_some_and(|&oidx| oidx >= barrier_idx) {
+                        continue;
+                    }
+                    if !nodes[barrier_idx + 1..add_idx]
+                        .iter()
+                        .all(|n| is_pure_value_op(&n.op))
+                    {
+                        continue;
+                    }
+                    // Verify the pre-barrier input is private to this barrier slot and comes from
+                    // a fusible product or row-norm producer.
+                    let b_in = nodes[barrier_idx].operands[slot];
+                    let mut pcur = b_in;
+                    let fusible = loop {
+                        if uses.get(&pcur) != Some(&1) || hosted.contains(&pcur) {
+                            break false;
+                        }
+                        let Some(&pidx) = def_idx.get(&pcur) else {
+                            break false;
+                        };
+                        let pnode = &nodes[pidx];
+                        if is_add_fusible_producer(&pnode.op) {
+                            break true;
+                        }
+                        if let (&[src], &[dst]) = (&pnode.operands[..], &pnode.results[..])
+                            && is_same_bytes(&pnode.op, &program.values[src], &program.values[dst])
+                        {
+                            pcur = src;
+                            continue;
+                        }
+                        break false;
+                    };
+                    if !fusible {
+                        continue;
+                    }
+                    chain.reverse();
+                    found = Some((barrier_idx, slot, b_in, b_out, chain, add_idx, add_dst));
+                    break 'scan;
+                }
+            }
+            let Some((barrier_idx, slot, b_in, b_out, chain, add_idx, add_dst)) = found else {
+                break;
+            };
+            let sum_pre = program.values.len();
+            program.values.push(program.values[add_dst].clone());
+            if let Some(orig) = program.origins.get(&add_dst).cloned() {
+                program.origins.insert(sum_pre, orig);
+            }
+            if let Some(b_names) = program.origins.get(&b_out).map(|o| o.names.clone())
+                && !b_names.is_empty()
+            {
+                for target in [add_dst, sum_pre] {
+                    let entry = program.origins.entry(target).or_default();
+                    for name in &b_names {
+                        if !entry.names.contains(name) {
+                            entry.names.push(name.clone());
+                        }
+                    }
+                }
+            }
+
+            let mut move_indices = chain;
+            move_indices.push(add_idx);
+            let move_set: HashSet<usize> = move_indices.iter().copied().collect();
+            let old_nodes = std::mem::take(&mut program.bodies[body_idx].nodes);
+            let mut moved = Vec::with_capacity(move_indices.len());
+            let mut next_nodes = Vec::with_capacity(old_nodes.len());
+            for (idx, mut node) in old_nodes.into_iter().enumerate() {
+                if move_set.contains(&idx) {
+                    if idx == move_indices[0] {
+                        for op in &mut node.operands {
+                            if *op == b_out {
+                                *op = b_in;
+                            }
+                        }
+                    }
+                    if idx == add_idx {
+                        node.results[0] = sum_pre;
+                    }
+                    moved.push(node);
+                } else if idx == barrier_idx {
+                    node.operands[slot] = sum_pre;
+                    node.results[slot] = add_dst;
+                    next_nodes.push(node);
+                } else {
+                    next_nodes.push(node);
+                }
+            }
+            let insert_at = next_nodes
+                .iter()
+                .position(|n| matches!(n.op, Op::Barrier) && n.results.get(slot) == Some(&add_dst))
+                .expect("rewired barrier present");
+            next_nodes.splice(insert_at..insert_at, moved);
+            program.bodies[body_idx].nodes = next_nodes;
+            uses.insert(sum_pre, 1);
+            uses.remove(&b_out);
+        }
+    }
 }
 
 /// Transfers `checkpoint_name` origin labels from every `same`-eliminated value to its canonical

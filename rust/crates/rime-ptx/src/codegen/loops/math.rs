@@ -409,38 +409,135 @@ impl Writer {
                 let log = self.log(false, a);
                 self.v("mul.f32", &[&log, &f32_bits(std::f32::consts::LOG2_E)])
             }
+            Unary::LogPlusOne => self.log_plus_one_f32(a),
+            Unary::ExpMinusOne => self.exp_less_one_f32(a),
             Unary::Sine | Unary::Cosine | Unary::Tan => self.waves_f32(op, a),
-            _ => {
+            Unary::Cbrt => {
                 let wide = self.w("cvt.f64.f32", &[a]);
-                let val = match op {
-                    Unary::Cbrt => {
-                        let size = self.w("abs.f64", &[&wide]);
-                        let third = self.log(true, &size);
-                        let third = self.w("mul.f64", &[&third, &f64_bits(1.0 / 3.0)]);
-                        let root = self.exp_f64(&third);
-                        self.with_sign(&root, &wide)
-                    }
-                    Unary::LogPlusOne => {
-                        let sum = self.w("add.f64", &[&wide, &f64_bits(1.0)]);
-                        let log = self.log(true, &sum);
-                        self.unless_tiny(&wide, &log)
-                    }
-                    _ => {
-                        let exp = self.exp_f64(&wide);
-                        let less = self.w("sub.f64", &[&exp, &f64_bits(1.0)]);
-                        self.unless_tiny(&wide, &less)
-                    }
-                };
+                let size = self.w("abs.f64", &[&wide]);
+                let third = self.log(true, &size);
+                let third = self.w("mul.f64", &[&third, &f64_bits(1.0 / 3.0)]);
+                let root = self.exp_f64(&third);
+                let val = self.with_sign(&root, &wide);
                 self.v("cvt.rn.f32.f64", &[&val])
             }
+            _ => unreachable!("handled above"),
         }
     }
 
-    /// `val`, but `of` where that is so small that a series that starts with it has nothing more to say.
-    fn unless_tiny(&mut self, of: &str, val: &str) -> String {
-        let size = self.w("abs.f64", &[of]);
-        let tiny = self.p("setp.lt.f64", &[&size, &f64_bits(1e-9)]);
-        self.w("selp.b64", &[of, val, &tiny])
+    /// Pure-F32 `e^a - 1` accurate to `<= 1 ULP` across the entire F32 domain with zero FP64 ops.
+    /// Reduces `a = n ln(2) + r` (`|r| <= ln(2)/2`), evaluates a degree-7 Horner series for
+    /// `expm1(r)`, and reconstructs `2^n * expm1(r) + (2^n - 1)` using exact IEEE bit powers.
+    fn exp_less_one_f32(&mut self, a: &str) -> String {
+        const LN2_HI: f32 = 0.693_145_75;
+        const LN2_LO: f32 = 1.428_606_8e-6;
+        const SERIES: [f64; 6] = [
+            1.0 / 5040.0,
+            1.0 / 720.0,
+            1.0 / 120.0,
+            1.0 / 24.0,
+            1.0 / 6.0,
+            0.5,
+        ];
+        // Clamp finite inputs to [-18, 89] while propagating NaN: below -18, e^a < 0.26 ULP(1);
+        // above 88.723, e^a overflows to +inf cleanly via the split power-of-two scaling below.
+        let of = self.v("max.NaN.f32", &[a, &f32_bits(-18.0)]);
+        let of = self.v("min.NaN.f32", &[&of, &f32_bits(89.0)]);
+        let count = self.v("mul.f32", &[&of, &f32_bits(std::f32::consts::LOG2_E)]);
+        let count = self.v("cvt.rni.f32.f32", &[&count]);
+        let r = self.v("fma.rn.f32", &[&count, &f32_bits(-LN2_HI), &of]);
+        let r = self.v("fma.rn.f32", &[&count, &f32_bits(-LN2_LO), &r]);
+        let poly = self.polynomial(false, &r, &SERIES);
+        let r2 = self.v("mul.f32", &[&r, &r]);
+        let em1_r = self.v("fma.rn.f32", &[&poly, &r2, &r]);
+
+        let n = self.v("cvt.rzi.s32.f32", &[&count]);
+        // Path 1 (`-26 <= n <= 24`): `2^n` and `2^n - 1` are exact in F32 (clamp `n <= 126` so
+        // unused lanes never shift into NaN exponent bits).
+        let n_mid = self.v("min.s32", &[&n, "126"]);
+        let exp_bits = self.v("add.u32", &[&n_mid, "127"]);
+        let scale = self.v("shl.b32", &[&exp_bits, "23"]);
+        let scale_m1 = self.v("sub.f32", &[&scale, &f32_bits(1.0)]);
+        let mid = self.v("fma.rn.f32", &[&scale, &em1_r, &scale_m1]);
+
+        // Path 2 (`25 <= n <= 128`): split `2^n = 2^half * 2^other` so `n = 128` never overflows
+        // before multiplying by `e^r < 1`, then subtract 1.0 (exact at `n = 25`).
+        let half = self.v("shr.s32", &[&n, "1"]);
+        let other = self.v("sub.u32", &[&n, &half]);
+        let h_bits = self.v("add.u32", &[&half, "127"]);
+        let o_bits = self.v("add.u32", &[&other, "127"]);
+        let s1 = self.v("shl.b32", &[&h_bits, "23"]);
+        let s2 = self.v("shl.b32", &[&o_bits, "23"]);
+        let e_r = self.v("add.f32", &[&em1_r, &f32_bits(1.0)]);
+        let big = self.v("mul.f32", &[&e_r, &s1]);
+        let big = self.v("mul.f32", &[&big, &s2]);
+        let big = self.v("sub.f32", &[&big, &f32_bits(1.0)]);
+
+        let is_big = self.p("setp.ge.s32", &[&n, "25"]);
+        let val = self.v("selp.b32", &[&big, &mid, &is_big]);
+        let is_zero_n = self.p("setp.eq.s32", &[&n, "0"]);
+        let val = self.v("selp.b32", &[&em1_r, &val, &is_zero_n]);
+        // Preserve ±0.0 sign and subnormal precision for `|a| < 2^-24`.
+        let size = self.v("abs.f32", &[a]);
+        let tiny = self.p("setp.lt.f32", &[&size, &f32_bits(5.960_464_5e-8)]);
+        let val = self.v("selp.b32", &[a, &val, &tiny]);
+        let neg_large = self.p("setp.le.f32", &[a, &f32_bits(-18.0)]);
+        self.v("selp.b32", &[&f32_bits(-1.0), &val, &neg_large])
+    }
+
+    /// Pure-F32 `ln(1 + a)` accurate to `<= 1 ULP` across the entire F32 domain with zero FP64 ops.
+    /// Shares one `div.rn.f32` and odd `2*atanh(t)` series between the direct near-zero region
+    /// `1 + a in [sqrt(0.5), sqrt(2)]` and the FastTwoSum-compensated range-reduced region outside it.
+    fn log_plus_one_f32(&mut self, a: &str) -> String {
+        const LN2_HI: f32 = 0.693_145_75;
+        const LN2_LO: f32 = 1.428_606_8e-6;
+        const SERIES: [f64; 4] = [2.0 / 9.0, 2.0 / 7.0, 2.0 / 5.0, 2.0 / 3.0];
+
+        let u = self.v("add.f32", &[a, &f32_bits(1.0)]);
+        // Exact FastTwoSum rounding error `c = (1 + a) - u` for `u` outside `[sqrt(0.5), sqrt(2)]`.
+        let big_a = self.p("setp.ge.f32", &[a, &f32_bits(1.0)]);
+        let u_minus_a = self.v("sub.f32", &[&u, a]);
+        let c_big = self.v("sub.f32", &[&f32_bits(1.0), &u_minus_a]);
+        let u_minus_1 = self.v("sub.f32", &[&u, &f32_bits(1.0)]);
+        let c_small = self.v("sub.f32", &[a, &u_minus_1]);
+        let c = self.v("selp.b32", &[&c_big, &c_small, &big_a]);
+        let inv_u = self.v("rcp.approx.f32", &[&u]);
+        let c_corr_far = self.v("mul.f32", &[&c, &inv_u]);
+
+        let [count_far, part] = self.parts(false, &u);
+        let over_far = self.v("sub.f32", &[&part, &f32_bits(1.0)]);
+        let under_far = self.v("add.f32", &[&part, &f32_bits(1.0)]);
+        let under_near = self.v("add.f32", &[a, &f32_bits(2.0)]);
+
+        // Direct `2*atanh(a / (2 + a))` when `1 + a in [sqrt(0.5), sqrt(2)]`, avoiding `1 + a` cancellation.
+        let ge_lo = self.p("setp.ge.f32", &[a, &f32_bits(-0.292_893_23)]);
+        let le_hi = self.p("setp.le.f32", &[a, &f32_bits(0.414_213_57)]);
+        let is_near = self.p("and.pred", &[&ge_lo, &le_hi]);
+
+        let over = self.v("selp.b32", &[a, &over_far, &is_near]);
+        let under = self.v("selp.b32", &[&under_near, &under_far, &is_near]);
+        let count = self.v("selp.b32", &[&f32_bits(0.0), &count_far, &is_near]);
+        let c_corr = self.v("selp.b32", &[&f32_bits(0.0), &c_corr_far, &is_near]);
+
+        let ratio = self.v("div.rn.f32", &[&over, &under]);
+        let sq = self.v("mul.f32", &[&ratio, &ratio]);
+        let poly = self.polynomial(false, &sq, &SERIES);
+        let series = self.v("mul.f32", &[&poly, &sq]);
+        // `2 * ratio + series * ratio = over - ratio * (over - series)`.
+        let bent = self.v("sub.f32", &[&over, &series]);
+        let bent = self.v("mul.f32", &[&ratio, &bent]);
+        let tail = self.v("fma.rn.f32", &[&count, &f32_bits(LN2_LO), &c_corr]);
+        let tail = self.v("sub.f32", &[&tail, &bent]);
+        // Combine `count * LN2_HI + over` first so opposite-sign cancellation at `count = 1` does
+        // not double the rounding error of `tail`.
+        let hi = self.v("fma.rn.f32", &[&count, &f32_bits(LN2_HI), &over]);
+        let val = self.v("add.f32", &[&hi, &tail]);
+
+        // Preserve ±0.0 sign and subnormal precision for `|a| < 2^-24`.
+        let size = self.v("abs.f32", &[a]);
+        let tiny = self.p("setp.lt.f32", &[&size, &f32_bits(5.960_464_5e-8)]);
+        let val = self.v("selp.b32", &[a, &val, &tiny]);
+        self.log_edges(false, &u, &val)
     }
 
     /// The 64-bit float `size`, which is not less than zero, with the sign of `of`.

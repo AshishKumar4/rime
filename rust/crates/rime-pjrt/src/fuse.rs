@@ -343,6 +343,12 @@ const fn is_cheap(op: &Op, element: Element) -> bool {
     }
 }
 
+/// Whether `op` is a 0-D scalar SFU/transcendental op whose broadcast repetition across a
+/// full-GPU consumer loop (`steps > parallel.resident`) should materialize once in a 1-thread launch.
+const fn is_scalar_sfu(op: &Op) -> bool {
+    matches!(op, Op::Binary(Binary::Divide) | Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp))
+}
+
 /// Whether `op` is only ever where a loop starts.
 const fn is_root(op: &Op) -> bool {
     matches!(op, Op::Reduce { .. } | Op::Dot(_) | Op::Concatenate { .. } | Op::DynamicUpdateSlice | Op::Scatter(_))
@@ -879,13 +885,19 @@ impl Fuser<'_> {
             asked: HashMap::new(),
             groups: Vec::new(),
             makes: HashMap::new(),
+            scalar_sfu: HashSet::new(),
             fuser: self,
         };
         let nodes = work.iter().filter_map(|work| if let Doing::Node(node) = &work.doing { Some(node) } else { None });
+        let mut scalar_sfu = HashSet::new();
         let makes: Vec<(Value, Making)> = nodes
             .flat_map(|node| node.results.iter().map(move |value| (node, *value)))
             .map(|(node, value)| {
-                let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op, pass.shape(value).element);
+                let shape = pass.shape(value);
+                if shape.count() == 1 && is_scalar_sfu(&node.op) {
+                    scalar_sfu.insert(value);
+                }
+                let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op, shape.element);
                 let making = if light {
                     Making::Light(node.operands.clone())
                 } else if is_root(&node.op) {
@@ -897,6 +909,7 @@ impl Fuser<'_> {
             })
             .collect();
         pass.makes.extend(makes);
+        pass.scalar_sfu = scalar_sfu;
         // A view of an offloaded bank is a base and indices. Preserve all
         // those dependencies at a barrier without copying a slice into a
         // second host allocation just to bring it back to the device.
@@ -1686,6 +1699,8 @@ struct Pass<'f, 'p> {
     groups: Vec<Group>,
     /// How each value that a node of the frame computes is made: see [`Making`].
     makes: HashMap<Value, Making>,
+    /// 0-D scalar values computed by SFU ops (`Divide`/`Sqrt`/`Rsqrt`/`Exp`), kept out of huge consumer grids.
+    scalar_sfu: HashSet<Value>,
 }
 
 /// How a node of a frame makes its results, for what computing one again at several places costs.
@@ -1829,6 +1844,60 @@ impl Pass<'_, '_> {
         large && few && whole && updates.is_none() && !self.read_elsewhere.contains(result) && stored(of.element).is_some()
     }
 
+    /// Whether `asked` is a single pure linear copy (e.g. `Reshape(Concatenate)` feeding a GEMM)
+    /// that `copied_from` turns into a zero-copy `views.same` alias when `node` stays a 2-part root,
+    /// avoiding `Select` + `Start::Padded` index clamping and 2x redundant branch reads.
+    fn is_pure_linear_copy(&self, node: &Node, asked: &[(usize, usize, Vec<Index>)], of: &Shape) -> bool {
+        let ([(group, part, at)], [result]) = (asked, &node.results[..]) else {
+            return false;
+        };
+        let Group { parts, results, updates, .. } = &self.groups[*group];
+        if parts.len() != 1
+            || results.len() != 1
+            || updates.is_some()
+            || self.fuser.hosted.contains(result) != self.fuser.hosted.contains(&results[0])
+        {
+            return false;
+        }
+        let open = &parts[*part];
+        if open.stores.len() != 1 || !Self::is_linear_grid(open, at, of) {
+            return false;
+        }
+        let put = &open.stores[0];
+        let linear = Index::ravel(&counters(open.dims.len()), &open.dims).over(&open.dims);
+        if !put.inside.is_empty() || put.by.is_some() || put.at.over(&open.dims) != linear {
+            return false;
+        }
+        let mut cur = &put.of;
+        while let Some(Made::Same(next)) = open.known.get(cur) {
+            cur = next;
+        }
+        cur.0 == *result && cur.1 == *at
+    }
+
+    /// Whether `node` (a 0-D scalar) executes or depends on a heavy or SFU scalar op whose
+    /// broadcast repetition across a full-GPU consumer loop should materialize in a 1-thread launch.
+    fn scalar_expensive(&self, node: &Node, element: Element) -> bool {
+        if !is_cheap(&node.op, element) || is_scalar_sfu(&node.op) {
+            return true;
+        }
+        let (mut left, mut seen) = (node.operands.clone(), HashSet::new());
+        while let Some(value) = left.pop() {
+            if self.needed.contains(&value) || !seen.insert(value) {
+                continue;
+            }
+            if self.scalar_sfu.contains(&value) {
+                return true;
+            }
+            match self.makes.get(&value) {
+                Some(Making::Light(operands)) => left.extend(operands),
+                Some(Making::Heavy) => return true,
+                Some(Making::Stored) | None => {}
+            }
+        }
+        false
+    }
+
     /// Whether the loops that ask for elements of `node`'s result, of shape `of`, are to compute them.
     fn can_join(&self, node: &Node, asked: &[(usize, usize, Vec<Index>)], of: &Shape, needed: bool) -> bool {
         // What is in memory anyway is read from there, but for what is not made of anything.
@@ -1840,8 +1909,15 @@ impl Pass<'_, '_> {
             let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
             asks.len() - 1 + more + results.len() <= MOST_BUFFERS
         });
-        if is_free(&node.op) || self.side_by_side(node) {
+        if is_free(&node.op) {
             return few;
+        }
+        if self.side_by_side(node) {
+            return few && !self.is_pure_linear_copy(node, asked, of);
+        }
+        let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
+        if of.count() == 1 && all > self.fuser.parallel.resident && self.scalar_expensive(node, of.element) {
+            return false;
         }
         // Each in a part of its own, so that a part only ever grows by the operations there are.
         let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
@@ -1853,7 +1929,6 @@ impl Pass<'_, '_> {
         // So all it is made of, down to what is in memory, costs as little: one that costs more would be asked for at
         // several places, and stored, a launch of its own for each.
         if is_cheap(&node.op, of.element) {
-            let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
             let again = all <= FOLD && self.light(&node.operands);
             return few && (once_each || again);
         }

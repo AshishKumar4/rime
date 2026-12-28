@@ -363,9 +363,16 @@ fn try_hook_forward_norm_epilogue(
         anchor_id,
         y_val,
         grid,
-        |op| op.is_elementwise(),
+        |op| op.is_elementwise() || matches!(op, Op::Reshape),
         false,
     )?;
+    if !region
+        .nodes
+        .iter()
+        .any(|&nid| graph.node(nid).op.is_elementwise())
+    {
+        return None;
+    }
     // Single-output forward epilogue replaces `results[0]`, so `y_val` must be private to the
     // consumer chain and produce exactly one escaping elementwise output.
     if index.escapes(y_val, &region.region_set) || region.outputs.len() != 1 {
@@ -768,9 +775,16 @@ fn try_hook_row_norm_bwd(
         anchor_id,
         dx_val,
         grid,
-        |op| op.is_elementwise(),
+        |op| op.is_elementwise() || matches!(op, Op::Reshape),
         false,
     )?;
+    if !region
+        .nodes
+        .iter()
+        .any(|&nid| graph.node(nid).op.is_elementwise())
+    {
+        return None;
+    }
 
     // `rows/norm.rs:1335` already rounds `dx` to `io_dtype` before feeding hook lane 0.
     let compiled = compile_hook_subgraph(

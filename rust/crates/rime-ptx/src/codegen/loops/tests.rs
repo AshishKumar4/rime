@@ -1378,3 +1378,147 @@ fn parameterized_loops_share_one_kernel_across_layer_offsets_and_scalars() {
         assert_eq!(got_idx, vec![layer as i32; width as usize], "layer {layer} index");
     }
 }
+
+#[test]
+fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
+    // 1. Verify `LogPlusOne` and `ExpMinusOne` on F32 and Bf16 emit ZERO `.f64` instructions while
+    //    staying within <= 1 ULP across critical cancellation, overflow, underflow, and edge points.
+    for op in [Unary::LogPlusOne, Unary::ExpMinusOne] {
+        for ty in [Ty::F32, Ty::Bf16] {
+            let loops = one(
+                vec![buffer(ty, 512)],
+                buffer(ty, 512),
+                each(&[512], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]),
+            );
+            let kernel = emit(&loops, TargetSm::Sm90a).expect("emit pure-f32 unary");
+            assert!(
+                !kernel.ptx_text.contains(".f64"),
+                "{op:?} on {ty:?} must emit zero .f64 instructions"
+            );
+        }
+    }
+    let edges: Vec<f32> = vec![
+        0.0, -0.0, 1e-40, -1e-40, 1e-20, -1e-20, 5e-8, -5e-8, 1e-4, -1e-4,
+        -0.292_893_23, -0.292_893_2, -0.292_893_3, 0.414_213_54, 0.414_213_57, 0.414_213_6,
+        -0.5, -0.999_999_9, -1.0, -2.0, -17.0, -18.0, -100.0,
+        0.346_573_6, 0.693_147_2, 16.9, 17.33, 17.5, 88.722_83, 88.722_84,
+        f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let off = |found: f32, want: f64| {
+        let want = want as f32;
+        let place = |v: f32| if v < 0.0 { -((v.to_bits() & (u32::MAX >> 1)) as i64) } else { i64::from(v.to_bits()) };
+        match (found.is_nan(), want.is_nan()) {
+            (true, true) => 0u64,
+            (false, false) if found == want => if found.to_bits() == want.to_bits() { 0 } else { u64::MAX },
+            (false, false) => place(found).abs_diff(place(want)),
+            _ => u64::MAX,
+        }
+    };
+    for (op, want_fn) in [
+        (Unary::LogPlusOne, f64::ln_1p as fn(f64) -> f64),
+        (Unary::ExpMinusOne, f64::exp_m1 as fn(f64) -> f64),
+    ] {
+        let loops = one(
+            vec![buffer(Ty::F32, edges.len() as u64)],
+            buffer(Ty::F32, edges.len() as u64),
+            each(&[edges.len() as u64], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]),
+        );
+        let out = read(&run(&loops, &[floats(&edges)], 0)[0]);
+        for (&x, &y) in edges.iter().zip(&out) {
+            let want = want_fn(f64::from(x));
+            assert!(off(y, want) <= 1, "{op:?}({x:e} / {:#x}) = {y:e} ({:#x}), want {want:e}", x.to_bits(), y.to_bits());
+        }
+    }
+
+    // 2. Aligned `Div`/`Mod` vectorization and vector-invariant head-broadcast hoisting:
+    //    `dims = [8, 64]` (BF16 output, lanes=8) + odd-tail `[8, 67]` parity:
+    //    - in0: F32 `[8, 4]` head-broadcast at `d0 * 4 + d1 / 16` (constant across all 8 lanes!)
+    //    - in1: BF16 `[16]` per-head weight at `d1 % 16` (`ld.global.v4.b32`)
+    //    - in2: BF16 `[4, 8, 16]` reshaped transpose at `(d1 / 16) * 128 + d0 * 16 + (d1 % 16)` (`ld.global.v4.b32`)
+    //    - in3: F32 `[4]` cyclic wrap load at `d1 % 4` (`per = 4 < lanes = 8`: tests `step=0` vs `step=4` wrap!)
+    let rows = 8u64;
+    for cols in [64u64, 67u64] {
+        let extents = [rows, cols];
+        let d0 = Index::dim(0);
+        let d1 = Index::dim(1);
+        let head = d1.clone().div(16, &extents);
+        let lane = d1.clone().rem(16, &extents);
+        let at_scale = d0.clone().times(cols.div_ceil(16) as i64).plus(&head);
+        let at_weight = lane.clone();
+        let at_trans = head.times((rows * 16) as i64).plus(&d0.clone().times(16)).plus(&lane);
+        let at_wrap = d1.clone().rem(4, &extents);
+        let at_out = Index::ravel(&[d0, d1], &extents);
+
+        let heads = cols.div_ceil(16);
+        let part = Part {
+            dims: vec![rows, cols],
+            nodes: vec![
+                load(0, at_scale),               // 0: F32 head scale (vector-invariant)
+                Node::Unary(Unary::Rsqrt, 0),    // 1: F32 rsqrt (hoisted once per 8 lanes)
+                load(1, at_weight),              // 2: BF16 weight (v4 load)
+                Node::Convert(Ty::F32, 2),       // 3
+                load(2, at_trans),               // 4: BF16 reshaped transpose (v4 load)
+                Node::Convert(Ty::F32, 4),       // 5
+                Node::Binary(Binary::Multiply, 3, 5), // 6
+                Node::Binary(Binary::Multiply, 6, 1), // 7
+                load(3, at_wrap),                // 8: F32 cyclic `d1 % 4` (per=4 < lanes=8)
+                Node::Binary(Binary::Add, 7, 8), // 9
+                Node::Convert(Ty::Bf16, 9),      // 10
+            ],
+            fold: None,
+            stores: vec![Store::new(0, at_out, 10)],
+        };
+        let loops = Loops {
+            inputs: vec![
+                buffer(Ty::F32, rows * heads),
+                buffer(Ty::Bf16, 16),
+                buffer(Ty::Bf16, heads * rows * 16),
+                buffer(Ty::F32, 4),
+            ],
+            outputs: vec![buffer(Ty::Bf16, rows * cols)],
+            parts: vec![part],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
+        // Verify head-broadcast `rsqrt` hoisted to 1 eval per 8-lane vector (2 total: 1 vector + 1 scalar
+        // fallback, vs 9 without hoisting) and aligned Div/Mod loads emitted `ld.global.v4.b32`.
+        if cols == 64 {
+            let rsqrt_count = kernel.ptx_text.matches("rsqrt.approx.f32").count();
+            assert_eq!(rsqrt_count, 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_count}");
+            let v4_loads = kernel.ptx_text.matches("ld.global.v4.b32").count();
+            assert!(v4_loads >= 3, "expected v4 loads for weight, transpose, and d1%4 wrap, got {v4_loads}");
+        }
+        let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
+        let to_bf16 = |v: f32| (v.to_bits() >> 16) as u16;
+        let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
+        let weights_u16: Vec<u16> = (0..16).map(|i| to_bf16(0.5 + (i as f32) * 0.125)).collect();
+        let trans_u16: Vec<u16> = (0..(heads * rows * 16) as usize)
+            .map(|i| to_bf16(((i % 19) as f32 - 9.0) * 0.25))
+            .collect();
+        let wrap: Vec<f32> = vec![1.0, -2.5, 3.25, -0.75];
+        let u16_bytes = |xs: &[u16]| xs.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>();
+        let out_bytes = run(
+            &loops,
+            &[floats(&scales), u16_bytes(&weights_u16), u16_bytes(&trans_u16), floats(&wrap)],
+            0,
+        )[0]
+        .clone();
+        let got_u16: Vec<u16> = out_bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        for r in 0..rows as usize {
+            for c in 0..cols as usize {
+                let h = c / 16;
+                let l = c % 16;
+                let sc = scales[r * heads as usize + h];
+                let w = from_bf16(weights_u16[l]);
+                let t = from_bf16(trans_u16[h * (rows as usize) * 16 + r * 16 + l]);
+                let want = w * t / sc.sqrt() + wrap[c % 4];
+                let got = from_bf16(got_u16[r * cols as usize + c]);
+                assert!(
+                    (got - want).abs() <= 0.05 * want.abs().max(1.0),
+                    "cols={cols} ({r},{c}): got {got}, want {want}"
+                );
+            }
+        }
+    }
+}
