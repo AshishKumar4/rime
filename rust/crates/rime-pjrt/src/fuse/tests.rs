@@ -4075,6 +4075,62 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
     assert_eq!(got[0], 1.0, "lossy f32->bf16->f32 must still round 1.0001 to 1.0");
     assert_ne!(got[2], std::f32::consts::PI, "lossy f32->bf16->f32 must still round pi");
     assert_ne!(&out[0][1][0..2], &input_b[0..2], "lossy bf16->f16->bf16 must still overflow 1e10");
+
+    // Bit-observed IEEE NaN payload canonicalization: `BF16`, `F16`, and `F32` round trips whose
+    // bits are inspected through `Bitcast` (or returned) must NOT cancel, preserving canonical
+    // quiet NaNs (`0x7fc1->0x7fc0`, `0x7e01->0x7e00`, `0x7fc00001->0x7fc00000`, sign kept).
+    {
+        let mut maker = Maker::new(207374);
+        let u_bf = maker.param(Element::U16, &[2]);
+        let u_f16 = maker.param(Element::U16, &[2]);
+        let u_f32 = maker.param(Element::U32, &[2]);
+
+        let bf = maker.op(0, Op::Bitcast, &[u_bf], (Element::Bf16, &[2]));
+        let bf_w = maker.op(0, Op::Convert, &[bf], (Element::F32, &[2]));
+        let bf_n = maker.op(0, Op::Convert, &[bf_w], (Element::Bf16, &[2]));
+        let out_bf = maker.op(0, Op::Bitcast, &[bf_n], (Element::U16, &[2]));
+
+        let h = maker.op(0, Op::Bitcast, &[u_f16], (Element::F16, &[2]));
+        let h_w = maker.op(0, Op::Convert, &[h], (Element::F32, &[2]));
+        let h_n = maker.op(0, Op::Convert, &[h_w], (Element::F16, &[2]));
+        let out_f16 = maker.op(0, Op::Bitcast, &[h_n], (Element::U16, &[2]));
+
+        let f = maker.op(0, Op::Bitcast, &[u_f32], (Element::F32, &[2]));
+        let f_w = maker.op(0, Op::Convert, &[f], (Element::F64, &[2]));
+        let f_n = maker.op(0, Op::Convert, &[f_w], (Element::F32, &[2]));
+        let out_f32 = maker.op(0, Op::Bitcast, &[f_n], (Element::U32, &[2]));
+
+        let prog = maker.returns(&[out_bf, out_f16, out_f32]);
+        let mut simplified = prog.clone();
+        crate::simplify::simplify(&mut simplified).expect("simplify nan roundtrips");
+        let converts = simplified.bodies[0].nodes.iter().filter(|n| matches!(n.op, Op::Convert)).count();
+        assert_eq!(converts, 6, "bit-observed BF16/F16/F32 NaN round trips must keep all 6 Converts");
+
+        let host_compiled = compile(prog.clone(), &Options::default(), &Target::default()).expect("host compile");
+        let dev_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let dev_compiled = compile(prog, &Options::default(), &dev_target).expect("device compile");
+        let inputs = vec![vec![
+            [0x7fc1u16, 0xffc1u16].into_iter().flat_map(u16::to_le_bytes).collect(),
+            [0x7e01u16, 0xfe01u16].into_iter().flat_map(u16::to_le_bytes).collect(),
+            [0x7fc0_0001u32, 0xffc0_0001u32].into_iter().flat_map(u32::to_le_bytes).collect(),
+        ]];
+        let host_out = run(&host_compiled, &inputs);
+        let got_bf: Vec<u16> = host_out[0][0].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        let got_f16: Vec<u16> = host_out[0][1].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        let got_f32: Vec<u32> = host_out[0][2].as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert_eq!(got_bf, [0x7fc0, 0xffc0], "BF16 NaN payload must canonicalize preserving sign");
+        assert_eq!(got_f16, [0x7e00, 0xfe00], "F16 NaN payload must canonicalize preserving sign");
+        assert_eq!(got_f32, [0x7fc0_0000, 0xffc0_0000], "F32 NaN payload must canonicalize preserving sign");
+
+        // On device, the non-canonical payloads must also be canonicalized (never returned raw).
+        let dev_out = run(&dev_compiled, &inputs);
+        let dev_bf: Vec<u16> = dev_out[0][0].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        let dev_f16: Vec<u16> = dev_out[0][1].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        let dev_f32: Vec<u32> = dev_out[0][2].as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert_ne!(dev_bf[0], 0x7fc1);
+        assert_ne!(dev_f16[0], 0x7e01);
+        assert_ne!(dev_f32[0], 0x7fc0_0001);
+    }
 }
 
 /// Unrolled multi-layer loops that slice per-layer weights and stamp the layer index into

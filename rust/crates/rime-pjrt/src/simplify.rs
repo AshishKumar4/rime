@@ -12,7 +12,7 @@ use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
 use crate::number::{Element, Number};
-use crate::program::{Literal, Node, Op, Program, Shape, Value};
+use crate::program::{Binary, Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
 /// make. A constant is what it holds, which is not written out as text.
@@ -34,23 +34,56 @@ pub(crate) fn projection(gather: &crate::program::Gather, from: &Shape, to: &Sha
     full.then(|| gather.from.iter().filter_map(|part| part.at).collect())
 }
 
-/// Whether converting from `from` to `to` preserves every bit pattern losslessly so a following
-/// narrowing convert back to `from` is an exact identity. Excludes `F8E5M2` because its multiple
-/// NaN payloads (`0x7d`/`0x7f`/`0xfd`/`0xff`) canonicalize to `0x7e`/`0xfe` across `F32`.
-const fn lossless_widening(from: Element, to: Element) -> bool {
-    use Element::{Bf16, F8E4M3FN, F16, F32, F64, S8, S16, S32, S64, U8, U16, U32, U64};
-    matches!(
-        (from, to),
-        (Bf16 | F16, F32 | F64)
-            | (F32, F64)
-            | (F8E4M3FN, F16 | Bf16 | F32 | F64)
-            | (S8, S16 | S32 | S64)
-            | (S16, S32 | S64)
-            | (S32, S64)
-            | (U8, U16 | U32 | U64 | S16 | S32 | S64)
-            | (U16, U32 | U64 | S32 | S64)
-            | (U32, U64 | S64)
-    )
+/// Whether `op` only performs value-level floating-point arithmetic/comparisons that ignore and
+/// canonicalize NaN payload bits, so canceling a value-exact float round trip (`T -> Wide -> T`)
+/// feeding it is unobservable.
+fn ignores_nan_payload(op: &Op) -> bool {
+    match op {
+        Op::Dot(_) | Op::Grouped(_) | Op::Fma | Op::Compare(_) | Op::Convert => true,
+        Op::Binary(b) => !matches!(b, Binary::Maximum | Binary::Minimum | Binary::Complex),
+        Op::Unary(u) => !matches!(u, Unary::Negate | Unary::Abs | Unary::Real | Unary::Imag),
+        Op::Composite(_) => crate::kernel::product(op),
+        _ => false,
+    }
+}
+
+/// Whether `op` can forward an input's raw NaN payload bits to its result without observing them
+/// directly (e.g. data movement, sign flips, complex pack/unpack, `select`, `min`/`max`).
+fn propagates_nan_payload(op: &Op) -> bool {
+    op.is_move()
+        || matches!(
+            op,
+            Op::Same
+                | Op::Select
+                | Op::Clamp
+                | Op::Gather(_)
+                | Op::Concatenate { .. }
+                | Op::Pad { .. }
+                | Op::Unary(Unary::Negate | Unary::Abs | Unary::Real | Unary::Imag)
+                | Op::Binary(Binary::Maximum | Binary::Minimum | Binary::Complex)
+        )
+}
+
+/// Values in `body` whose raw float NaN payload bits can be observed (through `Bitcast`, `Order`,
+/// `body.results`, captures, barriers, control flow, or opaque/non-product ops).
+fn bit_observed_values(nodes: &[Node], results: &[Value]) -> HashSet<Value> {
+    let mut observed: HashSet<Value> = results.iter().copied().collect();
+    for node in nodes {
+        observed.extend(&node.captures);
+    }
+    for node in nodes.iter().rev() {
+        if ignores_nan_payload(&node.op) {
+            continue;
+        }
+        if propagates_nan_payload(&node.op) {
+            if node.results.iter().any(|r| observed.contains(r)) {
+                observed.extend(&node.operands);
+            }
+        } else {
+            observed.extend(&node.operands);
+        }
+    }
+    observed
 }
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
@@ -85,6 +118,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 live_non_slice.insert(*old);
             }
         }
+        let bit_observed = bit_observed_values(&nodes, &program.bodies[body].results);
         let mut kept = Vec::with_capacity(nodes.len());
         let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
@@ -108,18 +142,22 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     *value = *other;
                 }
             }
-            // Cancel identity casts (`T -> T`) and lossless widening-then-narrowing round trips
+            // Cancel identity casts (`T -> T`) and widening-then-narrowing round trips
             // (`T -> Wide -> T`, e.g. `bf16 -> f32 -> bf16`) so downstream fusion never wraps
-            // hardware-TMA operands in no-op software-staged prologues.
+            // hardware-TMA operands in no-op software-staged prologues. For IEEE floats whose
+            // NaN payloads canonicalize on conversion (`!bit_round_trips_in`), cancel only when
+            // raw NaN payload bits are provably unobservable (`!bit_observed`).
             if let (Op::Convert, &[src]) = (&node.op, &node.operands[..]) {
                 let dst = node.results[0];
+                let src_el = program.values[src].element;
                 let dst_el = program.values[dst].element;
-                if program.values[src].element == dst_el {
+                if src_el == dst_el {
                     same.insert(dst, src);
                     continue;
                 }
                 if let Some(&orig) = converts.get(&src)
                     && program.values[orig].element == dst_el
+                    && (dst_el.bit_round_trips_in(src_el) || !bit_observed.contains(&dst))
                 {
                     same.insert(dst, orig);
                     continue;
@@ -334,7 +372,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     transposes.insert(node.results[0], (src, dims.clone()));
                 }
                 if let (Op::Convert, &[src]) = (&node.op, &node.operands[..])
-                    && lossless_widening(program.values[src].element, program.values[node.results[0]].element)
+                    && program.values[src].element.value_round_trips_in(program.values[node.results[0]].element)
                 {
                     converts.insert(node.results[0], src);
                 }
