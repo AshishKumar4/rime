@@ -1,25 +1,17 @@
 #!/bin/sh
 # Usage: DEW_PTXAS=tools/ci/kept_ptxas.sh KEPT_PTXAS=<ptxas> PTXAS_KEPT=<directory> <what assembles PTX>
 #
-# ptxas, but for a module it assembled before under the same flags, whose CUBIN and notes come from the directory. That is
-# one ptxas binary's. A module it refuses is not kept.
+# ptxas, but for a module it assembled before for the same GPU, whose CUBIN and notes come from the directory. That is one
+# ptxas binary's. Only what rime-ptx's `assemble_ptx` runs is kept, and no module that ptxas refuses.
 set -eu
 
-flags='' module='' cubin='' before=''
-for arg; do
-  case $before:$arg in
-    -o:*) cubin=$arg ;;
-    *:-o) ;;
-    *:*.ptx) module=$arg ;;
-    *) flags="$flags $arg" ;;
-  esac
-  before=$arg
-done
-if [ -z "$module" ] || [ -z "$cubin" ]; then
+if [ $# != 7 ] || [ "$1 $3 $4 $6" != "--gpu-name -O3 -v -o" ]; then
   exec "$KEPT_PTXAS" "$@"
 fi
+gpu=$2 module=$5 cubin=$7
 
-kept=$PTXAS_KEPT/$({ printf '%s\n' "$flags"; cat "$module"; } | sha256sum | cut -c1-64)
+digest=$(sha256sum < "$module")
+kept=$PTXAS_KEPT/$gpu-${digest%% *}
 if [ -d "$kept" ]; then
   touch "$kept"
   cat "$kept/notes" >&2
