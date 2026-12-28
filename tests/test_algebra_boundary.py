@@ -409,6 +409,24 @@ def test_memory_plan_decodes_executable_cost_analysis_and_empty_reports():
     with pytest.raises(ValueError, match=rime.MEMORY_PLAN_COST_ANALYSIS_KEY):
         rime.memory_plan(_MissingKey())
 
+    class _NoneCost:
+        def cost_analysis(self):
+            return None
+
+    with pytest.raises(ValueError, match=rime.MEMORY_PLAN_COST_ANALYSIS_KEY):
+        rime.memory_plan(_NoneCost())
+
+    class _TypeErrorMap:
+        def __getitem__(self, _key):
+            raise TypeError("bad key type")
+
+    class _TypeErrorExec:
+        def cost_analysis(self):
+            return _TypeErrorMap()
+
+    with pytest.raises(TypeError, match="bad key type"):
+        rime.memory_plan(_TypeErrorExec())
+
     class _ExplodingMap:
         def __getitem__(self, _key):
             raise RuntimeError("boom")

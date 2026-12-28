@@ -1295,11 +1295,16 @@ functions! {
             unsafe { drop_handle::<_, Vec<u8>>(serialized) };
         }
         let topology: &TopologyHandle = behind((*args).topology)?;
-        let serialized = Box::new(crate::serial::write_topology(
+        let payload = crate::serial::write_topology(
             &topology.name,
             &topology.version,
             &topology.target,
-        )?);
+        )?;
+        let serialized = Box::new(crate::options::write_topology_proto(
+            &topology.name,
+            &topology.version,
+            &payload,
+        ));
         ((*args).serialized_bytes, (*args).serialized_bytes_size) =
             (serialized.as_ptr().cast(), serialized.len());
         (*args).serialized_topology = Box::into_raw(serialized).cast();
@@ -1308,7 +1313,11 @@ functions! {
 
     fn topology_deserialize(args: PJRT_TopologyDescription_Deserialize_Args) {
         let bytes = elements((*args).serialized_topology.cast::<u8>(), (*args).serialized_topology_size)?;
-        let (name, version, target) = crate::serial::read_topology(bytes)?;
+        let (proto_name, proto_version, payload) = crate::options::read_topology_proto(bytes)?;
+        let (name, version, target) = crate::serial::read_topology(payload)?;
+        if proto_name.is_some_and(|n| n != name) || proto_version.is_some_and(|v| v != version) {
+            return Err(Error::invalid("topology proto header disagrees with Rime topology payload"));
+        }
         let handle = TopologyHandle::standalone(name, version, target)?;
         (*args).topology = Box::into_raw(Box::new(handle)).cast();
     }

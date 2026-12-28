@@ -3,7 +3,7 @@
 //! (`rime.memory_plan`) on loaded, cache-hit deserialized, and compile-only executables, as well as
 //! offline serialized executable bytes.
 
-use pyo3::exceptions::{PyKeyError, PyTypeError};
+use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
 
@@ -319,11 +319,15 @@ fn memory_plan(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<MemoryPlan
         } else {
             raw_cost
         };
+        if mapping.is_none() {
+            return Err(val_err(format!(
+                "executable cost_analysis does not carry `{}`",
+                rime_pjrt::plan::COST_ANALYSIS_KEY
+            )));
+        }
         let payload = match mapping.get_item(rime_pjrt::plan::COST_ANALYSIS_KEY) {
             Ok(v) => v,
-            Err(err)
-                if err.is_instance_of::<PyKeyError>(py) || err.is_instance_of::<PyTypeError>(py) =>
-            {
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
                 return Err(val_err(format!(
                     "executable cost_analysis does not carry `{}`",
                     rime_pjrt::plan::COST_ANALYSIS_KEY
@@ -352,12 +356,13 @@ fn plan(serialized: &[u8]) -> PyResult<String> {
 pub fn register_plan(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MEMORY_PLAN_FORMAT", rime_pjrt::plan::FORMAT)?;
     m.add("MEMORY_PLAN_COST_ANALYSIS_KEY", rime_pjrt::plan::COST_ANALYSIS_KEY)?;
-    m.add_class::<TensorLifetime>()?;
+    for f in [wrap_pyfunction!(memory_plan, m)?, wrap_pyfunction!(plan, m)?] {
+        m.add_function(f)?;
+    }
+    m.add_class::<MemoryPlan>()?;
     m.add_class::<PlannedTensor>()?;
+    m.add_class::<TensorLifetime>()?;
     m.add_class::<PlannedStep>()?;
     m.add_class::<PlannedLoop>()?;
-    m.add_class::<MemoryPlan>()?;
-    m.add_function(wrap_pyfunction!(memory_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(plan, m)?)?;
     Ok(())
 }

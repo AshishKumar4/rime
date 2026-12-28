@@ -206,17 +206,20 @@ fn devices_and_memories_are_there_until_the_client_is_not() {
     assert_eq!(let_go, [1, 1]);
 }
 
-/// The program that adds one to three numbers, and that program on the first device.
-fn add_one(client: *mut PJRT_Client) -> (*mut PJRT_Executable, *mut PJRT_LoadedExecutable) {
-    let code = include_str!("../../tests/fixtures/add_one.generic.mlir");
-    let program = PJRT_Program {
+fn mlir_program(code: &str) -> PJRT_Program {
+    PJRT_Program {
         struct_size: size_of::<PJRT_Program>(),
         extension_start: null_mut(),
         code: code.as_ptr().cast_mut().cast(),
         code_size: code.len(),
         format: c"mlir".as_ptr(),
         format_size: 4,
-    };
+    }
+}
+
+/// The program that adds one to three numbers, and that program on the first device.
+fn add_one(client: *mut PJRT_Client) -> (*mut PJRT_Executable, *mut PJRT_LoadedExecutable) {
+    let program = mlir_program(include_str!("../../tests/fixtures/add_one.generic.mlir"));
     let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const program })).executable;
     let own = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args { loaded_executable: loaded }));
     (own.executable, loaded)
@@ -760,6 +763,18 @@ fn offline_topology_and_compile_roundtrip_through_c_api() {
     let topo_bytes = list(ser.serialized_bytes.cast::<u8>(), ser.serialized_bytes_size).to_vec();
     // SAFETY: returned by TopologyDescription_Serialize and destroyed once here.
     unsafe { ser.serialized_topology_deleter.expect("deleter")(ser.serialized_topology) };
+    let (proto_name, proto_ver, payload) =
+        crate::options::read_topology_proto(&topo_bytes).expect("PjRtTopologyDescriptionProto envelope");
+    assert_eq!(proto_name, Some("rime_host"));
+    assert!(proto_ver.is_some());
+    // Mismatched envelope header must be refused by TopologyDescription_Deserialize.
+    let tampered = crate::options::write_topology_proto("wrong_platform", proto_ver.unwrap(), payload);
+    assert!(ask!(TopologyDescription_Deserialize(PJRT_TopologyDescription_Deserialize_Args {
+        serialized_topology: tampered.as_ptr().cast(),
+        serialized_topology_size: tampered.len(),
+    }))
+    .1
+    .is_err());
     let topo2 = get!(TopologyDescription_Deserialize(PJRT_TopologyDescription_Deserialize_Args {
         serialized_topology: topo_bytes.as_ptr().cast(),
         serialized_topology_size: topo_bytes.len(),
@@ -768,14 +783,7 @@ fn offline_topology_and_compile_roundtrip_through_c_api() {
     let fp2 = get!(TopologyDescription_Fingerprint(PJRT_TopologyDescription_Fingerprint_Args { topology: topo2 })).fingerprint;
     assert_eq!(fp1, fp2);
 
-    let mlir = include_str!("../../tests/fixtures/add_one.generic.mlir").as_bytes();
-    // SAFETY: PJRT_Program holds only integers and pointers.
-    let mut program: PJRT_Program = unsafe { std::mem::zeroed() };
-    program.struct_size = size_of::<PJRT_Program>();
-    program.code = mlir.as_ptr().cast_mut().cast();
-    program.code_size = mlir.len();
-    program.format = c"mlir".as_ptr();
-    program.format_size = 4;
+    let program = mlir_program(include_str!("../../tests/fixtures/add_one.generic.mlir"));
     let executable = get!(Compile(PJRT_Compile_Args {
         topology: topo2,
         program: &raw const program,
@@ -942,15 +950,7 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
         topology_name_size: topo_name.len(),
     }))
     .topology;
-    let code = include_str!("../../tests/fixtures/add_one.generic.mlir");
-    let program = PJRT_Program {
-        struct_size: size_of::<PJRT_Program>(),
-        extension_start: null_mut(),
-        code: code.as_ptr().cast_mut().cast(),
-        code_size: code.len(),
-        format: c"mlir".as_ptr(),
-        format_size: 4,
-    };
+    let program = mlir_program(include_str!("../../tests/fixtures/add_one.generic.mlir"));
     let offline_exec = get!(Compile(PJRT_Compile_Args {
         topology: topo,
         program: &raw const program,
@@ -961,19 +961,13 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: offline_exec }));
 
     // 5. Zero-tensor executable produces an empty MemoryPlan, not an error.
-    let empty_mlir = r#""builtin.module"() ({
+    let empty_prog = mlir_program(
+        r#""builtin.module"() ({
         "func.func"() <{function_type = () -> (), sym_name = "main"}> ({
             "func.return"() : () -> ()
         }) : () -> ()
-    }) : () -> ()"#;
-    let empty_prog = PJRT_Program {
-        struct_size: size_of::<PJRT_Program>(),
-        extension_start: null_mut(),
-        code: empty_mlir.as_ptr().cast_mut().cast(),
-        code_size: empty_mlir.len(),
-        format: c"mlir".as_ptr(),
-        format_size: 4,
-    };
+    }) : () -> ()"#,
+    );
     let empty_exec = get!(Compile(PJRT_Compile_Args {
         topology: topo,
         program: &raw const empty_prog,
