@@ -31,6 +31,14 @@ pub(super) struct RadixKey {
     descending: bool,
 }
 
+struct PackedLayout {
+    wide: bool,
+    bytes: u64,
+    as_ty: &'static str,
+    bank: Bank,
+    sentinel: &'static str,
+}
+
 impl RadixKey {
     pub(super) const fn packed_bytes(self) -> u64 {
         if self.ty.bytes() <= 2 { 4 } else { 8 }
@@ -38,6 +46,26 @@ impl RadixKey {
 
     const fn is_packed_64(self) -> bool {
         self.ty.bytes() > 2
+    }
+
+    const fn packed_layout(self) -> PackedLayout {
+        if self.is_packed_64() {
+            PackedLayout {
+                wide: true,
+                bytes: 8,
+                as_ty: "b64",
+                bank: Bank::B64,
+                sentinel: "0xffffffffffffffff",
+            }
+        } else {
+            PackedLayout {
+                wide: false,
+                bytes: 4,
+                as_ty: "b32",
+                bank: Bank::B32,
+                sentinel: "0xffffffff",
+            }
+        }
     }
 }
 
@@ -154,7 +182,7 @@ pub(super) fn plan_bitonic(
     let max_grid = u64::from(CUDA_MAX_GRID_X);
     let max_smem = u64::from(facts.max_smem_bytes);
     let max_block_threads = u64::from(facts.max_threads_per_block);
-    let max_warps = (max_block_threads.min(256) / 32).min(8);
+    let max_warps = max_block_threads.min(256) / 32;
     if max_warps == 0 {
         return None;
     }
@@ -307,11 +335,7 @@ impl Sorter<'_> {
     /// barrier, loading/writing only the single winning element across all payload tensors.
     pub(super) fn bitonic_keep_one(&mut self, runs: u64, rk: RadixKey) -> u64 {
         let Pass { to, .. } = self.sort.pass;
-        let wide = rk.is_packed_64();
-        let packed_bytes = rk.packed_bytes();
-        let packed_as = if wide { "b64" } else { "b32" };
-        let packed_bank = if wide { Bank::B64 } else { Bank::B32 };
-        let sentinel = if wide { "0xffffffffffffffff" } else { "0xffffffff" };
+        let PackedLayout { wide, bytes: packed_bytes, as_ty: packed_as, bank: packed_bank, sentinel } = rk.packed_layout();
         let block = self.index(&self.block.clone());
         let thread = self.thread.clone();
         let key_base = self.body.inputs[rk.tensor].clone();
@@ -416,10 +440,7 @@ impl Sorter<'_> {
     /// Stable, 100% data-oblivious CTA bitonic sort for one run per block.
     pub(super) fn bitonic_sorted(&mut self, runs: u64, rk: RadixKey) -> u64 {
         let Pass { to, keep, .. } = self.sort.pass;
-        let wide = rk.is_packed_64();
-        let packed_bytes = rk.packed_bytes();
-        let packed_as = if wide { "b64" } else { "b32" };
-        let packed_bank = if wide { Bank::B64 } else { Bank::B32 };
+        let PackedLayout { wide, bytes: packed_bytes, as_ty: packed_as, bank: packed_bank, sentinel } = rk.packed_layout();
         let n = to.max(self.threads);
         let steps = n / self.threads;
         let second_off = (self.tile * self.sort.bytes()).next_multiple_of(8);
@@ -452,7 +473,6 @@ impl Sorter<'_> {
 
         // Pack `(radix_key << 16) | orig_idx` into `steps` private registers; OOB slots get `!0`
         // (strictly greater than every valid entry since `orig_idx < count <= n < 0xffff`).
-        let sentinel = if wide { "0xffffffffffffffff" } else { "0xffffffff" };
         let mut regs: Vec<String> = Vec::with_capacity(steps as usize);
         for i in 0..steps {
             let idx = if i == 0 { own_base.clone() } else { self.v("add.u32", &[&own_base, &i.to_string()]) };
