@@ -153,7 +153,7 @@ fn check_clean_cubin(
     ptxas: &Path,
     scratch: &Path,
     report: &mut Report,
-) {
+) -> Option<u32> {
     let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
@@ -161,7 +161,7 @@ fn check_clean_cubin(
             let first_lines: String = short.lines().take(6).collect::<Vec<_>>().join("\n  ");
             eprintln!("[PTXAS FAIL] {label} ({sm}): {first_lines}");
             report.failures.push(format!("{label} ({sm}): {first_lines}"));
-            return;
+            return None;
         }
     };
     if !assembled.info.is_executable() {
@@ -169,7 +169,7 @@ fn check_clean_cubin(
             "{label} ({sm}): CUBIN is not ET_EXEC (e_type={})",
             assembled.info.elf_type
         ));
-        return;
+        return None;
     }
     let Some(entry) = assembled
         .info
@@ -181,17 +181,17 @@ fn check_clean_cubin(
             "{label} ({sm}): missing kernel entry `{expected_symbol}` in CUBIN ({:?})",
             assembled.info.kernels
         ));
-        return;
+        return None;
     };
     if !entry.is_kernel_entry || !entry.has_text {
         report.failures.push(format!(
             "{label} ({sm}): symbol `{expected_symbol}` is not an executable kernel entry"
         ));
-        return;
+        return None;
     }
     if !entry.has_regcount || entry.registers == 0 {
         report.failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
-        return;
+        return None;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
         let msg = format!(
@@ -200,7 +200,7 @@ fn check_clean_cubin(
         );
         eprintln!("[PTXAS SPILL] {msg}");
         report.failures.push(msg);
-        return;
+        return None;
     }
     let bad_notes: Vec<_> = assembled
         .notes
@@ -211,7 +211,7 @@ fn check_clean_cubin(
         report.failures.push(format!(
             "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
         ));
-        return;
+        return None;
     }
     eprintln!(
         "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
@@ -223,6 +223,7 @@ fn check_clean_cubin(
         entry.static_smem_bytes,
         assembled.notes.len()
     );
+    Some(entry.registers)
 }
 
 fn certify_reduction(ptxas: &Path, version: Version) -> Report {
@@ -5209,39 +5210,69 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 left = pass.left(left);
             }
         }
-        // Lightning indexer scores (`rime.indexer_scores`): dense BF16 prefill + head-packed F16 paged decode.
-        for (label, dtype, shape, keys_chunk, paged) in [
-            ("indexer_prefill_bf16", MmaDType::Bf16, (2, 64, 8, 64), (256, 192), None),
-            (
-                "indexer_decode_f16_pg",
-                MmaDType::F16,
-                (4, 1, 8, 128),
-                (128, 128),
-                Some(rime_ptx::codegen::attention::indexer::IndexerPages {
-                    num_pages: 32,
-                    page_size: 6,
-                    max_pages: 24,
-                    per: 6,
-                    size: 32,
-                    table_kind: rime_ptx::codegen::attention::indexer::IndexerIntKind::S32,
-                }),
-            ),
-        ] {
-            let spec = rime_ptx::codegen::attention::indexer::IndexerScoresSpec::new(
-                sm,
-                dtype,
-                shape,
-                keys_chunk,
-                paged,
-                (
-                    Some(rime_ptx::codegen::attention::indexer::IndexerIntKind::S32),
-                    Some(rime_ptx::codegen::attention::indexer::IndexerIntKind::S32),
-                    false,
-                ),
-            );
-            let k = rime_ptx::codegen::attention::indexer::emit_indexer_scores_ptx_with_facts(spec, facts)
+        // Lightning indexer scores (`rime.indexer_scores`): dense/paged prefill & decode, head-count invariance
+        // (`H ∈ {8, 16, 64}` at `32768×8192`: flat shared bytes, registers `<= H=8`, 0 spills, 0 frame),
+        // decode tile sizing (`S=1 <= S=16 < S=64`), and wide `D=320` K-resident QSA on `Sm103a`.
+        use rime_ptx::codegen::attention::indexer::{
+            IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+        };
+        let mut cert_indexer = |label: &str,
+                                dtype: MmaDType,
+                                shape: (u32, u32, u32, u32),
+                                keys_chunk: (u32, u32),
+                                paged: Option<IndexerPages>,
+                                flags: (Option<IndexerIntKind>, Option<IndexerIntKind>, bool)|
+         -> (u32, Option<u32>) {
+            let spec = IndexerScoresSpec::new(sm, dtype, shape, keys_chunk, paged, flags);
+            let k = emit_indexer_scores_ptx_with_facts(spec, facts)
                 .unwrap_or_else(|why| panic!("{label} ({sm}): {why:?}"));
-            check_clean_cubin(label, &k, sm, &k.symbol, ptxas, &scratch, &mut report);
+            let regs = check_clean_cubin(label, &k, sm, &k.symbol, ptxas, &scratch, &mut report);
+            (k.formal_abi.smem_bytes, regs)
+        };
+        let s32 = Some(IndexerIntKind::S32);
+        let pg_split = IndexerPages { num_pages: 32, page_size: 6, max_pages: 24, per: 6, size: 32, table_kind: IndexerIntKind::S32 };
+        let pg_16 = IndexerPages { num_pages: 160, page_size: 16, max_pages: 64, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
+        let pg_small = IndexerPages { num_pages: 32, page_size: 16, max_pages: 2, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
+        cert_indexer("indexer_prefill_bf16", MmaDType::Bf16, (2, 64, 8, 64), (256, 192), None, (s32, s32, false));
+        cert_indexer("indexer_decode_f16_pg", MmaDType::F16, (4, 1, 8, 128), (128, 128), Some(pg_split), (s32, s32, false));
+        cert_indexer("indexer_h16_d16", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), None, (None, None, false));
+        cert_indexer("indexer_h16_d16_pg", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), Some(pg_small), (s32, None, false));
+        cert_indexer("indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
+
+        // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
+        // shared bytes flat in heads, and registers no higher than at 8 heads.
+        let mut h8_state: Option<(u32, u32)> = None;
+        for heads in [8u32, 16, 64] {
+            let lbl = format!("indexer_long_h{heads}_d128");
+            let (smem, regs) = cert_indexer(&lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
+            if let Some(r) = regs {
+                if let Some((base_smem, base_regs)) = h8_state {
+                    if smem != base_smem {
+                        report.failures.push(format!("{lbl} ({sm}): smem {smem}B != H=8 {base_smem}B"));
+                    }
+                    if r > base_regs {
+                        report.failures.push(format!("{lbl} ({sm}): regs {r} > H=8 {base_regs}"));
+                    }
+                } else {
+                    h8_state = Some((smem, r));
+                }
+            }
+        }
+        // Single-query decode (`S=1`) stages no more shared bytes than a 16-query tile (`S=16`), dense and paged,
+        // and strictly less than a saturated 64-row prefill tile (`H=8` long context above).
+        let (s1_smem, _) = cert_indexer("indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s1_pg_smem, _) = cert_indexer("indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
+        let (s16_smem, _) = cert_indexer("indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s64_smem, _) = cert_indexer("indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
+        if !(s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
+            report.failures.push(format!(
+                "indexer tile sizing ({sm}): expected s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
+            ));
+        }
+        if sm == TargetSm::Sm103a {
+            cert_indexer("indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
+            cert_indexer("indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
         }
     }
     report

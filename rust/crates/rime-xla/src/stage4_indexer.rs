@@ -151,8 +151,11 @@ fn build_indexer_plan(
     let mut attrs = AttrMap::build(name, &req.attrs)?;
     let scale_f64 = attrs.take_req_f64("scale")?;
     let paged = attrs.take_bool("paged", false)?;
-    let per_attr = attrs.take_u32("per", 0)?;
-    let size_attr = attrs.take_u32("size", 0)?;
+    let (per_attr, size_attr) = if paged {
+        (attrs.take_u32("per", 0)?, attrs.take_u32("size", 0)?)
+    } else {
+        (0, 0)
+    };
     let has_live = attrs.take_bool("has_live", false)?;
     let has_offset = attrs.take_bool("has_offset", false)?;
     let total_keys_attr = attrs.take_u32("total_keys", 0)?;
@@ -231,9 +234,6 @@ fn build_indexer_plan(
         };
         (Some(IndexerPages { num_pages, page_size, max_pages, per: per_attr, size: size_attr, table_kind }), total)
     } else {
-        if per_attr != 0 || size_attr != 0 {
-            return Ok(Err(format!("{name}: per/size attrs are only valid when paged=true")));
-        }
         if k.dims[0] != u64::from(rows) {
             return Ok(Err(format!("{name}: keys batch {} != query batch {rows}", k.dims[0])));
         }
@@ -508,6 +508,24 @@ mod tests {
                 ("has_live".into(), AttrValue::Bool(true)),
                 ("has_offset".into(), AttrValue::Bool(true)),
             ],
+            ..dense_req.clone()
+        };
+        let dense_with_zero_per = RegionPlanRequest {
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("per".into(), AttrValue::I64(0)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("has_offset".into(), AttrValue::Bool(true)),
+            ],
+            ..dense_req.clone()
+        };
+        let dense_with_zero_size = RegionPlanRequest {
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("size".into(), AttrValue::I64(0)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("has_offset".into(), AttrValue::Bool(true)),
+            ],
             ..dense_req
         };
         let missing_per_size = RegionPlanRequest {
@@ -538,7 +556,16 @@ mod tests {
             ],
             ..paged_req
         };
-        for bad in [fp32_req, mismatch_req, dense_with_per, missing_per_size, pool_too_small, overflow_total] {
+        for bad in [
+            fp32_req,
+            mismatch_req,
+            dense_with_per,
+            dense_with_zero_per,
+            dense_with_zero_size,
+            missing_per_size,
+            pool_too_small,
+            overflow_total,
+        ] {
             assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
         }
     }

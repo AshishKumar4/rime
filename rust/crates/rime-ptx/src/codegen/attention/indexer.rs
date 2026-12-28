@@ -2,14 +2,17 @@
 //! `[B, S, chunk]` in FP32 from 16-bit (`bf16`/`f16`) queries `[B, S, H, D]` and dense `[B, T, D]` or paged
 //! `(pool [P, page_size, D], table [B, max_pages])` keys, `#![forbid(unsafe_code)]`.
 //!
-//! Keeps all head agreements in FP32 accumulators (never materializing `[B, S, H, chunk]` in HBM), holds the key
-//! tile resident in shared memory across all `H` heads up to `D <= 256` with a 2-stage double-buffered `cp.async.cg`
-//! query ring overlapping HBM fetches with `mma.sync.aligned.m16n8k16` tensor-core compute, falls back to exact
-//! zero-padded `u16` staging for arbitrary unaligned `D >= 1`, packs up to 16 heads into `M = 16` on single-token
-//! decode (`S == 1`), and fast-skips key blocks past `live[b]`.
+//! Keeps all head agreements in FP32 accumulators (never materializing `[B, S, H, chunk]` in HBM), ranks all
+//! hardware-feasible K-resident and 2-stage streaming `(K, Q)` `cp.async.cg` + `mma.sync.aligned.m16n8k16` layouts
+//! by target residency and reuse, falls back to exact zero-padded `u16` staging for arbitrary unaligned `D >= 1`,
+//! packs up to 16 heads into `M = 16` on single-token decode (`S == 1`), propagates NaNs through `max.NaN.f32` ReLU,
+//! and fast-skips key blocks past `live[b]`.
+
+use std::num::NonZeroU32;
 
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
+use rime_facts::work::{Chain, PricedTarget, launch_seconds};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
@@ -17,6 +20,7 @@ use crate::codegen::abi::{
 use crate::codegen::attention::decode::{PlannedAttentionKernel, legalize_attention_request};
 use crate::codegen::attention::plan::{AttentionLaunchPlan, AttentionPlanError, CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ};
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cost;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
     align_up,
@@ -217,7 +221,7 @@ impl IndexerScoresSpec {
         })
     }
 
-    fn layout(self, max_smem_bytes: u32) -> Result<IndexerLayout, AttentionPlanError> {
+    fn layout(self, facts: NvidiaTargetFacts) -> Result<IndexerLayout, AttentionPlanError> {
         if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
@@ -265,33 +269,173 @@ impl IndexerScoresSpec {
             32 => &[32, 16],
             _ => &[16],
         };
-        // Prefer K-resident (loaded once across all H heads) with largest fitting query tile,
-        // stepping down block_k / block_m and falling back to 2-stage 64-col streaming to fit hardware SMEM.
+        // Generate all K-resident and 2-stage 64-col streaming candidates with no width cap, filter by
+        // hardware SMEM and thread limits, and rank feasible layouts by target residency and reuse.
         let mut candidates: Vec<(u32, u32, u32, bool, u32)> = Vec::new();
-        if d_pad_16 <= 256 {
-            let k_ladder: &[u32] = if d_pad_16 <= 128 { &[128, 64] } else { &[64] };
-            for &bk in k_ladder {
-                for &bm in m_ladder {
-                    candidates.push((bm, bk, d_pad_16, true, d_pad_16));
-                }
+        for &bk in &[128u32, 64] {
+            for &bm in m_ladder {
+                candidates.push((bm, bk, d_pad_16, true, d_pad_16));
             }
         }
         let d_pad_64 = align_up(self.width, 64);
         if d_pad_64 >= 128 && d_pad_64 >= self.width {
-            for &bm in m_ladder {
-                candidates.push((bm, 64, 64, false, d_pad_64));
+            for &bk in &[128u32, 64] {
+                for &bm in m_ladder {
+                    candidates.push((bm, bk, 64, false, d_pad_64));
+                }
             }
         }
+        let mut feasible: Vec<IndexerLayout> = Vec::new();
         let mut last_err = AttentionPlanError::SmemBudgetExceeded;
         for cand in candidates {
             match self.try_layout_candidate((pack_heads, h_step, head_iters), cand) {
-                Ok(lay) if lay.smem_bytes <= max_smem_bytes => return Ok(lay),
+                Ok(lay) if lay.smem_bytes <= facts.max_smem_bytes && lay.threads <= facts.max_threads_per_block => {
+                    feasible.push(lay);
+                }
                 Ok(_) => last_err = AttentionPlanError::SmemBudgetExceeded,
                 Err(e) => last_err = e,
             }
         }
-        Err(last_err)
+        if feasible.is_empty() {
+            return Err(last_err);
+        }
+        let priced = cost::priced_target(&facts).ok();
+        feasible
+            .into_iter()
+            .min_by(|a, b| {
+                let sa = priced
+                    .as_deref()
+                    .and_then(|p| indexer_layout_seconds(self, *a, &facts, p))
+                    .unwrap_or(f64::INFINITY);
+                let sb = priced
+                    .as_deref()
+                    .and_then(|p| indexer_layout_seconds(self, *b, &facts, p))
+                    .unwrap_or(f64::INFINITY);
+                sa.total_cmp(&sb)
+                    .then_with(|| b.k_resident.cmp(&a.k_resident))
+                    .then_with(|| b.block_k.cmp(&a.block_k))
+                    .then_with(|| b.block_m.cmp(&a.block_m))
+                    .then_with(|| a.smem_bytes.cmp(&b.smem_bytes))
+            })
+            .ok_or(last_err)
     }
+}
+
+fn indexer_layout_seconds(
+    spec: IndexerScoresSpec,
+    lay: IndexerLayout,
+    facts: &NvidiaTargetFacts,
+    priced: &PricedTarget,
+) -> Option<f64> {
+    let programs_u64 = u64::from(lay.grid[0])
+        .saturating_mul(u64::from(lay.grid[1]))
+        .saturating_mul(u64::from(lay.grid[2]))
+        .max(1);
+    let programs = programs_u64.min(i64::MAX as u64) as i64;
+    let p = programs as f64;
+    let bm = f64::from(lay.block_m);
+    let bk = f64::from(lay.block_k);
+    let dp = f64::from(lay.d_pad);
+    let kc = f64::from(lay.k_chunk);
+    let h_iters = f64::from(lay.head_iters);
+    let d_chunks = if lay.k_resident { 1.0 } else { f64::from(lay.d_pad / lay.k_chunk) };
+    let n_warps = f64::from(lay.n_warps);
+    let m_warps = f64::from((lay.threads / 32) / lay.n_warps);
+    let elem = 2.0f64;
+
+    let mma_flops = 2.0 * p * h_iters * bm * bk * dp;
+    let mut work = cost::products_of(spec.dtype, mma_flops)?;
+    let out_rows_cta = if lay.pack_heads { 1.0 } else { bm };
+    let loop_barriers = if lay.k_resident {
+        if lay.head_iters == 1 { 2.0 } else { 2.0 + 2.0 * h_iters }
+    } else {
+        1.0 + h_iters * (1.0 + 2.0 * d_chunks)
+    };
+    work.operations = 2.0 * p * h_iters * bm * bk + 2.0 * p * out_rows_cta * bk;
+    work.control = p * loop_barriers * f64::from(lay.threads);
+    if lay.pack_heads {
+        work.shuffles = 3.0 * p * f64::from(lay.n_tiles * 2) * f64::from(lay.threads);
+    }
+    let q_total =
+        f64::from(spec.rows) * f64::from(spec.queries) * f64::from(spec.heads) * f64::from(spec.width) * elem;
+    let k_total = f64::from(spec.rows) * f64::from(spec.total_keys.min(spec.chunk)) * f64::from(spec.width) * elem;
+    let out_total = f64::from(spec.rows) * f64::from(spec.queries) * f64::from(spec.chunk) * 4.0;
+    let table_total = if spec.paged.is_some() { f64::from(spec.rows) * f64::from(spec.chunk) * 4.0 } else { 0.0 };
+    work.device_bytes = q_total + k_total + out_total + table_total;
+
+    // L2 traffic captures head reuse (K-resident loads K once vs streaming reloading K every head)
+    // and tile reuse (larger block_k reuses Q across keys; larger block_m reuses K across queries).
+    let k_cta_read = bk * dp * elem * if lay.k_resident { 1.0 } else { h_iters };
+    let q_cta_read = h_iters * bm * dp * elem;
+    let staged_global = p * (k_cta_read + q_cta_read);
+    let meta_l2 = p * bk * if spec.paged.is_some() { 4.0 } else { 0.0 };
+    work.l2_bytes = staged_global + out_total + meta_l2;
+    work.shared_bytes = staged_global + p * h_iters * (n_warps * bm + m_warps * bk) * dp * elem;
+    work.kernels = 1.0;
+
+    let mma_steps = h_iters * (dp / 16.0);
+    let two_stages = const { NonZeroU32::new(2).unwrap() };
+    let chain = if lay.k_resident {
+        let k_bytes = bk * dp * elem;
+        let q_bytes = bm * dp * elem;
+        if lay.head_iters > 1 {
+            Chain {
+                mma_products: mma_steps,
+                mma_columns: mma_steps * 8.0,
+                barriers: loop_barriers,
+                whole_copies: 1.0,
+                whole_copy_bytes: k_bytes,
+                copies: h_iters,
+                copy_bytes: h_iters * q_bytes,
+                stores: 1.0,
+                store_bytes: out_rows_cta * bk * 4.0,
+                stages: two_stages,
+                ..Chain::default()
+            }
+        } else {
+            Chain {
+                mma_products: mma_steps,
+                mma_columns: mma_steps * 8.0,
+                barriers: loop_barriers,
+                whole_copies: 1.0,
+                whole_copy_bytes: k_bytes + q_bytes,
+                stores: 1.0,
+                store_bytes: out_rows_cta * bk * 4.0,
+                stages: NonZeroU32::MIN,
+                ..Chain::default()
+            }
+        }
+    } else {
+        let steps = h_iters * d_chunks;
+        let step_bytes = (bk + bm) * kc * elem;
+        Chain {
+            mma_products: mma_steps,
+            mma_columns: mma_steps * 8.0,
+            barriers: loop_barriers,
+            copies: steps,
+            copy_bytes: steps * step_bytes,
+            stores: 1.0,
+            store_bytes: out_rows_cta * bk * 4.0,
+            stages: two_stages,
+            ..Chain::default()
+        }
+    };
+    work.chains = vec![chain];
+
+    let dot_regs = lay.m_tiles * lay.n_tiles * 4;
+    let sum_regs = if lay.pack_heads { lay.n_tiles * 2 } else { dot_regs };
+    let live_regs = (40 + dot_regs + sum_regs).min(facts.thread_registers);
+    let cta_regs = u64::from(lay.threads).saturating_mul(u64::from(live_regs));
+    let by_regs = u64::from(facts.block_registers)
+        .checked_div(cta_regs)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
+    let resident = cost::attention_cta_resident(lay.threads, lay.smem_bytes, 0, facts)
+        .min(facts.resident_blocks)
+        .min(by_regs)
+        .max(1);
+    let warps = f64::from(lay.threads) / 32.0;
+    let sec = launch_seconds(&work, programs, priced, i64::from(resident), warps, None);
+    sec.is_finite().then_some(sec)
 }
 
 fn fixed_buffer(mask: u16, dims: &[u32]) -> FormalBufferSpec {
@@ -316,7 +460,7 @@ pub fn plan_indexer_scores_with_facts(
     spec: IndexerScoresSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
-    let lay = spec.layout(facts.max_smem_bytes)?;
+    let lay = spec.layout(facts)?;
     let in_mask = dtype_bit(buffer_dtype(spec.dtype));
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut operands: Vec<(&str, FormalBufferSpec)> =
@@ -692,7 +836,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_indexer_scores_with_facts(spec, facts)?;
-    let lay = spec.layout(facts.max_smem_bytes)?;
+    let lay = spec.layout(facts)?;
     let vec8 = spec.width.is_multiple_of(8);
     let dot_regs = lay.m_tiles * lay.n_tiles * 4;
     let sum_regs = if lay.pack_heads { lay.n_tiles * 2 } else { dot_regs };
@@ -880,7 +1024,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
                 let d = nt * 4;
                 let s = nt * 2;
                 for j in 0..4 {
-                    body.push(format!("max.f32 %f_d{}, %f_d{}, 0f00000000;", d + j, d + j));
+                    body.push(format!("max.NaN.f32 %f_d{}, %f_d{}, 0f00000000;", d + j, d + j));
                 }
                 body.extend([
                     format!("add.f32 %f_tmp, %f_d{d}, %f_d{};", d + 2),
@@ -892,7 +1036,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
         } else {
             for i in 0..dot_regs {
                 body.extend([
-                    format!("max.f32 %f_d{i}, %f_d{i}, 0f00000000;"),
+                    format!("max.NaN.f32 %f_d{i}, %f_d{i}, 0f00000000;"),
                     format!("add.f32 %f_s{i}, %f_s{i}, %f_d{i};"),
                 ]);
             }
@@ -975,7 +1119,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
         }
         body.extend(["bar.sync 0;".into(), "bra L_HEAD_LOOP;".into(), "L_HEAD_DONE:".into()]);
     } else {
-        // Wide `D > 256`: 2-stage double-buffered `(K, Q)` `D`-chunk ring (64 cols/stage) per head.
+        // 2-stage double-buffered `(K, Q)` `D`-chunk ring (64 cols/stage) per head when streaming wins or fits SMEM.
         body.push("mov.u32 %r_h, 0;".into());
         if lay.head_iters > 1 {
             body.push("L_HEAD_LOOP:".into());
@@ -1241,8 +1385,12 @@ mod tests {
             ("decode_bf16_h20_d20_split_pow2", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some((6, 16)), false, 0),
             // Boundary-split non-pow2 page (`per=4, size=15`, 4 entries/page -> exercises 64-bit `div.u64`/`rem.u64` + `shr.u32`).
             ("decode_bf16_split_nonpow2", TargetSm::Sm100a, MmaDType::Bf16, 2, 1, 4, 32, 30, 30, Some((4, 15)), true, 3),
-            // Wide D=272 (> 256) 2-stage streaming (K, Q) cp.async ring on Sm100a.
-            ("stream_bf16_d272", TargetSm::Sm100a, MmaDType::Bf16, 1, 16, 2, 272, 70, 70, None, false, 0),
+            // QSA `D=320, H=16` on `Sm103a`: K-resident beats streaming with no artificial width cap.
+            ("qsa_bf16_d320_h16", TargetSm::Sm103a, MmaDType::Bf16, 1, 2, 16, 320, 16, 16, None, false, 0),
+            // Hardware SMEM exhaustion on `Sm89` (`101,376 B`, `D=528`): falls back to 2-stage streaming cleanly.
+            ("stream_bf16_d528_l4", TargetSm::Sm89, MmaDType::Bf16, 1, 4, 2, 528, 66, 66, None, false, 0),
+            // Dense S32 negative offset (`offset=-1, chunk=2`): column 0 must score exact 0.0, column 1 reads key 0.
+            ("dense_bf16_neg_off", TargetSm::Sm100a, MmaDType::Bf16, 1, 2, 2, 16, 4, 2, None, false, -1),
         ];
         for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offset) in &cases {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
@@ -1276,7 +1424,7 @@ mod tests {
             let k64: Vec<f64>;
             if let Some(p) = paged {
                 let pool_raw: Vec<f32> = (0..(p.num_pages * p.page_size * width) as usize)
-                    .map(|i| (((i * 17 + 7) % 15) as f32 - 7.0) * 0.125)
+                    .map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.125)
                     .collect();
                 let (pool_bytes, pool64) = to_narrow_bytes(&pool_raw, dtype);
                 let mut table = vec![0i32; (rows * p.max_pages) as usize];
@@ -1447,9 +1595,79 @@ mod tests {
             assert_eq!(&pg_got[8..12], &[0.0; 4], "{table_kind:?}: page id == num_pages must score 0.0");
         }
 
+        // NaN propagation through `max.NaN.f32` ReLU on both `pack_heads` (`S=1, H=4`) and regular (`S=2, H=2`) paths,
+        // while masked/out-of-bounds positions (`offset=-1` col 0 and `>= live` cols) remain exact 0.0.
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for (queries, heads) in [(1u32, 4u32), (2u32, 2u32)] {
+            let mut q_vals = vec![1.0f32; (queries * heads * 16) as usize];
+            q_vals[0] = f32::NAN;
+            let (q_nan_bytes, _) = to_narrow_bytes(&q_vals, MmaDType::Bf16);
+            let (k_fin_bytes, _) = to_narrow_bytes(&[1.0f32; 4 * 16], MmaDType::Bf16);
+            let nan_spec = IndexerScoresSpec::new(
+                TargetSm::Sm100a,
+                MmaDType::Bf16,
+                (1, queries, heads, 16),
+                (4, 4),
+                None,
+                (Some(IndexerIntKind::S32), Some(IndexerIntKind::S32), false),
+            );
+            let nan_em = emit_indexer_scores_ptx_with_facts(nan_spec, sm100).unwrap();
+            let nan_args = [
+                ("p_q", Argument::Buffer { buffer: 0, first: 0 }),
+                ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
+                ("p_live", Argument::Buffer { buffer: 2, first: 0 }),
+                ("p_offset", Argument::Buffer { buffer: 3, first: 0 }),
+                ("p_out", Argument::Buffer { buffer: 4, first: 0 }),
+                ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
+            ];
+            let nan_out = numbers::launch(
+                &nan_em,
+                &nan_args,
+                vec![
+                    q_nan_bytes,
+                    k_fin_bytes,
+                    i32_bytes(&[2]),
+                    i32_bytes(&[-1]),
+                    vec![0xabu8; (queries * 4 * 4) as usize],
+                ],
+            )
+            .unwrap();
+            let got: Vec<f32> = nan_out.buffers[4].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+            // Row 0 has NaN in head 0; offset=-1, live=2 -> col 0 (key -1) == 0.0, cols 1..3 (keys 0, 1) == NaN, col 3 (key 2 >= live) == 0.0.
+            assert_eq!(got[0], 0.0, "S={queries} H={heads}: negative absolute key must mask to exact 0.0");
+            assert!(got[1].is_nan() && got[2].is_nan(), "S={queries} H={heads}: valid keys must propagate NaN through ReLU: {got:?}");
+            assert_eq!(got[3], 0.0, "S={queries} H={heads}: past-live key must mask to exact 0.0");
+        }
+
+        // Layout ranking checks (no artificial width caps): QSA `D=320, H=16` competes K-resident on `Sm103a`,
+        // while `D=528` on `Sm89` (`101,376 B`) selects 2-stage streaming purely from hardware SMEM exhaustion.
+        for queries in [1u32, 16, 64] {
+            let qsa_spec = IndexerScoresSpec::new(
+                TargetSm::Sm103a,
+                MmaDType::Bf16,
+                (2, queries, 16, 320),
+                (1024, 1024),
+                None,
+                (None, None, false),
+            );
+            let lay = qsa_spec.layout(sm103).expect("Sm103a D=320 H=16 must plan");
+            assert!(lay.k_resident, "Sm103a D=320 H=16 S={queries} must select K-resident (smem={})", lay.smem_bytes);
+            assert!(lay.smem_bytes <= sm103.max_smem_bytes);
+        }
+        let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        let stream_spec = IndexerScoresSpec::new(
+            TargetSm::Sm89,
+            MmaDType::Bf16,
+            (1, 4, 2, 528),
+            (66, 66),
+            None,
+            (None, None, false),
+        );
+        let stream_lay = stream_spec.layout(sm89).expect("Sm89 D=528 must fall back to streaming");
+        assert!(!stream_lay.k_resident && stream_lay.smem_bytes <= sm89.max_smem_bytes);
+
         // Low-SMEM A10/L4 (`101,376 B`) with `S=64, H=2, D=256` (dense and paged) adapts tile to fit SMEM;
         // oversized axes (> 65,535) select QFirst (`q_tiles=70,313`) or BatchFirst (`B=65,536`) 3D grids cleanly.
-        let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
         for paged in [None, Some(IndexerPages { num_pages: 8, page_size: 16, max_pages: 4, per: 1, size: 16, table_kind: IndexerIntKind::S32 })] {
             let low_smem = IndexerScoresSpec::new(
                 TargetSm::Sm89,
