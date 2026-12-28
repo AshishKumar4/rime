@@ -3715,14 +3715,16 @@ mod tests {
                             hs.iter_mut().for_each(|x| *x = 0.0);
                         }
                         want_hc[(h * table_chunks + chunk) * dk * dv..][..dk * dv].copy_from_slice(&hs);
-                        let mut vn = vec![0.0f64; n * dv];
+                        // `V_new` before it rounds: returned rounded, and written into the state scaled by the head's
+                        // decay before it rounds.
+                        let mut raw = vec![0.0f64; n * dv];
                         let token = |i: usize| h * t + start + i;
                         for i in 0..n {
                             for e in 0..dv {
                                 let wh: f64 =
                                     (0..dk).map(|d| f64::from(w[token(i) * dk + d]) * bf16(hs[d * dv + e])).sum();
-                                vn[i * dv + e] = bf16(f64::from(u[token(i) * dv + e]) - wh);
-                                want_vn[token(i) * dv + e] = vn[i * dv + e];
+                                raw[i * dv + e] = f64::from(u[token(i) * dv + e]) - wh;
+                                want_vn[token(i) * dv + e] = bf16(raw[i * dv + e]);
                             }
                         }
                         let fall = f64::from(g[token(n - 1)]);
@@ -3731,7 +3733,7 @@ mod tests {
                                 let update: f64 = (0..n)
                                     .map(|i| {
                                         let kept = (fall - f64::from(g[token(i)])).exp2();
-                                        bf16(f64::from(k[token(i) * dk + d]) * kept) * vn[i * dv + e]
+                                        f64::from(k[token(i) * dk + d]) * bf16(raw[i * dv + e] * kept)
                                     })
                                     .sum();
                                 hs[d * dv + e] = hs[d * dv + e] * fall.exp2() + update;
