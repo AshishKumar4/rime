@@ -254,10 +254,10 @@ impl Read {
         // casts/reshapes never drop or overwrite it.
         let body_nodes = &program.bodies[self.body].nodes;
         let root = body_nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
-        let product_node = removed.iter().copied().find(|&idx| {
-            matches!(&body_nodes[idx].op, Op::Dot(_) | Op::Grouped(_))
-                || matches!(&body_nodes[idx].op, Op::Composite(c) if crate::kernel::product(&c.name))
-        });
+        let product_node = removed
+            .iter()
+            .copied()
+            .find(|&idx| crate::kernel::product(&body_nodes[idx].op));
         let product_origin = product_node.map(|idx| {
             body_nodes[idx]
                 .results
