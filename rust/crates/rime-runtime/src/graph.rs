@@ -1839,17 +1839,36 @@ impl Builder<'_> {
             false => sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH,
         };
         let mut node = zeroed_node(kind);
-        // A copy for each turn of a loop written out or on drivers before CUDA 12.9; otherwise move
-        // the captured child graph's ownership into `graph`.
+        // CUDA 12.9+ supports moving child graph ownership (`CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE = 1`);
+        // on CUDA 12.8 drivers and unrolled loop writes, clone the child graph (`ownership = 0`) so
+        // `Captured::drop` releases the original cleanly. Writing the shared `{ CUgraph, u32 }` layout
+        // into `node.__bindgen_anon_1` compiles identically against CUDA 12.8 headers (where `graph`
+        // is `CUgraph` followed by zeroed union bytes) and CUDA 12.9+/13.x headers (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+        #[repr(C)]
+        struct ChildGraphNodeParams {
+            graph: sys::CUgraph,
+            ownership: u32,
+            reserved: u32,
+        }
+        const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
+        const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
+        const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
         let can_move = !empty
             && !self.writing_out
             && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
-        let ownership = match can_move {
-            true => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE,
-            false => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE,
-        };
         if !empty {
-            node.__bindgen_anon_1.graph = sys::CUDA_CHILD_GRAPH_NODE_PARAMS { graph: captured.graph, ownership };
+            let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
+            assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
+            assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
+            // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
+            // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
+            // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
+            // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+            unsafe {
+                (&raw mut node.__bindgen_anon_1)
+                    .cast::<ChildGraphNodeParams>()
+                    .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
+            }
         }
         // SAFETY: as in `launch`; the captured graph is no part of another.
         let added = unsafe { add_node(graph, waits, &mut node) }?;

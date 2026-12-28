@@ -154,7 +154,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cuda-bindings"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust?rev=42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e#42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e"
+source = "git+https://github.com/AshishKumar4/cuda-rust?rev=0dfe1991f7920c885c6e72f891b96058eb306720#0dfe1991f7920c885c6e72f891b96058eb306720"
 dependencies = [
  "bindgen",
  "libloading",
@@ -167,7 +167,7 @@ dependencies = [
 [[package]]
 name = "cuda-core"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust?rev=42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e#42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e"
+source = "git+https://github.com/AshishKumar4/cuda-rust?rev=0dfe1991f7920c885c6e72f891b96058eb306720#0dfe1991f7920c885c6e72f891b96058eb306720"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -181,7 +181,7 @@ dependencies = [
 [[package]]
 name = "cuda-core-derive"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust?rev=42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e#42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e"
+source = "git+https://github.com/AshishKumar4/cuda-rust?rev=0dfe1991f7920c885c6e72f891b96058eb306720#0dfe1991f7920c885c6e72f891b96058eb306720"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -191,7 +191,7 @@ dependencies = [
 [[package]]
 name = "cuda-repr"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust?rev=42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e#42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e"
+source = "git+https://github.com/AshishKumar4/cuda-rust?rev=0dfe1991f7920c885c6e72f891b96058eb306720#0dfe1991f7920c885c6e72f891b96058eb306720"
 
 [[package]]
 name = "either"
