@@ -364,7 +364,7 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
             path.copies = steps;
             path.stages = stages;
         }
-        producers.insert(0, Chain { copies: steps, copy_bytes: staged, stages, ..waited });
+        producers.push(Chain { copies: steps, copy_bytes: staged, stages, ..waited });
     } else if producers.is_empty() {
         producers.push(Chain {
             whole_copies: steps, whole_copy_bytes: staged, barriers: waited.barriers + steps, ..waited
@@ -1369,7 +1369,8 @@ fn product_price<E>(
         };
         let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(tile_ctas);
         let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
-        let chain = &mut work.chains[0];
+        let consumer = work.chains.iter().position(|c| c.products > 0.0 || c.mma_products > 0.0).unwrap_or(0);
+        let chain = &mut work.chains[consumer];
         chain.stores = 0.0;
         chain.store_bytes = 0.0;
         chain.reduced_store_bytes = bytes;
