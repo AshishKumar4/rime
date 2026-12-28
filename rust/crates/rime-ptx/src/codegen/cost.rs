@@ -8697,17 +8697,17 @@ mod tests {
         //     (paired 2-CTA keeps K=256 s2 to avoid doubling cluster relays), underfilled M<=128
         //     defers empty-rank-1 paired tiles while preserving constrained admission, and M<=64
         //     `nk` keeps `64x32` instead of half-empty `128x32` while M>64 prefers `B64+`.
+        let b300_spec = |m: u32, k: u32, n: u32, b_kn: bool| crate::codegen::gemm::Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest { persistent: true, uses_pdl: false, ..request(m, n, k) },
+            b_kn,
+            b_parts: 1,
+            epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
         let plan_b300 = |m: u32, k: u32, n: u32, b_kn: bool| {
-            let spec = crate::codegen::gemm::Stage4GemmSpec {
-                target_sm: TargetSm::Sm103a,
-                req: GemmPlanRequest { persistent: true, uses_pdl: false, ..request(m, n, k) },
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
-            crate::codegen::gemm::plan_stage4_gemm_with_facts(spec, b300)
+            crate::codegen::gemm::plan_stage4_gemm_with_facts(b300_spec(m, k, n, b_kn), b300)
                 .unwrap()
                 .launch_plan
                 .unwrap()
@@ -8741,19 +8741,12 @@ mod tests {
         //     and Phase A padded-row + Phase B valid-row coalesced SMEM, restoring `128x200x64 s5 sp7`
         //     on `64x12288x4096 nk` while keeping the `64/128` `kn` winners and deferred 2-stage pins.
         let pair_b300 = |m: u32, k: u32, n: u32, b_kn: bool| {
-            let spec = crate::codegen::gemm::Stage4GemmSpec {
-                target_sm: TargetSm::Sm103a,
-                req: GemmPlanRequest { persistent: true, uses_pdl: false, ..request(m, n, k) },
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
-            let pair = crate::codegen::gemm::persistent::plan_stage4_gemm_pair(spec, b300, Hooks::default())
+            crate::codegen::gemm::persistent::plan_stage4_gemm_pair(b300_spec(m, k, n, b_kn), b300, Hooks::default())
                 .unwrap()
-                .unwrap_or_else(|| panic!("expected SplitPair for {m}x{k}x{n} kn={b_kn}"));
-            pair.sums.launch_plan.unwrap()
+                .unwrap_or_else(|| panic!("expected SplitPair for {m}x{k}x{n} kn={b_kn}"))
+                .sums
+                .launch_plan
+                .unwrap()
         };
         let p_nk64 = pair_b300(64, 12288, 4096, false);
         assert_eq!(
