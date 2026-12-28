@@ -411,11 +411,20 @@ pub struct Step {
     /// Logical definitions by write position. Physical slots can be
     /// renamed and reused after this step without losing provenance.
     pub(crate) definitions: Vec<(usize, Value)>,
+    /// Complete stacks whose initial seed was elided before this straight-line launch:
+    /// each `(tensor, remaining)` counts how many subsequent in-place launches complete coverage.
+    pub assembling: Vec<(usize, usize)>,
 }
 
 impl Step {
     fn copy(from: usize, to: usize) -> Self {
-        Self { action: Action::Copy, reads: vec![from], writes: vec![to], definitions: Vec::new() }
+        Self {
+            action: Action::Copy,
+            reads: vec![from],
+            writes: vec![to],
+            definitions: Vec::new(),
+            assembling: Vec::new(),
+        }
     }
 }
 
@@ -938,7 +947,7 @@ impl Placer<'_> {
         for (work, parameterized) in frame.work.into_iter().zip(bound) {
             self.work(work, parameterized, &mut steps, &mut assembly)?;
         }
-        assembly.elide(&mut steps);
+        assembly.elide(&mut steps, &self.tensors);
         // Those that are what the frame started from may be gone once others are in place.
         let mut late = Vec::new();
         for (value, goal) in results.iter().zip(goals) {
@@ -988,11 +997,11 @@ impl Placer<'_> {
         let scatter = Exchange { kind: Kind::AllToAll { split: 0, concat: 0 }, groups: what.groups };
         steps.push(Step {
             action: Action::Exchange(gather, vec![shapes[0].clone()]), reads: vec![inputs[0]],
-            writes: vec![sources], definitions: vec![],
+            writes: vec![sources], definitions: vec![], assembling: Vec::new(),
         });
         steps.push(Step {
             action: Action::Exchange(scatter, shapes[2..5].to_vec()), reads: inputs[1..].to_vec(),
-            writes: offsets.clone(), definitions: vec![],
+            writes: offsets.clone(), definitions: vec![], assembling: Vec::new(),
         });
         // The gather and descriptor transpose have matching sender
         // order, so one block per update can land every sender's rows.
@@ -1099,9 +1108,10 @@ impl Placer<'_> {
                 Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms, stacks: Vec::new() }
             }
         };
+        assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
         assembly.finish(&writes, &to, steps.len());
         let definitions = writes.into_iter().enumerate().filter(|(_, v)| self.program.origins.contains_key(v)).collect();
-        steps.push(Step { action, reads: from, writes: to, definitions });
+        steps.push(Step { action, reads: from, writes: to, definitions, assembling: Vec::new() });
         Ok(())
     }
 
@@ -1151,7 +1161,13 @@ impl Placer<'_> {
         {
             reads.push(flag);
         }
-        Step { action: Action::Loop { until, own, steps: turn, stacks: Vec::new() }, reads, writes, definitions: Vec::new() }
+        Step {
+            action: Action::Loop { until, own, steps: turn, stacks: Vec::new() },
+            reads,
+            writes,
+            definitions: Vec::new(),
+            assembling: Vec::new(),
+        }
     }
 
     /// Deduplicates structurally identical `Loops` and `Phases` in `work` by hoisting varying

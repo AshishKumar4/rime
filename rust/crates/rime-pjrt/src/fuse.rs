@@ -791,22 +791,41 @@ impl Fuser<'_> {
         // partial store always retains its in-place kernel contract.
         let mut separate = HashSet::new();
         for work in &frame.work {
-            if matches!(work.doing, Doing::Loop { .. }) {
-                for (&input, result) in work.reads.iter().zip(&work.writes) {
-                    if self.fresh.contains_key(result) { separate.insert(input); }
+            match &work.doing {
+                Doing::Loop { .. } => {
+                    for (&input, result) in work.reads.iter().zip(&work.writes) {
+                        if self.fresh.contains_key(result) { separate.insert(input); }
+                    }
                 }
+                Doing::Node(Node { op: Op::DynamicUpdateSlice, .. }) => {
+                    if let (Some(&input), Some(result)) = (work.reads.first(), work.writes.first())
+                        && self.fresh.contains_key(result)
+                    {
+                        separate.insert(input);
+                    }
+                }
+                _ => {}
             }
         }
         zeros.retain(|value, count| *count > 1 || separate.contains(value));
         if zeros.is_empty() { return; }
         let mut work = Vec::with_capacity(frame.work.len());
         for mut next in frame.work.drain(..) {
-            for (_, input) in next.updates() {
+            let mut update_inputs: Vec<usize> = next.updates().into_iter().map(|(_, input)| input).collect();
+            if matches!(&next.doing, Doing::Node(Node { op: Op::DynamicUpdateSlice | Op::Scatter(_), .. }))
+                && !next.reads.is_empty()
+            {
+                update_inputs.push(0);
+            }
+            for input in update_inputs {
                 let value = next.reads[input];
                 if zeros.contains_key(&value) {
                     let Shape { element, dims } = self.shape(value).clone();
                     let initial = self.value(element, dims);
                     next.reads[input] = initial;
+                    if let Doing::Node(node) = &mut next.doing {
+                        node.operands[input] = initial;
+                    }
                     work.push(Work { reads: vec![], writes: vec![initial], doing: Doing::Zero });
                 }
             }

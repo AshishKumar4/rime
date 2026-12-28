@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Action, Step};
+use super::{Action, Step, Tensor};
 use crate::flat::{constants, counted, induction};
 use crate::program::{Binary, Body, Compare, Node, Op, Program, Value};
 
@@ -125,7 +125,7 @@ pub(super) fn analyze(program: &Program) -> Stacks {
     let fixed = constants(program);
     let mut stacks = Stacks::default();
     for parent in &program.bodies {
-        if !parent.nodes.iter().any(|node| matches!(node.op, Op::While { .. })) { continue; }
+        if !parent.nodes.iter().any(|node| matches!(node.op, Op::While { .. } | Op::DynamicUpdateSlice)) { continue; }
         let outside = consumers(parent);
         let mut known: Lines = fixed.iter().map(|(&v, &n)| (v, Line(n, n))).collect();
         let mut scans = Vec::new();
@@ -219,6 +219,32 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 }
             }
         }
+        // Straight-line write-only `DynamicUpdateSlice` chains (including scans written out by
+        // `apart::write_out`): key each full-coverage chain by its first DUS result so a shared
+        // zero seed still allows every independent bank to elide its private fill.
+        let mut chained = HashSet::new();
+        for node in &parent.nodes {
+            let Op::DynamicUpdateSlice = node.op else { continue };
+            let [old, ..] = node.operands.as_slice() else { continue };
+            let [first_out] = node.results.as_slice() else { continue };
+            if chained.contains(old) { continue; }
+            let Some((at, rows, _)) = store(program, node, *old, &known) else { continue };
+            let Some(start) = at.fixed() else { continue };
+            let mut spans = vec![(start, start + rows)];
+            let mut tail = *first_out;
+            chained.insert(tail);
+            while let Some(Use::One(next)) = outside.get(&tail) {
+                let Some((at, rows, out)) = store(program, next, tail, &known) else { break };
+                let Some(start) = at.fixed() else { break };
+                spans.push((start, start + rows));
+                tail = out;
+                chained.insert(tail);
+            }
+            let total_rows = i128::from(program.values[*old].dims[0]);
+            if interval(spans) == Some((0, total_rows)) {
+                stacks.fresh.insert(*first_out, tail);
+            }
+        }
     }
     stacks
 }
@@ -256,30 +282,67 @@ impl Assembly {
         }
     }
 
-    pub(super) fn elide(self, steps: &mut Vec<Step>) {
+    pub(super) fn elide(self, steps: &mut Vec<Step>, tensors: &[Tensor]) {
         if self.complete.is_empty() { return; }
         let mut remove = HashSet::new();
         for (start, tensor, last) in self.complete {
-            let touches = |s: &Step| s.reads.contains(&tensor) || s.writes.contains(&tensor);
+            let touches = |s: &Step| {
+                s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
+            };
             let seed = steps[..start].iter().rposition(touches).filter(|&i| {
-                matches!(steps[i].action, Action::Zero) && steps[i].writes == [tensor]
+                steps[i].writes == [tensor]
+                    && match steps[i].action {
+                        Action::Zero => true,
+                        Action::Copy => steps[i].reads.first().is_some_and(|&r| Tensor::root(tensors, r) != tensor),
+                        _ => false,
+                    }
             });
-            let mut suffix = 0;
-            let in_place = steps[start + 1..=last].iter().filter(|s| touches(s)).all(|s| {
-                suffix += 1;
-                matches!(&s.action, Action::Launch(k) if k.launches.len() == 1)
-                    && s.writes.contains(&tensor) && s.reads.contains(&tensor)
-            });
-            if !in_place { continue; }
-            let Step { action: Action::Loop { stacks, .. }, reads, .. } = &mut steps[start] else { unreachable!() };
-            // A second scan may take its predecessor's memory without
-            // an intervening fill. It still begins an independent value.
-            let stack = stacks.iter_mut().find(|s| s.tensor == tensor).expect("a scan stack");
-            stack.complete = true;
-            let Some(seed) = seed else { continue };
-            stack.suffix = Some(suffix);
-            reads.retain(|&v| v != tensor);
-            remove.insert(seed);
+            match &steps[start].action {
+                Action::Loop { .. } => {
+                    let mut suffix = 0;
+                    let in_place = steps[start + 1..=last].iter().filter(|s| touches(s)).all(|s| {
+                        if matches!(s.action, Action::Barrier) { return true; }
+                        suffix += 1;
+                        matches!(&s.action, Action::Launch(k) if k.launches.len() == 1)
+                            && s.writes.contains(&tensor) && s.reads.contains(&tensor)
+                    });
+                    if !in_place { continue; }
+                    let Step { action: Action::Loop { stacks, .. }, reads, .. } = &mut steps[start]
+                    else { unreachable!() };
+                    // A second scan may take its predecessor's memory without
+                    // an intervening fill. It still begins an independent value.
+                    let stack = stacks.iter_mut().find(|s| s.tensor == tensor).expect("a scan stack");
+                    stack.complete = true;
+                    let Some(seed) = seed else { continue };
+                    stack.suffix = Some(suffix);
+                    reads.retain(|&v| v != tensor);
+                    remove.insert(seed);
+                }
+                Action::Launch(_) => {
+                    let Some(seed) = seed else { continue };
+                    let mut writes = 0usize;
+                    let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
+                        if matches!(s.action, Action::Barrier) { return true; }
+                        let Action::Launch(k) = &s.action else { return false };
+                        if k.launches.len() != 1 { return false; }
+                        let mut out_hits = s.writes.iter().enumerate().filter(|&(_, &w)| Tensor::root(tensors, w) == tensor);
+                        let Some((out_pos, &out_id)) = out_hits.next() else { return false };
+                        if out_id != tensor || out_hits.next().is_some() { return false; }
+                        let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
+                        let Some((in_pos, &in_id)) = in_hits.next() else { return false };
+                        if in_id != tensor || in_hits.next().is_some() { return false; }
+                        if !k.updates.contains(&(out_pos, in_pos)) || !k.fill_inputs.contains(&in_pos) {
+                            return false;
+                        }
+                        writes += 1;
+                        true
+                    });
+                    if !in_place || writes == 0 { continue; }
+                    steps[start].assembling.push((tensor, writes - 1));
+                    remove.insert(seed);
+                }
+                _ => {}
+            }
         }
         let mut index = 0;
         steps.retain(|_| {

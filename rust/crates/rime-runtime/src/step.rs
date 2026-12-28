@@ -969,6 +969,19 @@ impl Step {
         self.add_loop(condition, Until::Turns(count), start, body, advance)
     }
 
+    /// Begins assembling complete stacks across the next `1 + remaining` write-only in-place
+    /// launches in this frame without an initial fill.
+    ///
+    /// # Safety
+    /// For each `(value, remaining)`, the next `1 + remaining` launches touching `value` must
+    /// overwrite every byte without reading incoming contents, and no other use may intervene.
+    pub unsafe fn begin_assembling(&mut self, stacks: &[(Value, usize)]) -> Result<(), RuntimeError> {
+        let (_, slots) = self.operands(&stacks.iter().map(|(v, _)| *v).collect::<Vec<_>>())?;
+        let frame = self.innermost();
+        frame.assembly.begin(slots.into_iter().zip(stacks.iter().map(|(_, n)| *n)));
+        Ok(())
+    }
+
     /// As [`Self::repeat`], assembling complete stacks with the named
     /// number of further in-place writes in this frame after the loop.
     /// This concerns the enclosing graph only. Each individual launch
