@@ -4627,7 +4627,7 @@ fn blackwell_split_kv_d256_and_fwd_sparse_meta_match_fp64() {
 #[test]
 fn indexer_scores_dense_paged_and_decode_match_fp64() {
     use rime_ptx::codegen::attention::indexer::{
-        IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+        IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
     };
     use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
@@ -4643,20 +4643,14 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
             page_size: ps as u32,
             max_pages: total.div_ceil(ps) as u32,
         });
-        let spec = IndexerScoresSpec {
+        let spec = IndexerScoresSpec::new(
             target_sm,
             dtype,
-            rows: b as u32,
-            queries: sq as u32,
-            heads: hq as u32,
-            width: d as u32,
-            total_keys: total as u32,
-            chunk: chunk as u32,
+            (b as u32, sq as u32, hq as u32, d as u32),
+            (total as u32, chunk as u32),
             paged,
-            has_live: true,
-            has_offset: true,
-            uses_pdl: false,
-        };
+            (Some(IndexerIntKind::S32), Some(IndexerIntKind::S32), false),
+        );
         let emitted = emit_indexer_scores_ptx_with_facts(spec, facts).unwrap();
         let scale = 0.125f32;
         let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 29 + 5) % 17) as f32 - 8.0) * 0.125).collect();

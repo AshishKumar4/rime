@@ -10,7 +10,8 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::indexer::{
-    IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts, plan_indexer_scores_with_facts,
+    IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+    plan_indexer_scores_with_facts,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::MmaDType;
@@ -41,14 +42,19 @@ pub(crate) struct IndexerPlan {
 impl IndexerPlan {
     fn encode(&self) -> Vec<u8> {
         let s = self.spec;
+        let kind_byte = |k: Option<IndexerIntKind>| match k {
+            None => 0u8,
+            Some(IndexerIntKind::S32) => 1u8,
+            Some(IndexerIntKind::U32) => 2u8,
+        };
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(MAGIC_STAGE4_INDEXER_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&s.target_sm.as_u16().to_le_bytes());
         out.push(u8::from(s.dtype == MmaDType::F16));
         out.push(u8::from(s.paged.is_some()));
-        out.push(u8::from(s.has_live));
-        out.push(u8::from(s.has_offset));
+        out.push(kind_byte(s.live));
+        out.push(kind_byte(s.offset));
         out.push(u8::from(s.uses_pdl));
         let (num_pages, page_size, max_pages) = s.paged.map_or((0, 0, 0), |p| (p.num_pages, p.page_size, p.max_pages));
         for v in [
@@ -77,8 +83,14 @@ impl IndexerPlan {
             TargetSm::from_u16(sm_code).ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
         let dtype = if cur.read_bool()? { MmaDType::F16 } else { MmaDType::Bf16 };
         let is_paged = cur.read_bool()?;
-        let has_live = cur.read_bool()?;
-        let has_offset = cur.read_bool()?;
+        let decode_kind = |tag: u8, what: &str| match tag {
+            0 => Ok(None),
+            1 => Ok(Some(IndexerIntKind::S32)),
+            2 => Ok(Some(IndexerIntKind::U32)),
+            other => Err(XlaError::Wire(format!("unknown Stage4IndexerPlan {what} kind {other}"))),
+        };
+        let live = decode_kind(cur.read_u8()?, "live")?;
+        let offset = decode_kind(cur.read_u8()?, "offset")?;
         let uses_pdl = cur.read_bool()?;
         let mut d = [0u32; 12];
         for slot in &mut d {
@@ -102,7 +114,7 @@ impl IndexerPlan {
                 (rows, queries, heads, width),
                 (total_keys, chunk),
                 paged,
-                (has_live, has_offset, uses_pdl),
+                (live, offset, uses_pdl),
             ),
             scale_bits,
             max_smem_bytes,
@@ -119,8 +131,12 @@ fn narrow_mma_dtype(dtype: Dtype) -> Option<MmaDType> {
     }
 }
 
-fn is_i32_like(dtype: Dtype) -> bool {
-    matches!(dtype, Dtype::S32 | Dtype::U32)
+fn int_kind(dtype: Dtype) -> Option<IndexerIntKind> {
+    match dtype {
+        Dtype::S32 => Some(IndexerIntKind::S32),
+        Dtype::U32 => Some(IndexerIntKind::U32),
+        _ => None,
+    }
 }
 
 fn build_indexer_plan(
@@ -173,7 +189,7 @@ fn build_indexer_plan(
     let (paged_spec, total_keys) = if paged {
         let tbl = &req.operands[op_idx];
         op_idx += 1;
-        if !is_i32_like(tbl.dtype) || tbl.dims.len() != 2 || tbl.dims[0] != u64::from(rows) {
+        if int_kind(tbl.dtype).is_none() || tbl.dims.len() != 2 || tbl.dims[0] != u64::from(rows) {
             return Ok(Err(format!("{name}: paged table must be [B, max_pages] s32/u32")));
         }
         let (Ok(num_pages), Ok(page_size), Ok(max_pages)) = (
@@ -207,19 +223,31 @@ fn build_indexer_plan(
         }
         (None, t_dim)
     };
-    if has_live {
+    let live = if has_live {
         let lv = &req.operands[op_idx];
         op_idx += 1;
-        if !is_i32_like(lv.dtype) || lv.dims.as_slice() != [u64::from(rows)] {
+        let Some(kind) = int_kind(lv.dtype) else {
+            return Ok(Err(format!("{name}: live must be [B] s32/u32")));
+        };
+        if lv.dims.as_slice() != [u64::from(rows)] {
             return Ok(Err(format!("{name}: live must be [B] s32/u32")));
         }
-    }
-    if has_offset {
+        Some(kind)
+    } else {
+        None
+    };
+    let offset = if has_offset {
         let off = &req.operands[op_idx];
-        if !is_i32_like(off.dtype) || off.dims.as_slice() != [1] {
+        let Some(kind) = int_kind(off.dtype) else {
+            return Ok(Err(format!("{name}: offset must be [1] s32/u32")));
+        };
+        if off.dims.as_slice() != [1] {
             return Ok(Err(format!("{name}: offset must be [1] s32/u32")));
         }
-    }
+        Some(kind)
+    } else {
+        None
+    };
     let chunk = if results_optional && req.results.is_empty() {
         total_keys
     } else if req.results.len() == 1
@@ -242,7 +270,7 @@ fn build_indexer_plan(
             (rows, queries, heads, width),
             (total_keys, chunk),
             paged_spec,
-            (has_live, has_offset, uses_pdl),
+            (live, offset, uses_pdl),
         ),
         scale_bits: scale_f32.to_bits(),
         max_smem_bytes: req.target.smem_per_block_optin,
@@ -383,7 +411,61 @@ mod tests {
         assert_eq!(paged_compiled.launches.len(), 1);
         assert_eq!(paged_compiled.launches[0].grid_dims, [1, 4, 1]);
 
-        // 3. Invalid contracts decline cleanly: FP32 input, mismatched dtypes, total_keys > capacity.
+        // 3. Low-SMEM L4 (`101,376 B`) D=256 S=64 H=2 and large-batch B=65,536 + U32 live/offset roundtrip.
+        let l4 = DeviceTarget {
+            sm_major: 8,
+            sm_minor: 9,
+            arch_suffix: crate::wire::ArchSuffix::Base,
+            sm_count: 58,
+            clock_mhz: 2040,
+            smem_per_block_optin: 101_376,
+            l2_bytes: 48 * 1024 * 1024,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 5,
+        };
+        let l4_req = RegionPlanRequest {
+            composite_name: COMPOSITE_INDEXER_SCORES.into(),
+            composite_version: 1,
+            target: l4,
+            operands: vec![td(Dtype::Bf16, &[1, 64, 2, 256]), td(Dtype::Bf16, &[1, 64, 256])],
+            results: vec![td(Dtype::F32, &[1, 64, 64])],
+            attrs: vec![("scale".into(), AttrValue::F64(0.125))],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(l4_plan) = plan_region(&l4_req).unwrap() else {
+            panic!("L4 101376 B D=256 S=64 H=2 must be accepted");
+        };
+        let l4_compiled = compile_kernel(&with_layouts(&l4_req, &l4_plan)).unwrap();
+        assert!(l4_compiled.launches[0].shared_memory_bytes <= 101_376);
+
+        let big_req = RegionPlanRequest {
+            composite_name: COMPOSITE_INDEXER_SCORES.into(),
+            composite_version: 1,
+            target: dev,
+            operands: vec![
+                td(Dtype::Bf16, &[65_536, 1, 1, 16]),
+                td(Dtype::Bf16, &[65_536, 1, 16]),
+                td(Dtype::U32, &[65_536]),
+                td(Dtype::U32, &[1]),
+            ],
+            results: vec![td(Dtype::F32, &[65_536, 1, 1])],
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(1.0)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("has_offset".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(big_plan) = plan_region(&big_req).unwrap() else {
+            panic!("B=65536 U32 live/offset must be accepted");
+        };
+        let big_dec = IndexerPlan::decode(&big_plan.backend_config).unwrap();
+        assert_eq!(big_dec.spec.live, Some(IndexerIntKind::U32));
+        assert_eq!(big_dec.spec.offset, Some(IndexerIntKind::U32));
+        let big_compiled = compile_kernel(&with_layouts(&big_req, &big_plan)).unwrap();
+        assert_eq!(big_compiled.launches[0].grid_dims, [65_536, 1, 1]);
+
+        // 4. Invalid contracts decline cleanly: FP32 input, mismatched dtypes, total_keys > capacity.
         let fp32_req = RegionPlanRequest {
             operands: vec![td(Dtype::F32, &[2, 64, 8, 64]), td(Dtype::F32, &[2, 256, 64]), td(Dtype::S32, &[2]), td(Dtype::S32, &[1])],
             ..dense_req.clone()

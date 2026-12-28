@@ -5226,7 +5226,11 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 shape,
                 keys_chunk,
                 paged,
-                (true, true, false),
+                (
+                    Some(rime_ptx::codegen::attention::indexer::IndexerIntKind::S32),
+                    Some(rime_ptx::codegen::attention::indexer::IndexerIntKind::S32),
+                    false,
+                ),
             );
             let k = rime_ptx::codegen::attention::indexer::emit_indexer_scores_ptx_with_facts(spec, facts)
                 .unwrap_or_else(|why| panic!("{label} ({sm}): {why:?}"));

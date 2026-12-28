@@ -33,6 +33,36 @@ pub struct IndexerPages {
     pub max_pages: u32,
 }
 
+/// Signedness of optional 32-bit integer control operands (`live`, `offset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexerIntKind {
+    S32,
+    U32,
+}
+
+impl IndexerIntKind {
+    const fn dtype_bit(self) -> u16 {
+        match self {
+            Self::S32 => dtype_bit(BufferDType::S32),
+            Self::U32 => dtype_bit(BufferDType::U32),
+        }
+    }
+
+    const fn widen_to_s64(self) -> &'static str {
+        match self {
+            Self::S32 => "cvt.s64.s32",
+            Self::U32 => "cvt.u64.u32",
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::S32 => "s",
+            Self::U32 => "u",
+        }
+    }
+}
+
 /// Complete specification of a `rime.indexer_scores` kernel launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndexerScoresSpec {
@@ -45,9 +75,16 @@ pub struct IndexerScoresSpec {
     pub total_keys: u32,
     pub chunk: u32,
     pub paged: Option<IndexerPages>,
-    pub has_live: bool,
-    pub has_offset: bool,
+    pub live: Option<IndexerIntKind>,
+    pub offset: Option<IndexerIntKind>,
     pub uses_pdl: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridMapping {
+    Normal,
+    Swapped,
+    Flat,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,7 +112,9 @@ struct IndexerLayout {
     smem_bytes: u32,
     q_tiles: u32,
     k_tiles: u32,
-    grid_x: u32,
+    tile_grid: u32,
+    grid_mapping: GridMapping,
+    grid: [u32; 3],
 }
 
 impl IndexerScoresSpec {
@@ -86,65 +125,21 @@ impl IndexerScoresSpec {
         (rows, queries, heads, width): (u32, u32, u32, u32),
         (total_keys, chunk): (u32, u32),
         paged: Option<IndexerPages>,
-        (has_live, has_offset, uses_pdl): (bool, bool, bool),
+        (live, offset, uses_pdl): (Option<IndexerIntKind>, Option<IndexerIntKind>, bool),
     ) -> Self {
-        Self { target_sm, dtype, rows, queries, heads, width, total_keys, chunk, paged, has_live, has_offset, uses_pdl }
+        Self { target_sm, dtype, rows, queries, heads, width, total_keys, chunk, paged, live, offset, uses_pdl }
     }
 
-    fn layout(self) -> Result<IndexerLayout, AttentionPlanError> {
-        if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16) {
-            return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
-        }
-        if self.rows == 0
-            || self.queries == 0
-            || self.heads == 0
-            || self.width == 0
-            || self.total_keys == 0
-            || self.chunk == 0
-            || self.total_keys > i32::MAX as u32
-            || self.chunk > i32::MAX as u32
-        {
-            return Err(AttentionPlanError::InvalidDimensions);
-        }
-        if let Some(p) = self.paged {
-            if p.num_pages == 0
-                || p.page_size == 0
-                || p.max_pages == 0
-                || u64::from(self.total_keys) > u64::from(p.max_pages).saturating_mul(u64::from(p.page_size))
-            {
-                return Err(AttentionPlanError::InvalidDimensions);
-            }
-        }
-        let d_pad_16 = align_up(self.width, 16);
-        if d_pad_16 == 0 || d_pad_16 < self.width {
-            return Err(AttentionPlanError::InvalidDimensions);
-        }
-        let pack_heads = self.queries == 1 && self.heads > 1;
-        let h_step = if pack_heads { 16u32 } else { 1u32 };
-        let head_iters = self.heads.div_ceil(h_step);
-        let (block_k, k_chunk, k_resident, d_pad) = if d_pad_16 <= 128 {
-            (128u32, d_pad_16, true, d_pad_16)
-        } else if d_pad_16 <= 256 {
-            (64u32, d_pad_16, true, d_pad_16)
-        } else {
-            let d_pad_64 = align_up(self.width, 64);
-            if d_pad_64 == 0 || d_pad_64 < self.width {
-                return Err(AttentionPlanError::InvalidDimensions);
-            }
-            (64u32, 64u32, false, d_pad_64)
-        };
-        let block_m = if pack_heads || self.queries <= 16 {
-            16u32
-        } else if self.queries <= 32 {
-            32u32
-        } else {
-            64u32
-        };
+    fn try_layout_candidate(
+        self,
+        (pack_heads, h_step, head_iters): (bool, u32, u32),
+        (block_m, block_k, k_chunk, k_resident, d_pad): (u32, u32, u32, bool, u32),
+    ) -> Result<IndexerLayout, AttentionPlanError> {
         let (m_warps, n_warps) = match (block_m, block_k) {
             (16, _) => (1u32, 4u32),
             (_, 128) => (2u32, 4u32),
             (_, 64) => (2u32, 2u32),
-            _ => unreachable!(),
+            _ => return Err(AttentionPlanError::TileUnsupportedOnFamily),
         };
         let threads = m_warps * n_warps * 32;
         let m_tiles = (block_m / m_warps) / 16;
@@ -168,10 +163,16 @@ impl IndexerScoresSpec {
         let smem_bytes = sm.bytes();
         let q_tiles = if pack_heads { 1 } else { self.queries.div_ceil(block_m) };
         let k_tiles = self.chunk.div_ceil(block_k);
-        let grid_x = q_tiles
-            .checked_mul(k_tiles)
-            .filter(|&g| g <= CUDA_MAX_GRID_X && self.rows <= CUDA_MAX_GRID_YZ)
-            .ok_or(AttentionPlanError::InvalidDimensions)?;
+        let tile_grid = q_tiles.checked_mul(k_tiles).ok_or(AttentionPlanError::InvalidDimensions)?;
+        let (grid_mapping, grid) = if self.rows <= CUDA_MAX_GRID_YZ && tile_grid <= CUDA_MAX_GRID_X {
+            (GridMapping::Normal, [tile_grid, self.rows, 1])
+        } else if self.rows <= CUDA_MAX_GRID_X && tile_grid <= CUDA_MAX_GRID_YZ {
+            (GridMapping::Swapped, [self.rows, tile_grid, 1])
+        } else if let Some(flat) = self.rows.checked_mul(tile_grid).filter(|&g| g <= CUDA_MAX_GRID_X) {
+            (GridMapping::Flat, [flat, 1, 1])
+        } else {
+            return Err(AttentionPlanError::InvalidDimensions);
+        };
         Ok(IndexerLayout {
             pack_heads,
             block_m,
@@ -196,8 +197,82 @@ impl IndexerScoresSpec {
             smem_bytes,
             q_tiles,
             k_tiles,
-            grid_x,
+            tile_grid,
+            grid_mapping,
+            grid,
         })
+    }
+
+    fn layout(self, max_smem_bytes: u32) -> Result<IndexerLayout, AttentionPlanError> {
+        if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16) {
+            return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        }
+        if self.rows == 0
+            || self.queries == 0
+            || self.heads == 0
+            || self.width == 0
+            || self.total_keys == 0
+            || self.chunk == 0
+            || self.total_keys > i32::MAX as u32
+            || self.chunk > i32::MAX as u32
+        {
+            return Err(AttentionPlanError::InvalidDimensions);
+        }
+        if let Some(p) = self.paged {
+            if p.num_pages == 0
+                || p.num_pages > i32::MAX as u32
+                || p.page_size == 0
+                || p.max_pages == 0
+                || u64::from(self.total_keys) > u64::from(p.max_pages).saturating_mul(u64::from(p.page_size))
+            {
+                return Err(AttentionPlanError::InvalidDimensions);
+            }
+        }
+        let d_pad_16 = align_up(self.width, 16);
+        if d_pad_16 == 0 || d_pad_16 < self.width {
+            return Err(AttentionPlanError::InvalidDimensions);
+        }
+        let pack_heads = self.queries == 1 && self.heads > 1;
+        let h_step = if pack_heads { 16u32 } else { 1u32 };
+        let head_iters = self.heads.div_ceil(h_step);
+        let pref_m = if pack_heads || self.queries <= 16 {
+            16u32
+        } else if self.queries <= 32 {
+            32u32
+        } else {
+            64u32
+        };
+        let m_ladder: &[u32] = match pref_m {
+            64 => &[64, 32, 16],
+            32 => &[32, 16],
+            _ => &[16],
+        };
+        // Prefer K-resident (loaded once across all H heads) with largest fitting query tile,
+        // stepping down block_k / block_m and falling back to 2-stage 64-col streaming to fit hardware SMEM.
+        let mut candidates: Vec<(u32, u32, u32, bool, u32)> = Vec::new();
+        if d_pad_16 <= 256 {
+            let k_ladder: &[u32] = if d_pad_16 <= 128 { &[128, 64] } else { &[64] };
+            for &bk in k_ladder {
+                for &bm in m_ladder {
+                    candidates.push((bm, bk, d_pad_16, true, d_pad_16));
+                }
+            }
+        }
+        let d_pad_64 = align_up(self.width, 64);
+        if d_pad_64 >= 128 && d_pad_64 >= self.width {
+            for &bm in m_ladder {
+                candidates.push((bm, 64, 64, false, d_pad_64));
+            }
+        }
+        let mut last_err = AttentionPlanError::SmemBudgetExceeded;
+        for cand in candidates {
+            match self.try_layout_candidate((pack_heads, h_step, head_iters), cand) {
+                Ok(lay) if lay.smem_bytes <= max_smem_bytes => return Ok(lay),
+                Ok(_) => last_err = AttentionPlanError::SmemBudgetExceeded,
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 }
 
@@ -223,7 +298,7 @@ pub fn plan_indexer_scores_with_facts(
     spec: IndexerScoresSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
-    let lay = spec.layout()?;
+    let lay = spec.layout(facts.max_smem_bytes)?;
     let in_mask = dtype_bit(buffer_dtype(spec.dtype));
     let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
@@ -235,11 +310,11 @@ pub fn plan_indexer_scores_with_facts(
     } else {
         operands.push(("p_k", fixed_buffer(in_mask, &[spec.rows, spec.total_keys, spec.width])));
     }
-    if spec.has_live {
-        operands.push(("p_live", fixed_buffer(i32_mask, &[spec.rows])));
+    if let Some(kind) = spec.live {
+        operands.push(("p_live", fixed_buffer(kind.dtype_bit(), &[spec.rows])));
     }
-    if spec.has_offset {
-        operands.push(("p_offset", fixed_buffer(i32_mask, &[1])));
+    if let Some(kind) = spec.offset {
+        operands.push(("p_offset", fixed_buffer(kind.dtype_bit(), &[1])));
     }
     let mut params: Vec<PtxParam> = operands.iter().map(|(n, _)| pointer(n)).collect();
     params.push(pointer("p_out"));
@@ -257,7 +332,7 @@ pub fn plan_indexer_scores_with_facts(
         zeroed_ret_indices: Vec::new(),
         required_block: [lay.threads, 1, 1],
         required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::Fixed(lay.grid_x), GridDimRule::Fixed(spec.rows), GridDimRule::Fixed(1)],
+        grid_rules: lay.grid.map(GridDimRule::Fixed),
         smem_bytes: lay.smem_bytes,
         subbyte_fp4: false,
         tma_expectations: Vec::new(),
@@ -313,8 +388,8 @@ pub fn plan_indexer_scores_with_facts(
         spec.total_keys,
         spec.chunk,
         if spec.paged.is_some() { "_pg" } else { "" },
-        if spec.has_live { "_lv" } else { "" },
-        if spec.has_offset { "_off" } else { "" },
+        spec.live.map_or(String::new(), |k| format!("_lv{}", k.tag())),
+        spec.offset.map_or(String::new(), |k| format!("_off{}", k.tag())),
     );
     Ok(PlannedAttentionKernel {
         target_sm: spec.target_sm,
@@ -600,7 +675,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_indexer_scores_with_facts(spec, facts)?;
-    let lay = spec.layout()?;
+    let lay = spec.layout(facts.max_smem_bytes)?;
     let vec8 = spec.width.is_multiple_of(8);
     let dot_regs = lay.m_tiles * lay.n_tiles * 4;
     let sum_regs = if lay.pack_heads { lay.n_tiles * 2 } else { dot_regs };
@@ -622,9 +697,15 @@ pub fn emit_indexer_scores_ptx_with_facts(
         "shr.u32 %r_lm_bc, %r_lane, 3;".into(),
         "and.b32 %r_lm_bc, %r_lm_bc, 1;".into(),
         "shl.b32 %r_lm_bc, %r_lm_bc, 4;".into(),
-        "mov.u32 %r_bx, %ctaid.x;".into(),
-        "mov.u32 %r_batch, %ctaid.y;".into(),
     ]);
+    match lay.grid_mapping {
+        GridMapping::Normal => body.extend(["mov.u32 %r_bx, %ctaid.x;".into(), "mov.u32 %r_batch, %ctaid.y;".into()]),
+        GridMapping::Swapped => body.extend(["mov.u32 %r_batch, %ctaid.x;".into(), "mov.u32 %r_bx, %ctaid.y;".into()]),
+        GridMapping::Flat => {
+            body.push("mov.u32 %r_idx, %ctaid.x;".into());
+            emit_div_rem_const(&mut body, "%r_batch", "%r_bx", "%r_idx", lay.tile_grid);
+        }
+    }
     emit_div_rem_const(&mut body, "%r_mw", "%r_nw", "%r_warp", lay.n_warps);
     if lay.q_tiles == 1 {
         body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
@@ -652,24 +733,24 @@ pub fn emit_indexer_scores_ptx_with_facts(
             "cvta.to.global.u64 %rd_tbl, %rd_tbl;".into(),
         ]);
     }
-    if spec.has_offset {
+    if let Some(off_kind) = spec.offset {
         body.extend([
             "ld.param.u64 %rd_off_p, [p_offset];".into(),
             "cvta.to.global.u64 %rd_off_p, %rd_off_p;".into(),
             "ld.global.u32 %r_off, [%rd_off_p];".into(),
-            "cvt.s64.s32 %rd_off64, %r_off;".into(),
+            format!("{} %rd_off64, %r_off;", off_kind.widen_to_s64()),
         ]);
     } else {
         body.push("mov.u64 %rd_off64, 0;".into());
     }
-    if spec.has_live {
+    if let Some(live_kind) = spec.live {
         body.extend([
             "ld.param.u64 %rd_live, [p_live];".into(),
             "cvta.to.global.u64 %rd_live, %rd_live;".into(),
             "mul.wide.u32 %rd_tmp, %r_batch, 4;".into(),
             "add.u64 %rd_ptr, %rd_live, %rd_tmp;".into(),
             "ld.global.u32 %r_live, [%rd_ptr];".into(),
-            "cvt.s64.s32 %rd_live64, %r_live;".into(),
+            format!("{} %rd_live64, %r_live;", live_kind.widen_to_s64()),
             "cvt.u64.u32 %rd_tmp, %r_k0;".into(),
             "add.u64 %rd_base64, %rd_off64, %rd_tmp;".into(),
             "setp.ge.s64 %p_skip, %rd_base64, %rd_live64;".into(),
@@ -690,7 +771,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
         format!("setp.lt.s64 %p_col, %rd_key64, {};", spec.total_keys),
         "and.pred %p_ok, %p_ok, %p_col;".into(),
     ]);
-    if spec.has_live {
+    if spec.live.is_some() {
         body.extend([
             "setp.lt.s64 %p_col, %rd_key64, %rd_live64;".into(),
             "and.pred %p_ok, %p_ok, %p_col;".into(),
@@ -985,7 +1066,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
             }
         }
     }
-    if spec.has_live {
+    if spec.live.is_some() {
         let out_rows = if lay.pack_heads { 1 } else { lay.block_m };
         let z_total = out_rows * lay.block_k;
         let z_loop = z_total > lay.threads;
@@ -1121,7 +1202,7 @@ mod tests {
                 (rows, queries, heads, width),
                 (total_keys, chunk),
                 paged,
-                (has_live, offset != 0, false),
+                (has_live.then_some(IndexerIntKind::S32), (offset != 0).then_some(IndexerIntKind::S32), false),
             );
             let emitted = emit_indexer_scores_ptx_with_facts(spec, facts)
                 .unwrap_or_else(|e| panic!("{tag}: {e:?}"));
@@ -1226,5 +1307,103 @@ mod tests {
                 }
             }
         }
+
+        // Behavioral high-bit U32 (`offset=0xffff_ffff` must NOT wrap to -1; `live=0xffff_ffff` must NOT skip)
+        // and out-of-range page IDs (`-1` and `num_pages` must mask to exact 0.0 without OOB reads).
+        let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let (q_bytes, q64) = to_narrow_bytes(&vec![1.0f32; 16], MmaDType::Bf16);
+        let (k_bytes, k64) = to_narrow_bytes(&vec![2.0f32; 32], MmaDType::Bf16);
+        let u32_off_spec = IndexerScoresSpec::new(
+            TargetSm::Sm100a,
+            MmaDType::Bf16,
+            (1, 1, 1, 16),
+            (2, 2),
+            None,
+            (Some(IndexerIntKind::U32), Some(IndexerIntKind::U32), false),
+        );
+        let u32_em = emit_indexer_scores_ptx_with_facts(u32_off_spec, sm100).unwrap();
+        let u32_run = |live_w: u32, off_w: u32| -> Vec<f32> {
+            let args = [
+                ("p_q", Argument::Buffer { buffer: 0, first: 0 }),
+                ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
+                ("p_live", Argument::Buffer { buffer: 2, first: 0 }),
+                ("p_offset", Argument::Buffer { buffer: 3, first: 0 }),
+                ("p_out", Argument::Buffer { buffer: 4, first: 0 }),
+                ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
+            ];
+            let res = numbers::launch(
+                &u32_em,
+                &args,
+                vec![
+                    q_bytes.clone(),
+                    k_bytes.clone(),
+                    live_w.to_le_bytes().to_vec(),
+                    off_w.to_le_bytes().to_vec(),
+                    vec![0xabu8; 8],
+                ],
+            )
+            .unwrap();
+            res.buffers[4].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect()
+        };
+        assert_eq!(u32_run(u32::MAX, u32::MAX), vec![0.0, 0.0], "U32 offset=0xffffffff must not wrap to key 0");
+        let dot_want: f32 = (0..16).map(|d| (q64[d] * k64[d]) as f32).sum();
+        assert_eq!(u32_run(u32::MAX, 0), vec![dot_want, dot_want], "U32 live=0xffffffff must keep all keys");
+
+        // Invalid page IDs (`-1` and `num_pages`) alongside one valid page (`0`).
+        let pg_spec = IndexerScoresSpec::new(
+            TargetSm::Sm100a,
+            MmaDType::Bf16,
+            (1, 1, 1, 16),
+            (12, 12),
+            Some(IndexerPages { num_pages: 1, page_size: 4, max_pages: 3 }),
+            (None, None, false),
+        );
+        let pg_em = emit_indexer_scores_ptx_with_facts(pg_spec, sm100).unwrap();
+        let (pool_bytes, _) = to_narrow_bytes(&vec![2.0f32; 4 * 16], MmaDType::Bf16);
+        let pg_args = [
+            ("p_q", Argument::Buffer { buffer: 0, first: 0 }),
+            ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
+            ("p_table", Argument::Buffer { buffer: 2, first: 0 }),
+            ("p_out", Argument::Buffer { buffer: 3, first: 0 }),
+            ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
+        ];
+        let pg_out = numbers::launch(
+            &pg_em,
+            &pg_args,
+            vec![q_bytes, pool_bytes, i32_bytes(&[-1, 0, 1]), vec![0xabu8; 12 * 4]],
+        )
+        .unwrap();
+        let pg_got: Vec<f32> = pg_out.buffers[3].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        assert_eq!(&pg_got[0..4], &[0.0; 4], "negative page id must score 0.0");
+        assert_eq!(&pg_got[4..8], &[dot_want; 4], "valid page 0 must compute exact score");
+        assert_eq!(&pg_got[8..12], &[0.0; 4], "page id == num_pages must score 0.0");
+
+        // Low-SMEM A10/L4 (`101,376 B`) with `S=64, H=2, D=256` (dense and paged) adapts tile to fit SMEM,
+        // and large batch (`B=65,536`) uses swapped X/Y grid cleanly.
+        let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        for paged in [None, Some(IndexerPages { num_pages: 8, page_size: 16, max_pages: 4 })] {
+            let low_smem = IndexerScoresSpec::new(
+                TargetSm::Sm89,
+                MmaDType::Bf16,
+                (1, 64, 2, 256),
+                (64, 64),
+                paged,
+                (None, None, false),
+            );
+            let planned = plan_indexer_scores_with_facts(low_smem, sm89).expect("L4 D=256 must fit <= 101376 B");
+            assert!(planned.formal_abi.smem_bytes <= sm89.max_smem_bytes);
+            assert!(emit_indexer_scores_ptx_with_facts(low_smem, sm89).is_ok());
+        }
+        let big_b = IndexerScoresSpec::new(
+            TargetSm::Sm100a,
+            MmaDType::Bf16,
+            (65_536, 1, 1, 16),
+            (1, 1),
+            None,
+            (None, None, false),
+        );
+        let big_plan = plan_indexer_scores_with_facts(big_b, sm100).expect("B=65536 must be accepted via batch-on-X");
+        assert_eq!(big_plan.formal_abi.grid_rules, [GridDimRule::Fixed(65_536), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]);
+        assert!(emit_indexer_scores_ptx_with_facts(big_b, sm100).is_ok());
     }
 }
