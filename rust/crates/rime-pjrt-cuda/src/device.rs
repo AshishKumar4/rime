@@ -2443,7 +2443,7 @@ mod tests {
         let dev = cuda.device(0).expect("device 0");
         const TENSOR: u64 = 1 << 20; // 1 MiB
         const EXTRA: u64 = 8 << 20; // 8 MiB
-        let (src, dst, mut graph) = {
+        let (src, dst, graph) = {
             let mut stream = lock(&dev.work);
             let mut step = Step::new();
             let [a, b] = [0; 2].map(|_| step.argument(BufferDType::U8, &[TENSOR]).unwrap());
