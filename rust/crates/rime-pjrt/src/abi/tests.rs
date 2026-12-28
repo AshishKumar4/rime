@@ -836,7 +836,9 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
         fn allocate(&self, d: i64, s: Space, b: usize) -> Result<Arc<dyn crate::client::Memory>, Error> {
             self.0.allocate(d, s, b)
         }
-        fn load(&self, c: Arc<Compiled>, t: crate::cluster::Team) -> Result<Arc<dyn crate::client::Loaded>, Error> {
+        fn load(
+            &self, c: Arc<crate::compile::Compiled>, t: crate::cluster::Team,
+        ) -> Result<Arc<dyn crate::client::Loaded>, Error> {
             self.0.load(c, t)
         }
         fn view(
