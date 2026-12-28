@@ -2124,7 +2124,8 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     16 ≤ p.value_block.val ∧ p.value_block.val ≤ 128 ∧ p.value_block.val % 16 = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     req.batch.val * req.num_heads.val ≤ 2147483647 ∧
-    req.value_dim.val / p.value_block.val ≤ 65535 ∧
+    req.value_dim.val / p.value_block.val ≤
+      (if req.batch.val * req.num_heads.val ≤ 65535 then 2147483647 else 65535) ∧
     p.smem_bytes.val = residentBytes facts false req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val req.value_dim.val false +
       (if p.stages.val ≤ 1 then 0 else
         residentStageBytes facts req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val) ∧
@@ -3560,8 +3561,12 @@ private theorem plan_chunk_bwd_core_spec
                             smem_bytes, tmem_columns, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
                             v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                      else do
-                       let i3 ← req.value_dim / value_block
-                       if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                       let i3 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                       let v_limit ←
+                         if bh ≤ i3 then ok codegen.recurrence.plan.CUDA_MAX_GRID_X
+                         else ok codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                       let i4 ← req.value_dim / value_block
+                       if i4 > v_limit then
                          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                        else
                          ok (core.result.Result.Ok
@@ -3591,8 +3596,12 @@ private theorem plan_chunk_bwd_core_spec
                           smem_bytes, tmem_columns, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
                           v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                    else do
-                     let i3 ← req.value_dim / value_block
-                     if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                     let i3 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                     let v_limit ←
+                       if bh ≤ i3 then ok codegen.recurrence.plan.CUDA_MAX_GRID_X
+                       else ok codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                     let i4 ← req.value_dim / value_block
+                     if i4 > v_limit then
                        ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                      else
                        ok (core.result.Result.Ok
@@ -3660,8 +3669,11 @@ private theorem plan_chunk_bwd_core_spec
                   dsimp only at hr
                   obtain ⟨hst1, hst2, hst_wy, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm128, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
                   change (do
-                    let i3 ← req.value_dim / vb
-                    if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                    let v_limit ← if bh ≤ UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                        ok codegen.recurrence.plan.CUDA_MAX_GRID_X
+                      else ok codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                    let i4 ← req.value_dim / vb
+                    if i4 > v_limit then
                       ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                     else
                       ok (core.result.Result.Ok
@@ -3669,15 +3681,37 @@ private theorem plan_chunk_bwd_core_spec
                            conv_width := 0#u32, stages := st, threads_per_block := 128#u32,
                            smem_bytes := sm, tmem_columns := tm, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
                            v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))) ⦃ _ ⦄
+                  have hvlim : (if bh ≤ UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                      ok codegen.recurrence.plan.CUDA_MAX_GRID_X
+                    else ok codegen.recurrence.plan.CUDA_MAX_GRID_YZ) ⦃ l =>
+                      l.val = if req.batch.val * req.num_heads.val ≤ 65535 then 2147483647 else 65535 ⦄ := by
+                    have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
+                    have h2 : (UScalar.cast .U64 req.num_heads).val = req.num_heads.val := by scalar_tac
+                    have hgyv : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val = 65535 := by
+                      have : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
+                      scalar_tac
+                    have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
+                    have hgy : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
+                    by_cases hle : bh ≤ UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                    · have hnat : req.batch.val * req.num_heads.val ≤ 65535 := by
+                        have : bh.val ≤ 65535 := by scalar_tac
+                        rw [hbh, h1, h2] at this; omega
+                      simp only [hle, hnat, ↓reduceIte, WP.spec_ok, hgx]
+                    · have hnat : ¬ req.batch.val * req.num_heads.val ≤ 65535 := by
+                        have : bh.val > 65535 := by scalar_tac
+                        rw [hbh, h1, h2] at this; omega
+                      simp only [hle, hnat, ↓reduceIte, WP.spec_ok, hgy]
+                  apply WP.spec_bind hvlim
+                  intro v_limit hvlim_eq
                   have hvb_pos : vb.val > 0 := by omega
                   step as ⟨i3, hi3⟩
-                  by_cases hgy : i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                  by_cases hgy : i3 > v_limit
                   · simp only [hgy, ↓reduceIte, WP.spec_ok]
                   · simp only [hgy, ↓reduceIte, WP.spec_ok]; unfold RecurrencePlanOk
-                    have hi3_le : req.value_dim.val / vb.val ≤ 65535 := by
-                      have hgyv : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
-                      have : i3.val ≤ codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
-                      rw [hi3] at this; omega
+                    have hi3_le : req.value_dim.val / vb.val ≤
+                        (if req.batch.val * req.num_heads.val ≤ 65535 then 2147483647 else 65535) := by
+                      have : i3.val ≤ v_limit.val := by scalar_tac
+                      rw [hi3, hvlim_eq] at this; exact this
                     exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
                       by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
                       (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),

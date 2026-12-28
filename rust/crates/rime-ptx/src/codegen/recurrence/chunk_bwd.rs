@@ -301,9 +301,15 @@ impl ChunkRecurrenceBwdSpec {
         if self.token_tape { "_ht16" } else { "" }
     }
 
+    /// Head-wide gates retain a second bf16 term in the state adjoint (`req`-only predicate shared
+    /// between `select_recurrence_tile` and `plan_chunk_bwd_dq_dh_internal`).
+    pub const fn split_head_gate_req(req: RecurrencePlanRequest) -> bool {
+        matches!(req.dtype, MmaDType::Bf16) && matches!(req.decay, DecayKind::PerHead)
+    }
+
     /// Head-wide gates retain a second bf16 term in the state adjoint.
     pub const fn split_head_gate(&self) -> bool {
-        matches!(self.req.dtype, MmaDType::Bf16) && matches!(self.req.decay, DecayKind::PerHead)
+        Self::split_head_gate_req(self.req)
     }
 
     /// A stage accepts exactly the options it implements: a tape in the tokens' dtype is a launch's that stores
@@ -1775,7 +1781,7 @@ pub(super) fn derive_dq_dh_layout(
     }
     let score_tape = spec.is_some_and(|s| s.score_tape);
     let uses_tma = spec.is_some_and(|s| uses_chunk_tma(facts.family, s));
-    let split_head_gate = spec.is_some_and(|s| s.split_head_gate());
+    let split_head_gate = ChunkRecurrenceBwdSpec::split_head_gate_req(req);
     let mut staged_w = layout.w_off != layout.s_off;
     let mut staged_s = false;
     // Keywise decay: pull `W` (and `S` when `score_tape=true`) into each async ring stage
@@ -2228,7 +2234,8 @@ pub fn emit_scaled_query_adjoint(
     emit_non_bw_lane_setup(&mut body);
 
     // Initialize `smem_dh_f32[dk_pad, bv]` from `p_dh_final[bh, :, v_off..]` or `0.0`.
-    body.push(format!("mul.wide.u32 %rd_dh_bh, %r_bh, {};", dk * dv * 4));
+    body.push("cvt.u64.u32 %rd_dh_bh, %r_bh;".into());
+    body.push(format!("mul.lo.u64 %rd_dh_bh, %rd_dh_bh, {};", u64::from(dk) * u64::from(dv) * 4));
     body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
     let tape_bytes = spec.tape_dtype().element_bytes();
     body.push(format!("mul.wide.u32 %rd_voff_tape, %r_voff, {tape_bytes};"));
@@ -2419,7 +2426,7 @@ pub fn emit_scaled_query_adjoint(
         body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
         body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
         body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", dk * dv * tape_bytes));
+        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", u64::from(dk) * u64::from(dv) * u64::from(tape_bytes)));
         body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_dhc_c;".into());
         body.push("add.u64 %rd_dhc_c, %rd_dhc_c, %rd_voff_tape;".into());
         if spec.requested_chunks > 0 {

@@ -1496,7 +1496,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         format!("add.u32 %r_carry_addr, %r_smem_base, {};", layout.h32_off),
         format!("add.u32 %r_h16_addr, %r_smem_base, {};", layout.h16_off),
         // The head's state block and the values' block of the head's tokens.
-        format!("mul.wide.u32 %rd_h_bh, %r_bh, {};", dk * dv * 4),
+        "cvt.u64.u32 %rd_h_bh, %r_bh;".into(),
+        format!("mul.lo.u64 %rd_h_bh, %rd_h_bh, {};", u64::from(dk) * u64::from(dv) * 4),
         "mul.wide.u32 %rd_voff4, %r_voff, 4;".into(),
         "add.u64 %rd_h_bh, %rd_h_bh, %rd_voff4;".into(),
         "mul.wide.u32 %rd_tmp, %r_voff, 2;".into(),
@@ -1753,7 +1754,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push("mul.wide.u32 %rd_hc_c, %r_bh, %r_NC;".into());
         body.push(format!("cvt.u64.u32 %rd_tmp, {chunk};"));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", dk * dv * tape_bytes));
+        body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", u64::from(dk) * u64::from(dv) * u64::from(tape_bytes)));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_hc;".into());
         // Empty chunks publish zeros and leave the live state intact.
         let documents = documents_within(spec);

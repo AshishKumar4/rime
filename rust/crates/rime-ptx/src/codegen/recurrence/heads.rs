@@ -256,10 +256,13 @@ fn emit_block_address(
     body.push(format!("add.u64 {dst}, {dst}, {voff_bytes};"));
 }
 
-/// The address of (%r_lr, %r_lc) in a state block or a chunk's tape.
+/// The address of (%r_lr, %r_lc) in a state block or a chunk's tape, using 64-bit
+/// offset arithmetic so large `value_dim` strides cannot overflow `u32`.
 pub(super) fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32, bytes: u32) {
-    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
-    body.push(format!("mul.wide.u32 %rd_off, %r_idx, {bytes};"));
+    body.push(format!("mul.wide.u32 %rd_off, %r_lr, {value_dim};"));
+    body.push("cvt.u64.u32 %rd_ptr, %r_lc;".into());
+    body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+    body.push(format!("mul.lo.u64 %rd_off, %rd_off, {bytes};"));
     body.push(format!("add.u64 %rd_ptr, {block}, %rd_off;"));
 }
 

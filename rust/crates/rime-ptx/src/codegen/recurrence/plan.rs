@@ -1290,8 +1290,15 @@ fn plan_chunk_bwd_mode(
     }
     let (stages, value_block, smem_bytes, tmem_columns) =
         pick_chunk_bwd_stages(req, facts, is_wy_key, chunk_size, striped)?;
-    if !is_wy_key && (req.value_dim / value_block) > CUDA_MAX_GRID_YZ {
-        return Err(RecurrencePlanError::InvalidDimensions);
+    if !is_wy_key {
+        let v_limit = if bh <= (CUDA_MAX_GRID_YZ as u64) {
+            CUDA_MAX_GRID_X
+        } else {
+            CUDA_MAX_GRID_YZ
+        };
+        if (req.value_dim / value_block) > v_limit {
+            return Err(RecurrencePlanError::InvalidDimensions);
+        }
     }
     Ok(RecurrenceLaunchPlan {
         family: facts.family,

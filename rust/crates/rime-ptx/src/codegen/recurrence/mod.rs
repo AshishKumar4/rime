@@ -2800,11 +2800,12 @@ mod tests {
         }
 
         // `select_recurrence_tile` and `plan_recurrence_chunk_bwd_dq_dh_with_facts` share one
-        // promoted layout (including `PerKeyDim` staged `W`), and huge `batch * heads > 65535`
-        // keeps `heads` on grid.x (within `CUDA_MAX_GRID_X`) rather than overflowing grid.y.
+        // promoted layout (both `PerKeyDim` staged `W` and `PerHead` BF16 split `dO` tiles),
+        // `batch * heads > 65535` keeps `heads` on grid.x (within `CUDA_MAX_GRID_X`), and
+        // `v_fastest` lifts `dv / bv` to `CUDA_MAX_GRID_X` with 64-bit head/state strides.
         {
             let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-            let req = RecurrencePlanRequest {
+            let base_req = RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdDqDh,
                 dtype: MmaDType::Bf16,
                 decay: DecayKind::PerKeyDim,
@@ -2825,8 +2826,7 @@ mod tests {
                 requested_chunk_size: 64,
                 requested_value_block: 32,
             };
-            let selected = select_recurrence_tile(req, sm90).unwrap();
-            let spec = ChunkRecurrenceBwdSpec {
+            let base_spec = |req: RecurrencePlanRequest| ChunkRecurrenceBwdSpec {
                 target_sm: TargetSm::Sm90a,
                 io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 0,
@@ -2841,15 +2841,40 @@ mod tests {
                 own: false,
                 req,
             };
-            let planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(spec, sm90).unwrap();
-            assert_eq!(selected.smem_bytes, planned.formal_abi.smem_bytes);
+            for decay in [DecayKind::PerKeyDim, DecayKind::PerHead] {
+                let req = RecurrencePlanRequest { decay, ..base_req };
+                let selected = select_recurrence_tile(req, sm90).unwrap();
+                let planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(base_spec(req), sm90).unwrap();
+                assert_eq!(selected.smem_bytes, planned.formal_abi.smem_bytes, "{decay:?}");
+            }
 
-            let huge = ChunkRecurrenceBwdSpec {
-                req: RecurrencePlanRequest { batch: 65_536, num_heads: 2, ..req },
-                ..spec
+            let huge_bh = RecurrencePlanRequest { batch: 65_536, num_heads: 2, ..base_req };
+            let huge_bh_planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(base_spec(huge_bh), sm90).unwrap();
+            assert_eq!(huge_bh_planned.formal_abi.grid_rules[1], crate::codegen::abi::GridDimRule::Fixed(2));
+
+            let wide_v = RecurrencePlanRequest {
+                decay: DecayKind::PerHead,
+                batch: 1,
+                num_heads: 1,
+                key_dim: 16,
+                value_dim: 1_048_576,
+                requested_value_block: 16,
+                ..base_req
             };
-            let huge_planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(huge, sm90).unwrap();
-            assert_eq!(huge_planned.formal_abi.grid_rules[1], crate::codegen::abi::GridDimRule::Fixed(2));
+            let wide_v_planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(base_spec(wide_v), sm90).unwrap();
+            assert_eq!(wide_v_planned.formal_abi.grid_rules[0], crate::codegen::abi::GridDimRule::Fixed(65_536));
+
+            let wide_stride = RecurrencePlanRequest {
+                decay: DecayKind::PerHead,
+                batch: 1,
+                num_heads: 1,
+                key_dim: 256,
+                value_dim: 4_194_304,
+                requested_value_block: 64,
+                ..base_req
+            };
+            let emitted = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(base_spec(wide_stride), sm90).unwrap();
+            assert!(emitted.ptx_text.contains("4294967296"), "64-bit head stride must not overflow u32");
         }
     }
 }
