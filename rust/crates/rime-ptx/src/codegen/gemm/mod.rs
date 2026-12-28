@@ -2083,10 +2083,12 @@ mod tests {
             };
             let hooks = Hooks::default();
             let direct = plan_stage4_gemm_hooked(spec, facts, hooks).unwrap().launch_plan.unwrap();
-            let cg = if direct.uses_cta_group_2 { 2u32 } else { 1u32 };
-            let np = super::plan::blackwell_a_mcast_peers(direct.family, cg, direct.cluster_ctas);
-            let ctas = m.div_ceil(direct.tile_m) * n.div_ceil(direct.tile_n).div_ceil(np) * direct.cluster_ctas.max(1);
-            assert!(ctas <= facts.multiprocessors && 2 * ctas > facts.multiprocessors);
+            let ctas = m.div_ceil(direct.tile_m) * n.div_ceil(direct.tile_n) * direct.cluster_ctas.max(1);
+            assert!(
+                ctas <= facts.multiprocessors && 2 * ctas > facts.multiprocessors,
+                "H100 {m}x{k}x{n}: ctas={ctas} sms={} plan={direct:?}",
+                facts.multiprocessors
+            );
             assert!(plan_stage4_gemm_pair(spec, facts, hooks).unwrap().is_none());
             let pinned = Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 2, ..spec.req }, ..spec };
             let pair = plan_stage4_gemm_pair(pinned, facts, hooks).unwrap().unwrap();
@@ -12009,11 +12011,16 @@ mod tests {
             }
         }
 
-        // 3. Verify H100 CM02 selects `2×1` cluster multicast (`tile_m = 256, cluster_ctas = 2`)
-        //    on C256 decode body (`256 × 4096 × 4096`) and prefill (`8448 × 4096 × 4096`).
+        // 3. Verify H100 CM02 keeps independent `cl = 1` tiles with `stages >= 3` on C256 decode
+        //    and large-M prefill (explicit `requested_tile_m = 256` above still exercises 2×1 mcast).
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let _ = BufferDType::Bf16;
-        for (m, n, k) in [(256u32, 4096u32, 4096u32), (256, 24576, 4096), (8448, 4096, 4096)] {
+        for (m, n, k) in [
+            (256u32, 4096u32, 4096u32),
+            (256, 6144, 4096),
+            (256, 24576, 4096),
+            (8448, 24576, 4096),
+        ] {
             let req = GemmPlanRequest {
                 kind: GemmKernelKind::Dense,
                 dtype: MmaDType::Bf16,
@@ -12034,10 +12041,9 @@ mod tests {
                 |_, _| Ok(()),
             )
             .unwrap();
-            assert_eq!(
-                (plan.tile_m, plan.cluster_ctas),
-                (256, 2),
-                "H100 CM02 must select 2×1 cluster multicast on {m}x{n}x{k}: got {plan:?}"
+            assert!(
+                plan.cluster_ctas == 1 && plan.stages >= 3,
+                "H100 CM02 must keep independent cl=1 stages>=3 on {m}x{n}x{k}: got {plan:?}"
             );
         }
         // 4. Legacy non-persistent `emit_gemm_ptx` on Hopper with `cluster_ctas = 2` keeps independent
@@ -12085,39 +12091,22 @@ mod tests {
         assert!(wo33.smem_bytes <= b300_wo.max_smem_bytes);
     }
 
-    /// Behavioral multi-CTA cluster PTX eval + B300 CM02 witness for Blackwell `tcgen05` cluster
-    /// TMA A-multicast (`cta_group::1` 2-CTA/4-CTA and `cta_group::2` 4-CTA/8-CTA): K-minor,
-    /// `b_kn`, SwiGLU, non-divisible N OOB peer clipping, ring wrap, and B300 decode/prefill cluster selection.
+    /// B300 (`sm_103a`, 148 SMs) CM02 regression witness across decode and large-M prefill/admission
+    /// shapes: cluster stays `cta_group` (`<= 2`), large-M picks wide `tile_n >= 128`, and MMA
+    /// K-depth calibration prevents narrow-N / deep-K (`tile_k > 128`) tile collapse.
     #[test]
-    fn blackwell_cluster_a_multicast_behavioral_ptx_eval() {
-        let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-
-        // 1. Multi-CTA behavioral PTX eval across 1-CTA (2/4 peers) and 2-CTA (2/4 peers) clusters.
-        for (tag, sms, m, n, k, tm, tn, ep, b_kn, want_cl, want_g2, req_stages) in [
-            ("g1_cl2_kminor_wrap", 2u32, 64u32, 128u32, 256u32, 64u32, 64u32, GemmEpilogue::Plain, false, 2u32, false, 2u32),
-            ("g1_cl4_bkn", 4, 64, 256, 128, 64, 64, GemmEpilogue::Plain, true, 4, false, 0),
-            ("g1_cl4_oob_n", 4, 64, 200, 128, 64, 64, GemmEpilogue::Plain, false, 4, false, 0),
-            ("g2_cl4_kminor_wrap", 4, 256, 256, 256, 256, 128, GemmEpilogue::Plain, false, 4, true, 2),
-            ("g2_cl4_swiglu_bkn", 4, 256, 256, 128, 256, 128, GemmEpilogue::SwigluPacked, true, 4, true, 0),
-            ("g2_cl8_kminor", 8, 256, 512, 128, 256, 128, GemmEpilogue::Plain, false, 8, true, 0),
+    fn b300_large_m_and_decode_cm02_plans_stay_wide_and_unclustered() {
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for (m, k, n, b_kn, min_tn) in [
+            (64u32, 12288u32, 4096u32, true, 64u32),
+            (256, 4096, 6144, true, 64),
+            (256, 4096, 24576, true, 128),
+            (4160, 4096, 4096, true, 128),
+            (8256, 12288, 4096, true, 128),
+            (16448, 4096, 4096, true, 128),
+            (16448, 4096, 6144, true, 128),
+            (16448, 4096, 24576, false, 128),
         ] {
-            let mut sm_facts = b300_full;
-            sm_facts.multiprocessors = sms;
-            let mut spec = mcast_stage4_spec(TargetSm::Sm103a, (m, n, k), (tm, tn, 0), (GemmOutputDType::Bf16, ep, b_kn));
-            spec.req.requested_stages = req_stages;
-            let out_n = if ep.is_gated_packed() { (n / 2) as usize } else { n as usize };
-            eval_dense_cluster_mcast_case(
-                tag,
-                spec,
-                sm_facts,
-                (want_cl, want_g2),
-                &[0, 31, 63, 128, 191, m as usize - 1],
-                &[0, 15, 63, 64, 127, 128, 192, out_n - 1],
-            );
-        }
-
-        // 2. B300 CM02 selects A-multicast clusters on decode (`down_256`, `out_256`, `gate_up_256`, `head_256`).
-        for (m, k, n) in [(256u32, 12288u32, 4096u32), (256, 4096, 4096), (256, 4096, 24576), (256, 4096, 151936)] {
             let req = GemmPlanRequest {
                 output_dtype: GemmOutputDType::Bf16,
                 m, n, k,
@@ -12127,17 +12116,17 @@ mod tests {
             };
             let (_, plan, _) = crate::codegen::cost::cheapest_gemm_request_for_layout(
                 req,
-                &b300_full,
-                (true, 1),
+                &b300,
+                (b_kn, 1),
                 GemmReads::NONE,
                 |_, _| Ok(()),
             )
             .unwrap();
             let cg = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-            let peers = super::plan::blackwell_a_mcast_peers(plan.family, cg, plan.cluster_ctas);
+            assert_eq!(plan.cluster_ctas, cg, "B300 {m}x{k}x{n} b_kn={b_kn} must keep cl=cta_group: {plan:?}");
             assert!(
-                peers >= 2,
-                "B300 CM02 must select Blackwell A-multicast on {m}x{k}x{n}: got {plan:?}"
+                plan.tile_n >= min_tn && plan.tile_k <= 128 && plan.stages >= 2,
+                "B300 {m}x{k}x{n} b_kn={b_kn} collapsed to skinny/deep tile: {plan:?}"
             );
         }
     }
@@ -15395,60 +15384,93 @@ mod tests {
             assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.stages), (want_tile.0, want_tile.1, want_tile.2, req_st));
         }
 
-        let gspec = |req| GroupedGemmSpec {
-            target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false,
-        };
-        let huge_wo_kern = emit_grouped_gmm_ptx_with_facts(
-            gspec(wo_req(GemmEpilogue::Plain, 1, 0xffff_fff8, 32, 1, 0, 0, 0)), b300,
-        ).unwrap();
-        // Run `huge_wo_kern` with an empty group `[0, 0]` and `p_n = 0xfffffff8` to verify
-        // runtime prefix/tile-count arithmetic executes cleanly with zero OOB accesses.
-        let _ = run_ptx_grid(
-            &huge_wo_kern.ptx_text, [1, 1], huge_wo_kern.threads_per_block, huge_wo_kern.smem_bytes,
-            &[
-                ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)), ("p_offsets", ParamVal::Buf(2)),
-                ("p_sfb", ParamVal::Buf(3)), ("p_out", ParamVal::Buf(4)), ("p_groups", ParamVal::U32(1)),
-                ("p_n", ParamVal::U32(0xffff_fff8)), ("p_k", ParamVal::U32(32)),
-                ("p_m_src", ParamVal::U32(0)), ("p_m_out", ParamVal::U32(0)),
-            ],
-            vec![vec![0u8; 64], vec![0u8; 64], s32_bytes(&[0, 0]), vec![0x38u8; 64], vec![0u8; 64]],
-        );
-        // Behavioral PTX check of `emit_pos_ceil_div_u32` and `emit_aligned_vec_in_bounds` at u32 wrap boundary.
+        // Exercise the actual production tile-count & v4 column-bounds emitters from `weight_only`
+        // and empty-TGMM `ring` directly at u32 wrap boundaries (`N=0xfffffff8`, `K=u32::MAX`).
         let mut wrap_body: Vec<String> = vec![
             "ld.param.u64 %rd_o, [p_out];".into(),
             "cvta.to.global.u64 %rd_o, %rd_o;".into(),
-            "ld.param.u32 %r_ext, [p_ext];".into(),
-            "ld.param.u32 %r_c0, [p_col_ok];".into(),
-            "ld.param.u32 %r_c1, [p_col_bad];".into(),
+            "ld.param.u32 %r_ldo, [p_ldo];".into(),
+            "ld.param.u32 %r_K, [p_k];".into(),
+            "ld.param.u32 %r_bcol, [p_bcol_ok];".into(),
+            "ld.param.u32 %r_kbase, [p_kbase];".into(),
         ];
-        super::grouped::emit_pos_ceil_div_u32(&mut wrap_body, "%r_tn", "%r_ext", 64);
-        super::grouped::emit_aligned_vec_in_bounds(&mut wrap_body, "%p_ok", "%r_tmp", "%r_c0", 64, "%r_ext");
-        super::grouped::emit_aligned_vec_in_bounds(&mut wrap_body, "%p_bad", "%r_tmp", "%r_c1", 64, "%r_ext");
+        super::weight_only::emit_wo_tile_counts(&mut wrap_body, 64, 32);
         wrap_body.extend([
-            "selp.u32 %r_v0, 1, 0, %p_ok;".into(),
-            "selp.u32 %r_v1, 1, 0, %p_bad;".into(),
+            "mov.u32 %r_v0, 1;".into(),
+        ]);
+        super::weight_only::emit_wo_v4_tile_in_bounds(&mut wrap_body, 64, "L_WO_OK_FB");
+        wrap_body.extend([
+            "bra L_WO_OK_DONE;".into(),
+            "L_WO_OK_FB:".into(),
+            "mov.u32 %r_v0, 0;".into(),
+            "L_WO_OK_DONE:".into(),
+            "ld.param.u32 %r_bcol, [p_bcol_bad];".into(),
+            "mov.u32 %r_v1, 1;".into(),
+        ]);
+        super::weight_only::emit_wo_v4_tile_in_bounds(&mut wrap_body, 64, "L_WO_BAD_FB");
+        wrap_body.extend([
+            "bra L_WO_BAD_DONE;".into(),
+            "L_WO_BAD_FB:".into(),
+            "mov.u32 %r_v1, 0;".into(),
+            "L_WO_BAD_DONE:".into(),
+            "ld.param.u32 %r_K, [p_tg_k];".into(),
+        ]);
+        super::ring::emit_tgmm_empty_col_limit(&mut wrap_body, 128, "L_TG_EXIT");
+        wrap_body.extend([
+            "mov.u32 %r_ch, 112;".into(),
+            "mov.u32 %r_v2, 1;".into(),
+        ]);
+        super::ring::emit_tgmm_empty_v4_check(&mut wrap_body, 8, "L_TG_OK_FB");
+        wrap_body.extend([
+            "bra L_TG_OK_DONE;".into(),
+            "L_TG_OK_FB:".into(),
+            "mov.u32 %r_v2, 0;".into(),
+            "L_TG_OK_DONE:".into(),
+            "mov.u32 %r_ch, 120;".into(),
+            "mov.u32 %r_v3, 1;".into(),
+        ]);
+        super::ring::emit_tgmm_empty_v4_check(&mut wrap_body, 8, "L_TG_BAD_FB");
+        wrap_body.extend([
+            "bra L_TG_EXIT;".into(),
+            "L_TG_BAD_FB:".into(),
+            "mov.u32 %r_v3, 0;".into(),
+            "L_TG_EXIT:".into(),
             "st.global.u32 [%rd_o], %r_tn;".into(),
-            "st.global.u32 [%rd_o + 4], %r_v0;".into(),
-            "st.global.u32 [%rd_o + 8], %r_v1;".into(),
+            "st.global.u32 [%rd_o + 4], %r_kt;".into(),
+            "st.global.u32 [%rd_o + 8], %r_v0;".into(),
+            "st.global.u32 [%rd_o + 12], %r_v1;".into(),
+            "st.global.u32 [%rd_o + 16], %r_v2;".into(),
+            "st.global.u32 [%rd_o + 20], %r_v3;".into(),
             "ret;".into(),
         ]);
+        let u32_param = |n: &str| crate::codegen::ir::PtxParam {
+            name: n.into(),
+            kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U32),
+        };
         let wrap_ptx = crate::codegen::ir::PtxModule {
             ptx_version: (8, 5),
             target_sm: TargetSm::Sm103a,
             kernels: vec![crate::codegen::ir::PtxKernel {
                 name: "wrap_check".into(),
                 params: vec![
-                    crate::codegen::ir::PtxParam { name: "p_out".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U64) },
-                    crate::codegen::ir::PtxParam { name: "p_ext".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U32) },
-                    crate::codegen::ir::PtxParam { name: "p_col_ok".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U32) },
-                    crate::codegen::ir::PtxParam { name: "p_col_bad".into(), kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U32) },
+                    crate::codegen::ir::PtxParam {
+                        name: "p_out".into(),
+                        kind: crate::codegen::ir::PtxParamKind::Scalar(crate::codegen::ir::PtxType::U64),
+                    },
+                    u32_param("p_ldo"), u32_param("p_k"), u32_param("p_bcol_ok"),
+                    u32_param("p_bcol_bad"), u32_param("p_tg_k"), u32_param("p_kbase"),
                 ],
                 directives: crate::codegen::ir::KernelDirectives::default(),
                 extern_shared_sym: None,
                 reg_decls: vec![
-                    crate::codegen::ir::PtxRegDecl::named(crate::codegen::ir::PtxType::Pred, &["%p_ok", "%p_bad"]),
-                    crate::codegen::ir::PtxRegDecl::named(crate::codegen::ir::PtxType::U32, &["%r_ext", "%r_c0", "%r_c1", "%r_tn", "%r_tmp", "%r_v0", "%r_v1"]),
+                    crate::codegen::ir::PtxRegDecl::named(crate::codegen::ir::PtxType::Pred, &["%p_v", "%p_col_ok"]),
+                    crate::codegen::ir::PtxRegDecl::named(
+                        crate::codegen::ir::PtxType::U32,
+                        &[
+                            "%r_ldo", "%r_K", "%r_bcol", "%r_kbase", "%r_tn", "%r_kt", "%r_tmp",
+                            "%r_gcol", "%r_ch", "%r_v0", "%r_v1", "%r_v2", "%r_v3",
+                        ],
+                    ),
                     crate::codegen::ir::PtxRegDecl::named(crate::codegen::ir::PtxType::U64, &["%rd_o"]),
                 ],
                 body: wrap_body.into(),
@@ -15459,20 +15481,21 @@ mod tests {
         let wrap_res = run_ptx_grid(
             &wrap_ptx, [1, 1], 1, 0,
             &[
-                ("p_out", ParamVal::Buf(0)), ("p_ext", ParamVal::U32(0xffff_fff8)),
-                ("p_col_ok", ParamVal::U32(0xffff_ff80)), ("p_col_bad", ParamVal::U32(0xffff_ffc0)),
+                ("p_out", ParamVal::Buf(0)),
+                ("p_ldo", ParamVal::U32(0xffff_fff8)),
+                ("p_k", ParamVal::U32(0xffff_ffe0)),
+                ("p_bcol_ok", ParamVal::U32(0xffff_ff80)),
+                ("p_bcol_bad", ParamVal::U32(0xffff_ffc0)),
+                ("p_tg_k", ParamVal::U32(u32::MAX)),
+                ("p_kbase", ParamVal::U32(0xffff_ff80)),
             ],
-            vec![vec![0u8; 12]],
+            vec![vec![0u8; 24]],
         );
         let got_u32 = |off| u32::from_le_bytes(wrap_res.buffers[0][off..off + 4].try_into().unwrap());
-        assert_eq!((got_u32(0), got_u32(4), got_u32(8)), (0x0400_0000, 1, 0));
-
-        let huge_tgmm_req = GemmPlanRequest {
-            kind: GemmKernelKind::GroupedTgmm, output_dtype: GemmOutputDType::Bf16,
-            m: 16, n: 128, k: u32::MAX, groups: 2, persistent: true, uses_pdl: false,
-            requested_splits: 1, ..base_stage4_req()
-        };
-        let _ = emit_grouped_tgmm_ptx_with_facts(gspec(huge_tgmm_req), b300).unwrap();
+        assert_eq!(
+            (got_u32(0), got_u32(4), got_u32(8), got_u32(12), got_u32(16), got_u32(20)),
+            (0x0400_0000, 0x07ff_ffff, 1, 0, 1, 0),
+        );
     }
 }
 

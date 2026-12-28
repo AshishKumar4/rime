@@ -1801,71 +1801,6 @@ pub const fn gemm_local_m(
     if div == 0 { tile_m } else { tile_m / div }
 }
 
-/// Adjacent N-tile peers sharing one multicast A tile on Blackwell `tcgen05`
-/// (`cluster_ctas / cta_group ∈ {1, 2, 4}` on `BlackwellTcgen05Tmem`, else `1`).
-pub const fn blackwell_a_mcast_peers(
-    exec_family: NvidiaIsaFamily,
-    cta_group: u32,
-    cluster_ctas: u32,
-) -> u32 {
-    if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && cta_group > 0
-        && cluster_ctas > cta_group
-        && cluster_ctas.is_multiple_of(cta_group)
-    {
-        cluster_ctas / cta_group
-    } else {
-        1
-    }
-}
-
-/// Whether a `cta_group * peers` cluster fits hardware limits, covers enough N-tiles, and keeps
-/// `>= 90%` SM fill on `sms` multiprocessors.
-fn mcast_cluster_fits(max_cluster: u32, sms: u32, tiles_n: u32, peers: u32, cta_group: u32) -> bool {
-    let cl = cta_group * peers;
-    if cl > max_cluster || cl > sms || tiles_n < peers {
-        return false;
-    }
-    if !tiles_n.is_multiple_of(peers) && tiles_n < peers * 4 {
-        return false;
-    }
-    (((sms / cl) * cl) as u64) * 10 >= (sms as u64) * 9
-}
-
-/// Selects the portable cluster size (`cta_group * n_peers` with `n_peers ∈ {1, 2, 4}`) for
-/// Blackwell `tcgen05` persistent dense TMA GEMMs sharing A via hardware TMA cluster multicast
-/// across adjacent N-tiles while preserving `>= 90%` SM fill.
-fn blackwell_a_mcast_cluster(
-    req: GemmPlanRequest,
-    facts: NvidiaTargetFacts,
-    tile_n: u32,
-    cta_group: u32,
-    persistent: bool,
-    loaded: GemmRows,
-) -> u32 {
-    if !matches!(req.kind, GemmKernelKind::Dense)
-        || !persistent
-        || req.uses_clc
-        || !loaded.a_tma
-        || !loaded.b_tma
-        || req.scale_mode.is_per_step()
-        || tile_n == 0
-        || cta_group == 0
-    {
-        return cta_group;
-    }
-    let tiles_n = (req.n - 1) / tile_n + 1;
-    let max_cluster = facts.portable_cluster_ctas;
-    let sms = facts.multiprocessors;
-    if mcast_cluster_fits(max_cluster, sms, tiles_n, 4, cta_group) {
-        cta_group * 4
-    } else if mcast_cluster_fits(max_cluster, sms, tiles_n, 2, cta_group) {
-        cta_group * 2
-    } else {
-        cta_group
-    }
-}
-
 pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) -> (u32, u32) {
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let box_m = if hopper_mcast_2x1(&plan) {
@@ -2206,9 +2141,7 @@ fn derive_plan_splits_and_ctas(
 /// FP32 sums and their finish where only load steps are known. See
 /// `derive_plan_splits_and_ctas` for the per-tile model.
 pub(crate) fn finished_splits(req: GemmPlanRequest, plan: GemmLaunchPlan, facts: NvidiaTargetFacts) -> bool {
-    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-    let n_peers = blackwell_a_mcast_peers(plan.family, cta_group, plan.cluster_ctas);
-    let tiles_n = req.n.div_ceil(plan.tile_n).div_ceil(n_peers);
+    let tiles_n = req.n.div_ceil(plan.tile_n);
     let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(tiles_n);
     let steps = req.k.div_ceil(plan.tile_k);
     let output_steps = output_steps(req.dtype, plan.tile_m, plan.tile_n, plan.tile_k);
@@ -2542,14 +2475,12 @@ fn gemm_grid(
     persistent: bool,
     stage_split_cap: bool,
 ) -> Result<(u32, u32, u32, bool), GemmPlanError> {
-    let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
+    let (tile_m, tile_n, tile_k, _cta_group, cluster_ctas) = tile;
     let is_tgmm = req.kind.is_tgmm();
     let (out_m, out_n, red_k) =
         if is_tgmm { (req.n, req.k, req.m) } else { (req.m, req.n, req.k) };
     let tiles_m = (out_m - 1) / tile_m + 1;
-    let tiles_n_raw = (out_n - 1) / tile_n + 1;
-    let n_peers = blackwell_a_mcast_peers(exec_family, cta_group, cluster_ctas);
-    let tiles_n = (tiles_n_raw - 1) / n_peers + 1;
+    let tiles_n = (out_n - 1) / tile_n + 1;
     let k_tiles = (red_k - 1) / tile_k + 1;
     let (splits, active_ctas) = derive_plan_splits_and_ctas(
         req,
@@ -2577,7 +2508,7 @@ fn gemm_grid(
     } else {
         let programs = facts.multiprocessors / cluster_ctas;
         derive_planar_snake_band(
-            (tile_m, tile_n.saturating_mul(n_peers)),
+            (tile_m, tile_n),
             (tiles_m, tiles_n),
             programs,
             req.gather_mode,
@@ -2826,15 +2757,7 @@ fn gemm_ring(
                     if atom > 0 { bytes } else { 0 }
                 } else {
                     blackwell_epilogue_and_prefix_smem(
-                        req,
-                        exec_family,
-                        tile_m,
-                        tile_n,
-                        cta_group,
-                        splits,
-                        loaded.a_tma,
-                        loaded.b_tma,
-                        avail,
+                        req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,
                     )
                 };
                 if ep_bytes > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
@@ -3352,12 +3275,6 @@ fn plan_gemm_rows(
     if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) && cluster_ctas > 1 && !loaded.b_tma {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let cluster_ctas = if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        blackwell_a_mcast_cluster(req, facts, tile_n, cta_group, persistent, loaded)
-    } else {
-        cluster_ctas
-    };
-    let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     if tile_k == 0 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -3398,15 +3315,7 @@ fn plan_gemm_rows(
         persistent,
     );
     let bw_total = blackwell_epilogue_and_prefix_smem(
-        req,
-        exec_family,
-        tile_m,
-        tile_n,
-        cta_group,
-        splits,
-        loaded.a_tma,
-        loaded.b_tma,
-        ep_slack,
+        req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, ep_slack,
     );
     let ep_smem = if hop_ep > 0 { hop_ep } else { bw_total };
     let smem_bytes = base_smem + ep_smem;

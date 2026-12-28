@@ -404,6 +404,22 @@ fn emit_role_tile_exit(body: &mut Vec<String>, role: &str, active_ctas: u32) {
     body.push(format!("bra L_{role}_PTILE;"));
 }
 
+/// Emits wrap-free `u32` tile counts `%r_tn = ceil(%r_ldo / out_tile_n)` and `%r_kt = ceil(%r_K / tile_k)`.
+pub(crate) fn emit_wo_tile_counts(body: &mut Vec<String>, out_tile_n: u32, tile_k: u32) {
+    emit_pos_ceil_div_u32(body, "%r_tn", "%r_ldo", out_tile_n);
+    emit_pos_ceil_div_u32(body, "%r_kt", "%r_K", tile_k);
+}
+
+/// Emits wrap-free full-tile `out_tile_n` bounds guard branching to `fallback_label` on partial tail tiles.
+pub(crate) fn emit_wo_v4_tile_in_bounds(
+    body: &mut Vec<String>,
+    out_tile_n: u32,
+    fallback_label: &str,
+) {
+    emit_aligned_vec_in_bounds(body, "%p_v", "%r_tmp", "%r_bcol", out_tile_n, "%r_ldo");
+    body.push(format!("@!%p_v bra {fallback_label};"));
+}
+
 /// Emits the Blackwell (`sm_100a`/`sm_103a`) `tcgen05` weight-only grouped GEMM kernel.
 pub(crate) fn build_tcgen05_weight_only(
     spec: GroupedGemmSpec,
@@ -472,8 +488,7 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("mov.u32 %r_ldo, %r_N;".into());
     }
 
-    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_ldo", out_tile_n);
-    emit_pos_ceil_div_u32(&mut body, "%r_kt", "%r_K", tile_k);
+    emit_wo_tile_counts(&mut body, out_tile_n, tile_k);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
@@ -1119,8 +1134,7 @@ pub(crate) fn build_tcgen05_weight_only(
             body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
             body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
             body.push("@!%p_v bra L_EPS_SCALAR;".into());
-            emit_aligned_vec_in_bounds(&mut body, "%p_v", "%r_tmp", "%r_bcol", out_tile_n, "%r_ldo");
-            body.push("@!%p_v bra L_EPS_SCALAR;".into());
+            emit_wo_v4_tile_in_bounds(&mut body, out_tile_n, "L_EPS_SCALAR");
 
             body.push(format!("and.b32 %r_ep_c, %r_tid, {vec_mask};"));
             body.push(format!("shl.b32 %r_ep_c, %r_ep_c, {};", v_elems.trailing_zeros()));
