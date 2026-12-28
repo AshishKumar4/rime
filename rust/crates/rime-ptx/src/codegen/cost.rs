@@ -4199,7 +4199,10 @@ pub fn cheapest_attention_request_with_admit(
     cheapest_attention_request_with_surface_admit(req, grid_z, AttentionCostSurface::default(), facts, admit)
 }
 
-fn attention_analytic_seconds_with_grid(
+/// Pure physics (`launch_seconds`) runtime estimate for a prefill or decode attention plan,
+/// bypassing the 1-CTA prefill GBDT residual where candidates sit outside its training regime
+/// (e.g., 2-CTA/SM half-SMEM decode and `cta_group::2` `225 KiB` Blackwell forward pairs).
+pub fn attention_analytic_seconds_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),

@@ -18,8 +18,8 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
-    AttentionCostSurface, attention_plan_seconds_with_surface, cheapest_attention_request_with_surface_admit,
-    cheapest_decode_attention_plan, persistent_decode_batch_ctas,
+    AttentionCostSurface, attention_analytic_seconds_with_grid, attention_plan_seconds_with_surface,
+    cheapest_attention_request_with_surface_admit, cheapest_decode_attention_plan, persistent_decode_batch_ctas,
 };
 #[cfg(test)]
 use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
@@ -2416,8 +2416,12 @@ fn build_family_plan(
                                         NvidiaIsaFamily::BlackwellTcgen05Tmem
                                     )
                                 {
+                                    // Compare 1-CTA vs 2-CTA Blackwell forward pairs using pure physics
+                                    // (`attention_analytic_seconds_with_grid`), avoiding the 1-CTA GBDT
+                                    // residual's out-of-distribution `smem_pressure ~ 0.99` penalty on
+                                    // `225 KiB` `cta_group::2` `3K+2V` tiles.
                                     let cost_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
-                                    let mut best_secs = attention_plan_seconds_with_surface(
+                                    let mut best_secs = attention_analytic_seconds_with_grid(
                                         &req_1cta,
                                         &winner,
                                         grid_z,
@@ -2464,7 +2468,7 @@ fn build_family_plan(
                                             requested_stages: pair_plan.stages,
                                             ..req_1cta
                                         };
-                                        if let Ok(Some(secs)) = attention_plan_seconds_with_surface(
+                                        if let Ok(Some(secs)) = attention_analytic_seconds_with_grid(
                                             &pair_req,
                                             &pair_plan,
                                             grid_z,
