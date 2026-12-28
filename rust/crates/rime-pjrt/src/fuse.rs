@@ -1378,21 +1378,49 @@ fn beside(
     let mut joined: Vec<Work> = Vec::with_capacity(work.len());
     'next: for next in work {
         if matches!(&next.doing, Doing::Loops(_)) {
+            let mut hoist_zeros: Vec<usize> = Vec::new();
             for at in (0..joined.len()).rev() {
                 let before = &joined[at];
-                if is_fence(before) || data_waits(before, &next, views, program) {
+                if is_fence(before)
+                    || hoist_zeros.iter().any(|&z| data_waits(before, &joined[z], views, program))
+                {
+                    break;
+                }
+                // A pure zero fill (`Doing::Zero`, no reads) that `next` depends on has no prior
+                // dependencies of its own; hoisting it before an earlier co-packed loop keeps
+                // adjacent DUS launches fused into one kernel before `Assembly::elide` runs.
+                if matches!(before.doing, Doing::Zero) && before.reads.is_empty() {
+                    if data_waits(before, &next, views, program) {
+                        hoist_zeros.push(at);
+                    }
+                    continue;
+                }
+                if data_waits(before, &next, views, program) {
                     break;
                 }
                 let alias_hazard = reads_alias_of(before, &next) || reads_alias_of(&next, before);
                 if matches!(&before.doing, Doing::Loops(_)) && fit_beside(before, &next) {
-                    if !alias_hazard {
+                    let merged = if !alias_hazard {
                         let before = joined.remove(at);
-                        joined.insert(at, join(before, next));
-                        continue 'next;
-                    }
-                    let candidate = join(before.clone(), next.clone());
-                    if can_alias_all(&candidate, alias_of, views, program) {
-                        joined[at] = candidate;
+                        Some(join(before, next))
+                    } else {
+                        let candidate = join(before.clone(), next.clone());
+                        if can_alias_all(&candidate, alias_of, views, program) {
+                            joined.remove(at);
+                            Some(candidate)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(merged) = merged {
+                        joined.insert(at, merged);
+                        hoist_zeros.sort_unstable();
+                        let mut moved = Vec::with_capacity(hoist_zeros.len());
+                        for &z in hoist_zeros.iter().rev() {
+                            moved.push(joined.remove(z));
+                        }
+                        moved.reverse();
+                        joined.splice(at..at, moved);
                         continue 'next;
                     }
                 }

@@ -4376,3 +4376,99 @@ fn copack_does_not_delay_view_read_past_intervening_donated_gemm() {
         "defer_alias_writers must not reorder recv (channel 1) after send (channel 2)"
     );
 }
+
+/// A counted reverse scan whose weight-bank slices pass through `Op::Barrier` must be written out
+/// by `apart::write_out` so weight slices fold to zero-copy views, while shared zero-splat seeds
+/// for full-coverage straight-line `DynamicUpdateSlice` chains are elided cleanly without breaking
+/// horizontal `beside` fusion (and partial chains retain their zero fill).
+#[test]
+fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
+    const LAYERS: u64 = 4;
+    const M: u64 = 64;
+    const K: u64 = 64;
+    const N: u64 = 64;
+    let mut maker = Maker::new(207340);
+    let weights = maker.param(Element::Bf16, &[LAYERS, K, N]);
+    let act = maker.param(Element::Bf16, &[M, K]);
+    let zero_i = maker.splat(0, Element::S32, &[], 0);
+    let shared_zero = maker.splat(0, Element::Bf16, &[LAYERS, M, N], 0);
+    // Build a 4-turn reverse `While` loop: `idx = 3 - i`, slices `weights[idx]`, passes the slice
+    // through `Op::Barrier` into a GEMM, and writes two outputs into two banks sharing `shared_zero`.
+    let state = [zero_i, act, shared_zero, shared_zero];
+    let (cond, turn) = (maker.body(&state), maker.body(&state));
+    let limit_c = maker.splat(cond, Element::S32, &[], LAYERS as i64);
+    let keep_going = maker.op(cond, Op::Compare(Compare::Lt), &[maker.program.bodies[cond].args[0], limit_c], (Element::Pred, &[]));
+    maker.program.bodies[cond].results = vec![keep_going];
+
+    let [t_i, t_x, t_out0, t_out1] = maker.program.bodies[turn].args[..] else { unreachable!() };
+    let last_i = maker.splat(turn, Element::S32, &[], (LAYERS - 1) as i64);
+    let one_i = maker.splat(turn, Element::S32, &[], 1);
+    let zero_t = maker.splat(turn, Element::S32, &[], 0);
+    let rev = maker.op(turn, Op::Binary(Binary::Subtract), &[last_i, t_i], (Element::S32, &[]));
+    let w_slice = maker.op(turn, Op::DynamicSlice, &[weights, rev, zero_t, zero_t], (Element::Bf16, &[1, K, N]));
+    let w_2d = maker.op(turn, Op::Reshape, &[w_slice], (Element::Bf16, &[K, N]));
+    // Multi-result `Op::Barrier` mimicking JAX remat's backward checkpoint barrier.
+    let b_w = maker.value(Element::Bf16, &[K, N]);
+    let b_x = maker.value(Element::Bf16, &[M, K]);
+    maker.node(turn, Op::Barrier, &[w_2d, t_x], vec![b_w, b_x]);
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+    let y = maker.op(turn, Op::Dot(dot), &[b_x, b_w], (Element::Bf16, &[M, N]));
+    let y_neg = maker.op(turn, Op::Unary(Unary::Negate), &[y], (Element::Bf16, &[M, N]));
+    let y_3d = maker.op(turn, Op::Reshape, &[y], (Element::Bf16, &[1, M, N]));
+    let y_neg_3d = maker.op(turn, Op::Reshape, &[y_neg], (Element::Bf16, &[1, M, N]));
+    let next_out0 = maker.op(turn, Op::DynamicUpdateSlice, &[t_out0, y_3d, rev, zero_t, zero_t], (Element::Bf16, &[LAYERS, M, N]));
+    let next_out1 = maker.op(turn, Op::DynamicUpdateSlice, &[t_out1, y_neg_3d, rev, zero_t, zero_t], (Element::Bf16, &[LAYERS, M, N]));
+    let next_i = maker.op(turn, Op::Binary(Binary::Add), &[t_i, one_i], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![next_i, t_x, next_out0, next_out1];
+
+    let r_i = maker.value(Element::S32, &[]);
+    let r_x = maker.value(Element::Bf16, &[M, K]);
+    let r_out0 = maker.value(Element::Bf16, &[LAYERS, M, N]);
+    let r_out1 = maker.value(Element::Bf16, &[LAYERS, M, N]);
+    maker.node(
+        0,
+        Op::While { condition: cond, body: turn },
+        &state,
+        vec![r_i, r_x, r_out0, r_out1],
+    );
+    maker.program.bodies[0].nodes.last_mut().expect("while node").captures.push(weights);
+    let prog = maker.returns(&[r_out0, r_out1]);
+    // Executes against `0xa5` poison-initialized workspace memory and compares bit-exact to Host.
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want, "unrolled reverse scan diverged from reference");
+    assert!(
+        compiled.steps.iter().all(|s| !matches!(s.action, Action::Loop { .. })),
+        "reverse scan through Op::Barrier must be written out by apart::write_out"
+    );
+    assert!(
+        compiled.steps.iter().all(|s| !matches!(s.action, Action::Copy | Action::Zero)),
+        "full-coverage straight-line DUS chains must elide both seed copies and zero fills: {:?}",
+        compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
+    );
+    let assembled: usize = compiled.steps.iter().map(|s| s.assembling.len()).sum();
+    assert_eq!(assembled, 2, "both full-coverage banks must record straight-line assembly");
+    // Serialization roundtrip preserves `Step.assembling` (FORMAT 18).
+    let raw = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("serialize");
+    let roundtrip = crate::serial::read(&raw, Some(&B200)).expect("deserialize").0;
+    assert_eq!(
+        compiled.steps.iter().map(|s| &s.assembling).collect::<Vec<_>>(),
+        roundtrip.steps.iter().map(|s| &s.assembling).collect::<Vec<_>>()
+    );
+
+    // Partial straight-line DUS chain (only 2 of 4 rows written) must keep its zero fill so
+    // unwritten rows stay exact `0.0` rather than reading `0xa5` poison memory.
+    let mut partial = Maker::new(207341);
+    let row = partial.param(Element::F32, &[1, 16]);
+    let z0 = partial.splat(0, Element::F32, &[4, 16], 0);
+    let c0 = partial.splat(0, Element::S32, &[], 0);
+    let c1 = partial.splat(0, Element::S32, &[], 1);
+    let u0 = partial.op(0, Op::DynamicUpdateSlice, &[z0, row, c0, c0], (Element::F32, &[4, 16]));
+    let u1 = partial.op(0, Op::DynamicUpdateSlice, &[u0, row, c1, c0], (Element::F32, &[4, 16]));
+    let p_prog = partial.returns(&[u1]);
+    let (p_compiled, p_found, p_want) = both_on(&p_prog, &mut partial.random, B200);
+    assert_eq!(p_found, p_want, "partial DUS chain must preserve zero-initialized unwritten rows");
+    assert!(
+        p_compiled.steps.iter().all(|s| s.assembling.is_empty()),
+        "partial DUS chain must not elide its zero seed"
+    );
+}
