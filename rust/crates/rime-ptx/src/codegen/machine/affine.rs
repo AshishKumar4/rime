@@ -640,6 +640,16 @@ pub(crate) fn only_reduces_into(program: &Program<'_>, launch: &Launch, buffer: 
     })
 }
 
+/// Whether every access of `program` that may reach scratch buffer `buffer` of `launch` is a read-only global load,
+/// which never mutates the buffer and commutes race-free across all threads and clusters.
+pub(crate) fn only_reads_from(program: &Program<'_>, launch: &Launch, buffer: usize) -> bool {
+    let may_scratch = compute_may_point_to_scratch(program, launch, &HashSet::from([buffer]));
+    program.ops.iter().all(|op| match inst_global_base(&op.inst) {
+        Some(base) if may_scratch[base as usize] => matches!(op.inst, PtxInst::Load { space: Space::Global, .. }),
+        _ => true,
+    })
+}
+
 /// Rejects any scratch-derived global access statically reachable in the CFG from `seeds`
 /// (including revisited loop bodies via backward branches and any tail past an unknown exit).
 fn reject_reachable_scratch_accesses(
@@ -3331,6 +3341,7 @@ impl AbsState {
         Self::const_u128_of(&self.regs[r as usize])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_scalar(
         &mut self,
         pc: u32,
@@ -3339,6 +3350,7 @@ impl AbsState {
         srcs: &[u32],
         is_const_bits: &[bool],
         is_wide_reg: &[bool],
+        valid_divs: &[(u8, u8, u16)],
     ) {
         let u32_max = u128::from(u32::MAX);
         let u64_max = u128::from(u64::MAX);
@@ -3414,6 +3426,43 @@ impl AbsState {
         let mut new_mod4: Option<Mod4Lin> = None;
         let mut new_word_mod4: Option<Mod4Lin> = None;
         let mut mint_word_tag = false;
+        let propagate_const_div_bounds = |bounds: &[SymBound], div_c: u64, out: &mut Vec<SymBound>| {
+            if div_c == 0 {
+                return;
+            }
+            for b in bounds {
+                if b.slack < 1 {
+                    continue;
+                }
+                if b.dim.scale.is_multiple_of(div_c) {
+                    let mut dim = b.dim.clone();
+                    dim.scale /= div_c;
+                    insert_sym_bound(out, dim, 1);
+                } else if b.dim.scale == 1
+                    && let [atom] = b.dim.atoms.as_slice()
+                {
+                    let next = match *atom {
+                        SymAtom::Dim(ca, cd) => u16::try_from(div_c).ok().map(|k| (ca, cd, k)),
+                        SymAtom::Div(ca, cd, d1) => u64::from(d1)
+                            .checked_mul(div_c)
+                            .and_then(|v| u16::try_from(v).ok())
+                            .map(|k| (ca, cd, k)),
+                        _ => None,
+                    };
+                    if let Some((ca, cd, k)) = next
+                        && valid_divs
+                            .iter()
+                            .any(|&(va, vd, vk)| va == ca && vd == cd && vk.is_multiple_of(k))
+                    {
+                        insert_sym_bound(
+                            out,
+                            SymProd { atoms: vec![SymAtom::Div(ca, cd, k)], scale: 1 },
+                            1,
+                        );
+                    }
+                }
+            }
+        };
 
         match sop {
             ScalarOp::MovU64 | ScalarOp::MovB64 | ScalarOp::CvtaGlobalU64 | ScalarOp::CvtaParamU64 => {
@@ -3765,6 +3814,7 @@ impl AbsState {
                             _ => x,
                         };
                         new_origin = RegOrigin::DivConst(orig, c);
+                        propagate_const_div_bounds(&sb0, c as u64, &mut new_sym_bounds);
                     }
                     if let Some(div_r) = r1 {
                         for &bound_r in &lt0 {
@@ -3934,6 +3984,7 @@ impl AbsState {
                                 _ => x,
                             };
                             new_origin = RegOrigin::DivConst(orig, 1u128 << (sh as u32));
+                            propagate_const_div_bounds(&sb0, 1u64 << (sh as u32), &mut new_sym_bounds);
                         }
                     }
                     if let AbsVal::Int { lo: l0, hi: h0, .. } = &v0
@@ -4827,17 +4878,25 @@ fn verify_sym_scratch_bounds(
             (None, None) => None,
         }
     };
+    let fits_step = |prod: &SymProd, next: Option<&SymTerm>| -> bool {
+        match next {
+            Some(nt) => prod.atoms == nt.stride.atoms && prod.scale <= nt.stride.scale,
+            None => is_submultiset(&prod.atoms, &spec_size.atoms) && prod.scale <= spec_size.scale,
+        }
+    };
     let t0 = &sorted[0];
     if !t0.stride.atoms.is_empty() || t0.stride.scale == 0 {
         return false;
     }
     let e0 = u128::from(t0.stride.scale);
     let need_elems = tail.div_ceil(e0);
-    // Find a proven upper bound `reg_0 + need_elems <= dim_0` (either symbolic or concrete).
+    let next0 = sorted.get(1);
+    // Find a proven upper bound `reg_0 + need_elems <= dim_0` that telescopes into the next stride (or fits `spec_size`).
     let mut covered: Option<SymProd> = None;
     for b in term_bounds(t0) {
         if u128::from(b.slack) >= need_elems
             && let Some(prod) = b.dim.mul_const(t0.stride.scale)
+            && fits_step(&prod, next0)
         {
             covered = Some(prod);
             break;
@@ -4848,19 +4907,21 @@ fn verify_sym_scratch_bounds(
         && let Some(lim) = hi.checked_add(need_elems).and_then(|v| v.checked_mul(e0))
         && lim <= u128::from(u64::MAX)
     {
-        covered = Some(SymProd::constant(lim as u64));
-    }
-    let Some(mut covered) = covered else {
-        return false;
-    };
-    for tj in &sorted[1..] {
-        if covered.atoms != tj.stride.atoms || covered.scale > tj.stride.scale {
-            return false;
+        let prod = SymProd::constant(lim as u64);
+        if fits_step(&prod, next0) {
+            covered = Some(prod);
         }
+    }
+    if covered.is_none() {
+        return false;
+    }
+    for (idx, tj) in sorted[1..].iter().enumerate() {
+        let next = sorted.get(idx + 2);
         let mut next_cov: Option<SymProd> = None;
         for b in term_bounds(tj) {
             if b.slack >= 1
                 && let Some(prod) = b.dim.mul(&tj.stride)
+                && fits_step(&prod, next)
             {
                 next_cov = Some(prod);
                 break;
@@ -4871,15 +4932,15 @@ fn verify_sym_scratch_bounds(
             && let Some(lim) = hi.checked_add(1)
             && lim <= u128::from(u64::MAX)
             && let Some(prod) = tj.stride.mul_const(lim as u64)
+            && fits_step(&prod, next)
         {
             next_cov = Some(prod);
         }
-        let Some(nc) = next_cov else {
+        if next_cov.is_none() {
             return false;
-        };
-        covered = nc;
+        }
     }
-    is_submultiset(&covered.atoms, &spec_size.atoms) && covered.scale <= spec_size.scale
+    true
 }
 
 /// Sound CFG interval + symbolic ABI-stride + alignment abstract interpreter proving bounds,
@@ -5103,11 +5164,34 @@ pub(crate) fn verify_reduction_bounds_sound(
         }
     };
 
+    let valid_divs: Vec<(u8, u8, u16)> = abi
+        .arg_specs
+        .iter()
+        .flat_map(|spec| {
+            (0..5u8).filter_map(|d| {
+                if let Some(DimConstraint::DivArgDim { arg: a2, dim: d2, div }) =
+                    effective_dim_rule(spec, d)
+                    && div > 1
+                    && let Ok(SymAtom::Dim(ca, cd)) = canon_arg_dim(abi, a2, d2)
+                {
+                    Some((ca, cd, div))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
     let step_non_branch = |pc: usize, op: &Op, state: AbsState| -> Option<AbsState> {
         let apply_step = |s: &mut AbsState| match &op.inst {
-            PtxInst::Scalar { op: sop, dst, .. } => {
-                s.eval_scalar(pc as u32, *sop, *dst, &op.srcs, &is_const_bits, &is_wide_reg)
-            }
+            PtxInst::Scalar { op: sop, dst, .. } => s.eval_scalar(
+                pc as u32,
+                *sop,
+                *dst,
+                &op.srcs,
+                &is_const_bits,
+                &is_wide_reg,
+                &valid_divs,
+            ),
             PtxInst::Load { space: Space::Param, ty, dst, addr } => {
                 let base_val = s.regs[reg_of(&addr.base) as usize].clone();
                 let mut loaded = vec![AbsVal::Top; dst.len()];
@@ -5303,33 +5387,40 @@ pub(crate) fn verify_reduction_bounds_sound(
                     Some(g) => state.refine(g.pred, !g.negated),
                 };
                 if let Some(exec_state) = exec_state {
-                    let PtxInst::RedGlobal { op: red_op, addr, src } = &op.inst else {
-                        return Err(format!(
-                            "non-reduction scratch access at `{}` in commuting reduction audit",
-                            program.text(pc)
-                        ));
+                    let (addr, bytes, is_write) = match &op.inst {
+                        PtxInst::RedGlobal { op: red_op, addr, src } => {
+                            (addr, red_op.bytes() * src.len() as u32, true)
+                        }
+                        PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+                            (addr, ty.bytes() * dst.len() as u32, false)
+                        }
+                        _ => {
+                            return Err(format!(
+                                "non-commuting scratch access at `{}` in commuting scratch audit",
+                                program.text(pc)
+                            ));
+                        }
                     };
                     let Some((buf, lo, hi, align)) = exec_state.effective_ptr(base) else {
                         return Err(format!(
-                            "unproven reduction address at `{}` across grid {:?}",
+                            "unproven commuting scratch address at `{}` across grid {:?}",
                             program.text(pc),
                             launch.grid
                         ));
                     };
                     let Some(&target) = target_map.get(&buf) else {
                         return Err(format!(
-                            "reduction at `{}` targets non-scratch buffer {buf}",
+                            "commuting scratch access at `{}` targets non-scratch buffer {buf}",
                             program.text(pc)
                         ));
                     };
                     let buffer = &launch.buffers[buf];
-                    if !buffer.writable {
+                    if is_write && !buffer.writable {
                         return Err(format!(
                             "reduction at `{}` writes read-only scratch buffer {buf}",
                             program.text(pc)
                         ));
                     }
-                    let bytes = red_op.bytes() * src.len() as u32;
                     if addr.offset < 0 {
                         return Err(format!(
                             "reduction at `{}` uses negative offset {}",

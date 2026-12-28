@@ -140,6 +140,11 @@ pub fn update(tensor: usize) -> Access {
 pub struct Assembly(std::collections::HashMap<usize, usize>);
 
 impl Assembly {
+    /// Whether any stack is currently being assembled in this frame.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Record the loop and how many subsequent in-place writes complete
     /// each of its stacks. The compiler proves coverage before any read.
     pub fn begin(&mut self, stacks: impl IntoIterator<Item = (usize, usize)>) {
@@ -157,12 +162,13 @@ impl Assembly {
         }
     }
 
-    /// Summarize accesses after each contributing write. All writers
-    /// still conflict, so they are ordered even before coverage is full.
+    /// Summarize accesses after each contributing write (whole write or partial view write).
+    /// `Assembly::dependency` barriers carry `Write { reads: false, all: false }` and never
+    /// advance coverage. All writers still conflict, so they stay ordered before full coverage.
     pub fn apply(&mut self, accesses: &mut [Access]) {
         if self.0.is_empty() { return; }
         for access in accesses {
-            if !access.writes_all() { continue; }
+            if !(access.writes() && (access.writes_all() || access.reads())) { continue; }
             if let Some(left) = self.0.get_mut(&access.tensor) {
                 let all = *left == 0;
                 access.kind = AccessKind::Write { reads: false, all };

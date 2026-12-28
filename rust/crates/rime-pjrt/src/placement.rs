@@ -295,13 +295,11 @@ impl Recording<'_> {
 
     fn add(&mut self, frame: &mut Frame, steps: &[Step]) -> Result<(), Error> {
         for step in steps {
+            if !step.assembling.is_empty() && matches!(step.action, Action::Launch(_) | Action::Zero) {
+                frame.assembly.begin(step.assembling.iter().copied());
+            }
             match &step.action {
-                Action::Launch(kernel) => {
-                    if !step.assembling.is_empty() {
-                        frame.assembly.begin(step.assembling.iter().copied());
-                    }
-                    self.launch(frame, step, kernel)?;
-                }
+                Action::Launch(kernel) => self.launch(frame, step, kernel)?,
                 Action::Land { .. } => self.land(frame, step, false),
                 Action::Exchange(what, _) | Action::Peer(what, _) => self.exchange(frame, step, what),
                 Action::Copy => {

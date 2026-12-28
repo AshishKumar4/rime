@@ -15,7 +15,9 @@ use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
-use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_PARTS};
+use rime_xla::schema::{
+    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_PARTS,
+};
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite};
@@ -193,6 +195,7 @@ pub enum Plain {
 
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
+type NarrowCache = Cache<(Vec<u8>, Vec<u8>), bool, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -204,6 +207,7 @@ type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
 pub struct Kernels {
     nodes: Arc<Cache<Vec<u8>, Found, Error>>,
     plains: Arc<PlainCache>,
+    narrowed: Arc<NarrowCache>,
 }
 
 impl Kernels {
@@ -469,6 +473,60 @@ pub(crate) fn admits_single_group_tgmm(
     Ok(true)
 }
 
+/// Builds a transient narrowed GEMM/GMM/TGMM/Dot `Node` replacing its `f32` output with `narrow`
+/// (`bf16`/`f16`) when the operation has plain non-accumulating epilogue attributes.
+pub(crate) fn narrowed_composite_node(program: &Program, node: &Node, narrow: Value) -> Option<Node> {
+    let &[out] = &node.results[..] else { return None };
+    if program.values[out].element != Element::F32 {
+        return None;
+    }
+    let dst_name = match program.values[narrow].element {
+        Element::Bf16 => "bf16",
+        Element::F16 => "f16",
+        _ => return None,
+    };
+    let op = match &node.op {
+        Op::Dot(_) | Op::Grouped(_) => node.op.clone(),
+        Op::Composite(comp) => {
+            if !matches!(
+                comp.name.as_str(),
+                COMPOSITE_GROUPED_TGMM | COMPOSITE_STAGE4_GEMM | COMPOSITE_GROUPED_GMM
+            ) {
+                return None;
+            }
+            let mut has_output_dtype = false;
+            let mut attrs = Vec::with_capacity(comp.attrs.len() + 1);
+            for (k, v) in &comp.attrs {
+                match (k.as_str(), v) {
+                    ("accumulate" | "inplace", Setting::Bool(true)) => return None,
+                    ("hook", _) => return None,
+                    ("epilogue", Setting::Text(ep)) if ep == "plain" => {
+                        attrs.push((k.clone(), v.clone()));
+                    }
+                    ("epilogue", _) => return None,
+                    ("output_dtype", Setting::Text(dt)) if dt == "f32" || dt == "float32" => {
+                        has_output_dtype = true;
+                        attrs.push((k.clone(), Setting::Text(dst_name.to_owned())));
+                    }
+                    ("output_dtype", _) => return None,
+                    _ => attrs.push((k.clone(), v.clone())),
+                }
+            }
+            if !has_output_dtype {
+                attrs.push(("output_dtype".to_owned(), Setting::Text(dst_name.to_owned())));
+            }
+            Op::Composite(Composite { attrs, ..comp.clone() })
+        }
+        _ => return None,
+    };
+    Some(Node {
+        op,
+        operands: node.operands.clone(),
+        results: vec![narrow],
+        captures: node.captures.clone(),
+    })
+}
+
 /// Whether `plan` keeps every tensor stored by rows, as they are here.
 pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
@@ -565,11 +623,105 @@ impl Kernel {
         kernels.nodes.get_or_build(key, move || Self::planned(request))
     }
 
+    /// Attempts to absorb a single-use `Convert(f32 -> bf16|f16)` directly into a plain `f32`-output
+    /// GEMM/GMM/TGMM composite's epilogue, avoiding the wide `f32` store and standalone cast launch.
+    /// Compares actual wide vs narrow plans (including `deterministic`, `folded`, and auto-split
+    /// counts) cached per request pair, declining whenever narrowing would bypass `folded()` loops
+    /// or alter split-K partitioning.
+    pub(crate) fn for_narrowed_output(
+        program: &Program,
+        node: &Node,
+        narrow: Value,
+        (target, deterministic): (&DeviceTarget, bool),
+        kernels: &Kernels,
+    ) -> Result<Option<Arc<Kernel>>, Error> {
+        let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
+            return Ok(None);
+        };
+        let Some(wide_wanted) = wanted(program, node) else {
+            return Ok(None);
+        };
+        let Ok(wide_req) = plan_request(wide_wanted, (target, deterministic))? else {
+            return Ok(None);
+        };
+        let Some(narrow_wanted) = wanted(program, &candidate) else {
+            return Ok(None);
+        };
+        let Ok(narrow_req) = plan_request(narrow_wanted, (target, deterministic))? else {
+            return Ok(None);
+        };
+        let wide_key = wide_req
+            .encode()
+            .map_err(|why| Error::invalid(format!("{}: {why}", wide_req.composite_name)))?;
+        let narrow_key = narrow_req
+            .encode()
+            .map_err(|why| Error::invalid(format!("{}: {why}", narrow_req.composite_name)))?;
+        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key), move || {
+            let wide_admitted =
+                plan_region_with_output_dims(&wide_req).map_err(|why| Error::invalid(why.to_string()))?;
+            let PlanOutcome::Accepted(wide_plan) = &wide_admitted.outcome else {
+                return Ok(false);
+            };
+            if !stored_by_rows(wide_plan)
+                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan)?
+            {
+                return Ok(false);
+            }
+            let narrow_admitted =
+                plan_region_with_output_dims(&narrow_req).map_err(|why| Error::invalid(why.to_string()))?;
+            let PlanOutcome::Accepted(narrow_plan) = &narrow_admitted.outcome else {
+                return Ok(false);
+            };
+            if !stored_by_rows(narrow_plan)
+                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan)?
+            {
+                return Ok(false);
+            }
+            // Unequal split counts in either direction (or differing split-K `tile_k` partitions)
+            // change reduction order or serialize an auto-split wide kernel; keep wide + cast.
+            let wide_splits = wide_admitted.splits.unwrap_or(1);
+            let narrow_splits = narrow_admitted.splits.unwrap_or(1);
+            if narrow_splits != wide_splits {
+                return Ok(false);
+            }
+            if wide_splits > 1
+                && wide_admitted.gemm_launch.map(|l| l.tile_k)
+                    != narrow_admitted.gemm_launch.map(|l| l.tile_k)
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        if !eligible {
+            return Ok(None);
+        }
+        match Self::for_node(program, &candidate, (target, deterministic), kernels)? {
+            Found::Kernel(kernel) => Ok(Some(kernel)),
+            Found::Nothing(_) | Found::Loops => Ok(None),
+        }
+    }
+
+    fn is_folded(
+        request: &RegionPlanRequest,
+        gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+        plan: &RegionPlanResponse,
+    ) -> Result<bool, Error> {
+        if request.composite_name == COMPOSITE_STAGE4_GEMM
+            && let Some(tile) = gemm_launch
+        {
+            let product = Stage4GemmPlan::decode(&plan.backend_config)
+                .map_err(|why| Error::internal(format!("{}: {why}", request.composite_name)))?;
+            return Ok(folded(&product.dense_work(tile), request));
+        }
+        Ok(false)
+    }
+
     /// The kernel that `request` is planned and compiled into, or why there is none.
     fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+        let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
             PlanOutcome::Declined(why) => return because(&why),
@@ -577,11 +729,8 @@ impl Kernel {
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        if name == COMPOSITE_STAGE4_GEMM && let Some(tile) = admitted.gemm_launch {
-            let product = Stage4GemmPlan::decode(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-            if folded(&product.dense_work(tile), &request) {
-                return Ok(Found::Loops);
-            }
+        if Self::is_folded(&request, gemm_launch, &plan)? {
+            return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
         let updates = plan.output_aliases.iter();
