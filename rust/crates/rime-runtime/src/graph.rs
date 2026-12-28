@@ -44,6 +44,8 @@ pub struct Graph {
     bindings: Bindings,
     /// The tensors it uses and its workspace, and whether it writes each.
     pub(crate) buffers: Vec<(RawDeviceBuffer, bool)>,
+    /// Shared serial workspace leased per execution so idle executables pin no physical HBM.
+    shared_workspace: Option<(Arc<crate::workspace::Workspace>, usize)>,
     /// That of its device, if it has collectives.
     pub(crate) network: Option<Arc<Network>>,
     plan: Arc<StepPlan>,
@@ -203,7 +205,7 @@ struct Bindings {
 }
 
 impl Bindings {
-    fn new(buffers: &[(RawDeviceBuffer, bool)], count: usize) -> Self {
+    fn new(buffers: &[(RawDeviceBuffer, bool)], shared_workspace: Option<Range<u64>>, count: usize) -> Self {
         let fixed = std::array::from_fn(|writers| {
             let mut ranges: Vec<_> = buffers.iter()
                 .filter(|(_, written)| writers == 0 || *written)
@@ -211,6 +213,7 @@ impl Bindings {
                     let at = storage.cu_deviceptr();
                     at..at + storage.len_bytes() as u64
                 })
+                .chain(shared_workspace.clone())
                 .filter(|range| !range.is_empty())
                 .collect();
             ranges.sort_unstable_by_key(|range| range.start);
@@ -796,6 +799,12 @@ impl Graph {
         self.communicators.iter().try_for_each(Communicator::check)
     }
 
+    /// Leases the graph's shared serial workspace for one execution (mapping pages at the
+    /// fixed VMM base if trimmed while idle).
+    pub(crate) fn lease_workspace(&self) -> Result<Option<crate::workspace::Lease>, RuntimeError> {
+        self.shared_workspace.as_ref().map(|(ws, bytes)| ws.lease(*bytes)).transpose()
+    }
+
     /// Borrow the buffers directly. The stream takes a lease on each for the life of its submission.
     pub(crate) fn buffers<'a>(&'a self, arguments: &'a [&Tensor], run: &'a Run) -> impl Iterator<Item = (&'a RawDeviceBuffer, bool)> {
         let fixed = self.buffers.iter().map(|(storage, written)| (storage, *written));
@@ -903,14 +912,20 @@ impl Graph {
         // buffers independently of the ordinary serial workspace.
         let private = frame.transfers();
         let mut bases = (0, 0);
+        let mut deferred_shared: Option<(Arc<crate::workspace::Workspace>, usize)> = None;
         if plan.plan.bytes > 0 {
             let bytes = size(&plan.plan)?;
-            let workspace = match shared.as_ref().filter(|_| !private) {
-                Some(shared) => RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes)?), bytes),
-                None => gpu.uninitialized(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
-            };
-            bases.0 = workspace.cu_deviceptr();
-            buffers.push((workspace, true));
+            match shared.as_ref().filter(|_| !private) {
+                Some(shared) => {
+                    bases.0 = shared.base();
+                    deferred_shared = Some((Arc::clone(shared), bytes));
+                }
+                None => {
+                    let workspace = gpu.uninitialized(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone();
+                    bases.0 = workspace.cu_deviceptr();
+                    buffers.push((workspace, true));
+                }
+            }
         }
         let mut registered = None;
         if plan.collective_plan.bytes > 0 {
@@ -944,6 +959,17 @@ impl Graph {
         if let Some(tables) = &sends {
             buffers.push((tables.memory.storage().clone(), peer_writes));
         }
+        // Peer-published graphs keep a live lease in `buffers` so remote ranks' direct writes
+        // stay backed across `Publication`; all other graphs lease strictly per execution.
+        let shared_workspace = match deferred_shared {
+            Some((ws, bytes)) if peer_writes => {
+                let lease = RawDeviceBuffer::foreign(Arc::new(ws.lease(bytes)?), bytes);
+                buffers.push((lease, true));
+                None
+            }
+            other => other,
+        };
+        let shared_span = shared_workspace.as_ref().map(|(ws, bytes)| ws.base()..ws.base() + *bytes as u64);
         let layout = Layout { slots, addresses };
         let mut prepared = Prepared {
             frame,
@@ -980,9 +1006,10 @@ impl Graph {
             peers: None,
             cancel: collective.then(|| gpu.staging(size_of::<u32>()).map(|word| Cancellation(Arc::new(word)))).transpose()?,
             layout,
-            bindings: Bindings::new(&buffers, arguments.len()),
+            bindings: Bindings::new(&buffers, shared_span, arguments.len()),
             arguments,
             buffers,
+            shared_workspace,
             network: collective.then(|| gpu.network().clone()),
             plan: Arc::new(plan),
         };
@@ -997,7 +1024,10 @@ impl Graph {
             if prepared.frame.transfers() { return Ok(()); }
         }
         match self.arguments.is_empty() {
-            true => self.build(),
+            true => {
+                let _ws_lease = self.lease_workspace()?;
+                self.build()
+            }
             false => Ok(()),
         }
     }

@@ -105,6 +105,18 @@ impl Gpu {
         self.shared_workspace().map(|workspace| workspace.mapped() as u64)
     }
 
+    /// Releases idle physical workspace pages not held by any in-flight execution back to the driver.
+    pub fn trim_workspace(&self) -> Result<bool, RuntimeError> {
+        Ok(self.trim_workspace_driver()?)
+    }
+
+    pub(crate) fn trim_workspace_driver(&self) -> Result<bool, DriverError> {
+        match self.shared_workspace() {
+            Some(workspace) => workspace.trim(),
+            None => Ok(false),
+        }
+    }
+
     pub fn context(&self) -> &Arc<Context> {
         &self.context
     }
@@ -493,9 +505,14 @@ impl Gpu {
             None => {
                 // SAFETY: `stream` and the pool are live and belong to the same context.
                 let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool.raw, stream) };
+                let reclaim = || -> Result<bool, DriverError> {
+                    let pool = self.kept.free()?;
+                    let ws = self.trim_workspace_driver()?;
+                    Ok(pool || ws)
+                };
                 match asked() {
-                    // What is kept is the pool's to give: where it has no more, it has that back first.
-                    Err(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)) if self.kept.free()? => asked(),
+                    // Reclaim both deferred pool frees and idle workspace pages before failing OOM.
+                    Err(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)) if reclaim()? => asked(),
                     asked => asked,
                 }?
             }

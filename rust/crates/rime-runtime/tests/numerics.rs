@@ -291,6 +291,21 @@ fn graphs_that_share_a_workspace_compute_as_by_themselves() {
     stream.replay(&mut small).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(small_to.to_host::<u32>(&mut stream).unwrap(), small_words);
+
+    // Idle executables keep no pinned physical workspace once trimmed, and re-map cleanly at
+    // the same fixed VMM address on subsequent replay.
+    let (mut big, big_to, big_words) = through(&mut stream, 3 << 20, 42);
+    assert!(gpu.trim_workspace().unwrap());
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+    stream.replay(&mut big).unwrap();
+    stream.synchronize().unwrap();
+    assert!(gpu.workspace_bytes().unwrap() >= (3 << 20) * 4);
+    assert_eq!(big_to.to_host::<u32>(&mut stream).unwrap(), big_words);
+    assert!(gpu.trim_workspace().unwrap());
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+    stream.replay(&mut big).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(big_to.to_host::<u32>(&mut stream).unwrap(), big_words);
 }
 
 /// Where a graph of one rank left the shared workspace mapped in a piece too small for the buffer of a later collective,

@@ -612,6 +612,9 @@ impl Part {
     fn load(
         compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>, remote: Option<&ProcessLoss>,
     ) -> Result<Self, Error> {
+        // Release physical workspace pages left idle by previously run executables (such as a
+        // cached initializer) before compiling and loading another program on this device.
+        let _ = device.gpu.trim_workspace();
         // Not the stream programs run on, which nothing is to wait for as long as this takes.
         let mut stream = device.gpu.stream().map_err(failed)?;
         let placements = compiled.schedule.for_rank(peer.own())

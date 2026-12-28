@@ -108,6 +108,20 @@ impl Workspace {
         Ok(Self { context: context.clone(), pool, kept, base, reserved, granularity, held: Mutex::default() })
     }
 
+    pub(crate) fn base(&self) -> sys::CUdeviceptr {
+        self.base
+    }
+
+    /// Releases physical pieces past the largest active in-flight lease back to the driver
+    /// without changing `self.base`. Returns whether any physical memory was unmapped.
+    pub(crate) fn trim(&self) -> Result<bool, DriverError> {
+        self.context.bind_to_thread()?;
+        let mut held = lock(&self.held);
+        let before = mapped(&held);
+        self.shrink(&mut held);
+        Ok(mapped(&held) < before)
+    }
+
     /// `bytes` of it from its first address, until the lease is dropped.
     pub(crate) fn lease(self: &Arc<Self>, bytes: usize) -> Result<Lease, RuntimeError> {
         let mut held = lock(&self.held);
@@ -129,6 +143,7 @@ impl Workspace {
         let physical = match reusable.min_by_key(|b| b.mapped) {
             Some(backing) => backing,
             None => {
+                self.shrink(&mut held);
                 self.room()?;
                 let backing = Backing::allocate(&self.context, bytes)?;
                 held.collective.push((Arc::downgrade(&backing), private));
@@ -239,7 +254,6 @@ impl Drop for Lease {
         if let Some(nth) = held.leases.iter().position(|end| *end == self.bytes) {
             held.leases.swap_remove(nth);
         }
-        self.workspace.shrink(&mut held);
     }
 }
 
