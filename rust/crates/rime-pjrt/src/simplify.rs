@@ -34,15 +34,16 @@ pub(crate) fn projection(gather: &crate::program::Gather, from: &Shape, to: &Sha
     full.then(|| gather.from.iter().filter_map(|part| part.at).collect())
 }
 
-/// Whether converting from `from` to `to` preserves every finite value losslessly so a following
-/// narrowing convert back to `from` is an exact identity.
+/// Whether converting from `from` to `to` preserves every bit pattern losslessly so a following
+/// narrowing convert back to `from` is an exact identity. Excludes `F8E5M2` because its multiple
+/// NaN payloads (`0x7d`/`0x7f`/`0xfd`/`0xff`) canonicalize to `0x7e`/`0xfe` across `F32`.
 const fn lossless_widening(from: Element, to: Element) -> bool {
-    use Element::{Bf16, F8E4M3FN, F8E5M2, F16, F32, F64, S8, S16, S32, S64, U8, U16, U32, U64};
+    use Element::{Bf16, F8E4M3FN, F16, F32, F64, S8, S16, S32, S64, U8, U16, U32, U64};
     matches!(
         (from, to),
         (Bf16 | F16, F32 | F64)
             | (F32, F64)
-            | (F8E4M3FN | F8E5M2, F16 | Bf16 | F32 | F64)
+            | (F8E4M3FN, F16 | Bf16 | F32 | F64)
             | (S8, S16 | S32 | S64)
             | (S16, S32 | S64)
             | (S32, S64)
@@ -54,6 +55,7 @@ const fn lossless_widening(from: Element, to: Element) -> bool {
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
+    let hosted = crate::spaces::pinned(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
     for body in 0..program.bodies.len() {
@@ -166,9 +168,11 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             }
             // Fold a constant-seeded, constant-indexed full-tensor `DynamicUpdateSlice` directly
             // to its update tensor: StableHLO clamps every start index to 0 when `upd` fills `old`,
-            // and constant `old` + `starts` carry no barrier or side-effect ordering edges.
+            // and constant `old` + `starts` carry no barrier or side-effect ordering edges. Keep
+            // host-offloaded stacks intact.
             if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
+                && !hosted.contains(dst)
                 && program.values[*upd] == program.values[*dst]
                 && known.contains_key(old)
                 && starts.iter().all(|s| known.contains_key(s))
@@ -348,6 +352,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
                 if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(dst)
                     && !live_non_slice.contains(dst)
                     && let Some(fixed) = clamped_starts(program, *old, &program.values[*upd].dims, starts, &known)
                 {
@@ -400,35 +405,21 @@ fn propagate_same_origins(program: &mut Program, same: &HashMap<Value, Value>) {
 
 /// Pure single-body value ops with no side effects, ordering semantics, or nested bodies.
 const fn is_pure_value_op(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Constant(_)
-            | Op::Iota { .. }
-            | Op::Unary(_)
-            | Op::Binary(_)
-            | Op::Compare(_)
-            | Op::Order(_)
-            | Op::Select
-            | Op::Clamp
-            | Op::Fma
-            | Op::Convert
-            | Op::Bitcast
-            | Op::BitcastBytes
-            | Op::Broadcast { .. }
-            | Op::Reshape
-            | Op::Transpose { .. }
-            | Op::Slice { .. }
-            | Op::Concatenate { .. }
-            | Op::Pad { .. }
-            | Op::Reverse { .. }
-            | Op::DynamicSlice
-            | Op::DynamicUpdateSlice
-            | Op::Gather(_)
-            | Op::Dot(_)
-            | Op::Grouped(_)
-            | Op::Same
-            | Op::PartitionId
-    )
+    is_each(op)
+        || matches!(
+            op,
+            Op::Constant(_)
+                | Op::Iota { .. }
+                | Op::BitcastBytes
+                | Op::Concatenate { .. }
+                | Op::Pad { .. }
+                | Op::DynamicUpdateSlice
+                | Op::Gather(_)
+                | Op::Dot(_)
+                | Op::Grouped(_)
+                | Op::Same
+                | Op::PartitionId
+        )
 }
 
 /// Removes unreferenced pure single-body ops (such as intermediate broadcasts/reshapes left dead
