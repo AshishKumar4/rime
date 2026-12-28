@@ -6526,7 +6526,23 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         ]];
         let found = run(&dev, &inputs);
         let want = run(&host, &inputs);
-        near(&found, &want, &dev);
+        // Fast `ex2.approx.ftz` + `rcp.approx.ftz` can cross a BF16 rounding midpoint on a handful
+        // of elements out of 16,384; verify every output is finite and within 1 BF16 ULP of Host.
+        let mut ulp1_diffs = 0usize;
+        for (&fb, &wb) in found[0][0].as_chunks::<2>().0.iter().zip(want[0][0].as_chunks::<2>().0) {
+            let (f, w) = (u16::from_le_bytes(fb), u16::from_le_bytes(wb));
+            if f != w {
+                let (fv, wv) = (Number::read(Element::Bf16, &fb).float(), Number::read(Element::Bf16, &wb).float());
+                assert!(
+                    fv.is_finite()
+                        && wv.is_finite()
+                        && ((fv == 0.0 && wv == 0.0) || ((f & 0x8000) == (w & 0x8000) && f.abs_diff(w) <= 1)),
+                    "BF16 mismatch > 1 ULP: found={fv} ({f:#06x}) want={wv} ({w:#06x})"
+                );
+                ulp1_diffs += 1;
+            }
+        }
+        assert!(ulp1_diffs <= 16, "too many 1-ULP BF16 midpoint diffs: {ulp1_diffs}");
         assert_eq!(
             launch_names(&dev),
             vec!["rime.grouped_gmm"],
@@ -6597,7 +6613,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let want = run(&host, &inputs);
         assert_eq!(found, want, "packed={packed}: widened BF16 raw SwiGLU must match Host bit-for-bit");
         assert!(
-            found[0][0].chunks_exact(2).all(|b| u16::from_le_bytes([b[0], b[1]]) == 0x3f3d),
+            found[0][0].as_chunks::<2>().0.iter().all(|&b| u16::from_le_bytes(b) == 0x3f3d),
             "packed={packed}: expected exact BF16 189/256 (0x3f3d), not 188/256 (0x3f3c)"
         );
         assert_eq!(launch_names(&dev), vec!["rime.gemm"], "packed={packed}: expected 1 hooked rime.gemm launch");
@@ -6637,7 +6653,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let want = run(&host, &inputs);
         assert_eq!(found, want, "native_bf16={native_bf16}: standalone raw SwiGLU must match Host bit-for-bit");
         assert!(
-            found[0][0].chunks_exact(2).all(|b| u16::from_le_bytes([b[0], b[1]]) == want_bits),
+            found[0][0].as_chunks::<2>().0.iter().all(|&b| u16::from_le_bytes(b) == want_bits),
             "native_bf16={native_bf16}: expected exact BF16 {want_bits:#06x}"
         );
     }

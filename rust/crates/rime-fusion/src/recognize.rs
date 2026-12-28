@@ -31,78 +31,70 @@ use crate::ir::{
     SlotShape, UnaryOp, ValueId,
 };
 
-/// Runs structural attention and RMSNorm/LayerNorm recognition BEFORE product/boundary fusion
-/// so attention dots and norm reductions are claimed before adjacent matmul passes run.
-pub(crate) fn recognize_attention_and_norms(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    admit: &dyn Fn(&Replacement) -> bool,
-    claimed: &mut HashSet<NodeId>,
+/// Which recognition stage to run in `rewrite_graph_with_admission`: attention and norms must
+/// claim their reductions before product fusion, whereas standalone `rime.swiglu` runs after so
+/// product boundary fusion gets first chance to absorb raw SwiGLU directly into GEMM/GMM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecognizeStage {
+    AttentionAndNorms,
+    Swiglu,
+    All,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recognize_stage(
+    stage: RecognizeStage, graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
+    options: &RewriteOptions, admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
-    // 0. Scaled Dot-Product Attention anchored on the PV `Dot` (before generic product fusion).
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        if matches!(node.op, Op::Dot(_))
-            && let Some(rep) = try_recognize_attention(graph, index, target, options, claimed, node.id)
-            && admit(&rep)
-        {
-            for &nid in &rep.replaced_nodes {
-                claimed.insert(nid);
+    let run_attn_norms = matches!(stage, RecognizeStage::AttentionAndNorms | RecognizeStage::All);
+    let run_swiglu = matches!(stage, RecognizeStage::Swiglu | RecognizeStage::All);
+    if run_attn_norms {
+        // 0. Scaled Dot-Product Attention anchored on the PV `Dot` (before generic product fusion).
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
             }
-            out.push(rep);
-        }
-    }
-    // 1. RMSNorm / LayerNorm anchored on `Rsqrt`.
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
-            let matched = try_recognize_layernorm(graph, index, target, options, claimed, node.id)
-                .filter(|rep| admit(rep))
-                .or_else(|| {
-                    try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
-                        .filter(|rep| admit(rep))
-                });
-            if let Some(rep) = matched {
-                for &nid in &rep.replaced_nodes {
-                    claimed.insert(nid);
-                }
+            if matches!(node.op, Op::Dot(_))
+                && let Some(rep) = try_recognize_attention(graph, index, target, options, claimed, node.id)
+                && admit(&rep)
+            {
+                claimed.extend(rep.replaced_nodes.iter().copied());
                 out.push(rep);
             }
         }
-    }
-    out
-}
-
-/// Recognizes remaining standalone raw SwiGLU regions after product boundary and product fusion
-/// have had first chance to absorb raw SwiGLU directly into `rime.gemm` / `rime.grouped_gmm`.
-pub(crate) fn recognize_swiglu(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    admit: &dyn Fn(&Replacement) -> bool,
-    claimed: &mut HashSet<NodeId>,
-) -> Vec<Replacement> {
-    let mut out = Vec::new();
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        if matches!(node.op, Op::Binary(BinaryOp::Mul))
-            && let Some(rep) = try_recognize_swiglu(graph, index, target, options, claimed, node.id)
-            && admit(&rep)
-        {
-            for &nid in &rep.replaced_nodes {
-                claimed.insert(nid);
+        // 1. RMSNorm / LayerNorm anchored on `Rsqrt`.
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
             }
-            out.push(rep);
+            if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
+                let matched = try_recognize_layernorm(graph, index, target, options, claimed, node.id)
+                    .filter(|rep| admit(rep))
+                    .or_else(|| {
+                        try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
+                            .filter(|rep| admit(rep))
+                    });
+                if let Some(rep) = matched {
+                    claimed.extend(rep.replaced_nodes.iter().copied());
+                    out.push(rep);
+                }
+            }
+        }
+    }
+    if run_swiglu {
+        // 2. Standalone SwiGLU anchored on `Mul`.
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
+            }
+            if matches!(node.op, Op::Binary(BinaryOp::Mul))
+                && let Some(rep) = try_recognize_swiglu(graph, index, target, options, claimed, node.id)
+                && admit(&rep)
+            {
+                claimed.extend(rep.replaced_nodes.iter().copied());
+                out.push(rep);
+            }
         }
     }
     out
@@ -117,9 +109,7 @@ pub fn recognize_all(
     admit: &dyn Fn(&Replacement) -> bool,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
-    let mut out = recognize_attention_and_norms(graph, index, target, options, admit, claimed);
-    out.extend(recognize_swiglu(graph, index, target, options, admit, claimed));
-    out
+    recognize_stage(RecognizeStage::All, graph, index, target, options, admit, claimed)
 }
 
 /// Structural match of raw `silu(gate) * up` (`UnaryOp::Silu`, `g * sigmoid(g)`, or

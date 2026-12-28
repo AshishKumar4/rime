@@ -183,16 +183,10 @@ where
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
-        for rep in recognize::recognize_attention_and_norms(
-            graph,
-            &index,
-            target,
-            options,
-            &safe_admit,
-            &mut claimed,
-        ) {
-            replacements.push(rep);
-        }
+        replacements.extend(recognize::recognize_stage(
+            recognize::RecognizeStage::AttentionAndNorms,
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_products {
         for rep in rms_split_fusion::split_row_norms(
@@ -234,9 +228,10 @@ where
         }
     }
     if options.recognize_patterns {
-        for rep in recognize::recognize_swiglu(graph, &index, target, options, &safe_admit, &mut claimed) {
-            replacements.push(rep);
-        }
+        replacements.extend(recognize::recognize_stage(
+            recognize::RecognizeStage::Swiglu,
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
