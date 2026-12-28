@@ -723,26 +723,17 @@ pub(super) const COPY_PRED: [&str; 2] = ["%p_cp_done", "%p_cp_row"];
 
 
 /// A tail's token vectors are zero past its valid rows. Its cumulative
-/// exponents repeat the last row, so no decay runs past the tail. A
-/// state has no token axis and reads the whole tile.
+/// exponents repeat the last row, so no decay runs past the tail.
 #[derive(Clone, Copy)]
 pub(super) enum Tail {
     Zeros(&'static str),
     Last(&'static str),
-    Whole,
-}
-
-/// The standalone recurrence uses linear tiles. Keywise exponents use
-/// the same 16-byte bank permutation as warp-level matrix operands.
-#[derive(Clone, Copy)]
-pub(super) enum CopyOrder {
-    Linear,
-    Matrix { core: bool },
 }
 
 /// Copies `rows` rows of `row_bytes`, `stride_bytes` apart in global memory at `src`, into rows of
-/// `smem_row_bytes` at `dst` with 16-byte `cp.async` by the block's `threads`, filling the columns past
-/// `row_bytes` with zeros and the rows past a tail's tokens as `tail` says.
+/// `smem_row_bytes` at `dst` in core-matrix or row-major layout (`core`; `emit_tile_addr`'s, the 16-byte bank
+/// permutation of warp-level matrix operands for the latter) with 16-byte `cp.async` by the block's `threads`,
+/// filling the columns past `row_bytes` with zeros and the rows past a tail's tokens as `tail` says.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_copy_rows(
     body: &mut Vec<String>,
@@ -752,7 +743,7 @@ pub(super) fn emit_copy_rows(
     row_bytes: u32,
     smem_row_bytes: u32,
     stride_bytes: u64,
-    order: CopyOrder,
+    core: bool,
     tail: Tail,
     threads: u32,
     tag: &str,
@@ -762,11 +753,7 @@ pub(super) fn emit_copy_rows(
     // A group of eight rows repeats both the descriptor layout and
     // the bank permutation. When a pass of the CTA spans whole groups,
     // the next pass can use the same address with a static displacement.
-    let period = match order {
-        CopyOrder::Linear => 1,
-        CopyOrder::Matrix { .. } => 8,
-    };
-    let repeats = threads.is_multiple_of(vectors * period) && (rows * vectors).is_multiple_of(threads);
+    let repeats = threads.is_multiple_of(vectors * 8) && (rows * vectors).is_multiple_of(threads);
     let passes = if repeats { rows * vectors / threads } else { 1 };
     let index = if repeats {
         "%r_tid"
@@ -783,13 +770,7 @@ pub(super) fn emit_copy_rows(
     if padded {
         body.push(format!("setp.lt.u32 %p_cp_row, %r_lcb, {row_bytes};"));
     }
-    match order {
-        CopyOrder::Matrix { core } => emit_tile_addr(body, core, dst, "%r_lr", "%r_lcb", smem_row_bytes),
-        CopyOrder::Linear => {
-            body.push(format!("mad.lo.u32 %r_saddr, %r_lr, {smem_row_bytes}, %r_lcb;"));
-            body.push(format!("add.u32 %r_saddr, {dst}, %r_saddr;"));
-        }
-    }
+    emit_tile_addr(body, core, dst, "%r_lr", "%r_lcb", smem_row_bytes);
     body.push("cvt.u64.u32 %rd_off, %r_lcb;".into());
     body.push(format!("add.u64 %rd_ptr, {src}, %rd_off;"));
     for pass in 0..passes {
@@ -801,7 +782,7 @@ pub(super) fn emit_copy_rows(
                 body.push(format!("min.u32 %r_lr_src, %r_lr, {last};"));
                 "%r_lr_src"
             }
-            Tail::Zeros(_) | Tail::Whole => "%r_lr",
+            Tail::Zeros(_) => "%r_lr",
         };
         let bytes = if let Tail::Zeros(valid) = tail {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {valid};"));
@@ -1839,29 +1820,28 @@ pub fn emit_scaled_query_adjoint(
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
         // of every head, `token_stride`, in 64 bits).
-        let matrix = CopyOrder::Matrix { core: core_matrix };
-        let mut copy = |src: &str, off: u32, row: (u32, u32, u64), order: CopyOrder, tail: Tail, tag: &str| {
+        let mut copy = |src: &str, off: u32, row: (u32, u32, u64), core: bool, tail: Tail, tag: &str| {
             let (row_bytes, smem_row_bytes, stride_bytes) = row;
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", off - layout.g_off));
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
-                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes, order, tail,
+                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes, core, tail,
                 plan.threads_per_block, &format!("{tag}_{suffix}"),
             );
         };
         if matches!(req.decay, DecayKind::PerKeyDim) {
             copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4),
-                 CopyOrder::Matrix { core: false }, Tail::Last("%r_last_ld"), "G");
+                 false, Tail::Last("%r_last_ld"), "G");
         }
         let keys = (dk * 2, dk_pad * 2, token_stride(hk, dk) * 2);
-        copy("%rd_q", layout.q_off, keys, matrix, Tail::Zeros("%r_valid_ld"), "Q");
-        copy("%rd_k", layout.k_off, keys, matrix, Tail::Zeros("%r_valid_ld"), "K");
+        copy("%rd_q", layout.q_off, keys, core_matrix, Tail::Zeros("%r_valid_ld"), "Q");
+        copy("%rd_k", layout.k_off, keys, core_matrix, Tail::Zeros("%r_valid_ld"), "K");
         if !late_do {
-            copy("%rd_do_v", layout.do_off, (bv * 2, bv * 2, token_stride(hv, dv) * 2), matrix, Tail::Zeros("%r_valid_ld"), "DO");
+            copy("%rd_do_v", layout.do_off, (bv * 2, bv * 2, token_stride(hv, dv) * 2), core_matrix, Tail::Zeros("%r_valid_ld"), "DO");
         }
         if staged_w {
-            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), matrix, Tail::Zeros("%r_valid_ld"), "W");
+            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), core_matrix, Tail::Zeros("%r_valid_ld"), "W");
         }
     };
     let step = |body: &mut Vec<String>| {

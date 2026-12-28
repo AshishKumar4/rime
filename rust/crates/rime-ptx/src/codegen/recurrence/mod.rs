@@ -265,7 +265,6 @@ mod tests {
     use crate::codegen::inst::{PtxInst, PtxStmt, Space};
     use crate::codegen::ir::{MmaDType, PtxType, SwizzleMode};
     use crate::codegen::legalize::NvidiaTargetFacts;
-    use crate::codegen::ir::audit_kernel_ir;
 
     fn operations(kernel: &GeneratedKernel) -> impl Iterator<Item = &PtxInst> {
         kernel.module.kernels.iter().flat_map(|k| k.body.stmts().unwrap()).filter_map(|stmt| match stmt {
@@ -2372,6 +2371,29 @@ mod tests {
             assert!((f64::from(tail_dg[t - 1]) - held).abs() <= 1e-4 * held.abs().max(1.0),
                     "{sm:?} dG of the last token {} against the padded rows' {held}", tail_dg[t - 1]);
         }
+    }
+
+    fn assert_planned_matches_emitted(
+        label: &str,
+        planned: &PlannedRecurrenceKernel,
+        emitted: &GeneratedKernel,
+    ) {
+        assert_eq!(planned.isa_plan, emitted.plan, "{label} isa_plan mismatch");
+        assert_eq!(
+            planned.threads_per_block, emitted.threads_per_block,
+            "{label} threads_per_block mismatch"
+        );
+        assert_eq!(
+            planned.tmem_columns, emitted.tmem_columns,
+            "{label} tmem_columns mismatch"
+        );
+        let mut norm_emitted_abi = emitted.formal_abi.clone();
+        norm_emitted_abi.ptx_blake3 = [0u8; 32];
+        norm_emitted_abi.starts = Default::default();
+        assert_eq!(
+            planned.formal_abi, norm_emitted_abi,
+            "{label} formal_abi mismatch between emission-free plan and emitted kernel"
+        );
     }
 
     #[test]
