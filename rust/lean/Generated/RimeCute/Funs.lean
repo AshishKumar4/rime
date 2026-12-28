@@ -5394,6 +5394,58 @@ def subbyte.PackedLayout.storage_bytes
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Std.U64 (core.convert.FromSame layout.LayoutError) residual
 
+/-- [rime_cute::subbyte::BLACKWELL_SCALE_TILE_128X4]
+    Source: 'crates/rime-cute/src/subbyte.rs' -/
+@[global_simps, irreducible]
+def subbyte.BLACKWELL_SCALE_TILE_128X4 : subbyte.BlackwellScaleTile128x4 :=
+  {
+    lane_extent := 32#u64,
+    rep_extent := 4#u64,
+    k_in_extent := 4#u64,
+    lane_stride := 16#u64,
+    rep_stride := 4#u64,
+    k_in_stride := 1#u64,
+    k_tile_stride := 512#u64
+  }
+
+/-- [rime_cute::subbyte::blackwell_scale_factor_modes_128x4]:
+    Source: 'crates/rime-cute/src/subbyte.rs' -/
+def subbyte.blackwell_scale_factor_modes_128x4
+  (m_tiles : Std.U64) (k_sf_tiles : Std.U64) :
+  Result (core.result.Result (Array layout.Mode 5#usize) layout.LayoutError)
+  := do
+  if m_tiles = 0#u64
+  then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
+  else
+    if k_sf_tiles = 0#u64
+    then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
+    else
+      let o ←
+        lift (U64.checked_mul k_sf_tiles
+          subbyte.BLACKWELL_SCALE_TILE_128X4.k_tile_stride)
+      match o with
+      | none => ok (core.result.Result.Err layout.LayoutError.Overflow)
+      | some m_tile_stride =>
+        ok (core.result.Result.Ok
+          (Array.make 5#usize [
+            {
+              shape := subbyte.BLACKWELL_SCALE_TILE_128X4.lane_extent,
+              stride := subbyte.BLACKWELL_SCALE_TILE_128X4.lane_stride
+            },
+            {
+              shape := subbyte.BLACKWELL_SCALE_TILE_128X4.rep_extent,
+              stride := subbyte.BLACKWELL_SCALE_TILE_128X4.rep_stride
+            }, { shape := m_tiles, stride := m_tile_stride },
+            {
+              shape := subbyte.BLACKWELL_SCALE_TILE_128X4.k_in_extent,
+              stride := subbyte.BLACKWELL_SCALE_TILE_128X4.k_in_stride
+            },
+            {
+              shape := k_sf_tiles,
+              stride := subbyte.BLACKWELL_SCALE_TILE_128X4.k_tile_stride
+            }
+            ]))
+
 /-- [rime_cute::subbyte::block_scale_tiled_offset_128x4]:
     Source: 'crates/rime-cute/src/subbyte.rs'
     Visibility: public -/
@@ -5401,12 +5453,15 @@ def subbyte.block_scale_tiled_offset_128x4
   (row : Std.U64) (k_block : Std.U64) (k_sf_tiles : Std.U64) :
   Result (Option Std.U64)
   := do
-  let m_tile ← row / 128#u64
-  let m_in_tile ← row % 128#u64
-  let lane ← m_in_tile % 32#u64
-  let rep ← m_in_tile / 32#u64
-  let k_tile ← k_block / 4#u64
-  let k_in_tile ← k_block % 4#u64
+  let m_tile_rows ←
+    subbyte.BLACKWELL_SCALE_TILE_128X4.lane_extent *
+      subbyte.BLACKWELL_SCALE_TILE_128X4.rep_extent
+  let m_tile ← row / m_tile_rows
+  let m_in_tile ← row % m_tile_rows
+  let lane ← m_in_tile % subbyte.BLACKWELL_SCALE_TILE_128X4.lane_extent
+  let rep ← m_in_tile / subbyte.BLACKWELL_SCALE_TILE_128X4.lane_extent
+  let k_tile ← k_block / subbyte.BLACKWELL_SCALE_TILE_128X4.k_in_extent
+  let k_in_tile ← k_block % subbyte.BLACKWELL_SCALE_TILE_128X4.k_in_extent
   let o ← lift (U64.checked_mul m_tile k_sf_tiles)
   match o with
   | none => ok none
@@ -5415,17 +5470,22 @@ def subbyte.block_scale_tiled_offset_128x4
     match o1 with
     | none => ok none
     | some tile_idx1 =>
-      let o2 ← lift (U64.checked_mul tile_idx1 512#u64)
+      let o2 ←
+        lift (U64.checked_mul tile_idx1
+          subbyte.BLACKWELL_SCALE_TILE_128X4.k_tile_stride)
       match o2 with
       | none => ok none
       | some tile_base =>
-        let o3 ← lift (U64.checked_mul lane 16#u64)
+        let o3 ←
+          lift (U64.checked_mul lane
+            subbyte.BLACKWELL_SCALE_TILE_128X4.lane_stride)
         match o3 with
         | none => ok none
         | some in_tile =>
-          let i ← rep * 4#u64
-          let i1 ← i + k_in_tile
-          let o4 ← lift (U64.checked_add in_tile i1)
+          let i ← rep * subbyte.BLACKWELL_SCALE_TILE_128X4.rep_stride
+          let i1 ← k_in_tile * subbyte.BLACKWELL_SCALE_TILE_128X4.k_in_stride
+          let i2 ← i + i1
+          let o4 ← lift (U64.checked_add in_tile i2)
           match o4 with
           | none => ok none
           | some in_tile1 => ok (U64.checked_add tile_base in_tile1)
@@ -5437,35 +5497,35 @@ def subbyte.blackwell_scale_factor_layout_128x4
   (m_tiles : Std.U64) (k_sf_tiles : Std.U64) :
   Result (core.result.Result layout.Layout layout.LayoutError)
   := do
-  if m_tiles = 0#u64
-  then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
-  else
-    if k_sf_tiles = 0#u64
-    then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
-    else
-      let o ← lift (U64.checked_mul k_sf_tiles 512#u64)
-      let r ← core.option.Option.ok_or o layout.LayoutError.Overflow
-      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let s ←
-          lift (Array.to_slice (Array.make 3#usize [ 32#u64, 4#u64, m_tiles ]))
-        let it ← layout.IntTuple.leaves s
-        let s1 ←
-          lift (Array.to_slice (Array.make 2#usize [ 4#u64, k_sf_tiles ]))
-        let it1 ← layout.IntTuple.leaves s1
-        let shape ← layout.IntTuple.pair it it1
-        let s2 ←
-          lift (Array.to_slice (Array.make 3#usize [ 16#u64, 4#u64, val ]))
-        let it2 ← layout.IntTuple.leaves s2
-        let s3 ←
-          lift (Array.to_slice (Array.make 2#usize [ 1#u64, 512#u64 ]))
-        let it3 ← layout.IntTuple.leaves s3
-        let stride ← layout.IntTuple.pair it2 it3
-        layout.Layout.new shape stride
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          layout.Layout (core.convert.FromSame layout.LayoutError) residual
+  let r ← subbyte.blackwell_scale_factor_modes_128x4 m_tiles k_sf_tiles
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let m ← Array.index_usize val 0#usize
+    let m1 ← Array.index_usize val 1#usize
+    let m2 ← Array.index_usize val 2#usize
+    let s ←
+      lift (Array.to_slice
+        (Array.make 3#usize [ m.shape, m1.shape, m2.shape ]))
+    let it ← layout.IntTuple.leaves s
+    let m3 ← Array.index_usize val 3#usize
+    let m4 ← Array.index_usize val 4#usize
+    let s1 ←
+      lift (Array.to_slice (Array.make 2#usize [ m3.shape, m4.shape ]))
+    let it1 ← layout.IntTuple.leaves s1
+    let shape ← layout.IntTuple.pair it it1
+    let s2 ←
+      lift (Array.to_slice
+        (Array.make 3#usize [ m.stride, m1.stride, m2.stride ]))
+    let it2 ← layout.IntTuple.leaves s2
+    let s3 ←
+      lift (Array.to_slice (Array.make 2#usize [ m3.stride, m4.stride ]))
+    let it3 ← layout.IntTuple.leaves s3
+    let stride ← layout.IntTuple.pair it2 it3
+    layout.Layout.new shape stride
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Layout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::subbyte::blackwell_scale_factor_flat_128x4]:
     Source: 'crates/rime-cute/src/subbyte.rs'
@@ -5474,36 +5534,24 @@ def subbyte.blackwell_scale_factor_flat_128x4
   (m_tiles : Std.U64) (k_sf_tiles : Std.U64) :
   Result (core.result.Result layout.FlatLayout layout.LayoutError)
   := do
-  if m_tiles = 0#u64
-  then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
-  else
-    if k_sf_tiles = 0#u64
-    then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
-    else
-      let o ← lift (U64.checked_mul k_sf_tiles 512#u64)
-      let r ← core.option.Option.ok_or o layout.LayoutError.Overflow
-      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let modes ←
-          alloc.vec.Vec.push (alloc.vec.Vec.new layout.Mode)
-            ({ shape := 32#u64, stride := 16#u64 } : layout.Mode)
-        let modes1 ←
-          alloc.vec.Vec.push modes ({ shape := 4#u64, stride := 4#u64 } :
-            layout.Mode)
-        let modes2 ←
-          alloc.vec.Vec.push modes1 ({ shape := m_tiles, stride := val } :
-            layout.Mode)
-        let modes3 ←
-          alloc.vec.Vec.push modes2 ({ shape := 4#u64, stride := 1#u64 } :
-            layout.Mode)
-        let modes4 ←
-          alloc.vec.Vec.push modes3 ({ shape := k_sf_tiles, stride := 512#u64 }
-            : layout.Mode)
-        layout.FlatLayout.new modes4
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
+  let r ← subbyte.blackwell_scale_factor_modes_128x4 m_tiles k_sf_tiles
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let m ← Array.index_usize val 0#usize
+    let out ← alloc.vec.Vec.push (alloc.vec.Vec.new layout.Mode) m
+    let m1 ← Array.index_usize val 1#usize
+    let out1 ← alloc.vec.Vec.push out m1
+    let m2 ← Array.index_usize val 2#usize
+    let out2 ← alloc.vec.Vec.push out1 m2
+    let m3 ← Array.index_usize val 3#usize
+    let out3 ← alloc.vec.Vec.push out2 m3
+    let m4 ← Array.index_usize val 4#usize
+    let out4 ← alloc.vec.Vec.push out3 m4
+    layout.FlatLayout.new out4
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::NONE]
     Source: 'crates/rime-cute/src/swizzle.rs'

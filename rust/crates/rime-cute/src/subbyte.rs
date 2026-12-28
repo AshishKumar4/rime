@@ -136,35 +136,83 @@ impl PackedLayout {
     }
 }
 
+/// Fixed `128×4` Blackwell `tcgen05.mma` / `mma.sync` block-scale factor tile descriptor:
+/// `((32, 4, M/128), (4, K_sf/4))` with stride `((16, 4, 512 * (K_sf/4)), (1, 512))`.
+/// Shared single source of truth for the flat layout, hierarchical layout, and allocation-free
+/// scalar offset lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlackwellScaleTile128x4 {
+    lane_extent: u64,
+    rep_extent: u64,
+    k_in_extent: u64,
+    lane_stride: u64,
+    rep_stride: u64,
+    k_in_stride: u64,
+    k_tile_stride: u64,
+}
+
+const BLACKWELL_SCALE_TILE_128X4: BlackwellScaleTile128x4 = BlackwellScaleTile128x4 {
+    lane_extent: 32,
+    rep_extent: 4,
+    k_in_extent: 4,
+    lane_stride: 16,
+    rep_stride: 4,
+    k_in_stride: 1,
+    k_tile_stride: 512,
+};
+
+#[inline]
+const fn blackwell_scale_factor_modes_128x4(
+    m_tiles: u64,
+    k_sf_tiles: u64,
+) -> Result<[Mode; 5], LayoutError> {
+    if m_tiles == 0 || k_sf_tiles == 0 {
+        return Err(LayoutError::ZeroExtent);
+    }
+    let t = BLACKWELL_SCALE_TILE_128X4;
+    let Some(m_tile_stride) = k_sf_tiles.checked_mul(t.k_tile_stride) else {
+        return Err(LayoutError::Overflow);
+    };
+    Ok([
+        Mode { shape: t.lane_extent, stride: t.lane_stride },
+        Mode { shape: t.rep_extent, stride: t.rep_stride },
+        Mode { shape: m_tiles, stride: m_tile_stride },
+        Mode { shape: t.k_in_extent, stride: t.k_in_stride },
+        Mode { shape: k_sf_tiles, stride: t.k_tile_stride },
+    ])
+}
+
 /// Blackwell `128×4` `tcgen05.mma` / `mma.sync` block-scale factor tiled layout (CuTe
 /// `((32, 4, M/128), (4, K_sf/4))` with stride `((16, 4, 512 * (K_sf/4)), (1, 512))`):
 /// maps logical `(row, k_block)` in `[0, m) × [0, k_sf)` to its byte offset inside the
-/// 512-byte swizzled scale tile buffer.
+/// 512-byte swizzled scale tile buffer without heap allocation.
 #[inline]
 pub const fn block_scale_tiled_offset_128x4(
     row: u64,
     k_block: u64,
     k_sf_tiles: u64,
 ) -> Option<u64> {
-    let m_tile = row / 128;
-    let m_in_tile = row % 128;
-    let lane = m_in_tile % 32;
-    let rep = m_in_tile / 32; // 0..4
-    let k_tile = k_block / 4;
-    let k_in_tile = k_block % 4;
+    let t = BLACKWELL_SCALE_TILE_128X4;
+    let m_tile_rows = t.lane_extent * t.rep_extent;
+    let m_tile = row / m_tile_rows;
+    let m_in_tile = row % m_tile_rows;
+    let lane = m_in_tile % t.lane_extent;
+    let rep = m_in_tile / t.lane_extent; // 0..4
+    let k_tile = k_block / t.k_in_extent;
+    let k_in_tile = k_block % t.k_in_extent;
     let Some(tile_idx) = m_tile.checked_mul(k_sf_tiles) else {
         return None;
     };
     let Some(tile_idx) = tile_idx.checked_add(k_tile) else {
         return None;
     };
-    let Some(tile_base) = tile_idx.checked_mul(512) else {
+    let Some(tile_base) = tile_idx.checked_mul(t.k_tile_stride) else {
         return None;
     };
-    let Some(in_tile) = lane.checked_mul(16) else {
+    let Some(in_tile) = lane.checked_mul(t.lane_stride) else {
         return None;
     };
-    let Some(in_tile) = in_tile.checked_add(rep * 4 + k_in_tile) else {
+    let Some(in_tile) = in_tile.checked_add(rep * t.rep_stride + k_in_tile * t.k_in_stride) else {
         return None;
     };
     tile_base.checked_add(in_tile)
@@ -176,17 +224,14 @@ pub fn blackwell_scale_factor_layout_128x4(
     m_tiles: u64,
     k_sf_tiles: u64,
 ) -> Result<Layout, LayoutError> {
-    if m_tiles == 0 || k_sf_tiles == 0 {
-        return Err(LayoutError::ZeroExtent);
-    }
-    let m_tile_stride = k_sf_tiles.checked_mul(512).ok_or(LayoutError::Overflow)?;
+    let modes = blackwell_scale_factor_modes_128x4(m_tiles, k_sf_tiles)?;
     let shape = IntTuple::pair(
-        IntTuple::leaves(&[32, 4, m_tiles]),
-        IntTuple::leaves(&[4, k_sf_tiles]),
+        IntTuple::leaves(&[modes[0].shape, modes[1].shape, modes[2].shape]),
+        IntTuple::leaves(&[modes[3].shape, modes[4].shape]),
     );
     let stride = IntTuple::pair(
-        IntTuple::leaves(&[16, 4, m_tile_stride]),
-        IntTuple::leaves(&[1, 512]),
+        IntTuple::leaves(&[modes[0].stride, modes[1].stride, modes[2].stride]),
+        IntTuple::leaves(&[modes[3].stride, modes[4].stride]),
     );
     Layout::new(shape, stride)
 }
@@ -196,17 +241,14 @@ pub fn blackwell_scale_factor_flat_128x4(
     m_tiles: u64,
     k_sf_tiles: u64,
 ) -> Result<FlatLayout, LayoutError> {
-    let mut modes = Vec::new();
-    if m_tiles == 0 || k_sf_tiles == 0 {
-        return Err(LayoutError::ZeroExtent);
-    }
-    let m_tile_stride = k_sf_tiles.checked_mul(512).ok_or(LayoutError::Overflow)?;
-    modes.push(Mode { shape: 32, stride: 16 });
-    modes.push(Mode { shape: 4, stride: 4 });
-    modes.push(Mode { shape: m_tiles, stride: m_tile_stride });
-    modes.push(Mode { shape: 4, stride: 1 });
-    modes.push(Mode { shape: k_sf_tiles, stride: 512 });
-    FlatLayout::new(modes)
+    let modes = blackwell_scale_factor_modes_128x4(m_tiles, k_sf_tiles)?;
+    let mut out = Vec::new();
+    out.push(modes[0]);
+    out.push(modes[1]);
+    out.push(modes[2]);
+    out.push(modes[3]);
+    out.push(modes[4]);
+    FlatLayout::new(out)
 }
 
 #[cfg(test)]
