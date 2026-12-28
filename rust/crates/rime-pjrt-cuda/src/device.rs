@@ -292,13 +292,14 @@ impl Backend for Cuda {
     /// This process's tensors' memory, which its pool holds, of what they may have: what programs are compiled to fit.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
         let device = self.device(device)?;
+        let ws = device.gpu.workspace_memory();
         let held = device.gpu.pool_held().map_err(failed)?;
         let limit = self.target.memory.unwrap_or(device.limit);
         let pool = Some((held.reserved, held.reserved_most));
-        let ws = device.gpu.workspace_memory();
-        let reserved = device.gpu.has_shared_workspace().then_some((ws.mapped, ws.peak_mapped));
+        let reserved =
+            (device.gpu.has_shared_workspace() || ws.peak_mapped > 0).then_some((ws.mapped, ws.peak_mapped));
         Ok(Some(Held {
-            in_use: held.used,
+            in_use: ws.pool_live,
             peak: Some(ws.peak_pool),
             limit,
             pool,
@@ -2440,42 +2441,43 @@ mod tests {
     fn memory_stats_report_pool_workspace_and_combined_peaks_across_trim() {
         let cuda = Cuda::open().expect("open cuda backend");
         let dev = cuda.device(0).expect("device 0");
-        let count = 1u64 << 18; // 1 MiB f32 tensor
-        let tensor_bytes = count * 4;
-        let mut step = Step::new();
-        let a = step.argument(BufferDType::F32, &[count]).unwrap();
-        let b = step.argument(BufferDType::F32, &[count]).unwrap();
-        let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
-        step.copy(a, tmp).unwrap();
-        step.copy(tmp, b).unwrap();
+        const TENSOR: u64 = 1 << 20; // 1 MiB
+        const EXTRA: u64 = 8 << 20; // 8 MiB
         let (src, dst, mut graph) = {
             let mut stream = lock(&dev.work);
-            let src = dev.gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
-            let dst = dev.gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+            let mut step = Step::new();
+            let [a, b] = [0; 2].map(|_| step.argument(BufferDType::U8, &[TENSOR]).unwrap());
+            let scratch = step.workspace(BufferDType::U8, &[TENSOR]).unwrap();
+            step.copy(a, scratch).unwrap();
+            step.copy(scratch, b).unwrap();
+            let src = dev.gpu.zeros(&mut stream, BufferDType::U8, &[TENSOR]).unwrap();
+            let dst = dev.gpu.zeros(&mut stream, BufferDType::U8, &[TENSOR]).unwrap();
             let mut graph = dev.gpu.compile(&mut stream, step).unwrap();
             stream.replay_with(&mut graph, &[&src, &dst], None).unwrap();
             stream.synchronize().unwrap();
             (src, dst, graph)
         };
         let ws_bytes = dev.gpu.workspace_bytes().expect("shared workspace");
-        assert!(ws_bytes >= tensor_bytes);
+        assert!(ws_bytes >= TENSOR);
 
-        // Allocate an extra 8 MiB while workspace remains mapped, with no intermediate `memory()`
-        // query, then trim the workspace back to 0 and release the extra tensor into `Kept`.
-        let extra_count = 2u64 << 20; // 8 MiB
-        let extra_bytes = extra_count * 4;
-        let extra = dev
-            .gpu
-            .zeros(&mut lock(&dev.work), BufferDType::F32, &[extra_count])
-            .unwrap();
-        assert!(dev.gpu.trim_workspace().unwrap());
+        // Allocate 8 MiB while workspace stays mapped (no intermediate `memory()` query),
+        // then trim workspace to 0 and retire the extra tensor into `Kept`.
+        let extra = {
+            let mut stream = lock(&dev.work);
+            let extra = dev.gpu.zeros(&mut stream, BufferDType::U8, &[EXTRA]).unwrap();
+            assert!(dev.gpu.trim_workspace().unwrap());
+            stream.synchronize().unwrap();
+            extra
+        };
         drop(extra);
 
         let held = cuda.memory(0).expect("memory stats").expect("held stats");
-        assert_eq!(held.in_use, 2 * tensor_bytes);
-        assert_eq!(held.peak, Some(2 * tensor_bytes + extra_bytes));
+        assert_eq!(held.in_use, 2 * TENSOR);
+        assert_eq!(held.peak, Some(2 * TENSOR + EXTRA));
         assert_eq!(held.reserved, Some((0, ws_bytes)));
-        assert_eq!(held.peak_allocated, Some(2 * tensor_bytes + extra_bytes + ws_bytes));
+        assert_eq!(held.peak_allocated, Some(2 * TENSOR + EXTRA + ws_bytes));
+        let (pool_now, pool_most) = held.pool.expect("pool stats");
+        assert!(pool_now >= held.in_use && pool_most >= pool_now);
         drop((src, dst, graph));
     }
 }

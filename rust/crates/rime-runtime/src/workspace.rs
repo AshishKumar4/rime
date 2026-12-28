@@ -36,6 +36,7 @@ struct MemoryState {
 /// Snapshot of live and peak device bytes across pool tensors and physical workspaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceMemory {
+    pub pool_live: u64,
     pub mapped: u64,
     pub peak_mapped: u64,
     pub peak_pool: u64,
@@ -70,6 +71,7 @@ impl MemoryTracker {
     pub(crate) fn snapshot(&self) -> WorkspaceMemory {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         WorkspaceMemory {
+            pool_live: s.pool_live,
             mapped: s.workspace_live,
             peak_mapped: s.workspace_peak,
             peak_pool: s.pool_peak,
@@ -420,7 +422,7 @@ impl OnePiece {
     }
 
     fn map(backing: Arc<Backing>, bytes: usize) -> Result<Self, DriverError> {
-        let Backing { context, handle, mapped, alignment } = &*backing;
+        let Backing { context, handle, mapped, alignment, .. } = &*backing;
         let mut base = 0;
         // SAFETY: the context is current and the driver writes one address.
         unsafe { sys::cuMemAddressReserve(&mut base, *mapped, *alignment, 0, 0) }.result()?;

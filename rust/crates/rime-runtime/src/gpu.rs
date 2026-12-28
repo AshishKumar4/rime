@@ -326,10 +326,10 @@ impl Gpu {
             unsafe { sys::cuMemPoolGetAttribute(self.pool().cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
             Ok(value)
         };
-        let used = attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
+        let tracked = self.tracker.snapshot();
         Ok(PoolHeld {
-            used: used.saturating_sub(self.kept.bytes() as u64),
-            used_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_HIGH)?,
+            used: tracked.pool_live,
+            used_most: tracked.peak_pool,
             reserved: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
             reserved_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH)?,
         })
@@ -581,7 +581,7 @@ impl Kept {
     }
 
     /// The bytes it keeps.
-    pub(crate) fn bytes(&self) -> usize {
+    fn bytes(&self) -> usize {
         self.lock().bytes
     }
 
