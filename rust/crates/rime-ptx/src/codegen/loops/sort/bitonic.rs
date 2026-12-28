@@ -11,7 +11,7 @@ use super::super::math::Bank;
 use super::super::write::{moved_as, moved_in, place};
 use super::super::{Binary, Compare, Node, Ty};
 use super::{Moved, OWN, Pass, SHARED, Sort, Sorter};
-use crate::codegen::legalize::CUDA_MAX_GRID_X;
+use crate::codegen::abi::CUDA_MAX_GRID_X;
 
 /// Order-preserving radix key extracted from a standard single-tensor comparator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
