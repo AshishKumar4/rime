@@ -348,4 +348,46 @@ for mesh in explicit:
     want = np.einsum("bix,biy->xy", batches, np.tanh(batches @ w))
     np.testing.assert_allclose(np.asarray(total), want, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(np.asarray(again), want * 2, rtol=1e-4, atol=1e-5)
+
+# Verify PJRT_Executable_GetCostAnalysis exposes `rime.memory_plan` across live compiled,
+# cache-hit deserialized, compile-only (deserialized topology), and zero-tensor executables.
+import base64
+from jax.experimental import serialize_executable, topologies
+
+sample_fn = jax.jit(lambda a: jnp.sin(a) + 1.0)
+with jax.default_device(RIME[0]):
+    live_arg = jax.device_put(x, RIME[0])
+    live_compiled = sample_fn.lower(live_arg).compile()
+    live_report = live_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert isinstance(live_report, str) and base64.b64decode(live_report).startswith(b"RMPL\x01\x00\x00\x00")
+
+    payload, in_tree, out_tree = serialize_executable.serialize(live_compiled)
+    cached_compiled = serialize_executable.deserialize_and_load(
+        payload, in_tree, out_tree, backend="rime_host", execution_devices=[RIME[0]]
+    )
+    cached_report = cached_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert cached_report == live_report
+
+    topo = topologies.TopologyDescription.deserialize(
+        topologies.get_attached_topology("rime_host").serialize()
+    )
+    abstract = jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(topo.devices[0]))
+    offline_compiled = sample_fn.lower(abstract).compile()
+    offline_report = offline_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert offline_report == live_report
+
+    direct_topo = topologies.get_topology_desc("", platform="rime_host", num_devices=2)
+    assert len(direct_topo.devices) == 2
+    assert direct_topo.devices[0].client.runtime_type == "compile_only_runtime"
+    direct_abstract = jax.ShapeDtypeStruct(
+        x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(direct_topo.devices[0])
+    )
+    direct_report = sample_fn.lower(direct_abstract).compile().runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert direct_report == live_report
+
+    empty_compiled = jax.jit(lambda: ()).lower().compile()
+    empty_report = empty_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    # Format 1, 0 strings, 0 temporary_bytes, 0 steps, 0 tensors, 0 loops.
+    assert base64.b64decode(empty_report) == b"RMPL" + (1).to_bytes(4, "little") + bytes(5)
+
 print("JAX", jax.__version__, "ran on eight devices of", jax.devices("rime_host")[0].client.platform_version)

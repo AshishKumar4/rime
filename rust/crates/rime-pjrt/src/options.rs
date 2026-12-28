@@ -57,7 +57,17 @@ fn malformed<T>() -> Result<T, Error> {
     Err(Error::invalid("malformed XLA protocol buffer"))
 }
 
-fn varint(message: &mut &[u8]) -> Result<u64, Error> {
+/// Writes `value` as an unsigned LEB128 base-128 varint (7 bits per byte).
+pub(crate) fn write_varint(message: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        message.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    message.push(value as u8);
+}
+
+/// Reads an unsigned LEB128 base-128 varint from `message`, advancing the slice.
+pub(crate) fn read_varint(message: &mut &[u8]) -> Result<u64, Error> {
     let mut val = 0u64;
     for shift in (0..64).step_by(7) {
         let Some((byte, rest)) = message.split_first() else {
@@ -83,8 +93,89 @@ fn take<'a>(message: &mut &'a [u8], count: u64) -> Result<&'a [u8], Error> {
 }
 
 fn delimited<'a>(message: &mut &'a [u8]) -> Result<&'a [u8], Error> {
-    let length = varint(message)?;
+    let length = read_varint(message)?;
     take(message, length)
+}
+
+/// Type URL packed inside `xla::PjRtTopologyDescriptionProto.platform_specific_topology` (`Any`).
+const TOPOLOGY_TYPE_URL: &str = "type.googleapis.com/rime.pjrt.TopologyDescription";
+
+fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    write_varint(out, u64::from(field_number) << 3 | 2);
+    write_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// Wraps Rime's serialized topology bytes in `xla::PjRtTopologyDescriptionProto`
+/// (`xla/pjrt/proto/topology_description.proto`) so JAX's `TopologyDescription.serialize`
+/// and `deserialize` round-trip through `PjRtCApiTopologyDescription::ToProto`.
+pub(crate) fn write_topology_proto(name: &str, version: &str, payload: &[u8]) -> Vec<u8> {
+    let mut any = Vec::with_capacity(TOPOLOGY_TYPE_URL.len() + payload.len() + 16);
+    write_bytes_field(&mut any, 1, TOPOLOGY_TYPE_URL.as_bytes());
+    write_bytes_field(&mut any, 2, payload);
+    let mut proto = Vec::with_capacity(name.len() + version.len() + any.len() + 24);
+    write_bytes_field(&mut proto, 2, name.as_bytes());
+    write_bytes_field(&mut proto, 3, version.as_bytes());
+    write_bytes_field(&mut proto, 9, &any);
+    proto
+}
+
+/// Decoded `xla::PjRtTopologyDescriptionProto` envelope around Rime's serialized topology bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TopologyEnvelope<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) version: Option<&'a str>,
+    pub(crate) payload: &'a [u8],
+}
+
+/// Extracts Rime's serialized topology bytes and optional envelope `(platform_name, platform_version)`
+/// from an `xla::PjRtTopologyDescriptionProto`.
+pub(crate) fn read_topology_proto(message: &[u8]) -> Result<TopologyEnvelope<'_>, Error> {
+    let mut name: Option<&str> = None;
+    let mut version: Option<&str> = None;
+    let mut any_bytes: Option<&[u8]> = None;
+    fields(message, |number, field| {
+        match (number, field) {
+            (2, Field::Bytes(bytes)) => {
+                name = Some(
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| Error::invalid("topology proto platform_name is not UTF-8"))?,
+                );
+            }
+            (3, Field::Bytes(bytes)) => {
+                version = Some(
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| Error::invalid("topology proto platform_version is not UTF-8"))?,
+                );
+            }
+            (4, Field::Number(subslice)) if subslice != 0 => {
+                return Err(Error::unimplemented("subslice topology descriptions"));
+            }
+            (9, Field::Bytes(bytes)) => any_bytes = Some(bytes),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let any = any_bytes.ok_or_else(|| Error::invalid("topology proto is missing platform_specific_topology"))?;
+    let mut type_url: Option<&[u8]> = None;
+    let mut value: Option<&[u8]> = None;
+    fields(any, |number, field| {
+        match (number, field) {
+            (1, Field::Bytes(bytes)) => type_url = Some(bytes),
+            (2, Field::Bytes(bytes)) => value = Some(bytes),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if type_url != Some(TOPOLOGY_TYPE_URL.as_bytes()) {
+        return Err(Error::invalid("topology proto does not carry a Rime topology payload"));
+    }
+    let payload =
+        value.ok_or_else(|| Error::invalid("topology proto platform_specific_topology is missing value"))?;
+    Ok(TopologyEnvelope { name, version, payload })
 }
 
 /// XLA's `PjRtExecutable::CommonMetadata::Serialize` writes one delimited
@@ -102,10 +193,10 @@ fn fields<'a>(
     mut each: impl FnMut(u64, Field<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     while !message.is_empty() {
-        let tag = varint(&mut message)?;
+        let tag = read_varint(&mut message)?;
         if tag >> 3 == 0 || tag > u64::from(u32::MAX) { return malformed(); }
         let field = match tag & 7 {
-            0 => Field::Number(varint(&mut message)?),
+            0 => Field::Number(read_varint(&mut message)?),
             1 => take(&mut message, 8).map(|_| Field::Fixed)?,
             2 => Field::Bytes(delimited(&mut message)?),
             5 => take(&mut message, 4).map(|_| Field::Fixed)?,
@@ -123,7 +214,7 @@ fn numbers(field: &Field<'_>, into: &mut Vec<i64>) -> Result<(), Error> {
         Field::Bytes(packed) => {
             let mut packed = *packed;
             while !packed.is_empty() {
-                into.push(varint(&mut packed)? as i64);
+                into.push(read_varint(&mut packed)? as i64);
             }
         }
         Field::Fixed => return malformed(),
@@ -258,5 +349,32 @@ mod tests {
         assert!(deterministic(&[0xc8, 0x12, 1, 0x08, 0]));
         assert!(!deterministic(&[0xa0, 0x09, 0, 0x08, 1]));
         assert!(!deterministic(&[]));
+    }
+
+    #[test]
+    fn topology_proto_roundtrips_and_rejects_bad_envelopes() {
+        let payload = b"rime-topology-payload";
+        let proto = write_topology_proto("rime_host", "rime 0.1", payload);
+        let want = TopologyEnvelope { name: Some("rime_host"), version: Some("rime 0.1"), payload };
+        assert_eq!(read_topology_proto(&proto), Ok(want));
+        // Extra platform_id (field 1) is ignored; subslice flag (field 4 = true) is rejected.
+        let mut with_id = vec![0x08, 42];
+        with_id.extend_from_slice(&proto);
+        assert_eq!(read_topology_proto(&with_id), Ok(TopologyEnvelope {
+            name: Some("rime_host"),
+            version: Some("rime 0.1"),
+            payload,
+        }));
+        let mut subslice = proto.clone();
+        subslice.extend_from_slice(&[0x20, 1]);
+        assert!(read_topology_proto(&subslice).is_err());
+        // Missing Any or wrong type_url fails.
+        assert!(read_topology_proto(&[]).is_err());
+        let mut wrong_any = Vec::new();
+        write_bytes_field(&mut wrong_any, 1, b"type.googleapis.com/other.Proto");
+        write_bytes_field(&mut wrong_any, 2, payload);
+        let mut wrong_proto = Vec::new();
+        write_bytes_field(&mut wrong_proto, 9, &wrong_any);
+        assert!(read_topology_proto(&wrong_proto).is_err());
     }
 }

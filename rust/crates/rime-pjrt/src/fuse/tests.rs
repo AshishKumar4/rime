@@ -1689,6 +1689,11 @@ fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
         assert!(plan.steps.iter().enumerate().all(|(i, step)| !uses(step) || (first..=last).contains(&i)));
     }
     let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("its bytes");
+    assert_eq!(crate::plan::of_serialized(&bytes).expect("typed plan"), plan);
+    assert_eq!(
+        crate::plan::decode_report(&crate::plan::encode_report(&plan)).expect("decoded report"),
+        plan
+    );
     assert_eq!(crate::plan::plan(&bytes).expect("a plan"), crate::plan::json(&plan));
     // IFRT's delimited metadata includes a computation name (field 7).
     // The payload starts exactly after it, even when its length needs

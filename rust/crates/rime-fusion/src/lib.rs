@@ -92,10 +92,18 @@ impl Default for RewriteOptions {
 /// Order matches Dew's algebraic pass contract:
 /// 1. Structural recognition (attention, RMSNorm/LayerNorm, SwiGLU) claims high-level patterns
 ///    first so a norm's or softmax's reductions are not partially torn apart by adjacent ops.
-/// 2. Product-region fusion absorbs fusible entrywise/scale/norm-inv-rms prologues and
+/// 2. Split-RMSNorm fusion splits shared pre-GEMM norms into downstream GEMM prologues.
+/// 3. Producer boundary fusion narrows attention/recurrence/conv outputs, unwraps BSHD transposes,
+///    and absorbs query norms, output gates, and conv bias/SiLU BEFORE downstream GEMMs run so
+///    output projections (`W_o`) see narrowed inputs and keep full hardware TMA.
+/// 4. Product boundary fusion absorbs packed and split (`b_parts=2`) SwiGLU + post-GEMM
+///    MXFP8/NVFP4 quantization into `rime.gemm` / `rime.grouped_gmm`.
+/// 5. Product-region fusion absorbs remaining entrywise/scale/norm-inv-rms prologues and
 ///    bias/activation/cast/residual epilogues into `rime.gemm` hooks, priced with CM02.
-/// 3. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
+/// 6. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
 ///    `rime.mhc_collapsed_norm` outputs into their `hook=` programs.
+/// 7. Post-product boundary fusion absorbs remaining GEMM weight transposes, `rime.swiglu` ->
+///    `rime.block_quantize`, and `rime.block_quantize` elementwise prologues (with side buffers).
 pub fn rewrite_graph(
     graph: &Graph,
     target: NvidiaTargetFacts,
@@ -188,6 +196,19 @@ where
         ) {
             replacements.push(rep);
         }
+    }
+    if options.fuse_products || options.fuse_row_hooks {
+        for rep in boundary_fusion::fuse_producer_boundaries(
+            graph,
+            &index,
+            target,
+            &safe_admit,
+            &mut claimed,
+        ) {
+            replacements.push(rep);
+        }
+    }
+    if options.fuse_products {
         for rep in boundary_fusion::fuse_product_boundaries(
             graph,
             &index,
@@ -208,7 +229,7 @@ where
         }
     }
     if options.fuse_products || options.fuse_row_hooks {
-        for rep in boundary_fusion::fuse_composite_boundaries(
+        for rep in boundary_fusion::fuse_post_boundaries(
             graph,
             &index,
             target,

@@ -512,6 +512,39 @@ fn emit_gradient_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: 
     surface::emit_span_row(body, spec, slot, query, tag);
     if !spec.surface.output_only { return; }
     if spec.mask == (AttentionMask::SlidingWindow { window_size: 1 }) { return; }
+    if spec.surface.precomputed_support {
+        let h_eff = spec.surface.support_heads();
+        body.extend([
+            format!("setp.lt.u32 %p_sf, {query}, %r_seq_q;"),
+            format!("setp.eq.u32 %p_single{slot}, %r_tid, %r_tid;"),
+            format!("@!%p_sf bra L_SUPPORT_DONE_{tag};"),
+        ]);
+        let head_reg = if h_eff == 1 {
+            ""
+        } else {
+            let hr = if spec.surface.layout == super::AttentionLayout::Bshd {
+                "%r_q_head"
+            } else {
+                body.extend([
+                    format!("mul.lo.u32 %r_sf_t, %r_batch, {h_eff};"),
+                    "sub.u32 %r_sf_t, %r_bid_bh, %r_sf_t;".into(),
+                ]);
+                "%r_sf_t"
+            };
+            body.extend([
+                format!("setp.lt.u32 %p_sf, {hr}, {h_eff};"),
+                format!("@!%p_sf bra L_SUPPORT_DONE_{tag};"),
+            ]);
+            hr
+        };
+        super::emit_row_support_ptr(body, h_eff, head_reg, query);
+        body.extend([
+            "ld.global.u32 %r_sf_t, [%rd_sup_ptr];".into(),
+            format!("setp.eq.u32 %p_single{slot}, %r_sf_t, 0;"),
+            format!("L_SUPPORT_DONE_{tag}:"),
+        ]);
+        return;
+    }
     if spec.surface.spans.is_none() && !matches!(spec.mask, AttentionMask::SlidingWindow { .. }) {
         match spec.mask {
             AttentionMask::Full => body.push(format!("setp.le.u32 %p_single{slot}, %r_seq_kv, 1;")),
