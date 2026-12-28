@@ -142,10 +142,10 @@ pub struct ConvLayout {
 
 /// A streamed walk's registers a channel (`ConvLayout::streamed`): the forward's pre-activation, an input, a
 /// tap, its bias and its sigmoid's two; the backward's besides its activation, output, pre-activation and input
-/// gradients, the bias's sum and a tap's, each compensated, and its token's output gradient in flight
-/// (`emit_dy_fetch`).
+/// gradients, and the bias's sum and a tap's, each compensated (in-flight prefetch words counted apart by
+/// `prefetch_registers`).
 const fn streamed_channel_registers(backward: bool) -> u64 {
-    if backward { 15 } else { 6 }
+    if backward { 14 } else { 6 }
 }
 
 /// A streamed walk's scalars: its addresses, counters, documents and the head sums'.
@@ -157,18 +157,33 @@ fn thread_registers(per_channel: u64, vec: u32, scalars: u64) -> u64 {
     per_channel * u64::from(vec) + scalars
 }
 
-/// A thread's registers a channel at a walk's peak over `taps` taps: the forward's taps, window and bias, its
-/// pre-activation, sigmoid and quotient; the backward's taps, window, later tokens' gradients, tap and bias sums
-/// (twice compensated, `accurate`), its token's six values and, in flight beside them, its output gradient's words
-/// and the next token's input (`emit_dy_fetch`, `emit_window_fetch`).
+/// Words held in flight by backward software prefetch (`emit_dy_fetch`, `emit_window_fetch`) across `vec`
+/// channels: two 16-bit channels pack into one 32-bit word (`ceil(vec / 2)`), while fp32 channels take one
+/// register each. The streamed walk prefetches only `dy`; the held walk prefetches both `dy` and the next input.
+fn prefetch_registers(spec: &DepthwiseConv1dSpec, vec: u32, backward: bool, streamed: bool) -> u64 {
+    if !backward {
+        return 0;
+    }
+    let packed = |dtype: ReductionIoDType| {
+        if dtype == ReductionIoDType::F32 { u64::from(vec) } else { u64::from(vec.div_ceil(2)) }
+    };
+    let dy_words = spec.pieces.iter().map(|piece| packed(piece.out_dtype)).max().unwrap_or(0);
+    let next_words = if streamed { 0 } else { packed(spec.io_dtype) };
+    dy_words + next_words
+}
+
+/// A thread's base registers a channel at a walk's peak over `taps` taps (excluding in-flight backward prefetch
+/// words counted by `prefetch_registers`): the forward's taps, window and bias, its pre-activation, sigmoid and
+/// quotient; the backward's taps, window, later tokens' gradients, tap and bias sums (twice compensated,
+/// `accurate`) and its token's live working values.
 fn channel_registers(taps: u32, backward: bool, accurate: bool) -> u64 {
     let taps = u64::from(taps);
     if !backward {
         2 * taps + 4
     } else if accurate {
-        5 * taps + 9
+        5 * taps + 7
     } else {
-        4 * taps + 7
+        4 * taps + 5
     }
 }
 
@@ -240,6 +255,7 @@ pub fn derive_conv1d_layout(
     };
     let scalars = documents + if backward { 2 * wide + 32 } else { wide + 24 };
     let streamed = thread_registers(channel_registers(taps, backward, req.accurate), 1, scalars)
+        + prefetch_registers(spec, 1, backward, false)
         > u64::from(facts.thread_registers);
     let (per_channel, scalars) = if streamed {
         (streamed_channel_registers(backward), STREAMED_SCALARS)
@@ -275,7 +291,9 @@ pub fn derive_conv1d_layout(
         })
     };
     let fitting = |limit| candidates.iter().copied().filter(move |&vec| {
-        holds(vec) && thread_registers(per_channel, vec, scalars) <= u64::from(limit)
+        holds(vec)
+            && thread_registers(per_channel, vec, scalars) + prefetch_registers(spec, vec, backward, streamed)
+                <= u64::from(limit)
     });
     let vec = fitting(warp_budget).find(|&vec| can_vec8 && vec == 8 && warp_local(vec))
         .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
@@ -2744,7 +2762,8 @@ mod tests {
                 // Two streamed channels still fit below the cost of holding one
                 // four-tap channel. Shorter filters need a smaller register file.
                 narrow.thread_registers = if taps >= 4 {
-                    thread_registers(streamed_channel_registers(true), 2, STREAMED_SCALARS) as u32
+                    (thread_registers(streamed_channel_registers(true), 2, STREAMED_SCALARS)
+                        + prefetch_registers(&spec, 2, true, true)) as u32
                 } else {
                     32
                 };
@@ -2817,6 +2836,13 @@ mod tests {
                 scope.spawn(move || grid_whole(spec, facts, emit_depthwise_conv1d_bwd_ptx_with_facts));
                 scope.spawn(move || grid_whole(sums, facts, emit_depthwise_conv1d_bwd_sums_ptx_with_facts));
             }
+            // Plain bf16 K=4 backward preserves paired 2-channel b32 prefetch (`vec == 2`) within residency budget.
+            let mut plain_req = conv_req(2, 256, 2560, 4);
+            plain_req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+            let plain_spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, plain_req);
+            let plain_layout = derive_conv1d_layout(&plain_spec, b300, true).unwrap();
+            assert!(!plain_layout.streamed && plain_layout.vec == 2, "{plain_layout:?}");
+
             // A streamed filter of 48 taps over enough spans that a program's walk passes the verifier's unrolled
             // steps: its constant-trip token and tap loops each proven once by their affine form.
             let mut req = conv_req(1, 24960, 512, 48);
