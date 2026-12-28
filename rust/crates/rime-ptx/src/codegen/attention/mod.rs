@@ -7596,7 +7596,7 @@ fn build_mma_sync_attn_kernel(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The merge of the vector kernels' split decode `req` plans for `target_sm` (its splits), of no sinks or carried
     /// state.
     fn merge_of(
@@ -11540,7 +11540,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_plan_req(
+    pub(crate) fn decode_plan_req(
         kind: AttentionScheduleKind,
         batch: u32,
         seq_q: u32,
@@ -11632,25 +11632,14 @@ mod tests {
         let bshd_fwd = |symbol: String, target_sm: TargetSm, block_q: u32, mask: AttentionMask, surface: AttentionSurface| {
             AttentionCodegenSpec {
                 symbol,
-                target_sm,
-                direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
                 block_q,
-                block_kv: 64,
                 head_dim: 128,
                 value_dim: 128,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
                 mask,
-                softcap: false,
                 gqa_ratio: 4,
                 swizzle: SwizzleMode::B128,
                 surface,
-                kv_splits: 1,
-                packed_heads: 1,
+                ..deterministic_of(target_sm, AttentionDirection::Forward, Bias::Separable)
             }
         };
         for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {

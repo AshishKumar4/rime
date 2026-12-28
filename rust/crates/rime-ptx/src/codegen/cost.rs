@@ -4247,33 +4247,18 @@ mod tests {
     }
 
     fn prefill(seq: u32, head_dim: u32, mask: AttentionMask) -> AttentionPlanRequest {
-        AttentionPlanRequest {
-            kind: AttentionScheduleKind::PrefillForward,
-            dtype: MmaDType::Bf16,
-            batch: 1,
-            seq_q: seq,
-            seq_kv: seq,
-            num_q_heads: 16,
-            num_kv_heads: 16,
+        crate::codegen::attention::tests::decode_plan_req(
+            AttentionScheduleKind::PrefillForward,
+            1,
+            seq,
+            seq,
+            16,
+            16,
             head_dim,
-            value_dim: head_dim,
-            page_size: 0,
+            0,
             mask,
-            softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: crate::codegen::attention::GRADIENTS_MADE,
-            split_grads: false,
-        }
+            0,
+        )
     }
 
     #[test]
