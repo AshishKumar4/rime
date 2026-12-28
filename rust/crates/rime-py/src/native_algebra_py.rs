@@ -1058,6 +1058,7 @@ fn native_algebra_saturate_and_extract_multi<'py>(
     forms_kind=None,
     literals=None,
     expected_roots=None,
+    min_kernels=0.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn native_algebra_price_traced_region<'py>(
@@ -1075,6 +1076,7 @@ fn native_algebra_price_traced_region<'py>(
     forms_kind: Option<&str>,
     literals: Option<Vec<(Vec<usize>, String)>>,
     expected_roots: Option<Vec<RootContractSpec>>,
+    min_kernels: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let job = TypedRegionJob {
         nodes: parse_typed_nodes(nodes)?,
@@ -1097,7 +1099,9 @@ fn native_algebra_price_traced_region<'py>(
         expected_roots,
     )?;
     let res = py
-        .allow_threads(move || native_price_traced_region(&job, &spec, root_name.as_deref()))
+        .allow_threads(move || {
+            native_price_traced_region(&job, &spec, root_name.as_deref(), min_kernels)
+        })
         .map_err(alg_err)?;
     let d = PyDict::new(py);
     d.set_item("cost", cost_to_py(py, &res.total_cost)?)?;

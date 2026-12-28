@@ -33,6 +33,7 @@ use rime_facts::work::{
     WalkSchedule, Work,
 };
 use crate::errors::val_err;
+use crate::online_cal_py::PyNodeSiliconProfile;
 
 struct ArgReader<'a, 'py> {
     cls_name: &'static str,
@@ -1042,6 +1043,11 @@ impl PyWork {
             .map(|inner| PyChain { inner })
             .collect();
         PyTuple::new(py, items)
+    }
+
+    #[getter]
+    fn has_lean_work(&self) -> bool {
+        self.inner.has_lean_work()
     }
 
     fn __add__(&self, other: &PyWork) -> PyResult<Self> {
@@ -2613,6 +2619,139 @@ fn facts_quote(sku: &str, family: &str, launches: &Bound<'_, PyAny>, analytic: f
     rime_facts::quote::quote(sku, family, &launch_inputs(launches)?, analytic).map_err(val_err)
 }
 
+fn read_optional_field<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        Ok(dict.get_item(name)?.filter(|v| !v.is_none()))
+    } else {
+        match obj.getattr(name) {
+            Ok(val) if !val.is_none() => Ok(Some(val)),
+            Ok(_) => Ok(None),
+            Err(err) if err.is_instance_of::<pyo3::exceptions::PyAttributeError>(obj.py()) => {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Calibrated seconds for `launches` of `family` on `target` (`TargetHandle`, `TargetView`, or
+/// `device_kind` string), optionally adjusted onto a measured `NodeSiliconProfile`.
+#[pyfunction]
+#[pyo3(signature = (target, family, launches, physics_seconds, *, profile=None))]
+fn facts_calibrated_seconds(
+    target: &Bound<'_, PyAny>,
+    family: &str,
+    launches: &Bound<'_, PyAny>,
+    physics_seconds: f64,
+    profile: Option<PyRef<'_, PyNodeSiliconProfile>>,
+) -> PyResult<f64> {
+    let device_kind: String = if let Ok(s) = target.extract::<String>() {
+        s
+    } else {
+        extract_target(target)?.priced.spec().device_kind.clone()
+    };
+    let parsed = launch_inputs(launches)?;
+    rime_facts::quote::quote_calibrated(
+        &device_kind,
+        family,
+        &parsed,
+        physics_seconds,
+        profile.as_deref().map(|p| &p.inner),
+    )
+    .map_err(val_err)
+}
+
+/// Prices each emitted launch (dict or `EmittedLaunch`-like object) on `target` once in Rust,
+/// returning `{"total", "calibrated", "launch_inputs", "per_kernel", "by_kernel"}`.
+#[pyfunction]
+#[pyo3(signature = (launches, target, *, family=None, profile=None))]
+fn facts_quote_emitted<'py>(
+    py: Python<'py>,
+    launches: &Bound<'_, PyAny>,
+    target: &Bound<'_, PyAny>,
+    family: Option<&str>,
+    profile: Option<PyRef<'_, PyNodeSiliconProfile>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let handle = extract_target(target)?;
+    let mut emitted = Vec::new();
+    for item in launches.try_iter()? {
+        let item = item?;
+        let name: String = read_named_field(&item, "name")?;
+        let work: PyRef<'_, PyWork> = read_named_field(&item, "work")?;
+        let programs: i64 = read_named_field(&item, "programs")?;
+        let resident: i64 = read_named_field(&item, "resident")?;
+        let warps: f64 = read_named_field(&item, "warps")?;
+        let live_regs: f64 = if let Some(live_obj) = read_optional_field(&item, "live")? {
+            let live: Vec<i64> = live_obj.extract()?;
+            live.into_iter().max().map(|m| m as f64).unwrap_or(0.0)
+        } else if let Some(lr_obj) = read_optional_field(&item, "live_regs")? {
+            lr_obj.extract()?
+        } else {
+            0.0
+        };
+        let shared_bytes_cta: Option<u64> =
+            match read_optional_field(&item, "shared_bytes_cta")? {
+                Some(v) => Some(v.extract()?),
+                None => None,
+            };
+        emitted.push(rime_facts::quote::EmittedLaunchInput {
+            name,
+            work: work.inner.clone(),
+            programs: programs.max(1) as u64,
+            resident: resident.max(1) as u64,
+            warps,
+            live_regs,
+            shared_bytes_cta,
+        });
+    }
+
+    let quoted = rime_facts::quote::quote_emitted(
+        &emitted,
+        &handle.priced,
+        family,
+        profile.as_deref().map(|p| &p.inner),
+    )
+    .map_err(val_err)?;
+
+    let py_inputs = PyList::empty(py);
+    for (feat, shared_opt) in quoted.launch_inputs {
+        let d = PyDict::new(py);
+        d.set_item("work", PyWork { inner: feat.work })?;
+        d.set_item("programs", feat.programs)?;
+        d.set_item("resident", feat.resident)?;
+        d.set_item("warps", feat.warps)?;
+        d.set_item("live_regs", feat.live_regs)?;
+        if let Some(sb) = shared_opt {
+            d.set_item("shared_bytes_cta", sb)?;
+        }
+        py_inputs.append(d)?;
+    }
+
+    let py_per_kernel = PyList::empty(py);
+    for (name, secs) in quoted.per_kernel {
+        py_per_kernel.append((name, secs))?;
+    }
+
+    let py_by_kernel = PyDict::new(py);
+    for (name, secs) in quoted.by_kernel {
+        py_by_kernel.set_item(name, secs)?;
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("total", quoted.total)?;
+    match quoted.calibrated {
+        Some(v) => out.set_item("calibrated", v)?,
+        None => out.set_item("calibrated", py.None())?,
+    }
+    out.set_item("launch_inputs", py_inputs)?;
+    out.set_item("per_kernel", py_per_kernel)?;
+    out.set_item("by_kernel", py_by_kernel)?;
+    Ok(out)
+}
+
 /// What a planner ranks `launches` by among the other candidates of one decision (`rime_facts::quote::rank_key`).
 #[pyfunction]
 fn facts_rank_key(sku: &str, family: &str, launches: &Bound<'_, PyAny>, analytic: f64) -> PyResult<f64> {
@@ -4141,6 +4280,8 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_held_out_report, m)?)?;
     m.add_function(wrap_pyfunction!(facts_extract_residual_features, m)?)?;
     m.add_function(wrap_pyfunction!(facts_quote, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_calibrated_seconds, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_quote_emitted, m)?)?;
     m.add_function(wrap_pyfunction!(facts_rank_key, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
     m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;

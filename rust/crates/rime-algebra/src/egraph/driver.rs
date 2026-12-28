@@ -866,16 +866,26 @@ pub fn native_saturate_and_extract_multi_roots(
 }
 
 /// Native traced-region pricing without rewrite saturation (replaces `price_traced_region`).
+///
+/// When `min_kernels > 0.0` and the extracted work carries fewer than `min_kernels` launches,
+/// raises `total_work.kernels` to `min_kernels` and recomputes `total_cost` from the exact
+/// accumulated extras so callers do not compute a launch floor separately.
 pub fn native_price_traced_region(
     job: &TypedRegionJob,
     price_spec: &RegionPriceSpec,
     root_name: Option<&str>,
+    min_kernels: f64,
 ) -> Result<NativeExtractedRegion, AlgebraError> {
+    if !min_kernels.is_finite() || min_kernels < 0.0 {
+        return Err(AlgebraError::ExtractionFailed(format!(
+            "min_kernels must be finite and non-negative, got {min_kernels}"
+        )));
+    }
     let mut sess = NativeSession::new();
     sess.ingest_region_job(job)
         .map_err(AlgebraError::ExtractionFailed)?;
     let report = sess.saturate_term_region(&[], &[], job.equations, job.depth, job.saturation)?;
-    native_extract_from_egraph(
+    let mut res = native_extract_from_egraph(
         &sess.egraph,
         &sess.frozen,
         price_spec,
@@ -892,7 +902,29 @@ pub fn native_price_traced_region(
         false,
         None,
         NativeOracleConfig::default(),
-    )
+    )?;
+    if min_kernels > 0.0 && res.total_work.kernels < min_kernels {
+        res.total_work.kernels = min_kernels;
+        let (main_extra, seq_extra) = if price_spec.schedule == PriceSchedule::Carry
+            && res.total_cost.levels.len() >= 4
+        {
+            (res.total_cost.levels[2].added, res.total_cost.levels[0].added)
+        } else if let Some(lvl) = res.total_cost.levels.first() {
+            (lvl.added, rime_facts::exact::ExactSum::default())
+        } else {
+            (
+                rime_facts::exact::ExactSum::default(),
+                rime_facts::exact::ExactSum::default(),
+            )
+        };
+        res.total_cost = price_spec.summed_work_to_cost(
+            &res.total_work,
+            &res.total_seq_work,
+            &main_extra,
+            &seq_extra,
+        );
+    }
+    Ok(res)
 }
 
 /// Native equivalence checker (replaces `check_equivalences` for `recognize.py`), verifying every

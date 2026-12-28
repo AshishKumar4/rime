@@ -15,10 +15,10 @@ use rime_facts::FactsError;
 use rime_facts::catalog::TargetSpec;
 use rime_facts::exact::ExactSum;
 use rime_facts::op_work::{
-    DotArithmeticSpec, FormsTable, OpWorkRequest, dtype_itemsize, operation_work_rules,
-    product_mode_rules,
+    DotArithmeticSpec, DtypeInfo, FormsTable, OpWorkRequest, dtype_itemsize, is_reduction_prim,
+    operation_work_rules, product_mode_rules,
 };
-use rime_facts::work::{PricedTarget, Work, by_buffer_add, multiplied, parallel_chains};
+use rime_facts::work::{FusedSchedule, PricedTarget, Work, by_buffer_add, multiplied, parallel_chains};
 
 use crate::engine::AlgebraError;
 use crate::extract::{ExactCost, ExtractGraph, MultiLevelCost, prune_and_rank_acyclic};
@@ -528,6 +528,111 @@ fn cublas_padding_work(
     }
 }
 
+fn price_reduce_work(
+    prim_name: &str,
+    operand_shape: &[usize],
+    out_shape: &[usize],
+    in_dt_opt: Option<&str>,
+    forms_table: FormsTable,
+    target: &TargetSpec,
+) -> Work {
+    let out_dt = in_dt_opt.unwrap_or("float32");
+    let in_elems = [num_elements(operand_shape)];
+    let out_elems = [num_elements(out_shape)];
+    let req = OpWorkRequest {
+        prim_name,
+        in_dtypes: &[out_dt],
+        in_elements: &in_elems,
+        out_dtypes: &[out_dt],
+        out_elements: &out_elems,
+        forms_table,
+        custom_form_override: None,
+        fp32_override: Some(in_dt_opt == Some("float32")),
+        reduce_precision_bits: None,
+        int_pow_exponent: None,
+        convert_new_dtype: None,
+        dot_contracted_elements: None,
+        dot_arith: None,
+        dot_tpu_preset: None,
+        dot_precision_names: &[],
+        dot_asks_default: true,
+    };
+    let mut work = operation_work_rules(&req, target).unwrap_or_default();
+    work.kernels += 1.0;
+    work.kept_bytes += kept_bytes(out_elems[0], LANE_BYTES);
+    work
+}
+
+fn price_dot_work(
+    left: &[usize],
+    right: &[usize],
+    prod: &ProductParamInfo,
+    forms_table: FormsTable,
+    target: &TargetSpec,
+) -> Result<(Work, f64), FactsError> {
+    let mut out_shape = Vec::new();
+    for &ax in &prod.lhs_batch {
+        if let Some(&d) = left.get(ax) {
+            out_shape.push(d);
+        }
+    }
+    for (ax, &d) in left.iter().enumerate() {
+        if !prod.lhs_contracted.contains(&ax) && !prod.lhs_batch.contains(&ax) {
+            out_shape.push(d);
+        }
+    }
+    for (ax, &d) in right.iter().enumerate() {
+        if !prod.rhs_contracted.contains(&ax) && !prod.rhs_batch.contains(&ax) {
+            out_shape.push(d);
+        }
+    }
+    let contracted_elems = prod
+        .lhs_contracted
+        .iter()
+        .filter_map(|&ax| left.get(ax))
+        .fold(1.0, |acc, &d| acc * (d as f64));
+    let (Some(lhs_u32), Some(rhs_u32), Some(made_u32)) = (
+        dtype_itemsize(&prod.lhs_dtype),
+        dtype_itemsize(&prod.rhs_dtype),
+        dtype_itemsize(&prod.made_dtype),
+    ) else {
+        return Ok((Work::default(), f64::INFINITY));
+    };
+    let lhs_item = f64::from(lhs_u32);
+    let rhs_item = f64::from(rhs_u32);
+    let made_item = f64::from(made_u32);
+    let read_bytes = num_elements(left) * lhs_item + num_elements(right) * rhs_item;
+    let out_elems_val = num_elements(&out_shape);
+    let prec_refs: Vec<&str> = prod.precision_names.iter().map(String::as_str).collect();
+    let in_elems = [num_elements(left), num_elements(right)];
+    let out_elems = [out_elems_val];
+    let req = OpWorkRequest {
+        prim_name: "dot_general",
+        in_dtypes: &[&prod.lhs_dtype, &prod.rhs_dtype],
+        in_elements: &in_elems,
+        out_dtypes: &[&prod.made_dtype],
+        out_elements: &out_elems,
+        forms_table,
+        custom_form_override: None,
+        fp32_override: None,
+        reduce_precision_bits: None,
+        int_pow_exponent: None,
+        convert_new_dtype: None,
+        dot_contracted_elements: Some(contracted_elems),
+        dot_arith: prod.dot_arith,
+        dot_tpu_preset: prod.dot_tpu_preset.as_deref(),
+        dot_precision_names: &prec_refs,
+        dot_asks_default: prod.asks_default,
+    };
+    let mut work = operation_work_rules(&req, target).unwrap_or_default();
+    let pad_w = cublas_padding_work(left, right, prod, target);
+    work = work.add_parallel(&pad_w)?;
+    work.shared_bytes += read_bytes;
+    work.kernels += 1.0;
+    work.kept_bytes += kept_bytes(out_elems_val, made_item);
+    Ok((work, 0.0))
+}
+
 /// Single-source-of-truth `(Work, stable_risk_extra)` pricer over any [`PricingNodeView`].
 pub fn node_work_and_extra_view<V: PricingNodeView>(
     view: &V,
@@ -578,31 +683,14 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
                 .filter(|(ax, _)| !p_info.reduce_axes.contains(ax))
                 .map(|(_, &sz)| sz)
                 .collect();
-            let in_dt_opt = view.class_dtype(op_cls);
-            let out_dt = in_dt_opt.unwrap_or("float32");
-            let in_elems = [num_elements(operand_shape)];
-            let out_elems = [num_elements(&unreduced)];
-            let req = OpWorkRequest {
-                prim_name: &p_info.prim_name,
-                in_dtypes: &[out_dt],
-                in_elements: &in_elems,
-                out_dtypes: &[out_dt],
-                out_elements: &out_elems,
-                forms_table: spec.forms_table,
-                custom_form_override: None,
-                fp32_override: Some(in_dt_opt == Some("float32")),
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                dot_contracted_elements: None,
-                dot_arith: None,
-                dot_tpu_preset: None,
-                dot_precision_names: &[],
-                dot_asks_default: true,
-            };
-            let mut work = operation_work_rules(&req, spec.target.spec()).unwrap_or_default();
-            work.kernels += 1.0;
-            work.kept_bytes += kept_bytes(out_elems[0], LANE_BYTES);
+            let work = price_reduce_work(
+                &p_info.prim_name,
+                operand_shape,
+                &unreduced,
+                view.class_dtype(op_cls),
+                spec.forms_table,
+                spec.target.spec(),
+            );
             (work, 0.0)
         }
         "TermDot" => {
@@ -619,67 +707,7 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
             let Some(prod) = spec.params.get(p_idx).and_then(|p| p.product.as_ref()) else {
                 return Ok((Work::default(), 0.0));
             };
-            let mut out_shape = Vec::new();
-            for &ax in &prod.lhs_batch {
-                if let Some(&d) = left.get(ax) {
-                    out_shape.push(d);
-                }
-            }
-            for (ax, &d) in left.iter().enumerate() {
-                if !prod.lhs_contracted.contains(&ax) && !prod.lhs_batch.contains(&ax) {
-                    out_shape.push(d);
-                }
-            }
-            for (ax, &d) in right.iter().enumerate() {
-                if !prod.rhs_contracted.contains(&ax) && !prod.rhs_batch.contains(&ax) {
-                    out_shape.push(d);
-                }
-            }
-            let contracted_elems = prod
-                .lhs_contracted
-                .iter()
-                .filter_map(|&ax| left.get(ax))
-                .fold(1.0, |acc, &d| acc * (d as f64));
-            let (Some(lhs_u32), Some(rhs_u32), Some(made_u32)) = (
-                dtype_itemsize(&prod.lhs_dtype),
-                dtype_itemsize(&prod.rhs_dtype),
-                dtype_itemsize(&prod.made_dtype),
-            ) else {
-                return Ok((Work::default(), f64::INFINITY));
-            };
-            let lhs_item = f64::from(lhs_u32);
-            let rhs_item = f64::from(rhs_u32);
-            let made_item = f64::from(made_u32);
-            let read_bytes = num_elements(left) * lhs_item + num_elements(right) * rhs_item;
-            let out_elems_val = num_elements(&out_shape);
-            let prec_refs: Vec<&str> = prod.precision_names.iter().map(String::as_str).collect();
-            let in_elems = [num_elements(left), num_elements(right)];
-            let out_elems = [out_elems_val];
-            let req = OpWorkRequest {
-                prim_name: "dot_general",
-                in_dtypes: &[&prod.lhs_dtype, &prod.rhs_dtype],
-                in_elements: &in_elems,
-                out_dtypes: &[&prod.made_dtype],
-                out_elements: &out_elems,
-                forms_table: spec.forms_table,
-                custom_form_override: None,
-                fp32_override: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                dot_contracted_elements: Some(contracted_elems),
-                dot_arith: prod.dot_arith,
-                dot_tpu_preset: prod.dot_tpu_preset.as_deref(),
-                dot_precision_names: &prec_refs,
-                dot_asks_default: prod.asks_default,
-            };
-            let mut work = operation_work_rules(&req, spec.target.spec()).unwrap_or_default();
-            let pad_w = cublas_padding_work(left, right, prod, spec.target.spec());
-            work = work.add_parallel(&pad_w)?;
-            work.shared_bytes += read_bytes;
-            work.kernels += 1.0;
-            work.kept_bytes += kept_bytes(out_elems_val, made_item);
-            (work, 0.0)
+            price_dot_work(left, right, prod, spec.forms_table, spec.target.spec())?
         }
         "TermBinary" => {
             let op_name = view.child_str(1).unwrap_or("");
@@ -1174,6 +1202,281 @@ fn topo_sums_order(left: &[AxisTag], right: &[AxisTag], made: &[AxisTag]) -> Opt
     } else {
         None
     }
+}
+
+/// One pruned equation priced directly under XLA's fused schedule by [`price_fused_equations`].
+#[derive(Debug, Clone)]
+pub struct FusedEquationSpec {
+    pub prim_name: String,
+    pub in_shapes: Vec<Vec<usize>>,
+    pub in_dtypes: Vec<String>,
+    pub out_shapes: Vec<Vec<usize>>,
+    pub out_dtypes: Vec<String>,
+    /// True for operations in the algebra's term language (binary, unary, comparison, cast,
+    /// select, clamp, shape views, reductions, `dot_general`); false for opaque non-language
+    /// equations whose outputs become region leaves (`terms.Opaque`).
+    pub is_language: bool,
+    /// When `is_language == false`, whether the opaque primitive is entrywise so its equation
+    /// work is attached to each live output leaf (`build_region_price_payload`'s `outside_work`).
+    pub is_entrywise: bool,
+    /// Optional per-output liveness mask for multi-output opaque equations (`None` = all live).
+    pub live_outs: Option<Vec<bool>>,
+    /// Optional explicit physical byte width per output for opaque dtypes (`key<...>`, `float0`).
+    pub out_itemsizes: Vec<Option<u8>>,
+    pub fp32_override: Option<bool>,
+    pub reduce_precision_bits: Option<(u32, u32)>,
+    pub int_pow_exponent: Option<i64>,
+    pub convert_new_dtype: Option<String>,
+    pub product: Option<ProductParamInfo>,
+}
+
+/// Prices a pruned equation sequence and its live input leaf byte footprints directly under XLA's
+/// `FusedSchedule` on `target`, returning `(work, seconds, extra)` without building an e-graph.
+///
+/// Shares the exact same `price_reduce_work`, `price_dot_work`, `operation_work_rules`,
+/// `ExactWorkSum`, and `FusedSchedule` machinery as [`node_work_and_extra_view`], and applies the
+/// `min_kernels` launch floor (`1.0` for standalone XLA programs) before evaluating `seconds`.
+pub fn price_fused_equations(
+    equations: &[FusedEquationSpec],
+    leaf_bytes: &[f64],
+    target: &PricedTarget,
+    min_kernels: f64,
+    forms_table: FormsTable,
+) -> Result<(Work, f64, f64), String> {
+    if !min_kernels.is_finite() || min_kernels < 0.0 {
+        return Err(format!(
+            "min_kernels must be finite and non-negative, got {min_kernels}"
+        ));
+    }
+    let mut acc = ExactWorkSum::default();
+    for (idx, &bytes) in leaf_bytes.iter().enumerate() {
+        if !bytes.is_finite() || bytes < 0.0 {
+            return Err(format!(
+                "leaf_bytes[{idx}] must be finite and non-negative, got {bytes}"
+            ));
+        }
+        acc.add(
+            &Work {
+                device_bytes: bytes,
+                kept_bytes: bytes,
+                ..Work::default()
+            },
+            0.0,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    for (eq_idx, eq) in equations.iter().enumerate() {
+        if !eq.is_language {
+            if eq.out_shapes.len() != eq.out_dtypes.len() {
+                return Err(format!(
+                    "equation {eq_idx} ({}) out_shapes/out_dtypes length mismatch ({} vs {})",
+                    eq.prim_name,
+                    eq.out_shapes.len(),
+                    eq.out_dtypes.len()
+                ));
+            }
+            let entrywise_work = if eq.is_entrywise {
+                let in_dt_refs: Vec<&str> = eq.in_dtypes.iter().map(String::as_str).collect();
+                let out_dt_refs: Vec<&str> = eq.out_dtypes.iter().map(String::as_str).collect();
+                let in_elems: Vec<f64> = eq.in_shapes.iter().map(|s| num_elements(s)).collect();
+                let out_elems: Vec<f64> = eq.out_shapes.iter().map(|s| num_elements(s)).collect();
+                let req = OpWorkRequest {
+                    prim_name: &eq.prim_name,
+                    in_dtypes: &in_dt_refs,
+                    in_elements: &in_elems,
+                    out_dtypes: &out_dt_refs,
+                    out_elements: &out_elems,
+                    forms_table,
+                    custom_form_override: None,
+                    fp32_override: eq.fp32_override,
+                    reduce_precision_bits: eq.reduce_precision_bits,
+                    int_pow_exponent: eq.int_pow_exponent,
+                    convert_new_dtype: eq.convert_new_dtype.as_deref(),
+                    dot_contracted_elements: None,
+                    dot_arith: None,
+                    dot_tpu_preset: None,
+                    dot_precision_names: &[],
+                    dot_asks_default: true,
+                };
+                Some(operation_work_rules(&req, target.spec()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            for (out_i, (sh, dt)) in eq.out_shapes.iter().zip(eq.out_dtypes.iter()).enumerate() {
+                let is_live = eq
+                    .live_outs
+                    .as_ref()
+                    .is_none_or(|mask| mask.get(out_i).copied().unwrap_or(false));
+                if !is_live {
+                    continue;
+                }
+                let itemsize_opt = eq
+                    .out_itemsizes
+                    .get(out_i)
+                    .copied()
+                    .flatten()
+                    .map(f64::from)
+                    .or_else(|| dtype_itemsize(dt).map(f64::from));
+                let Some(itemsize) = itemsize_opt else {
+                    acc.add(&Work::default(), f64::INFINITY)
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                };
+                let stored = num_elements(sh) * itemsize;
+                let mut w = Work {
+                    device_bytes: stored,
+                    kept_bytes: stored,
+                    ..Work::default()
+                };
+                if let Some(ref ew) = entrywise_work {
+                    w = w.add_parallel(ew).map_err(|e| e.to_string())?;
+                }
+                acc.add(&w, 0.0).map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+
+        if matches!(
+            eq.prim_name.as_str(),
+            "broadcast_in_dim" | "reshape" | "transpose" | "squeeze"
+        ) {
+            continue;
+        }
+
+        if is_reduction_prim(&eq.prim_name) {
+            let (Some(in_sh), Some(out_sh)) = (eq.in_shapes.first(), eq.out_shapes.first()) else {
+                return Err(format!(
+                    "reduction equation {eq_idx} ({}) missing input or output shape",
+                    eq.prim_name
+                ));
+            };
+            let w = price_reduce_work(
+                &eq.prim_name,
+                in_sh,
+                out_sh,
+                eq.in_dtypes.first().map(String::as_str),
+                forms_table,
+                target.spec(),
+            );
+            acc.add(&w, 0.0).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        if eq.prim_name == "dot_general" {
+            let (Some(left), Some(right)) = (eq.in_shapes.first(), eq.in_shapes.get(1)) else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} requires 2 input shapes"
+                ));
+            };
+            let Some(ref prod) = eq.product else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} missing 'product' metadata"
+                ));
+            };
+            let (w, extra) = price_dot_work(left, right, prod, forms_table, target.spec())
+                .map_err(|e| e.to_string())?;
+            acc.add(&w, extra).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        let in_dt_refs: Vec<&str> = eq.in_dtypes.iter().map(String::as_str).collect();
+        let out_dt_refs: Vec<&str> = eq.out_dtypes.iter().map(String::as_str).collect();
+        let in_elems: Vec<f64> = eq.in_shapes.iter().map(|s| num_elements(s)).collect();
+        let out_elems: Vec<f64> = eq.out_shapes.iter().map(|s| num_elements(s)).collect();
+        let fp32 = eq.fp32_override.or_else(|| {
+            Some(!out_dt_refs.is_empty() && out_dt_refs.iter().all(|&d| d == "float32"))
+        });
+        let req = OpWorkRequest {
+            prim_name: &eq.prim_name,
+            in_dtypes: &in_dt_refs,
+            in_elements: &in_elems,
+            out_dtypes: &out_dt_refs,
+            out_elements: &out_elems,
+            forms_table,
+            custom_form_override: None,
+            fp32_override: fp32,
+            reduce_precision_bits: eq.reduce_precision_bits,
+            int_pow_exponent: eq.int_pow_exponent,
+            convert_new_dtype: eq
+                .convert_new_dtype
+                .as_deref()
+                .or_else(|| eq.out_dtypes.first().map(String::as_str)),
+            dot_contracted_elements: None,
+            dot_arith: None,
+            dot_tpu_preset: None,
+            dot_precision_names: &[],
+            dot_asks_default: true,
+        };
+        let w = operation_work_rules(&req, target.spec()).map_err(|e| e.to_string())?;
+        acc.add(&w, 0.0).map_err(|e| e.to_string())?;
+    }
+
+    let (mut work, extra_sum) = acc.finish();
+    if min_kernels > 0.0 && work.kernels < min_kernels {
+        work.kernels = min_kernels;
+    }
+    let extra = extra_sum.finish();
+    let seconds = FusedSchedule { facts: target }.price(&work) + extra;
+    Ok((work, seconds, extra))
+}
+
+#[inline]
+const fn length_power(length: u64) -> u32 {
+    if length <= 1 {
+        0
+    } else {
+        64 - (length - 1).leading_zeros()
+    }
+}
+
+/// Floating-point `(reach, minexp)` limits for `dtype_name`, matching `reach_of` and
+/// `jnp.finfo(dtype).minexp`, or `None` for non-floating / opaque dtypes.
+pub fn dtype_limits(dtype_name: &str) -> Option<(i64, i32)> {
+    let info = DtypeInfo::from_name(dtype_name)?;
+    Some((info.reach()?, info.minexp))
+}
+
+/// Reduction length facts `(sum_length_power, counting_sum)` matching `reduced` and
+/// `counts_exactly`: `sum_length_power = ceil(log2(max(length, 1)))`, and `counting_sum` holds
+/// iff `prim_name == "reduce_sum"`, the operand is a cast from `bool` to the same floating dtype
+/// as the reduction output, and `2 * length <= 2^min(nmant + 1, maxexp - 1)`.
+pub fn reduction_fact(
+    prim_name: &str,
+    out_dtype: Option<&str>,
+    operand_dtype: Option<&str>,
+    is_bool_cast: bool,
+    length: u64,
+) -> (u32, bool) {
+    let power = length_power(length);
+    let counting = if prim_name == "reduce_sum" && is_bool_cast {
+        match (out_dtype, operand_dtype) {
+            (Some(out_dt), Some(op_dt)) if out_dt == op_dt => {
+                DtypeInfo::from_name(out_dt).is_some_and(|info| {
+                    if !info.is_floating {
+                        return false;
+                    }
+                    let limit_bits = (i32::from(info.nmant) + 1).min(info.maxexp - 1);
+                    if limit_bits >= 65 {
+                        true
+                    } else if limit_bits <= 0 {
+                        length == 0
+                    } else {
+                        u128::from(length) * 2 <= (1u128 << (limit_bits as u32))
+                    }
+                })
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    (power, counting)
+}
+
+/// Contraction length facts `(contracted_length_power, exact_int8_product)` matching `contracted`.
+pub fn contraction_fact(length: u64) -> (u32, bool) {
+    (length_power(length), length > 0 && length <= 256)
 }
 
 /// Plans how a contraction (`lhs_contracted`, `rhs_contracted`, `lhs_batch`, `rhs_batch`) over
@@ -2222,5 +2525,181 @@ mod tests {
         assert_eq!(cwork.span, 9.0);
         assert_eq!(cextra.finish(), 0.375);
         assert!((cwork.operations - 0.6).abs() < 1e-15);
+    }
+
+    #[test]
+    fn price_fused_equations_and_region_facts_match_egraph_contract() {
+        let h100 = rime_facts::catalog::target_by_generation("sm90").unwrap();
+        let priced = PricedTarget::new(h100).unwrap();
+
+        // 1. Elementwise-only program gets min_kernels=1.0 launch floor and leaf read bytes.
+        let elem_eqs = vec![
+            FusedEquationSpec {
+                prim_name: "add".into(),
+                in_shapes: vec![vec![64, 128], vec![64, 128]],
+                in_dtypes: vec!["bfloat16".into(), "bfloat16".into()],
+                out_shapes: vec![vec![64, 128]],
+                out_dtypes: vec!["bfloat16".into()],
+                is_language: true,
+                is_entrywise: false,
+                live_outs: None,
+                out_itemsizes: vec![],
+                fp32_override: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                product: None,
+            },
+            FusedEquationSpec {
+                prim_name: "broadcast_in_dim".into(),
+                in_shapes: vec![vec![64, 128]],
+                in_dtypes: vec!["bfloat16".into()],
+                out_shapes: vec![vec![2, 64, 128]],
+                out_dtypes: vec!["bfloat16".into()],
+                is_language: true,
+                is_entrywise: false,
+                live_outs: None,
+                out_itemsizes: vec![],
+                fp32_override: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                product: None,
+            },
+        ];
+        let (w1, s1, ex1) =
+            price_fused_equations(&elem_eqs, &[16384.0, 16384.0], &priced, 1.0, FormsTable::None)
+                .unwrap();
+        assert_eq!(w1.device_bytes, 32768.0);
+        assert_eq!(w1.kept_bytes, 32768.0);
+        assert_eq!(w1.operations, 8192.0);
+        assert_eq!(w1.kernels, 1.0);
+        assert_eq!(ex1, 0.0);
+        assert_eq!(s1, FusedSchedule { facts: &priced }.price(&w1));
+
+        let (w0, _, _) =
+            price_fused_equations(&elem_eqs, &[16384.0, 16384.0], &priced, 0.0, FormsTable::None)
+                .unwrap();
+        assert_eq!(w0.kernels, 0.0);
+
+        // 2. Reduction + dot_general + opaque entrywise (reduce_precision) + opaque multi-out with dead slot.
+        let dot_prod = ProductParamInfo {
+            lhs_contracted: vec![1],
+            rhs_contracted: vec![0],
+            lhs_batch: vec![],
+            rhs_batch: vec![],
+            lhs_dtype: "bfloat16".into(),
+            rhs_dtype: "bfloat16".into(),
+            made_dtype: "float32".into(),
+            dot_arith: None,
+            dot_tpu_preset: None,
+            precision_names: vec![],
+            asks_default: true,
+        };
+        let mixed_eqs = vec![
+            FusedEquationSpec {
+                prim_name: "reduce_sum".into(),
+                in_shapes: vec![vec![64, 128]],
+                in_dtypes: vec!["float32".into()],
+                out_shapes: vec![vec![64]],
+                out_dtypes: vec!["float32".into()],
+                is_language: true,
+                is_entrywise: false,
+                live_outs: None,
+                out_itemsizes: vec![],
+                fp32_override: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                product: None,
+            },
+            FusedEquationSpec {
+                prim_name: "dot_general".into(),
+                in_shapes: vec![vec![16, 32], vec![32, 64]],
+                in_dtypes: vec!["bfloat16".into(), "bfloat16".into()],
+                out_shapes: vec![vec![16, 64]],
+                out_dtypes: vec!["float32".into()],
+                is_language: true,
+                is_entrywise: false,
+                live_outs: None,
+                out_itemsizes: vec![],
+                fp32_override: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                product: Some(dot_prod),
+            },
+            FusedEquationSpec {
+                prim_name: "reduce_precision".into(),
+                in_shapes: vec![vec![64]],
+                in_dtypes: vec!["float32".into()],
+                out_shapes: vec![vec![64]],
+                out_dtypes: vec!["float32".into()],
+                is_language: false,
+                is_entrywise: true,
+                live_outs: Some(vec![true]),
+                out_itemsizes: vec![],
+                fp32_override: None,
+                reduce_precision_bits: Some((8, 7)),
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                product: None,
+            },
+            FusedEquationSpec {
+                prim_name: "slice".into(),
+                in_shapes: vec![vec![64]],
+                in_dtypes: vec!["float32".into()],
+                out_shapes: vec![vec![32], vec![32]],
+                out_dtypes: vec!["float32".into(), "float32".into()],
+                is_language: false,
+                is_entrywise: false,
+                live_outs: Some(vec![true, false]),
+                out_itemsizes: vec![],
+                fp32_override: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                product: None,
+            },
+        ];
+        let (wm, sm, exm) =
+            price_fused_equations(&mixed_eqs, &[], &priced, 1.0, FormsTable::None).unwrap();
+        assert_eq!(wm.kernels, 2.0); // 1 reduce + 1 dot, already >= min_kernels=1
+        assert_eq!(wm.flops, 2.0 * 16.0 * 32.0 * 64.0);
+        assert_eq!(wm.operations, 64.0 * 128.0);
+        assert_eq!(wm.integer_operations, 64.0 * 8.0); // reduce_precision(f32 -> e8m7)
+        // Opaque live leaves: reduce_precision out (64*4=256) + live slice out0 (32*4=128) = 384 (dead out1 skipped)
+        assert_eq!(wm.device_bytes, 384.0);
+        assert_eq!(wm.shared_bytes, (16.0 * 32.0 + 32.0 * 64.0) * 2.0);
+        assert_eq!(exm, 0.0);
+        assert_eq!(sm, FusedSchedule { facts: &priced }.price(&wm));
+
+        // 3. Algebraic region facts: dtype_limits, reduction_fact, contraction_fact.
+        assert_eq!(dtype_limits("float32"), Some((127, -126)));
+        assert_eq!(dtype_limits("bfloat16"), Some((127, -126)));
+        assert_eq!(dtype_limits("float16"), Some((15, -14)));
+        assert_eq!(dtype_limits("float64"), Some((1023, -1022)));
+        assert_eq!(dtype_limits("float8_e4m3fn"), Some((8, -6)));
+        assert_eq!(dtype_limits("float4_e2m1fn"), Some((2, 0)));
+        assert_eq!(dtype_limits("int32"), None);
+        assert_eq!(dtype_limits("bool"), None);
+        assert_eq!(dtype_limits("key<fry>"), None);
+
+        assert_eq!(reduction_fact("reduce_sum", Some("bfloat16"), Some("bfloat16"), true, 128), (7, true));
+        assert_eq!(reduction_fact("reduce_sum", Some("bfloat16"), Some("bfloat16"), true, 129), (8, false));
+        assert_eq!(reduction_fact("reduce_sum", Some("float16"), Some("float16"), true, 1024), (10, true));
+        assert_eq!(reduction_fact("reduce_sum", Some("float16"), Some("float16"), true, 1025), (11, false));
+        assert_eq!(reduction_fact("reduce_sum", Some("float32"), Some("float32"), true, 8_388_608), (23, true));
+        assert_eq!(reduction_fact("reduce_sum", Some("float32"), Some("float32"), true, 8_388_609), (24, false));
+        assert_eq!(reduction_fact("reduce_max", Some("float32"), Some("float32"), true, 16), (4, false));
+        assert_eq!(reduction_fact("reduce_sum", Some("float32"), Some("bfloat16"), true, 16), (4, false));
+        assert_eq!(reduction_fact("reduce_sum", Some("float32"), Some("float32"), false, 16), (4, false));
+        assert_eq!(reduction_fact("reduce_sum", Some("float32"), Some("float32"), true, 0), (0, true));
+        assert_eq!(reduction_fact("reduce_sum", Some("float32"), Some("float32"), true, 1), (0, true));
+
+        assert_eq!(contraction_fact(0), (0, false));
+        assert_eq!(contraction_fact(1), (0, true));
+        assert_eq!(contraction_fact(256), (8, true));
+        assert_eq!(contraction_fact(257), (9, false));
     }
 }

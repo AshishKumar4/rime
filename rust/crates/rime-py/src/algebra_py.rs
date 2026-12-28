@@ -13,8 +13,9 @@ use rime_algebra::engine::{AlgebraError, SaturationReport};
 use rime_algebra::extract::ExactCost;
 use rime_algebra::lag::{self, LagGraph, LagLiteralInfo, LagNode};
 use rime_algebra::pricing::{
-    LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductDims, ProductParamInfo, RegionPriceSpec,
-    RootContractSpec, ShapedParamKind, plan_contraction_sums, product_work,
+    FusedEquationSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductDims, ProductParamInfo,
+    RegionPriceSpec, RootContractSpec, ShapedParamKind, contraction_fact, dtype_limits,
+    plan_contraction_sums, price_fused_equations, product_work, reduction_fact,
 };
 use rime_algebra::rules;
 use rime_algebra::scan_rules::{self, ChunkSpec};
@@ -613,6 +614,64 @@ pub(crate) fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, Le
     Ok(out)
 }
 
+fn parse_product_param(pd: &Bound<'_, PyDict>) -> PyResult<ProductParamInfo> {
+    let dot_arith = match pd.get_item("dot_arith")? {
+        Some(a) if !a.is_none() => {
+            let (tf32, lhs_bits, rhs_bits, operations): (bool, u8, u8, u32) = a.extract()?;
+            Some(DotArithmeticSpec {
+                tf32,
+                lhs_bits,
+                rhs_bits,
+                operations,
+            })
+        }
+        _ => None,
+    };
+    Ok(ProductParamInfo {
+        lhs_contracted: pd
+            .get_item("lhs_contracted")?
+            .ok_or_else(|| val_err("product missing 'lhs_contracted'"))?
+            .extract()?,
+        rhs_contracted: pd
+            .get_item("rhs_contracted")?
+            .ok_or_else(|| val_err("product missing 'rhs_contracted'"))?
+            .extract()?,
+        lhs_batch: pd
+            .get_item("lhs_batch")?
+            .ok_or_else(|| val_err("product missing 'lhs_batch'"))?
+            .extract()?,
+        rhs_batch: pd
+            .get_item("rhs_batch")?
+            .ok_or_else(|| val_err("product missing 'rhs_batch'"))?
+            .extract()?,
+        lhs_dtype: pd
+            .get_item("lhs_dtype")?
+            .ok_or_else(|| val_err("product missing 'lhs_dtype'"))?
+            .extract()?,
+        rhs_dtype: pd
+            .get_item("rhs_dtype")?
+            .ok_or_else(|| val_err("product missing 'rhs_dtype'"))?
+            .extract()?,
+        made_dtype: pd
+            .get_item("made_dtype")?
+            .ok_or_else(|| val_err("product missing 'made_dtype'"))?
+            .extract()?,
+        dot_arith,
+        dot_tpu_preset: match pd.get_item("dot_tpu_preset")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        },
+        precision_names: match pd.get_item("precision_names")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        },
+        asks_default: match pd.get_item("asks_default")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => true,
+        },
+    })
+}
+
 pub(crate) fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
     let mut out = Vec::with_capacity(obj.len());
     for item in obj.iter() {
@@ -653,65 +712,7 @@ pub(crate) fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceIn
             _ => None,
         };
         let product = match d.get_item("product")? {
-            Some(p) if !p.is_none() => {
-                let pd = p.downcast::<PyDict>()?;
-                let dot_arith = match pd.get_item("dot_arith")? {
-                    Some(a) if !a.is_none() => {
-                        let (tf32, lhs_bits, rhs_bits, operations): (bool, u8, u8, u32) =
-                            a.extract()?;
-                        Some(DotArithmeticSpec {
-                            tf32,
-                            lhs_bits,
-                            rhs_bits,
-                            operations,
-                        })
-                    }
-                    _ => None,
-                };
-                Some(ProductParamInfo {
-                    lhs_contracted: pd
-                        .get_item("lhs_contracted")?
-                        .ok_or_else(|| val_err("product missing 'lhs_contracted'"))?
-                        .extract()?,
-                    rhs_contracted: pd
-                        .get_item("rhs_contracted")?
-                        .ok_or_else(|| val_err("product missing 'rhs_contracted'"))?
-                        .extract()?,
-                    lhs_batch: pd
-                        .get_item("lhs_batch")?
-                        .ok_or_else(|| val_err("product missing 'lhs_batch'"))?
-                        .extract()?,
-                    rhs_batch: pd
-                        .get_item("rhs_batch")?
-                        .ok_or_else(|| val_err("product missing 'rhs_batch'"))?
-                        .extract()?,
-                    lhs_dtype: pd
-                        .get_item("lhs_dtype")?
-                        .ok_or_else(|| val_err("product missing 'lhs_dtype'"))?
-                        .extract()?,
-                    rhs_dtype: pd
-                        .get_item("rhs_dtype")?
-                        .ok_or_else(|| val_err("product missing 'rhs_dtype'"))?
-                        .extract()?,
-                    made_dtype: pd
-                        .get_item("made_dtype")?
-                        .ok_or_else(|| val_err("product missing 'made_dtype'"))?
-                        .extract()?,
-                    dot_arith,
-                    dot_tpu_preset: match pd.get_item("dot_tpu_preset")? {
-                        Some(v) if !v.is_none() => Some(v.extract()?),
-                        _ => None,
-                    },
-                    precision_names: match pd.get_item("precision_names")? {
-                        Some(v) if !v.is_none() => v.extract()?,
-                        _ => Vec::new(),
-                    },
-                    asks_default: match pd.get_item("asks_default")? {
-                        Some(v) if !v.is_none() => v.extract()?,
-                        _ => true,
-                    },
-                })
-            }
+            Some(p) if !p.is_none() => Some(parse_product_param(p.downcast::<PyDict>()?)?),
             _ => None,
         };
         let shaped_kind = match d.get_item("shaped_kind")? {
@@ -781,6 +782,131 @@ pub(crate) fn cost_to_py<'py>(py: Python<'py>, cost: &ExactCost) -> PyResult<Bou
         out.append(d)?;
     }
     Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (equations, leaf_bytes, target, *, min_kernels=1.0, forms_kind=None))]
+fn facts_price_fused_equations<'py>(
+    py: Python<'py>,
+    equations: &Bound<'_, PyAny>,
+    leaf_bytes: Vec<f64>,
+    target: &Bound<'_, PyAny>,
+    min_kernels: f64,
+    forms_kind: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let handle = extract_target(target)?;
+    let mut parsed_eqs = Vec::new();
+    for item in equations.try_iter()? {
+        let item = item?;
+        let d = item.downcast::<PyDict>()?;
+        let prim_name: String = d
+            .get_item("prim_name")?
+            .ok_or_else(|| val_err("fused equation missing 'prim_name'"))?
+            .extract()?;
+        let in_shapes: Vec<Vec<usize>> = match d.get_item("in_shapes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let in_dtypes: Vec<String> = match d.get_item("in_dtypes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let out_shapes: Vec<Vec<usize>> = match d.get_item("out_shapes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let out_dtypes: Vec<String> = match d.get_item("out_dtypes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let is_language: bool = match d.get_item("is_language")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => true,
+        };
+        let is_entrywise: bool = match d.get_item("is_entrywise")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let live_outs: Option<Vec<bool>> = match d.get_item("live_outs")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let out_itemsizes: Vec<Option<u8>> = match d.get_item("out_itemsizes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let fp32_override: Option<bool> = match d.get_item("fp32_override")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let reduce_precision_bits: Option<(u32, u32)> =
+            match d.get_item("reduce_precision_bits")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
+        let int_pow_exponent: Option<i64> = match d.get_item("int_pow_exponent")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let convert_new_dtype: Option<String> = match d.get_item("convert_new_dtype")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let product = match d.get_item("product")? {
+            Some(p) if !p.is_none() => Some(parse_product_param(p.downcast::<PyDict>()?)?),
+            _ => None,
+        };
+        parsed_eqs.push(FusedEquationSpec {
+            prim_name,
+            in_shapes,
+            in_dtypes,
+            out_shapes,
+            out_dtypes,
+            is_language,
+            is_entrywise,
+            live_outs,
+            out_itemsizes,
+            fp32_override,
+            reduce_precision_bits,
+            int_pow_exponent,
+            convert_new_dtype,
+            product,
+        });
+    }
+    let (work, seconds, extra) = price_fused_equations(
+        &parsed_eqs,
+        &leaf_bytes,
+        &handle.priced,
+        min_kernels,
+        FormsTable::from_name(forms_kind),
+    )
+    .map_err(val_err)?;
+    let out = PyDict::new(py);
+    out.set_item("work", PyWork { inner: work })?;
+    out.set_item("seconds", seconds)?;
+    out.set_item("extra", extra)?;
+    Ok(out)
+}
+
+#[pyfunction]
+fn algebra_dtype_limits(dtype_name: &str) -> Option<(i64, i32)> {
+    dtype_limits(dtype_name)
+}
+
+#[pyfunction]
+fn algebra_reduction_fact(
+    prim_name: &str,
+    out_dtype: Option<&str>,
+    operand_dtype: Option<&str>,
+    is_bool_cast: bool,
+    length: u64,
+) -> (u32, bool) {
+    reduction_fact(prim_name, out_dtype, operand_dtype, is_bool_cast, length)
+}
+
+#[pyfunction]
+fn algebra_contraction_fact(length: u64) -> (u32, bool) {
+    contraction_fact(length)
 }
 
 #[pyfunction]
@@ -1229,6 +1355,10 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_smt_audit_runtime, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_product_work, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_plan_contraction_sums, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_price_fused_equations, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_dtype_limits, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_reduction_fact, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_contraction_fact, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_key_hex, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_encode, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_decode, m)?)?;

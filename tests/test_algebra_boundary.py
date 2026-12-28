@@ -370,3 +370,23 @@ def test_a_recorded_verdict_verifies_whole_under_its_own_name_and_store_version(
     path.write_bytes(raw[:8] + (99).to_bytes(4, "little") + raw[12:-32])
     path.write_bytes(path.read_bytes() + bytes.fromhex(rime.blake3_file(str(path))))
     assert not rime.algebra_store_verify_verdict_file(name, str(path))
+
+
+def test_price_traced_region_applies_min_kernels_floor():
+    """`native_algebra_price_traced_region(..., min_kernels=1.0)` lifts launch count and cost
+    consistently with `facts_price_fused_equations`."""
+    job = Job(leaf(0))
+    leaves = {0: {"shape": [64, 128], "dtype": "bfloat16"}}
+    no_floor = rime.native_algebra_price_traced_region(
+        job.nodes, job.seeds, job.roots, SM90, "fused", leaves, [], root_name="main"
+    )
+    floored = rime.native_algebra_price_traced_region(
+        job.nodes, job.seeds, job.roots, SM90, "fused", leaves, [], root_name="main", min_kernels=1.0
+    )
+    assert no_floor["work"].kernels == 0.0
+    assert floored["work"].kernels == 1.0
+    assert floored["cost"][0]["valued"] >= no_floor["cost"][0]["valued"]
+    direct = rime.facts_price_fused_equations([], [64 * 128 * 2.0], SM90, min_kernels=1.0)
+    assert direct["work"].kernels == 1.0
+    assert direct["work"].device_bytes == floored["work"].device_bytes
+    assert direct["seconds"] == pytest.approx(floored["cost"][0]["valued"])
