@@ -3416,6 +3416,23 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let (planned, reg_decls, body) = build_chunk_bwd_wy_key_body(spec, facts)?;
+    finalize_planned_recurrence_kernel(
+        Emitter::ChunkBackwardWyKey,
+        facts,
+        planned,
+        1,
+        Some("smem_cbwd".into()),
+        reg_decls,
+        body,
+    )
+}
+
+/// Assembles `ChunkBwdWyKey`'s planned metadata, registers, and PTX body without running protocol audit.
+pub(super) fn build_chunk_bwd_wy_key_body(
+    spec: ChunkRecurrenceBwdSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<(PlannedRecurrenceKernel, Vec<PtxRegDecl>, Vec<String>), RecurrencePlanError> {
     let (planned, layout) = plan_chunk_bwd_wy_key_internal(spec, facts)?;
     let plan = planned
         .launch_plan
@@ -3994,15 +4011,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
 
-    finalize_planned_recurrence_kernel(
-        Emitter::ChunkBackwardWyKey,
-        facts,
-        planned,
-        1,
-        Some("smem_cbwd".into()),
-        reg_decls,
-        body,
-    )
+    Ok((planned, reg_decls, body))
 }
 
 /// Store one stripe of token gradients. A warp owns a row and works in quads,
