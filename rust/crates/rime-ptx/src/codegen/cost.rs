@@ -1369,18 +1369,12 @@ fn product_price<E>(
         };
         let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(tile_ctas);
         let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
-        let consumer = work.chains.iter().position(|c| c.products > 0.0 || c.mma_products > 0.0).unwrap_or(0);
-        let chain = &mut work.chains[consumer];
-        chain.stores = 0.0;
-        chain.store_bytes = 0.0;
-        chain.reduced_store_bytes = bytes;
-        if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
+        let (reduced_stores, extra_barriers) = if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
             let subtiles = f64::from(ep.subtiles * consumers);
             work.bulk_reductions += updates;
             work.shared_bytes += 2.0 * updates;
             work.l2_bytes += 2.0 * updates - scratch;
-            chain.reduced_stores = subtiles;
-            chain.barriers += 2.0 * subtiles;
+            (subtiles, 2.0 * subtiles)
         } else {
             // A Hopper scratch pointer cannot carry a TMA map. It
             // takes scalar reductions. Its grouped kernel coalesces
@@ -1403,7 +1397,14 @@ fn product_price<E>(
                 work.control += updates / 4.0;
                 work.integer_operations += 8.0 * updates / 4.0;
             }
-            chain.reduced_stores = bytes / (128.0 * if vector { 16.0 } else { 4.0 });
+            (bytes / (128.0 * if vector { 16.0 } else { 4.0 }), 0.0)
+        };
+        for chain in work.chains.iter_mut().filter(|c| c.products > 0.0 || c.mma_products > 0.0) {
+            chain.stores = 0.0;
+            chain.store_bytes = 0.0;
+            chain.reduced_stores = reduced_stores;
+            chain.reduced_store_bytes = bytes;
+            chain.barriers += extra_barriers;
         }
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
         let spec = target.spec();
@@ -4278,6 +4279,40 @@ mod tests {
         let duration = rime_facts::work::chained(&work, &hw);
         for path in &mut work.chains { path.barriers = 0.0; }
         assert!(rime_facts::work::chained(&work, &hw) < duration);
+
+        // One-stage split TGMM with both a cleared B and copied A path merges `waited` onto every
+        // producer chain; `product_price` must apply `reduced_stores` across all product chains.
+        let split_grad = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            output_dtype: GemmOutputDType::F32,
+            m: 1024,
+            n: 128,
+            k: 64,
+            groups: 4,
+            requested_tile_m: 128,
+            requested_tile_n: 64,
+            requested_tile_k: 128,
+            requested_stages: 1,
+            requested_splits: 2,
+            ..req
+        };
+        let split_plan = derive_gemm_plan(split_grad, facts).unwrap();
+        product_price(
+            &split_grad,
+            &split_plan,
+            &facts,
+            false,
+            (GemmReads::NONE, Hooks::default()),
+            false,
+            |_, _, launches, _| -> Result<f64, ()> {
+                let chains = &launches[0].work.chains;
+                assert_eq!(chains.len(), 2);
+                assert!(chains.iter().all(|c| c.products > 0.0 && c.stores == 0.0 && c.reduced_stores > 0.0));
+                Ok(0.0)
+            },
+        )
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
     }
 
     #[test]
@@ -4448,7 +4483,8 @@ mod tests {
                 }
             },
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         assert_eq!((found_plan.tile_m, found_plan.tile_n, found_plan.tile_k), (32, 128, 640));
         let deep_key = gemm_plan_rank_key(&found_req, &found_plan, &a100, packed_reads).unwrap().unwrap();
         let (best_packed_req, best_packed_plan, _) = cheapest_gemm_request_for_layout(
@@ -4458,7 +4494,8 @@ mod tests {
             packed_reads,
             |_, _| Ok(()),
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let best_packed_key =
             gemm_plan_rank_key(&best_packed_req, &best_packed_plan, &a100, packed_reads).unwrap().unwrap();
         assert!(
@@ -4478,7 +4515,8 @@ mod tests {
             make_spec(TargetSm::Sm120a, request(32, 384, 64)),
             sm120,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         for tma in &planned_sm120.formal_abi.tma_expectations {
             assert!(
                 tma.box_dim.iter().all(|&d| (1..=256).contains(&d)),
@@ -4500,7 +4538,8 @@ mod tests {
             },
             b200,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         for tma in &planned_sm100_kn.formal_abi.tma_expectations {
             assert!(
                 tma.box_dim.iter().all(|&d| (1..=256).contains(&d)),
@@ -4700,7 +4739,8 @@ mod tests {
             (1, 1),
             AttentionCostSurface { gqa_splits: 2, ..AttentionCostSurface::default() },
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         // `dK` + `dV` FP32 atomic bytes per split = `seq_kv * (head_dim + value_dim) * 4 * (batch * hkv)`, times `splits = 2`.
         let expected_dk_dv_l2 = 2.0 * 1024.0 * (256.0 + 256.0) * 4.0 * 4.0;
         let expected_issue_delta = expected_dk_dv_l2 / 16.0;
@@ -5150,7 +5190,8 @@ mod tests {
             64,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         assert_eq!(mix_smem, mix_plan.stage_smem_bytes);
         assert_eq!(mix_smem, 66_048);
 
@@ -5180,14 +5221,16 @@ mod tests {
             256,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let (w_anch, ..) = row_launch_work(
             RowPriceSpec::MixedSources(ms_anch, MixedSourcesOptions::default()),
             16,
             256,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let (w_bwd, ..) = row_launch_work(
             RowPriceSpec::MixedSources(
                 ms_anch,
@@ -5202,7 +5245,8 @@ mod tests {
             256,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let (w_tbl_fwd, ..) = row_launch_work(
             RowPriceSpec::MixedSources(
                 ms_anch,
@@ -5212,14 +5256,16 @@ mod tests {
             2560,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let (w_mat_fwd, ..) = row_launch_work(
             RowPriceSpec::MixedSources(ms_anch, MixedSourcesOptions::default()),
             1024,
             2560,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         assert!(
             w_tbl_fwd.device_bytes < w_mat_fwd.device_bytes,
             "table-folded mixed_sources must cut device traffic vs materialized tables"
@@ -5253,7 +5299,8 @@ mod tests {
             2048,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         assert!(bq_g4.requested_threads() >= 128 && bq_g4.requested_threads().is_multiple_of(128));
         let rm_best = cheapest_row_spec(
             RowPriceSpec::RowMap {
@@ -5272,7 +5319,8 @@ mod tests {
             2560,
             &sm103,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         assert!(rm_best.requested_threads() >= 32);
         assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
         assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
@@ -5543,7 +5591,8 @@ mod tests {
             128,
             &h100,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let fwd_threads = fwd_narrow.requested_threads();
         assert!(
             (32..=256).contains(&fwd_threads),
@@ -5566,7 +5615,8 @@ mod tests {
             128,
             &h100,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let bwd_threads = bwd_narrow.requested_threads();
         assert!(
             (64..=256).contains(&bwd_threads),
@@ -5815,17 +5865,20 @@ mod tests {
             AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 128, requested_stages: 1, ..h100_d256_fwd },
             sm90,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let p_st3 = derive_attention_plan(
             AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 3, ..h100_d256_fwd },
             sm90,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let p_pp2 = derive_attention_plan(
             AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, requested_stages: 2, ..h100_d256_fwd },
             sm90,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let (w_st1, _, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st1, (1, 1), bare_surf, &sm90).unwrap().remove(0);
         let (w_st3, _, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st3, (1, 1), bare_surf, &sm90).unwrap().remove(0);
         let (w_pp2, _, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_pp2, (1, 1), bare_surf, &sm90).unwrap().remove(0);
@@ -5854,7 +5907,8 @@ mod tests {
             AttentionCostSurface { gqa_splits: 2, ..bare_surf },
             &sm90,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         assert_eq!(split_launches.len(), 2);
         let expected_zero_bytes = f64::from(gqa_bwd.seq_kv) * f64::from(gqa_bwd.head_dim + gqa_bwd.value_dim)
             * 4.0 * f64::from(gqa_bwd.batch * gqa_bwd.num_kv_heads);
@@ -6035,7 +6089,8 @@ mod tests {
             },
             sm100,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         assert_eq!(bw_dq.tmem_columns, 512);
     }
 
@@ -6186,7 +6241,8 @@ mod tests {
             2560,
             &h100,
         )
-        .unwrap();
+        .unwrap()
+        .expect("one-stage split TGMM must be priced");
         let stats_chosen = RowPriceSpec::RowNorm {
             spec: RowNormSpec {
                 epilogue: RowNormEpilogue::StatsOnly,
