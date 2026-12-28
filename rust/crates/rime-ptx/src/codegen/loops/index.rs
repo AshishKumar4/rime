@@ -5,14 +5,14 @@
 //! what shows that an index moves by one element with a counter, and so that a vector can be loaded there.
 
 /// A sum of multiples of [`Atom`]s and a constant. It is never negative where it is used.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Index {
-    /// Each atom once, with a factor that is not 0.
+    /// Each atom once, sorted by [`Atom`], with a factor that is not 0.
     pub(super) terms: Vec<(Atom, i64)>,
     pub(super) constant: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Atom {
     /// A counter of the loop.
     Dim(usize),
@@ -83,14 +83,17 @@ impl Index {
     }
 
     pub(super) fn add(&mut self, atom: &Atom, by: i64) {
-        match self.terms.iter().position(|(known, _)| known == atom) {
-            Some(at) => {
+        if by == 0 {
+            return;
+        }
+        match self.terms.binary_search_by(|(known, _)| known.cmp(atom)) {
+            Ok(at) => {
                 self.terms[at].1 += by;
                 if self.terms[at].1 == 0 {
                     self.terms.remove(at);
                 }
             }
-            None => self.terms.push((atom.clone(), by)),
+            Err(at) => self.terms.insert(at, (atom.clone(), by)),
         }
     }
 

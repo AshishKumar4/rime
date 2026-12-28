@@ -1746,7 +1746,7 @@ const fn target_mma_to_hook_dtype(dt: MmaDType) -> Option<rime_ptx::codegen::hoo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::Shape;
+    use crate::ir::{ScalarConst, Shape};
     use rime_facts::TargetSm;
 
     #[test]

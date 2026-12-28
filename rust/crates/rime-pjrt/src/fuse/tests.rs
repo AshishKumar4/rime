@@ -5231,3 +5231,63 @@ fn sliced_stack_while_and_concat_simplifications() {
     );
     assert_eq!(compiled.workspace, 0, "sliced-stack init must allocate zero intermediate stack workspace");
 }
+
+/// 1. Reshaping a `[2048, 4096]` tensor through `[1, 2048, 32, 128]` into `[65536, 128]` (splitting
+///    an outer dimension after `Index::joined`) must canonicalize to a zero-copy view with zero
+///    `rime_loops` copy launches.
+/// 2. An unbatched K-major `[2048, 16384]^T @ [2048, 2560]` dot (`dW_vocab` shape family, `splits=1`)
+///    followed by `+ 0.0`, scalar `* inv_tokens`, and `f32 -> bf16` convert must fuse into one
+///    single hooked `rime.grouped_tgmm` launch with zero standalone cast/scale loop and zero f32
+///    intermediate workspace.
+#[test]
+fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
+    let dot_k = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+    let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+
+    // 1. Zero-copy multi-step reshape `[64, 256] -> [1, 64, 4, 64] -> [256, 64]` between two GEMMs
+    //    must emit zero `loops` copy launches and match Host bit-exact.
+    {
+        let mut maker = Maker::new(207370);
+        let a = maker.param(Element::Bf16, &[64, 128]);
+        let w1 = maker.param(Element::Bf16, &[128, 256]);
+        let w2 = maker.param(Element::Bf16, &[64, 64]);
+        let h = maker.op(0, Op::Dot(dot_n.clone()), &[a, w1], (Element::Bf16, &[64, 256]));
+        let h1 = maker.op(0, Op::Reshape, &[h], (Element::Bf16, &[1, 64, 256]));
+        let h2 = maker.op(0, Op::Reshape, &[h1], (Element::Bf16, &[1, 64, 4, 64]));
+        let h3 = maker.op(0, Op::Reshape, &[h2], (Element::Bf16, &[256, 64]));
+        let out = maker.op(0, Op::Dot(dot_n.clone()), &[h3, w2], (Element::Bf16, &[256, 64]));
+        let prog = maker.returns(&[out]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "canonical reshape view diverged");
+        let names = launch_names(&compiled.steps);
+        assert!(
+            !names.contains(&"loops"),
+            "pure `[64,256]->[1,64,4,64]->[256,64]` reshape must be a zero-copy view, got launches: {names:?}"
+        );
+    }
+
+    // 2. Unbatched K-major `Op::Dot` (`splits == 1` on H100) + `add(0.0)` + `mul(scalar)` + `bf16`
+    //    cast fuses into one single `rime.grouped_tgmm` launch with zero `loops` and zero workspace.
+    {
+        let mut maker = Maker::new(207371);
+        let dy = maker.param(Element::Bf16, &[256, 16384]);
+        let h = maker.param(Element::Bf16, &[256, 2560]);
+        let inv = maker.param(Element::F32, &[]);
+        let dw = maker.op(0, Op::Dot(dot_k), &[dy, h], (Element::F32, &[16384, 2560]));
+        let zero = maker.splat(0, Element::F32, &[16384, 2560], 0);
+        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[16384, 2560]));
+        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[16384, 2560]));
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw0], (Element::F32, &[16384, 2560]));
+        let narrow = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
+        let prog = maker.returns(&[narrow]);
+        let h100 = Target { device: Some(h100_target()), devices: vec![0], ..Target::default() };
+        let compiled = compile(prog, &Options::default(), &h100).expect("compile vocab TGMM scale+cast");
+        let names = launch_names(&compiled.steps);
+        assert_eq!(
+            names,
+            vec!["rime.grouped_tgmm"],
+            "expected single hooked rime.grouped_tgmm launch, got {names:?}"
+        );
+        assert_eq!(compiled.workspace, 0, "fused TGMM scale+cast must allocate zero f32 workspace");
+    }
+}
