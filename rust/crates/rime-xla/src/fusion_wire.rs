@@ -3319,7 +3319,7 @@ mod tests {
                 let (_, st) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2, 4, 64, 64])]);
                 let (_, dec) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [2, 1, 4])]);
                 let (_, beta) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::F32, [2, 1, 4])]);
-                let (_, z) = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 1, 4, 64])]);
+                let (_, z) = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [8, 64])]);
                 let (_, w) = g.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::F32, [64])]);
                 let (_, step) = g.push_node(
                     Op::Composite {
@@ -3329,11 +3329,13 @@ mod tests {
                             ("decay".into(), AttrVal::Str("per_head".into())),
                             ("delta_rule".into(), AttrVal::Bool(true)),
                             ("has_output".into(), AttrVal::Bool(true)),
+                            ("last_only".into(), AttrVal::Bool(true)),
                         ],
                     },
                     vec![q[0], k[0], v[0], st[0], dec[0], beta[0]],
                     vec![Shape::new(FusionDtype::F32, [2, 1, 4, 64]), Shape::new(FusionDtype::F32, [2, 4, 64, 64])],
                 );
+                let (_, flat) = g.push_node(Op::Reshape, vec![step[0]], vec![Shape::new(FusionDtype::F32, [8, 64])]);
                 let (_, norm) = g.push_node(
                     Op::Composite {
                         name: "rime.row_norm_fwd".into(),
@@ -3344,10 +3346,10 @@ mod tests {
                             ("eps".into(), AttrVal::F64(1e-6)),
                         ],
                     },
-                    vec![step[0], w[0], z[0]],
-                    vec![Shape::new(FusionDtype::F32, [2, 1, 4, 64])],
+                    vec![flat[0], w[0], z[0]],
+                    vec![Shape::new(FusionDtype::F32, [8, 64]), Shape::new(FusionDtype::F32, [8])],
                 );
-                let (_, cast) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(FusionDtype::Bf16, [2, 1, 4, 64])]);
+                let (_, cast) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(FusionDtype::Bf16, [8, 64])]);
                 g.outputs = vec![cast[0], step[1]];
                 g
             };

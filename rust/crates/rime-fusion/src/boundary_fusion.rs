@@ -2406,9 +2406,12 @@ fn try_fuse_recurrence_step_staged(
     let mut changed = false;
 
     // Step A: Optional trailing gated RMSNorm.
+    // `recurrence/step.rs:3480` rounds pre-norm to `io_dtype` (`operands[0].dtype`), so only
+    // absorb a narrow pre-norm readout when it matches `io_dtype` (or is F32).
+    let io_dtype = operands.first().map(|s| s.dtype);
     if !attr_bool(&attrs, "has_gated_rmsnorm").unwrap_or(false) {
         let out_sh = graph.value_shape(active_out);
-        if out_sh.rank() == 4 {
+        if out_sh.rank() == 4 && (out_sh.dtype == Dtype::F32 || Some(out_sh.dtype) == io_dtype) {
             let dv = out_sh.dims[3];
             let (fed, views) = walk_view_chain(graph, index, claimed, active_out, WalkDir::Forward);
             if let Some((norm_id, norm_attrs)) =
@@ -3849,7 +3852,7 @@ mod tests {
         // 6. Chained `rime.recurrence_step_staged` (gated RMSNorm F32 -> trailing BF16 cast) and
         //    negative guards on `norm_rounded=true` & `depthwise_conv1d_fwd` (`has_valid=true`, `piece_heads`).
         {
-            let build_staged = |gate_form: &str, dormant_gate_first: bool| {
+            let build_staged = |gate_form: &str, step_out_dt: Dtype, dormant_gate_first: bool| {
                 let mut g = Graph::default();
                 let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
                 let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
@@ -3857,12 +3860,13 @@ mod tests {
                 let st = g.add_param(3, Shape::new(Dtype::F32, [2, 4, 64, 64]));
                 let dec = g.add_param(4, Shape::new(Dtype::F32, [2, 1, 4]));
                 let beta = g.add_param(5, Shape::new(Dtype::F32, [2, 1, 4]));
-                let z = g.add_param(6, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+                let z = g.add_param(6, Shape::new(Dtype::Bf16, [8, 64]));
                 let w = g.add_param(7, Shape::new(Dtype::F32, [64]));
                 let mut s_attrs = vec![
                     ("decay".into(), AttrVal::Str("per_head".into())),
                     ("delta_rule".into(), AttrVal::Bool(true)),
                     ("has_output".into(), AttrVal::Bool(true)),
+                    ("last_only".into(), AttrVal::Bool(true)),
                 ];
                 if dormant_gate_first {
                     s_attrs.push(("gate_first".into(), AttrVal::Bool(true)));
@@ -3871,8 +3875,9 @@ mod tests {
                 let step = g.add_node(
                     Op::Composite { name: "rime.recurrence_step_staged".into(), version: 1, attrs: s_attrs },
                     vec![q, k, v, st, dec, beta],
-                    vec![Shape::new(Dtype::F32, [2, 1, 4, 64]), Shape::new(Dtype::F32, [2, 4, 64, 64])],
+                    vec![Shape::new(step_out_dt, [2, 1, 4, 64]), Shape::new(Dtype::F32, [2, 4, 64, 64])],
                 );
+                let flat = g.add_node(Op::Reshape, vec![step[0]], vec![Shape::new(step_out_dt, [8, 64])]);
                 let norm = g.add_node(
                     Op::Composite {
                         name: "rime.row_norm_fwd".into(),
@@ -3883,15 +3888,15 @@ mod tests {
                             ("eps".into(), AttrVal::F64(1e-6)),
                         ],
                     },
-                    vec![step[0], w, z],
-                    vec![Shape::new(Dtype::F32, [2, 1, 4, 64])],
+                    vec![flat[0], w, z],
+                    vec![Shape::new(Dtype::F32, [8, 64]), Shape::new(Dtype::F32, [8])],
                 );
-                let cast = g.add_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [2, 1, 4, 64])]);
+                let cast = g.add_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [8, 64])]);
                 g.outputs = vec![cast[0], step[1]];
                 g
             };
             // `gate_after` overwrites dormant `gate_first=true`/`norm_round_in=true` and chains BF16 cast.
-            let ok = rewrite_graph(&build_staged("gate_after", true), b300_facts(), &RewriteOptions::default());
+            let ok = rewrite_graph(&build_staged("gate_after", Dtype::F32, true), b300_facts(), &RewriteOptions::default());
             assert_eq!(ok.replacements.len(), 1);
             let rep = &ok.replacements[0];
             assert_eq!(rep.composite_name, "rime.recurrence_step_staged");
@@ -3900,14 +3905,21 @@ mod tests {
             assert_eq!(attr_bool(&rep.attrs, "norm_round_in"), Some(false));
             assert_eq!(attr_bool(&rep.attrs, "norm_rounded"), Some(false));
             assert_eq!(rep.results[0].dtype, Dtype::Bf16);
-            assert_eq!(rep.replaced_nodes.len(), 3);
+            assert_eq!(rep.replaced_nodes.len(), 4);
 
             // `gate_first_rounded` sets `norm_rounded=true` so Step B declines trailing BF16 narrowing.
-            let rounded = rewrite_graph(&build_staged("gate_first_rounded", false), b300_facts(), &RewriteOptions::default());
+            let rounded = rewrite_graph(&build_staged("gate_first_rounded", Dtype::F32, false), b300_facts(), &RewriteOptions::default());
             assert_eq!(rounded.replacements.len(), 1);
             assert_eq!(attr_bool(&rounded.replacements[0].attrs, "norm_rounded"), Some(true));
             assert_eq!(rounded.replacements[0].results[0].dtype, Dtype::F32);
-            assert_eq!(rounded.replacements[0].replaced_nodes.len(), 2);
+            assert_eq!(rounded.replacements[0].replaced_nodes.len(), 3);
+
+            // BF16 Q/K/V -> F16 readout -> gated norm must decline (`step.rs:3480` rounds to `io_dtype`).
+            assert!(
+                rewrite_graph(&build_staged("gate_first", Dtype::F16, false), b300_facts(), &RewriteOptions::default())
+                    .replacements
+                    .is_empty()
+            );
 
             // Normalized conv (`piece_heads=[64]`) declines post-conv SiLU fusion.
             let mut gc = Graph::default();
