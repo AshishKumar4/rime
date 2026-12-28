@@ -119,9 +119,11 @@ jobs:
       queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    env:
+    env: &branch-build
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # An edit compiles again what it reaches and not its whole crate: 42 s for one of rime-ptx, where that took 270.
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -149,10 +151,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target
-          key: rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
-            rime-x86_64-clippy-target-
+          key: rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
 
       - name: Give unchanged sources the times they were built with
         run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
@@ -210,9 +210,7 @@ jobs:
       queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    env: *branch-build
     steps:
       - uses: actions/checkout@v4
         with:
@@ -240,10 +238,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target
-          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
-            rime-x86_64-tests-target-
+          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
 
       - name: Give unchanged sources the times they were built with
         run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
@@ -263,20 +259,13 @@ jobs:
 
       - id: bundle
         name: Build and enumerate workspace test binaries once
-        env:
-          TARGET_MATCHED: ${{ steps.tests-target.outputs.cache-matched-key }}
         run: |
           name="rust-test-bundle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "name=$name" >> "$GITHUB_OUTPUT"
-          prune_flag=""
-          if [ "${GITHUB_REF:-}" = "refs/heads/main" ] || [ -z "$TARGET_MATCHED" ]; then
-            prune_flag="--prune-target"
-          fi
           python3 tools/ci/test_bundle.py build \
             --manifest-path rust/Cargo.toml \
             --target-dir "$CARGO_TARGET_DIR" \
-            --out "$RUNNER_TEMP/rust-tests.tar.zst" \
-            $prune_flag
+            --out "$RUNNER_TEMP/rust-tests.tar.zst"
 
       - name: Upload prebuilt test bundle
         uses: actions/upload-artifact@v4

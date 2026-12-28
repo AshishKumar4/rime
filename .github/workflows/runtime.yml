@@ -21,7 +21,8 @@ jobs:
     env:
       RIME_AUDIT: "1"
       CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
     steps:
       - &checkout
         uses: actions/checkout@v4
@@ -47,10 +48,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target-runtime
-          key: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}-
-            runtime-target-${{ runner.os }}-
+          key: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.toml', 'rust/crates/rime-runtime/Cargo.*', 'rust/crates/rime-pjrt-cuda/Cargo.*') }}-${{ github.sha }}
+          restore-keys: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.toml', 'rust/crates/rime-runtime/Cargo.*', 'rust/crates/rime-pjrt-cuda/Cargo.*') }}-
 
       - name: Give unchanged sources the times they were built with
         run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target-runtime/source-times.json

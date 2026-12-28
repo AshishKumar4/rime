@@ -7,8 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +17,6 @@ from typing import Any
 MANIFEST_NAME = "rime-test-manifest.json"
 HELPERS = ("RIME_HIGHS_BUILD_SCRIPT",)
 """The variables by which a build script names a file of the target directory that its crate's tests run."""
-_CARGO_HASH_RE = re.compile(r"-([0-9a-f]{16})(?:\.[^/]+)*$")
 
 
 def parse_test_list(stdout: str) -> list[str]:
@@ -340,73 +337,6 @@ def _load_package_info(manifest_path: Path, cargo_prefix: list[str]) -> dict[str
     return {pkg["id"]: (pkg["name"], pkg["version"]) for pkg in meta["packages"]}
 
 
-def collect_active_cargo_hashes(lines: Iterable[str]) -> set[str]:
-    """Extract 16-hex Cargo artifact hashes referenced by active build JSON messages."""
-    hashes: set[str] = set()
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        if not isinstance(msg, dict):
-            continue
-        reason = msg.get("reason")
-        if reason == "compiler-artifact":
-            for raw in (*msg.get("filenames", ()), msg.get("executable")):
-                if not isinstance(raw, str) or not raw:
-                    continue
-                path = Path(raw)
-                for candidate in (path.name, path.parent.name):
-                    m = _CARGO_HASH_RE.search(candidate)
-                    if m:
-                        hashes.add(m.group(1))
-        elif reason == "build-script-executed":
-            out_dir = msg.get("out_dir")
-            if isinstance(out_dir, str) and out_dir:
-                m = _CARGO_HASH_RE.search(Path(out_dir).parent.name)
-                if m:
-                    hashes.add(m.group(1))
-    return hashes
-
-
-def prune_stale_target_artifacts(
-    target_dir: Path,
-    *,
-    profile: str,
-    active_hashes: set[str],
-    min_active_hashes: int = 1,
-) -> tuple[int, int]:
-    """Remove stale hash-suffixed artifacts in `<target>/<profile>/{deps,build,.fingerprint}`.
-
-    Returns `(removed_entries, reclaimed_bytes)`. Skips pruning if `active_hashes` is smaller than
-    `min_active_hashes` so an incomplete build never clears the cache.
-    """
-    if len(active_hashes) < min_active_hashes:
-        return 0, 0
-    profile_dir = target_dir.resolve() / profile
-    removed = 0
-    reclaimed = 0
-    for subdir in ("deps", "build", ".fingerprint"):
-        base = profile_dir / subdir
-        if not base.is_dir():
-            continue
-        for entry in list(base.iterdir()):
-            m = _CARGO_HASH_RE.search(entry.name)
-            if not m or m.group(1) in active_hashes:
-                continue
-            if entry.is_dir() and not entry.is_symlink():
-                reclaimed += sum(
-                    p.stat().st_size for p in entry.rglob("*") if p.is_file() and not p.is_symlink()
-                )
-                shutil.rmtree(entry)
-            else:
-                if entry.is_file() and not entry.is_symlink():
-                    reclaimed += entry.stat().st_size
-                entry.unlink()
-            removed += 1
-    return removed, reclaimed
-
-
 def _cmd_build(args: argparse.Namespace) -> int:
     cargo_prefix = ["sh", "tools/rust_toolchain.sh", "cargo"]
     pkg_info = _load_package_info(args.manifest_path, cargo_prefix)
@@ -439,15 +369,6 @@ def _cmd_build(args: argparse.Namespace) -> int:
         helpers=helpers,
         out_path=args.out,
     )
-    if args.prune_target:
-        active = collect_active_cargo_hashes(lines)
-        removed, reclaimed = prune_stale_target_artifacts(
-            args.target_dir, profile="release", active_hashes=active, min_active_hashes=20
-        )
-        print(
-            f"Pruned {removed} stale target artifacts ({reclaimed / (1024 * 1024):.1f} MiB reclaimed; "
-            f"{len(active)} active hashes kept)"
-        )
     return 0
 
 
@@ -473,7 +394,6 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--workspace-root", type=Path, default=Path("."))
     p_build.add_argument("--target-dir", type=Path, required=True)
     p_build.add_argument("--out", type=Path, required=True)
-    p_build.add_argument("--prune-target", action="store_true")
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--bundle", type=Path, required=True)

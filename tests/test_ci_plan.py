@@ -24,11 +24,9 @@ from tools.ci.plan import (
 from tools.ci import source_times
 from tools.ci.setup_env import build_env_and_path
 from tools.ci.test_bundle import (
-    collect_active_cargo_hashes,
     pack_bundle,
     parse_cargo_messages,
     partition_manifest,
-    prune_stale_target_artifacts,
     run_bundle,
 )
 
@@ -623,65 +621,6 @@ raise SystemExit(1 if failed else 0)
                     helpers={},
                     out_path=root / "empty.tar.zst",
                 )
-
-    def test_prune_stale_target_artifacts_keeps_active_and_reclaims_old_hashes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "target"
-            rel = target / "release"
-            active_lib = "0123456789abcdef"
-            active_bs = "fedcba9876543210"
-            stale_hash = "aaaaaaaaaaaaaaaa"
-
-            for p in (
-                rel / "deps" / f"librime_ptx-{active_lib}.rlib",
-                rel / "deps" / f"rime_ptx-{active_lib}.d",
-                rel / "deps" / f"librime_ptx-{stale_hash}.rlib",
-                rel / "deps" / "unhashed_keep.txt",
-                rel / "build" / f"rime-highs-{active_bs}" / "out" / "libhighs.a",
-                rel / "build" / f"rime-highs-{stale_hash}" / "out" / "libhighs.a",
-                rel / ".fingerprint" / f"rime-ptx-{active_lib}" / "lib-rime_ptx",
-                rel / ".fingerprint" / f"rime-ptx-{stale_hash}" / "lib-rime_ptx",
-            ):
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(b"payload")
-
-            lines = [
-                json.dumps(
-                    {
-                        "reason": "compiler-artifact",
-                        "filenames": [str(rel / "deps" / f"librime_ptx-{active_lib}.rlib")],
-                    }
-                ),
-                json.dumps(
-                    {
-                        "reason": "build-script-executed",
-                        "out_dir": str(rel / "build" / f"rime-highs-{active_bs}" / "out"),
-                    }
-                ),
-            ]
-            active = collect_active_cargo_hashes(lines)
-            self.assertEqual(active, {active_lib, active_bs})
-
-            # Below safety threshold, nothing is deleted.
-            removed0, _ = prune_stale_target_artifacts(
-                target, profile="release", active_hashes=active, min_active_hashes=5
-            )
-            self.assertEqual(removed0, 0)
-            self.assertTrue((rel / "deps" / f"librime_ptx-{stale_hash}.rlib").exists())
-
-            removed, reclaimed = prune_stale_target_artifacts(
-                target, profile="release", active_hashes=active, min_active_hashes=2
-            )
-            self.assertEqual(removed, 3)
-            self.assertGreater(reclaimed, 0)
-            self.assertTrue((rel / "deps" / f"librime_ptx-{active_lib}.rlib").exists())
-            self.assertTrue((rel / "deps" / f"rime_ptx-{active_lib}.d").exists())
-            self.assertTrue((rel / "deps" / "unhashed_keep.txt").exists())
-            self.assertTrue((rel / "build" / f"rime-highs-{active_bs}" / "out" / "libhighs.a").exists())
-            self.assertTrue((rel / ".fingerprint" / f"rime-ptx-{active_lib}" / "lib-rime_ptx").exists())
-            self.assertFalse((rel / "deps" / f"librime_ptx-{stale_hash}.rlib").exists())
-            self.assertFalse((rel / "build" / f"rime-highs-{stale_hash}").exists())
-            self.assertFalse((rel / ".fingerprint" / f"rime-ptx-{stale_hash}").exists())
 
 
 class SourceTimesTests(TestCase):
