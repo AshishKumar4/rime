@@ -1153,10 +1153,7 @@ pub(crate) fn blackwell_tcgen05_lsu_drain_chunk(
     is_scattered: bool,
 ) -> (u32, bool) {
     if req.kind.is_tgmm() {
-        if req.scale_mode.is_per_step() {
-        return (derive_drain_chunk_cols(plan.tile_n), false);
-    }
-    let coalesced_acc = has_smem_ep
+        let coalesced_acc = has_smem_ep
             && req.accumulate
             && !dense_split_k
             && !req.scale_mode.is_per_step()
