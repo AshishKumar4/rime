@@ -4996,8 +4996,11 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
         return;
     }
 
-    // 1. Sparse GQA=8 (`packed_heads=8`) Forward + 2-pass Backward (`dQ` + `dKV`) at `D=256`, `spans.bits + ids`.
-    let (b, hq, hkv, sq, skv, d) = (1usize, 8usize, 1usize, 40usize, 192usize, 256usize);
+    // 1. Sparse GQA=8 (`packed_heads=8`) Forward + 2-pass Backward (`dQ` + `dKV`) at `D=256`, `spans.bits + ids`,
+    //    across 2 KV groups (`Hq=16, Hkv=2`) with reachable late word 4 (`keys 128..159`), empty skipped middle
+    //    KV tile (`keys 64..127`), query-varying bitmasks (validating `local_q / packed_heads` routing), and
+    //    end-to-end forward `lse_buf`/`tail_buf` verification + consumption in backward.
+    let (b, hq, hkv, sq, skv, d) = (1usize, 16usize, 2usize, 160usize, 192usize, 256usize);
     let words = skv.div_ceil(32);
     let q_h = filled(b * sq * hq * d, 3);
     let k_h = filled(b * skv * hkv * d, 5);
@@ -5007,13 +5010,19 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
     let (q64, k64, v64, do64) = (wide(&q_h), wide(&k_h), wide(&v_h), wide(&do_h));
     let starts_h = vec![0i32; b * sq];
     let ends_h = vec![skv as i32; b * sq];
-    let qids_h: Vec<i32> = (0..sq).map(|qi| if qi < 20 { 0 } else { 1 }).collect();
-    let kids_h: Vec<i32> = (0..skv).map(|ki| if ki < 20 { 0 } else { 1 }).collect();
+    let doc_of = |pos: usize| if pos < 20 { 0 } else if pos < 140 { 1 } else { 2 };
+    let qids_h: Vec<i32> = (0..sq).map(doc_of).collect();
+    let kids_h: Vec<i32> = (0..skv).map(doc_of).collect();
     let mut bits_h = vec![0i32; b * words * sq];
     for qi in 0..sq {
-        // Active keys in word 0 and word 4 (leaving words 1..3 completely empty to test tile skipping).
-        bits_h[qi] = 0x5555_5555u32 as i32;
-        bits_h[4 * sq + qi] = 0x0f0f_0f0fu32 as i32;
+        // Vary bitmasks per query token across word 0 (`0..31`) and reachable word 4 (`128..159`) while
+        // leaving words 1..3 (`32..127`, covering the entire middle KV tile `64..127`) completely empty.
+        let m0 = 0x5555_5555u32.rotate_left((qi % 4) as u32) | 0x0010_0001;
+        bits_h[qi] = m0 as i32;
+        if qi >= 128 {
+            let m4 = 0x0f0f_0f0fu32.rotate_left((qi % 4) as u32) | 0x0001_0001;
+            bits_h[4 * sq + qi] = m4 as i32;
+        }
     }
     let (qids_c, kids_c, bits_c) = (qids_h.clone(), kids_h.clone(), bits_h.clone());
     let sees = move |_: usize, qi: usize, ki: usize| -> bool {
@@ -5051,32 +5060,18 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
         spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
         ..AttentionSurface::default()
     };
-    let make_packed_spec = |sym: &str, direction, surface| AttentionCodegenSpec {
-        symbol: sym.into(),
-        target_sm,
-        direction,
-        dtype: MmaDType::Bf16,
-        block_q: 128,
-        block_kv: 64,
-        head_dim: d as u32,
-        value_dim: d as u32,
-        stages: 2,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_cta_group_2: false,
-        uses_pdl: false,
-        mask: AttentionMask::Causal,
-        softcap: false,
-        gqa_ratio: (hq / hkv) as u32,
-        swizzle: SwizzleMode::B128,
-        surface,
-        kv_splits: 1,
+    let make_packed_spec = |sym: &str, direction, block_q, surface| AttentionCodegenSpec {
+        symbol: sym.into(), target_sm, direction, dtype: MmaDType::Bf16, block_q, block_kv: 64,
+        head_dim: d as u32, value_dim: d as u32, stages: 2, cluster_ctas: 1, allow_nonportable_cluster: false,
+        uses_cta_group_2: false, uses_pdl: false, mask: AttentionMask::Causal, softcap: false,
+        gqa_ratio: (hq / hkv) as u32, swizzle: SwizzleMode::B128, surface, kv_splits: 1,
         packed_heads: (hq / hkv) as u32,
     };
 
     let fwd_em = emit_attention_ptx(&make_packed_spec(
         "packed_qsa_fwd",
         AttentionDirection::Forward,
+        128,
         AttentionSurface { narrow_output: true, ..base_surf },
     ))
     .unwrap();
@@ -5095,29 +5090,27 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
         )
         .unwrap();
     assert_near("packed_qsa_fwd O", &values(&mut stream, &out_buf), &laid(call, &want_out, d), 0.03);
+    let got_lse = values(&mut stream, &lse_buf);
+    for (i, (&g, &w)) in got_lse.iter().zip(want_lse.iter()).enumerate() {
+        if w.is_infinite() && w.is_sign_negative() {
+            assert!(g.is_infinite() && g.is_sign_negative(), "packed_qsa_fwd LSE[{i}] expected -inf got {g}");
+        } else {
+            assert!((f64::from(g) - w).abs() < 2e-2 * w.abs().max(1.0), "packed_qsa_fwd LSE[{i}] got={g} want={w}");
+        }
+    }
 
-    let lse_in = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &want_lse.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
-    let tail_in = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &tail_of(&want_lse)).unwrap();
     let d_in = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &want_d.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
     let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hq, sq, d)).unwrap();
     let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, d)).unwrap();
     let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, d)).unwrap();
     let sep_surf = AttentionSurface { separate_dq: true, ..base_surf };
-    let dq_spec = AttentionCodegenSpec {
-        block_q: 64,
-        ..make_packed_spec("packed_qsa_dq", AttentionDirection::BackwardDq, sep_surf)
-    };
-    let dkv_spec = AttentionCodegenSpec {
-        block_q: 64,
-        ..make_packed_spec("packed_qsa_dkv", AttentionDirection::BackwardDkvDq, sep_surf)
-    };
-    let dq_em = emit_attention_ptx(&dq_spec).unwrap();
-    let dkv_em = emit_attention_ptx(&dkv_spec).unwrap();
+    let dq_em = emit_attention_ptx(&make_packed_spec("packed_qsa_dq", AttentionDirection::BackwardDq, 64, sep_surf)).unwrap();
+    let dkv_em = emit_attention_ptx(&make_packed_spec("packed_qsa_dkv", AttentionDirection::BackwardDkvDq, 64, sep_surf)).unwrap();
     stream
         .run(
             load(&gpu, &dq_em)
                 .launch(
-                    &[&q_buf, &k_buf, &v_buf, &do_buf, &lse_in, &tail_in, &d_in, &starts_buf, &ends_buf, &qids_buf, &kids_buf, &bits_buf],
+                    &[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &d_in, &starts_buf, &ends_buf, &qids_buf, &kids_buf, &bits_buf],
                     &[&dq_buf],
                     &[sc],
                 )
@@ -5128,7 +5121,7 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
         .run(
             load(&gpu, &dkv_em)
                 .launch(
-                    &[&q_buf, &k_buf, &v_buf, &do_buf, &lse_in, &tail_in, &d_in, &starts_buf, &ends_buf, &qids_buf, &kids_buf, &bits_buf],
+                    &[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &d_in, &starts_buf, &ends_buf, &qids_buf, &kids_buf, &bits_buf],
                     &[&dk_buf, &dv_buf],
                     &[sc],
                 )

@@ -111,11 +111,23 @@ enum GridAxisX {
     Batch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IndexerBackend {
+/// Tensor-core / MMA backend selected by hardware cost ranking for `rime.indexer_scores`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexerBackend {
     MmaSync,
     HopperWgmma,
     BlackwellTcgen05,
+}
+
+/// Ranked layout choice carried from Stage 4 planning into emission so compilation validates
+/// and emits directly without repeating candidate search or CM02 cost scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IndexerSelectedLayout {
+    pub backend: IndexerBackend,
+    pub block_m: u32,
+    pub block_k: u32,
+    pub k_chunk: u32,
+    pub k_resident: bool,
 }
 
 impl IndexerBackend {
@@ -219,6 +231,15 @@ impl IndexerScoresSpec {
         let k_stages = if k_resident { 1u32 } else { 2u32 };
         let q_stages = if !k_resident || head_iters > 1 { 2u32 } else { 1u32 };
 
+        let base = IndexerLayout {
+            backend, pack_heads, block_m, block_k, d_pad, k_chunk, k_resident,
+            swizzle: SwizzleMode::None, atom_bytes: 0, h_step, head_iters,
+            n_warps: 1, threads: 0, m_tiles: 0, n_tiles: 0, tmem_columns: 0, s_slots: 1, q_stages,
+            stride_bytes: 0, k_stage_bytes: 0, q_stage_bytes: 0,
+            k_full_off: 0, q_full_off: 0, q_empty_off: 0, s_full_off: 0, s_empty_off: 0, tmem_slot_off: 0,
+            k_off: 0, q_off: 0, valid_off: 0, meta0_off: 0, meta1_off: 0, smem_bytes: 0,
+            grid_axis_x, grid,
+        };
         match backend {
             IndexerBackend::MmaSync => {
                 let (m_warps, n_warps) = match (block_m, block_k) {
@@ -245,41 +266,8 @@ impl IndexerScoresSpec {
                     meta0_off
                 };
                 Ok(IndexerLayout {
-                    backend,
-                    pack_heads,
-                    block_m,
-                    block_k,
-                    d_pad,
-                    k_chunk,
-                    k_resident,
-                    swizzle: SwizzleMode::None,
-                    atom_bytes: 0,
-                    h_step,
-                    head_iters,
-                    n_warps,
-                    threads,
-                    m_tiles,
-                    n_tiles,
-                    tmem_columns: 0,
-                    s_slots: 1,
-                    q_stages,
-                    stride_bytes,
-                    k_stage_bytes,
-                    q_stage_bytes,
-                    k_full_off: 0,
-                    q_full_off: 0,
-                    q_empty_off: 0,
-                    s_full_off: 0,
-                    s_empty_off: 0,
-                    tmem_slot_off: 0,
-                    k_off,
-                    q_off,
-                    valid_off,
-                    meta0_off,
-                    meta1_off,
-                    smem_bytes: sm.bytes(),
-                    grid_axis_x,
-                    grid,
+                    n_warps, threads, m_tiles, n_tiles, stride_bytes, k_stage_bytes, q_stage_bytes,
+                    k_off, q_off, valid_off, meta0_off, meta1_off, smem_bytes: sm.bytes(), ..base
                 })
             }
             IndexerBackend::HopperWgmma | IndexerBackend::BlackwellTcgen05 => {
@@ -328,47 +316,15 @@ impl IndexerScoresSpec {
                 let k_off = sm.tile(k_stages, k_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let q_off = sm.tile(q_stages, q_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 Ok(IndexerLayout {
-                    backend,
-                    pack_heads,
-                    block_m,
-                    block_k,
-                    d_pad,
-                    k_chunk,
-                    k_resident,
-                    swizzle,
-                    atom_bytes,
-                    h_step,
-                    head_iters,
-                    n_warps: 1,
-                    threads,
-                    m_tiles: 0,
-                    n_tiles: 0,
-                    tmem_columns,
-                    s_slots,
-                    q_stages,
-                    stride_bytes: k_chunk * 2,
-                    k_stage_bytes,
-                    q_stage_bytes,
-                    k_full_off,
-                    q_full_off,
-                    q_empty_off,
-                    s_full_off,
-                    s_empty_off,
-                    tmem_slot_off,
-                    k_off,
-                    q_off,
-                    valid_off,
-                    meta0_off,
-                    meta1_off,
-                    smem_bytes: sm.bytes(),
-                    grid_axis_x,
-                    grid,
+                    swizzle, atom_bytes, threads, tmem_columns, s_slots, stride_bytes: k_chunk * 2,
+                    k_stage_bytes, q_stage_bytes, k_full_off, q_full_off, q_empty_off, s_full_off, s_empty_off,
+                    tmem_slot_off, k_off, q_off, valid_off, meta0_off, meta1_off, smem_bytes: sm.bytes(), ..base
                 })
             }
         }
     }
 
-    fn layout(self, facts: NvidiaTargetFacts) -> Result<IndexerLayout, AttentionPlanError> {
+    fn validate_dimensions(self) -> Result<(u32, bool, u32, u32), AttentionPlanError> {
         if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
@@ -404,6 +360,49 @@ impl IndexerScoresSpec {
         let pack_heads = self.queries == 1 && self.heads > 1;
         let h_step = if pack_heads { 16u32 } else { 1u32 };
         let head_iters = self.heads.div_ceil(h_step);
+        Ok((d_pad_16, pack_heads, h_step, head_iters))
+    }
+
+    fn validate_selected_layout(
+        self,
+        facts: NvidiaTargetFacts,
+        sel: IndexerSelectedLayout,
+    ) -> Result<IndexerLayout, AttentionPlanError> {
+        let (d_pad_16, pack_heads, h_step, head_iters) = self.validate_dimensions()?;
+        match sel.backend {
+            IndexerBackend::MmaSync => {}
+            IndexerBackend::HopperWgmma if facts.family == NvidiaIsaFamily::HopperWgmmaTma => {}
+            IndexerBackend::BlackwellTcgen05 if facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem => {}
+            _ => return Err(AttentionPlanError::TileUnsupportedOnFamily),
+        }
+        let d_pad = if sel.k_resident {
+            if sel.k_chunk != d_pad_16 {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+            d_pad_16
+        } else {
+            let d_pad_64 = align_up(self.width, 64);
+            if sel.k_chunk != 64 || d_pad_64 < 128 || d_pad_64 < self.width {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+            d_pad_64
+        };
+        let lay = self.try_layout_candidate(
+            sel.backend,
+            (pack_heads, h_step, head_iters),
+            (sel.block_m, sel.block_k, sel.k_chunk, sel.k_resident, d_pad),
+        )?;
+        if lay.smem_bytes > facts.max_smem_bytes
+            || lay.tmem_columns > facts.max_tmem_columns
+            || lay.threads > facts.max_threads_per_block
+        {
+            return Err(AttentionPlanError::SmemBudgetExceeded);
+        }
+        Ok(lay)
+    }
+
+    fn layout(self, facts: NvidiaTargetFacts) -> Result<IndexerLayout, AttentionPlanError> {
+        let (d_pad_16, pack_heads, h_step, head_iters) = self.validate_dimensions()?;
         let pref_m = if pack_heads || self.queries <= 16 {
             16u32
         } else if self.queries <= 32 {
@@ -663,6 +662,15 @@ fn indexer_layout_seconds(
     };
     work.chains = vec![chain];
 
+    let resident = indexer_cta_resident(lay, facts);
+    let warps = f64::from(lay.threads) / 32.0;
+    let sec = launch_seconds(&work, programs, priced, i64::from(resident), warps, None);
+    sec.is_finite().then_some(sec)
+}
+
+/// Single owner for CTA residency (`1..=resident_blocks`) shared between hardware cost ranking
+/// (`indexer_layout_seconds`) and emitted `.minnctapersm` directives across all backends.
+fn indexer_cta_resident(lay: IndexerLayout, facts: &NvidiaTargetFacts) -> u32 {
     let cta_regs: u64 = match lay.backend {
         IndexerBackend::MmaSync => {
             let dot_regs = lay.m_tiles * lay.n_tiles * 4;
@@ -690,13 +698,10 @@ fn indexer_layout_seconds(
     let by_regs = u64::from(facts.block_registers)
         .checked_div(cta_regs)
         .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
-    let resident = cost::attention_cta_resident(lay.threads, lay.smem_bytes, lay.tmem_columns, facts)
+    cost::attention_cta_resident(lay.threads, lay.smem_bytes, lay.tmem_columns, facts)
         .min(facts.resident_blocks)
         .min(by_regs)
-        .max(1);
-    let warps = f64::from(lay.threads) / 32.0;
-    let sec = launch_seconds(&work, programs, priced, i64::from(resident), warps, None);
-    sec.is_finite().then_some(sec)
+        .max(1)
 }
 
 fn fixed_buffer(mask: u16, dims: &[u32]) -> FormalBufferSpec {
@@ -716,13 +721,35 @@ fn buffer_dtype(dtype: MmaDType) -> BufferDType {
     }
 }
 
+impl IndexerLayout {
+    const fn selection(self) -> IndexerSelectedLayout {
+        IndexerSelectedLayout {
+            backend: self.backend,
+            block_m: self.block_m,
+            block_k: self.block_k,
+            k_chunk: self.k_chunk,
+            k_resident: self.k_resident,
+        }
+    }
+}
+
+/// Plans `spec` on `facts` and returns both the legalized launch plan and the ranked layout choice
+/// so Stage 4 can carry the chosen layout directly into [`emit_indexer_scores_ptx_for_selection`].
+pub fn plan_indexer_scores_with_selection(
+    spec: IndexerScoresSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<(PlannedAttentionKernel, IndexerSelectedLayout), AttentionPlanError> {
+    let lay = spec.layout(facts)?;
+    let planned = plan_indexer_scores_for_layout(spec, facts, lay)?;
+    Ok((planned, lay.selection()))
+}
+
 /// Plans `spec` on `facts` without emitting PTX.
 pub fn plan_indexer_scores_with_facts(
     spec: IndexerScoresSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
-    let lay = spec.layout(facts)?;
-    plan_indexer_scores_for_layout(spec, facts, lay)
+    plan_indexer_scores_with_selection(spec, facts).map(|(planned, _)| planned)
 }
 
 const fn uses_q_tma(spec: IndexerScoresSpec, lay: IndexerLayout) -> bool {
@@ -1414,6 +1441,34 @@ fn emit_ws_producer(
         );
     };
 
+    let emit_prod_q_wait = |body: &mut Vec<String>, idx_reg: &str, go_lbl: &str, tag: &str, fence: bool| {
+        if q_refills {
+            body.extend([
+                format!("setp.lt.u32 %p_pf, {idx_reg}, {};", lay.q_stages),
+                format!("@%p_pf bra {go_lbl};"),
+                "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
+                format!("add.u32 %r_bar, %r_bar, {};", lay.q_empty_off),
+                "xor.b32 %r_epar, %r_phase, 1;".into(),
+            ]);
+            emit_mbar_wait(body, "%r_bar", "%r_epar", tag);
+            if fence {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push(format!("{go_lbl}:"));
+        }
+    };
+    let emit_prod_h_tail = |body: &mut Vec<String>| {
+        body.extend([
+            "add.u32 %r_h, %r_h, 1;".into(),
+            "xor.b32 %r_stage, %r_stage, 1;".into(),
+            "setp.eq.u32 %p_pf, %r_stage, 0;".into(),
+            "@%p_pf xor.b32 %r_phase, %r_phase, 1;".into(),
+            format!("setp.lt.u32 %p_loop, %r_h, {};", lay.head_iters),
+            "@%p_loop bra L_PROD_H;".into(),
+            format!("bra {exit_lbl};"),
+        ]);
+    };
+
     if q_tma && lay.k_resident {
         body.extend([
             format!("setp.eq.u32 %p_p0, {ptid_reg}, 0;"),
@@ -1440,17 +1495,7 @@ fn emit_ws_producer(
             "mov.u32 %r_phase, 0;".into(),
             "L_PROD_H:".into(),
         ]);
-        if q_refills {
-            body.extend([
-                format!("setp.lt.u32 %p_pf, %r_h, {};", lay.q_stages),
-                "@%p_pf bra L_PROD_Q_GO;".into(),
-                "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
-                format!("add.u32 %r_bar, %r_bar, {};", lay.q_empty_off),
-                "xor.b32 %r_epar, %r_phase, 1;".into(),
-            ]);
-            emit_mbar_wait(body, "%r_bar", "%r_epar", "PROD_QE");
-            body.push("L_PROD_Q_GO:".into());
-        }
+        emit_prod_q_wait(body, "%r_h", "L_PROD_Q_GO", "PROD_QE", false);
         body.extend([
             format!("mad.lo.u32 %r_qbase, %r_stage, {}, %r_smem32;", lay.q_stage_bytes),
             format!("add.u32 %r_qbase, %r_qbase, {};", lay.q_off),
@@ -1458,15 +1503,7 @@ fn emit_ws_producer(
             format!("add.u32 %r_bar, %r_bar, {};", lay.q_full_off),
         ]);
         emit_tma_q(body, "%r_qbase", "%r_bar", None);
-        body.extend([
-            "add.u32 %r_h, %r_h, 1;".into(),
-            "xor.b32 %r_stage, %r_stage, 1;".into(),
-            "setp.eq.u32 %p_pf, %r_stage, 0;".into(),
-            "@%p_pf xor.b32 %r_phase, %r_phase, 1;".into(),
-            format!("setp.lt.u32 %p_loop, %r_h, {};", lay.head_iters),
-            "@%p_loop bra L_PROD_H;".into(),
-            format!("bra {exit_lbl};"),
-        ]);
+        emit_prod_h_tail(body);
         return;
     }
 
@@ -1492,20 +1529,7 @@ fn emit_ws_producer(
         body.push(format!("add.u32 %r_bar, %r_smem32, {};", lay.k_full_off));
         arrive_full(body, "%r_bar");
         body.push("L_PROD_H:".into());
-        if q_refills {
-            body.extend([
-                format!("setp.lt.u32 %p_pf, %r_h, {};", lay.q_stages),
-                "@%p_pf bra L_PROD_Q_GO;".into(),
-                "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
-                format!("add.u32 %r_bar, %r_bar, {};", lay.q_empty_off),
-                "xor.b32 %r_epar, %r_phase, 1;".into(),
-            ]);
-            emit_mbar_wait(body, "%r_bar", "%r_epar", "PROD_QE");
-            body.extend([
-                "fence.proxy.async.shared::cta;".into(),
-                "L_PROD_Q_GO:".into(),
-            ]);
-        }
+        emit_prod_q_wait(body, "%r_h", "L_PROD_Q_GO", "PROD_QE", true);
         body.extend([
             format!("mad.lo.u32 %r_qbase, %r_stage, {}, %r_smem32;", lay.q_stage_bytes),
             format!("add.u32 %r_qbase, %r_qbase, {};", lay.q_off),
@@ -1516,15 +1540,7 @@ fn emit_ws_producer(
             format!("add.u32 %r_bar, %r_bar, {};", lay.q_full_off),
         ]);
         arrive_full(body, "%r_bar");
-        body.extend([
-            "add.u32 %r_h, %r_h, 1;".into(),
-            "xor.b32 %r_stage, %r_stage, 1;".into(),
-            "setp.eq.u32 %p_pf, %r_stage, 0;".into(),
-            "@%p_pf xor.b32 %r_phase, %r_phase, 1;".into(),
-            format!("setp.lt.u32 %p_loop, %r_h, {};", lay.head_iters),
-            "@%p_loop bra L_PROD_H;".into(),
-            format!("bra {exit_lbl};"),
-        ]);
+        emit_prod_h_tail(body);
     } else {
         if q_tma {
             body.push(format!("setp.eq.u32 %p_p0, {ptid_reg}, 0;"));
@@ -1538,20 +1554,7 @@ fn emit_ws_producer(
             "mov.u32 %r_d0, 0;".into(),
             "L_PROD_D:".into(),
         ]);
-        if q_refills {
-            body.extend([
-                format!("setp.lt.u32 %p_pf, %r_step, {};", lay.q_stages),
-                "@%p_pf bra L_PROD_D_GO;".into(),
-                "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
-                format!("add.u32 %r_bar, %r_bar, {};", lay.q_empty_off),
-                "xor.b32 %r_epar, %r_phase, 1;".into(),
-            ]);
-            emit_mbar_wait(body, "%r_bar", "%r_epar", "PROD_DE");
-            body.extend([
-                "fence.proxy.async.shared::cta;".into(),
-                "L_PROD_D_GO:".into(),
-            ]);
-        }
+        emit_prod_q_wait(body, "%r_step", "L_PROD_D_GO", "PROD_DE", true);
         body.extend([
             format!("mad.lo.u32 %r_kbase, %r_stage, {}, %r_smem32;", lay.k_stage_bytes),
             format!("add.u32 %r_kbase, %r_kbase, {};", lay.k_off),
@@ -1645,6 +1648,53 @@ fn emit_mma_chunk(
     }
 }
 
+fn emit_ws_mbar_init(
+    body: &mut Vec<String>,
+    lay: IndexerLayout,
+    (need_k_full, k_stream_bar, q_refills): (bool, bool, bool),
+    (prod_threads, q_full_arrivals, q_empty_arrivals): (u32, u32, u32),
+) {
+    if need_k_full {
+        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {prod_threads};", lay.k_full_off));
+    } else if k_stream_bar {
+        for st in 0..lay.q_stages {
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {prod_threads};", lay.k_full_off + 8 * st));
+        }
+    }
+    for st in 0..lay.q_stages {
+        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {q_full_arrivals};", lay.q_full_off + 8 * st));
+        if q_refills {
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {q_empty_arrivals};", lay.q_empty_off + 8 * st));
+        }
+    }
+}
+
+fn finish_ws_indexer_kernel(
+    lay: IndexerLayout,
+    facts: &NvidiaTargetFacts,
+    planned: &PlannedAttentionKernel,
+    vec8: bool,
+    mut reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+) -> PtxKernel {
+    if !vec8 {
+        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%h_v"]));
+    }
+    PtxKernel {
+        name: planned.kernel_name.clone(),
+        params: planned.params.clone(),
+        directives: KernelDirectives {
+            reqntid: Some([lay.threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(indexer_cta_resident(lay, facts)),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: Some("smem".into()),
+        reg_decls,
+        body: body.into(),
+    }
+}
+
 /// Emits native Blackwell `tcgen05.mma.cta_group::1` warp-specialized indexer kernel:
 /// WG0 (`warps 0..3`, 128 threads) drains double-buffered TMEM `S_0`/`S_1` in `x16` chunks into running FP32 sums,
 /// `warps 4..6` (`96` threads) stream `K` (once when K-resident) and 2-stage `Q` into atom-major swizzled SMEM via
@@ -1652,6 +1702,7 @@ fn emit_mma_chunk(
 fn build_blackwell_tcgen05_indexer_kernel(
     spec: IndexerScoresSpec,
     lay: IndexerLayout,
+    facts: &NvidiaTargetFacts,
     planned: &PlannedAttentionKernel,
 ) -> PtxKernel {
     let q_tma = uses_q_tma(spec, lay);
@@ -1677,19 +1728,7 @@ fn build_blackwell_tcgen05_indexer_kernel(
         "setp.lt.u32 %p_alloc, %r_tid, 32;".into(),
         "setp.eq.u32 %p_l0, %r_lane, 0;".into(),
     ]);
-    if need_k_full {
-        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {prod_threads};", lay.k_full_off));
-    } else if k_stream_bar {
-        for st in 0..lay.q_stages {
-            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {prod_threads};", lay.k_full_off + 8 * st));
-        }
-    }
-    for st in 0..lay.q_stages {
-        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {q_full_arrivals};", lay.q_full_off + 8 * st));
-        if q_refills {
-            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", lay.q_empty_off + 8 * st));
-        }
-    }
+    emit_ws_mbar_init(&mut body, lay, (need_k_full, k_stream_bar, q_refills), (prod_threads, q_full_arrivals, 1));
     for sl in 0..lay.s_slots {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", lay.s_full_off + 8 * sl));
         if s_refills {
@@ -2003,7 +2042,7 @@ fn build_blackwell_tcgen05_indexer_kernel(
         emit_indexer_zero_out(&mut body, spec, lay, "L_EARLY_EXIT");
     }
 
-    let mut reg_decls = vec![
+    let reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -2036,26 +2075,7 @@ fn build_blackwell_tcgen05_indexer_kernel(
         PtxRegDecl::bank(PtxType::F32, "%f_s", lay.block_k),
         PtxRegDecl::named(PtxType::F32, &["%f_scale", "%f_out"]),
     ];
-    if !vec8 {
-        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%h_v"]));
-    }
-    let two_cta = lay.tmem_columns <= 256
-        && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
-            (u64::from(lay.smem_bytes) + u64::from(f.reserved_smem_per_cta)) * 2 <= u64::from(f.smem_per_sm)
-        });
-    PtxKernel {
-        name: planned.kernel_name.clone(),
-        params: planned.params.clone(),
-        directives: KernelDirectives {
-            reqntid: Some([lay.threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(if two_cta { 2 } else { 1 }),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    finish_ws_indexer_kernel(lay, facts, planned, vec8, reg_decls, body)
 }
 
 /// Emits native Hopper `wgmma.mma_async` SS warp-specialized indexer kernel:
@@ -2065,6 +2085,7 @@ fn build_blackwell_tcgen05_indexer_kernel(
 fn build_hopper_wgmma_indexer_kernel(
     spec: IndexerScoresSpec,
     lay: IndexerLayout,
+    facts: &NvidiaTargetFacts,
     planned: &PlannedAttentionKernel,
 ) -> PtxKernel {
     let q_tma = uses_q_tma(spec, lay);
@@ -2092,23 +2113,12 @@ fn build_hopper_wgmma_indexer_kernel(
         "shr.u32 %r_wg, %r_tid, 7;".into(),
         "setp.eq.u32 %p_w0, %r_tid, 0;".into(),
     ]);
-    if need_k_full {
-        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {prod_threads};", lay.k_full_off));
-    } else if k_stream_bar {
-        for st in 0..lay.q_stages {
-            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {prod_threads};", lay.k_full_off + 8 * st));
-        }
-    }
-    for st in 0..lay.q_stages {
-        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {q_full_arrivals};", lay.q_full_off + 8 * st));
-        if q_refills {
-            body.push(format!(
-                "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {};",
-                lay.q_empty_off + 8 * st,
-                128 * consumers
-            ));
-        }
-    }
+    emit_ws_mbar_init(
+        &mut body,
+        lay,
+        (need_k_full, k_stream_bar, q_refills),
+        (prod_threads, q_full_arrivals, 128 * consumers),
+    );
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "bar.sync 0;".into(),
@@ -2141,7 +2151,7 @@ fn build_hopper_wgmma_indexer_kernel(
             let k_off_s = tma_atom_subtile_offset(lay.block_k, lay.atom_bytes, 32, step);
             let scale_d = if zero_first && step == 0 { 0 } else { 1 };
             body.extend([
-                format!("add.u32 %r_step_a, %r_qbase, %r_q_wg_off;"),
+                "add.u32 %r_step_a, %r_qbase, %r_q_wg_off;".into(),
                 format!("add.u32 %r_step_a, %r_step_a, {q_off_s};"),
                 format!("add.u32 %r_step_b, %r_kbase, {k_off_s};"),
             ]);
@@ -2323,7 +2333,7 @@ fn build_hopper_wgmma_indexer_kernel(
         emit_indexer_zero_out(&mut body, spec, lay, "L_EARLY_EXIT");
     }
 
-    let mut reg_decls = vec![
+    let reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &["%p_skip", "%p_in", "%p_ok", "%p_row", "%p_col", "%p_pg", "%p_out", "%p_loop", "%p_pf", "%p_w0", "%p_p0", "%p_role", "%p_wait"],
@@ -2351,39 +2361,39 @@ fn build_hopper_wgmma_indexer_kernel(
         PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
         PtxRegDecl::named(PtxType::F32, &["%f_scale", "%f_out", "%f_out1"]),
     ];
-    if !vec8 {
-        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%h_v"]));
-    }
-    let two_cta = lay.tmem_columns <= 256
-        && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
-            (u64::from(lay.smem_bytes) + u64::from(f.reserved_smem_per_cta)) * 2 <= u64::from(f.smem_per_sm)
-        });
-    PtxKernel {
-        name: planned.kernel_name.clone(),
-        params: planned.params.clone(),
-        directives: KernelDirectives {
-            reqntid: Some([lay.threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(if two_cta { 2 } else { 1 }),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem".into()),
-        reg_decls,
-        body: body.into(),
-    }
+    finish_ws_indexer_kernel(lay, facts, planned, vec8, reg_decls, body)
 }
 
-/// Emits and certifies PTX for `spec` on `facts`.
+/// Emits and certifies PTX for `spec` on `facts` by ranking candidates and emitting the winner.
 pub fn emit_indexer_scores_ptx_with_facts(
     spec: IndexerScoresSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let lay = spec.layout(facts)?;
+    emit_indexer_scores_ptx_for_layout(spec, facts, lay)
+}
+
+/// Validates a pre-ranked [`IndexerSelectedLayout`] against hardware `facts` and emits certified PTX
+/// directly without re-running candidate search or CM02 cost ranking.
+pub fn emit_indexer_scores_ptx_for_selection(
+    spec: IndexerScoresSpec,
+    facts: NvidiaTargetFacts,
+    selection: IndexerSelectedLayout,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let lay = spec.validate_selected_layout(facts, selection)?;
+    emit_indexer_scores_ptx_for_layout(spec, facts, lay)
+}
+
+fn emit_indexer_scores_ptx_for_layout(
+    spec: IndexerScoresSpec,
+    facts: NvidiaTargetFacts,
+    lay: IndexerLayout,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_indexer_scores_for_layout(spec, facts, lay)?;
     let eff_facts = backend_facts(facts, lay.backend);
     match lay.backend {
         IndexerBackend::BlackwellTcgen05 => {
-            let kernel = build_blackwell_tcgen05_indexer_kernel(spec, lay, &planned);
+            let kernel = build_blackwell_tcgen05_indexer_kernel(spec, lay, &eff_facts, &planned);
             return certify_kernel(
                 Emitter::AttentionForward,
                 eff_facts,
@@ -2394,7 +2404,7 @@ pub fn emit_indexer_scores_ptx_with_facts(
             );
         }
         IndexerBackend::HopperWgmma => {
-            let kernel = build_hopper_wgmma_indexer_kernel(spec, lay, &planned);
+            let kernel = build_hopper_wgmma_indexer_kernel(spec, lay, &eff_facts, &planned);
             return certify_kernel(
                 Emitter::AttentionForward,
                 eff_facts,
@@ -2945,16 +2955,35 @@ mod tests {
         let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        for (sm, facts, want_fam) in [
-            (TargetSm::Sm90a, sm90, NvidiaIsaFamily::HopperWgmmaTma),
-            (TargetSm::Sm100a, sm100, NvidiaIsaFamily::BlackwellTcgen05Tmem),
-            (TargetSm::Sm103a, sm103, NvidiaIsaFamily::BlackwellTcgen05Tmem),
+        for (sm, facts, want_fam, want_min_ctas) in [
+            (TargetSm::Sm90a, sm90, NvidiaIsaFamily::HopperWgmmaTma, 1u32),
+            (TargetSm::Sm100a, sm100, NvidiaIsaFamily::BlackwellTcgen05Tmem, 2u32),
+            (TargetSm::Sm103a, sm103, NvidiaIsaFamily::BlackwellTcgen05Tmem, 2u32),
         ] {
             let qsa_long = IndexerScoresSpec::new(sm, MmaDType::Bf16, (1, 32_768, 8, 128), (8_192, 8_192), None, (None, None, false));
+            let lay = qsa_long.layout(facts).unwrap();
             let lp = plan_indexer_scores_with_facts(qsa_long, facts).unwrap().launch_plan;
             assert_eq!(lp.family, want_fam, "{sm}: expected {want_fam:?}, got {lp:?}");
             assert_eq!((lp.block_q, lp.block_kv), (128, 128), "{sm}: expected 128x128, got {lp:?}");
+            assert_eq!(indexer_cta_resident(lay, &facts), want_min_ctas, "{sm}: pricing residency mismatch");
+            let em = emit_indexer_scores_ptx_with_facts(qsa_long, facts).unwrap();
+            assert_eq!(
+                em.module.kernels[0].directives.minnctapersm,
+                Some(want_min_ctas),
+                "{sm}: emitted .minnctapersm must match derived residency"
+            );
         }
+        // Tighter supplied `smem_per_sm` drops both pricing residency and `.minnctapersm` together.
+        let tight_sm103 = NvidiaTargetFacts { smem_per_sm: 150 * 1024, ..sm103 };
+        let qsa_tight = IndexerScoresSpec::new(TargetSm::Sm103a, MmaDType::Bf16, (1, 32_768, 8, 128), (8_192, 8_192), None, (None, None, false));
+        let tight_lay = qsa_tight.layout(tight_sm103).unwrap();
+        let tight_em = emit_indexer_scores_ptx_with_facts(qsa_tight, tight_sm103).unwrap();
+        assert_eq!(indexer_cta_resident(tight_lay, &tight_sm103), 1);
+        assert_eq!(tight_em.module.kernels[0].directives.minnctapersm, Some(1));
+        // Hopper `M=64` (`128*(40+256) = 37,888` regs/CTA) also stays `.minnctapersm 1`.
+        let h100_m64 = IndexerScoresSpec::new(TargetSm::Sm90a, MmaDType::Bf16, (1, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let h100_m64_em = emit_indexer_scores_ptx_with_facts(h100_m64, sm90).unwrap();
+        assert_eq!(h100_m64_em.module.kernels[0].directives.minnctapersm, Some(1));
 
         // Behavioral high-bit U32 (`offset=0xffff_ffff` must NOT wrap to -1; `live=0xffff_ffff` must NOT skip)
         // and out-of-range page IDs (`-1` and `num_pages` must mask to exact 0.0 without OOB reads).

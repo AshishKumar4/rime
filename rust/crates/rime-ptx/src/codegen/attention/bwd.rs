@@ -406,6 +406,39 @@ pub(super) fn grid_axis(spec: &AttentionCodegenSpec, axis: char) -> String {
     if takes_turns(spec) { format!("%r_tk_{axis}") } else { format!("%ctaid.{axis}") }
 }
 
+fn emit_bwd_tile_qrow(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    active_q_off: Option<u32>,
+    with_drow: bool,
+    skip_lbl: &str,
+) -> surface::QueryRow {
+    emit_tile_origin(body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), active_q_off);
+    let qrow = if spec.packed_heads > 1 {
+        body.push("mov.u32 %r_q_row_base, %r_q;".into());
+        surface::emit_query_row(body, spec, "0", "%r_local_q")
+    } else {
+        body.push("add.u32 %r_q_tok, %r_q, %r_local_q;".into());
+        surface::query_row(spec, "0")
+    };
+    body.extend([
+        "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
+        "mov.f32 %f_lse, 0f00000000;".into(),
+    ]);
+    if with_drow {
+        body.push("mov.f32 %f_drow, 0f00000000;".into());
+    }
+    body.push("and.pred %p_load_q, %p_active_q, %p_in_q;".into());
+    surface::emit_lse_tail_zero(body, spec, "0");
+    body.push(format!("@!%p_load_q bra {skip_lbl};"));
+    surface::emit_stats_row_offset(body, (&qrow.bh, &qrow.tok), "%rd_tmp");
+    body.extend([
+        "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
+        "ld.global.f32 %f_lse, [%rd_ptr];".into(),
+    ]);
+    qrow
+}
+
 /// Emits the query-tile origin `%r_q` for key-walking `BackwardDq` passes (`walks_keys == true`),
 /// reversing causal Q-tile launch order so the heaviest causal query tiles launch first and hide wave tails.
 fn emit_bwd_dq_q_origin(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
@@ -3167,27 +3200,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             body.push("L_S128_DK_NO_DO1:".into());
         }
         body.push("L_S128_DK_LOOP:".into());
-        emit_tile_origin(&mut body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), active_q_off);
-        let qrow_dk = if spec.packed_heads > 1 {
-            body.push("mov.u32 %r_q_row_base, %r_q;".into());
-            surface::emit_query_row(&mut body, spec, "0", "%r_local_q")
-        } else {
-            body.push("add.u32 %r_q_tok, %r_q, %r_local_q;".into());
-            surface::query_row(spec, "0")
-        };
-        body.extend([
-            "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
-            "mov.f32 %f_lse, 0f00000000;".into(),
-            "mov.f32 %f_drow, 0f00000000;".into(),
-            "and.pred %p_load_q, %p_active_q, %p_in_q;".into(),
-        ]);
-        surface::emit_lse_tail_zero(&mut body, spec, "0");
-        body.push("@!%p_load_q bra L_S128_DK_SKIP_LSE;".into());
-        surface::emit_stats_row_offset(&mut body, (&qrow_dk.bh, &qrow_dk.tok), "%rd_tmp");
-        body.extend([
-            "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-            "ld.global.f32 %f_lse, [%rd_ptr];".into(),
-        ]);
+        let _qrow_dk = emit_bwd_tile_qrow(&mut body, spec, active_q_off, true, "L_S128_DK_SKIP_LSE");
         emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
         emit_d_row_load(&mut body, spec, "%f_drow");
         surface::emit_lse_tail_load(&mut body, spec, "0");
@@ -3394,26 +3407,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "xor.b32 %r_q_par, %r_q_par, 1;".into(),
             "L_S128_DV_LOOP:".into(),
         ]);
-        emit_tile_origin(&mut body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), active_q_off);
-        let qrow_dv = if spec.packed_heads > 1 {
-            body.push("mov.u32 %r_q_row_base, %r_q;".into());
-            surface::emit_query_row(&mut body, spec, "0", "%r_local_q")
-        } else {
-            body.push("add.u32 %r_q_tok, %r_q, %r_local_q;".into());
-            surface::query_row(spec, "0")
-        };
-        body.extend([
-            "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
-            "mov.f32 %f_lse, 0f00000000;".into(),
-            "and.pred %p_load_q, %p_active_q, %p_in_q;".into(),
-        ]);
-        surface::emit_lse_tail_zero(&mut body, spec, "0");
-        body.push("@!%p_load_q bra L_S128_DV_SKIP_LSE;".into());
-        surface::emit_stats_row_offset(&mut body, (&qrow_dv.bh, &qrow_dv.tok), "%rd_tmp");
-        body.extend([
-            "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-            "ld.global.f32 %f_lse, [%rd_ptr];".into(),
-        ]);
+        let _qrow_dv = emit_bwd_tile_qrow(&mut body, spec, active_q_off, false, "L_S128_DV_SKIP_LSE");
         emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
         surface::emit_lse_tail_load(&mut body, spec, "0");
         body.push("L_S128_DV_SKIP_LSE:".into());
@@ -3622,27 +3616,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         }
         body.push("L_FIRST_TILE:".into());
     }
-    emit_tile_origin(&mut body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), active_q_off);
-    let qrow_main = if spec.packed_heads > 1 {
-        body.push("mov.u32 %r_q_row_base, %r_q;".into());
-        surface::emit_query_row(&mut body, spec, "0", "%r_local_q")
-    } else {
-        body.push("add.u32 %r_q_tok, %r_q, %r_local_q;".into());
-        surface::query_row(spec, "0")
-    };
-    body.extend([
-        "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
-        "mov.f32 %f_lse, 0f00000000;".into(),
-        "mov.f32 %f_drow, 0f00000000;".into(),
-        "and.pred %p_load_q, %p_active_q, %p_in_q;".into(),
-    ]);
-    surface::emit_lse_tail_zero(&mut body, spec, "0");
-    body.push("@!%p_load_q bra L_SKIP_LSE_DROW;".into());
-    surface::emit_stats_row_offset(&mut body, (&qrow_main.bh, &qrow_main.tok), "%rd_tmp");
-    body.extend([
-        "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-        "ld.global.f32 %f_lse, [%rd_ptr];".into(),
-    ]);
+    let _qrow_main = emit_bwd_tile_qrow(&mut body, spec, active_q_off, true, "L_SKIP_LSE_DROW");
     emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
     emit_d_row_load(&mut body, spec, "%f_drow");
     surface::emit_lse_tail_load(&mut body, spec, "0");

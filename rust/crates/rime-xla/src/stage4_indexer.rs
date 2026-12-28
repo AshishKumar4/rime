@@ -10,8 +10,8 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::indexer::{
-    IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
-    plan_indexer_scores_with_facts,
+    IndexerBackend, IndexerIntKind, IndexerPages, IndexerScoresSpec, IndexerSelectedLayout,
+    emit_indexer_scores_ptx_for_selection, plan_indexer_scores_with_selection,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::MmaDType;
@@ -30,10 +30,19 @@ pub use crate::schema::COMPOSITE_INDEXER_SCORES;
 /// Binary magic header for encoded Stage 4 indexer-scores plans (`"RXI4"`).
 pub const MAGIC_STAGE4_INDEXER_PLAN: &[u8; 4] = b"RXI4";
 
-/// Planned `rime.indexer_scores` launch carried in `backend_config` from plan to compile.
+/// Planned `rime.indexer_scores` launch carried in `backend_config` from plan to compile,
+/// including the ranked layout choice so compilation emits directly without re-pricing candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexerPlan {
     pub spec: IndexerScoresSpec,
+    pub selection: IndexerSelectedLayout,
+    scale_bits: u32,
+    max_smem_bytes: u32,
+    sm_count: u32,
+}
+
+struct ParsedIndexerRequest {
+    spec: IndexerScoresSpec,
     scale_bits: u32,
     max_smem_bytes: u32,
     sm_count: u32,
@@ -42,12 +51,18 @@ pub struct IndexerPlan {
 impl IndexerPlan {
     fn encode(&self) -> Vec<u8> {
         let s = self.spec;
+        let sel = self.selection;
         let kind_byte = |k: Option<IndexerIntKind>| match k {
             None => 0u8,
             Some(IndexerIntKind::S32) => 1u8,
             Some(IndexerIntKind::U32) => 2u8,
         };
-        let mut out = Vec::with_capacity(72);
+        let backend_byte = match sel.backend {
+            IndexerBackend::MmaSync => 0u8,
+            IndexerBackend::HopperWgmma => 1u8,
+            IndexerBackend::BlackwellTcgen05 => 2u8,
+        };
+        let mut out = Vec::with_capacity(88);
         out.extend_from_slice(MAGIC_STAGE4_INDEXER_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&s.target_sm.as_u16().to_le_bytes());
@@ -56,6 +71,8 @@ impl IndexerPlan {
         out.push(kind_byte(s.live));
         out.push(kind_byte(s.offset));
         out.push(u8::from(s.uses_pdl));
+        out.push(backend_byte);
+        out.push(u8::from(sel.k_resident));
         let (num_pages, page_size, max_pages, per, size) =
             s.paged.map_or((0, 0, 0, 0, 0), |p| (p.num_pages, p.page_size, p.max_pages, p.per, p.size));
         for v in [
@@ -70,6 +87,9 @@ impl IndexerPlan {
             max_pages,
             per,
             size,
+            sel.block_m,
+            sel.block_k,
+            sel.k_chunk,
             self.scale_bits,
             self.max_smem_bytes,
             self.sm_count,
@@ -95,14 +115,39 @@ impl IndexerPlan {
         let live = decode_kind(cur.read_u8()?, "live")?;
         let offset = decode_kind(cur.read_u8()?, "offset")?;
         let uses_pdl = cur.read_bool()?;
-        let mut d = [0u32; 14];
+        let backend = match cur.read_u8()? {
+            0 => IndexerBackend::MmaSync,
+            1 => IndexerBackend::HopperWgmma,
+            2 => IndexerBackend::BlackwellTcgen05,
+            other => return Err(XlaError::Wire(format!("unknown Stage4IndexerPlan backend {other}"))),
+        };
+        let k_resident = cur.read_bool()?;
+        let mut d = [0u32; 17];
         for slot in &mut d {
             *slot = cur.read_u32()?;
         }
         if cur.remaining() != 0 {
             return Err(XlaError::Wire("trailing bytes after Stage4IndexerPlan".into()));
         }
-        let [rows, queries, heads, width, total_keys, chunk, num_pages, page_size, max_pages, per, size, scale_bits, max_smem_bytes, sm_count] = d;
+        let [
+            rows,
+            queries,
+            heads,
+            width,
+            total_keys,
+            chunk,
+            num_pages,
+            page_size,
+            max_pages,
+            per,
+            size,
+            block_m,
+            block_k,
+            k_chunk,
+            scale_bits,
+            max_smem_bytes,
+            sm_count,
+        ] = d;
         let paged = if let Some(table_kind) = table_kind {
             Some(IndexerPages { num_pages, page_size, max_pages, per, size, table_kind })
         } else if num_pages != 0 || page_size != 0 || max_pages != 0 || per != 0 || size != 0 {
@@ -119,6 +164,7 @@ impl IndexerPlan {
                 paged,
                 (live, offset, uses_pdl),
             ),
+            selection: IndexerSelectedLayout { backend, block_m, block_k, k_chunk, k_resident },
             scale_bits,
             max_smem_bytes,
             sm_count,
@@ -142,11 +188,11 @@ fn int_kind(dtype: Dtype) -> Option<IndexerIntKind> {
     }
 }
 
-fn build_indexer_plan(
+fn parse_indexer_request(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     results_optional: bool,
-) -> Result<Result<IndexerPlan, String>, XlaError> {
+) -> Result<Result<ParsedIndexerRequest, String>, XlaError> {
     let name = COMPOSITE_INDEXER_SCORES;
     let mut attrs = AttrMap::build(name, &req.attrs)?;
     let scale_f64 = attrs.take_req_f64("scale")?;
@@ -285,7 +331,7 @@ fn build_indexer_plan(
     } else {
         return Ok(Err(format!("{name}: expected one f32 [B, S, chunk] result")));
     };
-    Ok(Ok(IndexerPlan {
+    Ok(Ok(ParsedIndexerRequest {
         spec: IndexerScoresSpec::new(
             target_sm,
             dtype,
@@ -312,17 +358,24 @@ pub(crate) fn plan_stage4_indexer_composite_detailed(
     if req.has_inplace_accumulator {
         return Ok(PlanResult::declined(format!("{COMPOSITE_INDEXER_SCORES} aliases no operand")));
     }
-    let plan = match build_indexer_plan(req, target_sm, results_optional)? {
-        Ok(plan) => plan,
+    let parsed = match parse_indexer_request(req, target_sm, results_optional)? {
+        Ok(parsed) => parsed,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let facts = match device_facts(target_sm, plan.max_smem_bytes, plan.sm_count) {
+    let facts = match device_facts(target_sm, parsed.max_smem_bytes, parsed.sm_count) {
         Ok(facts) => facts,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let planned = match plan_indexer_scores_with_facts(plan.spec, facts) {
-        Ok(planned) => planned,
+    let (planned, selection) = match plan_indexer_scores_with_selection(parsed.spec, facts) {
+        Ok(res) => res,
         Err(reason) => return Ok(PlanResult::declined(format!("Stage 4 {COMPOSITE_INDEXER_SCORES} rejected: {reason:?}"))),
+    };
+    let plan = IndexerPlan {
+        spec: parsed.spec,
+        selection,
+        scale_bits: parsed.scale_bits,
+        max_smem_bytes: parsed.max_smem_bytes,
+        sm_count: parsed.sm_count,
     };
     finalize_stage4_plan_abi(
         req,
@@ -338,13 +391,13 @@ pub(crate) fn plan_stage4_indexer_composite_detailed(
     )
 }
 
-/// Compiles a planned `rime.indexer_scores` custom call into certified PTX.
+/// Compiles a planned `rime.indexer_scores` custom call directly from its carried layout selection.
 pub fn compile_stage4_indexer_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     let plan = IndexerPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.spec.target_sm, COMPOSITE_INDEXER_SCORES)?;
     let facts = device_facts(target_sm, plan.max_smem_bytes, plan.sm_count)
         .map_err(|reason| emission_failure(COMPOSITE_INDEXER_SCORES, EmitError::Internal(reason)))?;
-    let emitted = emit_indexer_scores_ptx_with_facts(plan.spec, facts)
+    let emitted = emit_indexer_scores_ptx_for_selection(plan.spec, facts, plan.selection)
         .map_err(|err| emission_failure(COMPOSITE_INDEXER_SCORES, emit_reason(err)))?;
     finalize_stage4_compile(req, target_sm, emitted, &[plan.scale_bits], plan.spec.uses_pdl, COMPOSITE_INDEXER_SCORES)
 }
@@ -402,14 +455,38 @@ mod tests {
         };
         let dense_dec = IndexerPlan::decode(&dense_plan.backend_config).unwrap();
         assert_eq!(dense_dec.encode(), dense_plan.backend_config);
-        let dense_facts = device_facts(dense_dec.spec.target_sm, dense_dec.max_smem_bytes, dense_dec.sm_count).unwrap();
-        let dense_lp = plan_indexer_scores_with_facts(dense_dec.spec, dense_facts).unwrap().launch_plan;
+        assert!(dense_dec.selection.k_resident);
         let dense_compiled = compile_kernel(&with_layouts(&dense_req, &dense_plan)).unwrap();
         assert_eq!(dense_compiled.launches.len(), 1);
         assert_eq!(
             dense_compiled.launches[0].grid_dims,
-            [192u32.div_ceil(dense_lp.block_kv), 64u32.div_ceil(dense_lp.block_q), 2]
+            [192u32.div_ceil(dense_dec.selection.block_k), 64u32.div_ceil(dense_dec.selection.block_m), 2]
         );
+        // Carried selection drives emission directly without re-ranking: substituting an alternate
+        // valid layout (`BlackwellTcgen05` 64x64 or `MmaSync` 32x64) emits that exact selection's grid
+        // and block size, while an illegal target backend is rejected.
+        let mut alt_dec = dense_dec;
+        let want_alt = if dense_dec.selection.backend == IndexerBackend::BlackwellTcgen05 {
+            IndexerSelectedLayout { backend: IndexerBackend::MmaSync, block_m: 32, block_k: 64, k_chunk: 64, k_resident: true }
+        } else {
+            IndexerSelectedLayout { backend: IndexerBackend::BlackwellTcgen05, block_m: 64, block_k: 64, k_chunk: 64, k_resident: true }
+        };
+        alt_dec.selection = want_alt;
+        let mut alt_compile = with_layouts(&dense_req, &dense_plan);
+        alt_compile.backend_config = alt_dec.encode();
+        let alt_compiled = compile_kernel(&alt_compile).unwrap();
+        assert_eq!(
+            alt_compiled.launches[0].grid_dims,
+            [192u32.div_ceil(want_alt.block_k), 64u32.div_ceil(want_alt.block_m), 2]
+        );
+        assert_ne!(
+            alt_compiled.launches[0].tma_descriptors.is_empty(),
+            dense_compiled.launches[0].tma_descriptors.is_empty(),
+            "alternate carried backend must compile directly instead of re-ranking to the original backend"
+        );
+        alt_dec.selection.backend = IndexerBackend::HopperWgmma;
+        alt_compile.backend_config = alt_dec.encode();
+        assert!(compile_kernel(&alt_compile).is_err(), "illegal target backend in carried selection must fail");
 
         // 2. Paged F16 single-token decode (head-packed) with boundary-split `per=6, size=32` (`ceil(32/6)=6` entries/page,
         // `count = 8*32/6 = 42` default total_keys) + live + unaligned D=20.

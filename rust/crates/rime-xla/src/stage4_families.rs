@@ -1904,6 +1904,19 @@ fn build_family_plan(
                 )));
             };
 
+            let make_admit_spec = |symbol: &str,
+                                   (bq, bkv, st): (u32, u32, u32),
+                                   (cl, cg2): (u32, bool),
+                                   sw: SwizzleMode,
+                                   surf: AttentionSurface,
+                                   pk: u32| {
+                AttentionCodegenSpec {
+                    symbol: symbol.into(), target_sm, direction, dtype,
+                    block_q: bq, block_kv: bkv, head_dim, value_dim, stages: st,
+                    cluster_ctas: cl, allow_nonportable_cluster, uses_cta_group_2: cg2, uses_pdl,
+                    mask, softcap, gqa_ratio, swizzle: sw, surface: surf, kv_splits: 1, packed_heads: pk,
+                }
+            };
             let mut surface = surface;
             let mut dq_tile: Option<(u32, u32, u32)> = None;
             let (block_q, block_kv, stages, swizzle) = if cluster_ctas == 1 && !uses_cta_group_2 {
@@ -2218,28 +2231,14 @@ fn build_family_plan(
                                         gqa_splits: if s > 1 { s } else { 0 },
                                         ..surface
                                     };
-                                    let cand_spec = AttentionCodegenSpec {
-                                        symbol: "rime_attn_pair_bwd_admit".into(),
-                                        target_sm,
-                                        direction,
-                                        dtype,
-                                        block_q: 128,
-                                        block_kv: 128,
-                                        head_dim,
-                                        value_dim,
-                                        stages: st,
-                                        cluster_ctas: 2,
-                                        allow_nonportable_cluster,
-                                        uses_cta_group_2: true,
-                                        uses_pdl,
-                                        mask,
-                                        softcap,
-                                        gqa_ratio,
-                                        swizzle: pair_swizzle,
-                                        surface: cand_surface,
-                                        kv_splits: 1,
-                                        packed_heads: 1,
-                                    };
+                                    let cand_spec = make_admit_spec(
+                                        "rime_attn_pair_bwd_admit",
+                                        (128, 128, st),
+                                        (2, true),
+                                        pair_swizzle,
+                                        cand_surface,
+                                        1,
+                                    );
                                     let planned = match plan_attention_with_facts(&cand_spec, facts) {
                                         Ok(p) => p,
                                         Err(EmitError::Plan(_)) => continue,
@@ -2394,28 +2393,14 @@ fn build_family_plan(
                                         (256, 64, 3),
                                         (256, 64, 2),
                                     ] {
-                                        let cand_spec = AttentionCodegenSpec {
-                                            symbol: "rime_attn_pair_fwd_admit".into(),
-                                            target_sm,
-                                            direction,
-                                            dtype,
-                                            block_q: bq,
-                                            block_kv: bkv,
-                                            head_dim,
-                                            value_dim,
-                                            stages: st,
-                                            cluster_ctas: 2,
-                                            allow_nonportable_cluster,
-                                            uses_cta_group_2: true,
-                                            uses_pdl,
-                                            mask,
-                                            softcap,
-                                            gqa_ratio,
-                                            swizzle: pair_swizzle,
+                                        let cand_spec = make_admit_spec(
+                                            "rime_attn_pair_fwd_admit",
+                                            (bq, bkv, st),
+                                            (2, true),
+                                            pair_swizzle,
                                             surface,
-                                            kv_splits: 1,
-                                            packed_heads: 1,
-                                        };
+                                            1,
+                                        );
                                         let planned = match plan_attention_with_facts(&cand_spec, facts) {
                                             Ok(p) => p,
                                             Err(EmitError::Plan(_)) => continue,
@@ -2599,28 +2584,14 @@ fn build_family_plan(
                                     continue;
                                 }
                                 if is_bwd && uses_cta_group_2 {
-                                    let cand = AttentionCodegenSpec {
-                                        symbol: "rime_attn_pair_bwd_admit".into(),
-                                        target_sm,
-                                        direction,
-                                        dtype,
-                                        block_q: bq,
-                                        block_kv: bkv,
-                                        head_dim,
-                                        value_dim,
-                                        stages: st,
-                                        cluster_ctas,
-                                        allow_nonportable_cluster,
-                                        uses_cta_group_2,
-                                        uses_pdl,
-                                        mask,
-                                        softcap,
-                                        gqa_ratio,
-                                        swizzle: sw,
+                                    let cand = make_admit_spec(
+                                        "rime_attn_pair_bwd_admit",
+                                        (bq, bkv, st),
+                                        (cluster_ctas, uses_cta_group_2),
+                                        sw,
                                         surface,
-                                        kv_splits: 1,
-                                        packed_heads: 1,
-                                    };
+                                        1,
+                                    );
                                     match plan_attention_with_facts(&cand, facts) {
                                         Ok(_) => {
                                             picked = Some((bq, bkv, st));
@@ -2710,28 +2681,14 @@ fn build_family_plan(
                 } else {
                     surface
                 };
-                let cand = AttentionCodegenSpec {
-                    symbol: "rime_attn_sparse_packed_admit".into(),
-                    target_sm,
-                    direction,
-                    dtype,
-                    block_q,
-                    block_kv,
-                    head_dim,
-                    value_dim,
-                    stages,
-                    cluster_ctas,
-                    allow_nonportable_cluster,
-                    uses_cta_group_2,
-                    uses_pdl,
-                    mask,
-                    softcap,
-                    gqa_ratio,
+                let cand = make_admit_spec(
+                    "rime_attn_sparse_packed_admit",
+                    (block_q, block_kv, stages),
+                    (cluster_ctas, uses_cta_group_2),
                     swizzle,
-                    surface: packed_surface,
-                    kv_splits: 1,
-                    packed_heads: gqa_ratio,
-                };
+                    packed_surface,
+                    gqa_ratio,
+                );
                 let admit_spec = |spec: &AttentionCodegenSpec| match plan_attention_with_facts(spec, base_facts) {
                     Ok(_) => Ok(true),
                     Err(EmitError::Plan(_)) => Ok(false),

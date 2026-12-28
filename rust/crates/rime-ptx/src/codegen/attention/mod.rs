@@ -751,14 +751,15 @@ impl AttentionCodegenSpec {
             if let Some(choice) = blackwell_fwd_choice(input) {
                 res.smem_bytes = choice.smem_bytes;
             }
-            // When a 1-consumer Blackwell forward CTA (`192` threads) fits 2 CTAs/SM in SMEM + TMEM,
-            // round the producer group to a full warpgroup (`256` threads) so `setmaxnreg (48, 200)` +
-            // `.minnctapersm 2` sustains 2 CTAs/SM (`200` regs for softmax, 0 spills, 2x occupancy).
+            // When a 1-consumer Blackwell forward CTA (`192` threads) fits 2 CTAs/SM in SMEM + TMEM
+            // with `block_kv <= 64`, round the producer group to a full warpgroup (`256` threads) so
+            // `setmaxnreg (40, 208)` + `.minnctapersm 2` sustains 2 CTAs/SM with zero spills.
             let unused_codes_192 =
                 codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
             if plan::blackwell_fwd_promote_2cta_threads(
                 facts,
                 cta_div,
+                self.block_kv,
                 res.threads_per_block,
                 res.tmem_columns,
                 res.smem_bytes - unused_codes_192,
@@ -780,6 +781,7 @@ impl AttentionCodegenSpec {
                     && plan::blackwell_fwd_promote_2cta_threads(
                         facts,
                         cta_div,
+                        self.block_kv,
                         res.threads_per_block,
                         res.tmem_columns,
                         smem256 - unused_codes_192,
@@ -5075,6 +5077,24 @@ fn emit_publish_fwd_sparse_meta(
     body.push("bar.warp.sync 0xffffffff;".into());
 }
 
+/// Shared `setmaxnreg` `(producer, consumer)` register budgets for 1-CTA Blackwell forward
+/// (`persistent_decode`, 2-CTA-resident promoted `256`-thread CTAs, and multi-consumer `idle_warps > 0` CTAs).
+pub(crate) fn blackwell_fwd_setmaxnreg(
+    persistent: bool,
+    two_cta_resident: bool,
+    consumers: u32,
+    threads_per_block: u32,
+) -> Option<(u32, u32)> {
+    let idle_warps = if persistent { 0 } else { (threads_per_block / 32).saturating_sub(4 * consumers + 2) };
+    if persistent {
+        Some(if two_cta_resident { (40, 208) } else { (40, 232) })
+    } else if two_cta_resident {
+        Some((40, 208))
+    } else {
+        (idle_warps > 0).then(|| hopper_setmaxnreg_budgets(consumers + 1, 1))
+    }
+}
+
 /// Blackwell Datacenter (`sm_100a`/`sm_103a`): a warp-specialized FlashAttention forward. One warp loads the CTA's queries
 /// once and its ring of keys and values by TMA, one warp issues every `tcgen05.mma`, and each softmax warpgroup holds up to
 /// 128 rows of queries; a CTA of 256 rows has two, which share the ring. A warpgroup's scores land in tensor memory, it
@@ -5164,7 +5184,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let two_cta_resident = threads_per_block == 256
         && consumers == 1
         && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
-            plan::blackwell_fwd_promote_2cta_threads(f, cta_group, 192, tmem_columns, smem_bytes) == 256
+            plan::blackwell_fwd_promote_2cta_threads(f, cta_group, spec.block_kv, 192, tmem_columns, smem_bytes) == 256
         });
     // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
     let codes = codes::CodeStage::of(spec, kv_base + k_stages * kv_stage_stride);
@@ -5458,15 +5478,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     // warpgroup then leaves on its own (`ptxas` drops a raise whose path meets a lowered one), and the softmax
     // warpgroups meet without it: what it leaves behind are products the softmax waits for.
     let idle_warps = if persistent { 0 } else { threads_per_block / 32 - load_warp - 2 };
-    let registers = if persistent {
-        // When 2 CTAs/SM fit in SMEM + TMEM, cap static regs via `.minnctapersm 2` (`<=128/thr`) and
-        // allocate 128 * (48 + 200) = 31,744 <= 32,768 regs/CTA so softmax never spills while keeping 2 CTAs/SM.
-        Some(if two_cta_resident { (48u32, 200u32) } else { (40u32, 232u32) })
-    } else if two_cta_resident {
-        Some((48u32, 200u32))
-    } else {
-        (idle_warps > 0).then(|| hopper_setmaxnreg_budgets(consumers + 1, 1))
-    };
+    let registers = blackwell_fwd_setmaxnreg(persistent, two_cta_resident, consumers, threads_per_block);
     let role_exit = if registers.is_some() { "L_ROLE_EXIT" } else { "L_REJOIN" };
     let meet = if registers.is_some() { format!("bar.sync 1, {};", 128 * consumers) } else { "bar.sync 0;".into() };
     body.extend([
@@ -13757,8 +13769,31 @@ pub(crate) mod tests {
             let emitted = emit_attention_ptx(&pair_bwd).unwrap_or_else(|e| panic!("pair bwd {tag}: {e}"));
             assert_eq!(emitted.tmem_columns, 512);
             assert_eq!(emitted.formal_abi.required_cluster, [2, 1, 1]);
-            assert!(emitted.ptx_text.contains("tcgen05.mma.cta_group::2.kind::f16"));
-            assert!(emitted.ptx_text.contains("st.shared::cluster.v4.b32"));
+            let pair_stmts = emitted.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                pair_stmts.iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Tcgen05Mma { group: 2, .. },
+                        ..
+                    }
+                )),
+                "pair bwd {tag}: expected cta_group::2 tcgen05.mma"
+            );
+            assert!(
+                pair_stmts.iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Store {
+                            space: crate::codegen::inst::Space::SharedCluster,
+                            src,
+                            ..
+                        },
+                        ..
+                    } if src.len() == 4
+                )),
+                "pair bwd {tag}: expected v4 shared::cluster peer store"
+            );
             if tag == "d256_causal" {
                 let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
                 let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
@@ -13908,11 +13943,34 @@ pub(crate) mod tests {
                 packed_heads: 1,
             };
             let emitted = emit_attention_ptx(&fwd_spec).unwrap_or_else(|e| panic!("qsa fwd {tag}: {e}"));
+            let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let smem_cfg = BlackwellFwdSmem::of(
+                &fwd_spec,
+                NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                1,
+                emitted.threads_per_block,
+                sm103.max_smem_bytes,
+            );
             assert_eq!(emitted.smem_bytes, want_smem, "{tag}: unexpected SMEM bytes");
-            assert!(emitted.ptx_text.contains("L_MMA_FIRST_1:"), "{tag}: expected lookahead=2");
+            assert_eq!(smem_cfg.total_smem, want_smem, "{tag}: BlackwellFwdSmem parity");
+            assert_eq!(smem_cfg.lookahead, 2, "{tag}: expected lookahead=2");
             if surface.spans.is_some() {
-                assert!(emitted.ptx_text.contains("L_WAIT_SM_META:"), "{tag}: expected SMEM sparse metadata barrier");
-                assert!(emitted.ptx_text.contains("L_SM_MIXED_DOC:"), "{tag}: expected uniform/mixed doc fast path");
+                assert!(smem_cfg.fwd_sparse_meta, "{tag}: expected SMEM sparse metadata path");
+                let fwd_stmts = emitted.module.kernels[0].body.stmts().unwrap();
+                assert!(
+                    fwd_stmts.iter().any(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Load {
+                                space: crate::codegen::inst::Space::Shared,
+                                dst,
+                                ..
+                            },
+                            ..
+                        } if dst.len() == 4
+                    )),
+                    "{tag}: expected 16B v4 shared loads for mixed-doc key IDs"
+                );
             }
         }
 

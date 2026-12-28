@@ -8752,8 +8752,8 @@ def codegen.attention.plan.prefill_ring_stages
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.blackwell_fwd_promote_2cta_threads
   (facts : codegen.legalize.NvidiaTargetFacts) (cta_div : Std.U32)
-  (threads_per_block : Std.U32) (tmem_columns : Std.U32) (smem_bytes : Std.U32)
-  :
+  (block_kv : Std.U32) (threads_per_block : Std.U32) (tmem_columns : Std.U32)
+  (smem_bytes : Std.U32) :
   Result Std.U32
   := do
   let b ←
@@ -8766,17 +8766,20 @@ def codegen.attention.plan.blackwell_fwd_promote_2cta_threads
   then
     if cta_div = 1#u32
     then
-      if threads_per_block = 192#u32
+      if block_kv <= 64#u32
       then
-        if tmem_columns <= 256#u32
+        if threads_per_block = 192#u32
         then
-          let i ← lift (UScalar.cast .U64 smem_bytes)
-          let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
-          let i2 ← i + i1
-          let i3 ← i2 * 2#u64
-          let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
-          if i3 <= i4
-          then ok 256#u32
+          if tmem_columns <= 256#u32
+          then
+            let i ← lift (UScalar.cast .U64 smem_bytes)
+            let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
+            let i2 ← i + i1
+            let i3 ← i2 * 2#u64
+            let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
+            if i3 <= i4
+            then ok 256#u32
+            else ok threads_per_block
           else ok threads_per_block
         else ok threads_per_block
       else ok threads_per_block
@@ -11780,7 +11783,8 @@ def codegen.attention.plan.try_prefill_candidate
             do
             let i ←
               codegen.attention.plan.blackwell_fwd_promote_2cta_threads facts
-                1#u32 val.threads_per_block val.tmem_columns val.smem_bytes
+                1#u32 block_kv val.threads_per_block val.tmem_columns
+                val.smem_bytes
             ok { val with threads_per_block := i }
         if res.smem_bytes > facts.max_smem_bytes
         then
@@ -11854,7 +11858,8 @@ def codegen.attention.plan.try_prefill_candidate
             do
             let i ←
               codegen.attention.plan.blackwell_fwd_promote_2cta_threads facts
-                1#u32 val.threads_per_block val.tmem_columns val.smem_bytes
+                1#u32 block_kv val.threads_per_block val.tmem_columns
+                val.smem_bytes
             ok { val with threads_per_block := i }
         if res.smem_bytes > facts.max_smem_bytes
         then

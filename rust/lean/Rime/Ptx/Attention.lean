@@ -3897,34 +3897,57 @@ private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.
 @[step]
 private theorem blackwell_fwd_promote_2cta_threads_spec
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (cta_div threads_per_block tmem_columns smem_bytes : Std.U32) :
+    (cta_div block_kv threads_per_block tmem_columns smem_bytes : Std.U32) :
     codegen.attention.plan.blackwell_fwd_promote_2cta_threads
-      facts cta_div threads_per_block tmem_columns smem_bytes ⦃ t =>
-      t = threads_per_block ∨ t = 256#u32 ⦄ := by
+      facts cta_div block_kv threads_per_block tmem_columns smem_bytes ⦃ t =>
+      (facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+       threads_per_block = 192#u32 ∧ tmem_columns.val ≤ 256 ∧
+       (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val → t = 256#u32) ∧
+      (¬(facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+         threads_per_block = 192#u32 ∧ tmem_columns.val ≤ 256 ∧
+         (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val) → t = threads_per_block) ∧
+      (t = threads_per_block ∨ t = 256#u32) ⦄ := by
   unfold codegen.attention.plan.blackwell_fwd_promote_2cta_threads
   cases facts.family
-  · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, true_or]
-  · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, true_or]
+  · simp [WP.spec_ok]
+  · simp [WP.spec_ok]
   · simp only [bind_ok, ↓reduceIte]
-    split
-    · split
-      · split
-        · simp only [lift, bind_ok]
-          have h1 : (UScalar.cast .U64 smem_bytes).val ≤ U32.max := by scalar_tac
-          have h2 : (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U32.max := by scalar_tac
-          have hadd : (UScalar.cast .U64 smem_bytes).val + (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U64.max := by
-            rw [U32.max_eq] at h1 h2; rw [U64.max_eq]; omega
-          step as ⟨i2, hi2⟩
-          have hmul : i2.val * (2#u64).val ≤ U64.max := by
-            rw [U32.max_eq] at h1 h2; rw [U64.max_eq]; scalar_tac
-          step as ⟨i3, _⟩
-          split
-          · simp only [WP.spec_ok, or_true]
-          · simp only [WP.spec_ok, true_or]
-        · simp only [WP.spec_ok, true_or]
-      · simp only [WP.spec_ok, true_or]
-    · simp only [WP.spec_ok, true_or]
-  · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, true_or]
+    by_cases h1 : cta_div = 1#u32
+    · simp only [h1, ↓reduceIte]
+      by_cases hkv : block_kv ≤ 64#u32
+      · simp only [hkv, ↓reduceIte]
+        by_cases h2 : threads_per_block = 192#u32
+        · simp only [h2, ↓reduceIte]
+          by_cases h3 : tmem_columns ≤ 256#u32
+          · simp only [h3, ↓reduceIte, lift, bind_ok]
+            have h1u : (UScalar.cast .U64 smem_bytes).val ≤ U32.max := by scalar_tac
+            have h2u : (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U32.max := by scalar_tac
+            have hadd : (UScalar.cast .U64 smem_bytes).val + (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U64.max := by
+              rw [U32.max_eq] at h1u h2u; rw [U64.max_eq]; omega
+            step as ⟨i2, hi2⟩
+            have hmul : i2.val * (2#u64).val ≤ U64.max := by
+              rw [U32.max_eq] at h1u h2u; rw [U64.max_eq]; scalar_tac
+            step as ⟨i3, hi3⟩
+            have hval : i3.val = (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 := by scalar_tac
+            have hsm : (UScalar.cast .U64 facts.smem_per_sm).val = facts.smem_per_sm.val := by scalar_tac
+            by_cases h4 : i3 ≤ UScalar.cast .U64 facts.smem_per_sm
+            · have hle : (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val := by
+                have : i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val := by scalar_tac
+                omega
+              have hkv_le : block_kv.val ≤ 64 := by scalar_tac
+              have htmem : tmem_columns.val ≤ 256 := by scalar_tac
+              simp [h4, hkv_le, htmem, hle, WP.spec_ok]
+            · have hgt : ¬((smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val) := by
+                have : ¬(i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val) := by scalar_tac
+                omega
+              simp [h4, hgt, WP.spec_ok]
+          · have hnt : ¬(tmem_columns.val ≤ 256) := by scalar_tac
+            simp [h3, hnt, WP.spec_ok]
+        · simp [h2, WP.spec_ok]
+      · have hnkv : ¬(block_kv.val ≤ 64) := by scalar_tac
+        simp [hkv, hnkv, WP.spec_ok]
+    · simp [h1, WP.spec_ok]
+  · simp [WP.spec_ok]
 
 @[step]
 private theorem try_prefill_candidate_spec
@@ -4005,7 +4028,7 @@ private theorem try_prefill_candidate_spec
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
         | Ok res =>
           simp only [attn_try_branch_ok, bind_ok]
-          step as ⟨t2, ht2⟩
+          step as ⟨t2, _, _, ht2⟩
           have ht128 : 128 ≤ t2.val := by
             rcases ht2 with rfl | rfl
             · exact hrr.2.1

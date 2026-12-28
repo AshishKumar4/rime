@@ -2263,13 +2263,47 @@ pub fn attention_cta_resident(
 
 fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> u32 {
     let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
-    let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
+    let packed = plan.gqa_group_tile.max(1);
     let tile_tokens = (plan.block_q / packed).max(1);
     if is_decode {
         crate::codegen::attention::cached_most_tiles(req.mask, tile_tokens, plan.block_kv, plan.kv_splits)
     } else {
-        max_walked_tiles_for_mask(true, req.mask, plan.block_q, plan.block_kv, 1)
+        max_walked_tiles_for_mask(true, req.mask, tile_tokens, plan.block_kv, 1)
     }
+}
+
+fn blackwell_fwd_reg_resident_cap(
+    facts: &NvidiaTargetFacts,
+    persistent: bool,
+    uses_cta_group_2: bool,
+    block_kv: u32,
+    consumers: u32,
+    threads: u32,
+    tmem_columns: u32,
+    smem_bytes: u32,
+) -> u32 {
+    if !matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || uses_cta_group_2 {
+        return u32::MAX;
+    }
+    let two_cta = threads == 256
+        && consumers == 1
+        && crate::codegen::attention::plan::blackwell_fwd_promote_2cta_threads(
+            *facts,
+            1,
+            block_kv,
+            192,
+            tmem_columns,
+            smem_bytes,
+        ) == 256;
+    let Some((prod_r, cons_r)) =
+        crate::codegen::attention::blackwell_fwd_setmaxnreg(persistent, two_cta, consumers, threads)
+    else {
+        return u32::MAX;
+    };
+    let cta_regs = 128u64 * (u64::from(prod_r) + u64::from(consumers) * u64::from(cons_r));
+    u64::from(facts.block_registers)
+        .checked_div(cta_regs)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32)
 }
 
 fn normalized_decode_plan(
@@ -2371,7 +2405,11 @@ pub fn persistent_decode_batch_ctas(
     if p_choice.smem_bytes > facts.max_smem_bytes {
         return 0;
     }
-    let resident = attention_cta_resident(256, p_choice.smem_bytes, plan.tmem_columns, facts);
+    let reg_cap =
+        blackwell_fwd_reg_resident_cap(facts, true, false, plan.block_kv, 1, 256, plan.tmem_columns, p_choice.smem_bytes);
+    let resident = attention_cta_resident(256, p_choice.smem_bytes, plan.tmem_columns, facts)
+        .min(reg_cap)
+        .max(1);
     let packed = plan.gqa_group_tile.max(1);
     let tile_tokens = (plan.block_q / packed).max(1);
     let groups = if packed > 1 { (plan.gqa_ratio / packed).max(1) } else { 1 };
@@ -2443,7 +2481,7 @@ fn attention_work_with_grid(
     max_smem_bytes: u32,
 ) -> Option<(Work, Option<u32>)> {
     let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
-    let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
+    let packed = plan.gqa_group_tile.max(1);
     let tile_tokens = (plan.block_q / packed).max(1);
     let kv_splits = if is_decode { plan.kv_splits.max(1) } else { 1 };
     let groups = if packed > 1 { (plan.gqa_ratio / packed).max(1) } else { 1 };
@@ -2768,12 +2806,14 @@ fn backward_attention_work_with_grid(
 ) -> Option<(Work, f64)> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
+    let packed = plan.gqa_group_tile.max(1);
+    let tile_tokens = (plan.block_q / packed).max(1);
     let tiles = if walks_keys {
-        prefill_key_tiles(req, plan.block_q, plan.block_kv)
+        prefill_key_tiles(req, tile_tokens, plan.block_kv)
     } else {
-        prefill_query_tiles(req, plan.block_q, plan.block_kv)
+        prefill_query_tiles(req, tile_tokens, plan.block_kv)
     };
-    let gqa_raw_u32 = if walks_keys { 1u32 } else { effective_gqa(req, grid_z) };
+    let gqa_raw_u32 = if walks_keys { 1u32 } else { (effective_gqa(req, grid_z) / packed).max(1) };
     let gqa_splits = if walks_keys {
         1u64
     } else {
@@ -2785,7 +2825,15 @@ fn backward_attention_work_with_grid(
     let longest = (tiles.iter().copied().max().unwrap_or(0) * gqa) as f64;
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
-    let active_heads = if walks_keys { q_heads } else { kv_heads };
+    let active_heads = if walks_keys {
+        if packed > 1 {
+            kv_heads * f64::from((plan.gqa_ratio / packed).max(1))
+        } else {
+            q_heads
+        }
+    } else {
+        kv_heads
+    };
     let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
     let (head_cols, value_cols) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
@@ -3117,153 +3165,177 @@ fn attention_launch_entries_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<Vec<AttentionLaunchEntry>>, AttentionPlanError> {
-    let (work, programs, feature_programs, threads_override, smem_bytes, mut tmem, serial, zero_dkv_bytes) = match req.kind {
-        AttentionScheduleKind::PrefillForward
-        | AttentionScheduleKind::DecodeDirect
-        | AttentionScheduleKind::DecodeSplitKv
-            if plan.uses_tensor_core =>
-        {
-            let p_ctas = persistent_decode_batch_ctas(req, plan, surface.persistent_decode, facts);
-            let eff_plan = normalized_decode_plan(req, plan, p_ctas > 0, *facts)?;
-            let Some((work, smem_override)) =
-                attention_work_with_grid(req, &eff_plan, grid_z, surface, p_ctas, facts.max_smem_bytes)
-            else {
-                return Ok(None);
-            };
-            let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
-            let packed = if is_decode { eff_plan.gqa_group_tile.max(1) } else { 1 };
-            let tile_tokens = (eff_plan.block_q / packed).max(1);
-            let groups = if packed > 1 { (eff_plan.gqa_ratio / packed).max(1) } else { 1 };
-            let head_programs = if packed > 1 {
-                i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from(groups)
-            } else {
-                i64::from(req.num_q_heads) * i64::from(grid_z.0.max(1))
-            };
-            let kv_splits = if is_decode { i64::from(eff_plan.kv_splits.max(1)) } else { 1 };
-            let base_mult = i64::from(req.seq_q.div_ceil(tile_tokens))
-                * head_programs
-                * kv_splits
-                * i64::from(eff_plan.cluster_ctas.max(1))
-                * i64::from(forward_part_ctas(
-                    eff_plan.family,
-                    req.dtype,
-                    req.values_in_key,
-                    req.staged_key_bytes,
-                    eff_plan.block_q,
-                    eff_plan.block_kv,
-                    eff_plan.value_dim,
-                ));
-            let feature_programs = base_mult * i64::from(req.batch);
-            let programs = if p_ctas > 0 { base_mult * i64::from(p_ctas) } else { feature_programs };
-            let consumers = match eff_plan.family {
-                NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-                    blackwell_prefill_consumers(eff_plan.block_q / if eff_plan.uses_cta_group_2 { 2 } else { 1 })
-                }
-                NvidiaIsaFamily::HopperWgmmaTma => (eff_plan.block_q / 64).max(1),
-                _ => 1,
-            };
-            let final_smem = smem_override.unwrap_or(eff_plan.smem_bytes);
-            let base_threads = if matches!(eff_plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                && !eff_plan.uses_cta_group_2
-                && consumers == 1
+    let (work, programs, feature_programs, threads_override, smem_bytes, mut tmem, serial, zero_dkv_bytes, reg_cap) =
+        match req.kind {
+            AttentionScheduleKind::PrefillForward
+            | AttentionScheduleKind::DecodeDirect
+            | AttentionScheduleKind::DecodeSplitKv
+                if plan.uses_tensor_core =>
             {
-                192
-            } else {
-                eff_plan.threads_per_block
-            };
-            let threads = if p_ctas > 0 {
-                256
-            } else {
-                crate::codegen::attention::plan::blackwell_fwd_promote_2cta_threads(
-                    *facts,
-                    if eff_plan.uses_cta_group_2 { 2 } else { 1 },
-                    base_threads,
-                    eff_plan.tmem_columns,
-                    final_smem,
-                )
-            };
-            // Single-warpgroup decode CTAs (`consumers == 1`) serialize tensor + issue unless 2+ CTAs/SM overlap;
-            // multi-warpgroup CTAs (`256x64` = 2 softmax WGs) ping-pong tensor & softmax internally.
-            let serial = (is_decode && consumers == 1)
-                .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
-            (
-                work,
-                programs,
-                feature_programs,
-                threads,
-                final_smem,
-                eff_plan.tmem_columns,
-                serial,
-                0.0,
-            )
-        }
-        AttentionScheduleKind::PrefillBackward
-            if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
-        {
-            let Some((work, zero_dkv_bytes)) = backward_attention_work_with_grid(req, plan, grid_z, surface) else {
-                return Ok(None);
-            };
-            let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, req.makes);
-            let programs = if walks_keys {
-                i64::from(req.seq_q.div_ceil(plan.block_q))
-                    * i64::from(req.batch)
-                    * i64::from(req.num_q_heads)
-                    * i64::from(grid_z.0.max(1))
-            } else {
-                let split_ctas = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-                    && !plan.uses_cta_group_2
-                    && crate::codegen::attention::plan::splits_key_tile(
-                        plan.block_kv,
-                        plan.head_dim,
-                        plan.value_dim,
-                        req.makes.key_grads,
-                    )
-                {
-                    2i64
-                } else {
-                    1i64
-                };
-                let Some(gqa_splits) = validated_gqa_splits(effective_gqa(req, grid_z), surface) else {
+                let p_ctas = persistent_decode_batch_ctas(req, plan, surface.persistent_decode, facts);
+                let eff_plan = normalized_decode_plan(req, plan, p_ctas > 0, *facts)?;
+                let Some((work, smem_override)) =
+                    attention_work_with_grid(req, &eff_plan, grid_z, surface, p_ctas, facts.max_smem_bytes)
+                else {
                     return Ok(None);
                 };
-                let kv_heads = i64::from(req.batch) * i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1));
-                i64::from(req.seq_kv.div_ceil(plan.block_kv))
-                    * split_ctas
-                    * i64::from(plan.cluster_ctas.max(1))
-                    * kv_heads
-                    * i64::from(gqa_splits)
-            };
-            (
-                work,
-                programs,
-                programs,
-                plan.threads_per_block,
-                plan.smem_bytes,
-                plan.tmem_columns,
-                None,
-                zero_dkv_bytes,
-            )
-        }
-        _ => return Ok(None),
-    };
+                let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
+                let packed = eff_plan.gqa_group_tile.max(1);
+                let tile_tokens = (eff_plan.block_q / packed).max(1);
+                let groups = if packed > 1 { (eff_plan.gqa_ratio / packed).max(1) } else { 1 };
+                let head_programs = if packed > 1 {
+                    i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from(groups)
+                } else {
+                    i64::from(req.num_q_heads) * i64::from(grid_z.0.max(1))
+                };
+                let kv_splits = if is_decode { i64::from(eff_plan.kv_splits.max(1)) } else { 1 };
+                let base_mult = i64::from(req.seq_q.div_ceil(tile_tokens))
+                    * head_programs
+                    * kv_splits
+                    * i64::from(eff_plan.cluster_ctas.max(1))
+                    * i64::from(forward_part_ctas(
+                        eff_plan.family,
+                        req.dtype,
+                        req.values_in_key,
+                        req.staged_key_bytes,
+                        eff_plan.block_q,
+                        eff_plan.block_kv,
+                        eff_plan.value_dim,
+                    ));
+                let feature_programs = base_mult * i64::from(req.batch);
+                let programs = if p_ctas > 0 { base_mult * i64::from(p_ctas) } else { feature_programs };
+                let consumers = match eff_plan.family {
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                        blackwell_prefill_consumers(eff_plan.block_q / if eff_plan.uses_cta_group_2 { 2 } else { 1 })
+                    }
+                    NvidiaIsaFamily::HopperWgmmaTma => (eff_plan.block_q / 64).max(1),
+                    _ => 1,
+                };
+                let final_smem = smem_override.unwrap_or(eff_plan.smem_bytes);
+                let base_threads = if matches!(eff_plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                    && !eff_plan.uses_cta_group_2
+                    && consumers == 1
+                {
+                    192
+                } else {
+                    eff_plan.threads_per_block
+                };
+                let threads = if p_ctas > 0 {
+                    256
+                } else {
+                    crate::codegen::attention::plan::blackwell_fwd_promote_2cta_threads(
+                        *facts,
+                        if eff_plan.uses_cta_group_2 { 2 } else { 1 },
+                        eff_plan.block_kv,
+                        base_threads,
+                        eff_plan.tmem_columns,
+                        final_smem,
+                    )
+                };
+                let reg_cap = blackwell_fwd_reg_resident_cap(
+                    facts,
+                    p_ctas > 0,
+                    eff_plan.uses_cta_group_2,
+                    eff_plan.block_kv,
+                    consumers,
+                    threads,
+                    eff_plan.tmem_columns,
+                    final_smem,
+                );
+                // Single-warpgroup decode CTAs (`consumers == 1`) serialize tensor + issue unless 2+ CTAs/SM overlap;
+                // multi-warpgroup CTAs (`256x64` = 2 softmax WGs) ping-pong tensor & softmax internally.
+                let serial = (is_decode && consumers == 1)
+                    .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
+                (
+                    work,
+                    programs,
+                    feature_programs,
+                    threads,
+                    final_smem,
+                    eff_plan.tmem_columns,
+                    serial,
+                    0.0,
+                    reg_cap,
+                )
+            }
+            AttentionScheduleKind::PrefillBackward
+                if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
+            {
+                let Some((work, zero_dkv_bytes)) = backward_attention_work_with_grid(req, plan, grid_z, surface) else {
+                    return Ok(None);
+                };
+                let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, req.makes);
+                let packed = plan.gqa_group_tile.max(1);
+                let tile_tokens = (plan.block_q / packed).max(1);
+                let programs = if walks_keys {
+                    let head_programs = if packed > 1 {
+                        i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from((plan.gqa_ratio / packed).max(1))
+                    } else {
+                        i64::from(req.num_q_heads) * i64::from(grid_z.0.max(1))
+                    };
+                    i64::from(req.seq_q.div_ceil(tile_tokens)) * i64::from(req.batch) * head_programs
+                } else {
+                    let split_ctas = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                        && !plan.uses_cta_group_2
+                        && crate::codegen::attention::plan::splits_key_tile(
+                            plan.block_kv,
+                            plan.head_dim,
+                            plan.value_dim,
+                            req.makes.key_grads,
+                        )
+                    {
+                        2i64
+                    } else {
+                        1i64
+                    };
+                    let Some(gqa_splits) = validated_gqa_splits((effective_gqa(req, grid_z) / packed).max(1), surface) else {
+                        return Ok(None);
+                    };
+                    let kv_heads = i64::from(req.batch) * i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1));
+                    i64::from(req.seq_kv.div_ceil(plan.block_kv))
+                        * split_ctas
+                        * i64::from(plan.cluster_ctas.max(1))
+                        * kv_heads
+                        * i64::from(gqa_splits)
+                };
+                (
+                    work,
+                    programs,
+                    programs,
+                    plan.threads_per_block,
+                    plan.smem_bytes,
+                    plan.tmem_columns,
+                    None,
+                    zero_dkv_bytes,
+                    u32::MAX,
+                )
+            }
+            _ => return Ok(None),
+        };
     if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
         && req.kind == AttentionScheduleKind::PrefillBackward
         && !req.makes.adds_query_grads && req.makes.query_grads
     {
-        let group = effective_gqa(req, grid_z);
+        let packed = plan.gqa_group_tile.max(1);
+        let tile_tokens = (plan.block_q / packed).max(1);
+        let group = (effective_gqa(req, grid_z) / packed).max(1);
         let walks_keys = crate::codegen::attention::backward_walks_keys(true, req.makes);
         let Some(splits) = validated_gqa_splits(group, surface) else {
             return Ok(None);
         };
         let heads = if walks_keys { 1 } else { group / splits };
-        let visits = max_walked_tiles_for_mask(walks_keys, req.mask, plan.block_q, plan.block_kv, heads);
+        let visits = max_walked_tiles_for_mask(walks_keys, req.mask, tile_tokens, plan.block_kv, heads);
         if let Some(single) = crate::codegen::attention::SingleVisit::of(
             walks_keys, req.makes.key_grads, visits, req.dtype, plan.block_kv, plan.head_dim, plan.value_dim,
         ) {
             tmem = single.columns;
         }
     }
-    let resident = i64::from(attention_cta_resident(threads_override, smem_bytes, tmem, facts));
+    let resident = i64::from(
+        attention_cta_resident(threads_override, smem_bytes, tmem, facts)
+            .min(reg_cap)
+            .max(1),
+    );
     let main_launch = (work, (programs, resident, threads_override, smem_bytes), 0, feature_programs, serial);
     if zero_dkv_bytes > 0.0 {
         let zero_threads = 256u32;
@@ -7969,5 +8041,216 @@ mod tests {
             let lp = plan_attention_with_facts(&delta_spec, sm103).unwrap().to_launch_plan();
             assert_eq!((lp.uses_tensor_core, lp.stages, lp.block_kv), (accurate, 1, 64));
         }
+
+        // 5. Promoted Blackwell forward register residency cap: plain BF16 128x64 D=Dv=64 st=2 fits 4 CTAs in
+        //    SMEM (49 KiB) & TMEM (128 cols), but `setmaxnreg (48, 200)` allocates 31,744 regs/CTA -> 2 CTAs/SM.
+        let promo_req = AttentionPlanRequest {
+            batch: 2,
+            num_q_heads: 16,
+            num_kv_heads: 16,
+            requested_block_q: 128,
+            requested_block_kv: 64,
+            requested_stages: 2,
+            ..prefill(1024, 64, AttentionMask::Causal)
+        };
+        let promo_plan = derive_attention_plan(promo_req, sm103).unwrap();
+        let promo_entries = attention_launch_entries_with_grid(
+            &promo_req,
+            &promo_plan,
+            (1, 1),
+            AttentionCostSurface::default(),
+            &sm103,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(promo_entries[0].1.2, 256, "128x64 D=64 st=2 must promote to 256 threads");
+        assert_eq!(promo_entries[0].1.1, 2, "setmaxnreg (40, 208) = 31,744 regs/CTA caps residency at 2 CTAs/SM, not 4");
+        let wide_kv_req = AttentionPlanRequest { requested_block_kv: 128, ..promo_req };
+        let wide_kv_plan = derive_attention_plan(wide_kv_req, sm103).unwrap();
+        assert_eq!(wide_kv_plan.threads_per_block, 192, "block_kv=128 score bank must stay 192 threads to avoid spills");
+
+        // 6. Packed prefill cost vs emitted grid parity (`B=1, Hq=32, Hkv=4, S=16, block_q=128, pk=8`):
+        //    Forward and `BackwardDq` launch 4 CTAs (not 32), `BackwardDkvDq` runs group=1 (no 8x GQA loop),
+        //    and `SingleVisit` shrinks TMEM using `tile_tokens = 16` + packed group=1 under `window=1`.
+        let pk_surf = AttentionSurface {
+            layout: crate::codegen::attention::AttentionLayout::Bshd,
+            heads: 32,
+            separate_dq: true,
+            ..AttentionSurface::default()
+        };
+        let pk_fwd_spec = AttentionCodegenSpec {
+            symbol: "packed_prefill_fwd_cost".into(),
+            target_sm: TargetSm::Sm103a,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 64,
+            head_dim: 128,
+            value_dim: 128,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 8,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface { separate_dq: false, ..pk_surf },
+            kv_splits: 1,
+            packed_heads: 8,
+        };
+        let grid_ctas = |abi: &crate::codegen::abi::FormalKernelAbi, arg0_dims: &[u64]| -> i64 {
+            abi.grid_rules
+                .iter()
+                .map(|r| match *r {
+                    crate::codegen::abi::GridDimRule::Fixed(n) => i64::from(n),
+                    crate::codegen::abi::GridDimRule::EqArgDim { dim, .. } => arg0_dims[dim as usize] as i64,
+                    crate::codegen::abi::GridDimRule::CeilDivArgDim { dim, div, mul, .. } => {
+                        ((arg0_dims[dim as usize]).div_ceil(u64::from(div)) * u64::from(mul)) as i64
+                    }
+                    other => panic!("unexpected grid rule {other:?}"),
+                })
+                .product()
+        };
+        let pk_fwd_planned = plan_attention_with_facts(&pk_fwd_spec, sm103).unwrap();
+        let pk_fwd_plan = pk_fwd_planned.to_launch_plan();
+        let pk_fwd_req = AttentionPlanRequest {
+            batch: 1,
+            num_q_heads: 32,
+            num_kv_heads: 4,
+            seq_q: 16,
+            seq_kv: 16,
+            head_dim: 128,
+            value_dim: 128,
+            ..promo_req
+        };
+        let pk_fwd_entries = attention_launch_entries_with_grid(
+            &pk_fwd_req,
+            &pk_fwd_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&pk_fwd_spec.surface, MmaDType::Bf16, 1),
+            &sm103,
+        )
+        .unwrap()
+        .unwrap();
+        let fwd_ctas = grid_ctas(&pk_fwd_planned.formal_abi, &[1, 16, 32, 128]);
+        assert_eq!((pk_fwd_entries[0].1.0, fwd_ctas), (4, 4), "packed Fwd B=1 Hq=32 Hkv=4 S=16 bq=128 pk=8 must price 4 CTAs");
+
+        let pk_dq_spec = AttentionCodegenSpec {
+            symbol: "packed_prefill_dq_cost".into(),
+            direction: AttentionDirection::BackwardDq,
+            surface: pk_surf,
+            ..pk_fwd_spec.clone()
+        };
+        let pk_dq_planned = plan_attention_with_facts(&pk_dq_spec, sm103).unwrap();
+        let pk_dq_plan = pk_dq_planned.to_launch_plan();
+        let pk_dq_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            makes: stationary_dq,
+            ..pk_fwd_req
+        };
+        let pk_dq_entries = attention_launch_entries_with_grid(
+            &pk_dq_req,
+            &pk_dq_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 1),
+            &sm103,
+        )
+        .unwrap()
+        .unwrap();
+        let dq_ctas = grid_ctas(&pk_dq_planned.formal_abi, &[1, 16, 32, 128]);
+        assert_eq!((pk_dq_entries[0].1.0, dq_ctas), (4, 4), "packed BackwardDq B=1 Hq=32 Hkv=4 S=16 bq=128 pk=8 must price 4 CTAs");
+
+        let pk_dkv_spec = AttentionCodegenSpec {
+            symbol: "packed_prefill_dkv_cost".into(),
+            direction: AttentionDirection::BackwardDkvDq,
+            mask: AttentionMask::SlidingWindow { window_size: 1 },
+            surface: pk_surf,
+            ..pk_fwd_spec
+        };
+        let pk_dkv_planned = plan_attention_with_facts(&pk_dkv_spec, sm103).unwrap();
+        let pk_dkv_plan = pk_dkv_planned.to_launch_plan();
+        let pk_dkv_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            mask: AttentionMask::SlidingWindow { window_size: 1 },
+            makes: two_pass_dkv,
+            ..pk_fwd_req
+        };
+        let (pk_dkv_w, _) = backward_attention_work_with_grid(
+            &pk_dkv_req,
+            &pk_dkv_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 1),
+        )
+        .unwrap();
+        let unpk_dkv_plan = AttentionLaunchPlan { gqa_packed_q: false, gqa_group_tile: 1, ..pk_dkv_plan };
+        let (unpk_dkv_w, _) = backward_attention_work_with_grid(
+            &pk_dkv_req,
+            &unpk_dkv_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 1),
+        )
+        .unwrap();
+        assert!(
+            pk_dkv_w.flops < unpk_dkv_w.flops / 4.0,
+            "packed dKV at S=16 must walk 1 tile (group=1), not 8 sequential GQA heads"
+        );
+        let pk_dkv_entries = attention_launch_entries_with_grid(
+            &pk_dkv_req,
+            &pk_dkv_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 1),
+            &sm103,
+        )
+        .unwrap()
+        .unwrap();
+        let dkv_ctas = grid_ctas(&pk_dkv_planned.formal_abi, &[1, 16, 4, 128]);
+        assert_eq!((pk_dkv_entries[0].1.0, dkv_ctas), (4, 4), "packed dKV B=1 Hkv=4 Skv=16 bkv=64 must launch 4 CTAs");
+        // SingleVisit under `window=1`: packed `block_q=128, block_kv=64, pk=2, gqa=2` has `tile_tokens=64`,
+        // `group=1` -> `visits=1`, shrinking TMEM to `SingleVisit` (`128` cols -> 2 CTAs/SM at 97 KiB), whereas
+        // unpacked `gqa=2` has `visits=2` (`tmem=256`, 1-2 CTAs) — verify packed `SingleVisit` matches planner TMEM.
+        let sv_surf = AttentionSurface { heads: 8, ..pk_surf };
+        let sv_spec = AttentionCodegenSpec {
+            symbol: "packed_sv_dkv".into(),
+            direction: AttentionDirection::BackwardDkvDq,
+            block_q: 128,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 1,
+            gqa_ratio: 2,
+            packed_heads: 2,
+            mask: AttentionMask::SlidingWindow { window_size: 1 },
+            surface: sv_surf,
+            ..pk_dkv_spec
+        };
+        let sv_planned = plan_attention_with_facts(&sv_spec, sm103).unwrap();
+        let sv_raw_plan = AttentionLaunchPlan { tmem_columns: 256, ..sv_planned.to_launch_plan() };
+        let sv_req = AttentionPlanRequest {
+            num_q_heads: 8,
+            num_kv_heads: 4,
+            head_dim: 64,
+            value_dim: 64,
+            requested_stages: 1,
+            ..pk_dkv_req
+        };
+        let sv_entries = attention_launch_entries_with_grid(
+            &sv_req,
+            &sv_raw_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&sv_surf, MmaDType::Bf16, 1),
+            &sm103,
+        )
+        .unwrap()
+        .unwrap();
+        let sv_want_res = i64::from(attention_cta_resident(
+            sv_planned.threads_per_block,
+            sv_planned.smem_bytes,
+            sv_planned.tmem_columns,
+            &sm103,
+        ));
+        assert_eq!(sv_planned.tmem_columns, 128, "packed pk=2 gqa=2 window=1 dKV must trigger SingleVisit 128 TMEM");
+        assert_eq!(sv_entries[0].1.1, sv_want_res, "cost SingleVisit must match planned TMEM residency");
     }
 }

@@ -2290,17 +2290,19 @@ pub fn derive_prefill_resources(
 }
 
 /// Single owner for promoting 1-consumer Blackwell forward CTAs (`192` threads) to a full
-/// producer warpgroup (`256` threads) when 2 CTAs/SM fit in SMEM + TMEM so `setmaxnreg (48, 200)`
-/// + `.minnctapersm 2` sustains 2 CTAs/SM with zero spills.
+/// producer warpgroup (`256` threads) when 2 CTAs/SM fit in SMEM + TMEM and `block_kv <= 64`
+/// (wider `block_kv = 128` score banks exceed the 208-register softmax ceiling of 2 CTAs/SM).
 pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     facts: NvidiaTargetFacts,
     cta_div: u32,
+    block_kv: u32,
     threads_per_block: u32,
     tmem_columns: u32,
     smem_bytes: u32,
 ) -> u32 {
     if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && cta_div == 1
+        && block_kv <= 64
         && threads_per_block == 192
         && tmem_columns <= 256
         && (smem_bytes as u64 + facts.reserved_smem_per_cta as u64) * 2 <= facts.smem_per_sm as u64
@@ -2361,6 +2363,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
         res.threads_per_block = blackwell_fwd_promote_2cta_threads(
             facts,
             1,
+            block_kv,
             res.threads_per_block,
             res.tmem_columns,
             res.smem_bytes,
