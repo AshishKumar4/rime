@@ -5794,7 +5794,7 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
         for target in [Target::default(), b200.clone()] {
             let compiled = compile(prog.clone(), &Options::default(), &target).expect("compile non_rematted scope");
             if target.device.is_some() {
-                assert!(launch_names(&compiled).contains(&"rime.gemm".to_string()), "BF16 dot must hit GEMM path");
+                assert!(launch_names(&compiled).contains(&"rime.gemm"), "BF16 dot must hit GEMM path");
             }
             let cost = crate::plan::cost_analysis(&compiled);
             assert_eq!(cost.hardware_flops, want);
