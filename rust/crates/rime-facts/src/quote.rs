@@ -234,7 +234,11 @@ pub fn quote_calibrated(
     };
     let estimate = ResidualEstimate::from_lognormal(seconds, seconds.ln(), 0.0)?;
     Ok(prof
-        .adjust_estimate(&estimate, features.as_deref(), launches.len() as u64)?
+        .adjust_estimate(
+            &estimate,
+            features.as_ref().map(|f| f.as_slice()),
+            launches.len() as u64,
+        )?
         .mu_seconds)
 }
 
