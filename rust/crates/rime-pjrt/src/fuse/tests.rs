@@ -4264,8 +4264,8 @@ fn donated_adam_moments_survive_late_bf16_casts_past_255_slots() {
         m_sels.push(maker.op(0, Op::Select, &[pred, m_news[i], ms[i]], (Element::F32, dims)));
         v_sels.push(maker.op(0, Op::Select, &[pred, v_news[i], vs[i]], (Element::F32, dims)));
     }
-    for i in 0..BANKS {
-        p_bf16s.push(maker.op(0, Op::Convert, &[p_sels[i]], (Element::Bf16, dims)));
+    for &p_sel in &p_sels {
+        p_bf16s.push(maker.op(0, Op::Convert, &[p_sel], (Element::Bf16, dims)));
     }
     let mut results = Vec::with_capacity(BANKS * 4);
     for i in 0..BANKS {
