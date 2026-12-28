@@ -700,16 +700,12 @@ pub fn emit_indexer_scores_ptx_with_facts(
         "shl.b32 %r_lm_bc, %r_lm_bc, 4;".into(),
     ]);
     match lay.grid_mapping {
-        GridMapping::Normal => {
-            body.extend(["mov.u32 %r_bx, %ctaid.x;".into(), "mov.u32 %r_batch, %ctaid.y;".into()]);
-            if lay.q_tiles == 1 {
-                body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
+        GridMapping::Normal | GridMapping::Swapped => {
+            if matches!(lay.grid_mapping, GridMapping::Normal) {
+                body.extend(["mov.u32 %r_bx, %ctaid.x;".into(), "mov.u32 %r_batch, %ctaid.y;".into()]);
             } else {
-                emit_div_rem_const(&mut body, "%r_qblk", "%r_kblk", "%r_bx", lay.k_tiles);
+                body.extend(["mov.u32 %r_batch, %ctaid.x;".into(), "mov.u32 %r_bx, %ctaid.y;".into()]);
             }
-        }
-        GridMapping::Swapped => {
-            body.extend(["mov.u32 %r_batch, %ctaid.x;".into(), "mov.u32 %r_bx, %ctaid.y;".into()]);
             if lay.q_tiles == 1 {
                 body.extend(["mov.u32 %r_qblk, 0;".into(), "mov.u32 %r_kblk, %r_bx;".into()]);
             } else {
@@ -1365,7 +1361,8 @@ mod tests {
         let dot_want: f32 = (0..16).map(|d| (q64[d] * k64[d]) as f32).sum();
         assert_eq!(u32_run(u32::MAX, 0), vec![dot_want, dot_want], "U32 live=0xffffffff must keep all keys");
 
-        // Invalid page IDs (`-1` for S32, `u32::MAX` for U32, and `num_pages`) alongside valid page `0`.
+        // Invalid page IDs (`-1` for S32, `u32::MAX` for U32, and `num_pages`) alongside valid page `0`,
+        // including single-row `(table, live, offset)` audit certification.
         let (pool_bytes, _) = to_narrow_bytes(&vec![2.0f32; 4 * 16], MmaDType::Bf16);
         for table_kind in [IndexerIntKind::S32, IndexerIntKind::U32] {
             let pg_spec = IndexerScoresSpec::new(
@@ -1374,23 +1371,32 @@ mod tests {
                 (1, 1, 1, 16),
                 (12, 12),
                 Some(IndexerPages { num_pages: 1, page_size: 4, max_pages: 3, table_kind }),
-                (None, None, false),
+                (Some(table_kind), Some(table_kind), false),
             );
             let pg_em = emit_indexer_scores_ptx_with_facts(pg_spec, sm100).unwrap();
             let pg_args = [
                 ("p_q", Argument::Buffer { buffer: 0, first: 0 }),
                 ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
                 ("p_table", Argument::Buffer { buffer: 2, first: 0 }),
-                ("p_out", Argument::Buffer { buffer: 3, first: 0 }),
+                ("p_live", Argument::Buffer { buffer: 3, first: 0 }),
+                ("p_offset", Argument::Buffer { buffer: 4, first: 0 }),
+                ("p_out", Argument::Buffer { buffer: 5, first: 0 }),
                 ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
             ];
             let pg_out = numbers::launch(
                 &pg_em,
                 &pg_args,
-                vec![q_bytes.clone(), pool_bytes.clone(), i32_bytes(&[-1, 0, 1]), vec![0xabu8; 12 * 4]],
+                vec![
+                    q_bytes.clone(),
+                    pool_bytes.clone(),
+                    i32_bytes(&[-1, 0, 1]),
+                    i32_bytes(&[12]),
+                    i32_bytes(&[0]),
+                    vec![0xabu8; 12 * 4],
+                ],
             )
             .unwrap();
-            let pg_got: Vec<f32> = pg_out.buffers[3].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+            let pg_got: Vec<f32> = pg_out.buffers[5].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
             assert_eq!(&pg_got[0..4], &[0.0; 4], "{table_kind:?}: 0xffffffff/-1 page id must score 0.0");
             assert_eq!(&pg_got[4..8], &[dot_want; 4], "{table_kind:?}: valid page 0 must compute exact score");
             assert_eq!(&pg_got[8..12], &[0.0; 4], "{table_kind:?}: page id == num_pages must score 0.0");

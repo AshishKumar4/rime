@@ -519,6 +519,10 @@ enum Integers {
     /// (e.g. `page_table` after `span_start`, `span_end`, `kv_lens`) so valid-page loops execute alongside `Raised`'s
     /// out-of-bounds skip coverage.
     RaisedIndexed,
+    /// `i32::MAX` in the single integer operand at index `idx` and `0` in every other integer operand:
+    /// covers kernels whose limit precedes an offset (`(live, offset)` or `(table, live, offset)`), where
+    /// `Raised` and `RaisedIndexed` set `offset >= live` and skip the active path on single-row launches.
+    OnlyRaised(usize),
 }
 
 impl Integers {
@@ -539,6 +543,7 @@ impl Integers {
             }),
             Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
             Self::RaisedIndexed => Pattern::Constant(if before == 1 || before == 2 { i32::MAX as u32 } else { 0 }),
+            Self::OnlyRaised(idx) => Pattern::Constant(if before == idx { i32::MAX as u32 } else { 0 }),
         }
     }
 }
@@ -2224,6 +2229,7 @@ impl Audit<'_> {
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
         let raised_indexed = (integer_operands > 2).then_some(Integers::RaisedIndexed);
+        let limit_before_offset = (integer_operands > 1).then(|| Integers::OnlyRaised(integer_operands - 2));
         let contents = match (steered, values) {
             (false, _) => vec![Integers::ZERO],
             (true, Values::Walk(walk)) => vec![Integers::Walk(walk)],
@@ -2241,6 +2247,7 @@ impl Audit<'_> {
             .into_iter()
             .chain(raised)
             .chain(raised_indexed)
+            .chain(limit_before_offset)
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
