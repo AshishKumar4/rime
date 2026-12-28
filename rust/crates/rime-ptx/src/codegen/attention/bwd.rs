@@ -8966,6 +8966,39 @@ fn emit_halves_tiles_bar(
     if meets_first {
         body.push(bar.into());
     }
+    let emit_read_pass = |body: &mut Vec<String>, pass: u32, chunks: u32, row_chunks: u32, col8_base: u32, label: &str| {
+        body.extend([
+            format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+            format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
+            format!("@%p_hf bra {label};"),
+            format!("div.u32 %r_hf_r, %r_hf_c, {row_chunks};"),
+            format!("rem.u32 %r_hf_c, %r_hf_c, {row_chunks};"),
+        ]);
+        if col8_base > 0 {
+            body.push(format!("add.u32 %r_hf_c, %r_hf_c, {col8_base};"));
+        }
+        for half in 0..2u32 {
+            body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
+            emit_composed_place(body, &words, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            body.push(format!(
+                "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
+                4 * half,
+                4 * half + 1,
+                4 * half + 2,
+                4 * half + 3
+            ));
+        }
+        let base = pass * 4;
+        for pair in 0..4u32 {
+            emit_halves(
+                body,
+                spec.dtype,
+                (&format!("%f_hf{}", 2 * pair), &format!("%f_hf{}", 2 * pair + 1)),
+                (&format!("%r_hf_hi{}", base + pair), &format!("%r_hf_lo{}", base + pair)),
+            );
+        }
+        body.push(format!("{label}:"));
+    };
     if per_atom {
         // Per-atom in-place conversion: each 16-bit atom `k in 0..n` occupies exactly two contiguous FP32 atoms
         // `[2k, 2k+2) * atom_tile_bytes`. Converting one atom at a time holds `1/n` the live registers (16 vs 64
@@ -8980,35 +9013,7 @@ fn emit_halves_tiles_bar(
         for k in 0..num_v_atoms {
             let col8_base = k * (v_atom_cols / 8);
             for pass in 0..passes {
-                body.extend([
-                    format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
-                    format!("setp.ge.u32 %p_hf, %r_hf_c, {atom_chunks};"),
-                    format!("@%p_hf bra L_HALVES_RD_{tag}_{k}_{pass};"),
-                    format!("div.u32 %r_hf_r, %r_hf_c, {};", v_atom_cols / 8),
-                    format!("rem.u32 %r_hf_c, %r_hf_c, {};", v_atom_cols / 8),
-                    format!("add.u32 %r_hf_c, %r_hf_c, {col8_base};"),
-                ]);
-                for half in 0..2u32 {
-                    body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
-                    emit_composed_place(body, &words, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
-                    body.push(format!(
-                        "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
-                        4 * half,
-                        4 * half + 1,
-                        4 * half + 2,
-                        4 * half + 3
-                    ));
-                }
-                let base = pass * 4;
-                for pair in 0..4u32 {
-                    emit_halves(
-                        body,
-                        spec.dtype,
-                        (&format!("%f_hf{}", 2 * pair), &format!("%f_hf{}", 2 * pair + 1)),
-                        (&format!("%r_hf_hi{}", base + pair), &format!("%r_hf_lo{}", base + pair)),
-                    );
-                }
-                body.push(format!("L_HALVES_RD_{tag}_{k}_{pass}:"));
+                emit_read_pass(body, pass, atom_chunks, v_atom_cols / 8, col8_base, &format!("L_HALVES_RD_{tag}_{k}_{pass}"));
             }
             body.push(bar.into());
             let hi_off = 2 * k * atom_tile_bytes;
@@ -9083,34 +9088,7 @@ fn emit_halves_tiles_bar(
     let chunks = rows * cols / 8;
     // Phase 1: read all fp32 chunks out of `src` into per-pass registers before overwriting `src` in-place.
     for pass in 0..passes {
-        body.extend([
-            format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
-            format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
-            format!("@%p_hf bra L_HALVES_RD_{tag}_{pass};"),
-            format!("div.u32 %r_hf_r, %r_hf_c, {};", cols / 8),
-            format!("rem.u32 %r_hf_c, %r_hf_c, {};", cols / 8),
-        ]);
-        for half in 0..2u32 {
-            body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
-            emit_composed_place(body, &words, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
-            body.push(format!(
-                "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
-                4 * half,
-                4 * half + 1,
-                4 * half + 2,
-                4 * half + 3
-            ));
-        }
-        let base = pass * 4;
-        for pair in 0..4u32 {
-            emit_halves(
-                body,
-                spec.dtype,
-                (&format!("%f_hf{}", 2 * pair), &format!("%f_hf{}", 2 * pair + 1)),
-                (&format!("%r_hf_hi{}", base + pair), &format!("%r_hf_lo{}", base + pair)),
-            );
-        }
-        body.push(format!("L_HALVES_RD_{tag}_{pass}:"));
+        emit_read_pass(body, pass, chunks, cols / 8, 0, &format!("L_HALVES_RD_{tag}_{pass}"));
     }
     // Barrier ensures every thread finished reading fp32 `src` before in-place `(dhi, dlo)` stores begin.
     body.push(bar.into());
@@ -9846,8 +9824,10 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let (bq, dv) = (spec.block_q, spec.value_dim);
     let grad = grad_tile(spec).0;
     let do_wide = grad == MmaDType::Tf32;
+    let o_wide = !spec.narrow_output();
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let do_elem = if do_wide { 4 } else { elem };
+    let o_elem = if o_wide { 4 } else { elem };
     // Cap at 4 elements (16-byte FP32 `v4.f32` vector) so all 32 warp lanes access contiguous
     // 512-byte (16-sector) chunks with zero stride gaps on FP32 `O`, `dO`, and `dO_eff`.
     let vec_w = if dv.is_multiple_of(4) && dv >= 128 {
@@ -9968,7 +9948,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         "@%p_w0_q ld.global.f32 %f_dinit, [%rd_dq_ptr];".into(),
     ]);
     surface::emit_row_address(&mut body, spec, Side::Query, "%rd_do_row", "%rd_do_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), do_elem * dv);
-    surface::emit_row_address(&mut body, spec, Side::Query, "%rd_o_row", "%rd_o_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), 4 * dv);
+    surface::emit_row_address(&mut body, spec, Side::Query, "%rd_o_row", "%rd_o_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), o_elem * dv);
     if let Some(gate) = gate {
         let g_width = if gate.per_head { 1 } else { dv };
         surface::emit_row_address(&mut body, spec, Side::Query, "%rd_gate_row", "%rd_g_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), elem * g_width);
@@ -10023,10 +10003,19 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             }
         }
         body.extend([
-            "mul.wide.u32 %rd_off, %r_col, 4;".into(),
+            format!("mul.wide.u32 %rd_off, %r_col, {o_elem};"),
             "add.u64 %rd_ptr, %rd_o_row, %rd_off;".into(),
         ]);
-        emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_x", vec_w);
+        if o_wide {
+            emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_x", vec_w);
+        } else {
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
+            if vec_w == 1 {
+                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_x0");
+            } else {
+                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_x");
+            }
+        }
 
         if let Some(gate) = gate {
             let scale = format!("0f{:08X}", gate.scale);
@@ -10272,7 +10261,7 @@ pub(super) fn build_attention_delta_kernel(
         // a time, zeros past the queries.
         for (what, rows, param, addr, first, wide, (words, swizzle)) in [
             ("DO", bq, "ptr_do", "%r_do_addr", 0, grad == MmaDType::Tf32, if tiled { (spec.dtype, v_swz) } else { (grad, grad_swz) }),
-            ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, true, (spec.dtype, v_swz)),
+            ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, !spec.narrow_output(), (spec.dtype, v_swz)),
         ] {
             if what == "DO" && j > 0 {
                 continue;

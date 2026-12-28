@@ -105,7 +105,7 @@ impl Stream {
         host: Option<&dyn Host>,
     ) -> Result<(), RuntimeError> {
         graph.check_communicators()?;
-        let executable = graph.give(arguments)?;
+        let (executable, ws_lease) = graph.give(arguments)?;
         let buffers = graph.buffers(arguments, &executable);
         let network = graph.network.as_ref();
         let turn = network
@@ -114,7 +114,7 @@ impl Stream {
         self.submit(
             graph.context(),
             buffers,
-            (executable.clone(), turn, graph.peers.clone()),
+            (executable.clone(), turn, graph.peers.clone(), ws_lease),
             |raw| {
                 raw.context().bind_to_thread()?;
                 let hosted = Hosted { queue: None, ranks: None, context: graph.context(), host, addresses: graph.addresses() };
@@ -141,13 +141,13 @@ impl Stream {
         ranks: Option<(&Rendezvous, usize)>,
     ) -> Result<MutexGuard<'q, Self>, RuntimeError> {
         graph.check_communicators()?;
-        let executable = graph.give(arguments)?;
+        let (executable, ws_lease) = graph.give(arguments)?;
         let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
         let mut work = lock();
         let stream = work.raw.cu_stream();
         let turn = graph.network.as_ref().map(|n| n.take(stream)).transpose()?;
         let buffers = graph.buffers(arguments, &executable);
-        let kept = (executable.clone(), turn, graph.peers.clone());
+        let kept = (executable.clone(), turn, graph.peers.clone(), ws_lease);
         let held = work.reserve(graph.context(), buffers, kept)?;
         drop(work);
         let hosted = Hosted { queue: Some(queue), ranks, context: graph.context(), host, addresses: graph.addresses() };

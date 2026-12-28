@@ -210,6 +210,7 @@ fn plan_chunk_fwd_wu_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkFwdWuLayout), RecurrencePlanError> {
+    let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::Wu)?;
     let req = spec.req;
     let layout = derive_chunk_fwd_wu_layout(req.decay, req.key_dim, req.value_dim, spec.reads)?;
@@ -404,7 +405,7 @@ fn planned_chunk_launch(
     };
     let arch = spec.target_sm;
     let (table, readout) = (table_tag(spec), spec.readout.tag());
-    let tape = if spec.token_tape { "_ht16" } else { "" };
+    let tape = spec.tape_tag();
     let spec_key = format!(
         "rime_rec_{}_{}_{}{}_c{CHUNK}_h{}k{}_dk{}_dv{}{shape}{table}{readout}{tape}{}{}{}_{arch}",
         stage.stem(),
@@ -1130,7 +1131,7 @@ fn plan_chunk_fwd_h_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkFwdHLayout), RecurrencePlanError> {
-    let facts = super::walk_facts(facts)?;
+    let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::H)?;
     let req = spec.req;
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
@@ -1791,6 +1792,7 @@ fn plan_chunk_fwd_o_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkFwdOLayout), RecurrencePlanError> {
+    let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::O)?;
     let req = spec.req;
     let (bv, layout) = value_blocks(req)
@@ -2233,6 +2235,7 @@ fn plan_chunk_wu_bwd_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkWuBwdLayout), RecurrencePlanError> {
+    let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::WuBwd)?;
     let req = spec.req;
     let layout = derive_chunk_wu_bwd_layout(req.decay, req.key_dim, req.value_dim, spec.reads)?;
@@ -3313,8 +3316,8 @@ mod tests {
         reverse.req.key_dim = 64;
         reverse.req.value_dim = 160;
         assert_eq!(stripes(reverse), 2);
-        // On a tcgen05 part the walk holds its state in registers, on warp tensor cores (`walk_facts`), and the
-        // output, no walk, a narrow block's 32 columns of tensor memory.
+        // On a tcgen05 part the walk holds its state in registers, on warp tensor cores (`chunk_facts`), and the
+        // output its products alike: neither takes tensor memory.
         let mut narrow = spec;
         narrow.target_sm = TargetSm::Sm103a;
         narrow.req.requested_value_block = 32;
@@ -3325,7 +3328,7 @@ mod tests {
         narrow.req.has_state_out = false;
         narrow.req.decay = DecayKind::PerKeyDim;
         let output = emit_recurrence_chunk_fwd_o_ptx(narrow).unwrap();
-        assert_eq!(output.tmem_columns, 32);
+        assert_eq!(output.tmem_columns, 0);
         // A single entry in a packed table fixes the number of steps even though the token
         // count is a launch parameter. Only the current chunk will occupy the ring.
         spec.req.seq_len = 40;

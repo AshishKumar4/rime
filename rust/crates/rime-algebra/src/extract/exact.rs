@@ -871,7 +871,15 @@ where
             }
             chosen_len -= 1;
             scratch.chosen[cls] = UNCHOSEN;
-            pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
+            pop_if_exhausted(
+                &mut frame_sp,
+                top_idx,
+                cls,
+                root,
+                scratch.frame_next_cand[top_idx],
+                cand_len,
+                &mut trace,
+            );
             continue;
         }
 
@@ -884,7 +892,15 @@ where
                 }
                 chosen_len -= 1;
                 scratch.chosen[cls] = UNCHOSEN;
-                pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
+                pop_if_exhausted(
+                    &mut frame_sp,
+                    top_idx,
+                    cls,
+                    root,
+                    scratch.frame_next_cand[top_idx],
+                    cand_len,
+                    &mut trace,
+                );
                 continue;
             }
         }
@@ -977,7 +993,15 @@ where
             needed_len = prev_needed_len;
             chosen_len -= 1;
             scratch.chosen[cls] = UNCHOSEN;
-            pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
+            pop_if_exhausted(
+                &mut frame_sp,
+                top_idx,
+                cls,
+                root,
+                scratch.frame_next_cand[top_idx],
+                cand_len,
+                &mut trace,
+            );
         }
     }
 

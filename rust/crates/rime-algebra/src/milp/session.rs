@@ -585,23 +585,6 @@ impl MilpSession {
         )
     }
 
-    #[cfg(test)]
-    fn build_region_cert_gadget(
-        &self,
-        spec: &RegionPriceSpec,
-        returned_choices: &BTreeMap<usize, usize>,
-        returned_cost: &ExactCost,
-    ) -> Option<(ChoiceProblem, Objective, Choice)> {
-        build_region_cert_gadget_for(
-            &self.extract_graph,
-            &self.region_works,
-            spec,
-            self.root_class,
-            returned_choices,
-            returned_cost,
-        )
-    }
-
     /// Independently certifies through Lean-proved `validate::optimal::check_optimal` or
     /// `validate::search::check_search_cover` that NO feasible rooted acyclic DAG in
     /// `self.extract_graph` has strictly cheaper canonical cost than
@@ -628,10 +611,14 @@ impl MilpSession {
         let cert_node_budget = n_nodes.saturating_mul(32).max(512);
         let verify_step_budget = n_nodes.saturating_mul(256).max(4_096);
         if let Some(ref spec) = self.region_spec {
-            return certify_region_globally_optimal(
-                &self.extract_graph,
-                &self.region_works,
+            let p = RegionCertPricing {
+                graph: &self.extract_graph,
+                region_works: &self.region_works,
                 spec,
+                root_class: self.root_class,
+            };
+            return certify_globally_optimal(
+                &self.extract_graph,
                 self.root_class,
                 returned_choices,
                 returned_cost,
@@ -639,6 +626,7 @@ impl MilpSession {
                 None,
                 cert_node_budget,
                 verify_step_budget,
+                &p,
             );
         }
         if let Some(ref cspec) = self.chunk_spec {
@@ -1748,10 +1736,9 @@ fn build_chunk_cert_gadget_for(
     )
 }
 
-/// Certifies that `returned_choices` is globally optimal for a `RegionPriceSpec` strictly through
 /// Pricing callbacks shared by [`certify_globally_optimal`] across region (`RegionPriceSpec`) and
 /// chunk (`ChunkPriceSpec`) certification paths.
-trait CertPricing {
+pub(crate) trait CertPricing {
     type Evaluator;
 
     fn choice_problem(&self) -> ChoiceProblem;
@@ -1791,7 +1778,7 @@ trait CertPricing {
 ///   monotonicity assumptions). When `allow_pruned == true` (`can_prune == true`), pruned leaves
 ///   rely on per-level subset monotonicity of `eval_partial` checked by `can_prune()`.
 #[allow(clippy::too_many_arguments)]
-fn certify_globally_optimal<P: CertPricing>(
+pub(crate) fn certify_globally_optimal<P: CertPricing>(
     graph: &ExtractGraph,
     root_class: usize,
     returned_choices: &BTreeMap<usize, usize>,
@@ -1912,11 +1899,11 @@ fn certify_globally_optimal<P: CertPricing>(
     Ok(true)
 }
 
-struct RegionCertPricing<'a> {
-    graph: &'a ExtractGraph,
-    region_works: &'a [(Work, bool, f64)],
-    spec: &'a RegionPriceSpec,
-    root_class: usize,
+pub(crate) struct RegionCertPricing<'a> {
+    pub(crate) graph: &'a ExtractGraph,
+    pub(crate) region_works: &'a [(Work, bool, f64)],
+    pub(crate) spec: &'a RegionPriceSpec,
+    pub(crate) root_class: usize,
 }
 
 impl<'a> CertPricing for RegionCertPricing<'a> {
@@ -2046,25 +2033,6 @@ impl<'a> CertPricing for ChunkCertPricing<'a> {
     fn failure(eval: &Self::Evaluator) -> Result<(), rime_facts::FactsError> {
         eval.failure()
     }
-}
-
-/// Certifies that `returned_choices` is globally optimal for a `RegionPriceSpec` via
-/// [`certify_globally_optimal`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn certify_region_globally_optimal(
-    graph: &ExtractGraph,
-    region_works: &[(Work, bool, f64)],
-    spec: &RegionPriceSpec,
-    root_class: usize,
-    returned_choices: &BTreeMap<usize, usize>,
-    returned_cost: &ExactCost,
-    oracle: Option<&dyn MilpOracle>,
-    precomputed_trace: Option<&SearchTree>,
-    cert_node_budget: usize,
-    verify_step_budget: usize,
-) -> Result<bool, AlgebraError> {
-    let p = RegionCertPricing { graph, region_works, spec, root_class };
-    certify_globally_optimal(graph, root_class, returned_choices, returned_cost, oracle, precomputed_trace, cert_node_budget, verify_step_budget, &p)
 }
 
 #[cfg(test)]
@@ -3607,9 +3575,15 @@ mod tests {
         .unwrap();
 
         // Confirm the directed-downward lower-bound gadget strictly undercuts the exact tie.
-        let (gadget_p, gadget_obj, inc_choice) = sess
-            .build_region_cert_gadget(&spec, &BTreeMap::from([(0, n_a)]), &exact_cost)
-            .expect("region cert gadget must construct");
+        let (gadget_p, gadget_obj, inc_choice) = build_region_cert_gadget_for(
+            &sess.extract_graph,
+            &sess.region_works,
+            &spec,
+            sess.root_class,
+            &BTreeMap::from([(0, n_a)]),
+            &exact_cost,
+        )
+        .expect("region cert gadget must construct");
         assert_eq!(
             certify_optimal_choice_outcome(&gadget_p, &gadget_obj, &inc_choice, Some(&NoLpOracle), 64),
             CertOutcome::Suboptimal,
@@ -3661,7 +3635,7 @@ mod tests {
         assert_eq!(outcome.total_cost, exact_cost);
 
         // Tampered search-cover witness (omitting the second alternative) must be rejected by
-        // `certify_region_globally_optimal` when `check_optimal` undercuts.
+        // `certify_globally_optimal` when `check_optimal` undercuts.
         let tampered_tree = crate::validate::search::SearchTree {
             nodes: vec![
                 crate::validate::search::SearchNode::Split(n_a),
@@ -3673,10 +3647,14 @@ mod tests {
             cycle_indptr: vec![0],
             cycle_nodes: vec![],
         };
-        let certified_tampered = certify_region_globally_optimal(
+        let pricing = RegionCertPricing {
+            graph: &g,
+            region_works: &sess.region_works,
+            spec: &spec,
+            root_class: 0,
+        };
+        let certified_tampered = certify_globally_optimal(
             &g,
-            &sess.region_works,
-            &spec,
             0,
             &BTreeMap::from([(0, n_a)]),
             &exact_cost,
@@ -3684,6 +3662,7 @@ mod tests {
             Some(&tampered_tree),
             64,
             64,
+            &pricing,
         )
         .unwrap();
         assert!(

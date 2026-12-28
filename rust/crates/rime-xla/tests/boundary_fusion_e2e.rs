@@ -105,7 +105,7 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
     };
     let opts = RewriteOptions::default();
 
-    // 1. Forward Attention BSHD transpose + sigmoid output gate.
+    // 1. Forward Attention BSHD transpose + sigmoid output gate + trailing BF16 narrow_output cast.
     {
         let mut g = Graph::default();
         let q = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 128, 8, 64]));
@@ -129,10 +129,19 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
         let gf = add_node(&mut g, Op::Convert, vec![gate], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
         let gs = add_node(&mut g, Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
         let gated = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![ob, gs], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
-        g.outputs = vec![gated, attn[1], attn[2]];
+        let narrow = add_node(&mut g, Op::Convert, vec![gated], vec![Shape::new(FusionDtype::Bf16, [2, 128, 8, 64])])[0];
+        g.outputs = vec![narrow, attn[1], attn[2]];
 
-        let plan = rewrite_graph_admitted(&g, target, &opts).expect("admit fwd attn bshd+gate");
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("admit fwd attn bshd+gate+narrow");
         assert_eq!(plan.replacements.len(), 1);
+        assert_eq!(plan.replacements[0].results[0].dtype, FusionDtype::Bf16);
+        assert!(
+            plan.replacements[0]
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "output_dtype" && matches!(v, AttrVal::Str(s) if s == "bf16")),
+            "expected output_dtype=\"bf16\" on fused attention replacement"
+        );
         compile_admitted_replacement(target, &plan.replacements[0]);
     }
 
