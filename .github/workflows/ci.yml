@@ -158,7 +158,7 @@ jobs:
                       "Kani harnesses (rime-algebra)": "algebra-proofs",
                       "Kani harnesses (the other crates)": "crate-proofs",
                       "Aeneas Lean 4 proofs & audit": "lean",
-                      "Runtime / Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4": "runtime"}[$n])
+                      "Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4": "runtime"}[$n])
                   | select(.)'
               done
             done
@@ -638,4 +638,7 @@ jobs:
     name: Runtime
     needs: passed
     if: ${{ !cancelled() && !inputs.upload_artifacts && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'runtime') && (!inputs.job || inputs.job == 'all') }}
+    concurrency:
+      group: runtime-lane-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
     uses: ./.github/workflows/runtime.yml

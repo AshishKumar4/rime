@@ -8,10 +8,10 @@ on:
 permissions:
   contents: read
 
-# A newer run of a branch, main included, ends an older one, as the account's jobs are shared with Dew's trains.
+# A newer run of a branch ends an older one, as the account's jobs are shared with Dew's trains; main's goes to its end.
 concurrency:
   group: runtime-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   runtime:
