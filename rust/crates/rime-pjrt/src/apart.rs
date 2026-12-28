@@ -45,8 +45,9 @@ pub(crate) fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
     }
 }
 
-/// `viewable` and what anywhere in `program` only names one of them otherwise ([`renamed`]), as the stack a scan takes
-/// is often its argument without the leading dimension of one that the argument has.
+/// `viewable` and what anywhere in `program` only names one of them otherwise ([`renamed`] or
+/// through `Op::Barrier` for provenance only), as the stack a scan takes is often its argument
+/// without the leading dimension of one that the argument has.
 fn named(program: &Program, viewable: &HashSet<Value>) -> HashSet<Value> {
     let mut named = viewable.clone();
     let mut grew = true;
@@ -55,6 +56,12 @@ fn named(program: &Program, viewable: &HashSet<Value>) -> HashSet<Value> {
         for node in program.bodies.iter().flat_map(|body| &body.nodes) {
             if renamed(node, &program.values).is_some_and(|of| named.contains(&of)) {
                 grew |= named.insert(node.results[0]);
+            } else if matches!(node.op, Op::Barrier) {
+                for (&of, &to) in node.operands.iter().zip(&node.results) {
+                    if named.contains(&of) {
+                        grew |= named.insert(to);
+                    }
+                }
             }
         }
     }
@@ -71,10 +78,20 @@ fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value
         return false;
     }
     let made: HashMap<Value, &Node> = turn.nodes.iter().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
-    // What a value is the bytes of, through what only names them otherwise.
+    // What a value is the bytes of, through what only names them otherwise (including `Op::Barrier`
+    // for provenance only; the barrier node and its ordering stay intact).
     let source = |mut value: Value| {
-        while let Some(of) = made.get(&value).and_then(|node| renamed(node, values)) {
-            value = of;
+        while let Some(node) = made.get(&value) {
+            if let Some(of) = renamed(node, values) {
+                value = of;
+            } else if matches!(node.op, Op::Barrier)
+                && let Some(pos) = node.results.iter().position(|&r| r == value)
+                && let Some(&of) = node.operands.get(pos)
+            {
+                value = of;
+            } else {
+                break;
+            }
         }
         value
     };
