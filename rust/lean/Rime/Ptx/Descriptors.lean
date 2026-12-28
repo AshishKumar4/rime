@@ -185,7 +185,8 @@ private theorem field_ofNat (n lo w : Nat) (hn : n < 2 ^ 64) (hlo : lo < 64) :
 
 /-- How `wgmma` and `tcgen05.mma` read the fields of `d`, whose value is `F`. -/
 private theorem decode_fields (d : Std.U64) (start_addr lbo sbo : Std.U32) (base_off : Std.U8)
-    (swz : _root_.rime_cute.swizzle.SwizzleMode) (extra : Nat) (hextra : extra = 0 ∨ extra = 2 ^ 46)
+    (swz : _root_.rime_cute.swizzle.SwizzleMode) (extra : Nat)
+    (hextra : extra = 0 ∨ extra = 2 ^ 46 ∨ extra = 2 ^ 46 + 2 ^ 52)
     (hd : d.val = start_addr.val / 16 % 2 ^ 14 + lbo.val / 16 % 2 ^ 14 * 2 ^ 16 + sbo.val / 16 % 2 ^ 14 * 2 ^ 32 +
       base_off.val % 8 * 2 ^ 49 + swizzleCode swz * 2 ^ 62 + extra) :
     NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val) = descOf start_addr lbo sbo base_off swz := by
@@ -226,10 +227,47 @@ theorem encode_tcgen05_smem_desc_spec
   have hversion : d.val / 2 ^ 46 % 2 ^ 3 = 1 := by rw [hd]; omega
   have habsolute : d.val / 2 ^ 52 % 2 ^ 1 = 0 := by rw [hd]; omega
   have hmode : d.val / 2 ^ 61 % 2 ^ 3 = 2 * swizzleCode swz := by rw [hd]; omega
-  have hdecode := decode_fields d start_addr lbo sbo base_off swz (2 ^ 46) (Or.inr rfl) hd
+  have hdecode := decode_fields d start_addr lbo sbo base_off swz (2 ^ 46) (Or.inr (Or.inl rfl)) hd
   unfold NV.Async.Tcgen05.sdesc
   rw [f 46 3 (by decide), f 52 1 (by decide), f 61 3 (by decide), hversion, habsolute, hmode]
   cases swz <;> simp [swizzleCode, hdecode] <;> rfl
+
+/-- Blackwell K96 absolute-leading `tcgen05` descriptor packs the same `descOf` fields (with `second_buf` in the
+leading field and `base_off = 0`), sets version bits `46..48` to `0b001`, sets absolute bit `52` to `1`, and encodes
+the same swizzle mode bits `61..63`. -/
+theorem encode_tcgen05_smem_desc_abs_spec
+    (start_addr second_buf sbo : Std.U32) (swz : _root_.rime_cute.swizzle.SwizzleMode) :
+    _root_.rime_cute.swizzle.encode_tcgen05_smem_desc_abs start_addr second_buf sbo swz ⦃ d =>
+      NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val) = descOf start_addr second_buf sbo 0#u8 swz ∧
+      NV.Async.Wgmma.field (UInt64.ofNat d.val) 46 3 = 1 ∧
+      NV.Async.Wgmma.field (UInt64.ofNat d.val) 52 1 = 1 ∧
+      NV.Async.Wgmma.field (UInt64.ofNat d.val) 61 3 = 2 * swizzleCode swz ⦄ := by
+  unfold _root_.rime_cute.swizzle.encode_tcgen05_smem_desc_abs
+  apply WP.spec_bind (encode_tcgen05_smem_desc_val start_addr second_buf sbo 0#u8 swz)
+  intro base hbase
+  have h0u8 : (0#u8).val = 0 := rfl
+  rw [h0u8] at hbase
+  have hsw := swizzleCode_lt swz
+  have hbit52 : (base.val / 2 ^ 52) % 2 = 0 := by rw [hbase]; omega
+  step as ⟨bit52, hbit52_val⟩
+  have hb52 : bit52.val = 2 ^ 52 := by
+    rw [hbit52_val, U64.size_def, U64.numBits_def, UScalarTy.U64_numBits_eq, Nat.shiftLeft_eq]
+    decide
+  have hor : (base ||| bit52).val = base.val + 2 ^ 52 := by
+    rw [UScalar.val_or, hb52]
+    exact nat_or_pow2_eq_add base.val 52 hbit52
+  set d := base ||| bit52
+  have hd : d.val = start_addr.val / 16 % 2 ^ 14 + second_buf.val / 16 % 2 ^ 14 * 2 ^ 16 +
+      sbo.val / 16 % 2 ^ 14 * 2 ^ 32 + (0#u8).val % 8 * 2 ^ 49 +
+      swizzleCode swz * 2 ^ 62 + (2 ^ 46 + 2 ^ 52) := by
+    rw [hor, hbase, h0u8]; omega
+  have hlt : d.val < 2 ^ 64 := by scalar_tac
+  have f := fun lo w (h : lo < 64) => field_ofNat d.val lo w hlt h
+  refine ⟨decode_fields d start_addr second_buf sbo 0#u8 swz (2 ^ 46 + 2 ^ 52) (Or.inr (Or.inr rfl)) hd,
+    ?_, ?_, ?_⟩
+  · rw [f 46 3 (by decide), hd, h0u8]; omega
+  · rw [f 52 1 (by decide), hd, h0u8]; omega
+  · rw [f 61 3 (by decide), hd, h0u8]; omega
 
 /-- Without a base offset, nvgpu-lean reads element `(mn, k)` of a matrix by rows of K, under a swizzle of span `W`
 and a stride offset of 8 rows of it, where a TMA copy of rows `W` bytes wide stores the byte row `mn` holds `k`

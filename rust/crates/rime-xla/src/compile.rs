@@ -23,6 +23,7 @@ use rime_ptx::ptxas::assemble_ptx;
 
 use crate::stage4_attention::{Stage4AttentionKind, Stage4AttentionPlan};
 use crate::stage4_bits::BitsPlan;
+use crate::stage4_indexer::IndexerPlan;
 use crate::stage4_families::{
     MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan, compile_stage4_family_kernel,
 };
@@ -262,6 +263,12 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
         Some(PlanDescription {
             family: "attention",
             arithmetic: None,
+        })
+    } else if inner.starts_with(crate::stage4_indexer::MAGIC_STAGE4_INDEXER_PLAN) {
+        let plan = IndexerPlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "attention",
+            arithmetic: Some(mma_dtype_arithmetic(plan.spec.dtype)),
         })
     } else if inner.starts_with(crate::stage4_recurrence::MAGIC_STAGE4_RECURRENCE_PLAN) {
         let plan = Stage4RecurrencePlan::decode(inner).ok()?;
@@ -544,6 +551,8 @@ fn compile_kernel_with_abi_uncached(req: &CompileKernelRequest) -> Result<Compil
         crate::stage4_walk::compile_stage4_walk_kernel(req)?
     } else if inner.starts_with(crate::stage4_bits::MAGIC_STAGE4_BITS_PLAN) {
         crate::stage4_bits::compile_stage4_bits_kernel(req)?
+    } else if inner.starts_with(crate::stage4_indexer::MAGIC_STAGE4_INDEXER_PLAN) {
+        crate::stage4_indexer::compile_stage4_indexer_kernel(req)?
     } else {
         return Err(XlaError::Wire(
             "unknown Rime backend_config plan magic header".into(),

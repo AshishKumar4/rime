@@ -11,6 +11,7 @@
 //! other along the axes of the mesh that it does not name.
 
 mod choose;
+mod composite;
 mod lower;
 mod pbqp;
 mod rules;
@@ -57,6 +58,7 @@ pub(crate) fn partition(
     hoist: bool,
 ) -> Result<Local, Error> {
     let mut program = flat(program)?;
+    composite::validate_composite_contracts(&program)?;
     // One may be in another's definition.
     loop {
         let places = over_devices(&program);

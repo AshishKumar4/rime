@@ -300,23 +300,42 @@ mod tests {
     /// Whatever is done to a module, reading it ends in a module or an error.
     #[test]
     fn damaged_modules_never_panic() {
-        for name in crate::fixtures::NAMES {
-            for file in [format!("{name}.1.27.3.mixed.mlirbc"), format!("{name}.generic.mlir")] {
-                let whole = crate::fixtures::read(&file);
-                for end in 0..whole.len() {
-                    let _ = module(&whole[..end]);
-                }
-                for at in 0..whole.len() {
-                    for change in [0x00, 0x01, 0x7f, 0x80, 0xff] {
-                        let mut damaged = whole.clone();
-                        damaged[at] ^= change;
-                        let _ = module(&damaged);
-                        damaged[at] = change;
-                        let _ = module(&damaged);
-                    }
-                }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let files: Vec<String> = crate::fixtures::NAMES
+            .iter()
+            .flat_map(|name| [format!("{name}.1.27.3.mixed.mlirbc"), format!("{name}.generic.mlir")])
+            .collect();
+        let next = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(files.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let files = &files;
+                    let next = &next;
+                    scope.spawn(move || {
+                        while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let whole = crate::fixtures::read(file);
+                            for end in 0..whole.len() {
+                                let _ = module(&whole[..end]);
+                            }
+                            for at in 0..whole.len() {
+                                for change in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+                                    let mut damaged = whole.clone();
+                                    damaged[at] ^= change;
+                                    let _ = module(&damaged);
+                                    damaged[at] = change;
+                                    let _ = module(&damaged);
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("damaged_modules_never_panic worker panicked");
             }
-        }
+        });
     }
 
     /// Scalar `i1` attributes (`1 : i1`, `0 : i1`) normalize through `scalar_integer` identically

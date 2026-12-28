@@ -2985,24 +2985,24 @@ pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<S
 
 /// The gate's registers `emit_gate_act` takes, with those its callers add.
 pub(super) const GATE_ACT_F32S: [&str; 8] = ["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gn", "%f_gt0", "%f_gt1", "%f_gt2"];
-pub(super) const GATE_ACT_PREDS: [&str; 2] = ["%p_gz", "%p_gneg"];
+pub(super) const GATE_ACT_PREDS: [&str; 1] = ["%p_gneg"];
 
 /// Emits the gate's activation of `%f_gx` into `%f_ga` and, with `slope`, its derivative into `%f_gd`, in `f32`. All follow
 /// from `u = e^(-|x|)` (`2^(-|x|)` for the base-2 softplus) without cancelling: `σ(|x|) = 1 / (1 + u)` and `σ(-|x|) = u σ(|x|)`,
 /// so a sigmoid's slope `σ(x) σ(-x)` and a SiLU's `σ(x) (1 + x σ(-x))` keep their tails (at `x = 17`, `4.1e-8`, not 0). A
-/// softplus adds to `max(x, 0)` the log of `1 + u`, which `log1p`'s identity `log(1 + u) u / ((1 + u) - 1)` keeps exact
-/// where `1 + u` rounds; its slope is `σ(x)` (of `x ln 2` for base 2, which the same `u` gives).
+/// softplus adds to `max(x, 0)` the log of `1 + u` to its own size (`emit_log1p_unit_f32`), however small `u`; its slope is
+/// `σ(x)` (of `x ln 2` for base 2, which the same `u` gives).
 pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
     let base2 = act == GateAct::Softplus2;
     body.extend([
         "abs.f32 %f_gt0, %f_gx;".into(),
         format!("mul.f32 %f_gt0, %f_gt0, {};", if base2 { "0fBF800000" } else { "0fBFB8AA3B" }),
         "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
-        "add.f32 %f_gt1, %f_gt0, 0f3F800000;".into(),
     ]);
     // `%f_gs = σ(x)` and `%f_gn = σ(-x)`.
     let sigmoids = |body: &mut Vec<String>| {
         body.extend([
+            "add.f32 %f_gt1, %f_gt0, 0f3F800000;".into(),
             "rcp.approx.ftz.f32 %f_gs, %f_gt1;".into(),
             "mul.f32 %f_gn, %f_gt0, %f_gs;".into(),
             "setp.lt.f32 %p_gneg, %f_gx, 0f00000000;".into(),
@@ -3031,9 +3031,7 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
                 sigmoids(body);
                 body.push("mov.f32 %f_gd, %f_gs;".into());
             }
-            crate::codegen::rows::primitives::emit_log1p_unit_f32(
-                body, "%f_gt0", "%f_gt1", "%f_gt2", "%p_gz", base2,
-            );
+            crate::codegen::rows::primitives::emit_log1p_unit_f32(body, "%f_gt0", "%f_gt1", "%f_gt2", base2);
             body.extend(["max.f32 %f_ga, %f_gx, 0f00000000;".into(), "add.f32 %f_ga, %f_ga, %f_gt1;".into()]);
         }
     }

@@ -667,7 +667,111 @@ impl Loops {
         self.outputs.extend(other.outputs);
         self.in_place.extend(other.in_place.into_iter().map(|(output, input)| (output + first, inputs[input])));
         self.scalars.extend(other.scalars);
+        self.share_same_grid_parts();
         self
+    }
+
+    /// Source and destination of a part that only moves bytes (a bare `Load` or same-width
+    /// `Bitcast(Load)`). Shared by zero-copy bank assembly (`fuse::assembled`) and
+    /// `share_same_grid_parts` so assembled copies are never absorbed into sibling compute parts.
+    pub fn copy_indices<'a>(&self, part: &'a Part) -> Option<(usize, &'a Index, &'a Index)> {
+        let [Store { output, at, of, when: None, by: None, .. }] = &part.stores[..] else {
+            return None;
+        };
+        let from = match &part.nodes[*of] {
+            Node::Bitcast(_, of) => &part.nodes[*of],
+            node => node,
+        };
+        let Node::Load { input, at: from } = from else {
+            return None;
+        };
+        let same_width = self.inputs[*input].ty.bytes() == self.outputs[*output].ty.bytes();
+        (same_width && part.fold.is_none()).then_some((*input, from, at))
+    }
+
+    fn part_shareable(&self, part: &Part) -> bool {
+        if part.fold.is_some() || part.stores.is_empty() || self.copy_indices(part).is_some() {
+            return false;
+        }
+        let counters: Vec<Index> = (0..part.dims.len()).map(Index::dim).collect();
+        let linear = Index::ravel(&counters, &part.dims).over(&part.dims);
+        // Unconditional 1:1 linear stores (`by: None, when: None`) write distinct elements per step
+        // regardless of the scatter-only `unique` flag (which `Open::put` leaves `false`).
+        part.stores.iter().all(|s| {
+            s.by.is_none() && s.when.is_none() && s.at.over(&part.dims) == linear
+        })
+    }
+
+    fn tensor_loads(&self, part: &Part) -> Vec<(usize, Index)> {
+        part.nodes
+            .iter()
+            .filter_map(|node| {
+                let Node::Load { input, at } = node else { return None };
+                let ok = self.inputs[*input].count > 1
+                    && !at.depends(&|atom| matches!(atom, index::Atom::Start(..)));
+                ok.then(|| (*input, at.over(&part.dims)))
+            })
+            .collect()
+    }
+
+    fn parts_share_tensor_load(&self, a: &Part, b: &Part) -> bool {
+        let a_loads: std::collections::HashSet<(usize, Index)> = self.tensor_loads(a).into_iter().collect();
+        !a_loads.is_empty() && self.tensor_loads(b).iter().any(|load| a_loads.contains(load))
+    }
+
+    fn simplified_vector_lanes(&self, part: &Part) -> u64 {
+        let mut simplified = part.clone();
+        simplified.simplify();
+        write::non_folding_lanes(&simplified, &self.inputs, &self.outputs)
+    }
+
+    /// Merges same-grid non-folding dense-linear parts that share at least one non-scalar tensor
+    /// load via [`Part::together`], eliminating duplicate HBM reads and shared subexpressions
+    /// (such as `sigmoid(gate)` across SwiGLU backward `d_gate` and `d_up`) without degrading
+    /// post-simplification 16-byte vectorization.
+    fn share_same_grid_parts(&mut self) {
+        let mut i = 0;
+        while i < self.parts.len() {
+            if !self.part_shareable(&self.parts[i]) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < self.parts.len() {
+                if self.parts[j].dims == self.parts[i].dims
+                    && self.part_shareable(&self.parts[j])
+                    && self.parts_share_tensor_load(&self.parts[i], &self.parts[j])
+                {
+                    let combined = Part::together(&[&self.parts[i], &self.parts[j]]);
+                    let kept_vec = self.simplified_vector_lanes(&combined)
+                        >= self
+                            .simplified_vector_lanes(&self.parts[i])
+                            .max(self.simplified_vector_lanes(&self.parts[j]));
+                    let alias_ok = if !kept_vec {
+                        false
+                    } else if self.in_place.is_empty() {
+                        true
+                    } else {
+                        let cand: Vec<Part> = self
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, _)| k != j)
+                            .map(|(k, p)| if k == i { combined.clone() } else { p.clone() })
+                            .collect();
+                        self.in_place.iter().all(|&(o, inp)| self.can_update_in(o, inp, &cand))
+                    };
+                    if alias_ok {
+                        self.parts[i] = combined;
+                        self.parts.remove(j);
+                        j = i + 1;
+                        continue;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
     }
 
     /// Try to give one more result its input's storage. If several parts read the same

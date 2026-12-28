@@ -24,6 +24,20 @@ open rime_ptx
 variable [Division]
 set_option linter.concreteInstances false
 
+/-- [core::num::{i32}::rem_euclid]:
+    Source: '/rustc/library/core/src/num/int_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
+    Name pattern: [core::num::{i32}::rem_euclid]
+    Visibility: public -/
+@[rust_fun "core::num::{i32}::rem_euclid"]
+axiom core.num.I32.rem_euclid : Std.I32 → Std.I32 → Result Std.I32
+
+/-- [core::num::{i128}::unsigned_abs]:
+    Source: '/rustc/library/core/src/num/int_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
+    Name pattern: [core::num::{i128}::unsigned_abs]
+    Visibility: public -/
+@[rust_fun "core::num::{i128}::unsigned_abs"]
+axiom core.num.I128.unsigned_abs : Std.I128 → Result Std.U128
+
 /-- [core::num::{i128}::div_euclid]:
     Source: '/rustc/library/core/src/num/int_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{i128}::div_euclid]

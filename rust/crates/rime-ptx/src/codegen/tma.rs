@@ -1160,6 +1160,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
 
 /// Emits contiguous swizzle-atom `cp.async.bulk.tensor` loads covering `inner_elems` elements
 /// across `rows` rows (e.g. splitting `head_dim=128` BF16 into two `64`-elem `128B` atoms).
+#[cfg(not(rime_auditor))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tma_tile_atoms(
     body: &mut Vec<String>,

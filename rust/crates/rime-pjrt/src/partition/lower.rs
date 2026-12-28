@@ -10,13 +10,14 @@ use std::collections::{BTreeSet, HashMap};
 use rime_algebra::sharding::{CollectiveOp, ShardingSpec, plan_reshard};
 
 use super::choose::{Held, Layout, Site, Spec, own_axes, spec};
+use super::composite::scaled_composite_attrs;
 use super::rules::{Dims, Role};
 use crate::Error;
 use crate::composed::Maker;
 use crate::exchange::{Exchange, Kind};
 use crate::number::{Element, Number};
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Program, Scatter, Shape, Value,
+    Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Origin, Program, Scatter, Shape, Value,
     is_worth_nothing, nothing,
 };
 use crate::sharding::{Grid, name};
@@ -372,7 +373,7 @@ impl Writer<'_> {
                 op
             }
             Op::Reduce { dims, body } => {
-                let body = self.copy(*body, &HashMap::new(), along);
+                let body = self.copy(*body, &HashMap::new(), along, &[]);
                 if folds {
                     let count = node.results.len();
                     for (nth, by) in by.iter().enumerate() {
@@ -387,7 +388,7 @@ impl Writer<'_> {
                 }
                 Op::Reduce { dims: dims.clone(), body }
             }
-            Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, &HashMap::new(), along) },
+            Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, &HashMap::new(), along, &[]) },
             Op::Scatter(scatter) => {
                 let whole = self.from.values[node.operands[0]].dims.clone();
                 let part = self.to.values[operands[0]].dims.clone();
@@ -404,27 +405,53 @@ impl Writer<'_> {
                 Op::Scatter(Scatter { to: whole_slices(&scatter.to, &whole, &part), ..scatter.clone() })
             }
             Op::Composite(composite) => {
+                let sizes: Vec<u64> = site.rule.factors.iter().map(|f| f.size).collect();
                 let function = &self.from.functions[composite.function];
-                let body = self.copy(function.body, &site.rule.inside, along);
+                let orig_body = &self.from.bodies[function.body];
+                let body = self.copy(function.body, &site.rule.inside, along, &sizes);
+                let attrs = scaled_composite_attrs(
+                    composite,
+                    orig_body,
+                    &node.operands,
+                    &operands,
+                    &self.from.values,
+                    &self.to.values,
+                    &site.rule.inside,
+                    along,
+                    &sizes,
+                    self.grid,
+                );
                 self.to.functions.push(Function { body, ..function.clone() });
-                Op::Composite(Composite { function: self.to.functions.len() - 1, ..composite.clone() })
+                Op::Composite(Composite { function: self.to.functions.len() - 1, attrs, ..composite.clone() })
             }
             op => op.clone(),
         };
+        // Keep narrow (`Bf16`/`F16`) folded grouped products and their contracting reduction in F32
+        // (sharing `Site::folded_result_element` with PBQP pricing) so partial sums never round or
+        // overflow in 16-bit before reducing across ranks; narrow once after contracted axes reduce.
+        let widen_to = (node.results.len() == 1)
+            .then(|| site.folded_result_element(division, &made[0], self.held(node.results[0])))
+            .flatten();
         let parts = |writer: &mut Self, held: &Held, value: &Value| {
             let shape = &writer.from.values[*value];
-            let (element, dims) = (shape.element, writer.part(shape, &held.dims));
+            let element = widen_to.unwrap_or(shape.element);
+            let dims = writer.part(shape, &held.dims);
             writer.value(element, dims)
         };
         let results: Vec<Value> = made.iter().zip(&node.results).map(|(held, value)| parts(self, held, value)).collect();
         self.scopes[scope].nodes.push(Node { op, operands: operands.clone(), results: results.clone(), captures: Vec::new() });
-        for (nth, (value, mut own)) in node.results.iter().zip(results).enumerate() {
+        for (nth, (value, local_res)) in node.results.iter().zip(results).enumerate() {
             let (shape, to) = (self.from.values[*value].clone(), self.held(*value).clone());
             // As it is to be, but for what are to be shares and are none yet.
             let between = Held { dims: to.dims.clone(), shares: made[nth].kept(&to) };
+            let mut own = local_res;
             if let Op::Iota { dim } = &node.op {
                 own = self.count_on(scope, own, *dim, &made[nth].dims[*dim]);
             }
+            let exchange_shape = match widen_to {
+                Some(element) => Shape { element, dims: shape.dims.clone() },
+                None => shape.clone(),
+            };
             own = match (&node.op, found) {
                 (Op::Gather(gather), Some(has)) => {
                     let dims = self.to.values[own].dims.clone();
@@ -432,8 +459,12 @@ impl Writer<'_> {
                     let has = self.op(scope, Op::Broadcast { dims: places }, &[has], (Element::Pred, dims));
                     self.brought(scope, (own, has), shape.clone(), &made[nth], &between)?
                 }
-                _ => self.exchanged(scope, own, &shape, &made[nth], &between)?,
+                _ => self.exchanged(scope, own, &exchange_shape, &made[nth], &between)?,
             };
+            if widen_to.is_some() {
+                let dims = self.to.values[own].dims.clone();
+                own = self.op(scope, Op::Convert, &[own], (shape.element, dims));
+            }
             if apart {
                 // It is split as the operand was to be, which is as the operation made it.
                 let before = self.get(node.operands[0], &between)?;
@@ -447,6 +478,18 @@ impl Writer<'_> {
                 own = self.op(scope, Op::Binary(by[nth]), &[own, init], (element, dims));
             }
             own = self.exchanged(scope, own, &shape, &between, &to)?;
+            if own != local_res
+                && let Some(origin) = self.from.origins.get(value)
+            {
+                let work_origin = Origin {
+                    name: origin.name.clone(),
+                    source: origin.source.clone(),
+                    names: Vec::new(),
+                };
+                if work_origin != Origin::default() {
+                    self.to.origins.entry(local_res).or_insert(work_origin);
+                }
+            }
             self.know(*value, to, own);
         }
         Ok(())
@@ -519,8 +562,8 @@ impl Writer<'_> {
 
     /// Body `of`, which uses nothing from around it, as it is but for the extents of its values, whose dimensions are the
     /// factors that `inside` has.
-    fn copy(&mut self, of: usize, inside: &HashMap<Value, Dims>, along: &[Vec<usize>]) -> usize {
-        self.copy_in(of, &mut HashMap::new(), inside, along)
+    fn copy(&mut self, of: usize, inside: &HashMap<Value, Dims>, along: &[Vec<usize>], sizes: &[u64]) -> usize {
+        self.copy_in(of, &mut HashMap::new(), inside, along, sizes)
     }
 
     /// The same of a body in others, whose values have `names` already.
@@ -530,6 +573,7 @@ impl Writer<'_> {
         names: &mut HashMap<Value, Value>,
         inside: &HashMap<Value, Dims>,
         along: &[Vec<usize>],
+        sizes: &[u64],
     ) -> usize {
         let Body { args, nodes, results } = &self.from.bodies[of];
         let mut define = |writer: &mut Self, value: &Value| {
@@ -547,19 +591,35 @@ impl Writer<'_> {
             nodes.iter().map(|node| node.results.iter().map(|value| define(self, value)).collect()).collect();
         let mut written = Vec::with_capacity(nodes.len());
         for (node, results) in nodes.iter().zip(ends) {
+            let operands: Vec<Value> = node.operands.iter().map(|value| names[value]).collect();
             let op = match &node.op {
                 Op::While { condition, body } => {
-                    let condition = self.copy_in(*condition, names, inside, along);
-                    Op::While { condition, body: self.copy_in(*body, names, inside, along) }
+                    let condition = self.copy_in(*condition, names, inside, along, sizes);
+                    Op::While { condition, body: self.copy_in(*body, names, inside, along, sizes) }
                 }
-                Op::Case { bodies } => Op::Case { bodies: bodies.iter().map(|body| self.copy_in(*body, names, inside, along)).collect() },
-                Op::Reduce { dims, body } => Op::Reduce { dims: dims.clone(), body: self.copy(*body, inside, along) },
-                Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, inside, along) },
+                Op::Case { bodies } => Op::Case {
+                    bodies: bodies.iter().map(|body| self.copy_in(*body, names, inside, along, sizes)).collect(),
+                },
+                Op::Reduce { dims, body } => Op::Reduce { dims: dims.clone(), body: self.copy(*body, inside, along, sizes) },
+                Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, inside, along, sizes) },
                 Op::Composite(composite) => {
                     let function = &self.from.functions[composite.function];
-                    let body = self.copy(function.body, inside, along);
+                    let orig_body = &self.from.bodies[function.body];
+                    let body = self.copy(function.body, inside, along, sizes);
+                    let attrs = scaled_composite_attrs(
+                        composite,
+                        orig_body,
+                        &node.operands,
+                        &operands,
+                        &self.from.values,
+                        &self.to.values,
+                        inside,
+                        along,
+                        sizes,
+                        self.grid,
+                    );
                     self.to.functions.push(Function { body, ..function.clone() });
-                    Op::Composite(Composite { function: self.to.functions.len() - 1, ..composite.clone() })
+                    Op::Composite(Composite { function: self.to.functions.len() - 1, attrs, ..composite.clone() })
                 }
                 Op::Gather(gather) => {
                     let of = &self.to.values[names[&node.operands[0]]].dims;
@@ -573,7 +633,6 @@ impl Writer<'_> {
                 }
                 op => op.clone(),
             };
-            let operands = node.operands.iter().map(|value| names[value]).collect();
             written.push(Node { op, operands, results, captures: Vec::new() });
         }
         let results = results.iter().map(|value| names[value]).collect();

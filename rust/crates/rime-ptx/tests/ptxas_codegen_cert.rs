@@ -6,6 +6,8 @@
 //! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
@@ -83,6 +85,29 @@ type Version = (u32, u32, u32);
 struct Report {
     failures: Vec<String>,
 }
+
+impl Report {
+    /// Adds what `certify` finds of each of `cases`, of which each core takes the next.
+    fn each<T: Sync>(&mut self, cases: &[T], certify: impl Fn(&T) -> Report + Sync) {
+        let next = AtomicUsize::new(0);
+        let of_a_core = || {
+            let mut failures = Vec::new();
+            while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                failures.extend(certify(case).failures);
+            }
+            failures
+        };
+        thread::scope(|scope| {
+            let cores = thread::available_parallelism().expect("the cores").get().min(cases.len());
+            let running: Vec<_> = (0..cores).map(|_| scope.spawn(of_a_core)).collect();
+            self.failures.extend(running.into_iter().flat_map(|core| core.join().expect("a core's cases")));
+        });
+    }
+}
+
+/// A target of each family of processors that kernels are emitted for apart.
+const TARGETS: [TargetSm; 6] =
+    [TargetSm::Sm80, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a];
 
 /// Certify one kernel family against `ptxas`.
 fn accepted(certify: fn(&Path, Version) -> Report) {
@@ -628,9 +653,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_fwd_1cta_sm103a", TargetSm::Sm103a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_sm120a", TargetSm::Sm120a, 64, 64, 64, 2, 1, false, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, stages, cluster, g2, swz) in fwd_cases {
+    report.each(&fwd_cases, |&(label, sm, bq, bkv, hd, stages, cluster, g2, swz)| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -791,7 +817,7 @@ ptxas: &Path, version: Version) -> Report {
         // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
         // each its own scales of its query and keys, quantized.
         if g2 {
-            continue;
+            return report;
         }
         let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
         for (form, surface, splits) in [
@@ -1013,7 +1039,8 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_decode: {e}"));
             check_clean_cubin(&format!("{label}_mla_decode"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
-    }
+        report
+    });
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
         let fp8_bkv16 = AttentionCodegenSpec {
@@ -1058,9 +1085,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, swz) in bwd_cases {
+    report.each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz)| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -1273,7 +1301,8 @@ ptxas: &Path, version: Version) -> Report {
                 check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
             }
         }
-    }
+        report
+    });
     // Hopper warp-specialized FA3 backward: 64x128 2-WG KV-split (3-stage overlapped, D=64/128)
     // and 64x64 2-WG col-split single-pass D=256 (0 B spills under setmaxnreg 40 / 232).
     if ptxas_supports_target(version, TargetSm::Sm90a) {
@@ -1899,6 +1928,49 @@ ptxas: &Path, version: Version) -> Report {
             gqa_ratio: 1,
             swizzle: SwizzleMode::B128,
             surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+    }
+    // Blackwell `cta_group::2` single-pass 128x128 backward (`D=256 st=1`, `D=128 st=2`) and Hopper
+    // `64x128 st=2` `split_grads=true` (dedicated `dQ` SMEM buffer) compile spill-free under ptxas.
+    for (sm, bq, hd, st, cg2, split_grads) in [
+        (TargetSm::Sm100a, 128u32, 256u32, 1u32, true, false),
+        (TargetSm::Sm103a, 128, 256, 1, true, false),
+        (TargetSm::Sm103a, 128, 128, 2, true, false),
+        (TargetSm::Sm90a, 64, 128, 2, false, true),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let tag = if cg2 { "pair" } else { "split_grads" };
+        let label = format!("attn_bwd_{tag}_d{hd}_st{st}_{}", sm.ptx_arch_name().unwrap_or("sm"));
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: bq,
+            block_kv: 128,
+            head_dim: hd,
+            value_dim: hd,
+            stages: st,
+            cluster_ctas: if cg2 { 2 } else { 1 },
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: cg2,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 8,
+                split_grads,
+                ..AttentionSurface::default()
+            },
             kv_splits: 1,
             packed_heads: 1,
         };
@@ -2549,16 +2621,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         requested_stages: 0,
         requested_splits: 0,
     };
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -4141,7 +4207,8 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
-    }
+        report
+    });
     if ptxas_supports_target(version, TargetSm::Sm86) {
         // A10 (sm_86) wide vocabulary head planned through the cost search must emit a 0 B spill cubin.
         let vocab_head_sm86 = emit_stage4_gemm_ptx(Stage4GemmSpec {
@@ -4552,16 +4619,10 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
     let mut report = Report::default();
 
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -5051,7 +5112,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-    }
+        report
+    });
     report
 }
 
@@ -5230,16 +5292,10 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             scalars: Vec::new(),
         },
     ));
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         for (label, kernel) in &kernels {
             let kernel = loops::emit(kernel, sm).unwrap_or_else(|why| panic!("{label} ({sm}): {why}"));
@@ -5274,6 +5330,80 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 left = pass.left(left);
             }
         }
-    }
+        // Lightning indexer scores (`rime.indexer_scores`): dense/paged prefill & decode, head-count invariance
+        // (`H ∈ {8, 16, 64}` at `32768×8192`: flat shared bytes, registers `<= H=8`, 0 spills, 0 frame),
+        // decode tile sizing (`S=1 <= S=16 < S=64`), and wide `D=320` K-resident QSA on `Sm103a`.
+        use rime_ptx::codegen::attention::indexer::{
+            IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+            plan_indexer_scores_with_facts,
+        };
+        let cert_indexer = |report: &mut Report,
+                            label: &str,
+                            dtype: MmaDType,
+                            shape: (u32, u32, u32, u32),
+                            keys_chunk: (u32, u32),
+                            paged: Option<IndexerPages>,
+                            flags: (Option<IndexerIntKind>, Option<IndexerIntKind>, bool)|
+         -> (u32, u32, u32, bool, Option<u32>) {
+            let spec = IndexerScoresSpec::new(sm, dtype, shape, keys_chunk, paged, flags);
+            let plan = plan_indexer_scores_with_facts(spec, facts)
+                .unwrap_or_else(|why| panic!("{label} ({sm}): {why:?}"));
+            let lp = plan.launch_plan;
+            let tag = format!("{label}_q{}k{}{}", lp.block_q, lp.block_kv, if lp.gqa_packed_q { "p" } else { "" });
+            let k = emit_indexer_scores_ptx_with_facts(spec, facts)
+                .unwrap_or_else(|why| panic!("{tag} ({sm}): {why:?}"));
+            let regs = check_clean_cubin(&tag, &k, sm, &k.symbol, ptxas, &scratch, report);
+            (k.formal_abi.smem_bytes, lp.block_q, lp.block_kv, lp.gqa_packed_q, regs)
+        };
+        let s32 = Some(IndexerIntKind::S32);
+        let pg_split = IndexerPages { num_pages: 32, page_size: 6, max_pages: 24, per: 6, size: 32, table_kind: IndexerIntKind::S32 };
+        let pg_16 = IndexerPages { num_pages: 160, page_size: 16, max_pages: 64, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
+        let pg_small = IndexerPages { num_pages: 32, page_size: 16, max_pages: 2, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
+        cert_indexer(&mut report, "indexer_prefill_bf16", MmaDType::Bf16, (2, 64, 8, 64), (256, 192), None, (s32, s32, false));
+        cert_indexer(&mut report, "indexer_decode_f16_pg", MmaDType::F16, (4, 1, 8, 128), (128, 128), Some(pg_split), (s32, s32, false));
+        cert_indexer(&mut report, "indexer_h16_d16", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), None, (None, None, false));
+        cert_indexer(&mut report, "indexer_h16_d16_pg", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), Some(pg_small), (s32, None, false));
+        cert_indexer(&mut report, "indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
+
+        // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
+        // 64-row tile, shared bytes flat in heads, and registers no higher than at 8 heads.
+        let mut h8_state: Option<(u32, u32)> = None;
+        for heads in [8u32, 16, 64] {
+            let lbl = format!("indexer_long_h{heads}_d128");
+            let (smem, bq, _, _, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
+            if bq != 64 {
+                report.failures.push(format!("{lbl} ({sm}): expected block_q=64, got {bq}"));
+            }
+            if let Some(r) = regs {
+                if let Some((base_smem, base_regs)) = h8_state {
+                    if smem != base_smem {
+                        report.failures.push(format!("{lbl} ({sm}): smem {smem}B != H=8 {base_smem}B"));
+                    }
+                    if r > base_regs {
+                        report.failures.push(format!("{lbl} ({sm}): regs {r} > H=8 {base_regs}"));
+                    }
+                } else {
+                    h8_state = Some((smem, r));
+                }
+            }
+        }
+        // Single-query decode (`S=1`, head-packed `block_q=16`) stages no more shared bytes than a 16-query tile
+        // (`S=16`), dense and paged, and strictly less than a saturated 64-row prefill tile (`H=8` long context).
+        let (s1_smem, s1_bq, _, s1_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s1_pg_smem, _, _, s1_pg_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
+        let (s16_smem, s16_bq, _, _, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s64_smem, _, _, _, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
+        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == 16 && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
+            report.failures.push(format!(
+                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
+            ));
+        }
+        if sm == TargetSm::Sm103a {
+            cert_indexer(&mut report, "indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
+            cert_indexer(&mut report, "indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
+        }
+        report
+    });
     report
 }

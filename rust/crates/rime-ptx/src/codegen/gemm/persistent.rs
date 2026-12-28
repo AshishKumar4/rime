@@ -3685,11 +3685,13 @@ pub fn plan_stage4_gemm_with_facts(
 }
 
 /// The spec a dense GEMM running `hooks` is planned and built for: an epilogue's program reads each element's
-/// whole sum, so its kernel takes K in one pass (`requested_splits = 1`).
-fn hooked_spec(spec: Stage4GemmSpec, hooks: Hooks<'_>) -> Stage4GemmSpec {
+/// whole sum, so its kernel takes K in one pass (`requested_splits = 1`), declining any explicit `requested_splits > 1`
+/// that did not go through a split pair.
+fn hooked_spec(spec: Stage4GemmSpec, hooks: Hooks<'_>) -> Result<Stage4GemmSpec, GemmPlanError> {
     match hooks.epilogue {
-        Some(_) => Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec },
-        None => spec,
+        Some(_) if spec.req.requested_splits > 1 => Err(GemmPlanError::TileUnsupportedOnFamily),
+        Some(_) => Ok(Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec }),
+        None => Ok(spec),
     }
 }
 
@@ -3702,7 +3704,7 @@ pub fn plan_stage4_gemm_hooked(
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     admit_dense(spec, facts, hooks)?;
-    plan_dense(hooked_spec(spec, hooks), facts, hooks, None)
+    plan_dense(hooked_spec(spec, hooks)?, facts, hooks, None)
 }
 
 /// Whether a target of `facts` takes the dense product `spec` running `hooks`: its programs at their sites
@@ -3854,7 +3856,7 @@ pub fn emit_stage4_gemm_ptx_hooked(
     hooks: Hooks<'_>,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let planned = plan_stage4_gemm_hooked(spec, facts, hooks)?;
-    emit_dense(hooked_spec(spec, hooks), facts, hooks, planned)
+    emit_dense(hooked_spec(spec, hooks)?, facts, hooks, planned)
 }
 
 #[cfg(test)]
@@ -4097,7 +4099,7 @@ fn plan_pair<'a>(
     let direct = if automatic {
         // A pinned tile can fit only FP32 accumulation, for instance
         // when its width is smaller than a quantization block.
-        match plan_dense(hooked_spec(spec, hooks), facts, hooks, None) {
+        match plan_dense(hooked_spec(spec, hooks)?, facts, hooks, None) {
             Ok(kernel) => kernel.launch_plan,
             Err(EmitError::Plan(_)) => None,
             Err(defect) => return Err(defect),
