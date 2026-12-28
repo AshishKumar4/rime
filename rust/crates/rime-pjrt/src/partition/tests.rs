@@ -1665,9 +1665,9 @@ fn composite_partition_preserves_while_reshape_and_scaled_heads() {
         let dev_out = run(compiled, &dev_inputs);
         for (out_i, &res_v) in program.bodies[program.main().body].results.iter().enumerate() {
             let shape = &program.values[res_v];
-            for rank in 0..2 {
+            for (rank, dev_rank) in dev_out.iter().enumerate() {
                 let want = part(&host_out[0][out_i], shape, compiled.splits.1[out_i].as_ref(), rank);
-                let got = &dev_out[rank][out_i];
+                let got = &dev_rank[out_i];
                 assert_eq!(got.len(), want.len(), "{label}: rank {rank} out {out_i} byte len mismatch");
                 let eb = shape.element.bytes();
                 for (elem_i, (g, w)) in got.chunks_exact(eb).zip(want.chunks_exact(eb)).enumerate() {

@@ -92,18 +92,11 @@ fn head_layout(composite: &Composite) -> Option<HeadLayout> {
 /// (including nested composites) against its original global operand shapes before partitioning
 /// or `take_apart` runs, so invalid global pins can never accidentally match a sharded local shape.
 pub(super) fn validate_composite_contracts(program: &Program) -> Result<(), Error> {
-    let mut open = vec![program.main().body];
-    let mut seen = HashSet::new();
-    while let Some(body_id) = open.pop() {
-        if !seen.insert(body_id) {
-            continue;
-        }
+    for body_id in super::live(program) {
         for node in &program.bodies[body_id].nodes {
             if let Op::Composite(composite) = &node.op {
                 validate_composite_head_contract(composite, &node.operands, &program.values)?;
-                open.push(program.functions[composite.function].body);
             }
-            open.extend(node.op.bodies());
         }
     }
     Ok(())
@@ -516,7 +509,9 @@ impl CompositeAnalysis<'_> {
             }
             let mut single_place = Places::new();
             let mut bad_factors = HashSet::new();
-            // Pass 1: link all single-factor full-dimension places of `node`.
+            let mut multi_dims: Vec<(Place, u64, &[usize])> = Vec::new();
+            // Pass 1: link all single-factor full-dimension places of `node`, deferring empty or
+            // multi-factor dims to Pass 2 once `single_place` and `bad_factors` are populated.
             for (value, dims) in node.operands.iter().chain(&node.results).zip(own.tensors()) {
                 for (dim, factors) in dims.iter().enumerate() {
                     let place = (*value, dim);
@@ -535,44 +530,34 @@ impl CompositeAnalysis<'_> {
                             bad_factors.insert(factor);
                             self.groups.bar(place);
                         }
+                    } else {
+                        multi_dims.push((place, size, factors));
                     }
                 }
             }
             // Pass 2: record clean multi-factor splits (`Reshape` / nested composite), or bar BOTH
             // sides whenever any factor is non-`Each`, synthetic (cross-factoring reshape), or missing.
-            for (value, dims) in node.operands.iter().chain(&node.results).zip(own.tensors()) {
-                for (dim, factors) in dims.iter().enumerate() {
-                    let place = (*value, dim);
-                    let size = self.dim_size(place);
-                    if size <= 1 {
-                        continue;
-                    }
-                    if let [factor] = factors[..]
-                        && own.factors[factor].size == size
-                    {
-                        continue;
-                    }
-                    if factors.is_empty() {
-                        self.groups.bar(place);
-                        continue;
-                    }
-                    let product: u64 = factors.iter().map(|&f| own.factors[f].size).product();
-                    let splittable = product == size
-                        && factors.iter().all(|&f| {
-                            own.factors[f].role == Role::Each
-                                && !bad_factors.contains(&f)
-                                && single_place.contains_key(&f)
-                        });
-                    if splittable {
-                        let parts = factors.iter().map(|&f| single_place[&f]).collect();
-                        self.splits.push((place, parts));
-                    } else {
-                        self.groups.bar(place);
-                        for &f in factors {
-                            bad_factors.insert(f);
-                            if let Some(&p) = single_place.get(&f) {
-                                self.groups.bar(p);
-                            }
+            for (place, size, factors) in multi_dims {
+                if factors.is_empty() {
+                    self.groups.bar(place);
+                    continue;
+                }
+                let product: u64 = factors.iter().map(|&f| own.factors[f].size).product();
+                let splittable = product == size
+                    && factors.iter().all(|&f| {
+                        own.factors[f].role == Role::Each
+                            && !bad_factors.contains(&f)
+                            && single_place.contains_key(&f)
+                    });
+                if splittable {
+                    let parts = factors.iter().map(|&f| single_place[&f]).collect();
+                    self.splits.push((place, parts));
+                } else {
+                    self.groups.bar(place);
+                    for &f in factors {
+                        bad_factors.insert(f);
+                        if let Some(&p) = single_place.get(&f) {
+                            self.groups.bar(p);
                         }
                     }
                 }
