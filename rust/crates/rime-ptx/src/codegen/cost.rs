@@ -305,16 +305,44 @@ fn gemm_chains_for(
             }
         } else if !scratch
             && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && crate::codegen::gemm::persistent::blackwell_smem_epilogue(*req, *plan, family, has_hook).is_some()
+            && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
+            && !req.output_dtype.is_block_quant()
+            && !req.scale_mode.is_weight_only()
         {
             let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
             let local_m = plan.tile_m / cta_div;
             let out_bytes =
                 f64::from(local_m) * f64::from(out_tile_n) * f64::from(req.output_dtype.element_bytes());
-            let total_tiles = gemm_tiles(req, plan)?;
-            let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
-            let drain = 1.0 / tiles_per_cta;
-            (0.0, 0.0, drain, out_bytes * drain, drain)
+            if crate::codegen::gemm::persistent::blackwell_smem_epilogue(*req, *plan, family, has_hook).is_some() {
+                let total_tiles = gemm_tiles(req, plan)?;
+                let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
+                let drain = 1.0 / tiles_per_cta;
+                (0.0, 0.0, drain, out_bytes * drain, drain)
+            } else {
+                let base_off = plan
+                    .stage_stride_bytes
+                    .saturating_mul(plan.stages)
+                    .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+                let ep_slack = plan.smem_bytes.saturating_sub(base_off);
+                let (row_bytes, _, _) = crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                    *req,
+                    family,
+                    plan.tile_m,
+                    plan.tile_n,
+                    cta_div,
+                    plan.splits,
+                    ep_slack,
+                    false,
+                );
+                if row_bytes > 0 {
+                    // Single-buffered SMEM coalesced 16B stores (`st.global.v4` / `red.global.v4`).
+                    (out_bytes / (128.0 * 16.0), out_bytes / 128.0, 0.0, 0.0, 1.0)
+                } else {
+                    // Scalar per-element fallback (`st.global.{u16,u32}`): price every element store.
+                    let elems_per_thr = f64::from(local_m * out_tile_n) / 128.0;
+                    (elems_per_thr, elems_per_thr * f64::from(req.output_dtype.element_bytes()), 0.0, 0.0, 0.0)
+                }
+            }
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0)
         };
@@ -1940,6 +1968,11 @@ fn rank_dense_gemm_tiles_pass(
         facts.family,
         NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
     );
+    let eff_m = match req.kind {
+        GemmKernelKind::GroupedTgmm => req.n,
+        GemmKernelKind::GroupedGmm if req.groups > 1 => req.m.div_ceil(req.groups),
+        _ => req.m,
+    };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         if !hopper_or_blackwell {
             return false;
@@ -1954,6 +1987,13 @@ fn rank_dense_gemm_tiles_pass(
             }
         } else {
             (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
+                || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && plan.uses_cta_group_2
+                    && eff_m <= 128)
+                || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && plan.uses_tma
+                    && red_k >= row_k
+                    && plan.swizzle.bytes() < SwizzleMode::B64.bytes())
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes())
         }
     };

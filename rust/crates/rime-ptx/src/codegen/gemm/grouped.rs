@@ -510,15 +510,22 @@ fn build_gmm_abi_and_params(
             dim: 1,
             div: if is_weight_only_nvfp4 { 16 } else { 32 },
         };
+        let sfb_n = if parted {
+            DimConstraint::EqArgDim { arg: 1, dim: w_n_dim }
+        } else {
+            eq_n
+        };
+        let sfb_mask = if is_weight_only_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
+        let sfb0_idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(sfb0_idx));
         arg_specs.push(FormalBufferSpec {
             // Its block scales: E8M0 (MXFP8's), or E4M3 (NVFP4's).
-            dtype_mask: if is_weight_only_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask },
+            dtype_mask: sfb_mask,
             rank: Some(3),
             dims: [
                 DimConstraint::EqArgDim { arg: 1, dim: 0 },
-                eq_n,
+                sfb_n,
                 k_blocks,
                 d_any,
                 d_any,
@@ -526,6 +533,23 @@ fn build_gmm_abi_and_params(
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
+        if parted {
+            params.push(PtxParam { name: "p_sfb1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            arg_specs.push(FormalBufferSpec {
+                dtype_mask: sfb_mask,
+                rank: Some(3),
+                dims: [
+                    DimConstraint::EqArgDim { arg: 1, dim: 0 },
+                    DimConstraint::EqArgDim { arg: 1, dim: w_n_dim },
+                    k_blocks,
+                    d_any,
+                    d_any,
+                ],
+                same_dtype_as_arg: Some(sfb0_idx),
+            });
+            scalar_rules.push(ScalarParamRule::Any);
+        }
     } else if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
         // Each 128-deep step's scale of each of A's rows (`[K / 128, M_src]`, a gathered row's its source row's) and
         // of each of each matrix's columns (`[G, K / 128, N]`), as the dense GEMM's (`persistent::StepScales1x128`).
@@ -4055,6 +4079,12 @@ pub fn plan_grouped_gmm_called(
         } else {
             plan.exec_family()
         };
+        if is_weight_only
+            && spec.b_parts == 2
+            && (!req.epilogue.is_gated_packed() || !super::plan::is_weight_only_tcgen05(req, *plan))
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         hooks.sums_on(ef, plan.tile_n, req)?;
         hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
         // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
@@ -4118,7 +4148,15 @@ pub fn plan_grouped_gmm_called(
         if call.scatter { "_sct" } else { "" }
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
-    let grp_tag = if is_tcgen05_wo { format!("_g{}", req.groups) } else { String::new() };
+    let fast_wo_k32 = is_tcgen05_wo
+        && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
+        && plan.tile_k == 128
+        && req.k.is_multiple_of(32);
+    let grp_tag = if is_tcgen05_wo {
+        format!("_g{}{}", req.groups, if fast_wo_k32 { "_k32" } else { "" })
+    } else {
+        String::new()
+    };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
         "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",

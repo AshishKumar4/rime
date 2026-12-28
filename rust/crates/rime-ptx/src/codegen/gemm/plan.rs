@@ -2827,7 +2827,13 @@ fn gemm_ring(
     {
         match checked_align_up(raw_stage, 1024) {
             Some(stride) if stride > 0 => {
-                let min_ring = match stride.checked_mul(4) {
+                // Keep up to 4 mainloop stages when reserving epilogue SMEM, and when fewer than 4
+                // stages fit anyway, still reclaim the free slack above `raw_stages * stride + 1024`
+                // so 2- and 3-stage tiles keep TMA/SMEM epilogues instead of falling back to scalar.
+                let raw_fit = facts.max_smem_bytes.saturating_sub(1024) / stride;
+                let raw_stages = if raw_fit < max_stages { raw_fit } else { max_stages };
+                let keep_stages = if raw_stages < 4 { raw_stages } else { 4 };
+                let min_ring = match stride.checked_mul(keep_stages) {
                     Some(v) => match v.checked_add(1024) {
                         Some(t) => t,
                         None => facts.max_smem_bytes,

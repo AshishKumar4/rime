@@ -3074,7 +3074,7 @@ mod tests {
         assert!(gmm_plan.uses_cta_group_2);
         assert_eq!((gmm_plan.tile_m, gmm_plan.cluster_ctas), (256, 2));
         let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
-        req: gmm_req,
+        req: GemmPlanRequest { requested_tile_m: 256, ..gmm_req },
         b_kn: false,
         b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();

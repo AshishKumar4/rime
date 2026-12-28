@@ -524,7 +524,8 @@ pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bo
     b_parts == 1
         || (b_parts == 2
             && req.epilogue.is_gated_packed()
-            && matches!(req.scale_mode, GemmScaleMode::None)
+            && (matches!(req.scale_mode, GemmScaleMode::None)
+                || (matches!(req.kind, GemmKernelKind::GroupedGmm) && req.scale_mode.is_weight_only()))
             && !b_read)
 }
 

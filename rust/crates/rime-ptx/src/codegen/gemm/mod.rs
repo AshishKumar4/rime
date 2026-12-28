@@ -1901,7 +1901,7 @@ mod tests {
                 round_pre_act: false,
             };
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
-            let plan = derive_gemm_plan(req, facts).unwrap();
+            let plan = plan_grouped_tgmm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
             let tile_k = plan.tile_k;
             let boxes = [kern.formal_abi.tma_expectations[0].box_dim, kern.formal_abi.tma_expectations[1].box_dim];
             assert_eq!([boxes[0][1], boxes[1][1]], [tile_k, tile_k], "{n_dim}x{k_dim}: {boxes:?}");
@@ -2697,7 +2697,7 @@ mod tests {
                 round_pre_act: false,
             };
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
-            let plan = derive_gemm_plan(req, facts).unwrap();
+            let plan = plan_grouped_tgmm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
             let tile_k = plan.tile_k;
             let boxes = [kern.formal_abi.tma_expectations[0].box_dim, kern.formal_abi.tma_expectations[1].box_dim];
             assert_eq!([boxes[0][1], boxes[1][1]], [tile_k, tile_k], "{n_dim}x{k_dim}: {boxes:?}");
@@ -11796,6 +11796,148 @@ mod tests {
                     "sm120a hw e2m1 mismatch at ({row},{col}): got {} want {want}",
                     sgot[row * 64 + col]
                 );
+            }
+        }
+
+        // 5. Parted `b_parts == 2` NVFP4 `SwigluPacked` (`K = 256` -> 2 K-steps exercising cross-K-step
+        //    double-buffered W prefetch + `tile_n = 128`, 4 passes) with per-group `[G]` epilogue scale
+        //    hook (`silu(g * gs[grp]) * (u * us[grp])`) via 128-bit `can_vec16` + `Hooked::hold`.
+        {
+            use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index, Unary};
+            use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, run_ptx_grid, s32_bytes};
+
+            let mut hb = Builder::new(2);
+            let l_g = hb.lane(0).unwrap();
+            let l_u = hb.lane(1).unwrap();
+            let idx_g = Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast };
+            let sg = hb.side(Dtype::F32, idx_g).unwrap();
+            let su = hb.side(Dtype::F32, idx_g).unwrap();
+            let g_sc = hb.binary(Binary::Mul, l_g, sg).unwrap();
+            let u_sc = hb.binary(Binary::Mul, l_u, su).unwrap();
+            let act_g = hb.unary(Unary::Silu, g_sc).unwrap();
+            let out_v = hb.binary(Binary::Mul, act_g, u_sc).unwrap();
+            hb.output(out_v, Dtype::Bf16).unwrap();
+            let hook_prog = hb.finish().unwrap();
+
+            let (pg, pm, pn_half, pk) = (2usize, 20usize, 64usize, 256usize);
+            let poff = [0i32, 9, 18];
+            let pa: Vec<f32> = (0..pm * pk)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.0625)))
+                .collect();
+            let pw0_codes: Vec<u8> = (0..pg * pn_half * (pk / 2))
+                .map(|i| (((i * 3 + 1) % 16) as u8) | ((((i * 7 + 2) % 16) as u8) << 4))
+                .collect();
+            let pw1_codes: Vec<u8> = (0..pg * pn_half * (pk / 2))
+                .map(|i| (((i * 11 + 3) % 16) as u8) | ((((i * 5 + 4) % 16) as u8) << 4))
+                .collect();
+            let ps0: Vec<u8> = (0..pg * pn_half * (pk / 16))
+                .map(|i| [0x38u8, 0x3Cu8, 0x34u8, 0x40u8][i % 4])
+                .collect();
+            let ps1: Vec<u8> = (0..pg * pn_half * (pk / 16))
+                .map(|i| [0x3Cu8, 0x34u8, 0x40u8, 0x38u8][i % 4])
+                .collect();
+            let g_fac = [0.75f32, 1.25f32];
+            let u_fac = [1.5f32, 0.5f32];
+
+            let preq = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::SwigluPacked,
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                gather_mode: GemmGatherMode::None,
+                m: pm as u32,
+                n: (pn_half * 2) as u32,
+                k: pk as u32,
+                groups: pg as u32,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_n: 128,
+                ..base_stage4_req()
+            };
+            let pspec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: preq,
+                b_kn: false,
+                b_parts: 2,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let pcall = GroupedCall {
+                hooks: Hooks { epilogue: Some(&hook_prog), a: None, b: None },
+                first: false,
+                scatter: false,
+            };
+            let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
+            assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, 128));
+            let pkern = emit_grouped_gmm_ptx_called(pspec, facts, pcall).unwrap();
+            assert!(pkern.ptx_text.contains("L_W_NO_PREF:"));
+            assert!(pkern.ptx_text.contains("L_EPV_M:"));
+            assert!(pkern.ptx_text.contains("ld.global.u16"));
+            let pbufs = run_ptx_grid(
+                &pkern.ptx_text,
+                [pplan.active_ctas, 1],
+                pkern.threads_per_block,
+                pkern.smem_bytes,
+                &[
+                    ("p_a", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_w1", ParamVal::Buf(2)),
+                    ("p_offsets", ParamVal::Buf(3)),
+                    ("p_sfb", ParamVal::Buf(4)),
+                    ("p_sfb1", ParamVal::Buf(5)),
+                    ("p_out", ParamVal::Buf(6)),
+                    ("p_groups", ParamVal::U32(pg as u32)),
+                    ("p_n", ParamVal::U32(pn_half as u32)),
+                    ("p_k", ParamVal::U32(pk as u32)),
+                    ("p_m_src", ParamVal::U32(pm as u32)),
+                    ("p_m_out", ParamVal::U32(pm as u32)),
+                    ("p_hook_s0", ParamVal::Buf(7)),
+                    ("p_hook_s1", ParamVal::Buf(8)),
+                ],
+                vec![
+                    bf16_bytes(&pa),
+                    pw0_codes.clone(),
+                    pw1_codes.clone(),
+                    s32_bytes(&poff),
+                    ps0.clone(),
+                    ps1.clone(),
+                    vec![0xFFu8; pm * pn_half * 2],
+                    f32_bytes(&g_fac),
+                    f32_bytes(&u_fac),
+                ],
+            );
+            let pgot = read_bf16s(&pbufs.buffers[6]);
+            for row in [0usize, 8, 9, 17, 18, 19] {
+                let grp = (0..pg).find(|&eg| (row as i32) >= poff[eg] && (row as i32) < poff[eg + 1]);
+                for col in [0usize, 7, 15, 31, 32, 63] {
+                    let want = match grp {
+                        None => 0.0f32,
+                        Some(eg) => {
+                            let dot = |codes: &[u8], scales: &[u8]| -> f32 {
+                                let mut acc = 0.0f32;
+                                for p in 0..pk {
+                                    let byte = codes[(eg * pn_half + col) * (pk / 2) + p / 2];
+                                    let nib = if p % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                                    let sc = e4m3fn_to_f32(scales[(eg * pn_half + col) * (pk / 16) + p / 16]);
+                                    acc += pa[row * pk + p] * bf16_to_f32(f32_to_bf16(e2m1(nib) * sc));
+                                }
+                                acc
+                            };
+                            let gv = dot(&pw0_codes, &ps0) * g_fac[eg];
+                            let uv = dot(&pw1_codes, &ps1) * u_fac[eg];
+                            let silu_g = gv / (1.0 + (-gv).exp());
+                            bf16_to_f32(f32_to_bf16(silu_g * uv))
+                        }
+                    };
+                    let tol = 3e-2f32.max(want.abs() * 2e-2);
+                    assert!(
+                        (pgot[row * pn_half + col] - want).abs() <= tol,
+                        "parted hooked nvfp4_w k256 mismatch at ({row},{col}): got {} want {want}",
+                        pgot[row * pn_half + col]
+                    );
+                }
             }
         }
     }
