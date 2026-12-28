@@ -6059,8 +6059,8 @@ mod tests {
     }
 
     /// Each address that data may pick has to be a whole word of the block's shared memory. A mask up to the last word of 32
-    /// bits reaches past its end, an offset of -4 moves a range from 0 to before its start, and the least of a number and 4
-    /// may be 1.
+    /// bits reaches past its end, as a multiple of 4 that nothing bounds does, an offset of -4 moves a range from 0 to before
+    /// its start, and the least of a number and 4 may be 1.
     #[test]
     fn an_address_the_data_picks_is_a_word_of_shared_memory_wherever_it_falls() {
         let words = "and.b32 %r2, %r2, 4;";
@@ -6072,6 +6072,7 @@ mod tests {
             for (pick, at, why) in [
                 ("and.b32 %r2, %r2, 4294967292;", "%r2", "exceed the"),
                 (words, "%r2+-4", "a shared-memory address depends on"),
+                ("shl.b32 %r2, %r2, 2;", "%r2", "a shared-memory address depends on"),
                 ("min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
                 ("@%p0 and.b32 %r2, %r2, 4; min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
             ] {
@@ -6079,6 +6080,9 @@ mod tests {
                 assert!(refused.contains(why), "{access} at {at} of {pick}: {refused}");
             }
         }
+        // Whether data has a thread store does not change where.
+        let guarded = picked("setp.eq.u32 %p1, %r2, 0;", "@%p1 st.shared.u32 [%r1+1], %r1;", "");
+        assert!(guarded.is_err_and(|why| why.contains("shared byte 1 is not 4-byte aligned")));
     }
 
     /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.

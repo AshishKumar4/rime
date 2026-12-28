@@ -3571,10 +3571,9 @@ impl<'a> Machine<'a> {
         add: Val,
     ) -> Step<()> {
         let (at, last) = self.shared_range((c, w, lane), pc, addr, 4)?;
-        self.check_aligned(at, 4)?;
         let by = self.agent(c, w, lane, Proxy::Generic);
         let access = self.access(c, w, 1 << lane).by_many();
-        let reach = (at, (last - at) / 4 * 4 + 4);
+        let reach = (at, last - at + 4);
         let words = self.shared_span(reach.0, reach.1)?;
         let smem = &self.ctas[c].smem;
         for part in parts(words.clone(), WHOLE, MANY_LANES) {
@@ -3631,8 +3630,8 @@ impl<'a> Machine<'a> {
         if val.by == NOTHING { Err("stores a value nothing wrote".into()) } else { Ok(()) }
     }
 
-    /// The first and last byte offset the `addr` of `pc` may name `bytes` at: the same one unless tensor data picks it. All
-    /// from the first to the end of the last is this CTA's shared memory, and each offset picked a multiple of `bytes`.
+    /// The first and last byte offset the `addr` of `pc` may name `bytes` at: the same one unless tensor data picks it. Each
+    /// is a multiple of `bytes`, and all from the first to the end of the last is this CTA's shared memory.
     fn shared_range(&self, at: (usize, usize, usize), pc: usize, addr: &Addr<u32>, bytes: u32) -> Step<(u32, u32)> {
         let base = self.operand(at, &addr.base);
         let (low, high) = base.bounds();
@@ -3641,21 +3640,16 @@ impl<'a> Machine<'a> {
         if !base.is_known() && (high == u64::from(u32::MAX) || first >> 32 != last >> 32) {
             return self.shared_addr(at, addr).map(|at| (at, at));
         }
-        self.shared_span(last as u32, bytes)?;
-        if first != last {
-            self.check_stride(pc, addr, bytes)?;
+        let (first, last) = (first as u32, last as u32);
+        self.shared_span(last, bytes)?;
+        if first == last {
+            return self.check_aligned(first, bytes).map(|()| (first, last));
         }
-        Ok((first as u32, last as u32))
-    }
-
-    /// Whether all that tensor data may pick for the `addr` of `pc` are multiples of the `bytes` there.
-    fn check_stride(&self, pc: usize, addr: &Addr<u32>, bytes: u32) -> Step<()> {
-        let zeros = self.program.low_zeros(pc).min(addr.offset.trailing_zeros());
-        if bytes.next_power_of_two().trailing_zeros() <= zeros {
-            Ok(())
-        } else {
-            Err(format!("tensor data may pick a shared address that is not {bytes}-byte aligned"))
+        let (stride, zeros) = (bytes.next_power_of_two(), self.program.low_zeros(pc).min(addr.offset.trailing_zeros()));
+        if stride.trailing_zeros() > zeros {
+            return Err(format!("tensor data may pick a shared address that is not {bytes}-byte aligned"));
         }
+        Ok((first.next_multiple_of(stride), last / stride * stride))
     }
 
     /// The byte offset in this CTA's shared memory that `addr` names.
@@ -4044,32 +4038,6 @@ impl<'a> Machine<'a> {
             self.shared_read(c, by, at, bytes, access.by_lane(lane))?;
         }
         Ok(None)
-    }
-
-    /// Loads by the lanes of `mask` whose addresses tensor data picks without a bound: they may read any word
-    /// written so far.
-    fn read_anywhere(&mut self, (c, w): (usize, usize), mask: u32, access: Access) -> Step<()> {
-        let reader = if mask.is_power_of_two() { mask.trailing_zeros() as u8 } else { MANY_LANES };
-        let mut seen = Seen::NOTHING;
-        for at in 0..self.ctas[c].smem.pages.len() {
-            let page = &self.ctas[c].smem.pages[at];
-            let part = Part::new(at, page.begun() & !page.barrier, WHOLE, reader);
-            if part.words == 0 {
-                continue;
-            }
-            if !self.may_follow((c, w), &part, Kind::Write, &mut seen) {
-                for lane in lanes(mask) {
-                    let by = self.agent(c, w, lane, Proxy::Generic);
-                    let after = |write| self.shared_order(c, by, write);
-                    let blocked = self.ctas[c].smem.blocked([part.clone()], &[Kind::Write], None, after);
-                    if let Some((word, _, write)) = blocked {
-                        return Err(self.race(c, word, "may read", "a write", by, write));
-                    }
-                }
-            }
-            self.ctas[c].smem.note_read(&part, access.class, &self.events);
-        }
-        Ok(())
     }
 
     /// Loads by the lanes of `mask` whose addresses tensor data picks, for all from the same `bytes` at `at`. Whether they
@@ -6770,16 +6738,7 @@ impl<'a> Machine<'a> {
             return Ok(());
         }
         let access = self.access(c, w, mask);
-        let anywhere = |val: Val| !val.is_known() && val.bounds().1 == u64::from(u32::MAX);
         let base = self.ctas[c].warps[w].regs.same(reg_of(&addr.base), mask);
-        if base.is_some_and(anywhere) {
-            self.check_stride(pc, addr, total)?;
-            self.read_anywhere((c, w), mask, access)?;
-            for &reg in dst {
-                self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
-            }
-            return Ok(());
-        }
         if base.is_some_and(|val| !val.is_known()) {
             let (at, last) = self.shared_range((c, w, mask.trailing_zeros() as usize), pc, addr, total)?;
             // Data that picks one place picks none: what is there and whether it is aligned are known.
@@ -6792,33 +6751,24 @@ impl<'a> Machine<'a> {
         }
         for lane in lanes(mask) {
             let place = (c, w, lane);
-            let base = self.operand(place, &addr.base);
-            if anywhere(base) {
-                self.check_stride(pc, addr, total)?;
-                self.read_anywhere((c, w), 1 << lane, access)?;
-            } else {
-                let (at, last) = self.shared_range(place, pc, addr, total)?;
-                if at == last {
-                    self.check_aligned(at, total)?;
-                }
-                let by = self.agent(c, w, lane, Proxy::Generic);
-                for (at, bytes) in pieces(at, last - at + total) {
-                    self.shared_read(c, by, at, bytes, access.by_lane(lane))?;
-                }
-                if at == last {
-                    let vals: Vec<Val> =
-                        (0..dst.len() as u32).map(|i| load_word(&self.ctas[c].smem, at + i * bytes, bytes)).collect();
-                    if vals.iter().any(|val| val.is_known()) {
-                        self.shared_causes(&mut causes, c, &[(at, total)], false)?;
-                    }
-                    for (&reg, val) in dst.iter().zip(vals) {
-                        self.ctas[c].warps[w].regs.set(reg, lane, val);
-                    }
-                    continue;
-                }
+            let (at, last) = self.shared_range(place, pc, addr, total)?;
+            let by = self.agent(c, w, lane, Proxy::Generic);
+            for (at, bytes) in pieces(at, last - at + total) {
+                self.shared_read(c, by, at, bytes, access.by_lane(lane))?;
             }
-            for &reg in dst {
-                self.ctas[c].warps[w].regs.set(reg, lane, loaded(pc, bytes));
+            if at != last {
+                for &reg in dst {
+                    self.ctas[c].warps[w].regs.set(reg, lane, loaded(pc, bytes));
+                }
+                continue;
+            }
+            let vals: Vec<Val> =
+                (0..dst.len() as u32).map(|i| load_word(&self.ctas[c].smem, at + i * bytes, bytes)).collect();
+            if vals.iter().any(|val| val.is_known()) {
+                self.shared_causes(&mut causes, c, &[(at, total)], false)?;
+            }
+            for (&reg, val) in dst.iter().zip(vals) {
+                self.ctas[c].warps[w].regs.set(reg, lane, val);
             }
         }
         if !causes.is_empty() {
