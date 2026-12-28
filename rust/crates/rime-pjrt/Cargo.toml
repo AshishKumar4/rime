@@ -19,7 +19,7 @@ rime-facts = { path = "../rime-facts" }
 rime-fusion = { path = "../rime-fusion" }
 rime-graph = { path = "../rime-graph" }
 rime-ptx = { path = "../rime-ptx" }
-rime-xla = { path = "../rime-xla" }
+rime-xla = { path = "../rime-xla", default-features = false }
 
 [build-dependencies]
 rime-canon = { path = "../rime-canon" }
