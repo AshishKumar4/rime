@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rime_ptx::codegen::hooks::Dtype as HookDtype;
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::tma::BufferDType;
 
 /// Index of a value in [`Graph::values`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -82,6 +83,25 @@ impl Dtype {
             Self::F32 => Some(MmaDType::Tf32),
             other => other.to_mma_dtype(),
         }
+    }
+
+    pub const fn to_buffer_dtype(self) -> Option<BufferDType> {
+        Some(match self {
+            Self::Bf16 => BufferDType::Bf16,
+            Self::F16 => BufferDType::F16,
+            Self::F32 => BufferDType::F32,
+            Self::F64 => BufferDType::F64,
+            Self::F8E4M3Fn => BufferDType::F8E4M3Fn,
+            Self::F8E5M2 => BufferDType::F8E5M2,
+            Self::F8E8M0Fnu => BufferDType::F8E8M0Fnu,
+            Self::S8 => BufferDType::S8,
+            Self::S32 => BufferDType::S32,
+            Self::U32 => BufferDType::U32,
+            Self::S64 => BufferDType::S64,
+            Self::U64 => BufferDType::U64,
+            Self::U8 => BufferDType::U8,
+            Self::Pred => return None,
+        })
     }
 
     pub const fn to_row_io_dtype(self) -> Option<ReductionIoDType> {

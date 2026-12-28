@@ -3739,6 +3739,213 @@ mod tests {
                     assert_eq!(actual_splits, 2, "planned launch geometry must preserve splits == 2");
                 }
             }
+
+            // 10. Split `rime.row_norm_fwd` directly into pre-existing Dew `GatedMLP` / 256-expert
+            //     MoE `rime.gemm` & `rime.grouped_gmm` composites carrying `b_parts=2`,
+            //     `epilogue="swiglu"`, `hook`, `gather_mode="gathered_rows"`, `first=true`,
+            //     `scatter=true`, and `prologue_b` — verifying exact `a_sides` placement strictly
+            //     before `b_sides`, `first`, and `scatter`, plus B300 PTX compilation.
+            {
+                let sw_hook = "h1 l2;lane 0;lane 1;sigmoid 0;mul 0 2;mul 3 1;o 4 bf16";
+                let sw_gemm_op = Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("b_parts".into(), AttrVal::I64(2)),
+                        ("epilogue".into(), AttrVal::Str("swiglu".into())),
+                        ("hook".into(), AttrVal::Str(sw_hook.into())),
+                    ],
+                };
+                // 10a. Dew `GatedMLP`: `row_norm_fwd -> rime.gemm(b_parts=2, epilogue="swiglu", hook)`
+                //      on single-N-tile (`16384x1024`, `n_half=64`, logical `N=128`) under default CM02.
+                {
+                    let mut g = Graph::default();
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 1024])]);
+                    let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 1024])]);
+                    let norm = add_norm(&mut g, x[0], nw[0], 16384, false);
+                    let (_, mlp) = g.push_node(
+                        sw_gemm_op.clone(),
+                        vec![norm[0], wg[0], wu[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [16384, 64])],
+                    );
+                    g.outputs = vec![mlp[0], norm[1]];
+                    let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                    let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only norm");
+                    let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("pre-hooked GatedMLP");
+                    assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+                    assert!(rep.attrs.iter().any(|(k, v)| k == "hook" && *v == AttrVal::Str(sw_hook.into())));
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(x[0]), Some(wg[0]), Some(wu[0]), Some(norm[1]), Some(nw[0])]);
+                    compile_rep(norm_rep);
+                    compile_rep(rep);
+                }
+
+                // 10b. Dew MoE block: `row_norm_fwd -> [router rime.gemm, expert rime.grouped_gmm(gather_mode="gathered_rows", b_parts=2, epilogue="swiglu", hook, first=true), shared_expert rime.gemm(b_parts=2, epilogue="swiglu", hook)]`
+                //      (structural composition with `opts_nogate`, matching 2g's `experts` arm).
+                {
+                    let mut g = Graph::default();
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, wr) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
+                    let (_, wg) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [8, 1024, 1024])]);
+                    let (_, wu) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8, 1024, 1024])]);
+                    let (_, offs) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+                    let (_, gath) = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::S32, [2048])]);
+                    let (_, first_id) = g.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::S32, [1])]);
+                    let (_, shg) = g.push_node(Op::Parameter(8), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                    let (_, shu) = g.push_node(Op::Parameter(9), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                    let norm = add_norm(&mut g, x[0], nw[0], 512, false);
+                    let (_, router) = g.push_node(
+                        Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![("b_layout".into(), AttrVal::Str("nk".into()))] },
+                        vec![norm[0], wr[0]],
+                        vec![Shape::new(FusionDtype::F32, [512, 128])],
+                    );
+                    let (_, moe) = g.push_node(
+                        Op::Composite {
+                            name: "rime.grouped_gmm".into(),
+                            version: 1,
+                            attrs: vec![
+                                ("b_layout".into(), AttrVal::Str("kn".into())),
+                                ("b_parts".into(), AttrVal::I64(2)),
+                                ("epilogue".into(), AttrVal::Str("swiglu".into())),
+                                ("hook".into(), AttrVal::Str(sw_hook.into())),
+                                ("gather_mode".into(), AttrVal::Str("gathered_rows".into())),
+                                ("first".into(), AttrVal::Bool(true)),
+                            ],
+                        },
+                        vec![norm[0], wg[0], wu[0], offs[0], gath[0], first_id[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [2048, 1024])],
+                    );
+                    let (_, shared) = g.push_node(
+                        sw_gemm_op,
+                        vec![norm[0], shg[0], shu[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1024])],
+                    );
+                    g.outputs = vec![router[0], moe[0], shared[0], norm[1]];
+                    let plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
+                    assert_eq!(plan.replacements.len(), 4, "norm + router + moe + shared must all fuse: {plan:?}");
+                    let moe_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.grouped_gmm").expect("moe gmm");
+                    assert!(moe_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    assert_eq!(
+                        moe_rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                        vec![Some(x[0]), Some(wg[0]), Some(wu[0]), Some(offs[0]), Some(gath[0]), Some(norm[1]), Some(nw[0]), Some(first_id[0])],
+                        "a_sides [msq, nw] must sit strictly before trailing `first` operand"
+                    );
+                    for rep in &plan.replacements {
+                        compile_rep(rep);
+                    }
+                }
+
+                // 10c. Pre-existing `rime.grouped_gmm(scatter=true, prologue_b=f32->bf16)` with
+                //      1 b_side + `scatter`: `a_sides` must sit strictly before `b_sides` and `scatter`
+                //      (dual-prologue structural check with `opts_nogate`, matching 2g's `master` arm).
+                {
+                    let mut g = Graph::default();
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [4, 1024, 1024])]);
+                    let (_, offs) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+                    let (_, bscale) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [4, 1024])]);
+                    let (_, scat) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::S32, [512])]);
+                    let norm = add_norm(&mut g, x[0], nw[0], 512, false);
+                    let prob = "h1 l1;s f32 g* -;lane 0;side 0;mul 0 1;o 2 bf16";
+                    let (_, down) = g.push_node(
+                        Op::Composite {
+                            name: "rime.grouped_gmm".into(),
+                            version: 1,
+                            attrs: vec![
+                                ("b_layout".into(), AttrVal::Str("nk".into())),
+                                ("prologue_b".into(), AttrVal::Str(prob.into())),
+                                ("scatter".into(), AttrVal::Bool(true)),
+                            ],
+                        },
+                        vec![norm[0], w[0], offs[0], bscale[0], scat[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1024])],
+                    );
+                    g.outputs = vec![down[0], norm[1]];
+                    let plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
+                    let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.grouped_gmm").expect("scattered prologue_b gmm");
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    assert!(rep.attrs.iter().any(|(k, v)| k == "prologue_b" && *v == AttrVal::Str(prob.into())));
+                    assert_eq!(
+                        rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                        vec![Some(x[0]), Some(w[0]), Some(offs[0]), Some(norm[1]), Some(nw[0]), Some(bscale[0]), Some(scat[0])],
+                        "a_sides [msq, nw] must sit strictly before b_sides [bscale] and trailing `scatter`"
+                    );
+                    compile_rep(rep);
+                }
+
+                // 10d. Omitted `output_dtype` with U8-coded `(codes, scales)` outputs (MXFP8 plain,
+                //      MXFP8 gated `b_parts=2`, and NVFP4 packed `U8` codes + `U8` scales) infer
+                //      identically to Stage 4 and split `rime.row_norm_fwd` cleanly under default
+                //      CM02 (`16384x1024`, single N-tile `logical_N=128`), while existing
+                //      `prologue_a` declines split.
+                for (tag, b_parts, epilogue, w_n, code_cols, scale_cols, out_scale) in [
+                    ("mxfp8_u8_plain", 1i64, "plain", 128u64, 128u64, 4u64, None),
+                    ("mxfp8_u8_swiglu", 2i64, "swiglu", 64u64, 64u64, 2u64, None),
+                    ("nvfp4_u8_plain", 1i64, "plain", 128u64, 64u64, 8u64, Some(1.0f64)),
+                ] {
+                    let mut g = Graph::default();
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [w_n, 1024])]);
+                    let norm = add_norm(&mut g, x[0], nw[0], 16384, false);
+                    let mut ops = vec![norm[0], wg[0]];
+                    let norm_msq = norm[1];
+                    let mut attrs = vec![("b_layout".into(), AttrVal::Str("nk".into()))];
+                    if b_parts == 2 {
+                        let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [w_n, 1024])]);
+                        ops.push(wu[0]);
+                        attrs.push(("b_parts".into(), AttrVal::I64(2)));
+                        attrs.push(("epilogue".into(), AttrVal::Str(epilogue.into())));
+                    }
+                    if let Some(ts) = out_scale {
+                        attrs.push(("out_tensor_scale".into(), AttrVal::F64(ts)));
+                    }
+                    let (_, qg) = g.push_node(
+                        Op::Composite { name: "rime.gemm".into(), version: 1, attrs },
+                        ops,
+                        vec![Shape::new(FusionDtype::U8, [16384, code_cols]), Shape::new(FusionDtype::U8, [16384, scale_cols])],
+                    );
+                    g.outputs = vec![qg[0], qg[1], norm_msq];
+                    let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                    let rep = plan
+                        .replacements
+                        .iter()
+                        .find(|r| r.composite_name == "rime.gemm")
+                        .unwrap_or_else(|| panic!("{tag}: omitted output_dtype U8 block-quant gemm must split norm: {plan:?}"));
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{tag}");
+                    compile_rep(rep);
+                }
+                {
+                    let mut g = Graph::default();
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
+                    let norm = add_norm(&mut g, x[0], nw[0], 16384, false);
+                    let (_, already) = g.push_node(
+                        Op::Composite {
+                            name: "rime.gemm".into(),
+                            version: 1,
+                            attrs: vec![
+                                ("b_layout".into(), AttrVal::Str("nk".into())),
+                                ("prologue_a".into(), AttrVal::Str("h1 l1;lane 0;neg 0;o 1 bf16".into())),
+                            ],
+                        },
+                        vec![norm[0], w[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [16384, 128])],
+                    );
+                    g.outputs = vec![already[0], norm[1]];
+                    let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                    assert!(
+                        !plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"),
+                        "existing prologue_a consumer must decline norm split: {plan:?}"
+                    );
+                }
+            }
         }
     }
 }

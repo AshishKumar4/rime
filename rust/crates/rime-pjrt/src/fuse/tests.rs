@@ -6512,11 +6512,52 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert!(ulp1_diffs <= 16, "{tag}: too many 1-ULP BF16 midpoint diffs: {ulp1_diffs}");
     };
 
-    let raw_f32_swiglu = |m: &mut Maker, gate: Value, up: Value| {
-        let sig = m.op(0, Op::Unary(Unary::Logistic), &[gate], (Element::F32, &[128, 128]));
-        let silu = m.op(0, Op::Binary(Binary::Multiply), &[gate, sig], (Element::F32, &[128, 128]));
-        let sw = m.op(0, Op::Binary(Binary::Multiply), &[silu, up], (Element::F32, &[128, 128]));
-        m.op(0, Op::Convert, &[sw], (Element::Bf16, &[128, 128]))
+    let raw_f32_swiglu_in = |m: &mut Maker, body: usize, gate: Value, up: Value, dims: &[u64]| {
+        let sig = m.op(body, Op::Unary(Unary::Logistic), &[gate], (Element::F32, dims));
+        let silu = m.op(body, Op::Binary(Binary::Multiply), &[gate, sig], (Element::F32, dims));
+        let sw = m.op(body, Op::Binary(Binary::Multiply), &[silu, up], (Element::F32, dims));
+        m.op(body, Op::Convert, &[sw], (Element::Bf16, dims))
+    };
+    let build_rms_composite = |m: &mut Maker, x: Value, nw: Value, rows: u64, cols: u64| {
+        let def_body = m.body(&[x, nw]);
+        let [dx, dnw] = m.program.bodies[def_body].args[..] else { unreachable!() };
+        let xf = m.op(def_body, Op::Convert, &[dx], (Element::F32, &[rows, cols]));
+        let x2 = m.op(def_body, Op::Binary(Binary::Multiply), &[xf, xf], (Element::F32, &[rows, cols]));
+        let sum = m.reduce(def_body, x2, &[1], Binary::Add, 0);
+        let inv_n = m.op(def_body, Op::Constant(Literal { bytes: (1.0f32 / cols as f32).to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[rows]));
+        let eps = m.op(def_body, Op::Constant(Literal { bytes: 1e-6f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[rows]));
+        let mean = m.op(def_body, Op::Binary(Binary::Multiply), &[sum, inv_n], (Element::F32, &[rows]));
+        let msq_d = m.op(def_body, Op::Binary(Binary::Add), &[mean, eps], (Element::F32, &[rows]));
+        let inv_d = m.op(def_body, Op::Unary(Unary::Rsqrt), &[msq_d], (Element::F32, &[rows]));
+        let inv_b = m.op(def_body, Op::Broadcast { dims: vec![0] }, &[inv_d], (Element::F32, &[rows, cols]));
+        let norm_f = m.op(def_body, Op::Binary(Binary::Multiply), &[xf, inv_b], (Element::F32, &[rows, cols]));
+        let nwf = m.op(def_body, Op::Convert, &[dnw], (Element::F32, &[cols]));
+        let nwb = m.op(def_body, Op::Broadcast { dims: vec![1] }, &[nwf], (Element::F32, &[rows, cols]));
+        let scaled = m.op(def_body, Op::Binary(Binary::Multiply), &[norm_f, nwb], (Element::F32, &[rows, cols]));
+        let y_d = m.op(def_body, Op::Convert, &[scaled], (Element::Bf16, &[rows, cols]));
+        m.program.bodies[def_body].results = vec![y_d, msq_d];
+        let fn_idx = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rms_moe_def".into(), body: def_body,
+            params: vec![Param::default(); 2], results: vec![None; 2], spaces: vec![Space::Device; 2],
+        });
+        let (y_norm, msq_out) = (m.value(Element::Bf16, &[rows, cols]), m.value(Element::F32, &[rows]));
+        m.node(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), crate::program::Setting::Text("rmsnorm".into())),
+                    ("has_weight".into(), crate::program::Setting::Bool(true)),
+                    ("eps".into(), crate::program::Setting::Float(1e-6)),
+                ],
+                function: fn_idx,
+            }),
+            &[x, nw],
+            vec![y_norm, msq_out],
+        );
+        (y_norm, msq_out)
     };
 
     // 1. MoE `Op::Grouped(Grouped::Forward)` (`b_layout="kn"`) split `gate + up + SwiGLU` ->
@@ -6536,7 +6577,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
                 ..Default::default()
             });
         }
-        let out = raw_f32_swiglu(&mut m, gate, up);
+        let out = raw_f32_swiglu_in(&mut m, 0, gate, up, &[128, 128]);
 
         let prog = m.returns(&[out]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host moe swiglu");
@@ -6566,6 +6607,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
     //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch: verifies
     //     only `[rime.row_norm_fwd, rime.grouped_gmm]`, minimal `inv`-only workspace (`<= 1024 B`),
     //     and 1-ULP BF16 match against Host.
+    let full_b200 = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
     {
         let mut m = Maker::new(207401);
         let x = m.param(Element::Bf16, &[128, 128]);
@@ -6573,50 +6615,12 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let w_gate = m.param(Element::Bf16, &[2, 128, 128]);
         let w_up = m.param(Element::Bf16, &[2, 128, 128]);
         let offs = m.param(Element::S32, &[3]);
-        let def_body = m.body(&[x, nw]);
-        let [dx, dnw] = m.program.bodies[def_body].args[..] else { unreachable!() };
-        let xf = m.op(def_body, Op::Convert, &[dx], (Element::F32, &[128, 128]));
-        let x2 = m.op(def_body, Op::Binary(Binary::Multiply), &[xf, xf], (Element::F32, &[128, 128]));
-        let sum = m.reduce(def_body, x2, &[1], Binary::Add, 0);
-        let inv_n = m.op(def_body, Op::Constant(Literal { bytes: (1.0f32 / 128.0).to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[128]));
-        let eps = m.op(def_body, Op::Constant(Literal { bytes: 1e-6f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[128]));
-        let mean = m.op(def_body, Op::Binary(Binary::Multiply), &[sum, inv_n], (Element::F32, &[128]));
-        let msq_d = m.op(def_body, Op::Binary(Binary::Add), &[mean, eps], (Element::F32, &[128]));
-        let inv_d = m.op(def_body, Op::Unary(Unary::Rsqrt), &[msq_d], (Element::F32, &[128]));
-        let inv_b = m.op(def_body, Op::Broadcast { dims: vec![0] }, &[inv_d], (Element::F32, &[128, 128]));
-        let norm_f = m.op(def_body, Op::Binary(Binary::Multiply), &[xf, inv_b], (Element::F32, &[128, 128]));
-        let nwf = m.op(def_body, Op::Convert, &[dnw], (Element::F32, &[128]));
-        let nwb = m.op(def_body, Op::Broadcast { dims: vec![1] }, &[nwf], (Element::F32, &[128, 128]));
-        let scaled = m.op(def_body, Op::Binary(Binary::Multiply), &[norm_f, nwb], (Element::F32, &[128, 128]));
-        let y_d = m.op(def_body, Op::Convert, &[scaled], (Element::Bf16, &[128, 128]));
-        m.program.bodies[def_body].results = vec![y_d, msq_d];
-        let fn_idx = m.program.functions.len();
-        m.program.functions.push(Function {
-            name: "rms_moe_def".into(), body: def_body,
-            params: vec![Param::default(); 2], results: vec![None; 2], spaces: vec![Space::Device; 2],
-        });
-        let (y_norm, msq_out) = (m.value(Element::Bf16, &[128, 128]), m.value(Element::F32, &[128]));
-        m.node(
-            0,
-            Op::Composite(crate::program::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), crate::program::Setting::Text("rmsnorm".into())),
-                    ("has_weight".into(), crate::program::Setting::Bool(true)),
-                    ("eps".into(), crate::program::Setting::Float(1e-6)),
-                ],
-                function: fn_idx,
-            }),
-            &[x, nw],
-            vec![y_norm, msq_out],
-        );
+        let (y_norm, msq_out) = build_rms_composite(&mut m, x, nw, 128, 128);
         let gate = m.op(0, Op::Grouped(crate::program::Grouped::Forward), &[y_norm, w_gate, offs], (Element::F32, &[128, 128]));
         let up = m.op(0, Op::Grouped(crate::program::Grouped::Forward), &[y_norm, w_up, offs], (Element::F32, &[128, 128]));
-        let out = raw_f32_swiglu(&mut m, gate, up);
+        let out = raw_f32_swiglu_in(&mut m, 0, gate, up, &[128, 128]);
 
         let prog = m.returns(&[out, msq_out]);
-        let full_b200 = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host rms+moe swiglu");
         let dev = compile(prog, &Options::default(), &full_b200).expect("dev rms+moe swiglu");
         assert_eq!(
@@ -6637,6 +6641,96 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let found = run(&dev, &inputs);
         let want = run(&host, &inputs);
         assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+MoE SwiGLU");
+    }
+
+    // 1e. End-to-end B200 execution witness for Dew-style MoE `rime.row_norm_fwd` split directly
+    //     into BOTH a router `Op::Dot` AND a pre-existing `gather_mode="gathered_rows", b_parts=2,
+    //     epilogue="swiglu", hook=...` `rime.grouped_gmm` over non-identity duplicate gather rows:
+    //     verifies `[rime.row_norm_fwd, rime.gemm, rime.grouped_gmm]`, minimal workspace, and
+    //     1-ULP BF16 parity against Host (which runs the portable Gather + Grouped + SwiGLU body).
+    {
+        let mut m = Maker::new(207402);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let nw = m.param(Element::Bf16, &[128]);
+        let w_router = m.param(Element::Bf16, &[128, 128]);
+        let w_gate = m.param(Element::Bf16, &[2, 128, 128]);
+        let w_up = m.param(Element::Bf16, &[2, 128, 128]);
+        let offs = m.param(Element::S32, &[3]);
+        let gather_idx = m.param(Element::S32, &[256]);
+        let (y_norm, msq_out) = build_rms_composite(&mut m, x, nw, 128, 128);
+        let router = m.op(
+            0,
+            Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() }),
+            &[y_norm, w_router],
+            (Element::Bf16, &[128, 128]),
+        );
+        let gmm_body = m.body(&[y_norm, w_gate, w_up, offs, gather_idx]);
+        let [da, dwg, dwu, doffs, dgath] = m.program.bodies[gmm_body].args[..] else { unreachable!() };
+        let gathered = m.op(
+            gmm_body,
+            Op::Gather(Gather {
+                from: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 128 }],
+                starts: vec![Some(0)],
+            }),
+            &[da, dgath],
+            (Element::Bf16, &[256, 128]),
+        );
+        let dg = m.op(gmm_body, Op::Grouped(crate::program::Grouped::Forward), &[gathered, dwg, doffs], (Element::F32, &[256, 128]));
+        let du = m.op(gmm_body, Op::Grouped(crate::program::Grouped::Forward), &[gathered, dwu, doffs], (Element::F32, &[256, 128]));
+        let dout = raw_f32_swiglu_in(&mut m, gmm_body, dg, du, &[256, 128]);
+        m.program.bodies[gmm_body].results = vec![dout];
+        let gmm_fn = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "moe_gath_sw_def".into(), body: gmm_body,
+            params: vec![Param::default(); 5], results: vec![None], spaces: vec![Space::Device],
+        });
+        let moe_out = m.value(Element::Bf16, &[256, 128]);
+        m.node(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.grouped_gmm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), crate::program::Setting::Text("kn".into())),
+                    ("b_parts".into(), crate::program::Setting::Integer(2)),
+                    ("epilogue".into(), crate::program::Setting::Text("swiglu".into())),
+                    ("hook".into(), crate::program::Setting::Text("h1 l2;lane 0;lane 1;sigmoid 0;mul 0 2;mul 3 1;o 4 bf16".into())),
+                    ("gather_mode".into(), crate::program::Setting::Text("gathered_rows".into())),
+                ],
+                function: gmm_fn,
+            }),
+            &[y_norm, w_gate, w_up, offs, gather_idx],
+            vec![moe_out],
+        );
+
+        let prog = m.returns(&[router, moe_out, msq_out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host rms+gathered moe");
+        let dev = compile(prog, &Options::default(), &full_b200).expect("dev rms+gathered moe");
+        assert_eq!(
+            launch_names(&dev),
+            vec!["rime.row_norm_fwd", "rime.gemm", "rime.grouped_gmm"],
+            "RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
+            launch_names(&dev)
+        );
+        assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [128,128]/[256,128] intermediates, got {}", dev.workspace);
+        let offsets_256: Vec<u8> = [0i32, 128, 256].into_iter().flat_map(i32::to_le_bytes).collect();
+        let gather_bytes: Vec<u8> = (0..256i32)
+            .map(|r| (r * 7 + 3) % 128)
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
+            offsets_256,
+            gather_bytes,
+        ]];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+router");
+        assert_bf16_1ulp(&found[0][1], &want[0][1], "RMSNorm+gathered MoE SwiGLU");
     }
 
     let widened_swiglu = |m: &mut Maker, gate: Value, up: Value| {
