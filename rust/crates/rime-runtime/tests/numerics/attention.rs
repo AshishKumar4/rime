@@ -2773,7 +2773,7 @@ fn attention_takes_its_edges() {
         assert_near(&format!("{what} delta gate's gradient"), &values(&mut stream, &d_gate), &want_gate, 0.02);
 
         // The same call of an output gradient in fp32 (`split_grads`): that gradient through the gate in fp32, unrounded,
-        // and `D` of its two BF16 halves, as the backward's `dP` takes them.
+        // and `D = <dO_eff, O_u>` accumulated directly in fp32 against the fp32 ungated output.
         let split_spec = AttentionCodegenSpec { surface: AttentionSurface { split_grads: true, ..delta_spec.surface }, ..delta_spec.clone() };
         let split = load(&gpu, &emit_attention_ptx(&split_spec).unwrap_or_else(|e| panic!("{what} fp32 delta: {e}")));
         let d_out32 = f32s(&mut stream, &[b, sq, h, dv], &cotangent);
@@ -2790,7 +2790,7 @@ fn attention_takes_its_edges() {
                 // The gate as its BF16 operand holds it: `upload` cuts each value's low 16 bits.
                 let held = f64::from(f32::from_bits((gate_of(row, token, head, col) as f32).to_bits() & 0xFFFF_0000));
                 want_eff32[at] = f64::from(cotangent[at]) * scale_out * act_of(act, held).0;
-                want_d32[(row * h + head) * sq + token] += want_eff32[at] * bf16(ungated[at_ou + col]);
+                want_d32[(row * h + head) * sq + token] += want_eff32[at] * ungated[at_ou + col];
             }
         }
         assert_near(&format!("{what} fp32 delta dO through the gate"), &values(&mut stream, &d_eff32), &want_eff32, 1e-3);
