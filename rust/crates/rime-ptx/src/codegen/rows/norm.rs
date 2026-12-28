@@ -21,7 +21,7 @@ use crate::codegen::rows::hooked::{
     hooks_symbol_tag, validate_row_program,
 };
 use crate::codegen::rows::plan::{
-    ResidualMode, RowLaunchPlan, RowNormEpilogue, RowNormKind, RowNormSpec,
+    ResidualMode, RowCacheTier, RowLaunchPlan, RowNormEpilogue, RowNormKind, RowNormSpec,
     RowSpecError, validate_row_norm_spec,
 };
 use crate::codegen::rows::primitives::{
@@ -68,7 +68,6 @@ pub struct RowNormFwdPlan {
     pub warp_per_row: bool,
     pub single_reg_eligible: bool,
     pub single_reg_col_align: u32,
-    pub single_reg: bool,
 }
 
 impl RowNormFwdPlan {
@@ -78,6 +77,20 @@ impl RowNormFwdPlan {
             && cols > 0
             && cols <= self.launch.threads_per_block * self.launch.vec_elems
             && cols.is_multiple_of(self.single_reg_col_align)
+    }
+
+    /// Whether a runtime width `cols` stages the row in SMEM (matching `norm.rs`'s `%p_smem` check),
+    /// as opposed to warp-per-row, single-register, or streaming global reread.
+    pub const fn smem_staged_at_cols(self, spec: RowNormSpec, cols: u32) -> bool {
+        if self.warp_per_row || self.single_reg_at_cols(cols) || self.launch.stage_smem_bytes == 0 {
+            return false;
+        }
+        let stage_elem_bytes = if spec.gate_form.is_gate_first() {
+            4u32
+        } else {
+            spec.io_dtype.element_bytes()
+        };
+        (cols as u64) * (stage_elem_bytes as u64) <= (self.launch.stage_smem_bytes as u64)
     }
 }
 
@@ -98,7 +111,7 @@ pub const fn derive_row_norm_fwd_plan(
     opts: RowNormPriceOpts,
     facts: NvidiaTargetFacts,
 ) -> Result<RowNormFwdPlan, RowSpecError> {
-    let mut launch = match validate_row_norm_spec(spec, facts) {
+    let launch = match validate_row_norm_spec(spec, facts) {
         Ok(p) => p,
         Err(e) => return Err(e),
     };
@@ -134,17 +147,21 @@ pub const fn derive_row_norm_fwd_plan(
         )
         && !(spec.accurate && matches!(spec.kind, RowNormKind::LayerNorm))
         && !opts.has_epilogue_hook;
-    let single_reg = single_reg_eligible
-        && spec.row_width_hint > 0
-        && spec.row_width_hint <= launch.threads_per_block * launch.vec_elems
-        && spec.row_width_hint.is_multiple_of(single_reg_col_align);
+    let mut plan = RowNormFwdPlan {
+        launch,
+        warp_per_row,
+        single_reg_eligible,
+        single_reg_col_align,
+    };
+    let single_reg = plan.single_reg_at_cols(spec.row_width_hint);
     if warp_per_row {
         // Multi-row-per-CTA warp-resident path: one warp owns one row with zero SMEM and zero CTA barriers.
-        launch.reduce_scratch_bytes = 0;
-        launch.stage_smem_bytes = 0;
-        launch.total_smem_bytes = 0;
-        launch.min_cta_per_sm = if launch.threads_per_block <= 512
-            && launch.threads_per_block * 2 <= facts.resident_threads
+        plan.launch.reduce_scratch_bytes = 0;
+        plan.launch.stage_smem_bytes = 0;
+        plan.launch.total_smem_bytes = 0;
+        plan.launch.cache_tier = RowCacheTier::Streaming;
+        plan.launch.min_cta_per_sm = if plan.launch.threads_per_block <= 512
+            && plan.launch.threads_per_block * 2 <= facts.resident_threads
         {
             2u32
         } else {
@@ -152,16 +169,11 @@ pub const fn derive_row_norm_fwd_plan(
         };
     } else if opts.has_total || single_reg {
         // Supplied `total` or eligible single-register multi-warp forward needs no row staging SMEM.
-        launch.stage_smem_bytes = 0;
-        launch.total_smem_bytes = launch.reduce_scratch_bytes;
+        plan.launch.stage_smem_bytes = 0;
+        plan.launch.total_smem_bytes = plan.launch.reduce_scratch_bytes;
+        plan.launch.cache_tier = RowCacheTier::Streaming;
     }
-    Ok(RowNormFwdPlan {
-        launch,
-        warp_per_row,
-        single_reg_eligible,
-        single_reg_col_align,
-        single_reg,
-    })
+    Ok(plan)
 }
 
 /// Single source of truth for backward row-norm launch geometry, SMEM staging, and WPR eligibility

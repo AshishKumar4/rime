@@ -3015,12 +3015,11 @@ fn row_launch_work(
                     + if !matches!(spec.residual, ResidualMode::None) { elems * elem } else { 0.0 }
                     + r * if is_ln { 8.0 } else { 4.0 };
                 let device_bytes = reads + writes;
-                let reread = if warp_per_row || is_stats_only || opts.has_total || single_reg {
+                let smem_staged = fwd.smem_staged_at_cols(spec, cols);
+                let reread = if warp_per_row || is_stats_only || opts.has_total || single_reg || smem_staged {
                     0.0
-                } else if base.stage_smem_bytes == 0 {
-                    elems * elem + if spec.gate_form.is_gate_first() { elems * g_elem } else { 0.0 }
                 } else {
-                    0.0
+                    elems * elem + if spec.gate_form.is_gate_first() { elems * g_elem } else { 0.0 }
                 };
                 let l2_bytes = device_bytes + reread + if spec.has_weight { elems * w_elem } else { 0.0 };
                 let (stage_traffic, smem_bytes, shared_bytes, shuffles, whole_reductions, programs, live_regs) =
@@ -3029,11 +3028,8 @@ fn row_launch_work(
                         let regs = if is_gated { 40 } else { 32 };
                         (0.0, 0u32, 0.0, r * 32.0 * 5.0 * red_count, 0.0, progs, regs)
                     } else {
-                        let st = if opts.has_total || single_reg {
-                            0.0
-                        } else {
-                            r * f64::from(base.stage_smem_bytes) * 2.0
-                        };
+                        let stage_elem = if spec.gate_form.is_gate_first() { 4.0 } else { elem };
+                        let st = if smem_staged { elems * stage_elem * 2.0 } else { 0.0 };
                         let sm = base.total_smem_bytes;
                         let regs = if is_gated { 44 } else { 36 };
                         (
@@ -3924,7 +3920,9 @@ fn row_candidate_warps(
             pow2(cols.div_ceil(mhc_stream_mix_vec_elems(sm) * 32))
         }
         RowPriceSpec::GatedRead(gr, has_hooks) => {
-            pow2(cols.div_ceil(gated_read_vec_elems(gr, has_hooks) * 32))
+            let vlen = gated_read_vec_elems(gr, has_hooks);
+            let width = if cols.is_multiple_of(vlen) { vlen } else { 1 };
+            pow2(cols.div_ceil(width * 32))
         }
         RowPriceSpec::BlockQuantize { .. } => pow2(cols.div_ceil(16)),
         RowPriceSpec::MixedSources(..)
@@ -5261,6 +5259,76 @@ mod tests {
         let (w_tot, _, _, smem_tot, _) = row_launch_work(fwd_tot, 2048, 4096, &sm103).unwrap();
         assert_eq!(w_tot.whole_reductions, 0.0);
         assert!(smem_tot <= 512);
+
+        // 6. Single-reg forward pricing (2048 BF16 / 256 threads), dynamic width overflow beyond
+        //    staging capacity (520 cols on 384-col staged LayerNorm), and GatedRead scalar vs vec warps.
+        let sr_2048 = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 2048,
+                ..rms_norm_spec(TargetSm::Sm103a, 2048)
+            },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let sr_stream = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 0,
+                ..rms_norm_spec(TargetSm::Sm103a, 0)
+            },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts { has_epilogue_hook: true, ..Default::default() },
+        };
+        let (w_sr, _, _, smem_sr, _) = row_launch_work(sr_2048, 64, 2048, &sm103).unwrap();
+        let (w_sr_stream, _, _, smem_sr_stream, _) = row_launch_work(sr_stream, 64, 2048, &sm103).unwrap();
+        assert_eq!(smem_sr, 128);
+        assert_eq!(smem_sr, smem_sr_stream);
+        assert_eq!(w_sr.shared_bytes, w_sr_stream.shared_bytes);
+        assert!(w_sr.l2_bytes < w_sr_stream.l2_bytes);
+        let ln_384_spec = RowNormSpec {
+            kind: RowNormKind::LayerNorm,
+            accurate: true,
+            threads_per_block: 64,
+            row_width_hint: 384,
+            ..rms_norm_spec(TargetSm::Sm103a, 384)
+        };
+        let ln_384 = RowPriceSpec::RowNorm {
+            spec: ln_384_spec,
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let ln_stream = RowPriceSpec::RowNorm {
+            spec: RowNormSpec { row_width_hint: 0, ..ln_384_spec },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_ln384, ..) = row_launch_work(ln_384, 16, 384, &sm103).unwrap();
+        let (w_ln520, ..) = row_launch_work(ln_384, 16, 520, &sm103).unwrap();
+        let (w_ln520_stream, ..) = row_launch_work(ln_stream, 16, 520, &sm103).unwrap();
+        assert!(w_ln384.shared_bytes > w_ln520_stream.shared_bytes);
+        assert_eq!(w_ln520.shared_bytes, w_ln520_stream.shared_bytes);
+        assert_eq!(w_ln520.l2_bytes, w_ln520_stream.l2_bytes);
+        let gr_spec = GatedReadSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16,
+            ways: 4,
+            run_cols: 0,
+            backward: false,
+            has_other: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 0,
+        };
+        assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, false), 64, 256, &sm103), vec![1]);
+        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, false), 64, 255, &sm103).contains(&8));
     }
 
     #[test]

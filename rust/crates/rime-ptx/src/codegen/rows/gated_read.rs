@@ -662,9 +662,9 @@ pub fn emit_gated_read_ptx_with_facts(
         body.push("L_scalar_entry:".into());
     }
 
-    body.push("mov.u32 %r_col, %r_tid;".into());
-    body.push("L_col: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
-    body.push("cvt.u64.u32 %rd_col64, %r_col;".into());
+    body.push("cvt.u64.u32 %rd_col64, %r_tid;".into());
+    body.push("L_col: setp.ge.u64 %p_done, %rd_col64, %rd_cols64; @%p_done bra L_exit;".into());
+    body.push("cvt.u32.u64 %r_col, %rd_col64;".into());
     body.push(format!("mul.lo.u64 %rd_cio, %rd_col64, {io_bytes};"));
     body.push(format!("mul.lo.u64 %rd_cout, %rd_col64, {out_bytes};"));
     if run_cols > 0 {
@@ -839,7 +839,7 @@ pub fn emit_gated_read_ptx_with_facts(
             body.push("add.u32 %r_s, %r_s, 1; bra L_bs; L_bse:".into());
         }
     }
-    body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_col;"));
+    body.push(format!("add.u64 %rd_col64, %rd_col64, {stride}; bra L_col;"));
 
     body.push("L_exit:".into());
     if spec.uses_pdl {

@@ -625,12 +625,18 @@ mod tests {
     /// (`D=515`/`576` + FP8 `D=128`), and streaming.
     #[test]
     fn behavioral_witness_gate_first_fp32_staged_vs_streaming_parity() {
+        use crate::codegen::hooks::{Builder, Dtype as HookDtype};
         #[derive(Clone, Copy)]
         enum ModeExpect {
             WprZeroSmem,
             SingleRegScratchOnly,
             StagedFp32Smem,
         }
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let mut hb = Builder::new(1);
+        let lane0 = hb.lane(0).unwrap();
+        hb.output(lane0, HookDtype::F32).unwrap();
+        let id_prog = hb.finish().unwrap();
         for (cols, epilogue, expect) in [
             (128u32, RowNormEpilogue::Plain, ModeExpect::WprZeroSmem),
             (131u32, RowNormEpilogue::Plain, ModeExpect::WprZeroSmem),
@@ -662,7 +668,18 @@ mod tests {
                 row_width_hint: hint,
             };
             let staged = emit_row_norm_fwd_ptx(make_spec(cols)).unwrap();
-            let stream = emit_row_norm_fwd_ptx(make_spec(0)).unwrap();
+            // For Plain epilogue, attach an identity Formed epilogue hook on `hint=0` so the
+            // streaming reference disables `%p_single` as well as SMEM staging.
+            let stream = if matches!(epilogue, RowNormEpilogue::Plain) {
+                emit_row_norm_fwd_ptx_with_operands(
+                    make_spec(0),
+                    RowNormOperands { epilogue_hook: Some(&id_prog), ..RowNormOperands::default() },
+                    facts,
+                )
+                .unwrap()
+            } else {
+                emit_row_norm_fwd_ptx(make_spec(0)).unwrap()
+            };
             match expect {
                 ModeExpect::StagedFp32Smem => {
                     assert!(
@@ -7031,19 +7048,18 @@ mod tests {
         };
         let fwd_plan = derive_row_norm_fwd_plan(base_spec, RowNormPriceOpts::default(), facts).unwrap();
         assert!(!fwd_plan.warp_per_row);
-        assert!(fwd_plan.single_reg);
+        assert!(fwd_plan.single_reg_at_cols(384));
         assert_eq!(fwd_plan.launch.stage_smem_bytes, 0);
         assert_eq!(fwd_plan.launch.total_smem_bytes, 128);
+        assert_eq!(fwd_plan.launch.cache_tier, RowCacheTier::Streaming);
 
         // Unaligned static width (385 BF16 cols) cannot take `%p_single`: must keep staging SMEM.
-        let unaligned_plan = derive_row_norm_fwd_plan(
-            RowNormSpec { row_width_hint: 385, ..base_spec },
-            RowNormPriceOpts::default(),
-            facts,
-        )
-        .unwrap();
-        assert!(!unaligned_plan.single_reg);
+        let unaligned_spec = RowNormSpec { row_width_hint: 385, ..base_spec };
+        let unaligned_plan = derive_row_norm_fwd_plan(unaligned_spec, RowNormPriceOpts::default(), facts).unwrap();
+        assert!(!unaligned_plan.single_reg_at_cols(385));
         assert!(unaligned_plan.launch.stage_smem_bytes >= 385 * 2);
+        assert!(unaligned_plan.smem_staged_at_cols(unaligned_spec, 385));
+        assert!(!unaligned_plan.smem_staged_at_cols(unaligned_spec, 520));
 
         // Accurate RMSNorm stays eligible for single-reg; accurate LayerNorm keeps staging for centered variance.
         let acc_rms = derive_row_norm_fwd_plan(
@@ -7052,16 +7068,15 @@ mod tests {
             facts,
         )
         .unwrap();
-        assert!(acc_rms.single_reg);
+        assert!(acc_rms.single_reg_at_cols(384));
         assert_eq!(acc_rms.launch.stage_smem_bytes, 0);
-        let acc_ln = derive_row_norm_fwd_plan(
-            RowNormSpec { kind: RowNormKind::LayerNorm, accurate: true, ..base_spec },
-            RowNormPriceOpts::default(),
-            facts,
-        )
-        .unwrap();
-        assert!(!acc_ln.single_reg);
+        assert_eq!(acc_rms.launch.cache_tier, RowCacheTier::Streaming);
+        let acc_ln_spec = RowNormSpec { kind: RowNormKind::LayerNorm, accurate: true, ..base_spec };
+        let acc_ln = derive_row_norm_fwd_plan(acc_ln_spec, RowNormPriceOpts::default(), facts).unwrap();
+        assert!(!acc_ln.single_reg_at_cols(384));
         assert!(acc_ln.launch.stage_smem_bytes >= 384 * 2);
+        assert!(acc_ln.smem_staged_at_cols(acc_ln_spec, 384));
+        assert!(!acc_ln.smem_staged_at_cols(acc_ln_spec, 520));
 
         // 2048 BF16 / 256 threads also plans 0 staging and 128 B scratch SMEM.
         let wide_plan = derive_row_norm_fwd_plan(
@@ -7070,8 +7085,9 @@ mod tests {
             facts,
         )
         .unwrap();
-        assert!(wide_plan.single_reg);
+        assert!(wide_plan.single_reg_at_cols(2048));
         assert_eq!(wide_plan.launch.total_smem_bytes, 128);
+        assert_eq!(wide_plan.launch.cache_tier, RowCacheTier::Streaming);
 
         // Identity epilogue hook disables single-reg (`can_single_reg_fwd == false`) while keeping
         // the exact same 64-thread reduction tree and BF16 rounding as `base_spec`.
@@ -7194,10 +7210,6 @@ mod tests {
                     row_width_hint: cols as u32,
                 };
                 let fwd = emit_gated_read_ptx_with_facts(fwd_spec, GatedReadHooks::default(), facts).unwrap();
-                assert!(
-                    fwd.ptx_text.contains("setp.ge.u64 %p_done, %rd_cio, %rd_d_io;"),
-                    "vectorized gated_read must iterate 64-bit %rd_cio to avoid u32 wrap"
-                );
                 let out_len = rows * cols * elem_bytes;
                 let vec_fwd = run_ptx_grid(
                     &fwd.ptx_text,
