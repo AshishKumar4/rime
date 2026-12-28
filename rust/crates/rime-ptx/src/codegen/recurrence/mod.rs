@@ -56,7 +56,8 @@ use rime_facts::TargetSm;
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
+use crate::codegen::ir::{GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl};
+use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request_with_facts,
 };
@@ -135,16 +136,39 @@ pub fn select_recurrence_tile(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
-    // A chunked launch's plan is its emitter's, on the facts every chunked launch takes (`chunk_facts`).
-    let chunked = matches!(
-        req.kind,
-        RecurrenceKernelKind::ChunkIntra
-            | RecurrenceKernelKind::ChunkState
-            | RecurrenceKernelKind::ChunkOutput
-            | RecurrenceKernelKind::ChunkBwdDqDh
-            | RecurrenceKernelKind::ChunkBwdWyKey
-    );
-    let facts = if chunked { chunk_facts(facts)? } else { facts };
+    // A chunked launch's plan is its emitter's: the forward launches' own planners, and the backward walks' on the
+    // facts every chunked launch takes (`chunk_facts`).
+    let forward = |plan: fn(ChunkRecurrenceBwdSpec, NvidiaTargetFacts) -> Result<PlannedRecurrenceKernel, RecurrencePlanError>| {
+        let io_dtype = match req.dtype {
+            MmaDType::Bf16 => ReductionIoDType::Bf16,
+            MmaDType::F16 => ReductionIoDType::F16,
+            _ => return Err(RecurrencePlanError::UnsupportedDTypeOnTarget),
+        };
+        let spec = ChunkRecurrenceBwdSpec {
+            target_sm: facts.target_sm,
+            io_dtype,
+            requested_key_heads: 0,
+            requested_chunks: 0,
+            reads: false,
+            slots: ChunkSlots::NONE,
+            gated: false,
+            readout: ChunkReadout::After,
+            token_tape: false,
+            score_tape: false,
+            wide: false,
+            own: false,
+            req,
+        };
+        plan(spec, facts)?.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)
+    };
+    match req.kind {
+        RecurrenceKernelKind::ChunkIntra => return forward(chunk_fwd::plan_recurrence_chunk_fwd_wu_with_facts),
+        RecurrenceKernelKind::ChunkState => return forward(chunk_fwd::plan_recurrence_chunk_fwd_h_with_facts),
+        RecurrenceKernelKind::ChunkOutput => return forward(chunk_fwd::plan_recurrence_chunk_fwd_o_with_facts),
+        _ => {}
+    }
+    let backward = matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh | RecurrenceKernelKind::ChunkBwdWyKey);
+    let facts = if backward { chunk_facts(facts)? } else { facts };
     if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
         let stripe = |width| {
             if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
@@ -273,7 +297,7 @@ pub(crate) fn finalize_planned_recurrence_kernel(
 mod tests {
     use super::*;
     use crate::codegen::inst::{PtxInst, PtxStmt, Space};
-    use crate::codegen::ir::{MmaDType, PtxType, SwizzleMode};
+    use crate::codegen::ir::{PtxType, SwizzleMode};
     use crate::codegen::legalize::NvidiaTargetFacts;
 
     fn operations(kernel: &GeneratedKernel) -> impl Iterator<Item = &PtxInst> {
