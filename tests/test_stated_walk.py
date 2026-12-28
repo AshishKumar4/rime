@@ -443,6 +443,18 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     class MyComplex(complex):
         pass
 
+    class DictNoneInt(int):
+        __dict__ = None
+
+    class OpaqueDictNone:
+        __dict__ = None
+
+    class WrappedInt(int):
+        __wrapped__ = staticmethod(lambda x: x)
+
+    class SubWrappedInt(WrappedInt):
+        pass
+
     f0, f1, f2, fab = Flags(0), Flags.A, Flags(4), Flags.A | Flags.B
     of0 = OtherFlags(0)
     pf0 = PlainFlag(0)
@@ -451,7 +463,7 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     for sample in (
         Color.RED, f0, f1, f2, fab, of0, pf0, CodeInt.ONE, CodeStr.HI, ModeStrMixin.FAST,
         CodeFloat.HALF, CodeComplex.UNIT,
-        MyStr("a"), MyInt(3), MyFloat(1.25), MyComplex(2.0 - 0.5j),
+        MyStr("a"), MyInt(3), MyFloat(1.25), MyComplex(2.0 - 0.5j), DictNoneInt(3),
     ):
         s = rime.CanonSession()
         root = s.alloc_node(K.NATIVE, _saved_scalar_or_enum_payload(sample))
@@ -464,6 +476,19 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     # Distinct unnamed IntFlag values stay distinct in both `StatedWalk` (`I0` vs `I4`) and `plain_key`.
     assert len({w.digest(x, "v", ROOT)[0] for x in (f0, f1, f2, fab, 0, 4)}) == 6
     assert asked_enums == []
+    # Opaque objects with non-dict `__dict__` and class/inherited `__wrapped__` scalars reach `ask`.
+    asked_special: list[object] = []
+
+    def ask_special(value, at, entry):
+        asked_special.append(value)
+        return rime.StatedLeaf(K.NATIVE, f"asked:{type(value).__name__}".encode())
+
+    w_special = rime.StatedWalk(ask_special, records, {}, Refused, jax_values=True)
+    for sample in (OpaqueDictNone(), WrappedInt(3), SubWrappedInt(3)):
+        s = rime.CanonSession()
+        root = s.alloc_node(K.NATIVE, f"asked:{type(sample).__name__}".encode())
+        assert w_special.digest(sample, "v", ROOT)[0] == s.finalize(root)[0]
+    assert len(asked_special) == 3
     assert len({rime.plain_key(x, domain=dom) for x in (f0, f1, f2, of0, 0, 4)}) == 6
     assert all(rime.plain_key(x, domain=dom) is not None for x in (f0, f1, f2, of0))
 

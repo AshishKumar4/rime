@@ -1469,58 +1469,83 @@ impl<'py> Walk<'py> {
     /// Saved-form `NodeKind::Native` encoding for `str`/`int`/`float`/`complex` subclasses and
     /// `enum.Enum` members in `KeyMode::Ask`, matching `_stated._plain_check(_keys.parameter_key)`
     /// precedence (`str`, `int`, `float`, `complex`, then `enum`). Runs after `scalar`, `array`,
-    /// and `record`, and defers values with `__wrapped__`/`__qualname__` to `ask`.
+    /// and `record`, and defers values whose instance or MRO statically defines `__wrapped__` or
+    /// `__qualname__` to `ask`.
     fn saved_scalar_or_enum(&mut self, value: &Bound<'py, PyAny>) -> PyResult<Option<NodeId>> {
-        if names_another(value)? {
-            return Ok(None);
+        enum SavedKind {
+            Str,
+            Int,
+            Float,
+            Complex,
+            Enum,
         }
-        let payload = if value.is_instance_of::<PyString>() {
-            let kname: String = value.get_type().getattr("__name__")?.extract()?;
-            let vlen = value.len()?;
-            let sval: String = value.call_method1("__format__", ("",))?.extract()?;
-            format!("T2:\0S{}:{kname}\0S{vlen}:{sval}", kname.chars().count())
+        let kind = if value.is_instance_of::<PyString>() {
+            SavedKind::Str
         } else if value.is_instance_of::<PyInt>() {
-            let ival: String = self
-                .py
-                .get_type::<PyInt>()
-                .call1((value,))?
-                .str()?
-                .extract()?;
-            format!("T2:\0S3:int\0I{ival}")
+            SavedKind::Int
         } else if value.is_instance_of::<PyFloat>() {
-            let hex: String = self
-                .py
-                .get_type::<PyFloat>()
-                .call1((value,))?
-                .call_method0("hex")?
-                .extract()?;
-            format!("T2:\0S5:float\0S{}:{hex}", hex.chars().count())
+            SavedKind::Float
         } else if value.is_instance_of::<PyComplex>() {
-            let re: String = value.getattr("real")?.call_method0("hex")?.extract()?;
-            let im: String = value.getattr("imag")?.call_method0("hex")?.extract()?;
-            format!(
-                "T3:\0S7:complex\0S{}:{re}\0S{}:{im}",
-                re.chars().count(),
-                im.chars().count()
-            )
+            SavedKind::Complex
         } else if let Some(enum_cls) = &self.enum_cls
             && value.is_instance(enum_cls)?
         {
-            let kind = value.get_type();
-            let module: String = kind.getattr("__module__")?.extract()?;
-            let qual: String = kind.getattr("__qualname__")?.extract()?;
-            let dotted = format!("{module}.{qual}");
-            let n = dotted.chars().count();
-            let name_obj = value.getattr("name")?;
-            if name_obj.is_none() {
-                format!("T3:\0S4:enum\0S{n}:{dotted}\0N")
-            } else {
-                let name: String = name_obj.extract()?;
-                let m = name.chars().count();
-                format!("T3:\0S4:enum\0S{n}:{dotted}\0S{m}:{name}")
-            }
+            SavedKind::Enum
         } else {
             return Ok(None);
+        };
+        if names_another(value)? {
+            return Ok(None);
+        }
+        let payload = match kind {
+            SavedKind::Str => {
+                let kname: String = value.get_type().getattr("__name__")?.extract()?;
+                let vlen = value.len()?;
+                let sval: String = value.call_method1("__format__", ("",))?.extract()?;
+                format!("T2:\0S{}:{kname}\0S{vlen}:{sval}", kname.chars().count())
+            }
+            SavedKind::Int => {
+                let ival: String = self
+                    .py
+                    .get_type::<PyInt>()
+                    .call1((value,))?
+                    .str()?
+                    .extract()?;
+                format!("T2:\0S3:int\0I{ival}")
+            }
+            SavedKind::Float => {
+                let hex: String = self
+                    .py
+                    .get_type::<PyFloat>()
+                    .call1((value,))?
+                    .call_method0("hex")?
+                    .extract()?;
+                format!("T2:\0S5:float\0S{}:{hex}", hex.chars().count())
+            }
+            SavedKind::Complex => {
+                let re: String = value.getattr("real")?.call_method0("hex")?.extract()?;
+                let im: String = value.getattr("imag")?.call_method0("hex")?.extract()?;
+                format!(
+                    "T3:\0S7:complex\0S{}:{re}\0S{}:{im}",
+                    re.chars().count(),
+                    im.chars().count()
+                )
+            }
+            SavedKind::Enum => {
+                let kind = value.get_type();
+                let module: String = kind.getattr("__module__")?.extract()?;
+                let qual: String = kind.getattr("__qualname__")?.extract()?;
+                let dotted = format!("{module}.{qual}");
+                let n = dotted.chars().count();
+                let name_obj = value.getattr("name")?;
+                if name_obj.is_none() {
+                    format!("T3:\0S4:enum\0S{n}:{dotted}\0N")
+                } else {
+                    let name: String = name_obj.extract()?;
+                    let m = name.chars().count();
+                    format!("T3:\0S4:enum\0S{n}:{dotted}\0S{m}:{name}")
+                }
+            }
         };
         self.alloc(NodeKind::Native, payload.as_bytes()).map(Some)
     }
@@ -2569,14 +2594,34 @@ fn unpacked<'py>(pair: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Bound
     }
 }
 
-/// Whether an instance was itself given the name or the function of another
-/// (`functools.update_wrapper`), which its record's fields do not state.
+/// Whether `value` or any class in its MRO statically defines `__wrapped__` or `__qualname__`
+/// (`functools.update_wrapper` or class-level wrapper metadata), bypassing custom
+/// `__getattr__`/`__getattribute__` and tolerating non-dict `__dict__` attributes.
 fn names_another(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    match value.getattr("__dict__") {
-        Ok(held) => Ok(held.contains("__wrapped__")? || held.contains("__qualname__")?),
-        Err(err) if err.is_instance_of::<PyAttributeError>(value.py()) => Ok(false),
-        Err(err) => Err(err),
+    let obj_get = value
+        .py()
+        .import("builtins")?
+        .getattr("object")?
+        .getattr("__getattribute__")?;
+    match obj_get.call1((value, "__dict__")) {
+        Ok(held) => {
+            if let Ok(dict) = held.downcast::<PyDict>()
+                && (dict.contains("__wrapped__")? || dict.contains("__qualname__")?)
+            {
+                return Ok(true);
+            }
+        }
+        Err(err) if err.is_instance_of::<PyAttributeError>(value.py()) => {}
+        Err(err) => return Err(err),
     }
+    for cls in value.get_type().getattr("__mro__")?.try_iter()? {
+        let cls = cls?;
+        let cls_dict = cls.getattr("__dict__")?;
+        if cls_dict.contains("__wrapped__")? || cls_dict.contains("__qualname__")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn register_stated(m: &Bound<'_, PyModule>) -> PyResult<()> {
