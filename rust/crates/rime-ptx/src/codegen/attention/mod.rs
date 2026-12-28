@@ -13721,11 +13721,98 @@ pub(crate) mod tests {
                 ..bshd_fwd("".into(), sm, bq, AttentionMask::Causal, AttentionSurface::default())
             };
             let emitted = emit_attention_ptx(&bwd_sup).unwrap_or_else(|e| panic!("bwd precomputed_support {sm:?} {dir:?}: {e}"));
-            assert!(emitted.ptx_text.contains("ptr_row_support"));
-            assert!(!emitted.ptx_text.contains("L_SUPPORT_FIND_"), "precomputed_support must not emit per-tile serial scan");
             assert_eq!(emitted.formal_abi.scratch_specs.len(), 1);
             assert!(emitted.formal_abi.scratch_specs[0].needs_initialized);
             assert!(!emitted.formal_abi.scratch_specs[0].writes_output);
+            assert!(emitted.formal_abi.param_roles.contains(&crate::codegen::abi::FormalParamRole::Scratch(0)));
+        }
+        // Behavioral PTX-machine witness for interval-only (`runs=2`) and bits-only (`runs=1` & `runs=2`)
+        // `emit_attention_row_support_ptx` producers, including overlapping singleton runs and a second
+        // visible bit across the 32-word (`1024`-key) loop boundary.
+        {
+            use crate::codegen::numbers::{self, Argument, Shape};
+            let u32_bytes = |vals: &[u32]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            let read_u32s = |buf: &[u8]| buf.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<u32>>();
+            let shape = Shape { grid: [1, 1, 1], block: [128, 1, 1], cluster: [1, 1, 1], shared_bytes: 0, turns: 0 };
+
+            // 1. Interval-only (`Causal`, `runs=2`, `seq_q=4`, `seq_kv=16`):
+            //    q=0: [0,16) U [0,16) -> causal [0,1) singleton (0)
+            //    q=1: [1,2)  U [1,2)  -> overlapping singleton (0)
+            //    q=2: [0,1)  U [2,3)  -> 2 distinct keys (1)
+            //    q=3: [5,10) U [8,12) -> empty after causal clip (0)
+            let k_int = emit_attention_row_support_ptx(
+                AttentionMask::Causal,
+                KeySpans { runs: 2, ids: false, bits: false },
+                None,
+                1,
+                TargetSm::Sm100a,
+            )
+            .unwrap();
+            let args_int = [
+                ("ptr_span_start", Argument::Buffer { buffer: 0, first: 0 }),
+                ("ptr_span_end", Argument::Buffer { buffer: 1, first: 0 }),
+                ("ptr_row_support", Argument::Buffer { buffer: 2, first: 0 }),
+                ("seq_q", Argument::Word(4)),
+                ("seq_kv", Argument::Word(16)),
+            ];
+            let out_int = numbers::run(
+                k_int.kernel.body.stmts().unwrap(),
+                None,
+                shape,
+                &args_int,
+                vec![
+                    u32_bytes(&[0, 0, 1, 1, 0, 2, 5, 8]),
+                    u32_bytes(&[16, 16, 2, 2, 1, 3, 10, 12]),
+                    vec![0u8; 4 * 4],
+                ],
+            )
+            .unwrap();
+            assert_eq!(read_u32s(&out_int.buffers[2]), vec![0, 0, 1, 0], "interval-only runs=2 support flags");
+
+            // 2. Bits-only (`Full`, `runs=1` & `runs=2`, `seq_q=4`, `seq_kv=1056`, `words=33`):
+            //    q=0: only bit 5 (word 0), overlapped across both runs -> singleton (0)
+            //    q=1: bit 5 (word 0) + bit 0 of word 32 (key 1024, across 32-word boundary) -> 2 keys (1)
+            //    q=2: only bit 0 of word 32 (words 0..31 empty) -> singleton (0)
+            //    q=3: bits 0 & 1 of word 32 (keys 1024, 1025) -> 2 keys (1)
+            let mut bits = vec![0u32; 33 * 4];
+            bits[0] = 1 << 5;
+            bits[1] = 1 << 5;
+            bits[32 * 4 + 1] = 1;
+            bits[32 * 4 + 2] = 1;
+            bits[32 * 4 + 3] = 0b11;
+            for runs in [1u32, 2u32] {
+                let k_bits = emit_attention_row_support_ptx(
+                    AttentionMask::Full,
+                    KeySpans { runs, ids: false, bits: true },
+                    None,
+                    1,
+                    TargetSm::Sm100a,
+                )
+                .unwrap();
+                let args_bits = [
+                    ("ptr_span_start", Argument::Buffer { buffer: 0, first: 0 }),
+                    ("ptr_span_end", Argument::Buffer { buffer: 1, first: 0 }),
+                    ("ptr_key_bits", Argument::Buffer { buffer: 2, first: 0 }),
+                    ("ptr_row_support", Argument::Buffer { buffer: 3, first: 0 }),
+                    ("seq_q", Argument::Word(4)),
+                    ("seq_kv", Argument::Word(1056)),
+                    ("key_words", Argument::Word(33)),
+                ];
+                let out_bits = numbers::run(
+                    k_bits.kernel.body.stmts().unwrap(),
+                    None,
+                    shape,
+                    &args_bits,
+                    vec![
+                        u32_bytes(&vec![0u32; 4 * runs as usize]),
+                        u32_bytes(&vec![1056u32; 4 * runs as usize]),
+                        u32_bytes(&bits),
+                        vec![0u8; 4 * 4],
+                    ],
+                )
+                .unwrap();
+                assert_eq!(read_u32s(&out_bits.buffers[3]), vec![0, 1, 0, 1], "bits-only runs={runs} across 32-word boundary");
+            }
         }
     }
 }

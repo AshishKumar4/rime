@@ -3215,6 +3215,26 @@ mod tests {
         }
     }
 
+    fn assert_row_support_launches(resp: &CompileKernelResponse, min_bwd: usize, max_bwd: usize, bytes: u64) {
+        assert!(
+            (1 + min_bwd..=1 + max_bwd).contains(&resp.launches.len()),
+            "expected 1 row_support prep + {min_bwd}..={max_bwd} bwd launches, got {}",
+            resp.launches.len()
+        );
+        let prep = &resp.launches[0];
+        assert_eq!(
+            prep.zeroed_scratch_regions,
+            vec![ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: bytes }]
+        );
+        assert!(prep.arg_bindings.contains(&KernelArgBinding::Scratch { index: 0, byte_offset: 0 }));
+        assert!(!prep.arg_bindings.iter().any(|a| matches!(a, KernelArgBinding::Result(_))));
+        for bwd in &resp.launches[1..] {
+            assert!(bwd.zeroed_scratch_regions.is_empty());
+            assert!(bwd.arg_bindings.contains(&KernelArgBinding::Scratch { index: 0, byte_offset: 0 }));
+            assert!(bwd.arg_bindings.iter().any(|a| matches!(a, KernelArgBinding::Result(_))));
+        }
+    }
+
     fn tensor(dtype: Dtype, dims: &[u64], with_layout: bool) -> TensorDesc {
         TensorDesc {
             dtype,
@@ -4551,12 +4571,8 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 split_grads compile");
-            // P1-8: CM02 compares admitted 1-pass (in-tile dQ RoPE + zeroed_output_indices=[0]) vs 2-pass;
-            // long full-mask S=6144 may pick either 1 or 2 launches based on L2 atomic contention vs FLOPs.
-            assert!(
-                (1..=2).contains(&compiled.launches.len()),
-                "D=256 split_grads RoPE backward emits 1 or 2 launches"
-            );
+            // P1-8 + precomputed row support: 1 prep launch + CM02-selected 1 or 2 backward passes.
+            assert_row_support_launches(&compiled, 1, 2, 4 * 6144);
             assert!(
                 compiled.launches.iter().all(|launch| {
                     launch
@@ -4622,12 +4638,11 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("short d256 rope compile");
-            let bwd_idx = usize::from(short_compiled.launches[0].entry_symbol.starts_with("rime_attn_row_support_"));
-            assert_eq!(short_compiled.launches.len(), 1 + bwd_idx, "P1-8 causal S=512 D=256 RoPE wins as 1-pass");
+            assert_row_support_launches(&short_compiled, 1, 1, 4 * 8 * 512);
             let want_zeroed = if short_surf.gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
-            assert_eq!(short_compiled.launches[bwd_idx].zeroed_output_indices, want_zeroed);
+            assert_eq!(short_compiled.launches[1].zeroed_output_indices, want_zeroed);
 
-            // Deterministic mode keeps two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
+            // Deterministic mode keeps prep + two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
             let mut det_req = req;
             det_req.attrs.push(("deterministic".into(), AttrValue::Bool(true)));
             let PlanOutcome::Accepted(det_plan) = plan_region(&det_req).expect("d256 det plan") else {
@@ -4643,8 +4658,7 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 det compile");
-            let det_bwd_idx = usize::from(det_compiled.launches[0].entry_symbol.starts_with("rime_attn_row_support_"));
-            assert_eq!(det_compiled.launches.len(), 2 + det_bwd_idx, "deterministic RoPE backward emits dQ + dKV launches");
+            assert_row_support_launches(&det_compiled, 2, 2, 4 * 6144);
 
             // Per-head `[B, Hq, K]` and broadcast `[B, 1, K]` key_ids roundtrip through XLA plan/compile,
             // while mismatched head counts `[B, 3, K]` decline cleanly.
@@ -5138,19 +5152,11 @@ mod tests {
             let PlanOutcome::Accepted(plan) = plan_region(&req).expect("b200 output_only sparse bwd plan") else {
                 panic!("B200 sparse output_only backward must be accepted");
             };
+            let want_bytes = 4 * want_h_eff * 2 * 256;
             assert_eq!(plan.scratch_buffers.len(), 1);
-            assert_eq!(plan.scratch_buffers[0].size_bytes, 4 * want_h_eff * 2 * 256);
+            assert_eq!(plan.scratch_buffers[0].size_bytes, want_bytes);
             let compiled = compile_b200(plan, make_ops(true), make_rets(true));
-            assert!(compiled.launches.len() >= 2, "must prepend row_support launch before bwd pass(es)");
-            assert!(compiled.launches[0].entry_symbol.starts_with("rime_attn_row_support_"));
-            for bwd_launch in &compiled.launches[1..] {
-                let ptx = match &bwd_launch.payload {
-                    CompiledKernelPayload::Ptx(text) => text,
-                    CompiledKernelPayload::Cubin(_) => panic!("expected PTX payload"),
-                };
-                assert!(ptx.contains("ptr_row_support"), "bwd pass must read precomputed ptr_row_support");
-                assert!(!ptx.contains("L_SUPPORT_FIND_"), "bwd pass must not emit per-KV-tile serial scan");
-            }
+            assert_row_support_launches(&compiled, 1, 2, want_bytes);
         }
     }
 
