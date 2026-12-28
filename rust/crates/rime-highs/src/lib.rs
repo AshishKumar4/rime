@@ -1463,12 +1463,10 @@ mod tests {
         use std::path::PathBuf;
         use std::process::Command;
 
-        let build_script = PathBuf::from(env!("RIME_HIGHS_BUILD_SCRIPT"));
-        assert!(
-            build_script.is_file(),
-            "RIME_HIGHS_BUILD_SCRIPT must point to the exact build script Cargo executed: {}",
-            build_script.display()
-        );
+        // Cargo sets what a build script gives its crate where it runs the crate's tests too, and a test bundle, which may
+        // run in another target directory, sets it to where that holds the script (`tools/ci/test_bundle.py`).
+        let build_script = PathBuf::from(std::env::var_os("RIME_HIGHS_BUILD_SCRIPT").expect("the build script's path"));
+        assert!(build_script.is_file(), "RIME_HIGHS_BUILD_SCRIPT is {}", build_script.display());
 
         let host_out = Command::new("rustc")
             .arg("-vV")

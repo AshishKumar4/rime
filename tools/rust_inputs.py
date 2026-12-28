@@ -7,6 +7,7 @@ Provides the single source of truth for:
   build cache via `tools/sync_tree.py`.
 - `crate-digest`: SHA-256 digest over every file of one crate's own build and the settings Cargo builds it
   under here, which its Lean extraction (`tools/aeneas_lean.sh`) is kept by.
+- `auditor-digest`: the same of what audits a PTX kernel, which the audits a run passed are kept by.
 """
 
 from __future__ import annotations
@@ -99,6 +100,16 @@ def crate_build(root: Path, crate: str) -> tuple[str, ...]:
             f"{RUST_ROOT}/Cargo.toml", f"{RUST_ROOT}/Cargo.lock", "rust-toolchain.toml")
 
 
+def auditor_build(root: Path) -> tuple[str, ...]:
+    """What an audit of a PTX kernel depends on beside that kernel: `rime-ptx`'s build without the modules its `codegen`
+    leaves out under `cfg(rime_auditor)`, as CI compiles it to prove."""
+    codegen = root / RUST_ROOT / "crates/rime-ptx/src/codegen"
+    emitters = {codegen / name for name in re.findall(r"^#\[cfg\(not\((?:any\(miri, )?rime_auditor\)?\)\)\]\n(?:pub )?mod (\w+);",
+                                                      (codegen / "mod.rs").read_text(), re.MULTILINE)}
+    return tuple(path.relative_to(root).as_posix() for path in iter_files(root, crate_build(root, "rime-ptx"))
+                 if emitters.isdisjoint((path.with_suffix(""), *path.parents)))
+
+
 UNBUILT = ("tests", "benches", "examples", "target")
 """A crate's directories that no build of its library reads."""
 
@@ -107,7 +118,7 @@ def cargo_settings(directory: Path) -> Iterator[tuple[str, bytes]]:
     """What Cargo builds the crate at `directory` under beside its files: the variables it and rustc read, but where
     they keep things, and each configuration file it merges, from that directory up and its home."""
     for name, value in sorted(os.environ.items()):
-        if re.fullmatch(r"RUSTFLAGS|RUSTC\w*|RUSTUP_TOOLCHAIN|CARGO_(?!HOME$|TARGET_DIR$|TERM_|NET_)\w+", name):
+        if re.fullmatch(r"(?:RUST|MIRI)FLAGS|RUSTC\w*|RUSTUP_TOOLCHAIN|CARGO_(?!HOME$|TARGET_DIR$|TERM_|NET_)\w+", name):
             yield name, value.encode()
     home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
     for held in dict.fromkeys((*(up / ".cargo" for up in (directory, *directory.parents)), home)):
@@ -133,6 +144,14 @@ def extension_digest(root: Path = Path(".")) -> bytes:
     return digest_of(root, EXTENSION_BUILD)
 
 
+def built_digest(paths: tuple[str, ...], crate: str) -> str:
+    """The digest of `paths` and of the settings Cargo builds `crate` under."""
+    built = hashlib.sha256(digest_of(Path("."), paths))
+    for setting, value in cargo_settings(Path(RUST_ROOT, "crates", crate).resolve()):
+        built.update(f"{setting}\0{len(value)}\0".encode() + value)
+    return built.hexdigest()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "extension-digest":
@@ -140,9 +159,8 @@ if __name__ == "__main__":
     elif cmd == "sync-except":
         print("\n".join(CARGO_EXCLUDED_SUBDIRS))
     elif cmd == "crate-digest" and len(sys.argv) > 2:
-        built = hashlib.sha256(digest_of(Path("."), (*crate_build(Path("."), sys.argv[2]), *sys.argv[3:])))
-        for setting, value in cargo_settings(Path(RUST_ROOT, "crates", sys.argv[2]).resolve()):
-            built.update(f"{setting}\0{len(value)}\0".encode() + value)
-        print(built.hexdigest())
+        print(built_digest((*crate_build(Path("."), sys.argv[2]), *sys.argv[3:]), sys.argv[2]))
+    elif cmd == "auditor-digest":
+        print(built_digest(auditor_build(Path(".")), "rime-ptx"))
     else:
-        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...>")
+        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...|auditor-digest>")

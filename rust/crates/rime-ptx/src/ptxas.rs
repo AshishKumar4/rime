@@ -2,8 +2,9 @@
 //!
 //! Never hardcodes a fleet path and never switches assemblers by parsing error text.
 //! Resolves an explicit `ptxas` path supplied by the caller (from the installed CUDA
-//! distribution), fingerprints the binary bytes + `--version` + explicit flags, validates
-//! target capability up front, and assembles PTX into verified CUBIN bytes.
+//! distribution), validates target capability up front, and assembles PTX into verified CUBIN
+//! bytes. A caller that names the assembler in a key fingerprints its bytes, `--version` and
+//! flags once: an assembly reads neither.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,6 @@ pub struct AssembledKernel {
     pub target_sm: TargetSm,
     pub cubin: Vec<u8>,
     pub cubin_blake3: [u8; 32],
-    pub assembler: AssemblerFingerprint,
     pub info: CubinInfo,
     pub notes: Vec<AssemblerNote>,
 }
@@ -128,6 +128,16 @@ pub fn ptxas_scratch_dir(fallback: &Path) -> Result<PathBuf, std::io::Error> {
     Ok(dir)
 }
 
+/// The flags [`assemble_ptx`] gives `ptxas` for `target`.
+pub fn ptxas_flags(target: TargetSm, extra_flags: &[String]) -> Result<Vec<String>, PtxError> {
+    let arch = target
+        .ptx_arch_name()
+        .ok_or(FactsError::NotCudaTarget { target })?;
+    let mut flags = vec!["--gpu-name".to_string(), arch.to_string(), "-O3".to_string()];
+    flags.extend(extra_flags.iter().cloned());
+    Ok(flags)
+}
+
 /// Assembles `ptx` into a verified CUBIN using the explicit `ptxas_path` and `scratch_dir`.
 pub fn assemble_ptx(
     ptx: &str,
@@ -136,15 +146,7 @@ pub fn assemble_ptx(
     scratch_dir: &Path,
     extra_flags: &[String],
 ) -> Result<AssembledKernel, PtxError> {
-    let arch = target
-        .ptx_arch_name()
-        .ok_or(FactsError::NotCudaTarget { target })?;
-
-    let mut flags = vec!["--gpu-name".to_string(), arch.to_string(), "-O3".to_string()];
-    flags.extend(extra_flags.iter().cloned());
-
-    let assembler = fingerprint_ptxas(ptxas_path, &flags)?;
-
+    let flags = ptxas_flags(target, extra_flags)?;
     let work_dir = PrivateTempDir::new_in(scratch_dir, "dew-ptxas").map_err(|err| PtxError::Io {
         path: scratch_dir.display().to_string(),
         source: std::io::Error::other(err.to_string()),
@@ -173,7 +175,7 @@ pub fn assemble_ptx(
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         return Err(PtxError::AssembleFailed {
-            target: arch.to_string(),
+            target: target.to_string(),
             code: output.status.code().unwrap_or(-1),
             stderr,
         });
@@ -191,7 +193,6 @@ pub fn assemble_ptx(
         target_sm: target,
         cubin,
         cubin_blake3,
-        assembler,
         info,
         notes,
     })
