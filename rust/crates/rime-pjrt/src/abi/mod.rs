@@ -2012,34 +2012,24 @@ fn copy(
     Ok(BufferHandle::give(from.buffer.copy_to(device, space)?, place))
 }
 
-/// Adds `value` to a protocol buffer message, seven bits in each byte.
-fn varint(message: &mut Vec<u8>, value: u64) {
-    let mut left = value;
-    while left >= 0x80 {
-        message.push(left as u8 | 0x80);
-        left >>= 7;
-    }
-    message.push(left as u8);
-}
-
 /// Adds field `number` to a protocol buffer message: the integers in `values`, one after the other.
 fn packed(message: &mut Vec<u8>, number: u8, values: impl IntoIterator<Item = u64>) {
     let mut all = Vec::new();
-    values.into_iter().for_each(|value| varint(&mut all, value));
+    values.into_iter().for_each(|value| crate::options::write_varint(&mut all, value));
     message.push(number << 3 | 2);
-    varint(message, all.len() as u64);
+    crate::options::write_varint(message, all.len() as u64);
     message.append(&mut all);
 }
 
 /// XLA's `DeviceAssignmentProto` for one replica of a partition on each of `devices`.
 fn assignment(devices: &[i64]) -> Vec<u8> {
     let mut message = vec![0x08, 1, 0x10];
-    varint(&mut message, devices.len() as u64);
+    crate::options::write_varint(&mut message, devices.len() as u64);
     for device in devices {
         let mut one = Vec::new();
         packed(&mut one, 1, [*device as u64]);
         message.push(0x1a);
-        varint(&mut message, one.len() as u64);
+        crate::options::write_varint(&mut message, one.len() as u64);
         message.append(&mut one);
     }
     message

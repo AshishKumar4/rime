@@ -3,6 +3,7 @@
 //! (`rime.memory_plan`) on loaded, cache-hit deserialized, and compile-only executables, as well as
 //! offline serialized executable bytes.
 
+use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
 
@@ -318,12 +319,18 @@ fn memory_plan(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<MemoryPlan
         } else {
             raw_cost
         };
-        let payload = mapping.get_item(rime_pjrt::plan::COST_ANALYSIS_KEY).map_err(|_| {
-            val_err(format!(
-                "executable cost_analysis does not carry `{}`",
-                rime_pjrt::plan::COST_ANALYSIS_KEY
-            ))
-        })?;
+        let payload = match mapping.get_item(rime_pjrt::plan::COST_ANALYSIS_KEY) {
+            Ok(v) => v,
+            Err(err)
+                if err.is_instance_of::<PyKeyError>(py) || err.is_instance_of::<PyTypeError>(py) =>
+            {
+                return Err(val_err(format!(
+                    "executable cost_analysis does not carry `{}`",
+                    rime_pjrt::plan::COST_ANALYSIS_KEY
+                )));
+            }
+            Err(err) => return Err(err),
+        };
         let text = payload.downcast::<PyString>().map_err(|_| {
             val_err(format!(
                 "executable cost_analysis[`{}`] must be a string",

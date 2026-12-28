@@ -408,3 +408,14 @@ def test_memory_plan_decodes_executable_cost_analysis_and_empty_reports():
 
     with pytest.raises(ValueError, match=rime.MEMORY_PLAN_COST_ANALYSIS_KEY):
         rime.memory_plan(_MissingKey())
+
+    class _ExplodingMap:
+        def __getitem__(self, _key):
+            raise RuntimeError("boom")
+
+    class _BrokenExec:
+        def cost_analysis(self):
+            return _ExplodingMap()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        rime.memory_plan(_BrokenExec())

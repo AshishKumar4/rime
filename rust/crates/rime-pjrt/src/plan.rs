@@ -344,12 +344,8 @@ impl<'a> ReportWriter<'a> {
         self.body.push(v);
     }
 
-    fn put_varint(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.body.push((v as u8) | 0x80);
-            v >>= 7;
-        }
-        self.body.push(v as u8);
+    fn put_varint(&mut self, v: u64) {
+        crate::options::write_varint(&mut self.body, v);
     }
 
     fn put_usize(&mut self, v: usize) {
@@ -406,9 +402,9 @@ impl<'a> ReportWriter<'a> {
         let mut out = Vec::with_capacity(16 + self.body.len() + self.strings.len() * 16);
         out.extend_from_slice(REPORT_MAGIC);
         out.extend_from_slice(&format.to_le_bytes());
-        write_varint(&mut out, self.strings.len() as u64);
+        crate::options::write_varint(&mut out, self.strings.len() as u64);
         for s in self.strings {
-            write_varint(&mut out, s.len() as u64);
+            crate::options::write_varint(&mut out, s.len() as u64);
             out.extend_from_slice(s.as_bytes());
         }
         out.extend_from_slice(&self.body);
@@ -416,45 +412,23 @@ impl<'a> ReportWriter<'a> {
     }
 }
 
-fn write_varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
 struct ReportReader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+    rest: &'a [u8],
     strings: Vec<String>,
 }
 
 impl<'a> ReportReader<'a> {
     fn read_u8(&mut self) -> Result<u8, Error> {
-        let b = *self
-            .bytes
-            .get(self.at)
-            .ok_or_else(|| Error::invalid("memory plan report ended early"))?;
-        self.at += 1;
+        let Some((&b, tail)) = self.rest.split_first() else {
+            return Err(Error::invalid("memory plan report ended early"));
+        };
+        self.rest = tail;
         Ok(b)
     }
 
     fn read_varint(&mut self) -> Result<u64, Error> {
-        let mut out = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let byte = self.read_u8()?;
-            let low = u64::from(byte & 0x7f);
-            if shift >= 64 || (shift == 63 && low > 1) {
-                return Err(Error::invalid("varint overflow in memory plan report"));
-            }
-            out |= low << shift;
-            if (byte & 0x80) == 0 {
-                return Ok(out);
-            }
-            shift += 7;
-        }
+        crate::options::read_varint(&mut self.rest)
+            .map_err(|_| Error::invalid("malformed varint in memory plan report"))
     }
 
     fn read_usize(&mut self) -> Result<usize, Error> {
@@ -492,7 +466,7 @@ impl<'a> ReportReader<'a> {
 
     fn read_usize_list(&mut self) -> Result<Vec<usize>, Error> {
         let n = self.read_usize()?;
-        if n > self.bytes.len().saturating_sub(self.at) {
+        if n > self.rest.len() {
             return Err(Error::invalid("list length exceeds remaining memory plan report bytes"));
         }
         let mut out = Vec::with_capacity(n);
@@ -509,7 +483,7 @@ impl<'a> ReportReader<'a> {
             Some(file) => Some((file, self.read_varint()?)),
         };
         let n = self.read_usize()?;
-        if n > self.bytes.len().saturating_sub(self.at) {
+        if n > self.rest.len() {
             return Err(Error::invalid("origin names length exceeds remaining memory plan report bytes"));
         }
         let mut names = Vec::with_capacity(n);
@@ -622,30 +596,28 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
             "unsupported memory plan report format {format} (expected {FORMAT})"
         )));
     }
-    let mut r = ReportReader { bytes: &raw, at: 8, strings: Vec::new() };
+    let mut r = ReportReader { rest: &raw[8..], strings: Vec::new() };
     let n_strings = r.read_usize()?;
-    if n_strings > r.bytes.len().saturating_sub(r.at) {
+    if n_strings > r.rest.len() {
         return Err(Error::invalid("string table count exceeds remaining memory plan report bytes"));
     }
     r.strings.reserve(n_strings);
     for _ in 0..n_strings {
         let len = r.read_usize()?;
-        let end = r
-            .at
-            .checked_add(len)
-            .filter(|&end| end <= r.bytes.len())
-            .ok_or_else(|| Error::invalid("string entry exceeds memory plan report bytes"))?;
-        let text = std::str::from_utf8(&r.bytes[r.at..end])
+        let Some((slice, tail)) = r.rest.split_at_checked(len) else {
+            return Err(Error::invalid("string entry exceeds memory plan report bytes"));
+        };
+        let text = std::str::from_utf8(slice)
             .map_err(|_| Error::invalid("invalid UTF-8 string in memory plan report"))?
             .to_owned();
-        r.at = end;
+        r.rest = tail;
         r.strings.push(text);
     }
 
     let temporary_bytes = r.read_varint()?;
 
     let n_steps = r.read_usize()?;
-    if n_steps > r.bytes.len().saturating_sub(r.at) {
+    if n_steps > r.rest.len() {
         return Err(Error::invalid("step count exceeds remaining memory plan report bytes"));
     }
     let mut steps = Vec::with_capacity(n_steps);
@@ -659,7 +631,7 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
         let data_reads = r.read_usize_list()?;
         let fills = r.read_usize_list()?;
         let n_names = r.read_usize()?;
-        if n_names > r.bytes.len().saturating_sub(r.at) {
+        if n_names > r.rest.len() {
             return Err(Error::invalid("write_names length exceeds remaining memory plan report bytes"));
         }
         let mut write_names = Vec::with_capacity(n_names);
@@ -670,7 +642,7 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
     }
 
     let n_tensors = r.read_usize()?;
-    if n_tensors > r.bytes.len().saturating_sub(r.at) {
+    if n_tensors > r.rest.len() {
         return Err(Error::invalid("tensor count exceeds remaining memory plan report bytes"));
     }
     let mut tensors = Vec::with_capacity(n_tensors);
@@ -688,7 +660,7 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
         let in_workspace = r.read_bool()?;
         let bytes = r.read_usize()?;
         let rank = r.read_usize()?;
-        if rank > r.bytes.len().saturating_sub(r.at) {
+        if rank > r.rest.len() {
             return Err(Error::invalid("shape rank exceeds remaining memory plan report bytes"));
         }
         let mut shape = Vec::with_capacity(rank);
@@ -708,7 +680,7 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
         };
         let origin = r.read_origin()?;
         let n_lives = r.read_usize()?;
-        if n_lives > r.bytes.len().saturating_sub(r.at) {
+        if n_lives > r.rest.len() {
             return Err(Error::invalid("lifetimes count exceeds remaining memory plan report bytes"));
         }
         let mut lifetimes = Vec::with_capacity(n_lives);
@@ -731,7 +703,7 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
     }
 
     let n_loops = r.read_usize()?;
-    if n_loops > r.bytes.len().saturating_sub(r.at) {
+    if n_loops > r.rest.len() {
         return Err(Error::invalid("loop count exceeds remaining memory plan report bytes"));
     }
     let mut loops = Vec::with_capacity(n_loops);
@@ -740,7 +712,7 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
         let end = r.read_usize()?;
         let stacked = r.read_usize_list()?;
         let n_sl = r.read_usize()?;
-        if n_sl > r.bytes.len().saturating_sub(r.at) {
+        if n_sl > r.rest.len() {
             return Err(Error::invalid("stack_lifetimes count exceeds remaining memory plan report bytes"));
         }
         let mut stack_lifetimes = Vec::with_capacity(n_sl);
@@ -750,13 +722,106 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
         loops.push(Looped { start, end, stacked, stack_lifetimes });
     }
 
-    if r.at != r.bytes.len() {
+    if !r.rest.is_empty() {
         return Err(Error::invalid(format!(
             "{} trailing bytes in memory plan report",
-            r.bytes.len() - r.at
+            r.rest.len()
         )));
     }
-    Ok(Plan { format, temporary_bytes, steps, tensors, loops })
+    let plan = Plan { format, temporary_bytes, steps, tensors, loops };
+    validate_plan(&plan)?;
+    Ok(plan)
+}
+
+fn validate_plan(plan: &Plan) -> Result<(), Error> {
+    let n_tensors = plan.tensors.len();
+    let n_steps = plan.steps.len();
+    let check_tensor = |id: usize, what: &str| {
+        if id < n_tensors {
+            Ok(())
+        } else {
+            Err(Error::invalid(format!(
+                "{what} tensor index {id} out of bounds for {n_tensors} tensors"
+            )))
+        }
+    };
+    let check_interval = |first: usize, last: usize, what: &str| {
+        if first <= last && last < n_steps {
+            Ok(())
+        } else {
+            Err(Error::invalid(format!(
+                "{what} interval [{first}, {last}] invalid for {n_steps} steps"
+            )))
+        }
+    };
+    let check_lifetime = |life: &Lifetime, what: &str| {
+        check_tensor(life.storage, what)?;
+        check_interval(life.first, life.last, what)
+    };
+
+    for (si, step) in plan.steps.iter().enumerate() {
+        if step.write_names.len() != step.writes.len() {
+            return Err(Error::invalid(format!(
+                "step {si} write_names length {} does not match writes length {}",
+                step.write_names.len(),
+                step.writes.len()
+            )));
+        }
+        for &id in step
+            .reads
+            .iter()
+            .chain(&step.writes)
+            .chain(&step.data_reads)
+            .chain(&step.fills)
+        {
+            check_tensor(id, "step operand")?;
+        }
+    }
+
+    for (ti, tensor) in plan.tensors.iter().enumerate() {
+        check_tensor(tensor.storage, "tensor storage")?;
+        if let Some((first, last)) = tensor.used {
+            check_interval(first, last, &format!("tensor {ti} used"))?;
+        }
+        for life in &tensor.lifetimes {
+            check_lifetime(life, "tensor lifetime")?;
+        }
+    }
+
+    for (li, lp) in plan.loops.iter().enumerate() {
+        if lp.start >= lp.end || lp.end >= n_steps {
+            return Err(Error::invalid(format!(
+                "loop {li} span [{}, {}] invalid for {n_steps} steps",
+                lp.start, lp.end
+            )));
+        }
+        if plan.steps[lp.start].kind != "loop_start" || plan.steps[lp.end].kind != "loop_end" {
+            return Err(Error::invalid(format!(
+                "loop {li} endpoints ({}, {}) are not loop_start/loop_end",
+                plan.steps[lp.start].kind, plan.steps[lp.end].kind
+            )));
+        }
+        if lp.stacked.len() != lp.stack_lifetimes.len() {
+            return Err(Error::invalid(format!(
+                "loop {li} stacked length {} does not match stack_lifetimes length {}",
+                lp.stacked.len(),
+                lp.stack_lifetimes.len()
+            )));
+        }
+        for (&slot, life) in lp.stacked.iter().zip(&lp.stack_lifetimes) {
+            check_tensor(slot, "loop stacked")?;
+            check_lifetime(life, "loop stack_lifetime")?;
+            if life.storage != slot || life.first > lp.start || life.last < lp.end {
+                return Err(Error::invalid(format!(
+                    "loop {li} stack lifetime {:?} does not match stacked slot {slot} spanning [{}, {}]",
+                    (life.storage, life.first, life.last),
+                    lp.start,
+                    lp.end
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `plan` as JSON, its steps and tensors by their numbers.
@@ -916,6 +981,14 @@ mod tests {
                     fills: vec![],
                     write_names: vec![None],
                 },
+                Said {
+                    kind: "kernel",
+                    reads: vec![2],
+                    writes: vec![1],
+                    data_reads: vec![2],
+                    fills: vec![],
+                    write_names: vec![Some("jit(step)/out".into())],
+                },
             ],
             tensors: vec![
                 Held {
@@ -928,6 +1001,19 @@ mod tests {
                     kind: "parameter",
                     number: Some(0),
                     used: Some((0, 1)),
+                    origin: Origin::default(),
+                    lifetimes: vec![],
+                },
+                Held {
+                    storage: 1,
+                    memory_space: Space::Device,
+                    in_workspace: false,
+                    bytes: 8192,
+                    shape: vec![4, 32, 32],
+                    dtype: "bf16".into(),
+                    kind: "output",
+                    number: Some(0),
+                    used: Some((1, 3)),
                     origin: Origin::default(),
                     lifetimes: vec![],
                 },
@@ -957,6 +1043,35 @@ mod tests {
         wrong_fmt.format = FORMAT + 1;
         let err = decode_report(&encode_report(&wrong_fmt)).unwrap_err();
         assert!(err.message.contains("unsupported memory plan report format"), "got: {}", err.message);
+
+        // Structurally invalid references, intervals, paired lengths, and loop markers are refused.
+        let mut bad_tensor_ref = rich.clone();
+        bad_tensor_ref.steps[1].reads.push(99);
+        assert!(decode_report(&encode_report(&bad_tensor_ref)).is_err());
+
+        let mut bad_storage = rich.clone();
+        bad_storage.tensors[2].storage = 99;
+        assert!(decode_report(&encode_report(&bad_storage)).is_err());
+
+        let mut bad_interval = rich.clone();
+        bad_interval.tensors[2].used = Some((3, 1));
+        assert!(decode_report(&encode_report(&bad_interval)).is_err());
+
+        let mut bad_step_oob = rich.clone();
+        bad_step_oob.tensors[2].lifetimes[0].last = 4;
+        assert!(decode_report(&encode_report(&bad_step_oob)).is_err());
+
+        let mut bad_write_names = rich.clone();
+        bad_write_names.steps[1].write_names.clear();
+        assert!(decode_report(&encode_report(&bad_write_names)).is_err());
+
+        let mut bad_loop_marker = rich.clone();
+        bad_loop_marker.loops[0].end = 3;
+        assert!(decode_report(&encode_report(&bad_loop_marker)).is_err());
+
+        let mut bad_loop_pair = rich.clone();
+        bad_loop_pair.loops[0].stack_lifetimes.clear();
+        assert!(decode_report(&encode_report(&bad_loop_pair)).is_err());
 
         // Truncated / non-base64 / bad-magic payloads are refused.
         assert!(decode_report("not!base64").is_err());

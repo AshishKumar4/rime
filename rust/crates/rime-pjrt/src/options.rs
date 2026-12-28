@@ -57,7 +57,17 @@ fn malformed<T>() -> Result<T, Error> {
     Err(Error::invalid("malformed XLA protocol buffer"))
 }
 
-fn varint(message: &mut &[u8]) -> Result<u64, Error> {
+/// Writes `value` as an unsigned LEB128 base-128 varint (7 bits per byte).
+pub(crate) fn write_varint(message: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        message.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    message.push(value as u8);
+}
+
+/// Reads an unsigned LEB128 base-128 varint from `message`, advancing the slice.
+pub(crate) fn read_varint(message: &mut &[u8]) -> Result<u64, Error> {
     let mut val = 0u64;
     for shift in (0..64).step_by(7) {
         let Some((byte, rest)) = message.split_first() else {
@@ -71,6 +81,10 @@ fn varint(message: &mut &[u8]) -> Result<u64, Error> {
         }
     }
     malformed()
+}
+
+fn varint(message: &mut &[u8]) -> Result<u64, Error> {
+    read_varint(message)
 }
 
 fn take<'a>(message: &mut &'a [u8], count: u64) -> Result<&'a [u8], Error> {
