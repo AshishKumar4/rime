@@ -230,6 +230,9 @@ pub struct PrefillTileConfig {
     pub split_grads: bool,
     /// Backward: stages fp32 logits' gradients and row origins for deterministic query-shared band bias gradients.
     pub ordered_band: bool,
+    /// Target opt-in shared-memory budget available to this CTA (excluding any extra backward skip/bias header),
+    /// used to decide whether optional Hopper dedicated `dQ` staging fits or falls back to stage reuse.
+    pub max_smem_bytes: u32,
 }
 
 /// The type of the output gradient's tiles in a call of `dtype`: fp32 words, as TF32's, where it arrives in fp32
@@ -277,10 +280,66 @@ pub(crate) fn band_scratch_bytes(
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
 }
 
-/// Shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`, aligned to
-/// 1024 B): allocated for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `split_grads` / `ordered_band`,
-/// letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}`
-/// without draining WGMMA to reuse stage `t`.
+/// Shared-memory bytes of a query tile (`head_dim` wide) and its output gradient (`value_dim` wide, of
+/// `grad_dtype`), aligned to 1024 B. Single source of truth shared across `plan.rs`, `bwd.rs`, and `cost.rs`.
+pub(crate) fn query_slot_bytes(
+    dtype: MmaDType,
+    block_q: u32,
+    head_dim: u32,
+    value_dim: u32,
+    split_grads: bool,
+) -> Result<(u32, u32), AttentionPlanError> {
+    let q_elems = match block_q.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let do_elems = match block_q.checked_mul(value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let q_slot = checked_aligned_tile_bytes(dtype, q_elems)?;
+    let do_slot = checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), do_elems)?;
+    Ok((q_slot, do_slot))
+}
+
+/// Whether a Hopper query-walking backward reduces each `dQ` tile through shared memory via TMA
+/// (`cp.reduce.async.bulk.tensor`): `HopperWgmmaTma` and `4 * block_q * head_dim <= q_slot + do_slot`.
+/// Single source of truth shared across `plan::hopper_dq_buf_bytes`, `bwd::reduces_dq`, and `cost.rs`.
+pub(crate) fn hopper_reduces_dq(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_q: u32,
+    head_dim: u32,
+    value_dim: u32,
+    split_grads: bool,
+) -> Result<bool, AttentionPlanError> {
+    if !matches!(family, NvidiaIsaFamily::HopperWgmmaTma) {
+        return Ok(false);
+    }
+    let (q_slot, do_slot) = query_slot_bytes(dtype, block_q, head_dim, value_dim, split_grads)?;
+    let dq_elems = match block_q.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let dq_bytes = match dq_elems.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let stage_bytes = match q_slot.checked_add(do_slot) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    if dq_bytes <= stage_bytes {
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Shared memory of Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`,
+/// aligned to 1024 B): eligible for non-wide 16-bit query-walks with no `ordered_band` that qualify for Hopper TMA
+/// `dQ` reduction (`hopper_reduces_dq`), letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped
+/// with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}` whenever it fits within `max_smem_bytes` (`hopper_fitted_dq_buf_bytes`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_dq_buf_bytes(
     family: NvidiaIsaFamily,
@@ -297,11 +356,12 @@ pub(crate) fn hopper_dq_buf_bytes(
     if !is_hopper
         || walks_keys
         || !adds_query_grads
-        || split_grads
         || ordered_band
         || wide_heads(dtype, head_dim, value_dim)
-        || head_dim > value_dim
     {
+        return Ok(0);
+    }
+    if !hopper_reduces_dq(family, dtype, local_q, head_dim, value_dim, split_grads)? {
         return Ok(0);
     }
     let elems = match local_q.checked_mul(head_dim) {
@@ -309,6 +369,24 @@ pub(crate) fn hopper_dq_buf_bytes(
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
+}
+
+/// Optional Hopper dedicated `dQ` bytes reserved when `base_bytes + dq_buf <= max_smem_bytes`, else `0`
+/// (falling back to stage-`t` reuse so tighter pinned SMEM configurations remain admissible).
+/// Single source of truth shared between `plan::bwd_tail_extra` and `bwd::build_hopper_wgmma_attn_bwd_kernel`.
+pub(crate) const fn hopper_fitted_dq_buf_bytes(
+    base_bytes: u32,
+    dq_buf: u32,
+    max_smem_bytes: u32,
+) -> u32 {
+    if dq_buf == 0 || base_bytes > max_smem_bytes {
+        return 0;
+    }
+    if dq_buf <= max_smem_bytes - base_bytes {
+        dq_buf
+    } else {
+        0
+    }
 }
 
 fn smem_cursor_1024() -> Result<SmemStorage, AttentionPlanError> {
@@ -386,8 +464,17 @@ fn bwd_tail_smem(
     } else {
         smem
     };
+    bwd_tail_extra(smem, cfg, local_q)
+}
+
+fn bwd_tail_extra(
+    smem: SmemStorage,
+    cfg: PrefillTileConfig,
+    local_q: u32,
+) -> Result<u32, AttentionPlanError> {
     let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
-    let dq_buf = hopper_dq_buf_bytes(
+    let smem = smem_reserve(smem, 1, band)?;
+    let dq_want = hopper_dq_buf_bytes(
         cfg.family,
         cfg.dtype,
         cfg.walks_keys,
@@ -398,7 +485,9 @@ fn bwd_tail_smem(
         cfg.head_dim,
         cfg.value_dim,
     )?;
-    let smem = smem_reserve_pair(smem, band, dq_buf)?;
+    let base_bytes = smem.bytes();
+    let dq_buf = hopper_fitted_dq_buf_bytes(base_bytes, dq_want, cfg.max_smem_bytes);
+    let smem = smem_reserve(smem, 1, dq_buf)?;
     Ok(smem.bytes())
 }
 
@@ -2243,6 +2332,7 @@ pub fn derive_prefill_resources(
             values_in_key,
             split_grads,
             ordered_band: is_bwd && makes.ordered_band,
+            max_smem_bytes: facts.max_smem_bytes,
         })?
     };
     if res.smem_bytes > facts.max_smem_bytes {

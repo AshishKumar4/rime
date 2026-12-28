@@ -613,6 +613,11 @@ impl<'a> AttrMap<'a> {
         self.schema.is_some_and(|schema| schema.attr(key).is_some())
     }
 
+    /// Whether `key` was explicitly supplied in the request's attribute map (before consuming it).
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
     fn debug_assert_declared(&self, key: &str, static_default: Option<AttrDefault>) {
         if let Some(schema) = self.schema {
             let spec = schema.attr(key);
