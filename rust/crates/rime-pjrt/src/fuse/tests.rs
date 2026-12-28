@@ -4576,6 +4576,17 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
     }
 }
 
+fn launch_names(compiled: &Compiled) -> Vec<&str> {
+    compiled
+        .steps
+        .iter()
+        .flat_map(|s| match &s.action {
+            Action::Launch(k) => vec![k.name.as_str(); k.launches.len()],
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// Unbatched `[K, M] × [K, N]` contractions (`A^T @ B`, such as weight-gradient dots) route
 /// directly to 1-group `rime.grouped_tgmm` with zero operand transposes and zero transpose
 /// workspace, while tiny L2-resident contractions keep folding into `rime_loops` and non-K-major
@@ -4584,17 +4595,6 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
 fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
     use rime_xla::schema::COMPOSITE_GROUPED_TGMM;
     use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
-
-    fn launch_names(compiled: &Compiled) -> Vec<&str> {
-        compiled
-            .steps
-            .iter()
-            .flat_map(|s| match &s.action {
-                Action::Launch(k) => vec![k.name.as_str(); k.launches.len()],
-                _ => Vec::new(),
-            })
-            .collect()
-    }
 
     // 1. Direct `[K, M] × [K, N]` (`64 × 128 × 128`) and multi-dim contracting `[2, 32, 128] × [2, 32, 64]`
     // execute bit-exact against `Op::Dot` through 1-group `rime.grouped_tgmm` with zero `loops` transposes.
@@ -4861,17 +4861,6 @@ fn narrowed_composite_epilogue_and_split_guard() {
     use rime_xla::schema::COMPOSITE_GROUPED_TGMM;
     use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 
-    fn launch_names(compiled: &Compiled) -> Vec<&str> {
-        compiled
-            .steps
-            .iter()
-            .flat_map(|s| match &s.action {
-                Action::Launch(k) => vec![k.name.as_str(); k.launches.len()],
-                _ => Vec::new(),
-            })
-            .collect()
-    }
-
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100 target");
 
     // 1. Wide-output `[2048, 4096]^T × [2048, 9216] -> f32 -> bf16` (`splits == 1` on H100)
@@ -5022,23 +5011,23 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
     }
 
     // 2. Forward saved activation read while the bank is still assembling:
-    // `h0 = dot(x, w0)` saved into `bank[0]`, `mid = bf16(h0)` reads `bank[0]`, then
-    // `h1 = dot(mid, w1)` saved into `bank[1]`. Both DUS copies vanish while `Action::Zero`
-    // stays so `mid` reading `within(bank, 0)` before `bank` finishes stays valid.
+    // `h0 = dot(x, w0)` saved into `bank[0]`, `mid = bf16(transpose(h0))` (non-epilogue reader)
+    // reads `bank[0]`, then `h1 = dot(mid, w1)` saved into `bank[1]`. Both DUS copies vanish while
+    // `Action::Zero` stays so `mid` reading `within(bank, 0)` before `bank` finishes stays valid.
     {
         let mut maker = Maker::new(207361);
         let x = maker.param(Element::Bf16, &[64, 64]);
         let w0 = maker.param(Element::Bf16, &[64, 128]);
-        let w1 = maker.param(Element::Bf16, &[128, 128]);
+        let w1 = maker.param(Element::Bf16, &[64, 64]);
         let z = maker.splat(0, Element::F32, &[2, 64, 128], 0);
         let c0 = maker.splat(0, Element::S32, &[], 0);
         let c1 = maker.splat(0, Element::S32, &[], 1);
         let h0_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[x, w0], (Element::F32, &[64, 128]));
         let h0 = maker.op(0, Op::Reshape, &[h0_2d], (Element::F32, &[1, 64, 128]));
         let d0 = maker.op(0, Op::DynamicUpdateSlice, &[z, h0, c0, c0, c0], (Element::F32, &[2, 64, 128]));
-        let sq = maker.op(0, Op::Binary(Binary::Multiply), &[h0_2d, h0_2d], (Element::F32, &[64, 128]));
-        let mid = maker.op(0, Op::Convert, &[sq], (Element::Bf16, &[64, 128]));
-        let h1_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[mid, w1], (Element::F32, &[64, 128]));
+        let h0_t = maker.op(0, Op::Transpose { dims: vec![1, 0] }, &[h0_2d], (Element::F32, &[128, 64]));
+        let mid = maker.op(0, Op::Convert, &[h0_t], (Element::Bf16, &[128, 64]));
+        let h1_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[mid, w1], (Element::F32, &[128, 64]));
         let h1 = maker.op(0, Op::Reshape, &[h1_2d], (Element::F32, &[1, 64, 128]));
         let d1 = maker.op(0, Op::DynamicUpdateSlice, &[d0, h1, c1, c0, c0], (Element::F32, &[2, 64, 128]));
         let one = maker.splat(0, Element::F32, &[2, 64, 128], 1);
@@ -5063,6 +5052,52 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
                 }))
                 .collect::<Vec<_>>()
         );
+    }
+
+    // 2b. Updating a non-donated input bank (`return DUS(bank, reshape(dot(...)), row=1)`) must
+    // NOT omit the DUS and drop its implicit `old -> dst` copy, preserving untouched row 0 exact.
+    {
+        let mut maker = Maker::new(207364);
+        let bank = maker.param(Element::F32, &[2, 64, 128]);
+        let a = maker.param(Element::Bf16, &[64, 64]);
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let c1 = maker.splat(0, Element::S32, &[], 1);
+        let p1_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[a, b], (Element::F32, &[64, 128]));
+        let p1 = maker.op(0, Op::Reshape, &[p1_2d], (Element::F32, &[1, 64, 128]));
+        let updated = maker.op(0, Op::DynamicUpdateSlice, &[bank, p1, c1, c0, c0], (Element::F32, &[2, 64, 128]));
+        let prog = maker.returns(&[updated]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "non-donated input bank DUS must preserve untouched row 0");
+        assert!(
+            compiled.steps.iter().any(|s| matches!(s.action, Action::Copy)),
+            "non-donated input bank DUS must keep its implicit old->dst copy"
+        );
+    }
+
+    // 2c. Donated BF16 `[2, 64, 128]` bank whose row 0 is read via a lazy `views.within` slice
+    // into `p = dot(reshape(bank[0]), W[128, 128])` and then written back via `DUS(bank, p, row0)`:
+    // `direct_parts` must resolve the lazy view and refuse aliasing `p`'s output onto `bank[0]`.
+    {
+        let mut maker = Maker::new(207365);
+        let bank = maker.param(Element::Bf16, &[2, 64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        maker.program.functions[0].params[0].alias = Some(0);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let row0 = maker.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[bank],
+            (Element::Bf16, &[1, 64, 128]),
+        );
+        let row0_2d = maker.op(0, Op::Reshape, &[row0], (Element::Bf16, &[64, 128]));
+        let p_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[row0_2d, w], (Element::Bf16, &[64, 128]));
+        let p = maker.op(0, Op::Reshape, &[p_2d], (Element::Bf16, &[1, 64, 128]));
+        let updated = maker.op(0, Op::DynamicUpdateSlice, &[bank, p, c0, c0, c0], (Element::Bf16, &[2, 64, 128]));
+        let prog = maker.returns(&[updated]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "donated lazy-view GEMM input must not alias its own output");
+        assert_eq!(compiled.aliases[0], Some(0), "bank donation must still hold");
     }
 
     // 3. 3-way outer-dim `Concatenate` of independent `rime.gemm` outputs into an output buffer

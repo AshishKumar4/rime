@@ -165,37 +165,28 @@ pub(crate) fn frames(
 }
 
 /// Narrowing target for a single-use `f32` GEMM/GMM/TGMM/Dot result consumed by a same-body
-/// `Op::Convert` to `bf16`/`f16` (directly or through single-use byte-preserving `Reshape`,
-/// unit-dim `Broadcast`, or `+ 0.0` identity adds such as a 1-turn loss-accumulation carry).
+/// `Op::Convert` to `bf16`/`f16` (directly or through single-use byte-preserving `Reshape`
+/// or unit-dim `Broadcast`, such as `[1, M, N] -> [M, N]` emitted by `for_kernels`).
 #[derive(Clone)]
 struct NarrowTarget {
     /// Value with the product's shape and narrowed element type passed to `Kernel::for_narrowed_output`.
     narrow_out: Value,
     /// The original `Op::Convert` result value.
     convert_dst: Value,
-    /// Single-use intermediate values (`Reshape` / unit-`Broadcast` / `+0.0` `Add`) skipped when
-    /// narrowing succeeds. Empty when `Convert` directly consumes the product output.
+    /// Single-use intermediate values (`Reshape` / unit-`Broadcast`) skipped when narrowing succeeds.
     mids: Vec<Value>,
 }
 
 /// Maps each `f32` GEMM/GMM/TGMM/Dot result whose sole program-wide consumer chain is a same-body
-/// sequence of single-use `Reshape` / unit-dim `Broadcast` / `+ 0.0f32` `Add` ending in
-/// `Op::Convert` to `bf16`/`f16` to its [`NarrowTarget`]. Shared by `prewarm_kernels` and
-/// `Writer::frame` so neither compiles an unused wide kernel.
+/// sequence of single-use `Reshape` / unit-dim `Broadcast` ending in `Op::Convert` to `bf16`/`f16`
+/// to its [`NarrowTarget`]. Shared by `prewarm_kernels` and `Writer::frame` so neither compiles an
+/// unused wide kernel.
 fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> {
     let mut uses: HashMap<Value, usize> = HashMap::new();
-    let mut pos_zero_f32: HashSet<Value> = HashSet::new();
     for body in &program.bodies {
         for node in &body.nodes {
             for &v in node.operands.iter().chain(&node.captures) {
                 *uses.entry(v).or_insert(0) += 1;
-            }
-            if let (Op::Constant(lit), &[res]) = (&node.op, &node.results[..])
-                && program.values[res].element == Element::F32
-                && lit.splat
-                && lit.bytes == 0.0f32.to_le_bytes()
-            {
-                pos_zero_f32.insert(res);
             }
         }
         for &v in &body.results {
@@ -216,26 +207,9 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
             } else if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
                 && uses.get(&src) == Some(&1)
                 && program.values[src].element == Element::F32
-                && program.values[dst].element == Element::F32
-                && program.values[src].count() == program.values[dst].count()
-                && match &node.op {
-                    Op::Reshape => true,
-                    Op::Broadcast { dims } => dims.is_sorted(),
-                    _ => false,
-                }
+                && crate::simplify::is_same_bytes(&node.op, &program.values[src], &program.values[dst])
             {
                 sole_pass.insert(src, dst);
-            } else if let (Op::Binary(Binary::Add), &[a, b], &[dst]) =
-                (&node.op, &node.operands[..], &node.results[..])
-                && program.values[dst].element == Element::F32
-            {
-                // Non-accumulating FP32 GEMM/Dot starts from `+0.0`, so by IEEE-754 §6.3 it
-                // never produces `-0.0` and `x + (+0.0)` is bit-identical to `x`.
-                if uses.get(&a) == Some(&1) && pos_zero_f32.contains(&b) {
-                    sole_pass.insert(a, dst);
-                } else if uses.get(&b) == Some(&1) && pos_zero_f32.contains(&a) {
-                    sole_pass.insert(b, dst);
-                }
             }
         }
         for node in &body.nodes {

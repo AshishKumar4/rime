@@ -5,7 +5,7 @@
 //! more than they do: the parts of `floor_divide` or of a count that JAX writes as operations. Either is otherwise a
 //! kernel of its own, launched every time the program runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::Error;
@@ -58,6 +58,31 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut known: HashMap<Value, Literal> = HashMap::new();
     for body in 0..program.bodies.len() {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        // Only resolve `Slice` through `DynamicUpdateSlice` chains whose results are exclusively
+        // consumed by static `Slice` (and chained `DUS`), never escaping via `results`, captures,
+        // or other ops. That eliminates unrolled init/StackView stacks completely while preserving
+        // donated in-place update chains and host-offloaded stacks intact.
+        let mut live_non_slice: HashSet<Value> = program.bodies[body].results.iter().copied().collect();
+        for node in &nodes {
+            live_non_slice.extend(&node.captures);
+            match &node.op {
+                Op::Slice { .. } => {}
+                Op::DynamicUpdateSlice => {
+                    live_non_slice.extend(node.operands.iter().skip(1).copied());
+                }
+                _ => {
+                    live_non_slice.extend(&node.operands);
+                }
+            }
+        }
+        for node in nodes.iter().rev() {
+            if let (Op::DynamicUpdateSlice, [old, ..], [dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && live_non_slice.contains(dst)
+            {
+                live_non_slice.insert(*old);
+            }
+        }
         let mut kept = Vec::with_capacity(nodes.len());
         let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
@@ -130,12 +155,12 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             // Cancel byte-preserving shape round trips (`reshape` / unit-dim `broadcast`, e.g.
             // `slice -> reshape -> broadcast([1, ..])`) when the target shape matches an earlier
             // value with identical element order.
-            if let &[src] = &node.operands[..]
-                && is_same_bytes(&node.op, &program.values[src], &program.values[node.results[0]])
+            if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
+                && is_same_bytes(&node.op, &program.values[src], &program.values[dst])
             {
                 let orig = same_bytes.get(&src).copied().unwrap_or(src);
-                if program.values[orig] == program.values[node.results[0]] {
-                    same.insert(node.results[0], orig);
+                if program.values[orig] == program.values[dst] {
+                    same.insert(dst, orig);
                     continue;
                 }
             }
@@ -297,11 +322,11 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 {
                     converts.insert(node.results[0], src);
                 }
-                if let &[src] = &node.operands[..]
-                    && is_same_bytes(&node.op, &program.values[src], &program.values[node.results[0]])
+                if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
+                    && is_same_bytes(&node.op, &program.values[src], &program.values[dst])
                 {
                     let orig = same_bytes.get(&src).copied().unwrap_or(src);
-                    same_bytes.insert(node.results[0], orig);
+                    same_bytes.insert(dst, orig);
                 }
                 if let Op::Concatenate { dim } = node.op {
                     concats.insert(node.results[0], (dim, node.operands.clone()));
@@ -309,10 +334,12 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let (Op::Slice { start, stride }, &[src]) = (&node.op, &node.operands[..]) {
                     slices.insert(node.results[0], (src, start.clone(), stride.clone()));
                 }
-                if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..]) = (&node.op, &node.operands[..])
+                if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && !live_non_slice.contains(dst)
                     && let Some(fixed) = clamped_starts(program, *old, &program.values[*upd].dims, starts, &known)
                 {
-                    duses.insert(node.results[0], (*old, *upd, fixed));
+                    duses.insert(*dst, (*old, *upd, fixed));
                 }
                 kept.push(node);
             }
@@ -332,7 +359,7 @@ fn constant(value: Value, literal: Literal) -> Node {
 
 /// Whether `op` preserves exact contiguous element order without changing element type
 /// (`Op::Reshape` or a unit-dimension `Op::Broadcast`).
-fn is_same_bytes(op: &Op, src: &Shape, dst: &Shape) -> bool {
+pub(crate) fn is_same_bytes(op: &Op, src: &Shape, dst: &Shape) -> bool {
     if src.element != dst.element || src.count() != dst.count() {
         return false;
     }
@@ -630,5 +657,25 @@ mod tests {
         let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
         let joined = nodes.filter(|node| matches!(node.op, Op::Concatenate { .. })).count();
         assert_eq!(joined, 1, "{:?}", program.bodies[program.main().body].nodes);
+    }
+
+    /// A valid zero-result unary `stablehlo.if` (`Op::Case`) must simplify cleanly without
+    /// assuming every unary operation produces a result.
+    #[test]
+    fn zero_result_case_simplifies_without_panic() {
+        let module = "\"builtin.module\"() ({
+           \"func.func\"() <{sym_name = \"main\", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
+             ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
+             \"stablehlo.if\"(%p) ({
+               \"stablehlo.return\"() : () -> ()
+             }, {
+               \"stablehlo.return\"() : () -> ()
+             }) : (tensor<i1>) -> ()
+             \"func.return\"(%x) : (tensor<4xf32>) -> ()
+           }) : () -> ()
+         }) : () -> ()";
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let mut program = crate::flat::flat(&program).expect("a flat program");
+        simplify(&mut program).expect("simplified");
     }
 }

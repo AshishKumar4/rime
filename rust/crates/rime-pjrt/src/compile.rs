@@ -933,6 +933,7 @@ impl Placer<'_> {
     /// Returns `(min_work, max_work, require_seed)` for each root tensor whose surviving writers
     /// form a complete straight-line assembly eligible for `Assembly::elide`.
     fn direct_parts(&mut self, frame: &mut Frame) -> HashMap<usize, (usize, usize, bool)> {
+        type AssemblyCandidate = (usize, Value, Option<usize>, Vec<(usize, u64)>);
         if self.device.is_none() {
             return HashMap::new();
         }
@@ -960,7 +961,7 @@ impl Placer<'_> {
 
         for nth in (0..frame.work.len()).rev() {
             let updates = frame.work[nth].updates();
-            let candidates: Vec<(usize, Value, Option<usize>, Vec<(usize, u64)>)> = {
+            let candidates: Vec<AssemblyCandidate> = {
                 let Doing::Loops(loops) = &frame.work[nth].doing else { continue };
                 frame.work[nth]
                     .writes
@@ -978,6 +979,12 @@ impl Placer<'_> {
                 let (root_dst, base_off) = self.tensors[dst].within.unwrap_or((dst, 0));
                 if self.tensors[root_dst].space != Space::Device {
                     continue;
+                }
+                if let Some(prior_idx) = prior {
+                    let prior_val = self.views.is(frame.work[nth].reads[prior_idx]);
+                    if self.of.get(&prior_val) != Some(&dst) {
+                        continue;
+                    }
                 }
                 if prior.is_none() && dst != root_dst && !self.is_given(root_dst) {
                     continue;
@@ -1010,7 +1017,15 @@ impl Placer<'_> {
                         || self.tensors[tmp].space != Space::Device
                         || !seen_tmps.insert(tmp)
                         || self.tensors.iter().any(|t| t.within.is_some_and(|(r, _)| r == tmp))
-                        || frame.results.iter().any(|&r| self.of.get(&self.views.is(r)) == Some(&tmp))
+                        || self
+                            .views
+                            .within
+                            .values()
+                            .any(|&(base, _)| self.of.get(&self.views.viewed(base).0) == Some(&tmp))
+                        || frame
+                            .results
+                            .iter()
+                            .any(|&r| self.value_interval(r).is_some_and(|(root, _, _)| root == tmp))
                     {
                         ok = false;
                         break;
@@ -1031,9 +1046,10 @@ impl Placer<'_> {
                         let writes_tmp = w
                             .writes
                             .iter()
-                            .any(|&v| self.of.get(&self.views.is(v)) == Some(&tmp));
+                            .any(|&v| self.value_interval(v).is_some_and(|(root, _, _)| root == tmp));
                         let reads_tmp = w.reads.iter().enumerate().any(|(ri, &v)| {
-                            !(wi == nth && ri == input_idx) && self.of.get(&self.views.is(v)) == Some(&tmp)
+                            !(wi == nth && ri == input_idx)
+                                && self.value_interval(v).is_some_and(|(root, _, _)| root == tmp)
                         });
                         if wi == nth {
                             if writes_tmp || reads_tmp {
@@ -1066,21 +1082,30 @@ impl Placer<'_> {
                         break;
                     }
                     let writer = writers[0];
-                    let eligible_writer = match &frame.work[writer].doing {
-                        Doing::Loops(_) | Doing::Phases(_) => true,
-                        Doing::Zero => frame.work[writer].reads.is_empty(),
-                        Doing::Kernel(k) => {
-                            k.launches.len() == 1
-                                && !k.launches[0].cleared_results().any(|c| {
-                                    frame.work[writer]
-                                        .writes
-                                        .get(c)
-                                        .and_then(|v| self.of.get(&self.views.is(*v)))
-                                        == Some(&tmp)
-                                })
-                        }
-                        _ => false,
-                    };
+                    let single_write_slot = frame.work[writer]
+                        .writes
+                        .iter()
+                        .filter(|&&v| self.value_interval(v).is_some_and(|(r, _, _)| r == tmp))
+                        .count()
+                        == 1;
+                    let eligible_writer = single_write_slot
+                        && match &frame.work[writer].doing {
+                            Doing::Loops(_) | Doing::Phases(_) => true,
+                            Doing::Zero => {
+                                frame.work[writer].reads.is_empty() && frame.work[writer].writes.len() == 1
+                            }
+                            Doing::Kernel(k) => {
+                                k.launches.len() == 1
+                                    && !k.launches[0].cleared_results().any(|c| {
+                                        frame.work[writer]
+                                            .writes
+                                            .get(c)
+                                            .and_then(|v| self.of.get(&self.views.is(*v)))
+                                            == Some(&tmp)
+                                    })
+                            }
+                            _ => false,
+                        };
                     if !eligible_writer {
                         ok = false;
                         break;
@@ -1119,17 +1144,17 @@ impl Placer<'_> {
                 let min_writer = pieces.iter().map(|p| p.3).min().unwrap();
                 let max_writer = pieces.iter().map(|p| p.3).max().unwrap();
                 if prior.is_none() && !self.is_given(root_dst) {
-                    // Workspace `Concatenate` has no zero seed: require no prior touches before
-                    // `min_writer` and no non-`nth` readers inside `min_writer..=max_writer` so
-                    // `Assembly` covers the entire bank cleanly before its first read.
-                    if frame.work[..min_writer].iter().any(|w| self.work_touches_root(w, root_dst))
+                    // Workspace `Concatenate` has no zero seed: require no prior or intervening
+                    // touches of `root_dst` in `..=max_writer` and no non-`nth` readers of any
+                    // piece inside `..=max_writer` so `Assembly` covers the entire bank cleanly.
+                    if frame.work[..=max_writer].iter().any(|w| self.work_touches_root(w, root_dst))
                         || pieces.iter().any(|&(tmp, _, _, writer, _)| {
                             frame.work[..=max_writer].iter().enumerate().any(|(wi, w)| {
                                 wi != writer
                                     && wi != nth
                                     && w.reads
                                         .iter()
-                                        .any(|&v| self.of.get(&self.views.is(v)) == Some(&tmp))
+                                        .any(|&v| self.value_interval(v).is_some_and(|(root, _, _)| root == tmp))
                             })
                         })
                     {
@@ -1250,19 +1275,25 @@ impl Placer<'_> {
         out
     }
 
-    fn tensor_interval(&self, tensor: usize, root: usize) -> Option<(u64, u64)> {
-        if Tensor::root(&self.tensors, tensor) != root {
-            return None;
+    /// Resolves `value` to `(root_tensor, byte_offset, byte_len)`, accounting for both settled
+    /// tensors (`self.of` + `Tensor.within`) and lazy read views (`self.views.within`) not yet
+    /// materialized by `Placer::tensor`.
+    fn value_interval(&self, value: Value) -> Option<(usize, u64, u64)> {
+        let canonical = self.views.is(value);
+        let len = self.program.values[canonical].bytes() as u64;
+        if let Some(&t) = self.of.get(&canonical) {
+            let (root, off) = self.tensors[t].within.unwrap_or((t, 0));
+            return Some((root, off, len));
         }
-        let off = self.tensors[tensor].within.map_or(0, |(_, off)| off);
-        Some((off, self.tensors[tensor].shape.bytes() as u64))
+        let (base, view_off) = self.views.viewed(canonical);
+        let &t = self.of.get(&base)?;
+        let (root, base_off) = self.tensors[t].within.unwrap_or((t, 0));
+        Some((root, base_off + view_off, len))
     }
 
     fn work_touches_root(&self, work: &Work, root: usize) -> bool {
         work.reads.iter().chain(&work.writes).any(|&v| {
-            self.of
-                .get(&self.views.is(v))
-                .is_some_and(|&t| Tensor::root(&self.tensors, t) == root)
+            self.value_interval(v).is_some_and(|(r, _, _)| r == root)
         })
     }
 
@@ -1280,12 +1311,20 @@ impl Placer<'_> {
         if matches!(work.doing, Doing::Loop { .. } | Doing::Choose { .. }) {
             return self.work_touches_root(work, root);
         }
+        let updates = work.updates();
         if include_reads {
             for (ri, &v) in work.reads.iter().enumerate() {
-                let Some(&t) = self.of.get(&self.views.is(v)) else { continue };
-                let Some((off, len)) = self.tensor_interval(t, root) else { continue };
-                // An in-place alias pass-through whose input is never loaded does not read bytes.
+                let Some((r, off, len)) = self.value_interval(v) else { continue };
+                if r != root {
+                    continue;
+                }
+                // An in-place alias pass-through whose input is already in the destination tensor
+                // (no implicit `Step::copy`) and is never loaded does not read bytes.
                 if let Doing::Loops(loops) = &work.doing
+                    && let Some(&t) = self.of.get(&self.views.is(v))
+                    && updates.iter().any(|&(oi, input)| {
+                        input == ri && self.of.get(&self.views.is(work.writes[oi])) == Some(&t)
+                    })
                     && !loops.parts.iter().flat_map(|p| &p.nodes).any(|n| {
                         matches!(n, rime_xla::loops::Node::Load { input, .. } if *input == ri)
                     })
@@ -1297,13 +1336,21 @@ impl Placer<'_> {
                 }
             }
         }
-        let updates = work.updates();
         for (oi, &v) in work.writes.iter().enumerate() {
-            let Some(&t) = self.of.get(&self.views.is(v)) else { continue };
-            let Some((off, len)) = self.tensor_interval(t, root) else { continue };
-            if let Doing::Loops(loops) = &work.doing {
+            let Some((r, off, len)) = self.value_interval(v) else { continue };
+            if r != root {
+                continue;
+            }
+            if let Doing::Loops(loops) = &work.doing
+                && let Some(&t) = self.of.get(&self.views.is(v))
+            {
                 let prior = updates.iter().find_map(|&(out, input)| (out == oi).then_some(input));
-                if let Some(parts) = crate::fuse::assembled(loops, oi, prior) {
+                let in_place_prior = prior.is_none_or(|pi| {
+                    self.of.get(&self.views.is(work.reads[pi])) == Some(&t)
+                });
+                if in_place_prior
+                    && let Some(parts) = crate::fuse::assembled(loops, oi, prior)
+                {
                     let any_hit = parts.iter().any(|&(in_idx, p_off)| {
                         let p_val = self.views.is(work.reads[in_idx]);
                         let p_len = self.program.values[p_val].bytes() as u64;
