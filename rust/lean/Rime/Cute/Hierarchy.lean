@@ -65,7 +65,7 @@ private theorem int_tuple_pair_spec (a b : layout.IntTuple) :
     layout.IntTuple.pair a b ⦃ t =>
       ∃ v, t = .Tuple v ∧ v.val = [a, b] ∧
         intTupleLeaves t = intTupleLeaves a ++ intTupleLeaves b ⦄ := by
-  unfold layout.IntTuple.pair
+  unfold layout.IntTuple.pair layout.IntTuple.push_pair
   have h0 : (alloc.vec.Vec.with_capacity layout.IntTuple 2#usize).val.length < Usize.max := by
     simp [alloc.vec.Vec.with_capacity]; scalar_tac
   step with alloc.vec.Vec.push_spec as ⟨v1, hv1⟩
@@ -84,6 +84,43 @@ private theorem intTupleLeaves_map_leaf (xs : List Std.U64) :
   | cons x xt ih =>
     rw [List.map_cons, intTupleListLeaves_cons, intTupleLeaves_leaf, ih]
     rfl
+
+/-- `IntTuple::leaves` builds a 1-level tuple of `Leaf` nodes matching `values` verbatim. -/
+theorem int_tuple_leaves_spec (values : Slice U64) :
+    layout.IntTuple.leaves values ⦃ t =>
+      ∃ v, t = .Tuple v ∧ v.val = values.val.map layout.IntTuple.Leaf ∧
+        intTupleLeaves t = values.val ⦄ := by
+  unfold layout.IntTuple.leaves
+  apply WP.spec_bind (Pₘ := fun (items1 : alloc.vec.Vec layout.IntTuple) =>
+    items1.val = values.val.map layout.IntTuple.Leaf)
+  · unfold layout.IntTuple.leaves_loop
+    apply loop.spec_decr_nat
+      (fun (st : alloc.vec.Vec layout.IntTuple × Usize) => values.length - st.2.val)
+      (fun st => st.2.val ≤ values.length ∧ st.1.val = (values.val.take st.2.val).map layout.IntTuple.Leaf)
+    · rintro ⟨items, i⟩ ⟨hi, hval⟩
+      dsimp only at hi hval ⊢
+      unfold layout.IntTuple.leaves_loop.body
+      by_cases hlt : i.val < values.length
+      swap
+      · rw [ite_eq_right (fun h => hlt ((lt_len_iff _ _).mp h)), WP.spec_ok]
+        have hieq : i.val = values.val.length := by
+          have hvlen : values.length = values.val.length := rfl; omega
+        dsimp only; rw [hval, hieq, List.take_length]
+      rw [ite_eq_left ((lt_len_iff _ _).mpr hlt)]
+      step with Slice.index_usize_spec as ⟨v, hv⟩
+      have hroom : items.val.length < Usize.max := by
+        have hvlen : values.length = values.val.length := rfl
+        have hlen : items.val.length = i.val := by rw [hval, List.length_map, List.length_take]; omega
+        have hcap : values.length ≤ Usize.max := by scalar_tac
+        omega
+      step with alloc.vec.Vec.push_spec as ⟨items1, hitems1⟩
+      step as ⟨i3, hi3⟩
+      refine ⟨by omega, ?_, by omega⟩
+      rw [hitems1, hval, hi3, List.take_succ_eq_append_getElem hlt, List.map_append, List.map_singleton, hv]
+    · exact ⟨Nat.zero_le _, by simp [alloc.vec.Vec.with_capacity]⟩
+  · intro items1 hitems1
+    rw [WP.spec_ok]
+    exact ⟨items1, rfl, hitems1, by rw [intTupleLeaves_tuple, hitems1, intTupleLeaves_map_leaf]⟩
 
 private theorem intTupleListCongruent_map_leaf (xs ys : List Std.U64) (hlen : xs.length = ys.length) :
     intTupleListCongruent (xs.map layout.IntTuple.Leaf) (ys.map layout.IntTuple.Leaf) = true := by
@@ -182,45 +219,23 @@ theorem blackwell_scale_factor_layout_128x4_spec (m_tiles k_sf_tiles : U64) :
         have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr]; exact u64_val_le_max m_stride
         rw [core.option.Option.ok_or, bind_ok, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
         have hu : 10 ≤ Usize.max := by scalar_tac
-        have hm0' : (alloc.vec.Vec.with_capacity layout.IntTuple 3#usize).val.length < Usize.max := by
-          simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hm0'); intro ms1 hms1
-        have hm1' : ms1.val.length < Usize.max := by rw [hms1]; simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hm1'); intro ms2 hms2
-        have hm2' : ms2.val.length < Usize.max := by rw [hms2, hms1]; simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hm2'); intro ms3 hms3
-        have hk0' : (alloc.vec.Vec.with_capacity layout.IntTuple 2#usize).val.length < Usize.max := by
-          simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hk0'); intro ks1 hks1
-        have hk1' : ks1.val.length < Usize.max := by rw [hks1]; simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hk1'); intro ks2 hks2
-        unfold layout.IntTuple.tuple
-        rw [bind_ok, bind_ok]
+        simp only [lift, bind_ok]
+        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨ms3, rfl, hms3, _⟩
+        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨ks2, rfl, hks2, _⟩
         apply WP.spec_bind (int_tuple_pair_spec (layout.IntTuple.Tuple ms3) (layout.IntTuple.Tuple ks2))
-        rintro shape ⟨vsh, rfl, hvsh, hsh_leaves⟩
-        have hd0' : (alloc.vec.Vec.with_capacity layout.IntTuple 3#usize).val.length < Usize.max := by
-          simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hd0'); intro md1 hmd1
-        have hd1' : md1.val.length < Usize.max := by rw [hmd1]; simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hd1'); intro md2 hmd2
-        have hd2' : md2.val.length < Usize.max := by rw [hmd2, hmd1]; simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ hd2'); intro md3 hmd3
-        have kd0' : (alloc.vec.Vec.with_capacity layout.IntTuple 2#usize).val.length < Usize.max := by
-          simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ kd0'); intro kd1 hkd1
-        have kd1' : kd1.val.length < Usize.max := by rw [hkd1]; simp [alloc.vec.Vec.with_capacity]; omega
-        apply WP.spec_bind (alloc.vec.Vec.push_spec _ _ kd1'); intro kd2 hkd2
-        rw [bind_ok, bind_ok]
+        rintro shape ⟨vsh, rfl, hvsh, _⟩
+        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨md3, rfl, hmd3, _⟩
+        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨kd2, rfl, hkd2, _⟩
         apply WP.spec_bind (int_tuple_pair_spec (layout.IntTuple.Tuple md3) (layout.IntTuple.Tuple kd2))
-        rintro stride ⟨vst, rfl, hvst, hst_leaves⟩
+        rintro stride ⟨vst, rfl, hvst, _⟩
         have hms3_eq : ms3.val = [layout.IntTuple.Leaf 32#u64, layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf m_tiles] := by
-          rw [hms3, hms2, hms1]; simp only [alloc.vec.Vec.with_capacity]; rfl
+          simpa [Array.to_slice, Array.make] using hms3
         have hks2_eq : ks2.val = [layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf k_sf_tiles] := by
-          rw [hks2, hks1]; simp only [alloc.vec.Vec.with_capacity]; rfl
+          simpa [Array.to_slice, Array.make] using hks2
         have hmd3_eq : md3.val = [layout.IntTuple.Leaf 16#u64, layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf m_stride] := by
-          rw [hmd3, hmd2, hmd1]; simp only [alloc.vec.Vec.with_capacity]; rfl
+          simpa [Array.to_slice, Array.make] using hmd3
         have hkd2_eq : kd2.val = [layout.IntTuple.Leaf 1#u64, layout.IntTuple.Leaf 512#u64] := by
-          rw [hkd2, hkd1]; simp only [alloc.vec.Vec.with_capacity]; rfl
+          simpa [Array.to_slice, Array.make] using hkd2
         have hsh_l := five_leaves_pair 32#u64 4#u64 m_tiles 4#u64 k_sf_tiles ms3 ks2 vsh hms3_eq hks2_eq hvsh
         have hst_l := five_leaves_pair 16#u64 4#u64 m_stride 1#u64 512#u64 md3 kd2 vst hmd3_eq hkd2_eq hvst
         have hcong := five_congruent_pair 32#u64 4#u64 m_tiles 4#u64 k_sf_tiles

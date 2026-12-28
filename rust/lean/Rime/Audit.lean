@@ -861,6 +861,9 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.layout.Layout.rank,
     proof := `Rime.Cute.layout_rank_spec
     domain := "every hierarchical Layout: exact top-level rank (1 for Leaf, child count for Tuple)" },
+  { entry := `rime_cute.layout.IntTuple.leaves,
+    proof := `Rime.Cute.int_tuple_leaves_spec
+    domain := "every u64 slice: exact 1-level IntTuple.Tuple of Leaf values preserving elements verbatim" },
   { entry := `rime_cute.layout.Layout.coalesce,
     proof := `Rime.Cute.layout_coalesce_spec
     domain := "every hierarchical Layout with leaf counts <= Usize.max: Err CongruenceMismatch on mismatched leaf counts, Err ZeroExtent on zero shape leaves, Err Overflow only when total size > u64::MAX; Ok produces valid LayoutOk preserving size, cosize, and pointwise crd2idx on [0, size)"

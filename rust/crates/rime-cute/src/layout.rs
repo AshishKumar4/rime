@@ -730,10 +730,24 @@ impl IntTuple {
         Self::Tuple(items)
     }
 
-    pub fn pair(a: IntTuple, b: IntTuple) -> Self {
-        let mut items = Vec::with_capacity(2);
+    fn push_pair(mut items: Vec<IntTuple>, a: IntTuple, b: IntTuple) -> Vec<IntTuple> {
         items.push(a);
         items.push(b);
+        items
+    }
+
+    pub fn pair(a: IntTuple, b: IntTuple) -> Self {
+        Self::Tuple(Self::push_pair(Vec::with_capacity(2), a, b))
+    }
+
+    /// Builds a 1-level tuple of leaf values.
+    pub fn leaves(values: &[u64]) -> Self {
+        let mut items = Vec::with_capacity(values.len());
+        let mut i = 0usize;
+        while i < values.len() {
+            items.push(Self::Leaf(values[i]));
+            i += 1;
+        }
         Self::Tuple(items)
     }
 

@@ -180,22 +180,14 @@ pub fn blackwell_scale_factor_layout_128x4(
         return Err(LayoutError::ZeroExtent);
     }
     let m_tile_stride = k_sf_tiles.checked_mul(512).ok_or(LayoutError::Overflow)?;
-    let mut m_shapes = Vec::with_capacity(3);
-    m_shapes.push(IntTuple::Leaf(32));
-    m_shapes.push(IntTuple::Leaf(4));
-    m_shapes.push(IntTuple::Leaf(m_tiles));
-    let mut k_shapes = Vec::with_capacity(2);
-    k_shapes.push(IntTuple::Leaf(4));
-    k_shapes.push(IntTuple::Leaf(k_sf_tiles));
-    let shape = IntTuple::pair(IntTuple::tuple(m_shapes), IntTuple::tuple(k_shapes));
-    let mut m_strides = Vec::with_capacity(3);
-    m_strides.push(IntTuple::Leaf(16));
-    m_strides.push(IntTuple::Leaf(4));
-    m_strides.push(IntTuple::Leaf(m_tile_stride));
-    let mut k_strides = Vec::with_capacity(2);
-    k_strides.push(IntTuple::Leaf(1));
-    k_strides.push(IntTuple::Leaf(512));
-    let stride = IntTuple::pair(IntTuple::tuple(m_strides), IntTuple::tuple(k_strides));
+    let shape = IntTuple::pair(
+        IntTuple::leaves(&[32, 4, m_tiles]),
+        IntTuple::leaves(&[4, k_sf_tiles]),
+    );
+    let stride = IntTuple::pair(
+        IntTuple::leaves(&[16, 4, m_tile_stride]),
+        IntTuple::leaves(&[1, 512]),
+    );
     Layout::new(shape, stride)
 }
 

@@ -3457,22 +3457,66 @@ def layout.AxisProjection.project
   (self : layout.AxisProjection) (rank : Std.U64) : Result Std.U64 := do
   layout.AxisProjection.project_loop self rank 0#u64 0#usize
 
-/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::tuple]:
-    Source: 'crates/rime-cute/src/layout.rs'
-    Visibility: public -/
-def layout.IntTuple.tuple
-  (items : alloc.vec.Vec layout.IntTuple) : Result layout.IntTuple := do
-  ok (layout.IntTuple.Tuple items)
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::push_pair]:
+    Source: 'crates/rime-cute/src/layout.rs' -/
+def layout.IntTuple.push_pair
+  (items : alloc.vec.Vec layout.IntTuple) (a : layout.IntTuple)
+  (b : layout.IntTuple) :
+  Result (alloc.vec.Vec layout.IntTuple)
+  := do
+  let items1 ← alloc.vec.Vec.push items a
+  alloc.vec.Vec.push items1 b
 
 /-- [rime_cute::layout::{rime_cute::layout::IntTuple}::pair]:
     Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
 def layout.IntTuple.pair
   (a : layout.IntTuple) (b : layout.IntTuple) : Result layout.IntTuple := do
-  let items := alloc.vec.Vec.with_capacity layout.IntTuple 2#usize
-  let items1 ← alloc.vec.Vec.push items a
-  let items2 ← alloc.vec.Vec.push items1 b
-  ok (layout.IntTuple.Tuple items2)
+  let v := alloc.vec.Vec.with_capacity layout.IntTuple 2#usize
+  let v1 ← layout.IntTuple.push_pair v a b
+  ok (layout.IntTuple.Tuple v1)
+
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::leaves]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.IntTuple.leaves_loop.body
+  (values : Slice Std.U64) (items : alloc.vec.Vec layout.IntTuple)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec layout.IntTuple) × Std.Usize)
+    (alloc.vec.Vec layout.IntTuple))
+  := do
+  let i1 := Slice.len values
+  if i < i1
+  then
+    let i2 ← Slice.index_usize values i
+    let items1 ← alloc.vec.Vec.push items (layout.IntTuple.Leaf i2)
+    let i3 ← i + 1#usize
+    ok (cont (items1, i3))
+  else ok (done items)
+
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::leaves]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.IntTuple.leaves_loop
+  (values : Slice Std.U64) (items : alloc.vec.Vec layout.IntTuple)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec layout.IntTuple)
+  := do
+  loop
+    (fun (items1, i1) => layout.IntTuple.leaves_loop.body values items1 i1)
+    (items, i)
+
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::leaves]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.IntTuple.leaves
+  (values : Slice Std.U64) : Result layout.IntTuple := do
+  let i := Slice.len values
+  let items := alloc.vec.Vec.with_capacity layout.IntTuple i
+  let items1 ← layout.IntTuple.leaves_loop values items 0#usize
+  ok (layout.IntTuple.Tuple items1)
 
 /-- [rime_cute::layout::{rime_cute::layout::IntTuple}::rank]:
     Source: 'crates/rime-cute/src/layout.rs'
@@ -4327,35 +4371,19 @@ def subbyte.blackwell_scale_factor_layout_128x4
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let m_shapes := alloc.vec.Vec.with_capacity layout.IntTuple 3#usize
-        let m_shapes1 ←
-          alloc.vec.Vec.push m_shapes (layout.IntTuple.Leaf 32#u64)
-        let m_shapes2 ←
-          alloc.vec.Vec.push m_shapes1 (layout.IntTuple.Leaf 4#u64)
-        let m_shapes3 ←
-          alloc.vec.Vec.push m_shapes2 (layout.IntTuple.Leaf m_tiles)
-        let k_shapes := alloc.vec.Vec.with_capacity layout.IntTuple 2#usize
-        let k_shapes1 ←
-          alloc.vec.Vec.push k_shapes (layout.IntTuple.Leaf 4#u64)
-        let k_shapes2 ←
-          alloc.vec.Vec.push k_shapes1 (layout.IntTuple.Leaf k_sf_tiles)
-        let it ← layout.IntTuple.tuple m_shapes3
-        let it1 ← layout.IntTuple.tuple k_shapes2
+        let s ←
+          lift (Array.to_slice (Array.make 3#usize [ 32#u64, 4#u64, m_tiles ]))
+        let it ← layout.IntTuple.leaves s
+        let s1 ←
+          lift (Array.to_slice (Array.make 2#usize [ 4#u64, k_sf_tiles ]))
+        let it1 ← layout.IntTuple.leaves s1
         let shape ← layout.IntTuple.pair it it1
-        let m_strides := alloc.vec.Vec.with_capacity layout.IntTuple 3#usize
-        let m_strides1 ←
-          alloc.vec.Vec.push m_strides (layout.IntTuple.Leaf 16#u64)
-        let m_strides2 ←
-          alloc.vec.Vec.push m_strides1 (layout.IntTuple.Leaf 4#u64)
-        let m_strides3 ←
-          alloc.vec.Vec.push m_strides2 (layout.IntTuple.Leaf val)
-        let k_strides := alloc.vec.Vec.with_capacity layout.IntTuple 2#usize
-        let k_strides1 ←
-          alloc.vec.Vec.push k_strides (layout.IntTuple.Leaf 1#u64)
-        let k_strides2 ←
-          alloc.vec.Vec.push k_strides1 (layout.IntTuple.Leaf 512#u64)
-        let it2 ← layout.IntTuple.tuple m_strides3
-        let it3 ← layout.IntTuple.tuple k_strides2
+        let s2 ←
+          lift (Array.to_slice (Array.make 3#usize [ 16#u64, 4#u64, val ]))
+        let it2 ← layout.IntTuple.leaves s2
+        let s3 ←
+          lift (Array.to_slice (Array.make 2#usize [ 1#u64, 512#u64 ]))
+        let it3 ← layout.IntTuple.leaves s3
         let stride ← layout.IntTuple.pair it2 it3
         layout.Layout.new shape stride
       | core.ops.control_flow.ControlFlow.Break residual =>
