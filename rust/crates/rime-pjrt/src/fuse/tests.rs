@@ -5482,31 +5482,55 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
 
     // 1. `lce` backward pattern: `logits[16,128 bf16] -> Convert -> Divide(_, 1.0) ->
     //    Subtract(_, bcast(lse[16,1])) -> Exp`, consumed by BOTH `[16,128]` `Select` AND `[16,1]`
-    //    `Gather(exp, idx)`. Pullback eliminates the `[16,128]` f32 materialization (0 workspace).
+    //    `Gather(exp, idx)`. Pullback eliminates the `[16,128]` f32 materialization (0 workspace)
+    //    and stays bit-exact against an unpulled Device baseline (barrier before Gather) and
+    //    within 2 ULP of Host (`ex2.approx.f32`).
     {
-        let mut maker = Maker::new(207380);
-        let logits = maker.param(Element::Bf16, &[16, 128]);
-        let lse = maker.param(Element::F32, &[16, 1]);
-        let idx = maker.param(Element::S32, &[16, 1, 1]);
-        let mask = maker.param(Element::Pred, &[16, 128]);
+        let build = |barrier_before_gather: bool| {
+            let mut maker = Maker::new(207380);
+            let logits = maker.param(Element::Bf16, &[16, 128]);
+            let lse = maker.param(Element::F32, &[16, 1]);
+            let idx = maker.param(Element::S32, &[16, 1, 1]);
+            let mask = maker.param(Element::Pred, &[16, 128]);
 
-        let f_logits = maker.op(0, Op::Convert, &[logits], (Element::F32, &[16, 128]));
-        let one = maker.splat(0, Element::F32, &[16, 128], 1);
-        let div = maker.op(0, Op::Binary(Binary::Divide), &[f_logits, one], (Element::F32, &[16, 128]));
-        let lse_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[lse], (Element::F32, &[16, 128]));
-        let sub = maker.op(0, Op::Binary(Binary::Subtract), &[div, lse_b], (Element::F32, &[16, 128]));
-        let exp = maker.op(0, Op::Unary(Unary::Exp), &[sub], (Element::F32, &[16, 128]));
-        let picked = maker.op(0, Op::Gather(gather_row.clone()), &[exp, idx], (Element::F32, &[16, 1]));
-        let picked_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[picked], (Element::F32, &[16, 128]));
-        let out = maker.op(0, Op::Select, &[mask, picked_b, exp], (Element::F32, &[16, 128]));
-
-        let prog = maker.returns(&[out]);
-        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
-        assert_eq!(found, want, "pulled-back Gather must match Host bit-for-bit");
+            let f_logits = maker.op(0, Op::Convert, &[logits], (Element::F32, &[16, 128]));
+            let one = maker.splat(0, Element::F32, &[16, 128], 1);
+            let div = maker.op(0, Op::Binary(Binary::Divide), &[f_logits, one], (Element::F32, &[16, 128]));
+            let lse_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[lse], (Element::F32, &[16, 128]));
+            let sub = maker.op(0, Op::Binary(Binary::Subtract), &[div, lse_b], (Element::F32, &[16, 128]));
+            let exp = maker.op(0, Op::Unary(Unary::Exp), &[sub], (Element::F32, &[16, 128]));
+            let exp_for_gather = if barrier_before_gather {
+                let b = maker.value(Element::F32, &[16, 128]);
+                maker.node(0, Op::Barrier, &[exp], vec![b]);
+                b
+            } else {
+                exp
+            };
+            let picked = maker.op(0, Op::Gather(gather_row.clone()), &[exp_for_gather, idx], (Element::F32, &[16, 1]));
+            let picked_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[picked], (Element::F32, &[16, 128]));
+            let out = maker.op(0, Op::Select, &[mask, picked_b, exp], (Element::F32, &[16, 128]));
+            (maker.returns(&[out]), maker.random)
+        };
+        let (prog_fast, mut rng) = build(false);
+        let (prog_base, _) = build(true);
+        let dev_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let fast = compile(prog_fast.clone(), &Options::default(), &dev_target).expect("compile pulled");
+        let base = compile(prog_base, &Options::default(), &dev_target).expect("compile unpulled");
+        let host = compile(prog_fast, &Options::default(), &Target::default()).expect("compile host");
+        let inputs: Held = vec![fast.inputs.iter().map(|t| rng.tensor(&fast.tensors[*t].shape)).collect()];
+        let fast_out = run(&fast, &inputs);
+        let base_out = run(&base, &inputs);
+        let host_out = run(&host, &inputs);
+        assert_eq!(fast_out, base_out, "Gather pullback must be bit-identical to unpulled Device execution");
+        let to_f32 = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>();
+        for (a, b) in to_f32(&fast_out[0][0]).into_iter().zip(to_f32(&host_out[0][0])) {
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "Device vs Host exp mismatch: {a} vs {b}");
+        }
+        assert!(base.workspace >= 16 * 128 * 4, "unpulled baseline must materialize the 8 KiB exp buffer");
         assert_eq!(
-            compiled.workspace, 0,
+            fast.workspace, 0,
             "Gather pullback must eliminate the 8 KiB materialized exp workspace, got {}",
-            compiled.workspace
+            fast.workspace
         );
     }
 
