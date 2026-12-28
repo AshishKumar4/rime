@@ -61,7 +61,7 @@ theorem packed_layout_new_spec (elem : subbyte.ElementBits) (l : layout.Layout) 
     subbyte.PackedLayout.new elem l ⦃ pl => pl = { elem, layout := l } ⦄ := by
   simp [subbyte.PackedLayout.new, WP.spec_ok]
 
-private theorem int_tuple_pair_spec (a b : layout.IntTuple) :
+theorem int_tuple_pair_spec (a b : layout.IntTuple) :
     layout.IntTuple.pair a b ⦃ t =>
       ∃ v, t = .Tuple v ∧ v.val = [a, b] ∧
         intTupleLeaves t = intTupleLeaves a ++ intTupleLeaves b ⦄ := by

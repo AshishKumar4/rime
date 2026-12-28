@@ -393,4 +393,146 @@ theorem box_address_spec (m : swizzle.SwizzleMode) (base_addr row row_bytes byte
   rw [← hlin]
   exact haddr
 
+/-- `SwizzleMode::span` is an exact alias for `SwizzleMode::bytes`. -/
+theorem swizzle_mode_span_spec (m : swizzle.SwizzleMode) :
+    swizzle.SwizzleMode.span m ⦃ b => b.val = swizzleModeBytesNat m ⦄ := by
+  unfold swizzle.SwizzleMode.span
+  exact swizzle_mode_bytes_spec m
+
+/-- `SwizzleMode::tma_xor_mask` returns the exact TMA XOR bitmask (`0, 0x10, 0x30, 0x70`) such
+that `x ^^^ ((x >>> 3) &&& mask)` equals `swizzleNat` of `m.swizzle()` for every byte offset `x`. -/
+theorem swizzle_mode_tma_xor_mask_spec (m : swizzle.SwizzleMode) :
+    swizzle.SwizzleMode.tma_xor_mask m ⦃ mask =>
+      let s := swizzleModeSwizzle m
+      mask.val = (2 ^ s.bits.val - 1) * 16 ∧
+      ∀ x : ℕ, x ^^^ ((x >>> 3) &&& mask.val) = swizzleNat s.bits.val s.base.val s.shift.val x ⦄ := by
+  have hbit : ∀ (b x : ℕ),
+      x ^^^ ((x >>> 3) &&& ((2 ^ b - 1) * 16)) = swizzleNat b 4 3 x := by
+    intro b x
+    by_cases hb : b = 0
+    · simp [hb, swizzleNat]
+    · have hpos : 0 < b := by omega
+      apply Nat.eq_of_testBit_eq
+      intro j
+      rw [swizzleNat_testBit b 4 3 x j hpos, Nat.testBit_xor, Nat.testBit_and,
+        Nat.shiftRight_eq_div_pow, Nat.testBit_div_two_pow,
+        show (2 ^ b - 1) * 16 = (2 ^ b - 1) <<< 4 by rw [Nat.shiftLeft_eq],
+        Nat.testBit_shiftLeft, Nat.testBit_two_pow_sub_one]
+      by_cases h4 : 4 ≤ j
+      · by_cases hhi : j < 4 + b
+        · have hsub : j - 4 < b := by omega
+          simp [h4, hhi, hsub]
+        · have hsub : ¬(j - 4 < b) := by omega
+          simp [h4, hhi, hsub]
+      · simp [h4]
+  cases m with
+  | None =>
+    unfold swizzle.SwizzleMode.tma_xor_mask; rw [WP.spec_ok]
+    exact ⟨by simp only [swizzleModeSwizzle, swizzle.Swizzle.NONE]; decide,
+      fun x => by simpa [swizzleModeSwizzle, swizzle.Swizzle.NONE] using hbit 0 x⟩
+  | B32 =>
+    unfold swizzle.SwizzleMode.tma_xor_mask; rw [WP.spec_ok]
+    exact ⟨by simp only [swizzleModeSwizzle, swizzle.Swizzle.B32]; decide,
+      fun x => by simpa [swizzleModeSwizzle, swizzle.Swizzle.B32] using hbit 1 x⟩
+  | B64 =>
+    unfold swizzle.SwizzleMode.tma_xor_mask; rw [WP.spec_ok]
+    exact ⟨by simp only [swizzleModeSwizzle, swizzle.Swizzle.B64]; decide,
+      fun x => by simpa [swizzleModeSwizzle, swizzle.Swizzle.B64] using hbit 2 x⟩
+  | B128 =>
+    unfold swizzle.SwizzleMode.tma_xor_mask; rw [WP.spec_ok]
+    exact ⟨by simp only [swizzleModeSwizzle, swizzle.Swizzle.B128]; decide,
+      fun x => by simpa [swizzleModeSwizzle, swizzle.Swizzle.B128] using hbit 3 x⟩
+
+/-- Canonical `SwizzleMode → TmaSwizzle` embedding. -/
+def swizzleModeToTma : swizzle.SwizzleMode → swizzle.TmaSwizzle
+  | .None => .None
+  | .B32 => .B32
+  | .B64 => .B64
+  | .B128 => .B128
+
+/-- `SwizzleMode::to_tma` maps each of the 4 standard swizzle modes to its CUDA `TmaSwizzle`. -/
+theorem swizzle_mode_to_tma_spec (m : swizzle.SwizzleMode) :
+    swizzle.SwizzleMode.to_tma m ⦃ t => t = swizzleModeToTma m ⦄ := by
+  cases m <;> simp [swizzle.SwizzleMode.to_tma, swizzleModeToTma, WP.spec_ok]
+
+/-- `TmaSwizzle::max_inner_box_bytes` returns `none` for `None` and the exact byte ceiling
+(`32`, `64`, or `128`) for every swizzled TMA mode. -/
+theorem tma_swizzle_max_inner_box_bytes_spec (t : swizzle.TmaSwizzle) :
+    swizzle.TmaSwizzle.max_inner_box_bytes t ⦃ r =>
+      match t with
+      | .None => r = none
+      | .B32 => r = some 32#u64
+      | .B64 => r = some 64#u64
+      | .B128 | .B128Atom32B | .B128Atom32BFlip8B | .B128Atom64B => r = some 128#u64 ⦄ := by
+  cases t <;> simp [swizzle.TmaSwizzle.max_inner_box_bytes, WP.spec_ok]
+
+/-- `TmaSwizzle::requires_blackwell` is `true` iff the mode uses a Blackwell-only custom atom width. -/
+theorem tma_swizzle_requires_blackwell_spec (t : swizzle.TmaSwizzle) :
+    swizzle.TmaSwizzle.requires_blackwell t ⦃ b =>
+      b = true ↔ (t = .B128Atom32B ∨ t = .B128Atom32BFlip8B ∨ t = .B128Atom64B) ⦄ := by
+  cases t <;> simp [swizzle.TmaSwizzle.requires_blackwell, WP.spec_ok]
+
+/-- `TmaSwizzle::from_code` is an exact bijection between `0..=6` and the 7 CUDA `CUtensorMapSwizzle`
+discriminants, rejecting every code `> 6`. -/
+theorem tma_swizzle_from_code_spec (code : U32) :
+    swizzle.TmaSwizzle.from_code code ⦃ r =>
+      match r with
+      | none => 6 < code.val
+      | some .None => code.val = 0
+      | some .B32 => code.val = 1
+      | some .B64 => code.val = 2
+      | some .B128 => code.val = 3
+      | some .B128Atom32B => code.val = 4
+      | some .B128Atom32BFlip8B => code.val = 5
+      | some .B128Atom64B => code.val = 6 ⦄ := by
+  unfold swizzle.TmaSwizzle.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 h2 h3 h4 h5 h6 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 ∨
+        code.val = 4 ∨ code.val = 5 ∨ code.val = 6 := by omega
+    rcases hcases with hv | hv | hv | hv | hv | hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv)
+    · exact h2 (UScalar.eq_of_val_eq hv)
+    · exact h3 (UScalar.eq_of_val_eq hv)
+    · exact h4 (UScalar.eq_of_val_eq hv)
+    · exact h5 (UScalar.eq_of_val_eq hv)
+    · exact h6 (UScalar.eq_of_val_eq hv))
+
+/-- `TmaSwizzle::as_swizzle_mode` is the exact left inverse of `SwizzleMode::to_tma` on the 4
+standard modes and returns `none` iff the mode requires Blackwell. -/
+theorem tma_swizzle_as_swizzle_mode_spec (t : swizzle.TmaSwizzle) :
+    swizzle.TmaSwizzle.as_swizzle_mode t ⦃ r =>
+      match r with
+      | none => t = .B128Atom32B ∨ t = .B128Atom32BFlip8B ∨ t = .B128Atom64B
+      | some m => swizzleModeToTma m = t ⦄ := by
+  cases t <;> simp [swizzle.TmaSwizzle.as_swizzle_mode, swizzleModeToTma, WP.spec_ok]
+
+/-- `TmaSwizzle::swizzle` returns a valid `SwizzleOk` algebraic functor for every non-flip mode
+and `none` iff the mode is `B128Atom32BFlip8B`. -/
+theorem tma_swizzle_swizzle_spec (t : swizzle.TmaSwizzle) :
+    swizzle.TmaSwizzle.swizzle t ⦃ r =>
+      match t with
+      | .None => r = some swizzle.Swizzle.NONE ∧ SwizzleOk swizzle.Swizzle.NONE
+      | .B32 => r = some swizzle.Swizzle.B32 ∧ SwizzleOk swizzle.Swizzle.B32
+      | .B64 => r = some swizzle.Swizzle.B64 ∧ SwizzleOk swizzle.Swizzle.B64
+      | .B128 => r = some swizzle.Swizzle.B128 ∧ SwizzleOk swizzle.Swizzle.B128
+      | .B128Atom32B => r = some swizzle.Swizzle.B128_ATOM32B ∧ SwizzleOk swizzle.Swizzle.B128_ATOM32B
+      | .B128Atom64B => r = some swizzle.Swizzle.B128_ATOM64B ∧ SwizzleOk swizzle.Swizzle.B128_ATOM64B
+      | .B128Atom32BFlip8B => r = none ⦄ := by
+  cases t with
+  | None => unfold swizzle.TmaSwizzle.swizzle; rw [WP.spec_ok]; exact ⟨rfl, swizzleModeSwizzle_ok .None⟩
+  | B32 => unfold swizzle.TmaSwizzle.swizzle; rw [WP.spec_ok]; exact ⟨rfl, swizzleModeSwizzle_ok .B32⟩
+  | B64 => unfold swizzle.TmaSwizzle.swizzle; rw [WP.spec_ok]; exact ⟨rfl, swizzleModeSwizzle_ok .B64⟩
+  | B128 => unfold swizzle.TmaSwizzle.swizzle; rw [WP.spec_ok]; exact ⟨rfl, swizzleModeSwizzle_ok .B128⟩
+  | B128Atom32B =>
+    unfold swizzle.TmaSwizzle.swizzle; rw [WP.spec_ok]
+    exact ⟨rfl, by unfold SwizzleOk swizzle.Swizzle.B128_ATOM32B; refine ⟨by decide, by decide, by decide⟩⟩
+  | B128Atom32BFlip8B => unfold swizzle.TmaSwizzle.swizzle; rw [WP.spec_ok]
+  | B128Atom64B =>
+    unfold swizzle.TmaSwizzle.swizzle; rw [WP.spec_ok]
+    exact ⟨rfl, by unfold SwizzleOk swizzle.Swizzle.B128_ATOM64B; refine ⟨by decide, by decide, by decide⟩⟩
+
 end Rime.Cute

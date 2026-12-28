@@ -113,7 +113,7 @@ theorem copy_atom_bytes_per_thread_spec (a : copy.CopyAtom) :
 
 /-! ## `IntTuple` pure mathematical models and Aeneas proofs -/
 
-private theorem vec_val_sizeOf_lt {α : Type} [SizeOf α] (v : alloc.vec.Vec α) :
+theorem vec_val_sizeOf_lt {α : Type} [SizeOf α] (v : alloc.vec.Vec α) :
     sizeOf v.val < sizeOf v := by
   cases v with
   | mk s =>
@@ -231,48 +231,48 @@ theorem intTupleListLeaves_cons (t : layout.IntTuple) (ts : List layout.IntTuple
     intTupleListLeaves (t :: ts) = intTupleLeaves t ++ intTupleListLeaves ts := by
   conv_lhs => unfold intTupleListLeaves
 
-private def listSlice {α : Type} (l : List α) (lo hi : ℕ) : List α :=
+def listSlice {α : Type} (l : List α) (lo hi : ℕ) : List α :=
   (l.drop lo).take (hi - lo)
 
-private theorem listSlice_empty {α : Type} (l : List α) {lo hi : ℕ} (h : lo = hi) :
+theorem listSlice_empty {α : Type} (l : List α) {lo hi : ℕ} (h : lo = hi) :
     listSlice l lo hi = [] := by
   simp [listSlice, h]
 
-private theorem listSlice_singleton {α : Type} [Inhabited α] (l : List α) {lo : ℕ}
+theorem listSlice_singleton {α : Type} [Inhabited α] (l : List α) {lo : ℕ}
     (h : lo < l.length) : listSlice l lo (lo + 1) = [l[lo]!] := by
   unfold listSlice
   rw [List.drop_eq_getElem_cons h, show lo + 1 - lo = 1 by omega,
     List.take_succ_cons, List.take_zero, getElem!_pos l lo h]
 
-private theorem listSlice_split {α : Type} (l : List α) {lo mid hi : ℕ}
+theorem listSlice_split {α : Type} (l : List α) {lo mid hi : ℕ}
     (h1 : lo ≤ mid) (h2 : mid ≤ hi) :
     listSlice l lo hi = listSlice l lo mid ++ listSlice l mid hi := by
   unfold listSlice
   have heq : hi - lo = (mid - lo) + (hi - mid) := by omega
   rw [heq, List.take_add, List.drop_drop, show lo + (mid - lo) = mid by omega]
 
-private theorem listSlice_full {α : Type} (l : List α) : listSlice l 0 l.length = l := by
+theorem listSlice_full {α : Type} (l : List α) : listSlice l 0 l.length = l := by
   simp [listSlice]
 
-private theorem listSlice_length {α : Type} (l : List α) {lo hi : ℕ} (h : hi ≤ l.length) :
+theorem listSlice_length {α : Type} (l : List α) {lo hi : ℕ} (h : hi ≤ l.length) :
     (listSlice l lo hi).length = hi - lo := by
   simp [listSlice]; omega
 
-private theorem intTupleListLeaves_singleton (t : layout.IntTuple) :
+theorem intTupleListLeaves_singleton (t : layout.IntTuple) :
     intTupleListLeaves [t] = intTupleLeaves t := by
   rw [intTupleListLeaves_cons, intTupleListLeaves_nil, List.append_nil]
 
-private theorem intTupleListLeaves_append (l₁ l₂ : List layout.IntTuple) :
+theorem intTupleListLeaves_append (l₁ l₂ : List layout.IntTuple) :
     intTupleListLeaves (l₁ ++ l₂) = intTupleListLeaves l₁ ++ intTupleListLeaves l₂ := by
   induction l₁ with
   | nil => simp [intTupleListLeaves_nil]
   | cons x xs ih => simp [intTupleListLeaves_cons, ih, List.append_assoc]
 
-private theorem intTupleListCongruent_singleton (x y : layout.IntTuple) :
+theorem intTupleListCongruent_singleton (x y : layout.IntTuple) :
     intTupleListCongruent [x] [y] = intTupleCongruent x y := by
   rw [intTupleListCongruent_cons, intTupleListCongruent_nil, Bool.and_true]
 
-private theorem intTupleListCongruent_append (a₁ a₂ b₁ b₂ : List layout.IntTuple)
+theorem intTupleListCongruent_append (a₁ a₂ b₁ b₂ : List layout.IntTuple)
     (hlen : a₁.length = b₁.length) :
     intTupleListCongruent (a₁ ++ a₂) (b₁ ++ b₂) =
       (intTupleListCongruent a₁ b₁ && intTupleListCongruent a₂ b₂) := by
@@ -287,7 +287,7 @@ private theorem intTupleListCongruent_append (a₁ a₂ b₁ b₂ : List layout.
     | cons y ys =>
       simp [intTupleListCongruent_cons, ih ys (by simpa using hlen), Bool.and_assoc]
 
-private theorem mem_sizeOf_lt_tuple (v : alloc.vec.Vec layout.IntTuple) (x : layout.IntTuple)
+theorem mem_sizeOf_lt_tuple (v : alloc.vec.Vec layout.IntTuple) (x : layout.IntTuple)
     (hx : x ∈ v.val) : sizeOf x < sizeOf (layout.IntTuple.Tuple v) := by
   have h1 : sizeOf x < sizeOf v.val := List.sizeOf_lt_of_mem hx
   have h2 : sizeOf v.val < sizeOf v := vec_val_sizeOf_lt v
