@@ -137,10 +137,23 @@ def chunkBwdStageBytes (decay : codegen.recurrence.DecayKind) (delta_rule : Bool
   let dh16 := alignUp1024 (alignUp dk 64 * vb * 2)
   g + qk + qk + prefetchedBytes reuse (alignUp1024 (c * vb * 2)) g + prefetchedBytes reuse w dh16
 
-/-- Exact layout-size SMEM bytes for `ChunkBwdDqDh` (`is_wy_key = false`) and
-`ChunkBwdWyKey` (`is_wy_key = true`) matching `derive_chunk_bwd_smem_layout` byte-for-byte. -/
+/-- The WY/key launch's decay table at its 128-byte alignment: a column for a head's decay, a key's for each
+key's, none without one. -/
+def chunkWyGBytes (decay : codegen.recurrence.DecayKind) (c dk : Nat) : Nat :=
+  match decay with
+  | .None => 0
+  | .PerHead => alignUp128 (c * 4)
+  | .PerKeyDim => alignUp128 (c * dk * 4)
+
+/-- The WY/key launch's header: tensor memory's barriers on a tcgen05 family, none on warp tensor cores. -/
+def chunkWyHeader (uses_tmem : Bool) : Nat := if uses_tmem = true then 1024 else 0
+
+/-- Exact layout-size SMEM bytes for `ChunkBwdDqDh` (`is_wy_key = false`, 1024-byte tiles) and
+`ChunkBwdWyKey` (`is_wy_key = true`, 128-byte tiles) matching `backward_tiles` byte-for-byte: a WY/key
+launch over one value block holds no `dW` tile (`single`) and, unstriped, lays its state over the scores
+it no longer reads (`overlay`). -/
 def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-    (reuse : Bool) (registers c dk vb : Nat) : Nat :=
+    (reuse : Bool) (registers c dk vb : Nat) (overlay single uses_tmem : Bool) : Nat :=
   let g := chunkBwdGBytes decay c dk
   if is_wy_key = false then
     let dk_pad := alignUp dk 64
@@ -149,15 +162,19 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
     prefetchedBytes true (alignUp1024 (dk_pad * vb * 4)) registers +
     alignUp1024 (dk_pad * vb * 2)
   else
-    let ds := alignUp1024 (c * c * 4)
-    let grad := alignUp1024 (c * dk * 4)
-    let dw := if delta_rule = true then grad else 0
-    let sa := alignUp1024 (c * max vb dk * 2)
-    let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
-    let qk := alignUp1024 (c * dk * 2)
-    let do_b := alignUp1024 (c * vb * 2)
-    1024 + g + ds + grad + grad + dw + sa + sb + prefetchedBytes reuse qk qk + prefetchedBytes reuse qk qk +
-      prefetchedBytes reuse do_b do_b
+    let head := chunkWyHeader uses_tmem + chunkWyGBytes decay c dk
+    let grad := alignUp128 (c * dk * 4)
+    let dw := if delta_rule = true ∧ single = false then grad else 0
+    let sa := alignUp128 (c * max vb dk * 2)
+    let ds := alignUp128 (c * c * 4)
+    if overlay = true then
+      head + grad + grad + dw + sa + max (sa + ds) (alignUp128 (max c dk * vb * 2))
+    else
+      let sb := max (alignUp128 (max c dk * vb * 2)) (alignUp128 (c * dk * 2))
+      let qk := alignUp128 (c * dk * 2)
+      let do_b := alignUp128 (c * vb * 2)
+      head + ds + grad + grad + dw + sa + sb + prefetchedBytes reuse qk qk + prefetchedBytes reuse qk qk +
+        prefetchedBytes reuse do_b do_b
 
 /-- Whether a `ChunkBwdWyKey` launch copies its queries, keys and output adjoint ahead (`wy_copies_ahead`):
 on warp tensor cores over one value block. -/
@@ -212,18 +229,19 @@ def chunkBwdTmemMin (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
 The last tile ends at `lay.total_bytes = chunkBwdSmemBytes ...`. -/
 def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-    (reuse : Bool) (registers c dk vb : Nat) : Prop :=
-  let g := chunkBwdGBytes decay c dk
-  lay.total_bytes.val = chunkBwdSmemBytes is_wy_key decay delta_rule reuse registers c dk vb ∧
-  lay.total_bytes.val % 1024 = 0 ∧
-  lay.g_off.val = 1024 ∧
+    (reuse : Bool) (registers c dk vb : Nat) (overlay single uses_tmem : Bool) : Prop :=
+  lay.total_bytes.val = chunkBwdSmemBytes is_wy_key decay delta_rule reuse registers c dk vb overlay single
+    uses_tmem ∧
   (is_wy_key = false →
+    let g := chunkBwdGBytes decay c dk
     let dk_pad := alignUp dk 64
     let qk := alignUp1024 (c * dk_pad * 2)
     let do_b := alignUp1024 (c * vb * 2)
     let s_b := chunkBwdGramBytes decay c
     let dh_f32 := alignUp1024 (dk_pad * vb * 4)
     let dh_16 := alignUp1024 (dk_pad * vb * 2)
+    lay.total_bytes.val % 1024 = 0 ∧
+    lay.g_off.val = 1024 ∧
     lay.q_off.val = 1024 + g ∧
     lay.k_off.val = lay.q_off.val + qk ∧
     lay.do_off.val = lay.k_off.val + qk ∧
@@ -235,24 +253,38 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     lay.dh_16_off.val = lay.dh_f32_off.val + prefetchedBytes true dh_f32 registers ∧
     lay.total_bytes.val = lay.dh_16_off.val + dh_16) ∧
   (is_wy_key = true →
-    let ds := alignUp1024 (c * c * 4)
-    let grad := alignUp1024 (c * dk * 4)
-    let dw := if delta_rule = true then grad else 0
-    let sa := alignUp1024 (c * max vb dk * 2)
-    let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
-    let qk := alignUp1024 (c * dk * 2)
-    let do_b := alignUp1024 (c * vb * 2)
-    lay.dh_16_off.val = 0 ∧ lay.dh_f32_off.val = 0 ∧
-    lay.ds_off.val = 1024 + g ∧
-    lay.dq_off.val = lay.ds_off.val + ds ∧
-    lay.dk_off.val = lay.dq_off.val + grad ∧
-    lay.dw_off.val = lay.dk_off.val + grad ∧
-    lay.sa_off.val = lay.dw_off.val + dw ∧
-    lay.sb_off.val = lay.sa_off.val + sa ∧
-    lay.q_off.val = lay.sb_off.val + sb ∧
-    lay.k_off.val = lay.q_off.val + prefetchedBytes reuse qk qk ∧
-    lay.do_off.val = lay.k_off.val + prefetchedBytes reuse qk qk ∧
-    lay.total_bytes.val = lay.do_off.val + prefetchedBytes reuse do_b do_b)
+    let head := chunkWyHeader uses_tmem
+    let g := chunkWyGBytes decay c dk
+    let ds := alignUp128 (c * c * 4)
+    let grad := alignUp128 (c * dk * 4)
+    let dw := if delta_rule = true ∧ single = false then grad else 0
+    let sa := alignUp128 (c * max vb dk * 2)
+    lay.total_bytes.val % 128 = 0 ∧
+    lay.dh_16_off.val = 0 ∧ lay.dh_f32_off.val = 0 ∧ lay.w_off.val = 0 ∧ lay.s_off.val = 0 ∧
+    lay.g_off.val = head ∧
+    (overlay = true →
+      lay.q_off.val = 0 ∧ lay.k_off.val = 0 ∧ lay.do_off.val = 0 ∧
+      lay.dq_off.val = head + g ∧
+      lay.dk_off.val = lay.dq_off.val + grad ∧
+      lay.dw_off.val = (if dw = 0 then 0 else lay.dk_off.val + grad) ∧
+      lay.sa_off.val = lay.dk_off.val + grad + dw ∧
+      lay.sb_off.val = lay.sa_off.val + sa ∧
+      lay.ds_off.val = lay.sb_off.val + sa ∧
+      lay.total_bytes.val = lay.sb_off.val + max (sa + ds) (alignUp128 (max c dk * vb * 2))) ∧
+    (overlay = false →
+      let sb := max (alignUp128 (max c dk * vb * 2)) (alignUp128 (c * dk * 2))
+      let qk := alignUp128 (c * dk * 2)
+      let do_b := alignUp128 (c * vb * 2)
+      lay.ds_off.val = head + g ∧
+      lay.dq_off.val = lay.ds_off.val + ds ∧
+      lay.dk_off.val = lay.dq_off.val + grad ∧
+      lay.dw_off.val = (if dw = 0 then 0 else lay.dk_off.val + grad) ∧
+      lay.sa_off.val = lay.dk_off.val + grad + dw ∧
+      lay.sb_off.val = lay.sa_off.val + sa ∧
+      lay.q_off.val = lay.sb_off.val + sb ∧
+      lay.k_off.val = lay.q_off.val + prefetchedBytes reuse qk qk ∧
+      lay.do_off.val = lay.k_off.val + prefetchedBytes reuse qk qk ∧
+      lay.total_bytes.val = lay.do_off.val + prefetchedBytes reuse do_b do_b))
 
 /-- The bytes of the tile a chunk's stage loads beside its keys (`values_bytes`). -/
 def chunkedValueBytes (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen.ir.MmaDType)
