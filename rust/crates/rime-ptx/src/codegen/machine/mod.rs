@@ -565,27 +565,31 @@ const UNKNOWN_PTR_BIT: u64 = 1u64 << 63;
 const PROVENANCE_CHUNK: usize = 63;
 
 /// Flow-sensitive set of buffer indices that may reach a global memory instruction's address base.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct OpBufferMask {
-    bits: [u64; 4],
+    words: Vec<u64>,
     all: bool,
 }
 
 impl OpBufferMask {
     fn set(&mut self, idx: usize) {
-        if idx < 256 {
-            self.bits[idx / 64] |= 1u64 << (idx % 64);
-        } else {
-            self.all = true;
+        let word = idx / u64::BITS as usize;
+        if self.words.len() <= word {
+            self.words.resize(word + 1, 0);
         }
+        self.words[word] |= 1u64 << (idx % u64::BITS as usize);
     }
 
     fn contains(&self, idx: usize) -> bool {
-        self.all || (idx < 256 && ((self.bits[idx / 64] >> (idx % 64)) & 1) != 0)
+        self.all
+            || self
+                .words
+                .get(idx / u64::BITS as usize)
+                .is_some_and(|w| (w >> (idx % u64::BITS as usize)) & 1 != 0)
     }
 
     fn is_empty(&self) -> bool {
-        !self.all && self.bits == [0; 4]
+        !self.all && self.words.iter().all(|&w| w == 0)
     }
 }
 
@@ -1026,6 +1030,17 @@ impl<'a> Program<'a> {
                 } else {
                     match &op.inst {
                         PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&held, &op.srcs[..2]),
+                        // `ptr + ptr` is never a valid address, so adding a loaded 64-bit offset to
+                        // a known parameter pointer preserves the known buffer provenance without
+                        // absorbing `UNKNOWN_PTR_BIT` (`SelpB64`/`Mov*` remain absorbing).
+                        PtxInst::Scalar {
+                            op: ScalarOp::AddU64 | ScalarOp::SubU64 | ScalarOp::MadLoU64,
+                            ..
+                        } => {
+                            let bits = of(&held, &op.srcs);
+                            let known = bits & !UNKNOWN_PTR_BIT;
+                            if known != 0 { known } else { bits }
+                        }
                         _ if ptr_goes_on(op) => of(&held, &op.srcs),
                         _ => 0,
                     }
@@ -6024,10 +6039,10 @@ impl<'a> Machine<'a> {
         let launch = self.launch;
         let fits = |buffer: &Buffer| buffer.first.is_multiple_of(bytes.into());
         if !at.is_known() {
-            let mask = self.op_buffers.get(self.pc as usize).copied().unwrap_or_default();
-            let empty = mask.is_empty();
+            let pc = self.pc as usize;
+            let empty = self.op_buffers.get(pc).is_none_or(OpBufferMask::is_empty);
             for (i, buffer) in launch.buffers.iter().enumerate() {
-                if !empty && !mask.contains(i) {
+                if !empty && !self.op_buffers[pc].contains(i) {
                     continue;
                 }
                 self.note_move(i, bytes);

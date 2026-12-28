@@ -21,7 +21,7 @@ use crate::codegen::rows::plan::{
     validate_block_quant_spec, validate_gather_row_spec, validate_router_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
+    PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
     emit_nvfp4_accurate_block, emit_nvfp4_scale_from_peak, emit_results_store,
     emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_softplus_f32,
@@ -454,15 +454,10 @@ fn plan_block_quantize_single_inner(
     } else {
         GridDimRule::Fixed(1)
     };
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads,
-        [grid0, grid1, grid2],
-        smem_bytes,
-    );
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: threads, grid_rules: [grid0, grid1, grid2], smem_bytes,
+    });
     let min_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
     let legalize_dt = row_legalize_dtype(
         spec.io_dtype,
@@ -587,19 +582,16 @@ fn plan_block_quantize_dual_inner(
     } else {
         GridDimRule::Fixed(1)
     };
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads,
-        [
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: threads,
+        grid_rules: [
             GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 32, mul: 1 },
             GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 32, mul: 1, max: 65_535 },
             grid2,
         ],
-        BLOCK_QUANT_DUAL_SMEM_BYTES,
-    );
+        smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
+    });
     let fits_two = BLOCK_QUANT_DUAL_SMEM_BYTES <= facts.max_smem_bytes / 2
         && threads <= 512
         && threads * 2 <= facts.resident_threads;
@@ -1741,15 +1733,12 @@ fn plan_router_inner(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        plan.threads_per_block,
-        [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        plan.total_smem_bytes,
-    );
+    let mut formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: plan.threads_per_block,
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: plan.total_smem_bytes,
+    });
     if spec.emit_counts && opts.atomic_counts {
         formal_abi.zeroed_ret_indices = vec![3];
     }
@@ -2698,15 +2687,12 @@ fn plan_gather_row_inner(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        plan.threads_per_block,
-        [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: plan.threads_per_block,
+        grid_rules: [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
-    );
+    });
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.out_dtype]);
     let planned = plan_row_kernel(
         spec.target_sm,

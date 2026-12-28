@@ -336,5 +336,25 @@ mod tests {
         assert_eq!(s.args[0], 32);
         assert_eq!(s.rets[0], 32);
         assert_eq!(*s.scratches.last().unwrap(), 64);
+
+        // Verify unknown-origin provenance: `add.u64` of a param base with a loaded 64-bit offset
+        // keeps exact buffer provenance (does not smear 4B onto unrelated `p_b`), while `selp.b64`
+        // merging a param pointer with a loaded 64-bit pointer stays absorbing across all buffers.
+        let profile_of = |combine: &str| {
+            let body = crate::codegen::ir::PtxBody::from(vec![
+                "ld.param.u64 %rd_a, [p_a];".into(),
+                "ld.param.u64 %rd_b, [p_b];".into(),
+                "ld.shared.u64 %rd_u, [%r0];".into(),
+                "ld.global.u8 %r1, [%rd_b];".into(),
+                combine.into(),
+                "ld.global.f32 %f0, [%rd_p];".into(),
+                "ret;".into(),
+            ]);
+            Program::lower(body.stmts().expect("parse body"))
+                .expect("lower body")
+                .buffer_access_profile(&["p_a", "p_b"])
+        };
+        assert_eq!(profile_of("add.u64 %rd_p, %rd_a, %rd_u;"), vec![(false, 4), (false, 1)]);
+        assert_eq!(profile_of("selp.b64 %rd_p, %rd_a, %rd_u, %p0;"), vec![(false, 4), (false, 4)]);
     }
 }

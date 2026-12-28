@@ -27,8 +27,8 @@ use crate::codegen::rows::plan::{
     ROW_CONTROL_REGISTERS, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, ReduceOp, emit_block_reduce_f32, finalize_planned_row_kernel, plain_row_abi,
-    plan_row_kernel,
+    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_block_reduce_f32, finalize_planned_row_kernel,
+    plain_row_abi, plan_row_kernel,
 };
 
 /// One logical output buffer of [`RowMapSpec`].
@@ -390,15 +390,12 @@ fn plan_row_map_inner(
     } else {
         0
     };
-    let mut formal_abi = plain_row_abi(
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        plan.threads_per_block,
-        [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+    let mut formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        threads_per_block: plan.threads_per_block,
+        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
-    );
+    });
     formal_abi.allowed_aliases = allowed_aliases;
     let planned = plan_row_kernel(
         spec.target_sm,
