@@ -2300,7 +2300,7 @@ pub(crate) const fn blackwell_fwd_fits_2cta(
     matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && cta_div == 1
         && block_kv <= 64
-        && tmem_columns <= 256
+        && (tmem_columns as u64) * 2 <= facts.max_tmem_columns as u64
         && (smem_bytes as u64 + facts.reserved_smem_per_cta as u64) * 2 <= facts.smem_per_sm as u64
 }
 
@@ -2318,7 +2318,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
 ) -> u32 {
     if threads_per_block == 192
         && blackwell_fwd_fits_2cta(facts, cta_div, block_kv, tmem_columns, smem_bytes)
-        && !(tmem_columns <= 128
+        && !((tmem_columns as u64) * 3 <= facts.max_tmem_columns as u64
             && (smem_bytes as u64 + facts.reserved_smem_per_cta as u64) * 3 <= facts.smem_per_sm as u64)
     {
         256

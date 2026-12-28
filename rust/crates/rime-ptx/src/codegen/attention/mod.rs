@@ -13756,12 +13756,19 @@ pub(crate) mod tests {
             }
             if tag == "unpaged_full" {
                 assert_eq!(emitted.module.kernels[0].directives.minnctapersm, Some(2));
-                let tight = NvidiaTargetFacts { smem_per_sm: 150 * 1024, ..b200 };
-                let tight_em = emit_attention_ptx_with_facts(&pdec, tight).unwrap();
+                let tight_smem = NvidiaTargetFacts { smem_per_sm: 150 * 1024, ..b200 };
+                let tight_smem_em = emit_attention_ptx_with_facts(&pdec, tight_smem).unwrap();
                 assert_eq!(
-                    tight_em.module.kernels[0].directives.minnctapersm,
+                    tight_smem_em.module.kernels[0].directives.minnctapersm,
                     Some(1),
                     "tighter supplied smem_per_sm must drop persistent decode to .minnctapersm 1"
+                );
+                let tight_tmem = NvidiaTargetFacts { max_tmem_columns: emitted.tmem_columns, ..b200 };
+                let tight_tmem_em = emit_attention_ptx_with_facts(&pdec, tight_tmem).unwrap();
+                assert_eq!(
+                    tight_tmem_em.module.kernels[0].directives.minnctapersm,
+                    Some(1),
+                    "tighter supplied max_tmem_columns must drop persistent decode to .minnctapersm 1"
                 );
             }
             assert!(matches!(

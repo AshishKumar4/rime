@@ -3902,7 +3902,7 @@ private theorem blackwell_fwd_fits_2cta_spec
       facts cta_div block_kv tmem_columns smem_bytes ⦃ b =>
       b = true ↔
         (facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
-         tmem_columns.val ≤ 256 ∧
+         tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
          (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val) ⦄ := by
   unfold codegen.attention.plan.blackwell_fwd_fits_2cta
   cases facts.family
@@ -3912,9 +3912,13 @@ private theorem blackwell_fwd_fits_2cta_spec
     by_cases h1 : cta_div = 1#u32
     · simp only [h1, ↓reduceIte]
       by_cases hkv : block_kv ≤ 64#u32
-      · simp only [hkv, ↓reduceIte]
-        by_cases h3 : tmem_columns ≤ 256#u32
-        · simp only [h3, ↓reduceIte, lift, bind_ok]
+      · simp only [hkv, ↓reduceIte, lift, bind_ok]
+        have htu : (UScalar.cast .U64 tmem_columns).val ≤ U32.max := by scalar_tac
+        have htm2 : (UScalar.cast .U64 tmem_columns).val * (2#u64).val ≤ U64.max := by
+          rw [U32.max_eq] at htu; rw [U64.max_eq]; scalar_tac
+        step as ⟨it2, hit2⟩
+        by_cases h3 : it2 ≤ UScalar.cast .U64 facts.max_tmem_columns
+        · simp only [h3, ↓reduceIte]
           have h1u : (UScalar.cast .U64 smem_bytes).val ≤ U32.max := by scalar_tac
           have h2u : (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U32.max := by scalar_tac
           have hadd : (UScalar.cast .U64 smem_bytes).val + (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U64.max := by
@@ -3926,7 +3930,9 @@ private theorem blackwell_fwd_fits_2cta_spec
           have hval : i3.val = (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 := by scalar_tac
           have hsm : (UScalar.cast .U64 facts.smem_per_sm).val = facts.smem_per_sm.val := by scalar_tac
           have hkv_le : block_kv.val ≤ 64 := by scalar_tac
-          have htmem : tmem_columns.val ≤ 256 := by scalar_tac
+          have htmem : tmem_columns.val * 2 ≤ facts.max_tmem_columns.val := by
+            have : it2.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val := by scalar_tac
+            scalar_tac
           by_cases h4 : i3 ≤ UScalar.cast .U64 facts.smem_per_sm
           · have hle : (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val := by
               have : i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val := by scalar_tac
@@ -3936,7 +3942,9 @@ private theorem blackwell_fwd_fits_2cta_spec
               have : ¬(i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val) := by scalar_tac
               omega
             simp [h4, hgt]
-        · have hnt : ¬(tmem_columns.val ≤ 256) := by scalar_tac
+        · have hnt : ¬(tmem_columns.val * 2 ≤ facts.max_tmem_columns.val) := by
+            have : ¬(it2.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val) := by scalar_tac
+            scalar_tac
           simp [h3, hnt, WP.spec_ok]
       · have hnkv : ¬(block_kv.val ≤ 64) := by scalar_tac
         simp [hkv, hnkv, WP.spec_ok]
@@ -3950,14 +3958,16 @@ private theorem blackwell_fwd_promote_2cta_threads_spec
     codegen.attention.plan.blackwell_fwd_promote_2cta_threads
       facts cta_div block_kv threads_per_block tmem_columns smem_bytes ⦃ t =>
       (facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
-       threads_per_block = 192#u32 ∧ tmem_columns.val ≤ 256 ∧
+       threads_per_block = 192#u32 ∧ tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
        (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val ∧
-       ¬(tmem_columns.val ≤ 128 ∧ (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val) →
+       ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val ∧
+         (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val) →
        t = 256#u32) ∧
       (¬(facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
-         threads_per_block = 192#u32 ∧ tmem_columns.val ≤ 256 ∧
+         threads_per_block = 192#u32 ∧ tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
          (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val ∧
-         ¬(tmem_columns.val ≤ 128 ∧ (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val)) →
+         ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val ∧
+           (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val)) →
        t = threads_per_block) ∧
       (t = threads_per_block ∨ t = 256#u32) ⦄ := by
   unfold codegen.attention.plan.blackwell_fwd_promote_2cta_threads
@@ -3970,9 +3980,13 @@ private theorem blackwell_fwd_promote_2cta_threads_spec
       have := hb2.mpr
       simp_all
     · have hf2 := hb2.mp rfl
-      simp only [↓reduceIte]
-      by_cases h3 : tmem_columns ≤ 128#u32
-      · simp only [h3, ↓reduceIte, lift, bind_ok]
+      simp only [↓reduceIte, lift, bind_ok]
+      have htu : (UScalar.cast .U64 tmem_columns).val ≤ U32.max := by scalar_tac
+      have htm3 : (UScalar.cast .U64 tmem_columns).val * (3#u64).val ≤ U64.max := by
+        rw [U32.max_eq] at htu; rw [U64.max_eq]; scalar_tac
+      step as ⟨it3, hit3⟩
+      by_cases h3 : it3 ≤ UScalar.cast .U64 facts.max_tmem_columns
+      · simp only [h3, ↓reduceIte]
         have h1u : (UScalar.cast .U64 smem_bytes).val ≤ U32.max := by scalar_tac
         have h2u : (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U32.max := by scalar_tac
         have hadd : (UScalar.cast .U64 smem_bytes).val + (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U64.max := by
@@ -3983,18 +3997,22 @@ private theorem blackwell_fwd_promote_2cta_threads_spec
         step as ⟨i3, hi3⟩
         have hval : i3.val = (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 := by scalar_tac
         have hsm : (UScalar.cast .U64 facts.smem_per_sm).val = facts.smem_per_sm.val := by scalar_tac
-        have ht128 : tmem_columns.val ≤ 128 := by scalar_tac
+        have ht3 : tmem_columns.val * 3 ≤ facts.max_tmem_columns.val := by
+          have : it3.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val := by scalar_tac
+          scalar_tac
         by_cases h4 : i3 ≤ UScalar.cast .U64 facts.smem_per_sm
         · have hle3 : (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val := by
             have : i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val := by scalar_tac
             omega
-          simp [h4, ht128, hle3, WP.spec_ok]
+          simp [h4, ht3, hle3, WP.spec_ok]
         · have hgt3 : ¬((smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val) := by
             have : ¬(i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val) := by scalar_tac
             omega
           simp [h4, hgt3, hf2.1, hf2.2.1, hf2.2.2.1, hf2.2.2.2.1, hf2.2.2.2.2, WP.spec_ok]
-      · have hnt128 : ¬(tmem_columns.val ≤ 128) := by scalar_tac
-        simp [h3, hnt128, hf2.1, hf2.2.1, hf2.2.2.1, hf2.2.2.2.1, hf2.2.2.2.2, WP.spec_ok]
+      · have hnt3 : ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val) := by
+          have : ¬(it3.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val) := by scalar_tac
+          scalar_tac
+        simp [h3, hnt3, hf2.1, hf2.2.1, hf2.2.2.1, hf2.2.2.2.1, hf2.2.2.2.2, WP.spec_ok]
   · simp [h2, WP.spec_ok]
 
 @[step]

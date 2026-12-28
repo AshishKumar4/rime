@@ -27,8 +27,8 @@ use crate::codegen::cost;
 use crate::codegen::gemm::derive_gemm_swizzle;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
-    align_up, emit_smem_desc_addr, emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
+    align_up, checked_align_up, emit_smem_desc_addr, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
+    encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
@@ -255,12 +255,6 @@ impl IndexerScoresSpec {
         {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        let checked_align = |bytes: u32, align: u32| -> Result<u32, AttentionPlanError> {
-            bytes
-                .checked_add(align - 1)
-                .map(|v| v & !(align - 1))
-                .ok_or(AttentionPlanError::SmemBudgetExceeded)
-        };
         let q_tiles = if pack_heads { 1 } else { self.queries.div_ceil(block_m) };
         let k_tiles = self.chunk.div_ceil(block_k);
         let (grid_axis_x, grid) = select_grid(self.rows, q_tiles, k_tiles)?;
@@ -292,14 +286,14 @@ impl IndexerScoresSpec {
                     .checked_add(8)
                     .and_then(|e| e.checked_mul(2))
                     .ok_or(AttentionPlanError::SmemBudgetExceeded)?;
-                let k_stage_bytes = checked_align(
-                    block_k.checked_mul(stride_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
-                    16,
-                )?;
-                let q_stage_bytes = checked_align(
-                    block_m.checked_mul(stride_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
-                    16,
-                )?;
+                let k_stage_bytes = block_k
+                    .checked_mul(stride_bytes)
+                    .and_then(|b| checked_align_up(b, 16))
+                    .ok_or(AttentionPlanError::SmemBudgetExceeded)?;
+                let q_stage_bytes = block_m
+                    .checked_mul(stride_bytes)
+                    .and_then(|b| checked_align_up(b, 16))
+                    .ok_or(AttentionPlanError::SmemBudgetExceeded)?;
                 let mut sm = SmemStorage::new(16).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let k_off = sm.tile(k_stages, k_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let q_off = sm.tile(q_stages, q_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
@@ -346,14 +340,14 @@ impl IndexerScoresSpec {
                 let meta0_off = valid_off + block_k * 4;
                 let meta1_off = if self.paged.is_some() { meta0_off + block_k * 4 } else { meta0_off };
                 let hdr_bytes = align_up(meta1_off + block_k * 4, 1024);
-                let k_stage_bytes = checked_align(
-                    block_k.checked_mul(row_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
-                    1024,
-                )?;
-                let q_stage_bytes = checked_align(
-                    block_m.checked_mul(row_bytes).ok_or(AttentionPlanError::SmemBudgetExceeded)?,
-                    1024,
-                )?;
+                let k_stage_bytes = block_k
+                    .checked_mul(row_bytes)
+                    .and_then(|b| checked_align_up(b, 1024))
+                    .ok_or(AttentionPlanError::SmemBudgetExceeded)?;
+                let q_stage_bytes = block_m
+                    .checked_mul(row_bytes)
+                    .and_then(|b| checked_align_up(b, 1024))
+                    .ok_or(AttentionPlanError::SmemBudgetExceeded)?;
                 let mut sm = SmemStorage::new(1024).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let _ = sm.tile(1, hdr_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;
                 let k_off = sm.tile(k_stages, k_stage_bytes, 1).map_err(|_| AttentionPlanError::SmemBudgetExceeded)?;

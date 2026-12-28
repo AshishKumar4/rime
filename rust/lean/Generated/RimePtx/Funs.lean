@@ -8767,14 +8767,17 @@ def codegen.attention.plan.blackwell_fwd_fits_2cta
     then
       if block_kv <= 64#u32
       then
-        if tmem_columns <= 256#u32
+        let i ← lift (UScalar.cast .U64 tmem_columns)
+        let i1 ← i * 2#u64
+        let i2 ← lift (UScalar.cast .U64 facts.max_tmem_columns)
+        if i1 <= i2
         then
-          let i ← lift (UScalar.cast .U64 smem_bytes)
-          let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
-          let i2 ← i + i1
-          let i3 ← i2 * 2#u64
-          let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
-          ok (i3 <= i4)
+          let i3 ← lift (UScalar.cast .U64 smem_bytes)
+          let i4 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
+          let i5 ← i3 + i4
+          let i6 ← i5 * 2#u64
+          let i7 ← lift (UScalar.cast .U64 facts.smem_per_sm)
+          ok (i6 <= i7)
         else ok false
       else ok false
     else ok false
@@ -8795,14 +8798,17 @@ def codegen.attention.plan.blackwell_fwd_promote_2cta_threads
         tmem_columns smem_bytes
     if b
     then
-      if tmem_columns <= 128#u32
+      let i ← lift (UScalar.cast .U64 tmem_columns)
+      let i1 ← i * 3#u64
+      let i2 ← lift (UScalar.cast .U64 facts.max_tmem_columns)
+      if i1 <= i2
       then
-        let i ← lift (UScalar.cast .U64 smem_bytes)
-        let i1 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
-        let i2 ← i + i1
-        let i3 ← i2 * 3#u64
-        let i4 ← lift (UScalar.cast .U64 facts.smem_per_sm)
-        if i3 <= i4
+        let i3 ← lift (UScalar.cast .U64 smem_bytes)
+        let i4 ← lift (UScalar.cast .U64 facts.reserved_smem_per_cta)
+        let i5 ← i3 + i4
+        let i6 ← i5 * 3#u64
+        let i7 ← lift (UScalar.cast .U64 facts.smem_per_sm)
+        if i6 <= i7
         then ok threads_per_block
         else ok 256#u32
       else ok 256#u32
