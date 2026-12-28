@@ -2702,7 +2702,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     // The queries, the keys and the output's adjoint each have a tile of their own where every input fits beside
     // the products (`resident_backward_tiles`): their copies are issued before the state's products and land
     // while those run. Otherwise each follows the products into the stages it replaces, as it is needed.
-    let prefetch = layout.k_off > layout.q_off;
+    let prefetch = layout.k_off > layout.q_off && vq == dv && dk == req.key_dim;
 
     let mut body = Vec::with_capacity(1100);
     body.push("// Stage 4 ChunkBwdWyKey: vq held-sum dS_qk + fused WY/Key backward (zero atomics)".into());
@@ -2751,11 +2751,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push(format!("add.u32 %r_dq_addr, %r_smem_base, {dq_off};"));
     body.push(format!("add.u32 %r_dk_addr, %r_smem_base, {dk_off};"));
     body.push(format!("add.u32 %r_dw_addr, %r_smem_base, {dw_off};"));
-    if prefetch {
-        body.push(format!("add.u32 %r_q_addr, %r_smem_base, {};", layout.q_off));
-        body.push(format!("add.u32 %r_k_addr, %r_smem_base, {};", layout.k_off));
-        body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
-    }
     // Per-key dS is still live across stripes; its exponent tile retires
     // after the intra-chunk products. A head's scores narrow in place,
     // freeing the upper half of the fp32 score tile for the warp sums.
@@ -2848,13 +2843,19 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
 
     if prefetch {
-        // The stripe's queries and keys, copied into their own tiles while the state's products run.
+        // The queries and keys, copied into their own tiles while the state's products run, each addressed
+        // through a stage's register until the stages take theirs: no address of theirs stays live across the
+        // products.
         head(&mut body, hk, "%r_hk", width, 2, &["q", "k"]);
-        for (src, dst, tag) in [("%rd_q_c", "%r_q_addr", "QP"), ("%rd_k_c", "%r_k_addr", "KP")] {
+        for (src, dst, at, tag) in [("%rd_q_c", "%r_sa_addr", layout.q_off, "QP"),
+                                    ("%rd_k_c", "%r_sb_addr", layout.k_off, "KP")] {
+            body.push(format!("add.u32 {dst}, %r_smem_base, {at};"));
             emit_copy_rows(&mut body, src, dst, c, dk * 2, dk * 2, token_stride(hk, width) * 2, core_matrix,
                            Tail::Zeros("%r_valid"), threads, tag);
         }
         body.push("cp.async.commit_group;".into());
+        body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {sa_off};"));
+        body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {sb_off};"));
     }
 
     // State partials accumulate across all value blocks before the key reduction.
@@ -2951,6 +2952,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         if req.delta_rule {
             copied(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNP");
         }
+        body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
         copied(&mut body, "%rd_do_v", "%r_do_addr", "DOP");
         if !req.delta_rule {
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
@@ -2977,6 +2979,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     let (output, values) = if prefetch { ("%r_do_addr", "%r_sa_addr") } else { ("%r_sa_addr", "%r_sb_addr") };
     if prefetch {
         arrived(&mut body, 1);
+        body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
     } else {
         tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     }
@@ -3034,8 +3037,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     //    before its last document zero (the leaving state its last's).
     if prefetch {
         // Copied into their own tiles while the products ran, and waited on with the new values.
-        body.push("mov.u32 %r_sa_addr, %r_q_addr;".into());
-        body.push("mov.u32 %r_sb_addr, %r_k_addr;".into());
+        body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {};", layout.q_off));
+        body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {};", layout.k_off));
     } else {
         emit_stage_tile(
             &mut body, Staged::Narrow, "%rd_q_c", "%r_sa_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width),
@@ -3206,7 +3209,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
                 "%r_cidx", "%r_valid", "%r_last", "%r_voff", "%r_vi", "%r_stripe", "%r_smem_base", "%r_g_addr",
                 "%r_ds_addr", "%r_dq_addr", "%r_dk_addr", "%r_dw_addr", "%r_sa_addr", "%r_sb_addr",
-                "%r_dgs_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr",
+                "%r_dgs_addr", "%r_do_addr",
                 "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
                 "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow",
                 "%r_lm_atcol", "%r_i", "%r_j", "%r_d", "%r_lr", "%r_lc", "%r_lc1", "%r_lcb",
