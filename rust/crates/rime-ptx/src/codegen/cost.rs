@@ -3168,12 +3168,17 @@ fn row_launch_work(
                         };
                         let sm = base.total_smem_bytes;
                         let regs = if is_gated { 44 } else { 36 };
+                        let (reduce_smem, whole_red) = if base.warps_per_block > 1 {
+                            (warp_reduce_smem(r, base.warps_per_block, red_count), r * red_count)
+                        } else {
+                            (0.0, 0.0)
+                        };
                         (
                             st,
                             sm,
-                            warp_reduce_smem(r, base.warps_per_block, red_count) + st,
+                            reduce_smem + st,
                             warp_reduce_shuffles(r, base.threads_per_block, red_count),
-                            r * red_count,
+                            whole_red,
                             i64::from(rows),
                             regs,
                         )
@@ -5590,6 +5595,21 @@ mod tests {
         assert_eq!(w_bwd1w.shared_bytes, 0.0);
         assert_eq!(w_bwd1w.whole_reductions, 0.0);
         assert_eq!(w_bwd1w.shuffles, 16.0 * 32.0 * 5.0);
+        // 1-warp non-WPR forward (32t, cols=520, hint=0) also uses warp-only reduction (0 CTA SMEM/whole reductions).
+        let fwd_1w = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 32,
+                row_width_hint: 0,
+                ..rms_norm_spec(TargetSm::Sm103a, 0)
+            },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (w_fwd1w, ..) = row_launch_work(fwd_1w, 16, 520, &sm103).unwrap();
+        assert_eq!(w_fwd1w.shared_bytes, 0.0);
+        assert_eq!(w_fwd1w.whole_reductions, 0.0);
+        assert_eq!(w_fwd1w.shuffles, 16.0 * 32.0 * 5.0);
         // Gate exponentials match actual pass count (3x gate-first streaming FP8, 2x post-gate FP8).
         let gf_fp8 = RowPriceSpec::RowNorm {
             spec: RowNormSpec {

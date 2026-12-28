@@ -1179,6 +1179,8 @@ mod tests {
                 weight_dtype,
                 gate_dtype,
                 branch_dtype,
+                has_total,
+                emit_msq,
                 ..
             } => row_plan_seconds(
                 RowPriceSpec::RowNorm {
@@ -1190,6 +1192,8 @@ mod tests {
                         weight_dtype,
                         gate_dtype,
                         branch_dtype,
+                        has_total,
+                        emit_msq: !backward && emit_msq,
                         ..Default::default()
                     },
                 },

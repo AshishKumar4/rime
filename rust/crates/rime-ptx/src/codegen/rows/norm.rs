@@ -1454,11 +1454,6 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         body.push(format!("add.u32 %r_col, %r_col, {stride};"));
         body.push("bra L_p1_tail;".into());
         body.push("L_p1_tail_end:".into());
-        if has_stream && plan.warps_per_block == 1 && can_vec_p1 {
-            // Single-warp CTA-per-row reduction uses warp shuffles without `bar.sync 0`, so fence
-            // vectorized Pass 1 `%rd_stream_row` writes before scalar rereads (`L_ln_cvar`/`L_p2_tail`).
-            body.push("bar.sync 0;".into());
-        }
 
         // Block reduction & statistics computation.
         if is_ln {
