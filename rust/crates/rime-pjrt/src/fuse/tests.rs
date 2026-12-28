@@ -1838,6 +1838,37 @@ fn a_long_fold_of_few_rows_is_shared_by_all_the_threads_of_the_device() {
     let warps = B200.sm_count as usize * 2048 / 32;
     assert!(pieces >= warps, "{pieces} pieces, for {warps} warps");
     near(&found, &want, &compiled);
+
+    // A 32K vocabulary reduction (`[16, 32768]`) on a 132-SM H100 must also split to saturate
+    // idle SMs instead of leaving 16 warps on 2 SMs, while `[1, 4096]` stays one unsplit launch.
+    let h100 = DeviceTarget {
+        sm_major: 9,
+        sm_minor: 0,
+        arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 132,
+        clock_mhz: 0,
+        smem_per_block_optin: 227 * 1024,
+        l2_bytes: 50 * 1024 * 1024,
+        driver_ptx_major: 9,
+        driver_ptx_minor: 0,
+    };
+    let mut m32k = Maker::new(3);
+    let logits = m32k.param(Element::F32, &[16, 32768]);
+    let maxes = m32k.reduce(0, logits, &[1], Binary::Maximum, i64::from(i32::MIN));
+    let prog32k = m32k.returns(&[maxes]);
+    let (c32k, f32k, w32k) = both_on(&prog32k, &mut m32k.random, h100);
+    let first32k = c32k.steps.iter().find(launched).expect("32k split first launch");
+    let pieces32k: usize = first32k.writes.iter().map(|tensor| c32k.tensors[*tensor].shape.count()).sum();
+    assert!(pieces32k >= 16 * 128, "expected [16, 32768] H100 fold to split widely, got {pieces32k} partials");
+    near(&f32k, &w32k, &c32k);
+
+    let mut m4k = Maker::new(4);
+    let row4k = m4k.param(Element::F32, &[1, 4096]);
+    let sum4k = m4k.reduce(0, row4k, &[1], Binary::Add, 0);
+    let prog4k = m4k.returns(&[sum4k]);
+    let c4k = compile(prog4k, &Options::default(), &Target { device: Some(h100), devices: vec![0], ..Target::default() })
+        .expect("4k compile");
+    assert_eq!(c4k.steps.iter().filter(launched).count(), 1, "[1, 4096] fold must stay 1 launch");
 }
 
 /// A norm of each head that the queries' heads and the keys' each scale by is folded in each of the two loops that ask

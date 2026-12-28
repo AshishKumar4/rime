@@ -21,8 +21,13 @@ use crate::kernel::KernelCost;
 use crate::number::Element;
 use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, RematState, Scatter, Shape, Space, Unary, Value};
 
-/// Turns of a fold that cost about as much as launching one more kernel.
+/// Turns of a per-thread fold that cost about as much as launching one more kernel.
 const FOLD: u64 = 1024;
+
+/// Turns per thread of a warp-shared fold (`lanes == WARP`, so `WARP_FOLD * WARP == 4096` elements
+/// per warp) above which an under-occupied fold splits to fill idle SMs (e.g. `[16, 32768]` vocab
+/// reductions on a 132-SM GPU instead of leaving 98% of SMs idle).
+const WARP_FOLD: u64 = 128;
 
 /// Threads of a warp, which can share a fold.
 const WARP: u64 = 32;
@@ -2347,7 +2352,7 @@ impl Pass<'_, '_> {
         let shared = self.shared((count, steps), across);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
-        let limit = alone.max(FOLD) * lanes;
+        let limit = alone.max(if shared { WARP_FOLD } else { FOLD }) * lanes;
         let stream = row.and_then(|(shape, columns)| {
             let matrix = Buffer { ty: stored(shape.element)?, count: shape.count() as u64 };
             parallel.stream_pieces(matrix, count, steps, columns)

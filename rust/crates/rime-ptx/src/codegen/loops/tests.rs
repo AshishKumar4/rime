@@ -1767,11 +1767,76 @@ fn radix_sort_keys_descending_and_stability() {
         }
     }
 
-    // 4. Verify radix sort compiles cleanly across every target SM (`Sm80..Sm120a`).
+    // 4. `keep == 1` (`top_k(k=1)` / `argmax` / `argmin`) uses the O(N) register + warp-shuffle
+    //    fast path (`smem_bytes <= 128` for multi-warp tiles, `0` for single-warp tiles) and
+    //    preserves exact tie-breaking across `F32` `totalOrder` multi-line + `U16` runs.
+    {
+        let of_f32 = [Ty::F32, Ty::U32];
+        let before_desc = total_order_before(&of_f32, Compare::Gt, false);
+        let k_large = emit_sort(
+            &Sort {
+                of: of_f32.to_vec(),
+                lines: 16,
+                length: 32768,
+                pass: Pass { from: 1, to: 4096, keep: 1 },
+                before: before_desc.clone(),
+            },
+            &sm90a,
+        )
+        .expect("emit keep=1 large f32");
+        assert_eq!(k_large.formal_abi.smem_bytes, 128, "keep=1 to=4096 must use 128 B warp SMEM");
+        let k_small = emit_sort(
+            &Sort {
+                of: of_f32.to_vec(),
+                lines: 16,
+                length: 8,
+                pass: Pass { from: 1, to: 8, keep: 1 },
+                before: before_desc.clone(),
+            },
+            &sm90a,
+        )
+        .expect("emit keep=1 small f32");
+        assert_eq!(k_small.formal_abi.smem_bytes, 0, "keep=1 single-warp tile must use 0 B SMEM");
+
+        // Multi-line `4 x 5000` `F32` `totalOrder` descending (`wanted = 1`) exercises both the
+        // multi-warp (`to = 4096, keep = 1`) and single-warp (`to = 2, keep = 1`) passes with ties.
+        let (lines, length) = (4u64, 5000u64);
+        let mut keys = Vec::with_capacity((lines * length) as usize);
+        let mut vals = Vec::with_capacity((lines * length) as usize);
+        let mut want_k = Vec::new();
+        let mut want_v = Vec::new();
+        for line in 0..lines {
+            let peak_a = (line * 997 + 17) as usize % length as usize;
+            let peak_b = (peak_a + 1234) % length as usize;
+            let first_peak = peak_a.min(peak_b);
+            let mut row = Vec::with_capacity(length as usize);
+            for i in 0..length as usize {
+                let bits = if i == peak_a || i == peak_b {
+                    (142.5f32 + line as f32).to_bits()
+                } else if i % 11 == 0 {
+                    0x8000_0000 // -0.0
+                } else {
+                    (((i * 37 + line as usize * 13) % 100) as f32 - 50.0).to_bits()
+                };
+                row.push(bits);
+                keys.extend_from_slice(&bits.to_le_bytes());
+                vals.extend_from_slice(&(i as u32).to_le_bytes());
+            }
+            want_k.extend_from_slice(&row[first_peak].to_le_bytes());
+            want_v.extend_from_slice(&(first_peak as u32).to_le_bytes());
+        }
+        let out = sorted_by(&of_f32, (lines, length, 1), before_desc, vec![keys, vals], &sm90a);
+        assert_eq!(out[0], want_k, "keep=1 multi-line f32 totalOrder winner key");
+        assert_eq!(out[1], want_v, "keep=1 multi-line f32 totalOrder tie-breaking index");
+    }
+
+    // 5. Verify bitonic and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).
     for target in TARGETS {
         let facts = NvidiaTargetFacts::for_sm(target).expect("facts");
         let of = [Ty::U16, Ty::U32];
-        let sort = Sort { of: of.to_vec(), lines: 1, length: 2048, pass: Pass { from: 1, to: 2048, keep: 2048 }, before: lesser(&of) };
-        emit_sort(&sort, &facts).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        for (length, to, keep) in [(2048u64, 2048u64, 2048u64), (2048, 2048, 1), (8, 8, 1)] {
+            let sort = Sort { of: of.to_vec(), lines: 1, length, pass: Pass { from: 1, to, keep }, before: lesser(&of) };
+            emit_sort(&sort, &facts).unwrap_or_else(|why| panic!("{target:?} keep={keep}: {why:?}"));
+        }
     }
 }
