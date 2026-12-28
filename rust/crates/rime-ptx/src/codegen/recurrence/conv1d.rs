@@ -2676,6 +2676,7 @@ mod tests {
             let channels: usize = widths.iter().sum::<u32>() as usize;
             let mut req = conv_req(rows as u32, length as u32, channels as u32, taps as u32);
             req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+            req.dtype = io.to_mma_dtype();
             req.accurate = accurate;
             let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, io, req);
             spec.pieces = vec![
@@ -2688,12 +2689,19 @@ mod tests {
             spec.norm_eps_bits = eps.to_bits();
             (spec.taps_dtype, spec.bias_dtype) = (params, params);
             let hist = taps - 1;
-            let held = |value: f32| if params == Bf16 { bf16(value) } else { value };
-            let x: Vec<f32> = (0..rows * length * channels).map(|i| bf16((((i * 7 + 3) % 23) as f32 - 11.0) * 0.09)).collect();
-            let w: Vec<f32> = (0..channels * taps).map(|i| held((((i * 5 + 1) % 11) as f32 - 5.0) * 0.12)).collect();
-            let bias: Vec<f32> =
-                (0..channels).map(|i| if eps == 0.0 { 0.0 } else { held(((i % 5) as f32 - 2.0) * 0.05) }).collect();
-            let state: Vec<f32> = (0..rows * hist * channels).map(|i| bf16((((i * 3 + 2) % 13) as f32 - 6.0) * 0.1)).collect();
+            let held = |dtype: ReductionIoDType, value: f32| if dtype == Bf16 { bf16(value) } else { value };
+            let x: Vec<f32> = (0..rows * length * channels)
+                .map(|i| held(io, (((i * 7 + 3) % 23) as f32 - 11.0) * 0.09))
+                .collect();
+            let w: Vec<f32> = (0..channels * taps)
+                .map(|i| held(params, (((i * 5 + 1) % 11) as f32 - 5.0) * 0.12))
+                .collect();
+            let bias: Vec<f32> = (0..channels)
+                .map(|i| if eps == 0.0 { 0.0 } else { held(params, ((i % 5) as f32 - 2.0) * 0.05) })
+                .collect();
+            let state: Vec<f32> = (0..rows * hist * channels)
+                .map(|i| held(io, (((i * 3 + 2) % 13) as f32 - 6.0) * 0.1))
+                .collect();
             let valid: Vec<i32> = (0..rows * length).map(|i| i32::from(i % 9 != 4)).collect();
             let docs: Vec<i32> = (0..rows * length).map(|i| ((i % length) / 13 + i / length * 100) as i32).collect();
             let dys: Vec<Vec<f32>> = spec
@@ -2702,11 +2710,13 @@ mod tests {
                 .enumerate()
                 .map(|(index, piece)| {
                     (0..rows * length * piece.width as usize)
-                        .map(|i| bf16((((i * 11 + 5 * index + 1) % 17) as f32 - 8.0) * 0.07))
+                        .map(|i| held(piece.out_dtype, (((i * 11 + 5 * index + 1) % 17) as f32 - 8.0) * 0.07))
                         .collect()
                 })
                 .collect();
-            let dsout: Vec<f32> = (0..rows * hist * channels).map(|i| bf16((((i * 13 + 4) % 19) as f32 - 9.0) * 0.05)).collect();
+            let dsout: Vec<f32> = (0..rows * hist * channels)
+                .map(|i| held(io, (((i * 13 + 4) % 19) as f32 - 9.0) * 0.05))
+                .collect();
             let want = reference_grads(&spec, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
             let (got, layout) = run_backward(&spec, b300, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
             assert_eq!(layout.streamed, taps == 48, "{layout:?}");
