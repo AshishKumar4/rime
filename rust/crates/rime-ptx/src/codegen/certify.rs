@@ -341,15 +341,19 @@ mod tests {
         // keeps exact buffer provenance (does not smear 4B onto unrelated `p_b`), while `selp.b64`
         // merging a param pointer with a loaded 64-bit pointer stays absorbing across all buffers.
         let profile_of = |combine: &str| {
-            let body = crate::codegen::ir::PtxBody::from(vec![
-                "ld.param.u64 %rd_a, [p_a];".into(),
-                "ld.param.u64 %rd_b, [p_b];".into(),
-                "ld.shared.u64 %rd_u, [%r0];".into(),
-                "ld.global.u8 %r1, [%rd_b];".into(),
-                combine.into(),
-                "ld.global.f32 %f0, [%rd_p];".into(),
-                "ret;".into(),
-            ]);
+            let lines: Vec<String> = [
+                "ld.param.u64 %rd_a, [p_a];",
+                "ld.param.u64 %rd_b, [p_b];",
+                "ld.shared.u64 %rd_u, [%r0];",
+                "ld.global.u8 %r1, [%rd_b];",
+                combine,
+                "ld.global.f32 %f0, [%rd_p];",
+                "ret;",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let body = crate::codegen::inst::PtxBody::from(lines);
             Program::lower(body.stmts().expect("parse body"))
                 .expect("lower body")
                 .buffer_access_profile(&["p_a", "p_b"])
