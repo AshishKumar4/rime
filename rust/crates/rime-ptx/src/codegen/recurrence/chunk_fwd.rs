@@ -4197,11 +4197,7 @@ mod tests {
         }
     }
 
-    /// A chunk's output launch on every family against float64 over the state launch's own entering states and
-    /// `V_new` (the WY and state launches chained before it): two heads over 100 tokens, queries and keys of 32, values
-    /// of 48, each chunk's cumulative decays a head's, a key dimension's or none, read after each token's update,
-    /// before it (`ChunkReadout::Before`: the scores before the diagonal, each query decayed to its token's before;
-    /// with each token's own write weighed in the diagonal, `ChunkRecurrenceBwdSpec::own`, RWKV6's bonus) and apart
+    /// Each token's cumulative decay within its chunk of `c`, `per_token` a token of each head, by `draw`.
     fn chunk_decays(
         heads: usize,
         t: usize,
@@ -4225,6 +4221,11 @@ mod tests {
         g
     }
 
+    /// A chunk's output launch on every family against float64 over the state launch's own entering states and
+    /// `V_new` (the WY and state launches chained before it): two heads over 100 tokens, queries and keys of 32, values
+    /// of 48, each chunk's cumulative decays a head's, a key dimension's or none, read after each token's update,
+    /// before it (`ChunkReadout::Before`: the scores before the diagonal, each query decayed to its token's before;
+    /// with each token's own write weighed in the diagonal, `ChunkRecurrenceBwdSpec::own`, RWKV6's bonus) and apart
     /// from each group of two tokens' writes; within the bf16 rounding its tensor cores read (the entering
     /// state, the decayed queries, the scores). Each over its tokens in turn, then packed documents starting within
     /// its chunks (`DOCUMENTS`): a query reading its document's writes alone and the entering state only in its

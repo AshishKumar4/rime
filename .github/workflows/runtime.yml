@@ -52,6 +52,9 @@ jobs:
             runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}-
             runtime-target-${{ runner.os }}-
 
+      - name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target-runtime/source-times.json
+
       # What nvgpu-lean simulated before: a launch found here, by all its result depends on, is not simulated again.
       - name: Restore the emulated GPUs' recorded launches
         id: launch-cache
@@ -127,6 +130,9 @@ jobs:
           find "$launches" -name '*.nvlc' -mtime +7 -delete
           du -sh "$launches"
           echo "recorded=$(find "$launches" -name '*.nvlc' -newer "$RUNNER_TEMP/began" | wc -l)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the times of the sources this target was built of
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target-runtime/source-times.json
 
       - name: Keep the runtime's Cargo target, on main or where there was none
         if: (github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true') || steps.runtime-target.outputs.cache-matched-key == ''

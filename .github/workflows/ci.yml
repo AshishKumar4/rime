@@ -148,6 +148,9 @@ jobs:
             rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
             rime-x86_64-clippy-target-
 
+      - name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
+
       - name: Set up Python 3.12 and ptxas environment
         run: python3 tools/ci/setup_env.py --mode clippy
 
@@ -171,6 +174,9 @@ jobs:
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
+
+      - name: Keep the times of the sources this target was built of
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
 
       - name: Save rolling Rust clippy target on main or initial seed
         if: (github.ref == 'refs/heads/main' && steps.clippy-target.outputs.cache-hit != 'true') || steps.clippy-target.outputs.cache-matched-key == ''
@@ -226,6 +232,9 @@ jobs:
             rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
             rime-x86_64-tests-target-
 
+      - name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
+
       - name: Set up Python 3.12 environment
         run: python3 tools/ci/setup_env.py --mode test-build
 
@@ -257,6 +266,9 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+
+      - name: Keep the times of the sources this target was built of
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
 
       - name: Save rolling Rust test target on main or initial seed
         if: (github.ref == 'refs/heads/main' && steps.tests-target.outputs.cache-hit != 'true') || steps.tests-target.outputs.cache-matched-key == ''

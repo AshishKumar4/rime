@@ -7,7 +7,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
 use rime_facts::TargetSm;
@@ -81,135 +80,34 @@ fn scratch_root() -> PathBuf {
 
 type Version = (u32, u32, u32);
 
-struct PendingCubin {
-    label: String,
-    ptx_text: String,
-    sm: TargetSm,
-    expected_symbol: String,
-}
-
 /// What the kernels of one family showed.
 #[derive(Default)]
 struct Report {
     failures: Vec<String>,
-    pending: Vec<PendingCubin>,
-}
-
-/// Process-wide permit pool capping concurrent `ptxas` subprocesses to available CPU cores
-/// even when multiple `#[test]` functions execute concurrently in the same binary.
-struct PtxasPool {
-    state: Mutex<usize>,
-    ready: Condvar,
-}
-
-impl PtxasPool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<PtxasPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let cap = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-            PtxasPool {
-                state: Mutex::new(cap),
-                ready: Condvar::new(),
-            }
-        })
-    }
-
-    fn acquire(&self) -> PtxasPermit<'_> {
-        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while *avail == 0 {
-            avail = self.ready.wait(avail).unwrap_or_else(|e| e.into_inner());
-        }
-        *avail -= 1;
-        PtxasPermit(self)
-    }
-}
-
-struct PtxasPermit<'a>(&'a PtxasPool);
-
-impl Drop for PtxasPermit<'_> {
-    fn drop(&mut self) {
-        let mut avail = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        *avail += 1;
-        self.0.ready.notify_one();
-    }
 }
 
 impl Report {
-    fn merge(&mut self, other: Report) {
-        self.failures.extend(other.failures);
-        self.pending.extend(other.pending);
-    }
-
-    fn par_each<T: Sync>(&mut self, items: &[T], body: impl Fn(&T, &mut Report) + Sync) {
-        if items.is_empty() {
-            return;
-        }
-        let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let workers = cores.min(items.len());
+    /// Adds what `certify` finds of each of `cases`, of which each core takes the next.
+    fn each<T: Sync>(&mut self, cases: &[T], certify: impl Fn(&T) -> Report + Sync) {
         let next = AtomicUsize::new(0);
-        let parts: Vec<Report> = thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let next = &next;
-                    let body = &body;
-                    scope.spawn(move || {
-                        let mut local = Report::default();
-                        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            body(item, &mut local);
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("certify worker thread panicked"))
-                .collect()
+        let of_a_core = || {
+            let mut failures = Vec::new();
+            while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                failures.extend(certify(case).failures);
+            }
+            failures
+        };
+        thread::scope(|scope| {
+            let cores = thread::available_parallelism().expect("the cores").get().min(cases.len());
+            let running: Vec<_> = (0..cores).map(|_| scope.spawn(&of_a_core)).collect();
+            self.failures.extend(running.into_iter().flat_map(|core| core.join().expect("a core's cases")));
         });
-        for part in parts {
-            self.merge(part);
-        }
-    }
-
-    fn flush(&mut self, ptxas: &Path, scratch: &Path) {
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
-            return;
-        }
-        let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let workers = cores.min(pending.len());
-        let next = AtomicUsize::new(0);
-        let collected: Vec<String> = thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let next = &next;
-                    let pending = &pending;
-                    scope.spawn(move || {
-                        let mut local = Vec::new();
-                        while let Some(item) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let _permit = PtxasPool::global().acquire();
-                            let _ = assemble_and_verify_cubin(
-                                &item.label,
-                                &item.ptx_text,
-                                item.sm,
-                                &item.expected_symbol,
-                                ptxas,
-                                scratch,
-                                &mut local,
-                            );
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().expect("ptxas worker thread panicked"))
-                .collect()
-        });
-        self.failures.extend(collected);
     }
 }
+
+/// A target of each family of processors that kernels are emitted for apart.
+const TARGETS: [TargetSm; 6] =
+    [TargetSm::Sm80, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a];
 
 /// Certify one kernel family against `ptxas`.
 fn accepted(certify: fn(&Path, Version) -> Report) {
@@ -218,10 +116,7 @@ fn accepted(certify: fn(&Path, Version) -> Report) {
     };
     let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
     require_blackwell_targets_if_enforced(version);
-    let scratch = scratch_root();
-    let mut report = certify(&ptxas, version);
-    report.flush(&ptxas, &scratch);
-    let failures = report.failures;
+    let failures = certify(&ptxas, version).failures;
     assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
 }
 
@@ -275,27 +170,27 @@ fn ptxas_accepts_loops() {
     accepted(certify_loops);
 }
 
-fn assemble_and_verify_cubin(
+fn check_clean_cubin(
     label: &str,
-    ptx_text: &str,
+    kernel: &GeneratedKernel,
     sm: TargetSm,
     expected_symbol: &str,
     ptxas: &Path,
     scratch: &Path,
-    failures: &mut Vec<String>,
+    report: &mut Report,
 ) -> Option<u32> {
-    let assembled = match assemble_ptx(ptx_text, sm, ptxas, scratch, &[]) {
+    let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
             let short = err.to_string();
             let first_lines: String = short.lines().take(6).collect::<Vec<_>>().join("\n  ");
             eprintln!("[PTXAS FAIL] {label} ({sm}): {first_lines}");
-            failures.push(format!("{label} ({sm}): {first_lines}"));
+            report.failures.push(format!("{label} ({sm}): {first_lines}"));
             return None;
         }
     };
     if !assembled.info.is_executable() {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): CUBIN is not ET_EXEC (e_type={})",
             assembled.info.elf_type
         ));
@@ -307,20 +202,20 @@ fn assemble_and_verify_cubin(
         .iter()
         .find(|k| k.name == expected_symbol)
     else {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): missing kernel entry `{expected_symbol}` in CUBIN ({:?})",
             assembled.info.kernels
         ));
         return None;
     };
     if !entry.is_kernel_entry || !entry.has_text {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): symbol `{expected_symbol}` is not an executable kernel entry"
         ));
         return None;
     }
     if !entry.has_regcount || entry.registers == 0 {
-        failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
+        report.failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
         return None;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
@@ -329,7 +224,7 @@ fn assemble_and_verify_cubin(
             entry.frame_bytes, entry.min_stack_bytes, entry.registers, assembled.notes
         );
         eprintln!("[PTXAS SPILL] {msg}");
-        failures.push(msg);
+        report.failures.push(msg);
         return None;
     }
     let bad_notes: Vec<_> = assembled
@@ -338,7 +233,7 @@ fn assemble_and_verify_cubin(
         .filter(|n| n.code == "C7507")
         .collect();
     if !bad_notes.is_empty() {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
         ));
         return None;
@@ -354,44 +249,6 @@ fn assemble_and_verify_cubin(
         assembled.notes.len()
     );
     Some(entry.registers)
-}
-
-fn check_clean_cubin(
-    label: &str,
-    kernel: &GeneratedKernel,
-    sm: TargetSm,
-    expected_symbol: &str,
-    _ptxas: &Path,
-    _scratch: &Path,
-    report: &mut Report,
-) {
-    report.pending.push(PendingCubin {
-        label: label.to_owned(),
-        ptx_text: kernel.ptx_text.clone(),
-        sm,
-        expected_symbol: expected_symbol.to_owned(),
-    });
-}
-
-fn check_clean_cubin_now(
-    label: &str,
-    kernel: &GeneratedKernel,
-    sm: TargetSm,
-    expected_symbol: &str,
-    ptxas: &Path,
-    scratch: &Path,
-    report: &mut Report,
-) -> Option<u32> {
-    let _permit = PtxasPool::global().acquire();
-    assemble_and_verify_cubin(
-        label,
-        &kernel.ptx_text,
-        sm,
-        expected_symbol,
-        ptxas,
-        scratch,
-        &mut report.failures,
-    )
 }
 
 fn certify_reduction(ptxas: &Path, version: Version) -> Report {
@@ -796,11 +653,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_fwd_1cta_sm103a", TargetSm::Sm103a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_sm120a", TargetSm::Sm120a, 64, 64, 64, 2, 1, false, SwizzleMode::B128),
     ];
-    report.par_each(&fwd_cases, |&(label, sm, bq, bkv, hd, stages, cluster, g2, swz), out| {
+    report.each(&fwd_cases, |&(label, sm, bq, bkv, hd, stages, cluster, g2, swz)| {
         let mut report = Report::default();
-        (|| {
         if !ptxas_supports_target(version, sm) {
-            return;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -961,7 +817,7 @@ ptxas: &Path, version: Version) -> Report {
         // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
         // each its own scales of its query and keys, quantized.
         if g2 {
-            return;
+            return report;
         }
         let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
         for (form, surface, splits) in [
@@ -1183,8 +1039,7 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_decode: {e}"));
             check_clean_cubin(&format!("{label}_mla_decode"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
-        })();
-        out.merge(report);
+        report
     });
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
@@ -1230,11 +1085,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
-    report.par_each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz), out| {
+    report.each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz)| {
         let mut report = Report::default();
-        (|| {
         if !ptxas_supports_target(version, sm) {
-            return;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -1447,7 +1301,8 @@ ptxas: &Path, version: Version) -> Report {
                 check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
             }
         }
-    }
+        report
+    });
     // Hopper warp-specialized FA3 backward: 64x128 2-WG KV-split (3-stage overlapped, D=64/128)
     // and 64x64 2-WG col-split single-pass D=256 (0 B spills under setmaxnreg 40 / 232).
     if ptxas_supports_target(version, TargetSm::Sm90a) {
@@ -1833,9 +1688,7 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(label, &generated, TargetSm::Sm120a, &spec.symbol, ptxas, &scratch, &mut report);
         }
-        })();
-        out.merge(report);
-    });
+    }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
     // of a separable bias's columns, summed in the order of the warps.
     for (label, sm) in [("attn_bwd_square_sm100a", TargetSm::Sm100a), ("attn_bwd_square_sm103a", TargetSm::Sm103a)] {
@@ -2768,20 +2621,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         requested_stages: 0,
         requested_splits: 0,
     };
-    report.par_each(
-        &[
-            TargetSm::Sm80,
-            TargetSm::Sm89,
-            TargetSm::Sm90a,
-            TargetSm::Sm100a,
-            TargetSm::Sm103a,
-            TargetSm::Sm120a,
-        ],
-        |&sm, out| {
+    report.each(&TARGETS, |&sm| {
         let mut report = Report::default();
-        (|| {
         if !ptxas_supports_target(version, sm) {
-            return;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -4342,8 +4185,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
             }
         }
-        })();
-        out.merge(report);
+        report
     });
     if ptxas_supports_target(version, TargetSm::Sm86) {
         // A10 (sm_86) wide vocabulary head planned through the cost search must emit a 0 B spill cubin.
@@ -4713,20 +4555,10 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
     let mut report = Report::default();
 
-    report.par_each(
-        &[
-            TargetSm::Sm80,
-            TargetSm::Sm89,
-            TargetSm::Sm90a,
-            TargetSm::Sm100a,
-            TargetSm::Sm103a,
-            TargetSm::Sm120a,
-        ],
-        |&sm, out| {
+    report.each(&TARGETS, |&sm| {
         let mut report = Report::default();
-        (|| {
         if !ptxas_supports_target(version, sm) {
-            return;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -5216,8 +5048,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-        })();
-        out.merge(report);
+        report
     });
     report
 }
@@ -5397,20 +5228,10 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             scalars: Vec::new(),
         },
     ));
-    report.par_each(
-        &[
-            TargetSm::Sm80,
-            TargetSm::Sm89,
-            TargetSm::Sm90a,
-            TargetSm::Sm100a,
-            TargetSm::Sm103a,
-            TargetSm::Sm120a,
-        ],
-        |&sm, out| {
+    report.each(&TARGETS, |&sm| {
         let mut report = Report::default();
-        (|| {
         if !ptxas_supports_target(version, sm) {
-            return;
+            return report;
         }
         for (label, kernel) in &kernels {
             let kernel = loops::emit(kernel, sm).unwrap_or_else(|why| panic!("{label} ({sm}): {why}"));
@@ -5467,7 +5288,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             let tag = format!("{label}_q{}k{}{}", lp.block_q, lp.block_kv, if lp.gqa_packed_q { "p" } else { "" });
             let k = emit_indexer_scores_ptx_with_facts(spec, facts)
                 .unwrap_or_else(|why| panic!("{tag} ({sm}): {why:?}"));
-            let regs = check_clean_cubin_now(&tag, &k, sm, &k.symbol, ptxas, &scratch, report);
+            let regs = check_clean_cubin(&tag, &k, sm, &k.symbol, ptxas, &scratch, report);
             (k.formal_abi.smem_bytes, lp.block_q, lp.block_kv, lp.gqa_packed_q, regs)
         };
         let s32 = Some(IndexerIntKind::S32);
@@ -5518,8 +5339,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             cert_indexer(&mut report, "indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
             cert_indexer(&mut report, "indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
         }
-        })();
-        out.merge(report);
+        report
     });
     report
 }

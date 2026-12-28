@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
@@ -18,6 +19,7 @@ from tools.ci.plan import (
     extract_passed_cells,
     merge_evidence,
 )
+from tools.ci import source_times
 from tools.ci.setup_env import build_env_and_path
 from tools.ci.test_bundle import (
     collect_active_cargo_hashes,
@@ -736,3 +738,20 @@ raise SystemExit(1 if failed else 0)
             self.assertFalse((rel / "deps" / f"librime_ptx-{stale_hash}.rlib").exists())
             self.assertFalse((rel / "build" / f"rime-highs-{stale_hash}").exists())
             self.assertFalse((rel / ".fingerprint" / f"rime-ptx-{stale_hash}").exists())
+
+
+class SourceTimesTests(TestCase):
+    def test_a_fresh_checkout_gets_back_the_times_of_the_files_it_did_not_change(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            subprocess.run(["git", "init", "-q"], check=True)
+            for name in ("same.rs", "changed.rs"):
+                Path(name).write_text(name)
+                os.utime(name, (1_000, 1_000))
+            subprocess.run(["git", "add", "."], check=True)
+            source_times.keep(Path("record.json"))
+
+            for name, text in (("same.rs", "same.rs"), ("changed.rs", "other")):
+                Path(name).write_text(text)
+                os.utime(name, (2_000, 2_000))
+            source_times.restore(Path("record.json"))
+            self.assertEqual([os.stat(name).st_mtime for name in ("same.rs", "changed.rs")], [1_000, 2_000])
