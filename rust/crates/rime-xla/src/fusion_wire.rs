@@ -2975,6 +2975,24 @@ mod tests {
             g
         };
 
+        let plan_and_compile_tgmm = |rep: &rime_fusion::ir::Replacement| {
+            let plan_req = replacement_request(sm80, rep).expect("replacement_request");
+            let PlanOutcome::Accepted(stage4) = plan_region(&plan_req).expect("stage4 plan") else {
+                panic!("admitted replacement must plan");
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target: sm80,
+                backend_config: stage4.backend_config.clone(),
+                operands: plan_req.operands,
+                results: plan_req.results,
+                output_aliases: stage4.output_aliases.clone(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("compile TGMM replacement");
+            (stage4, compiled)
+        };
+
         // Auto and deterministic modes on bare BF16 TGMM both admit a single-launch zero-scratch plan.
         for deterministic in [false, true] {
             let g = build_tgmm_graph(FusionDtype::Bf16, None);
@@ -2988,25 +3006,12 @@ mod tests {
                 "deterministic={deterministic}: fused TGMM must pin requested_splits=1, got {:?}",
                 rep.attrs
             );
-            let plan_req = replacement_request(sm80, rep).expect("replacement_request");
-            let PlanOutcome::Accepted(stage4) = plan_region(&plan_req).expect("stage4 plan") else {
-                panic!("deterministic={deterministic}: admitted replacement must plan");
-            };
+            let (stage4, compiled) = plan_and_compile_tgmm(rep);
             assert!(
                 stage4.scratch_buffers.is_empty(),
                 "deterministic={deterministic}: single-split TGMM must allocate zero scratch, got {:?}",
                 stage4.scratch_buffers
             );
-            let compiled = compile_kernel(&CompileKernelRequest {
-                target: sm80,
-                backend_config: stage4.backend_config,
-                operands: plan_req.operands,
-                results: plan_req.results,
-                output_aliases: stage4.output_aliases,
-                ptxas_path: None,
-                scratch_dir: None,
-            })
-            .expect("compile pinned single-split TGMM");
             assert_eq!(
                 compiled.launches.len(),
                 1,
@@ -3028,21 +3033,8 @@ mod tests {
                 "explicit requested_splits=2 must be preserved, got {:?}",
                 rep.attrs
             );
-            let plan_req = replacement_request(sm80, rep).expect("replacement_request");
-            let PlanOutcome::Accepted(stage4) = plan_region(&plan_req).expect("stage4 pair plan") else {
-                panic!("admitted split-K hooked TGMM must plan");
-            };
+            let (stage4, compiled) = plan_and_compile_tgmm(rep);
             assert!(!stage4.scratch_buffers.is_empty(), "split-K hooked pair needs FP32 sums scratch");
-            let compiled = compile_kernel(&CompileKernelRequest {
-                target: sm80,
-                backend_config: stage4.backend_config,
-                operands: plan_req.operands,
-                results: plan_req.results,
-                output_aliases: stage4.output_aliases,
-                ptxas_path: None,
-                scratch_dir: None,
-            })
-            .expect("compile split-K hooked TGMM pair");
             assert_eq!(compiled.launches.len(), 2, "split-K hooked TGMM must emit 2-launch pair");
 
             let g_bf16 = build_tgmm_graph(FusionDtype::Bf16, Some(2));
@@ -3499,7 +3491,7 @@ mod tests {
         //    `uses_pdl` propagation, escaping-gate fallback, and explicit split-K preservation.
         {
             let opts_nogate = RewriteOptions { use_cost_gate: false, ..opts };
-            let add_norm = |g: &mut Graph, x: rime_fusion::ir::ValueId, w: rime_fusion::ir::ValueId, rows: u64, acc: bool| {
+            let add_norm_shaped = |g: &mut Graph, x: rime_fusion::ir::ValueId, w: rime_fusion::ir::ValueId, rows: u64, cols: u64, acc: bool| {
                 let mut attrs = vec![
                     ("kind".into(), AttrVal::Str("rmsnorm".into())),
                     ("has_weight".into(), AttrVal::Bool(true)),
@@ -3512,11 +3504,14 @@ mod tests {
                     Op::Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs },
                     vec![x, w],
                     vec![
-                        Shape::new(FusionDtype::Bf16, [rows, 1024]),
+                        Shape::new(FusionDtype::Bf16, [rows, cols]),
                         Shape::new(FusionDtype::F32, [rows]),
                     ],
                 )
                 .1
+            };
+            let add_norm = |g: &mut Graph, x: rime_fusion::ir::ValueId, w: rime_fusion::ir::ValueId, rows: u64, acc: bool| {
+                add_norm_shaped(g, x, w, rows, 1024, acc)
             };
             let add_raw_sw = |g: &mut Graph, gate: rime_fusion::ir::ValueId, up: rime_fusion::ir::ValueId, rows: u64, cols: u64| {
                 let (_, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![gate], vec![Shape::new(FusionDtype::F32, [rows, cols])]);
@@ -4127,19 +4122,7 @@ mod tests {
                     let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [2 * n_half, k])]);
                     let (dot_in, extra_out) = if with_norm {
                         let (_, nw) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [k])]);
-                        let (_, norm) = g.push_node(
-                            Op::Composite {
-                                name: "rime.row_norm_fwd".into(),
-                                version: 1,
-                                attrs: vec![
-                                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                                    ("has_weight".into(), AttrVal::Bool(true)),
-                                    ("eps".into(), AttrVal::F64(1e-6)),
-                                ],
-                            },
-                            vec![a[0], nw[0]],
-                            vec![Shape::new(FusionDtype::Bf16, [m, k]), Shape::new(FusionDtype::F32, [m])],
-                        );
+                        let norm = add_norm_shaped(&mut g, a[0], nw[0], m, k, false);
                         (norm[0], Some(norm[1]))
                     } else {
                         (a[0], None)
