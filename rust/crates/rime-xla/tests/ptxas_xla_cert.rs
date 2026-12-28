@@ -543,7 +543,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[512, 512])],
             attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: true,
             expect_aliases: Vec::new(),
             expect_bindings: vec![

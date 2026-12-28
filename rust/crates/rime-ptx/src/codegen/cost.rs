@@ -497,17 +497,21 @@ fn gemm_chains(
             } else {
                 0.0
             };
-            let drains = if req.scale_mode.is_per_step() || plan.stages <= 1 {
-                steps
+            // On pipelined multi-stage TMA `tcgen05` rings (`!is_per_step && stages > 1`),
+            // `tma_ring_service_chain` prices steady-state per-K-step MMA issue (`>= 48 cyc/k-subtile`)
+            // and L2/TMA service + ring-fill bounds; the dependent wait chain then pays only the
+            // tile-end `commit + wait` sync (`products = 1`), not a serialized drain on every K-step.
+            let products = if req.scale_mode.is_per_step()
+                || plan.stages <= 1
+                || !(plan.uses_tma || plan.b_uses_tma)
+                || req.scale_mode.is_weight_only()
+            {
+                mma_steps
             } else {
-                // Pipelined multi-stage `tcgen05` rings issue all K-steps into the same TMEM
-                // accumulator without an inter-step `tcgen05_commit + barrier_wait` drain; only
-                // the final tile-end commit drains TMEM (`products = 1`), while `columns` scales
-                // linearly with total K-depth (`steps * k_units * tile_n`).
                 1.0
             };
             Chain {
-                products: drains,
+                products,
                 columns,
                 fences: ep_tma_fences,
                 fence_bytes: ep_tma_fence_bytes,
@@ -549,9 +553,7 @@ fn gemm_chains(
             let drain_barriers = if hopper_drains_each_step(req, plan, family) { steps } else { 0.0 };
             let mcast_barriers = if hopper_mcast { steps } else { 0.0 };
             Chain {
-                // Hopper commits and waits once per K-step (`steps * wgs_per_tile`), while
-                // `columns` scales with total K-depth (`steps * k_units * tile_n * wgs_per_tile`).
-                products: steps * wgs_per_tile,
+                products: mma_steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
                 fences: (if fenced > 0.0 { 2.0 * steps } else { 0.0 }) + ep_tma_fences,
                 fence_bytes: fenced + ep_tma_fence_bytes,
@@ -1505,6 +1507,9 @@ fn gemm_work(
         .ok()
         .is_some_and(|t| t.spec().store_latency().is_some());
     let mut chains = gemm_chains(req, plan, family, reads, drain, store_priced)?;
+    if let Some(ring_chain) = tma_ring_service_chain(req, plan, facts, b_kn, programs, resident) {
+        chains.push(ring_chain);
+    }
     if let Some(prod_chain) = staged_producer_chain(
         facts,
         programs,
@@ -1530,6 +1535,105 @@ fn gemm_work(
         kernels: 1.0,
         chains,
         ..tensor
+    })
+}
+
+/// Steady-state TMA ring service lower bound (`Pipeline.lean`: `max(load_busy, mma_busy,
+/// (load_done + mma_done) / stages)` per K-step plus one tile-end sync drain) for a Blackwell
+/// `tcgen05` TMA pipeline, derived from `facts.ring` (`nvgpu-lean` L2/TMA/tensor capacities) and
+/// separate L2 boost vs SM loaded clock domains. Preserves the measured `48` cyc/instruction
+/// `tcgen05.mma` steady issue floor (`192` cyc/K64 at narrow N), scales shared L2 bandwidth up on
+/// sparse waves under the per-SM TMA issue cap, and shares SM bandwidth/compute across multiple
+/// resident CTAs when `resident > 1`.
+fn tma_ring_service_chain(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    programs: i64,
+    resident: i64,
+) -> Option<Chain> {
+    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !(plan.uses_tma || plan.b_uses_tma)
+        || !matches!(
+            req.kind,
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+        )
+        || req.scale_mode.is_weight_only()
+    {
+        return None;
+    }
+    let ring = facts.ring?;
+    let target = priced_target(facts).ok()?;
+    let pinned = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for);
+    // `facts.ring` L2/TMA rates and far-hit latency are normalized to the part's nominal boost
+    // clock (`NV/Core/Memory/Config.lean`), while SM Tensor Core execution runs at `loaded_clock_hz`.
+    let boost_clock_hz = pinned
+        .and_then(|p| p.clock_mhz)
+        .filter(|&m| m > 0.0)
+        .map(|m| m * 1e6)
+        .or_else(|| target.spec().clock_hz.filter(|&c| c > 0.0))?;
+    let loaded_clock_hz = target
+        .spec()
+        .loaded_clock_hz()
+        .filter(|&c| c > 0.0)
+        .unwrap_or(boost_clock_hz);
+    let sms = facts.multiprocessors.max(1);
+    let wave_ctas = i64::from(sms).saturating_mul(resident.max(1)).max(1);
+    let active_ctas = programs.clamp(1, wave_ctas) as u64;
+    let ctas_per_sm = active_ctas.div_ceil(u64::from(sms)).max(1);
+    let mut per_cta_copy =
+        (u64::from(ring.copy_bytes_per_kcycle) * u64::from(sms)) / active_ctas;
+    if active_ctas < u64::from(sms)
+        && let Some(p) = pinned
+        && let (Some(tma_bps), Some(clock_mhz)) = (p.tma_issue_bytes_per_sec, p.clock_mhz)
+        && tma_bps > 0.0
+        && clock_mhz > 0.0
+    {
+        let tma_per_kcycle = (tma_bps / (clock_mhz * 1e3)).floor() as u64;
+        if tma_per_kcycle > 0 {
+            per_cta_copy = per_cta_copy.min(tma_per_kcycle);
+        }
+    }
+    let eff_ring = crate::codegen::legalize::RingTiming {
+        copy_bytes_per_kcycle: u32::try_from(per_cta_copy).unwrap_or(u32::MAX).max(1),
+        macs_per_cycle_16: (u64::from(ring.macs_per_cycle_16) / ctas_per_sm).max(1) as u32,
+        ..ring
+    };
+    let cta_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let local_a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan);
+    let a_rows = local_a_rows * cta_div;
+    let stage_bytes = (stage_payload(req, plan, a_rows) / f64::from(cta_div)).round() as u64;
+    if stage_bytes == 0 {
+        return None;
+    }
+    let local_m = u64::from(plan.tile_m / cta_div);
+    let mut macs = local_m * u64::from(plan.tile_n) * u64::from(plan.tile_k);
+    let is_k96 = matches!(req.dtype, MmaDType::NvFp4 | MmaDType::MxFp4)
+        && crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
+    if is_k96 {
+        macs = macs.saturating_mul(2).div_ceil(3);
+    }
+    let step = eff_ring.step(stage_bytes, macs, req.dtype.element_bits(), 1)?;
+    let k_subtiles = u64::from((plan.tile_k / req.dtype.tcgen05_k()).max(1));
+    let issue_floor = if is_k96 {
+        128u64.saturating_mul(ctas_per_sm)
+    } else {
+        48u64.saturating_mul(k_subtiles).saturating_mul(ctas_per_sm)
+    };
+    let mma_busy_cycles = u64::from(step.mma_busy).max(issue_floor);
+    let load_busy_s = f64::from(step.load_busy) / boost_clock_hz;
+    let load_done_s = f64::from(step.load_done) / boost_clock_hz;
+    let mma_busy_s = (mma_busy_cycles as f64) / loaded_clock_hz;
+    let ring_fill_s = (load_done_s + mma_busy_s) / f64::from(plan.stages.max(1));
+    let k_steps = gemm_cta_k_steps(req, plan);
+    if k_steps == 0 {
+        return None;
+    }
+    let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
+    Some(Chain {
+        seconds: drain_s + f64::from(k_steps) * load_busy_s.max(mma_busy_s).max(ring_fill_s),
+        ..Chain::default()
     })
 }
 
@@ -7851,12 +7955,8 @@ mod tests {
             let p128 = crate::codegen::gemm::plan::derive_gemm_plan(r128, sm_facts).unwrap();
             let c64 = gemm_chains(&r64, &p64, sm_facts.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
             let c128 = gemm_chains(&r128, &p128, sm_facts.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+            assert_eq!(c64.products, c128.products);
             assert_eq!(c64.columns, c128.columns);
-            if matches!(sm_facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                assert_eq!((c64.products, c128.products), (1.0, 1.0));
-            } else {
-                assert_eq!(c64.products, 2.0 * c128.products);
-            }
         }
         let h_st3 = GemmPlanRequest {
             persistent: true, uses_pdl: false,

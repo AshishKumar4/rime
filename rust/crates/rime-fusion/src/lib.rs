@@ -2198,23 +2198,31 @@ mod tests {
             let options = RewriteOptions::default();
             let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let score = |a| {
+                let gated = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
+                if let [rep] = &gated.replacements[..] {
+                    assert!(rep.estimated_saved_seconds > 0.0);
+                    assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
+                    assert!(!rep.replaced_nodes.contains(&bw_id));
+                    return Some(rep.estimated_saved_seconds);
+                }
+                assert!(gated.replacements.is_empty());
                 let plan = rewrite_graph_with_admission(&g, facts, &ungated, choose(a, false));
                 let [rep] = &plan.replacements[..] else { panic!("missing variant for N={n}, A={a}") };
                 assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
                 assert!(!rep.replaced_nodes.contains(&bw_id));
-                let gated = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
-                assert_eq!(gated.replacements.len(), usize::from(rep.estimated_saved_seconds > 0.0));
-                rep.estimated_saved_seconds
+                None
             };
             let (with_a, alone) = (score(true), score(false));
-            assert!(alone > 0.0, "expected positive savings for bare+bias at N={n}, got {alone}");
-            decisions.insert(with_a.total_cmp(&alone));
+            let alone = alone.unwrap_or_else(|| panic!("expected admitted bare+bias for N={n}"));
+            let ord = with_a.map_or(std::cmp::Ordering::Less, |s| s.total_cmp(&alone));
+            decisions.insert(ord);
             let best = rewrite_graph(&g, facts, &options);
             let [winner] = &best.replacements[..] else { panic!("expected a single product region") };
             assert_eq!(winner.composite_name, "rime.gemm");
-            assert!(choose(with_a > alone, false)(winner));
-            assert_eq!(winner.estimated_saved_seconds, with_a.max(alone));
-            assert_eq!(winner.replaced_nodes.contains(&ax_id), with_a > alone);
+            let prefer_a = ord == std::cmp::Ordering::Greater;
+            assert!(choose(prefer_a, false)(winner));
+            assert_eq!(winner.estimated_saved_seconds, with_a.map_or(alone, |s| s.max(alone)));
+            assert_eq!(winner.replaced_nodes.contains(&ax_id), prefer_a);
             assert!(!winner.replaced_nodes.contains(&bw_id));
 
             // Replaying the escaping B side is legal, but the extra
