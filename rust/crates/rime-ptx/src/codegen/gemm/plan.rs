@@ -3593,6 +3593,27 @@ const fn weight_only_cta_smem_cap(facts: NvidiaTargetFacts, c: u32) -> u32 {
     if usable < facts.max_smem_bytes { usable } else { facts.max_smem_bytes }
 }
 
+/// Whether Blackwell `tcgen05` weight-only `(tile_m, tile_n, tile_k)` fits within `cap` bytes
+/// for `requested_stages` (when `> 0`) or at least `min_s` automatic stages.
+const fn weight_only_tcgen05_k_fits(
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    groups: u32,
+    cap: u32,
+    requested_stages: u32,
+    min_s: u32,
+) -> bool {
+    let Ok((_, _, stride, _)) = weight_only_tcgen05_stage_layout(tile_m, tile_n, tile_k) else {
+        return false;
+    };
+    if requested_stages > 0 {
+        weight_only_tcgen05_smem_for(tile_m, tile_n, stride, requested_stages, groups, cap).is_ok()
+    } else {
+        weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stride, groups, cap, min_s).is_ok()
+    }
+}
+
 fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u32, u32, u32), GemmPlanError> {
     let is_gated = req.epilogue.is_gated_packed();
     let active_g = (if req.m < req.groups { req.m } else { req.groups }) as u64;
@@ -3630,25 +3651,31 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     }
     let tile_k: u32 = if req.requested_tile_k > 0 {
         req.requested_tile_k
-    } else if tcgen05 && req.k >= 128 {
-        // Select K and stage count jointly against reservation-aware 2-CTA SMEM occupancy:
-        // keep K=128 when >=2 stages fit 2 CTAs/SM (`tile_m <= 32`), else drop to K=64 when
-        // K=64 unlocks 2 CTAs/SM (`64x128x64`, 3 stages = 108,544 B <= 115,712 B on B300).
+    } else if tcgen05 {
+        // Select K and stage count jointly against exact SMEM layout and reservation-aware
+        // 2-CTA occupancy, honoring any explicit `requested_stages` pin first.
         let cap2 = weight_only_cta_smem_cap(facts, 2);
-        let k128_fits_2cta = weight_only_tcgen05_stage_layout(tile_m, tile_n, 128)
-            .ok()
-            .and_then(|(_, _, s128, _)| {
-                weight_only_tcgen05_fit_in_cap(tile_m, tile_n, s128, req.groups, cap2, 2).ok()
-            })
-            .is_some();
-        let k64_fits_2cta = !k128_fits_2cta
-            && weight_only_tcgen05_stage_layout(tile_m, tile_n, 64)
-                .ok()
-                .and_then(|(_, _, s64, _)| {
-                    weight_only_tcgen05_fit_in_cap(tile_m, tile_n, s64, req.groups, cap2, 2).ok()
-                })
-                .is_some();
-        if k64_fits_2cta { 64 } else { 128 }
+        let max_cap = facts.max_smem_bytes;
+        let k128 = req.k >= 128;
+        let k64 = req.k >= 64;
+        let req_s = req.requested_stages;
+        if k128 && cap2 > 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 128, req.groups, cap2, req_s, 2) {
+            128
+        } else if k64 && cap2 > 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 64, req.groups, cap2, req_s, 2) {
+            64
+        } else if k128 && weight_only_tcgen05_k_fits(tile_m, tile_n, 128, req.groups, max_cap, req_s, 2) {
+            128
+        } else if k64 && weight_only_tcgen05_k_fits(tile_m, tile_n, 64, req.groups, max_cap, req_s, 2) {
+            64
+        } else if weight_only_tcgen05_k_fits(tile_m, tile_n, 32, req.groups, max_cap, req_s, 2) {
+            32
+        } else if k128 && req_s == 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 128, req.groups, max_cap, 0, 1) {
+            128
+        } else if k64 && req_s == 0 && weight_only_tcgen05_k_fits(tile_m, tile_n, 64, req.groups, max_cap, 0, 1) {
+            64
+        } else {
+            32
+        }
     } else if req.k >= 64 {
         64
     } else {

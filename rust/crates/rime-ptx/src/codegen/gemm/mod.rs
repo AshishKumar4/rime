@@ -11634,6 +11634,48 @@ mod tests {
         )
         .unwrap();
         assert_ne!(mkern.symbol, m512.kernel_name, "tcgen05 weight_only symbol must key on req.groups");
+
+        // Joint (K, stages) selection on real B300 facts: wide prefill picks 64x128x64 x 3 stages
+        // for 2 CTAs/SM, explicit requested_stages narrows auto K to fit, and explicit tile_k stays pinned.
+        let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let prefill_req = GemmPlanRequest {
+            scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+            m: 32_768,
+            n: 3_072,
+            k: 4_096,
+            groups: 256,
+            requested_tile_n: 0,
+            ..mreq
+        };
+        let prefill_plan = derive_gemm_plan(prefill_req, b300_facts).unwrap();
+        assert_eq!((prefill_plan.tile_m, prefill_plan.tile_n, prefill_plan.tile_k, prefill_plan.stages), (64, 128, 64, 3));
+        assert_eq!(prefill_plan.smem_bytes, 108_544);
+        assert!(prefill_plan.active_ctas >= b300_facts.multiprocessors * 2);
+        let pinned_s3 = derive_gemm_plan(
+            GemmPlanRequest {
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_stages: 3,
+                ..prefill_req
+            },
+            b300_facts,
+        )
+        .unwrap();
+        assert_eq!((pinned_s3.tile_m, pinned_s3.tile_n, pinned_s3.tile_k, pinned_s3.stages), (128, 128, 64, 3));
+        assert_eq!(pinned_s3.smem_bytes, 165_888);
+        assert_eq!(
+            derive_gemm_plan(
+                GemmPlanRequest {
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_tile_k: 128,
+                    requested_stages: 3,
+                    ..prefill_req
+                },
+                b300_facts,
+            ),
+            Err(GemmPlanError::SmemBudgetExceeded),
+        );
         let mgot = read_f32s(&mbufs[4]);
         for row in [0usize, 4, 5, 11, 12, 17] {
             let eg = (0..mg).find(|&e| (row as i32) >= moff[e] && (row as i32) < moff[e + 1]).unwrap();
