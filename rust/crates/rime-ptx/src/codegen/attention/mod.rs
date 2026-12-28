@@ -13180,10 +13180,11 @@ mod kani_proofs {
             kv_splits: 1,
             packed_heads: 1,
         };
+        let facts = products_facts(facts, dtype);
         let legalized = spec
-            .to_isa_request()
+            .to_isa_request_with_facts(facts)
             .and_then(|(req, smem, tmem, threads, _)| {
-                legalize_nvidia_request_with_facts(req, products_facts(facts, spec.dtype))
+                legalize_nvidia_request_with_facts(req, facts)
                     .map(|plan| (plan, smem, tmem, threads))
             });
         if let Ok((plan, smem, tmem, threads)) = legalized {
