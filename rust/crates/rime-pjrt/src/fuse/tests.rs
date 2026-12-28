@@ -4474,7 +4474,8 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
         let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
         let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[m_dim, n_dim]));
         let prog = maker.returns(&[y]);
-        let target = Target::cuda_offline(spec, &[]).expect("offline target");
+        let mut target = Target::cuda_offline(spec, &[]).expect("offline target");
+        target.memory = None;
         let compiled = compile(prog, &Options::default(), &target).expect("compile u32::MAX-width TGMM");
         assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected TGMM");
         let code = compiled
