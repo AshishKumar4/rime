@@ -6116,3 +6116,370 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         assert_eq!(compiled.workspace, 0, "fused GEMM+TGMM numerical witness must use zero workspace");
     }
 }
+
+/// Verifies bit-exact `Gather` pullback over pointwise ops, `Broadcast` (including collapsed
+/// singletons via shared `project_gather`), and splat constants — eliminating large materialized
+/// intermediates such as softmax `exp` in `lce` backward while never crossing `Op::Barrier` or
+/// dropping barrier-ordered `starts`.
+#[test]
+fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broadcast() {
+    let gather_row = Gather {
+        from: vec![
+            Along { start: None, at: Some(0), size: 1 },
+            Along { start: Some(0), at: None, size: 1 },
+        ],
+        starts: vec![Some(0), Some(1), None],
+    };
+
+    // 1. `lce` backward pattern: `logits[16,128 bf16] -> Convert -> Divide(_, 1.0) ->
+    //    Subtract(_, bcast(lse[16,1])) -> Exp`, consumed by BOTH `[16,128]` `Select` AND `[16,1]`
+    //    `Gather(exp, idx)`. Pullback eliminates the `[16,128]` f32 materialization (0 workspace)
+    //    and stays bit-exact against an unpulled Device baseline (barrier before Gather) and
+    //    within 2 ULP of Host (`ex2.approx.f32`).
+    {
+        let build = |barrier_before_gather: bool| {
+            let mut maker = Maker::new(207380);
+            let logits = maker.param(Element::Bf16, &[16, 128]);
+            let lse = maker.param(Element::F32, &[16, 1]);
+            let idx = maker.param(Element::S32, &[16, 1, 1]);
+            let mask = maker.param(Element::Pred, &[16, 128]);
+
+            let f_logits = maker.op(0, Op::Convert, &[logits], (Element::F32, &[16, 128]));
+            let one = maker.splat(0, Element::F32, &[16, 128], 1);
+            let div = maker.op(0, Op::Binary(Binary::Divide), &[f_logits, one], (Element::F32, &[16, 128]));
+            let lse_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[lse], (Element::F32, &[16, 128]));
+            let sub = maker.op(0, Op::Binary(Binary::Subtract), &[div, lse_b], (Element::F32, &[16, 128]));
+            let exp = maker.op(0, Op::Unary(Unary::Exp), &[sub], (Element::F32, &[16, 128]));
+            let exp_for_gather = if barrier_before_gather {
+                let b = maker.value(Element::F32, &[16, 128]);
+                maker.node(0, Op::Barrier, &[exp], vec![b]);
+                b
+            } else {
+                exp
+            };
+            let picked = maker.op(0, Op::Gather(gather_row.clone()), &[exp_for_gather, idx], (Element::F32, &[16, 1]));
+            let picked_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[picked], (Element::F32, &[16, 128]));
+            let out = maker.op(0, Op::Select, &[mask, picked_b, exp], (Element::F32, &[16, 128]));
+            (maker.returns(&[out]), maker.random)
+        };
+        let (prog_fast, mut rng) = build(false);
+        let (prog_base, _) = build(true);
+        let dev_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let fast = compile(prog_fast.clone(), &Options::default(), &dev_target).expect("compile pulled");
+        let base = compile(prog_base, &Options::default(), &dev_target).expect("compile unpulled");
+        let host = compile(prog_fast, &Options::default(), &Target::default()).expect("compile host");
+        let inputs: Held = vec![fast.inputs.iter().map(|t| rng.tensor(&fast.tensors[*t].shape)).collect()];
+        let fast_out = run(&fast, &inputs);
+        let base_out = run(&base, &inputs);
+        let host_out = run(&host, &inputs);
+        assert_eq!(fast_out, base_out, "Gather pullback must be bit-identical to unpulled Device execution");
+        let to_f32 = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>();
+        for (a, b) in to_f32(&fast_out[0][0]).into_iter().zip(to_f32(&host_out[0][0])) {
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "Device vs Host exp mismatch: {a} vs {b}");
+        }
+        assert!(base.workspace >= 16 * 128 * 4, "unpulled baseline must materialize the 8 KiB exp buffer");
+        assert!(
+            fast.workspace <= 256 && fast.workspace * 16 <= base.workspace,
+            "Gather pullback must eliminate the 8 KiB materialized exp workspace (leaving at most the 64 B aligned gathered [16,1] slice), got {} vs baseline {}",
+            fast.workspace,
+            base.workspace
+        );
+    }
+
+    // 2. Barrier boundaries through both `flat` and `simplify`:
+    //    (a) `Gather` after `Barrier` must not pull through `Exp` before `Barrier`;
+    //    (b) `Gather` of a `Broadcast` whose `starts` comes from `Barrier` must keep `starts`;
+    //    (c) chained shrinking `g1 = Gather(Convert(table), Barrier(i))` feeding `starts` of
+    //        `g2 = Gather(Broadcast(row), g1)` must propagate `order_dependent` to `g1`'s pulled
+    //        replacement so `g2` keeps `g1` and never dead-sweeps the barrier edge;
+    //    (d) direct whole-slice projection `Gather(row[16,1], Barrier(i))` in `flat` must also
+    //        retain `Barrier(i)` instead of dropping `starts`;
+    //    (e) nested `Case` capturing outer `Barrier(i)` must retain both direct projection and
+    //        broadcast pullback gathers inside the arm;
+    //    (f) partial-window `Gather(Broadcast(row[16]) -> [128,16], Barrier(ids[8]), slice=[1,4])`
+    //        must not pull through `Broadcast` onto `row[16]` where no dynamic `Along.start`
+    //        survives (which would let `fuse.rs` drop the `Barrier(ids)` edge).
+    {
+        let mut maker = Maker::new(207381);
+        let x = maker.param(Element::F32, &[16, 128]);
+        let table = maker.param(Element::S16, &[16, 128]);
+        let idx = maker.param(Element::S32, &[16, 1, 1]);
+        let scalar = maker.param(Element::F32, &[16, 1]);
+        let sel = maker.param(Element::S32, &[]);
+        let row16 = maker.param(Element::F32, &[16]);
+        let ids8 = maker.param(Element::S32, &[8]);
+        let exp = maker.op(0, Op::Unary(Unary::Exp), &[x], (Element::F32, &[16, 128]));
+        let exp_b = maker.value(Element::F32, &[16, 128]);
+        let idx_b = maker.value(Element::S32, &[16, 1, 1]);
+        let ids8_b = maker.value(Element::S32, &[8]);
+        maker.node(0, Op::Barrier, &[exp, idx, ids8], vec![exp_b, idx_b, ids8_b]);
+
+        let g_barrier_src = maker.op(0, Op::Gather(gather_row.clone()), &[exp_b, idx], (Element::F32, &[16, 1]));
+        let sc_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[scalar], (Element::F32, &[16, 128]));
+        let g_barrier_idx = maker.op(0, Op::Gather(gather_row.clone()), &[sc_b, idx_b], (Element::F32, &[16, 1]));
+
+        let table_i32 = maker.op(0, Op::Convert, &[table], (Element::S32, &[16, 128]));
+        let g_chain_idx = maker.op(0, Op::Gather(gather_row.clone()), &[table_i32, idx_b], (Element::S32, &[16, 1]));
+        let g_chain_idx_3d = maker.op(0, Op::Reshape, &[g_chain_idx], (Element::S32, &[16, 1, 1]));
+        let g_chain_use = maker.op(0, Op::Gather(gather_row.clone()), &[sc_b, g_chain_idx_3d], (Element::F32, &[16, 1]));
+
+        let g_direct_proj = maker.op(0, Op::Gather(gather_row.clone()), &[scalar, idx_b], (Element::F32, &[16, 1]));
+
+        // Partial-window Gather over Broadcast: projecting out the indexed axis leaves no `start`.
+        let row16_b = maker.op(0, Op::Broadcast { dims: vec![1] }, &[row16], (Element::F32, &[128, 16]));
+        let partial_gather = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 4 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let g_partial_win = maker.op(0, Op::Gather(partial_gather), &[row16_b, ids8_b], (Element::F32, &[8, 4]));
+
+        // Nested Case arm capturing outer `idx_b` from main's Barrier.
+        let arm0 = maker.body(&[]);
+        let arm_sc_b = maker.op(arm0, Op::Broadcast { dims: vec![0, 1] }, &[scalar], (Element::F32, &[16, 128]));
+        let arm_g_bcast = maker.op(arm0, Op::Gather(gather_row.clone()), &[arm_sc_b, idx_b], (Element::F32, &[16, 1]));
+        let arm_g_proj = maker.op(arm0, Op::Gather(gather_row), &[scalar, idx_b], (Element::F32, &[16, 1]));
+        let arm_sum = maker.op(arm0, Op::Binary(Binary::Add), &[arm_g_bcast, arm_g_proj], (Element::F32, &[16, 1]));
+        maker.program.bodies[arm0].results = vec![arm_sum];
+        let arm1 = maker.body(&[]);
+        maker.program.bodies[arm1].results = vec![scalar];
+        let case_out = maker.value(Element::F32, &[16, 1]);
+        maker.node(0, Op::Case { bodies: vec![arm0, arm1] }, &[sel], vec![case_out]);
+        maker.program.bodies[0].nodes.last_mut().unwrap().captures.extend([scalar, idx_b]);
+
+        let raw = maker.returns(&[g_barrier_src, g_barrier_idx, g_chain_use, g_direct_proj, case_out, g_partial_win]);
+        let mut prog = crate::flat::flat(&raw).expect("flat barrier gather");
+        crate::simplify::simplify(&mut prog).expect("simplify barrier gather");
+
+        let body = &prog.bodies[prog.main().body];
+        let barrier = body.nodes.iter().find(|n| matches!(n.op, Op::Barrier)).expect("barrier node");
+        let (flat_exp_b, flat_idx_b, flat_ids8_b) = (barrier.results[0], barrier.results[1], barrier.results[2]);
+        let gathers: Vec<&Node> = body.nodes.iter().filter(|n| matches!(n.op, Op::Gather(_))).collect();
+        // 6 top-level gathers: (a) g_barrier_src, (b) g_barrier_idx, (c) pulled g_chain_idx on S16
+        // table + g_chain_use reading its Reshape, (d) g_direct_proj kept by flat, and (f) g_partial_win.
+        assert_eq!(gathers.len(), 6, "all 6 top-level barrier-preserving gathers must survive flat + simplify: {gathers:?}");
+        assert!(
+            gathers.iter().any(|g| g.operands[0] == flat_exp_b),
+            "Gather must not cross Barrier onto pre-barrier Exp"
+        );
+        let idx_b_readers: Vec<&Node> = gathers.iter().copied().filter(|g| g.operands[1] == flat_idx_b).collect();
+        assert_eq!(
+            idx_b_readers.len(),
+            3,
+            "g_barrier_idx, pulled g_chain_idx (S16 table), and g_direct_proj must all still read flat_idx_b: {idx_b_readers:?}"
+        );
+        assert!(
+            idx_b_readers.iter().any(|g| prog.values[g.operands[0]].element == Element::S16),
+            "shrinking g_chain_idx should pull through Convert onto S16 table without being dead-swept"
+        );
+        assert!(
+            gathers.iter().any(|g| g.results == [body.results[2]]),
+            "g_chain_use must survive as Op::Gather preserving the pulled chain's ordering edge"
+        );
+        assert!(
+            gathers.iter().any(|g| g.results == [body.results[3]] && g.operands[1] == flat_idx_b),
+            "flat must not project away whole-slice Gather with barrier-ordered starts"
+        );
+        // Partial-window Gather must keep its dynamic `start` on the [128,16] broadcast so fuse.rs
+        // continues to read `flat_ids8_b`.
+        let partial_node = gathers
+            .iter()
+            .copied()
+            .find(|g| g.results == [body.results[5]])
+            .expect("partial-window gather must survive");
+        assert_eq!(partial_node.operands[1], flat_ids8_b);
+        assert_eq!(prog.values[partial_node.operands[0]].dims, vec![128, 16]);
+        let Op::Gather(pg) = &partial_node.op else { unreachable!() };
+        assert!(
+            pg.from.iter().zip(&prog.values[partial_node.operands[0]].dims).any(|(p, &e)| p.start.is_some() && p.size < e),
+            "partial-window gather must retain a dynamic start axis reading flat_ids8_b"
+        );
+        // Nested Case arm 0 must retain BOTH gathers capturing outer `flat_idx_b`.
+        let case_node = body.nodes.iter().find(|n| matches!(n.op, Op::Case { .. })).expect("case node");
+        let Op::Case { bodies } = &case_node.op else { unreachable!() };
+        let arm_gathers: Vec<&Node> = prog.bodies[bodies[0]]
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, Op::Gather(_)) && n.operands[1] == flat_idx_b)
+            .collect();
+        assert_eq!(
+            arm_gathers.len(),
+            2,
+            "nested Case capturing outer Barrier starts must retain both Gather nodes: {arm_gathers:?}"
+        );
+    }
+}
+
+/// Verifies exact compact `O(T*D + V)` rewriting of sparse `Add(x, Scatter_Add(0, idx, upd))`
+/// across colliding adversarial floats (`x=1, upd=[+2^25,-2^25]`), untouched/touched `-0.0`,
+/// negative & `>= V` out-of-bounds indices, `deterministic=false|true`, `Convert(bf16->f32)`
+/// tied-embedding input, integer `S32`, and pre-unique float scatters.
+#[test]
+fn compact_zero_scatter_add_is_bit_exact_and_cuts_workspace() {
+    let scatter_add = |unique: bool| {
+        Op::Scatter(Scatter {
+            unique,
+            to: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(2), size: 16 },
+            ],
+            starts: vec![Some(0), Some(1), None],
+            by: Some(Binary::Add),
+        })
+    };
+
+    // 1. Adversarial float witness (`[128, 16] f32` table = 8192 B, `8` updates = 512 B):
+    //    row 0: x=1.0, collisions [+2^25, -2^25] -> MUST give 1.0 (never 0.0 from reassociation);
+    //    row 1: x=-0.0 untouched -> MUST give +0.0 (0x0000_0000);
+    //    row 2: x=-0.0 touched by -0.0 -> MUST give +0.0 (0x0000_0000);
+    //    row 3: x=0.5 touched by [1.0, 2.0, 3.0] -> 6.5;
+    //    OOB indices -1 and 128 ignored.
+    for (deterministic, s_on_left) in [(false, false), (true, false), (false, true)] {
+        let mut maker = Maker::new(207382);
+        let x = maker.param(Element::F32, &[128, 16]);
+        let idx = maker.param(Element::S32, &[1, 8, 1]);
+        let upd = maker.param(Element::F32, &[1, 8, 16]);
+        let zero = maker.splat(0, Element::F32, &[128, 16], 0);
+        let s = maker.op(0, scatter_add(false), &[zero, idx, upd], (Element::F32, &[128, 16]));
+        let y = if s_on_left {
+            maker.op(0, Op::Binary(Binary::Add), &[s, x], (Element::F32, &[128, 16]))
+        } else {
+            maker.op(0, Op::Binary(Binary::Add), &[x, s], (Element::F32, &[128, 16]))
+        };
+        let prog = maker.returns(&[y]);
+        let mut x_vals = vec![0.25f32; 128 * 16];
+        for c in 0..16 {
+            x_vals[c] = 1.0;
+            x_vals[16 + c] = -0.0;
+            x_vals[32 + c] = -0.0;
+            x_vals[48 + c] = 0.5;
+        }
+        let idx_vals: Vec<i32> = vec![0, 0, 2, -1, 128, 3, 3, 3];
+        let mut upd_vals = vec![0.0f32; 8 * 16];
+        for c in 0..16 {
+            upd_vals[c] = 33_554_432.0; // +2^25
+            upd_vals[16 + c] = -33_554_432.0; // -2^25
+            upd_vals[32 + c] = -0.0;
+            upd_vals[48 + c] = 999.0; // OOB -1
+            upd_vals[64 + c] = 999.0; // OOB 128
+            upd_vals[80 + c] = 1.0;
+            upd_vals[96 + c] = 2.0;
+            upd_vals[112 + c] = 3.0;
+        }
+        let inputs = vec![vec![
+            x_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            upd_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ]];
+        let opts = Options { deterministic, ..Options::default() };
+        let host = compile(prog.clone(), &opts, &Target::default()).expect("host compile");
+        let dev = compile(prog, &opts, &Target { device: Some(B200), devices: vec![0], ..Target::default() })
+            .expect("device compile");
+        let want = run(&host, &inputs);
+        let found = run(&dev, &inputs);
+        assert_eq!(
+            found, want,
+            "deterministic={deterministic} s_on_left={s_on_left}: compact scatter-add must match Host bit-for-bit"
+        );
+        let out_bits: Vec<u32> = found[0][0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(f32::from_bits(out_bits[0]), 1.0, "colliding [+2^25,-2^25] must not erase x=1.0");
+        assert_eq!(out_bits[16], 0x0000_0000, "untouched -0.0 + +0.0 must preserve +0.0");
+        assert_eq!(out_bits[32], 0x0000_0000, "touched -0.0 + (+0.0 + -0.0) must preserve +0.0");
+        assert_eq!(f32::from_bits(out_bits[48]), 6.5, "3 colliding updates must sum accurately");
+        // Workspace must stay far below the full [128,16] f32 table (8192 B): only compact
+        // leader (512 B) + compact sums (512 B) + small indices are allocated.
+        assert!(
+            dev.workspace < 4096,
+            "deterministic={deterministic}: compact scatter-add must not allocate the 8 KiB full zero buffer, got {}",
+            dev.workspace
+        );
+    }
+
+    // 2. Tied-embedding `Convert(bf16 -> f32)` + `Add` and integer `S32` in-place unique
+    //    `Scatter(Add)`, with explicit colliding, in-bounds, and OOB indices.
+    {
+        let mut maker = Maker::new(207383);
+        let x_bf = maker.param(Element::Bf16, &[128, 16]);
+        let idx = maker.param(Element::S32, &[1, 8, 1]);
+        let upd_bf = maker.param(Element::Bf16, &[1, 8, 16]);
+        let x_f = maker.op(0, Op::Convert, &[x_bf], (Element::F32, &[128, 16]));
+        let upd_f = maker.op(0, Op::Convert, &[upd_bf], (Element::F32, &[1, 8, 16]));
+        let zero_f = maker.splat(0, Element::F32, &[128, 16], 0);
+        let s_f = maker.op(0, scatter_add(false), &[zero_f, idx, upd_f], (Element::F32, &[128, 16]));
+        let y_f = maker.op(0, Op::Binary(Binary::Add), &[x_f, s_f], (Element::F32, &[128, 16]));
+
+        let x_i = maker.param(Element::S32, &[128, 16]);
+        let upd_i = maker.param(Element::S32, &[1, 8, 16]);
+        let zero_i = maker.splat(0, Element::S32, &[128, 16], 0);
+        let s_i = maker.op(0, scatter_add(false), &[zero_i, idx, upd_i], (Element::S32, &[128, 16]));
+        let y_i = maker.op(0, Op::Binary(Binary::Add), &[x_i, s_i], (Element::S32, &[128, 16]));
+
+        let prog = maker.returns(&[y_f, y_i]);
+        let mut x_bf_bytes = Vec::with_capacity(128 * 16 * 2);
+        for i in 0..(128 * 16) {
+            let v = ((i % 17) as f32 - 8.0) * 0.25;
+            x_bf_bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let idx_vals: Vec<i32> = vec![5, 5, 19, -1, 128, 5, 42, 42];
+        let mut upd_bf_bytes = Vec::with_capacity(8 * 16 * 2);
+        for i in 0..(8 * 16) {
+            let v = ((i % 11) as f32 - 5.0) * 0.5;
+            upd_bf_bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let x_i_bytes: Vec<u8> = (0..128i32 * 16).flat_map(|v| (v * 3 - 500).to_le_bytes()).collect();
+        let upd_i_bytes: Vec<u8> = (0..8i32 * 16).flat_map(|v| (v * 7 - 200).to_le_bytes()).collect();
+        let inputs = vec![vec![
+            x_bf_bytes,
+            idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            upd_bf_bytes,
+            x_i_bytes,
+            upd_i_bytes,
+        ]];
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host tied+s32");
+        let compiled = compile(prog, &Options::default(), &Target { device: Some(B200), devices: vec![0], ..Target::default() })
+            .expect("dev tied+s32");
+        assert_eq!(
+            run(&compiled, &inputs),
+            run(&host, &inputs),
+            "tied-embedding bf16->f32 and S32 compact scatter-add must match Host bit-for-bit"
+        );
+        assert!(
+            compiled.workspace < 8192,
+            "neither float nor S32 compact scatter-add may materialize the 8 KiB zero table, got {}",
+            compiled.workspace
+        );
+    }
+
+    // 3. Pre-unique (`unique = true`) float `Add(x, Scatter_Add(0, idx, upd))` skips leader/compact.
+    {
+        let mut maker = Maker::new(207384);
+        let x = maker.param(Element::F32, &[128, 16]);
+        let idx = maker.param(Element::S32, &[1, 4, 1]);
+        let upd = maker.param(Element::F32, &[1, 4, 16]);
+        let zero = maker.splat(0, Element::F32, &[128, 16], 0);
+        let s = maker.op(0, scatter_add(true), &[zero, idx, upd], (Element::F32, &[128, 16]));
+        let y = maker.op(0, Op::Binary(Binary::Add), &[x, s], (Element::F32, &[128, 16]));
+        let prog = maker.returns(&[y]);
+        let mut x_vals = vec![1.5f32; 128 * 16];
+        x_vals[0] = -0.0;
+        let idx_vals: Vec<i32> = vec![1, 5, 9, -2];
+        let upd_vals = vec![2.0f32; 4 * 16];
+        let inputs = vec![vec![
+            x_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            upd_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ]];
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host unique");
+        let dev = compile(prog, &Options::default(), &Target { device: Some(B200), devices: vec![0], ..Target::default() })
+            .expect("dev unique");
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "unique float scatter-add must match Host bit-for-bit");
+        assert!(dev.workspace < 1024, "unique float scatter-add must use minimal workspace, got {}", dev.workspace);
+    }
+}

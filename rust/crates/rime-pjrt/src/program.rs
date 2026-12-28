@@ -347,7 +347,7 @@ pub enum Grouped {
 }
 
 /// Slices of a tensor, which start where another tensor has it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Gather {
     /// Where an element of the result is from, along each dimension of the operand.
     pub from: Vec<Along>,
@@ -372,7 +372,7 @@ pub struct Scatter {
 }
 
 /// Where an element is along one dimension: at the sum of what is here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Along {
     /// Which number of its start, moved so that all of the slice is inside.
     pub start: Option<usize>,
