@@ -31,8 +31,7 @@ jobs:
         with:
           enable-cache: false
 
-      - &lock
-        id: lock
+      - id: lock
         name: Name the crates it downloads
         run: |
           digest=$(python3 tools/rust_inputs.py lock-digest rust/crates/rime-runtime/Cargo.lock rust/crates/rime-pjrt-cuda/Cargo.lock)
