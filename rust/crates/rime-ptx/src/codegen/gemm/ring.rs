@@ -26,6 +26,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
     emit_cache_gathered_rows, emit_stage_block_scales_to_smem, emit_stage_cached_gathered_rows,
+    emit_stage_cached_gathered_rows_b128,
     emit_step_scale_column,
     emit_step_scale_row, emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tma_kn_b_atoms,
     emit_tmem_barrier, epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
@@ -966,21 +967,39 @@ pub(crate) fn emit_coalesced_row_stores(
     }
 }
 
-/// A program's further outputs kept over a row of `width` of a thread's elements, stored as the row's own
-/// (`emit_coalesced_row_stores`) at `row` from `%r_gcol` on, `tag` the row's.
-fn store_kept(body: &mut Vec<String>, hooked: Option<&Hooked<'_>>, row: &str, width: u32, tag: &str) {
+/// A program's further outputs kept over a row of `width` of a thread's elements, routed through
+/// warp-local SMEM coalesced stores when `smem_ep` is available at a warp-uniform site, else direct
+/// row stores (`emit_coalesced_row_stores`) at `row` from `%r_gcol` on.
+#[allow(clippy::too_many_arguments)]
+fn store_kept(
+    body: &mut Vec<String>,
+    hooked: Option<&Hooked<'_>>,
+    smem_ep: Option<BlackwellWarpSmem>,
+    local_m: u32,
+    row: &str,
+    row_lim_reg: &str,
+    is_scattered: bool,
+    width: u32,
+    tag: &str,
+) {
     if let Some(hooked) = hooked {
         hooked.store_kept(body, width, |body, regs, dtype, base| {
-            emit_coalesced_row_stores(
+            emit_blackwell_smem_coalesced_stores(
                 body,
+                smem_ep,
+                local_m,
                 regs,
                 dtype,
                 false,
                 false,
                 base,
+                None,
                 row,
+                "%r_arow",
                 "%r_gcol",
                 "%r_ldo",
+                row_lim_reg,
+                is_scattered,
                 &format!("{tag}_{}", base.trim_start_matches('%')),
             );
         });
@@ -1312,7 +1331,9 @@ fn emit_blackwell_smem_coalesced_stores(
         return;
     };
     let rows_per_warp = local_m / 4; // 16 or 32
-    let warp_bytes = rows_per_warp * sub_bytes;
+    // Partition warp SMEM by `ep.row_bytes` (never `sub_bytes`) so consecutive primary + kept
+    // outputs with different element widths stay strictly inside each warp's disjoint slice.
+    let warp_bytes = rows_per_warp * ep.row_bytes;
     let warp_shift = warp_bytes.trailing_zeros();
     let vecs = sub_bytes / 16; // 2, 4, or 8
     let v_shift = vecs.trailing_zeros(); // 1, 2, or 3
@@ -1386,7 +1407,13 @@ fn emit_blackwell_smem_coalesced_stores(
         let batch: u32 = if is_scattered || dense_split_k {
             1
         } else if acc_in_ptr.is_some() {
-            if passes >= 2 && passes.is_multiple_of(2) { 2 } else { 1 }
+            if n_subs == 1 && n >= 32 && passes >= 4 && passes.is_multiple_of(4) {
+                4
+            } else if passes >= 2 && passes.is_multiple_of(2) {
+                2
+            } else {
+                1
+            }
         } else if passes >= 4 && passes.is_multiple_of(4) {
             4
         } else if passes >= 2 && passes.is_multiple_of(2) {
@@ -1442,21 +1469,54 @@ fn emit_blackwell_smem_coalesced_stores(
                     }
                 }
                 if let Some(_acc_in) = acc_in_ptr {
-                    // batch == 2, F32 coalesced_acc: load SMEM + GMEM acc_in into scratch float regs, add, store.
-                    let s0 = ["%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc"];
-                    let s1 = ["%f_qodd", "%f_qdec", "%f_qden", "%f_qinv"];
-                    let a0 = ["%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig"];
-                    let a1 = ["%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig"];
-                    body.push(format!("@%p_ep_ok0 ld.shared.v4.f32 {{{}}}, [%r_ep_s0];", s0.join(",")));
-                    body.push(format!("@%p_ep_ok1 ld.shared.v4.f32 {{{}}}, [%r_ep_s1];", s1.join(",")));
-                    body.push(format!("@%p_ep_ok0 ld.global.v4.f32 {{{}}}, [%rd_acc_ptr0];", a0.join(",")));
-                    body.push(format!("@%p_ep_ok1 ld.global.v4.f32 {{{}}}, [%rd_acc_ptr1];", a1.join(",")));
-                    for i in 0..4 {
-                        body.push(format!("@%p_ep_ok0 add.f32 {}, {}, {};", s0[i], s0[i], a0[i]));
-                        body.push(format!("@%p_ep_ok1 add.f32 {}, {}, {};", s1[i], s1[i], a1[i]));
+                    if batch == 4 {
+                        // batch == 4, F32 coalesced_acc (`n_subs == 1 && n >= 32`): `%f0..31` are
+                        // dead after Phase A, allowing 4 independent `ld.global.v4.f32` loads in flight.
+                        for k in 0..4usize {
+                            let s = k * 4;
+                            body.push(format!(
+                                "@%p_ep_ok{k} ld.shared.v4.f32 {{%f{s},%f{},%f{},%f{}}}, [%r_ep_s{k}];",
+                                s + 1, s + 2, s + 3
+                            ));
+                        }
+                        for k in 0..4usize {
+                            let a = 16 + k * 4;
+                            body.push(format!(
+                                "@%p_ep_ok{k} ld.global.v4.f32 {{%f{a},%f{},%f{},%f{}}}, [%rd_acc_ptr{k}];",
+                                a + 1, a + 2, a + 3
+                            ));
+                        }
+                        for k in 0..4usize {
+                            let s = k * 4;
+                            let a = 16 + k * 4;
+                            for i in 0..4usize {
+                                body.push(format!("@%p_ep_ok{k} add.f32 %f{}, %f{}, %f{};", s + i, s + i, a + i));
+                            }
+                        }
+                        for k in 0..4usize {
+                            let s = k * 4;
+                            body.push(format!(
+                                "@%p_ep_ok{k} st.global.v4.f32 [%rd_ep_ptr{k}], {{%f{s},%f{},%f{},%f{}}};",
+                                s + 1, s + 2, s + 3
+                            ));
+                        }
+                    } else {
+                        // batch == 2, F32 coalesced_acc: load SMEM + GMEM acc_in into scratch float regs, add, store.
+                        let s0 = ["%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc"];
+                        let s1 = ["%f_qodd", "%f_qdec", "%f_qden", "%f_qinv"];
+                        let a0 = ["%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig"];
+                        let a1 = ["%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig"];
+                        body.push(format!("@%p_ep_ok0 ld.shared.v4.f32 {{{}}}, [%r_ep_s0];", s0.join(",")));
+                        body.push(format!("@%p_ep_ok1 ld.shared.v4.f32 {{{}}}, [%r_ep_s1];", s1.join(",")));
+                        body.push(format!("@%p_ep_ok0 ld.global.v4.f32 {{{}}}, [%rd_acc_ptr0];", a0.join(",")));
+                        body.push(format!("@%p_ep_ok1 ld.global.v4.f32 {{{}}}, [%rd_acc_ptr1];", a1.join(",")));
+                        for i in 0..4 {
+                            body.push(format!("@%p_ep_ok0 add.f32 {}, {}, {};", s0[i], s0[i], a0[i]));
+                            body.push(format!("@%p_ep_ok1 add.f32 {}, {}, {};", s1[i], s1[i], a1[i]));
+                        }
+                        body.push(format!("@%p_ep_ok0 st.global.v4.f32 [%rd_ep_ptr0], {{{}}};", s0.join(",")));
+                        body.push(format!("@%p_ep_ok1 st.global.v4.f32 [%rd_ep_ptr1], {{{}}};", s1.join(",")));
                     }
-                    body.push(format!("@%p_ep_ok0 st.global.v4.f32 [%rd_ep_ptr0], {{{}}};", s0.join(",")));
-                    body.push(format!("@%p_ep_ok1 st.global.v4.f32 [%rd_ep_ptr1], {{{}}};", s1.join(",")));
                 } else if dense_split_k {
                     // batch == 2, F32 Split-K `red.global.add.v4.f32`.
                     let s0 = "%f_qenc, %f_qheld, %f_qheld6, %f_qsc";
@@ -1665,7 +1725,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, &regs, GemmOutputDType::MxFp8, req.tiled_scales, req.accurate,
                 "%rd_out", "%rd_os", None, element.stored, "%r_gcol", "%r_ldo",
             );
-            store_kept(body, hooked, element.stored, 32, &format!("Q{cc}"));
+            store_kept(body, hooked, None, local_m, element.stored, row_lim_reg, is_scattered, 32, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !is_swiglu {
@@ -1699,7 +1759,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, &regs, GemmOutputDType::NvFp4, req.tiled_scales, req.accurate,
                 "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
             );
-            store_kept(body, hooked, element.stored, 16, &format!("Q{cc}"));
+            store_kept(body, hooked, None, local_m, element.stored, row_lim_reg, is_scattered, 16, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if is_swiglu && req.output_dtype.is_block_quant() {
@@ -1747,7 +1807,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     body, &regs, req.output_dtype, req.tiled_scales, req.accurate,
                     "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
                 );
-                store_kept(body, hooked, element.stored, blk_elems, &format!("SWQ_{p}_{b}"));
+                store_kept(body, hooked, None, local_m, element.stored, row_lim_reg, is_scattered, blk_elems, &format!("SWQ_{p}_{b}"));
                 body.push(format!("L_EPSWQ_{p}_{b}:"));
             }
         }
@@ -1832,7 +1892,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                         &format!("SW_{p}_{seg_off}"),
                     );
                 }
-                store_kept(body, hooked, element.stored, w, &format!("SW_{p}_{seg_off}"));
+                store_kept(body, hooked, smem_ep, local_m, element.stored, row_lim_reg, is_scattered, w, &format!("SW_{p}_{seg_off}"));
                 seg_off += w;
             }
         }
@@ -2024,7 +2084,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 "EL",
             );
         }
-        store_kept(body, hooked, element.stored, chunk, "EL");
+        store_kept(body, hooked, smem_ep, local_m, element.stored, row_lim_reg, is_scattered, chunk, "EL");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
             body.push(format!("setp.lt.u32 %p_v, %r_ch_off, {};", plan.tile_n));
@@ -2093,7 +2153,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 is_scattered,
                 &format!("EL_{ch}"),
             );
-            store_kept(body, hooked, element.stored, chunk, &format!("EL_{ch}"));
+            store_kept(body, hooked, smem_ep, local_m, element.stored, row_lim_reg, is_scattered, chunk, &format!("EL_{ch}"));
         }
     }
 }
@@ -2705,7 +2765,11 @@ fn build_ws_tcgen05_kernel(
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
     };
-    let desc_a_template = if a_copied {
+    let a_copied_b128 = a_copied && row_bytes.is_multiple_of(128);
+    let desc_a_template = if a_copied_b128 {
+        let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
+        encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::B128)
+    } else if a_copied {
         let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
     } else {
@@ -3618,18 +3682,33 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_cached_gathered_rows(
-                &mut body,
-                req.dtype,
-                (local_m, plan.tile_k),
-                SETTLE_THREADS,
-                "%r_sbase",
-                "%rd_a",
-                ("%r_kbytes", "%r_koff"),
-                ("%r_gathered", "%r_a_bytes"),
-                "%p_a_whole",
-                "WSA",
-            );
+            if a_copied_b128 {
+                emit_stage_cached_gathered_rows_b128(
+                    &mut body,
+                    req.dtype,
+                    (local_m, plan.tile_k),
+                    SETTLE_THREADS,
+                    "%r_sbase",
+                    "%rd_a",
+                    ("%r_kbytes", "%r_koff"),
+                    ("%r_gathered", "%r_a_bytes"),
+                    "%p_a_whole",
+                    "WSA",
+                );
+            } else {
+                emit_stage_cached_gathered_rows(
+                    &mut body,
+                    req.dtype,
+                    (local_m, plan.tile_k),
+                    SETTLE_THREADS,
+                    "%r_sbase",
+                    "%rd_a",
+                    ("%r_kbytes", "%r_koff"),
+                    ("%r_gathered", "%r_a_bytes"),
+                    "%p_a_whole",
+                    "WSA",
+                );
+            }
         }
         if !staging.is_empty() {
             let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
@@ -3806,7 +3885,9 @@ fn build_ws_tcgen05_kernel(
             let ks_idesc = idesc | (sf_id << 29) | (sf_id << 4);
             body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
         }
-        let a_off = if a_copied {
+        let a_off = if a_copied_b128 {
+            tma_atom_subtile_offset(local_m, 128, k_sub_stride_bytes, ks)
+        } else if a_copied {
             ks * (k_sub_stride_bytes / 16) * 128
         } else {
             tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
@@ -4288,7 +4369,7 @@ fn build_ws_tcgen05_kernel(
                 "%rd_bias", "%rd_bias_all", "%rd_res", "%rd_acc_in", "%rd_b_col_s",
                 "%rd_b_col_all", "%rd_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
                 "%rd_ep_ptr", "%rd_ep_ptr0", "%rd_ep_ptr1", "%rd_ep_ptr2", "%rd_ep_ptr3",
-                "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_red_ptr", "%rd_st_tmp",
+                "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_acc_ptr2", "%rd_acc_ptr3", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", drain_regs),

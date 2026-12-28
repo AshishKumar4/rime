@@ -966,7 +966,7 @@ pub fn derive_chunk_bwd_smem_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true)
+    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, false)
 }
 
 /// Count the registers still available beside the largest live row and product
@@ -1054,11 +1054,11 @@ fn backward_tiles(
         Some(v) => v,
         None => return Err(RecurrencePlanError::SmemBudgetExceeded),
     };
-    let mut tiles = SmemStorage::new(if is_wy_key { 128 } else { 1024 })?;
-    // `ChunkBwdWyKey` on `mma.sync` uses no TMEM/mbarrier header; omitting the unused 1,024 B header
-    // plus dead `dw_off` (`single` stores `dW` directly from registers) fits `C=64, Dk=Dv=128` in
-    // 114,944 B <= 115,712 B (`smem_per_sm / 2 - reserved_smem_per_cta` on B300 -> 2 CTAs/SM).
-    if !is_wy_key || uses_tmem {
+    let mut tiles = SmemStorage::new(if uses_tmem { 1024 } else { 128 })?;
+    // `mma.sync` chunked backward kernels (`ChunkBwdWyKey` and `ChunkBwdDqDh` via `chunk_facts`)
+    // use no TMEM/mbarrier header below `g_off`; omitting the unused 1,024 B header + alignment
+    // fits both `C=64, Dk=Dv=128` backward kernels within B300's 115,712 B 2-CTA/SM budget.
+    if uses_tmem {
         tiles.tile(1, 1024, 1)?;
     }
     let g_off = tiles.tile(chunk_size, gate_columns(decay, key_dim, 1), 4)?;

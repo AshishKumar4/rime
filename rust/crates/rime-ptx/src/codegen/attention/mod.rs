@@ -728,6 +728,41 @@ impl AttentionCodegenSpec {
             if let Some(choice) = blackwell_fwd_choice(input) {
                 res.smem_bytes = choice.smem_bytes;
             }
+            // When a 1-consumer Blackwell forward CTA (`192` threads) fits 2 CTAs/SM in SMEM + TMEM,
+            // round the producer group to a full warpgroup (`256` threads) so `setmaxnreg (48, 200)` +
+            // `.maxnreg 128` sustains 2 CTAs/SM (`200` regs for softmax, 0 spills, 2x occupancy).
+            let unused_codes_192 =
+                codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
+            if cta_div == 1
+                && res.threads_per_block == 192
+                && res.tmem_columns <= 256
+                && (u64::from(res.smem_bytes - unused_codes_192)
+                    + u64::from(facts.reserved_smem_per_cta))
+                    * 2
+                    <= u64::from(facts.smem_per_sm)
+            {
+                let input256 = self.blackwell_fwd_input(family, cta_div, 256, facts.max_smem_bytes);
+                let smem256 = if let Some(choice256) = blackwell_fwd_choice(input256) {
+                    Some(choice256.smem_bytes)
+                } else if let (Some(base192), Some(base256)) = (
+                    BlackwellFwdSmem::try_of_input(input, false, false),
+                    BlackwellFwdSmem::try_of_input(input256, false, false),
+                ) {
+                    res.smem_bytes
+                        .checked_add(base256.total_smem.saturating_sub(base192.total_smem))
+                } else {
+                    None
+                };
+                if let Some(smem256) = smem256
+                    && (u64::from(smem256 - unused_codes_192)
+                        + u64::from(facts.reserved_smem_per_cta))
+                        * 2
+                        <= u64::from(facts.smem_per_sm)
+                {
+                    res.threads_per_block = 256;
+                    res.smem_bytes = smem256;
+                }
+            }
         } else if is_bwd
             && !self.uses_cta_group_2
             && (self.surface.spans.is_some() || self.surface.bias_grads)
@@ -1276,7 +1311,7 @@ pub fn emit_attention_ptx_with_facts(
     let threads_per_block = planned.threads_per_block;
     let mut kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            build_blackwell_tcgen05_attn_kernel(spec, &plan, tmem_columns, threads_per_block)
+            build_blackwell_tcgen05_attn_kernel(spec, &plan, planned.smem_bytes, tmem_columns, threads_per_block)
         }
         (AttentionDirection::Forward, NvidiaIsaFamily::HopperWgmmaTma) => {
             build_hopper_wgmma_attn_kernel(spec, threads_per_block)
@@ -4923,6 +4958,7 @@ fn emit_publish_fwd_sparse_meta(
 fn build_blackwell_tcgen05_attn_kernel(
     spec: &AttentionCodegenSpec,
     plan: &LegalizedIsaPlan,
+    smem_bytes: u32,
     tmem_columns: u32,
     threads_per_block: u32,
 ) -> PtxKernel {
@@ -4994,11 +5030,12 @@ fn build_blackwell_tcgen05_attn_kernel(
     let q_off = smem_cfg.q_off;
     let kv_base = smem_cfg.kv_base;
     let v_base = smem_cfg.v_base;
-    let persistent_total_smem = smem_cfg.total_smem;
-    let two_cta_resident = persistent
+    let two_cta_resident = !pair
+        && threads_per_block == 256
+        && consumers == 1
         && tmem_columns <= 256
         && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
-            (u64::from(persistent_total_smem) + u64::from(f.reserved_smem_per_cta)) * 2
+            (u64::from(smem_bytes) + u64::from(f.reserved_smem_per_cta)) * 2
                 <= u64::from(f.smem_per_sm)
         });
     // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
@@ -5285,9 +5322,11 @@ fn build_blackwell_tcgen05_attn_kernel(
     // warpgroups meet without it: what it leaves behind are products the softmax waits for.
     let idle_warps = if persistent { 0 } else { threads_per_block / 32 - load_warp - 2 };
     let registers = if persistent {
-        // When 2 CTAs/SM fit in SMEM + TMEM, cap static regs via `.minnctapersm 2` (`<=128/thr`) and
+        // When 2 CTAs/SM fit in SMEM + TMEM, cap static regs via `.maxnreg 128` + `.minnctapersm 2` and
         // allocate 128 * (48 + 200) = 31,744 <= 32,768 regs/CTA so softmax never spills while keeping 2 CTAs/SM.
         Some(if two_cta_resident { (48u32, 200u32) } else { (40u32, 232u32) })
+    } else if two_cta_resident {
+        Some((48u32, 200u32))
     } else {
         (idle_warps > 0).then(|| hopper_setmaxnreg_budgets(consumers + 1, 1))
     };

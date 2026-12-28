@@ -161,7 +161,7 @@ fn thread_registers(per_channel: u64, vec: u32, scalars: u64) -> u64 {
 fn channel_registers(taps: u32, backward: bool, accurate: bool) -> u64 {
     let taps = u64::from(taps);
     if !backward {
-        2 * taps + 4
+        2 * taps + 1
     } else if accurate {
         5 * taps + 8
     } else {
@@ -298,7 +298,12 @@ pub fn derive_conv1d_layout(
     if multiple > facts.max_threads_per_block {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    let threads = multiple * (base_threads / multiple).max(1);
+    let target_threads = if ((!backward && vec == 8) || backward) && base_threads >= 256 && multiple <= 128 {
+        128
+    } else {
+        base_threads
+    };
+    let threads = multiple * (target_threads / multiple).max(1);
     let block_channels = threads * vec;
     let mut starts = Vec::with_capacity(spec.pieces.len());
     let mut first_blocks = Vec::with_capacity(spec.pieces.len() + 1);
@@ -326,11 +331,12 @@ pub fn derive_conv1d_layout(
     let mut target = length.div_ceil(spans_wanted);
     if backward && !req.accurate {
         // Balance the two serial depths: tokens in a span and partials
-        // per accumulator in the second pass. More spans also expose more
-        // independent channel blocks when the first pass is bandwidth bound.
+        // per accumulator in the second pass. Floor spans at 256 tokens on long sequences
+        // so partial scratch writes stay compact while exposing >1000 CTAs across SMs.
         let streams = sum_streams(facts, threads, vec, false);
         let terms = (u64::from(req.batch) * u64::from(length)).div_ceil(u64::from(streams));
-        target = target.min(terms.isqrt() as u32);
+        let balanced = (terms.isqrt() as u32).max(length.min(256));
+        target = target.min(balanced);
     }
     let tokens = target.max(length.min(taps.saturating_mul(8))).max(fewest).max(1);
     let spans = length.div_ceil(tokens);

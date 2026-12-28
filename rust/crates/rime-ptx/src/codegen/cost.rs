@@ -1986,7 +1986,7 @@ fn gemm_tile(
     Ok((plan, swizzle))
 }
 
-type ScoredTile = (f64, KWalk, Option<TileTriple>);
+type ScoredTile = (f64, KWalk, std::cmp::Reverse<u64>, Option<TileTriple>);
 type RankedPass = (Option<GemmPlanError>, Vec<Option<TileTriple>>, bool);
 
 fn rank_dense_gemm_tiles_pass(
@@ -2022,26 +2022,48 @@ fn rank_dense_gemm_tiles_pass(
         GemmKernelKind::GroupedGmm if req.groups > 1 => req.m.div_ceil(req.groups),
         _ => req.m,
     };
+    let raw_out_n = if req.kind.is_tgmm() { req.k } else { req.n };
     let bw_ep_full_n = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
         && !req.scale_mode.is_weight_only()
         && !req.output_dtype.is_block_quant()
-        && (if req.kind.is_tgmm() { req.k } else { req.n }) >= 64;
+        && raw_out_n >= 64;
+    // Allow 32-col tiles on underfilled small-output shapes so SMs stay saturated (`32*4 = 128 B` F32).
+    let bw_underfilled_n64 = u64::from(eff_m.div_ceil(64))
+        .saturating_mul(u64::from(raw_out_n.div_ceil(64)))
+        .saturating_mul(u64::from(req.groups.max(1)))
+        < u64::from(facts.multiprocessors);
+    let bw_ep_bad_n = |tile_n: u32| -> bool {
+        bw_ep_full_n
+            && !(tile_n == 32 && bw_underfilled_n64)
+            && (!tile_n.is_multiple_of(64)
+                || (raw_out_n.is_multiple_of(128) && !raw_out_n.is_multiple_of(tile_n)))
+    };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         if !hopper_or_blackwell {
             return false;
         }
         if is_mn_tgmm {
-            match TgmmLoads::planned(req, *plan, reads) {
+            let mn_bad = match TgmmLoads::planned(req, *plan, reads) {
                 TgmmLoads::MnMajor { a, b } => {
                     (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
                         || (req.k >= row_k && b.swizzle.bytes() < SwizzleMode::B64.bytes())
                 }
                 _ => false,
-            }
+            };
+            mn_bad
+                || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && red_k >= row_k
+                    && (!plan.tile_k.is_multiple_of(row_k)
+                        || bw_ep_bad_n(plan.tile_n)
+                        || (plan.tile_k > row_k.saturating_mul(2) && plan.stages <= 2)))
         } else {
             (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
-                || (bw_ep_full_n && !plan.tile_n.is_multiple_of(64))
+                || bw_ep_bad_n(plan.tile_n)
+                || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && !req.scale_mode.is_weight_only()
+                    && plan.tile_k > row_k.saturating_mul(2)
+                    && plan.stages <= 2)
                 || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
                     && plan.uses_cta_group_2
                     && eff_m <= 128)
@@ -2230,7 +2252,7 @@ fn rank_dense_gemm_tiles_pass(
                 price(plan)?
             };
             if let Some(k) = key {
-                local.push((k, walk(plan), tile));
+                local.push((k, walk(plan), std::cmp::Reverse(u64::from(plan.tile_m) * u64::from(plan.tile_n)), tile));
             }
         }
         Ok(local)
@@ -2286,7 +2308,18 @@ fn rank_dense_gemm_tiles_pass(
     let mut scored: Vec<ScoredTile> = score_slice(&derived)?;
 
     scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let tiles = scored.into_iter().map(|(_, _, tile)| tile).collect();
+    // Within a 0.1% HBM-bound rounding band of the top rank key on full-K products, prefer larger
+    // tile area (better operand reuse / 2-CTA multicast), then deeper ring / fewer K-steps.
+    if red_k >= row_k
+        && let Some(&(best_key, _, _, _)) = scored.first()
+    {
+        let band = best_key * 1.001;
+        let tie_end = scored.partition_point(|&(k, _, _, _)| k <= band);
+        if tie_end > 1 {
+            scored[..tie_end].sort_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)).then(a.0.total_cmp(&b.0)));
+        }
+    }
+    let tiles = scored.into_iter().map(|(_, _, _, tile)| tile).collect();
     Ok((own_err, tiles, has_part_rows))
 }
 

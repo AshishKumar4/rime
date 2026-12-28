@@ -381,6 +381,7 @@ impl PtxModule {
                 }
             }
             out.push(')');
+            let stmts = kernel.body.stmts()?;
             if let Some([x, y, z]) = kernel.directives.reqntid {
                 let _ = write!(out, "\n.reqntid {x}, {y}, {z}");
             }
@@ -388,6 +389,20 @@ impl PtxModule {
                 let _ = write!(out, "\n.maxntid {x}, {y}, {z}");
             }
             if let Some(min_ctas) = kernel.directives.minnctapersm {
+                // `ptxas` ignores `.minnctapersm` when `.reqntid` is specified without `.maxntid`;
+                // for multi-CTA `setmaxnreg` kernels, emit the exact entry `.maxnreg` ceiling so
+                // CUDA launches `min_ctas` CTAs/SM before `setmaxnreg` redistributes warpgroup pools.
+                if min_ctas >= 2
+                    && kernel.directives.maxntid.is_none()
+                    && let Some([x, y, z]) = kernel.directives.reqntid
+                    && stmts.iter().any(|s| {
+                        matches!(s, PtxStmt::Op { inst: crate::codegen::inst::PtxInst::SetMaxNReg { .. }, .. })
+                    })
+                {
+                    let total_thr = x.saturating_mul(y).saturating_mul(z).max(1);
+                    let max_r = ((65_536u32 / total_thr.saturating_mul(min_ctas)) & !7).clamp(24, 255);
+                    let _ = write!(out, "\n.maxnreg {max_r}");
+                }
                 let _ = write!(out, "\n.minnctapersm {min_ctas}");
             }
             if let Some([cx, cy, cz]) = kernel.directives.reqnctapercluster {
@@ -417,7 +432,7 @@ impl PtxModule {
             if !kernel.reg_decls.is_empty() {
                 out.push('\n');
             }
-            for stmt in kernel.body.stmts()? {
+            for stmt in stmts {
                 let indent = if matches!(stmt, PtxStmt::Label(_)) { "" } else { "    " };
                 let _ = writeln!(out, "{indent}{stmt}");
             }
