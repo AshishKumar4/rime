@@ -4633,11 +4633,11 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
 
     let (gpu, mut stream, target_sm) = device();
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-    let cases: &[(&str, MmaDType, usize, usize, usize, usize, usize, usize, Option<usize>, i32)] = &[
-        ("prefill_dense_bf16", MmaDType::Bf16, 2, 64, 8, 64, 192, 160, None, 16),
-        ("decode_paged_f16", MmaDType::F16, 4, 1, 8, 128, 120, 112, Some(32), 8),
+    let cases = [
+        ("prefill_dense_bf16", MmaDType::Bf16, 2usize, 64usize, 8usize, 64usize, 192usize, 160usize, None, 16i32),
+        ("decode_paged_f16", MmaDType::F16, 4, 1, 8, 128, 120, 112, Some(32usize), 8),
     ];
-    for &(tag, dtype, b, sq, hq, d, total, chunk, page_size, offset) in cases {
+    for &(tag, dtype, b, sq, hq, d, total, chunk, page_size, offset) in &cases {
         let paged = page_size.map(|ps| IndexerPages {
             num_pages: (b * total.div_ceil(ps) + 1) as u32,
             page_size: ps as u32,

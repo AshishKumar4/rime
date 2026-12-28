@@ -82,13 +82,13 @@ pub struct IndexerScoresSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GridMapping {
+enum GridAxisX {
     /// `[k_tiles, q_tiles, rows]` (`k_tiles <= X`, `q_tiles <= YZ`, `rows <= YZ`).
-    KFirst,
+    Keys,
     /// `[q_tiles, k_tiles, rows]` (`q_tiles <= X`, `k_tiles <= YZ`, `rows <= YZ`).
-    QFirst,
+    Queries,
     /// `[rows, q_tiles, k_tiles]` (`rows <= X`, `q_tiles <= YZ`, `k_tiles <= YZ`).
-    BatchFirst,
+    Batch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,7 +114,7 @@ struct IndexerLayout {
     meta0_off: u32,
     meta1_off: u32,
     smem_bytes: u32,
-    grid_mapping: GridMapping,
+    grid_axis_x: GridAxisX,
     grid: [u32; 3],
 }
 
@@ -164,21 +164,21 @@ impl IndexerScoresSpec {
         let smem_bytes = sm.bytes();
         let q_tiles = if pack_heads { 1 } else { self.queries.div_ceil(block_m) };
         let k_tiles = self.chunk.div_ceil(block_k);
-        let (grid_mapping, grid) = if k_tiles <= CUDA_MAX_GRID_X
+        let (grid_axis_x, grid) = if k_tiles <= CUDA_MAX_GRID_X
             && q_tiles <= CUDA_MAX_GRID_YZ
             && self.rows <= CUDA_MAX_GRID_YZ
         {
-            (GridMapping::KFirst, [k_tiles, q_tiles, self.rows])
+            (GridAxisX::Keys, [k_tiles, q_tiles, self.rows])
         } else if q_tiles <= CUDA_MAX_GRID_X
             && k_tiles <= CUDA_MAX_GRID_YZ
             && self.rows <= CUDA_MAX_GRID_YZ
         {
-            (GridMapping::QFirst, [q_tiles, k_tiles, self.rows])
+            (GridAxisX::Queries, [q_tiles, k_tiles, self.rows])
         } else if self.rows <= CUDA_MAX_GRID_X
             && q_tiles <= CUDA_MAX_GRID_YZ
             && k_tiles <= CUDA_MAX_GRID_YZ
         {
-            (GridMapping::BatchFirst, [self.rows, q_tiles, k_tiles])
+            (GridAxisX::Batch, [self.rows, q_tiles, k_tiles])
         } else {
             return Err(AttentionPlanError::InvalidDimensions);
         };
@@ -204,7 +204,7 @@ impl IndexerScoresSpec {
             meta0_off,
             meta1_off,
             smem_bytes,
-            grid_mapping,
+            grid_axis_x,
             grid,
         })
     }
@@ -222,14 +222,13 @@ impl IndexerScoresSpec {
         {
             return Err(AttentionPlanError::InvalidDimensions);
         }
-        if let Some(p) = self.paged {
-            if p.num_pages == 0
+        if let Some(p) = self.paged
+            && (p.num_pages == 0
                 || p.page_size == 0
                 || p.max_pages == 0
-                || u64::from(self.total_keys) > u64::from(p.max_pages).saturating_mul(u64::from(p.page_size))
-            {
-                return Err(AttentionPlanError::InvalidDimensions);
-            }
+                || u64::from(self.total_keys) > u64::from(p.max_pages).saturating_mul(u64::from(p.page_size)))
+        {
+            return Err(AttentionPlanError::InvalidDimensions);
         }
         let d_pad_16 = align_up(self.width, 16);
         if d_pad_16 == 0 || d_pad_16 < self.width {
@@ -700,18 +699,18 @@ pub fn emit_indexer_scores_ptx_with_facts(
         "and.b32 %r_lm_bc, %r_lm_bc, 1;".into(),
         "shl.b32 %r_lm_bc, %r_lm_bc, 4;".into(),
     ]);
-    match lay.grid_mapping {
-        GridMapping::KFirst => body.extend([
+    match lay.grid_axis_x {
+        GridAxisX::Keys => body.extend([
             "mov.u32 %r_kblk, %ctaid.x;".into(),
             "mov.u32 %r_qblk, %ctaid.y;".into(),
             "mov.u32 %r_batch, %ctaid.z;".into(),
         ]),
-        GridMapping::QFirst => body.extend([
+        GridAxisX::Queries => body.extend([
             "mov.u32 %r_qblk, %ctaid.x;".into(),
             "mov.u32 %r_kblk, %ctaid.y;".into(),
             "mov.u32 %r_batch, %ctaid.z;".into(),
         ]),
-        GridMapping::BatchFirst => body.extend([
+        GridAxisX::Batch => body.extend([
             "mov.u32 %r_batch, %ctaid.x;".into(),
             "mov.u32 %r_qblk, %ctaid.y;".into(),
             "mov.u32 %r_kblk, %ctaid.z;".into(),
@@ -1189,17 +1188,17 @@ mod tests {
 
     #[test]
     fn indexer_scores_dense_paged_decode_unaligned_and_streaming_match_f64() {
-        let cases: &[(&str, TargetSm, MmaDType, u32, u32, u32, u32, u32, u32, Option<u32>, bool, i32)] = &[
+        let cases = [
             // Dense BF16 prefill with live skip + non-zero offset + chunk < total_keys (2-stage Q cp.async ring).
-            ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 2, 20, 4, 32, 160, 140, None, true, 12),
+            ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 2u32, 20u32, 4u32, 32u32, 160u32, 140u32, None, true, 12i32),
             // Head-packed F16 decode (S=1, H=6 <= 16) over paged pool with live + offset.
-            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 2, 1, 6, 32, 72, 64, Some(16), true, 4),
+            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 2, 1, 6, 32, 72, 64, Some(16u32), true, 4),
             // Head-packed BF16 decode with H=20 (> 16, 2-stage Q ring) + non-pow2 page_size=12 + unaligned D=20.
             ("decode_bf16_h20_d20_pg12", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some(12), false, 0),
             // Wide D=272 (> 256) 2-stage streaming (K, Q) cp.async ring on Sm100a.
             ("stream_bf16_d272", TargetSm::Sm100a, MmaDType::Bf16, 1, 16, 2, 272, 70, 70, None, false, 0),
         ];
-        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_size, has_live, offset) in cases {
+        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_size, has_live, offset) in &cases {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let paged = page_size.map(|ps| {
                 let max_pages = total_keys.div_ceil(ps);
@@ -1320,8 +1319,8 @@ mod tests {
         // Behavioral high-bit U32 (`offset=0xffff_ffff` must NOT wrap to -1; `live=0xffff_ffff` must NOT skip)
         // and out-of-range page IDs (`-1` and `num_pages` must mask to exact 0.0 without OOB reads).
         let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
-        let (q_bytes, q64) = to_narrow_bytes(&vec![1.0f32; 16], MmaDType::Bf16);
-        let (k_bytes, k64) = to_narrow_bytes(&vec![2.0f32; 32], MmaDType::Bf16);
+        let (q_bytes, q64) = to_narrow_bytes(&[1.0f32; 16], MmaDType::Bf16);
+        let (k_bytes, k64) = to_narrow_bytes(&[2.0f32; 32], MmaDType::Bf16);
         let u32_off_spec = IndexerScoresSpec::new(
             TargetSm::Sm100a,
             MmaDType::Bf16,
@@ -1360,7 +1359,7 @@ mod tests {
 
         // Invalid page IDs (`-1` for S32, `u32::MAX` for U32, and `num_pages`) alongside valid page `0`,
         // including single-row `(table, live, offset)` audit certification.
-        let (pool_bytes, _) = to_narrow_bytes(&vec![2.0f32; 4 * 16], MmaDType::Bf16);
+        let (pool_bytes, _) = to_narrow_bytes(&[2.0f32; 4 * 16], MmaDType::Bf16);
         for table_kind in [IndexerIntKind::S32, IndexerIntKind::U32] {
             let pg_spec = IndexerScoresSpec::new(
                 TargetSm::Sm100a,
