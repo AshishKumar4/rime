@@ -701,15 +701,15 @@ impl Layout {
             let own = divisions
                 .iter()
                 .map(|division| {
-                    let scale = (site.rule.results.len() == 1)
-                        .then(|| {
-                            site.folded_result_scale(
-                                division,
-                                &site.makes(0, division),
-                                &self.classes[site.tensors[inputs]].held,
-                            )
-                        })
-                        .unwrap_or(1.0);
+                    let scale = if site.widen_folded.is_some() && site.rule.results.len() == 1 {
+                        site.folded_result_scale(
+                            division,
+                            &site.makes(0, division),
+                            &self.classes[site.tensors[inputs]].held,
+                        )
+                    } else {
+                        1.0
+                    };
                     site.times * costs.work(site, &division.along, scale)
                 })
                 .collect();
@@ -798,16 +798,19 @@ impl Site {
         self.folded(division).next().is_some()
     }
 
+    fn folded_result_pair(&self, division: &Division, from: &Held, to: &Held) -> Option<(Element, Element)> {
+        self.widen_folded.filter(|_| self.folds(division) && from.kept(to).is_empty())
+    }
+
     /// Wider element type (`F32`) used by a narrow (`Bf16`/`F16`) `Op::Grouped` when `division`
     /// folds contracted axes into a reduced target (`from.kept(to).is_empty()`), shared between
     /// PBQP cost pricing and lowering.
     pub(super) fn folded_result_element(&self, division: &Division, from: &Held, to: &Held) -> Option<Element> {
-        self.widen_folded.filter(|_| self.folds(division) && from.kept(to).is_empty()).map(|(wide, _)| wide)
+        self.folded_result_pair(division, from, to).map(|(wide, _)| wide)
     }
 
     fn folded_result_scale(&self, division: &Division, from: &Held, to: &Held) -> f64 {
-        self.widen_folded
-            .filter(|_| self.folds(division) && from.kept(to).is_empty())
+        self.folded_result_pair(division, from, to)
             .map_or(1.0, |(wide, narrow)| wide.bytes() as f64 / narrow.bytes() as f64)
     }
 
@@ -1153,7 +1156,10 @@ mod tests {
         let grid = Grid::new(2, program.functions[0].params.iter().filter_map(|p| p.sharding.as_ref()), []).unwrap();
         let open = Open { inputs: &|_| false, outputs: &|_| false };
         let layout = Layout::new(&program, &grid, &open).unwrap();
-        let target = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+        // Use full 148-SM B200 rates (not 1-SM test fixture) so the [128,128] product is
+        // memory-bound and directly verifies the 32,768 B -> 65,536 B write delta.
+        let full_b200 = rime_xla::wire::DeviceTarget { sm_count: 148, ..B200 };
+        let target = Target { device: Some(full_b200), devices: vec![0, 1], ..Target::default() };
         let speeds = Speeds::of(&target, &[]);
         let costs = Costs { grid: &grid, speeds: &speeds, links: vec![speeds.link], hoist: false, hidden: HashMap::new() };
 
@@ -1174,7 +1180,12 @@ mod tests {
         assert!(got_fold_exch > costs.exchange(narrow_bytes, &made_fold, &replicated));
         let work_wide = costs.work(site, &fold_k.along, site.folded_result_scale(&fold_k, &made_fold, &replicated));
         let work_narrow = costs.work(site, &fold_k.along, 1.0);
-        assert!(work_wide > work_narrow, "folded F32 write must exceed narrow BF16 write cost");
+        let want_delta = (wide_bytes - narrow_bytes) / speeds.memory;
+        assert!(
+            ((work_wide - work_narrow) - want_delta).abs() <= want_delta * 1e-12,
+            "folded F32 write delta got {}, want {want_delta}",
+            work_wide - work_narrow
+        );
 
         let made_split = site.makes(0, &split_n);
         assert_eq!(site.folded_result_element(&split_n, &made_split, &replicated), None);
