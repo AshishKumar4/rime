@@ -363,7 +363,11 @@ fn indexer_layout_seconds(
         f64::from(spec.rows) * f64::from(spec.queries) * f64::from(spec.heads) * f64::from(spec.width) * elem;
     let k_total = f64::from(spec.rows) * f64::from(spec.total_keys.min(spec.chunk)) * f64::from(spec.width) * elem;
     let out_total = f64::from(spec.rows) * f64::from(spec.queries) * f64::from(spec.chunk) * 4.0;
-    let table_total = if spec.paged.is_some() { f64::from(spec.rows) * f64::from(spec.chunk) * 4.0 } else { 0.0 };
+    let table_total = if spec.paged.is_some() {
+        f64::from(spec.rows) * f64::from(spec.total_keys.min(spec.chunk)) * 4.0
+    } else {
+        0.0
+    };
     work.device_bytes = q_total + k_total + out_total + table_total;
 
     // L2 reads only occur for in-bounds `(queries, heads, width)` and `(total_keys.min(chunk), width)` lanes
@@ -450,7 +454,16 @@ fn indexer_layout_seconds(
 
     let dot_regs = lay.m_tiles * lay.n_tiles * 4;
     let sum_regs = if lay.pack_heads { lay.n_tiles * 2 } else { dot_regs };
-    let live_regs = (40 + dot_regs + sum_regs).min(facts.thread_registers);
+    // Calibrated against ptxas cubin register counts: 16 base regs for single-pass K-resident,
+    // 24 for single-M-tile rings, and 30 for multi-M-tile (`block_m = 64`) loops.
+    let base_regs = if lay.k_resident && lay.head_iters == 1 {
+        16
+    } else if lay.m_tiles > 1 {
+        30
+    } else {
+        24
+    };
+    let live_regs = (base_regs + dot_regs + sum_regs).min(facts.thread_registers);
     let cta_regs = u64::from(lay.threads).saturating_mul(u64::from(live_regs));
     let by_regs = u64::from(facts.block_registers)
         .checked_div(cta_regs)
@@ -1176,19 +1189,21 @@ pub fn emit_indexer_scores_ptx_with_facts(
         }
         body.extend(["bar.sync 0;".into(), "L_D_LOOP:".into()]);
         emit_mma_chunk(&mut body, spec, lay, "%r_qbase", "%r_kbase");
-        body.extend([
-            "bar.sync 0;".into(),
-            format!("add.u32 %r_d_pf, %r_d0, {};", 2 * lay.k_chunk),
-            format!("setp.lt.u32 %p_pf, %r_d_pf, {};", lay.d_pad),
-            "@!%p_pf bra L_NO_DPF;".into(),
-        ]);
-        emit_stage_k(&mut body, spec, lay, "%r_kbase", Some("%r_d_pf"), "DPF");
-        emit_stage_q(&mut body, spec, lay, "%r_qbase", "%r_h", Some("%r_d_pf"), "DPF");
-        if vec8 {
-            body.push("cp.async.commit_group;".into());
+        body.push("bar.sync 0;".into());
+        if lay.d_pad > 2 * lay.k_chunk {
+            body.extend([
+                format!("add.u32 %r_d_pf, %r_d0, {};", 2 * lay.k_chunk),
+                format!("setp.lt.u32 %p_pf, %r_d_pf, {};", lay.d_pad),
+                "@!%p_pf bra L_NO_DPF;".into(),
+            ]);
+            emit_stage_k(&mut body, spec, lay, "%r_kbase", Some("%r_d_pf"), "DPF");
+            emit_stage_q(&mut body, spec, lay, "%r_qbase", "%r_h", Some("%r_d_pf"), "DPF");
+            if vec8 {
+                body.push("cp.async.commit_group;".into());
+            }
+            body.push("L_NO_DPF:".into());
         }
         body.extend([
-            "L_NO_DPF:".into(),
             format!("add.u32 %r_d0, %r_d0, {};", lay.k_chunk),
             format!("setp.lt.u32 %p_loop, %r_d0, {};", lay.d_pad),
             "@!%p_loop bra L_D_DONE;".into(),
@@ -1197,10 +1212,14 @@ pub fn emit_indexer_scores_ptx_with_facts(
             format!("mad.lo.u32 %r_qbase, %r_stage, {}, {};", lay.q_stage_bytes, lay.q_off),
         ]);
         if vec8 {
-            body.extend([
-                "@%p_pf cp.async.wait_group 1;".into(),
-                "@!%p_pf cp.async.wait_group 0;".into(),
-            ]);
+            if lay.d_pad > 2 * lay.k_chunk {
+                body.extend([
+                    "@%p_pf cp.async.wait_group 1;".into(),
+                    "@!%p_pf cp.async.wait_group 0;".into(),
+                ]);
+            } else {
+                body.push("cp.async.wait_group 0;".into());
+            }
         }
         body.extend(["bar.sync 0;".into(), "bra L_D_LOOP;".into(), "L_D_DONE:".into()]);
         emit_relu_accum(&mut body);
@@ -1728,9 +1747,11 @@ mod tests {
             (None, None, false),
         );
         let qfirst_plan = plan_indexer_scores_with_facts(big_q, sm100).expect("q_tiles>65535 must use QFirst");
+        let q_tiles = 4_500_000u32.div_ceil(qfirst_plan.launch_plan.block_q);
+        assert!(q_tiles > CUDA_MAX_GRID_YZ, "q_tiles={q_tiles} must exceed 65535 to exercise GridAxisX::Queries");
         assert_eq!(
             qfirst_plan.formal_abi.grid_rules,
-            [GridDimRule::Fixed(70_313), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]
+            [GridDimRule::Fixed(q_tiles), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]
         );
         assert!(emit_indexer_scores_ptx_with_facts(big_q, sm100).is_ok());
     }

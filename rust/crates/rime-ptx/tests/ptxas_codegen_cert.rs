@@ -5215,6 +5215,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         // decode tile sizing (`S=1 <= S=16 < S=64`), and wide `D=320` K-resident QSA on `Sm103a`.
         use rime_ptx::codegen::attention::indexer::{
             IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+            plan_indexer_scores_with_facts,
         };
         let cert_indexer = |report: &mut Report,
                             label: &str,
@@ -5223,12 +5224,16 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                             keys_chunk: (u32, u32),
                             paged: Option<IndexerPages>,
                             flags: (Option<IndexerIntKind>, Option<IndexerIntKind>, bool)|
-         -> (u32, Option<u32>) {
+         -> (u32, u32, u32, bool, Option<u32>) {
             let spec = IndexerScoresSpec::new(sm, dtype, shape, keys_chunk, paged, flags);
-            let k = emit_indexer_scores_ptx_with_facts(spec, facts)
+            let plan = plan_indexer_scores_with_facts(spec, facts)
                 .unwrap_or_else(|why| panic!("{label} ({sm}): {why:?}"));
-            let regs = check_clean_cubin(label, &k, sm, &k.symbol, ptxas, &scratch, report);
-            (k.formal_abi.smem_bytes, regs)
+            let lp = plan.launch_plan;
+            let tag = format!("{label}_q{}k{}{}", lp.block_q, lp.block_kv, if lp.gqa_packed_q { "p" } else { "" });
+            let k = emit_indexer_scores_ptx_with_facts(spec, facts)
+                .unwrap_or_else(|why| panic!("{tag} ({sm}): {why:?}"));
+            let regs = check_clean_cubin(&tag, &k, sm, &k.symbol, ptxas, &scratch, report);
+            (k.formal_abi.smem_bytes, lp.block_q, lp.block_kv, lp.gqa_packed_q, regs)
         };
         let s32 = Some(IndexerIntKind::S32);
         let pg_split = IndexerPages { num_pages: 32, page_size: 6, max_pages: 24, per: 6, size: 32, table_kind: IndexerIntKind::S32 };
@@ -5241,11 +5246,14 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         cert_indexer(&mut report, "indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
 
         // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
-        // shared bytes flat in heads, and registers no higher than at 8 heads.
+        // 64-row tile, shared bytes flat in heads, and registers no higher than at 8 heads.
         let mut h8_state: Option<(u32, u32)> = None;
         for heads in [8u32, 16, 64] {
             let lbl = format!("indexer_long_h{heads}_d128");
-            let (smem, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
+            let (smem, bq, _, _, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
+            if bq != 64 {
+                report.failures.push(format!("{lbl} ({sm}): expected block_q=64, got {bq}"));
+            }
             if let Some(r) = regs {
                 if let Some((base_smem, base_regs)) = h8_state {
                     if smem != base_smem {
@@ -5259,16 +5267,16 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 }
             }
         }
-        // Single-query decode (`S=1`) stages no more shared bytes than a 16-query tile (`S=16`), dense and paged,
-        // and strictly less than a saturated 64-row prefill tile (`H=8` long context above).
-        let (s1_smem, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
-        let (s1_pg_smem, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
-        let (s16_smem, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
-        let (s64_smem, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
+        // Single-query decode (`S=1`, head-packed `block_q=16`) stages no more shared bytes than a 16-query tile
+        // (`S=16`), dense and paged, and strictly less than a saturated 64-row prefill tile (`H=8` long context).
+        let (s1_smem, s1_bq, _, s1_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s1_pg_smem, _, _, s1_pg_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
+        let (s16_smem, s16_bq, _, _, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s64_smem, _, _, _, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
         let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
-        if !(s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
+        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == 16 && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
             report.failures.push(format!(
-                "indexer tile sizing ({sm}): expected s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
+                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
             ));
         }
         if sm == TargetSm::Sm103a {
