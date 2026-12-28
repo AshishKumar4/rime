@@ -2187,4 +2187,346 @@ fn composite_partition_preserves_while_reshape_and_scaled_heads() {
             "4b: heads must remain 2 when only B is sharded (even when B == H == 2), got {attrs:?}"
         );
     }
+
+    // 4c. Global contract validation: invalid unsharded explicit `heads=8` or `gqa_ratio=4` on
+    //     BSHD `Q=4, K=2` (both top-level and nested inside an outer composite) must NEVER be
+    //     silently overwritten to match local shapes; Stage 4 must still decline them.
+    for (bad_attr, bad_val, expect_substr) in [
+        ("heads", 8i64, "heads=8"),
+        ("gqa_ratio", 4i64, "gqa_ratio=4"),
+    ] {
+        let mut m = Maker::new(207430);
+        let q = m.param(Element::Bf16, &[2, 64, 4, 64]);
+        let k = m.param(Element::Bf16, &[2, 64, 2, 64]);
+        let v = m.param(Element::Bf16, &[2, 64, 2, 64]);
+        let body = m.body(&[q, k, v]);
+        let [bq, _bk, _bv] = m.program.bodies[body].args[..] else { unreachable!() };
+        let o_b = m.op(body, Op::Convert, &[bq], (Element::F32, &[2, 64, 4, 64]));
+        let lse_b = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 4, 64]));
+        let mx_b = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 4, 64]));
+        m.program.bodies[body].results = vec![o_b, lse_b, mx_b];
+        let inner_fn = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "bad_attn_def".into(), body, params: vec![Param::default(); 3], results: vec![None; 3], spaces: vec![Space::Device],
+        });
+        let bad_attrs = vec![
+            ("direction".into(), Setting::Text("forward".into())),
+            ("layout".into(), Setting::Text("bshd".into())),
+            (bad_attr.into(), Setting::Integer(bad_val)),
+            ("mask".into(), Setting::Text("causal".into())),
+            ("scale".into(), Setting::Float(0.125)),
+        ];
+        // Top-level unsharded check
+        let (o_v, lse_v, mx_v) = (
+            m.value(Element::F32, &[2, 64, 4, 64]),
+            m.value(Element::F32, &[2, 4, 64]),
+            m.value(Element::F32, &[2, 4, 64]),
+        );
+        m.node(
+            0,
+            Op::Composite(Composite { name: "rime.attention".into(), version: 1, attrs: bad_attrs.clone(), function: inner_fn }),
+            &[q, k, v],
+            vec![o_v, lse_v, mx_v],
+        );
+        let prog = m.returns(&[o_v]);
+        let dev1 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let err = compile(prog, &Options::default(), &dev1).expect_err("invalid explicit attr must be declined");
+        assert!(
+            err.to_string().contains(expect_substr),
+            "expected decline mentioning {expect_substr}, got {err}"
+        );
+
+        // Nested composite unsharded check: `copy_in` must preserve invalid attr untouched too.
+        let mut m2 = Maker::new(207431);
+        let q2 = m2.param(Element::Bf16, &[2, 64, 4, 64]);
+        let k2 = m2.param(Element::Bf16, &[2, 64, 2, 64]);
+        let v2 = m2.param(Element::Bf16, &[2, 64, 2, 64]);
+        let ib = m2.body(&[q2, k2, v2]);
+        let [ibq, _, _] = m2.program.bodies[ib].args[..] else { unreachable!() };
+        let io = m2.op(ib, Op::Convert, &[ibq], (Element::F32, &[2, 64, 4, 64]));
+        m2.program.bodies[ib].results = vec![io];
+        let ifn = m2.program.functions.len();
+        m2.program.functions.push(Function {
+            name: "nested_bad_inner".into(), body: ib, params: vec![Param::default(); 3], results: vec![None], spaces: vec![Space::Device],
+        });
+        let ob = m2.body(&[q2, k2, v2]);
+        let [obq, obk, obv] = m2.program.bodies[ob].args[..] else { unreachable!() };
+        let oo = m2.op(
+            ob,
+            Op::Composite(Composite { name: "rime.attention".into(), version: 1, attrs: bad_attrs, function: ifn }),
+            &[obq, obk, obv],
+            (Element::F32, &[2, 64, 4, 64]),
+        );
+        m2.program.bodies[ob].results = vec![oo];
+        let ofn = m2.program.functions.len();
+        m2.program.functions.push(Function {
+            name: "nested_bad_outer".into(), body: ob, params: vec![Param::default(); 3], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out2 = m2.op(
+            0,
+            Op::Composite(Composite { name: "test.wrap".into(), version: 1, attrs: Vec::new(), function: ofn }),
+            &[q2, k2, v2],
+            (Element::F32, &[2, 64, 4, 64]),
+        );
+        let prog2 = m2.returns(&[out2]);
+        let local2 = partition(&prog2, &Options::default(), &dev1, false).expect("part nested bad");
+        let nested_fn = local2.program.bodies[local2.program.main().body]
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "test.wrap" => Some(c.function),
+                _ => None,
+            })
+            .expect("outer wrapper");
+        let inner_attrs = local2.program.body_of(nested_fn)
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.attention" => Some(&c.attrs),
+                _ => None,
+            })
+            .expect("nested rime.attention");
+        assert!(
+            inner_attrs.iter().any(|(k, v)| k == bad_attr && matches!(v, Setting::Integer(x) if *x == bad_val)),
+            "nested unsharded {bad_attr}={bad_val} must stay untouched, got {inner_attrs:?}"
+        );
+    }
+
+    // 4d. BSHD `direction="delta"` MQA (`Hq=4, Hkv=1`, explicit `heads=4, gqa_ratio=4`) under TP=2
+    //     with replicated KV: must scale BOTH `heads: 4 -> 2` and `gqa_ratio: 4 -> 2`, emit native
+    //     B200 `rime.attention`, and match Host.
+    {
+        let mut m = Maker::new(207432);
+        let q = m.param(Element::Bf16, &[2, 64, 4, 64]);
+        let k = m.param(Element::Bf16, &[2, 64, 1, 64]);
+        let v = m.param(Element::Bf16, &[2, 64, 1, 64]);
+        let d_o = m.param(Element::Bf16, &[2, 64, 4, 64]);
+        let lse = m.param(Element::F32, &[2, 4, 64]);
+        let lse_t = m.param(Element::F32, &[2, 4, 64]);
+        let o = m.param(Element::Bf16, &[2, 64, 4, 64]);
+        let d_in = m.param(Element::F32, &[2, 4, 64]);
+        let body = m.body(&[q, k, v, d_o, lse, lse_t, o, d_in]);
+        let [bq, bk, bv, bdo, blse, blset, bo, bdin] = m.program.bodies[body].args[..] else { unreachable!() };
+        let qf = m.op(body, Op::Convert, &[bq], (Element::F32, &[2, 64, 4, 64]));
+        let kf = m.op(body, Op::Convert, &[bk], (Element::F32, &[2, 64, 1, 64]));
+        let vf = m.op(body, Op::Convert, &[bv], (Element::F32, &[2, 64, 1, 64]));
+        let of = m.op(body, Op::Convert, &[bo], (Element::F32, &[2, 64, 4, 64]));
+        let dof = m.op(body, Op::Convert, &[bdo], (Element::F32, &[2, 64, 4, 64]));
+        // Link Q, K, V (MQA Hkv=1 broadcast to Hq=4), LSE, lse_tail, and D_in on the shared Hq axis
+        // just as Dew's `_surface_delta_f32` walk does, contributing `sum_d(O * dO) + D_in`.
+        let kv_sum = m.op(body, Op::Binary(Binary::Add), &[kf, vf], (Element::F32, &[2, 64, 1, 64]));
+        let kv_sq = m.op(body, Op::Reshape, &[kv_sum], (Element::F32, &[2, 64, 64]));
+        let kv_b = m.op(body, Op::Broadcast { dims: vec![0, 1, 3] }, &[kv_sq], (Element::F32, &[2, 64, 4, 64]));
+        let qkv = m.op(body, Op::Binary(Binary::Multiply), &[qf, kv_b], (Element::F32, &[2, 64, 4, 64]));
+        let zero4 = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 64, 4, 64]));
+        let qkv0 = m.op(body, Op::Binary(Binary::Multiply), &[qkv, zero4], (Element::F32, &[2, 64, 4, 64]));
+        let prod = m.op(body, Op::Binary(Binary::Multiply), &[of, dof], (Element::F32, &[2, 64, 4, 64]));
+        let prod_linked = m.op(body, Op::Binary(Binary::Add), &[prod, qkv0], (Element::F32, &[2, 64, 4, 64]));
+        let sum_d = m.reduce(body, prod_linked, &[3], Binary::Add, 0);
+        let d_base = m.op(body, Op::Transpose { dims: vec![0, 2, 1] }, &[sum_d], (Element::F32, &[2, 4, 64]));
+        let lse_sum = m.op(body, Op::Binary(Binary::Add), &[blse, blset], (Element::F32, &[2, 4, 64]));
+        let zero3 = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 4, 64]));
+        let lse0 = m.op(body, Op::Binary(Binary::Multiply), &[lse_sum, zero3], (Element::F32, &[2, 4, 64]));
+        let d_with_lse = m.op(body, Op::Binary(Binary::Add), &[d_base, lse0], (Element::F32, &[2, 4, 64]));
+        let delta_out = m.op(body, Op::Binary(Binary::Add), &[d_with_lse, bdin], (Element::F32, &[2, 4, 64]));
+        m.program.bodies[body].results = vec![delta_out];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "attn_delta_mqa".into(), body, params: vec![Param::default(); 8], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite {
+                name: "rime.attention".into(),
+                version: 1,
+                attrs: vec![
+                    ("direction".into(), Setting::Text("delta".into())),
+                    ("layout".into(), Setting::Text("bshd".into())),
+                    ("heads".into(), Setting::Integer(4)),
+                    ("gqa_ratio".into(), Setting::Integer(4)),
+                    ("mask".into(), Setting::Text("causal".into())),
+                    ("scale".into(), Setting::Float(0.125)),
+                ],
+                function: func,
+            }),
+            &[q, k, v, d_o, lse, lse_t, o, d_in],
+            (Element::F32, &[2, 4, 64]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        let q_sh = over2(vec![along(&[]), along(&[]), along(&[dp]), along(&[])]);
+        let kv_rep = over2(vec![along(&[]), along(&[]), along(&[]), along(&[])]);
+        let h_sh3 = over2(vec![along(&[]), along(&[dp]), along(&[])]);
+        prog.functions[0].params[0].sharding = Some(q_sh.clone());
+        prog.functions[0].params[1].sharding = Some(kv_rep.clone());
+        prog.functions[0].params[2].sharding = Some(kv_rep);
+        prog.functions[0].params[3].sharding = Some(q_sh.clone());
+        prog.functions[0].params[4].sharding = Some(h_sh3.clone());
+        prog.functions[0].params[5].sharding = Some(h_sh3.clone());
+        prog.functions[0].params[6].sharding = Some(q_sh);
+        prog.functions[0].params[7].sharding = Some(h_sh3.clone());
+        prog.functions[0].results[0] = Some(h_sh3);
+
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 4d");
+        let attrs = local.program.bodies[local.program.main().body]
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.attention" => Some(&c.attrs),
+                _ => None,
+            })
+            .expect("4d: delta MQA must stay whole under TP=2");
+        assert!(
+            attrs.iter().any(|(k, v)| k == "heads" && matches!(v, Setting::Integer(2))),
+            "4d: delta heads must scale 4 -> 2, got {attrs:?}"
+        );
+        assert!(
+            attrs.iter().any(|(k, v)| k == "gqa_ratio" && matches!(v, Setting::Integer(2))),
+            "4d: delta MQA gqa_ratio must scale 4 -> 2, got {attrs:?}"
+        );
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host 4d");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 4d");
+        assert!(exchanges(&dev.steps).is_empty(), "4d: expected zero exchanges");
+        assert_eq!(launch_names(&dev), vec!["rime.attention"], "4d: must emit native rime.attention delta");
+        run_2gpu_vs_host(&prog, &dev, &host, 207432, 2e-2, "attn_delta_mqa_tp2");
+    }
+
+    // 4e. Ordinary unsplit flattened `bhsd` `rime.attention` (`BH=8, heads=4`, `B=2`) under DP=2
+    //     where the portable body never reshapes `[8]` into `[2, 4]`: derives `[B=2, H=4]`, keeps
+    //     `rime.attention` whole with `heads=4` and native B200 kernel (zero `take_apart`).
+    {
+        let mut m = Maker::new(207433);
+        let q = m.param(Element::Bf16, &[8, 64, 64]);
+        let k = m.param(Element::Bf16, &[8, 64, 64]);
+        let v = m.param(Element::Bf16, &[8, 64, 64]);
+        let body = m.body(&[q, k, v]);
+        let [bq, bk, bv] = m.program.bodies[body].args[..] else { unreachable!() };
+        let qf = m.op(body, Op::Convert, &[bq], (Element::F32, &[8, 64, 64]));
+        let kf = m.op(body, Op::Convert, &[bk], (Element::F32, &[8, 64, 64]));
+        let vf = m.op(body, Op::Convert, &[bv], (Element::F32, &[8, 64, 64]));
+        let scores = m.op(
+            body,
+            Op::Dot(Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() }),
+            &[qf, kf],
+            (Element::F32, &[8, 64, 64]),
+        );
+        let sc = m.op(body, Op::Constant(Literal { bytes: 0.125f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[8, 64, 64]));
+        let scaled = m.op(body, Op::Binary(Binary::Multiply), &[scores, sc], (Element::F32, &[8, 64, 64]));
+        let qi = m.op(body, Op::Iota { dim: 1 }, &[], (Element::S32, &[8, 64, 64]));
+        let ki = m.op(body, Op::Iota { dim: 2 }, &[], (Element::S32, &[8, 64, 64]));
+        let mask = m.op(body, Op::Compare(Compare::Ge), &[qi, ki], (Element::Pred, &[8, 64, 64]));
+        let neg_inf = m.op(body, Op::Constant(Literal { bytes: f32::NEG_INFINITY.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[8, 64, 64]));
+        let masked = m.op(body, Op::Select, &[mask, scaled, neg_inf], (Element::F32, &[8, 64, 64]));
+        let mx = reduce_max(&mut m, body, masked, 2);
+        let mxb = m.op(body, Op::Broadcast { dims: vec![0, 1] }, &[mx], (Element::F32, &[8, 64, 64]));
+        let diff = m.op(body, Op::Binary(Binary::Subtract), &[masked, mxb], (Element::F32, &[8, 64, 64]));
+        let ex = m.op(body, Op::Unary(Unary::Exp), &[diff], (Element::F32, &[8, 64, 64]));
+        let sum = m.reduce(body, ex, &[2], Binary::Add, 0);
+        let sumb = m.op(body, Op::Broadcast { dims: vec![0, 1] }, &[sum], (Element::F32, &[8, 64, 64]));
+        let probs = m.op(body, Op::Binary(Binary::Divide), &[ex, sumb], (Element::F32, &[8, 64, 64]));
+        let pv = m.op(
+            body,
+            Op::Dot(Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], ..Dot::default() }),
+            &[probs, vf],
+            (Element::F32, &[8, 64, 64]),
+        );
+        let log_sum = m.op(body, Op::Unary(Unary::Log), &[sum], (Element::F32, &[8, 64]));
+        let lse = m.op(body, Op::Binary(Binary::Add), &[mx, log_sum], (Element::F32, &[8, 64]));
+        m.program.bodies[body].results = vec![pv, lse, mx];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "attn_bhsd_unsplit".into(), body, params: vec![Param::default(); 3], results: vec![None; 3], spaces: vec![Space::Device],
+        });
+        let (o_v, lse_v, mx_v) = (
+            m.value(Element::F32, &[8, 64, 64]),
+            m.value(Element::F32, &[8, 64]),
+            m.value(Element::F32, &[8, 64]),
+        );
+        m.node(
+            0,
+            Op::Composite(Composite {
+                name: "rime.attention".into(),
+                version: 1,
+                attrs: vec![
+                    ("direction".into(), Setting::Text("forward".into())),
+                    ("heads".into(), Setting::Integer(4)),
+                    ("mask".into(), Setting::Text("causal".into())),
+                    ("scale".into(), Setting::Float(0.125)),
+                ],
+                function: func,
+            }),
+            &[q, k, v],
+            vec![o_v, lse_v, mx_v],
+        );
+        let mut prog = m.returns(&[o_v]);
+        prog.partitions = 2;
+        let bh_sh = over2(vec![along(&[dp]), along(&[]), along(&[])]);
+        prog.functions[0].params[0].sharding = Some(bh_sh.clone());
+        prog.functions[0].params[1].sharding = Some(bh_sh.clone());
+        prog.functions[0].params[2].sharding = Some(bh_sh.clone());
+        prog.functions[0].results[0] = Some(bh_sh);
+
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 4e");
+        let attrs = local.program.bodies[local.program.main().body]
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.attention" => Some(&c.attrs),
+                _ => None,
+            })
+            .expect("4e: unsplit BH=8 heads=4 DP=2 must stay whole without take_apart");
+        assert!(
+            attrs.iter().any(|(k, v)| k == "heads" && matches!(v, Setting::Integer(4))),
+            "4e: heads must stay 4 under DP=2, got {attrs:?}"
+        );
+        let host = compile(alone(&prog), &Options::default(), &Target::default()).expect("host 4e");
+        let dev = compile(prog.clone(), &Options { partitions: 2, ..Options::default() }, &dev2).expect("dev 4e");
+        assert!(exchanges(&dev.steps).is_empty(), "4e: expected zero exchanges");
+        assert_eq!(launch_names(&dev), vec!["rime.attention"], "4e: must emit native rime.attention");
+        run_2gpu_vs_host(&prog, &dev, &host, 207433, 2e-2, "attn_bhsd_unsplit_dp2");
+    }
+
+    // 4f. Omitted-layout `rime.attention_decode_direct` is always rank-4 BSHD (`Q: [B=2, 1, H=8, D]`):
+    //     explicit `heads=8` must NOT bar batch `B=2` under DP=2 (stays whole with `heads=8`).
+    {
+        let mut m = Maker::new(207434);
+        let q = m.param(Element::Bf16, &[2, 1, 8, 64]);
+        let body = m.body(&[q]);
+        let bq = m.program.bodies[body].args[0];
+        let out_b = m.op(body, Op::Convert, &[bq], (Element::F32, &[2, 1, 8, 64]));
+        m.program.bodies[body].results = vec![out_b];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "decode_omitted_layout".into(), body, params: vec![Param::default()], results: vec![None], spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite {
+                name: "rime.attention_decode_direct".into(),
+                version: 1,
+                attrs: vec![("heads".into(), Setting::Integer(8))],
+                function: func,
+            }),
+            &[q],
+            (Element::F32, &[2, 1, 8, 64]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        let dp_sh = over2(vec![along(&[dp]), along(&[]), along(&[]), along(&[])]);
+        prog.functions[0].params[0].sharding = Some(dp_sh.clone());
+        prog.functions[0].results[0] = Some(dp_sh);
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false).expect("part 4f");
+        let attrs = local.program.bodies[local.program.main().body]
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.attention_decode_direct" => Some(&c.attrs),
+                _ => None,
+            })
+            .expect("4f: decode_direct with omitted layout and heads=8 must keep batch unbarred under DP=2");
+        assert!(
+            attrs.iter().any(|(k, v)| k == "heads" && matches!(v, Setting::Integer(8))),
+            "4f: decode_direct heads must stay 8 under DP=2, got {attrs:?}"
+        );
+    }
 }

@@ -11,6 +11,7 @@
 //! other along the axes of the mesh that it does not name.
 
 mod choose;
+mod composite;
 mod lower;
 mod pbqp;
 mod rules;
