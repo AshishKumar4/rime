@@ -1473,6 +1473,22 @@ impl<'py> Walk<'py> {
         if let Some(enum_cls) = &self.enum_cls
             && value.is_instance(enum_cls)?
         {
+            if matches!(self.mode, KeyMode::Ask { .. }) {
+                let kind = value.get_type();
+                let module: String = kind.getattr("__module__")?.extract()?;
+                let qual: String = kind.getattr("__qualname__")?.extract()?;
+                let dotted = format!("{module}.{qual}");
+                let n = dotted.chars().count();
+                let name_obj = value.getattr("name")?;
+                let payload = if name_obj.is_none() {
+                    format!("T3:\0S4:enum\0S{n}:{dotted}\0N")
+                } else {
+                    let name: String = name_obj.extract()?;
+                    let m = name.chars().count();
+                    format!("T3:\0S4:enum\0S{n}:{dotted}\0S{m}:{name}")
+                };
+                return self.alloc(NodeKind::Native, payload.as_bytes()).map(Some);
+            }
             let path = type_path(&value.get_type())?;
             let name_obj = value.getattr("name")?;
             if name_obj.is_none() {
@@ -1500,26 +1516,28 @@ impl<'py> Walk<'py> {
         let Some(jax) = &self.jax else {
             return Ok(None);
         };
-        if value.is_instance(&jax.prng_impl_cls)? {
-            if let Some(name) = self.builtin_prng_name(value) {
-                let payload = format!("jax.prng\0{name}");
-                return self.alloc(NodeKind::Named, payload.as_bytes()).map(Some);
+        if !matches!(self.mode, KeyMode::Ask { .. }) {
+            if value.is_instance(&jax.prng_impl_cls)? {
+                if let Some(name) = self.builtin_prng_name(value) {
+                    let payload = format!("jax.prng\0{name}");
+                    return self.alloc(NodeKind::Named, payload.as_bytes()).map(Some);
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        if value.is_instance(&jax.key_ty_cls)? {
-            let path = type_path(&value.get_type())?;
-            let (node, inserted) =
-                self.intern(value, entry, use_known, NodeKind::DType, path.as_bytes())?;
-            if inserted {
-                let impl_child = Child {
-                    item: Item::Value(value.getattr("_impl")?),
-                    at: At::below(at, Step::Field(PyString::new(self.py, "_impl"))),
-                    entry: entry.clone(),
-                };
-                self.push(node, vec![impl_child], use_known);
+            if value.is_instance(&jax.key_ty_cls)? {
+                let path = type_path(&value.get_type())?;
+                let (node, inserted) =
+                    self.intern(value, entry, use_known, NodeKind::DType, path.as_bytes())?;
+                if inserted {
+                    let impl_child = Child {
+                        item: Item::Value(value.getattr("_impl")?),
+                        at: At::below(at, Step::Field(PyString::new(self.py, "_impl"))),
+                        entry: entry.clone(),
+                    };
+                    self.push(node, vec![impl_child], use_known);
+                }
+                return Ok(Some(node));
             }
-            return Ok(Some(node));
         }
         if value.is_instance(&jax.tracer_cls)? {
             let msg = format!("{}: a JAX tracer cannot be stated", at.text()?);
@@ -1546,21 +1564,37 @@ impl<'py> Walk<'py> {
                     .call1((value,))?
                     .getattr("weak_type")?
                     .is_truthy()?;
-                let (bits_leaf, prng_impl) = self.jax_array_leaf(value, at)?;
-                let payload = [u8::from(weak), u8::from(self.flags.placed)];
+                let orig_dtype = value.getattr("dtype")?;
+                let is_prng = jax
+                    .issubdtype
+                    .call1((&orig_dtype, &jax.prng_key_dtype))?
+                    .is_truthy()?;
+                let numpy = self
+                    .numpy
+                    .as_ref()
+                    .ok_or_else(|| val_err("numpy is not imported"))?;
+                let (dtype_child, bits_val) = if is_prng {
+                    let bits = numpy.asarray.call1((jax.key_data.call1((value,))?,))?;
+                    (orig_dtype, bits)
+                } else {
+                    let bits = numpy.asarray.call1((value,))?;
+                    let dt_str = bits.getattr("dtype")?.str()?.into_any();
+                    (dt_str, bits)
+                };
+                let payload = [u8::from(weak)];
                 let node = self.alloc(NodeKind::JaxArray, &payload)?;
-                let mut children = vec![Child {
-                    item: Item::Ready(bits_leaf),
-                    at: at.clone(),
-                    entry: entry.clone(),
-                }];
-                if let Some(impl_val) = prng_impl {
-                    children.push(Child {
-                        item: Item::Value(impl_val),
+                let mut children = vec![
+                    Child {
+                        item: Item::Value(dtype_child),
                         at: At::below(at, Step::Field(PyString::new(self.py, "dtype"))),
                         entry: entry.clone(),
-                    });
-                }
+                    },
+                    Child {
+                        item: Item::Value(bits_val),
+                        at: at.clone(),
+                        entry: entry.clone(),
+                    },
+                ];
                 if self.flags.placed {
                     children.push(Child {
                         item: Item::Value(value.getattr("sharding")?),
