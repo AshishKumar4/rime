@@ -170,6 +170,16 @@ structure rime_cute.storage.SmemStorage where
   «end» : Std.U32
   alignment : Std.U32
 
+/-- [rime_cute::swizzle::Swizzle]
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::Swizzle]
+    Visibility: public -/
+@[rust_type "rime_cute::swizzle::Swizzle"]
+structure rime_cute.swizzle.Swizzle where
+  bits : Std.U8
+  base : Std.U8
+  shift : Std.U8
+
 /-- [rime_cute::swizzle::SwizzleMode]
     Source: 'crates/rime-cute/src/swizzle.rs'
     Name pattern: [rime_cute::swizzle::SwizzleMode]
@@ -1587,6 +1597,60 @@ structure codegen.rows.plan.ChunkedPrefixScanSpec where
   uses_pdl : Bool
   threads_per_block : Std.U32
 
+/-- [rime_ptx::codegen::semantics::Top]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.semantics.Top where
+| Ieee : codegen.semantics.Top
+| OneNan : codegen.semantics.Top
+| Numbers : codegen.semantics.Top
+
+/-- [rime_ptx::codegen::semantics::Format]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+structure codegen.semantics.Format where
+  exponent : Std.U32
+  fraction : Std.U32
+  top : codegen.semantics.Top
+
+/-- [rime_ptx::codegen::semantics::Rounding]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.semantics.Rounding where
+| Nearest : codegen.semantics.Rounding
+| Zero : codegen.semantics.Rounding
+| Down : codegen.semantics.Rounding
+| Up : codegen.semantics.Rounding
+
+/-- [rime_ptx::codegen::semantics::Kind]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.semantics.Kind where
+| Number : codegen.semantics.Kind
+| Infinity : codegen.semantics.Kind
+| Nan : codegen.semantics.Kind
+
+/-- [rime_ptx::codegen::semantics::Value]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+structure codegen.semantics.Value where
+  kind : codegen.semantics.Kind
+  negative : Bool
+  digits : Std.U64
+  exponent : Std.I32
+
+/-- [rime_ptx::codegen::semantics::Exact]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+structure codegen.semantics.Exact where
+  negative : Bool
+  digits : Std.U128
+  exponent : Std.I32
+  more : Bool
+
 /-- [rime_ptx::codegen::semantics::Comparison]
     Source: 'crates/rime-ptx/src/codegen/semantics.rs'
     Visibility: public -/
@@ -1598,5 +1662,43 @@ inductive codegen.semantics.Comparison where
 | Le : codegen.semantics.Comparison
 | Gt : codegen.semantics.Comparison
 | Ge : codegen.semantics.Comparison
+
+/-- [rime_ptx::codegen::semantics::Matrix]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+structure codegen.semantics.Matrix where
+  start : Std.U32
+  leading : Std.U32
+  stride : Std.U32
+  first_line : Std.U32
+  swizzle : rime_cute.swizzle.SwizzleMode
+  abs_lbo : Bool
+
+/-- [rime_ptx::codegen::semantics::Barrier]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+structure codegen.semantics.Barrier where
+  phases : Std.U32
+  count : Std.U32
+  left : Std.U32
+  bytes : Std.I64
+
+/-- [rime_ptx::codegen::semantics::Overrun]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.semantics.Overrun where
+| Arrivals : codegen.semantics.Overrun
+| Bytes : codegen.semantics.Overrun
+
+/-- [rime_ptx::codegen::semantics::Shuffle]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.semantics.Shuffle where
+| Up : codegen.semantics.Shuffle
+| Down : codegen.semantics.Shuffle
+| Butterfly : codegen.semantics.Shuffle
+| Index : codegen.semantics.Shuffle
 
 end rime_ptx
