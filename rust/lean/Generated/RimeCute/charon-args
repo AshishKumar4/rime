@@ -24,6 +24,10 @@
 --start-from=rime_cute::layout::FlatLayout::cosize
 --start-from=rime_cute::layout::FlatLayout::crd2idx
 --start-from=rime_cute::layout::FlatLayout::eval_coords
+--start-from=rime_cute::layout::FlatLayout::idx2crd
+--start-from=rime_cute::layout::FlatLayout::row_major_idx2crd
+--start-from=rime_cute::layout::FlatLayout::select
+--start-from=rime_cute::layout::FlatLayout::row_major_projection
 --start-from=rime_cute::layout::FlatLayout::coalesce
 --start-from=rime_cute::layout::FlatLayout::complement
 --start-from=rime_cute::layout::FlatLayout::compose

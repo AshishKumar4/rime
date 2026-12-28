@@ -1107,6 +1107,402 @@ def layout.FlatLayout.eval_coords
   then ok (core.result.Result.Err layout.LayoutError.CongruenceMismatch)
   else layout.FlatLayout.offset self 0#u64 (some coords)
 
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::idx2crd]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.FlatLayout.idx2crd_loop.body
+  (v : alloc.vec.Vec layout.Mode) (idx : Std.U64)
+  (coords : alloc.vec.Vec Std.U64) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
+  Result (ControlFlow (Std.U64 × (alloc.vec.Vec Std.U64) × Std.Usize ×
+    (Option layout.LayoutError)) ((alloc.vec.Vec Std.U64) × (Option
+    layout.LayoutError)))
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let b := core.option.Option.is_none error
+    if b
+    then
+      let m ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode)
+          v i
+      let (idx1, coords1, error1) ←
+        if m.shape = 0#u64
+        then ok (idx, coords, some layout.LayoutError.ZeroExtent)
+        else
+          do
+          let i2 ← i + 1#usize
+          let i3 := alloc.vec.Vec.len v
+          if i2 = i3
+          then
+            let coords2 ← alloc.vec.Vec.push coords idx
+            let idx2 ← idx / m.shape
+            ok (idx2, coords2, error)
+          else
+            let idx2 ← idx % m.shape
+            let coords2 ← alloc.vec.Vec.push coords idx2
+            let idx3 ← idx / m.shape
+            ok (idx3, coords2, error)
+      let i2 ← i + 1#usize
+      ok (cont (idx1, coords1, i2, error1))
+    else ok (done (coords, error))
+  else ok (done (coords, error))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::idx2crd]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.FlatLayout.idx2crd_loop
+  (v : alloc.vec.Vec layout.Mode) (idx : Std.U64)
+  (coords : alloc.vec.Vec Std.U64) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
+  Result ((alloc.vec.Vec Std.U64) × (Option layout.LayoutError))
+  := do
+  loop
+    (fun (idx1, coords1, i1, error1) => layout.FlatLayout.idx2crd_loop.body v
+      idx1 coords1 i1 error1)
+    (idx, coords, i, error)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::idx2crd]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.FlatLayout.idx2crd
+  (self : layout.FlatLayout) (idx : Std.U64) :
+  Result (core.result.Result (alloc.vec.Vec Std.U64) layout.LayoutError)
+  := do
+  let i := alloc.vec.Vec.len self.modes
+  let coords := alloc.vec.Vec.with_capacity Std.U64 i
+  let (coords1, error) ←
+    layout.FlatLayout.idx2crd_loop self.modes idx coords 0#usize none
+  match error with
+  | none => ok (core.result.Result.Ok coords1)
+  | some why => ok (core.result.Result.Err why)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_idx2crd]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.FlatLayout.row_major_idx2crd_loop.body
+  (v : alloc.vec.Vec layout.Mode) (idx : Std.U64)
+  (coords : alloc.vec.Vec Std.U64) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
+  Result (ControlFlow (Std.U64 × (alloc.vec.Vec Std.U64) × Std.Usize ×
+    (Option layout.LayoutError)) ((alloc.vec.Vec Std.U64) × (Option
+    layout.LayoutError)))
+  := do
+  if i > 0#usize
+  then
+    let b := core.option.Option.is_none error
+    if b
+    then
+      let i1 ← i - 1#usize
+      let m ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode)
+          v i1
+      if m.shape = 0#u64
+      then ok (cont (idx, coords, i1, some layout.LayoutError.ZeroExtent))
+      else
+        let digit ← idx % m.shape
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+            Std.U64) coords i1
+        let idx1 ← idx / m.shape
+        let coords1 := index_mut_back digit
+        ok (cont (idx1, coords1, i1, error))
+    else ok (done (coords, error))
+  else ok (done (coords, error))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_idx2crd]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.FlatLayout.row_major_idx2crd_loop
+  (v : alloc.vec.Vec layout.Mode) (idx : Std.U64)
+  (coords : alloc.vec.Vec Std.U64) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
+  Result ((alloc.vec.Vec Std.U64) × (Option layout.LayoutError))
+  := do
+  loop
+    (fun (idx1, coords1, i1, error1) =>
+      layout.FlatLayout.row_major_idx2crd_loop.body v idx1 coords1 i1 error1)
+    (idx, coords, i, error)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_idx2crd]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.FlatLayout.row_major_idx2crd
+  (self : layout.FlatLayout) (idx : Std.U64) :
+  Result (core.result.Result (alloc.vec.Vec Std.U64) layout.LayoutError)
+  := do
+  let i := alloc.vec.Vec.len self.modes
+  let coords ← alloc.vec.from_elem_global core.clone.CloneU64 0#u64 i
+  let i1 := alloc.vec.Vec.len self.modes
+  let (coords1, error) ←
+    layout.FlatLayout.row_major_idx2crd_loop self.modes idx coords i1 none
+  match error with
+  | none => ok (core.result.Result.Ok coords1)
+  | some why => ok (core.result.Result.Err why)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::select]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.FlatLayout.select_loop.body
+  (self : layout.FlatLayout) (axes : Slice Std.Usize)
+  (modes : alloc.vec.Vec layout.Mode) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
+  Result (ControlFlow ((alloc.vec.Vec layout.Mode) × Std.Usize × (Option
+    layout.LayoutError)) ((alloc.vec.Vec layout.Mode) × (Option
+    layout.LayoutError)))
+  := do
+  let i1 := Slice.len axes
+  if i < i1
+  then
+    let b := core.option.Option.is_none error
+    if b
+    then
+      let axis ← Slice.index_usize axes i
+      let i2 := alloc.vec.Vec.len self.modes
+      let (modes1, error1) ←
+        if axis >= i2
+        then ok (modes, some layout.LayoutError.OutOfBounds)
+        else
+          do
+          let m ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              layout.Mode) self.modes axis
+          let modes2 ← alloc.vec.Vec.push modes m
+          ok (modes2, error)
+      let i3 ← i + 1#usize
+      ok (cont (modes1, i3, error1))
+    else ok (done (modes, error))
+  else ok (done (modes, error))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::select]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.FlatLayout.select_loop
+  (self : layout.FlatLayout) (axes : Slice Std.Usize)
+  (modes : alloc.vec.Vec layout.Mode) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
+  Result ((alloc.vec.Vec layout.Mode) × (Option layout.LayoutError))
+  := do
+  loop
+    (fun (modes1, i1, error1) => layout.FlatLayout.select_loop.body self axes
+      modes1 i1 error1)
+    (modes, i, error)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::select]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.FlatLayout.select
+  (self : layout.FlatLayout) (axes : Slice Std.Usize) :
+  Result (core.result.Result layout.FlatLayout layout.LayoutError)
+  := do
+  let i := Slice.len axes
+  let modes := alloc.vec.Vec.with_capacity layout.Mode i
+  let (modes1, error) ←
+    layout.FlatLayout.select_loop self axes modes 0#usize none
+  match error with
+  | none => layout.FlatLayout.new modes1
+  | some why => ok (core.result.Result.Err why)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_projection]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.FlatLayout.row_major_projection_loop0.body
+  (v : alloc.vec.Vec layout.Mode) (src_strides : alloc.vec.Vec Std.U64)
+  (stride : Std.U64) (k : Std.Usize) (error : Option layout.LayoutError) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U64 × Std.Usize ×
+    (Option layout.LayoutError)) ((alloc.vec.Vec Std.U64) × (Option
+    layout.LayoutError)))
+  := do
+  if k > 0#usize
+  then
+    let b := core.option.Option.is_none error
+    if b
+    then
+      let k1 ← k - 1#usize
+      let m ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode)
+          v k1
+      if m.shape = 0#u64
+      then
+        ok (cont (src_strides, stride, k1, some layout.LayoutError.ZeroExtent))
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+            Std.U64) src_strides k1
+        let o ← lift (U64.checked_mul stride m.shape)
+        match o with
+        | none =>
+          let src_strides1 := index_mut_back stride
+          ok (cont (src_strides1, stride, k1, some
+            layout.LayoutError.Overflow))
+        | some next =>
+          let src_strides1 := index_mut_back stride
+          ok (cont (src_strides1, next, k1, error))
+    else ok (done (src_strides, error))
+  else ok (done (src_strides, error))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_projection]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.FlatLayout.row_major_projection_loop0
+  (v : alloc.vec.Vec layout.Mode) (src_strides : alloc.vec.Vec Std.U64)
+  (stride : Std.U64) (k : Std.Usize) (error : Option layout.LayoutError) :
+  Result ((alloc.vec.Vec Std.U64) × (Option layout.LayoutError))
+  := do
+  loop
+    (fun (src_strides1, stride1, k1, error1) =>
+      layout.FlatLayout.row_major_projection_loop0.body v src_strides1 stride1
+      k1 error1)
+    (src_strides, stride, k, error)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_projection]: loop body 1:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.FlatLayout.row_major_projection_loop1.body
+  (v : alloc.vec.Vec layout.Mode) (axes : Slice Std.Usize)
+  (error : Option layout.LayoutError) (dst_strides : alloc.vec.Vec Std.U64)
+  (dst_size : Std.U64) (j : Std.Usize) :
+  Result (ControlFlow ((Option layout.LayoutError) × (alloc.vec.Vec Std.U64)
+    × Std.U64 × Std.Usize) ((Option layout.LayoutError) × (alloc.vec.Vec
+    Std.U64) × Std.U64))
+  := do
+  if j > 0#usize
+  then
+    let b := core.option.Option.is_none error
+    if b
+    then
+      let j1 ← j - 1#usize
+      let axis ← Slice.index_usize axes j1
+      let i := alloc.vec.Vec.len v
+      if axis >= i
+      then
+        ok (cont (some layout.LayoutError.OutOfBounds, dst_strides, dst_size,
+          j1))
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+            Std.U64) dst_strides j1
+        let m ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            layout.Mode) v axis
+        let o ← lift (U64.checked_mul dst_size m.shape)
+        match o with
+        | none =>
+          let dst_strides1 := index_mut_back dst_size
+          ok (cont (some layout.LayoutError.Overflow, dst_strides1, dst_size,
+            j1))
+        | some next =>
+          let dst_strides1 := index_mut_back dst_size
+          ok (cont (error, dst_strides1, next, j1))
+    else ok (done (error, dst_strides, dst_size))
+  else ok (done (error, dst_strides, dst_size))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_projection]: loop 1:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.FlatLayout.row_major_projection_loop1
+  (v : alloc.vec.Vec layout.Mode) (axes : Slice Std.Usize)
+  (error : Option layout.LayoutError) (dst_strides : alloc.vec.Vec Std.U64)
+  (dst_size : Std.U64) (j : Std.Usize) :
+  Result ((Option layout.LayoutError) × (alloc.vec.Vec Std.U64) × Std.U64)
+  := do
+  loop
+    (fun (error1, dst_strides1, dst_size1, j1) =>
+      layout.FlatLayout.row_major_projection_loop1.body v axes error1
+      dst_strides1 dst_size1 j1)
+    (error, dst_strides, dst_size, j)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_projection]: loop body 2:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def layout.FlatLayout.row_major_projection_loop2.body
+  (v : alloc.vec.Vec layout.Mode) (axes : Slice Std.Usize)
+  (src_strides : alloc.vec.Vec Std.U64) (dst_strides : alloc.vec.Vec Std.U64)
+  (entries : alloc.vec.Vec layout.ProjectionAxis) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec layout.ProjectionAxis) × Std.Usize)
+    (alloc.vec.Vec layout.ProjectionAxis))
+  := do
+  let i1 := Slice.len axes
+  if i < i1
+  then
+    let axis ← Slice.index_usize axes i
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+        src_strides axis
+    let m ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode) v
+        axis
+    let i3 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+        dst_strides i
+    let entries1 ←
+      alloc.vec.Vec.push entries
+        ({ src_stride := i2, shape := m.shape, dst_stride := i3 } :
+        layout.ProjectionAxis)
+    let i4 ← i + 1#usize
+    ok (cont (entries1, i4))
+  else ok (done entries)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_projection]: loop 2:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rust_loop]
+def layout.FlatLayout.row_major_projection_loop2
+  (v : alloc.vec.Vec layout.Mode) (axes : Slice Std.Usize)
+  (src_strides : alloc.vec.Vec Std.U64) (dst_strides : alloc.vec.Vec Std.U64)
+  (entries : alloc.vec.Vec layout.ProjectionAxis) (i : Std.Usize) :
+  Result (alloc.vec.Vec layout.ProjectionAxis)
+  := do
+  loop
+    (fun (entries1, i1) => layout.FlatLayout.row_major_projection_loop2.body v
+      axes src_strides dst_strides entries1 i1)
+    (entries, i)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::row_major_projection]:
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+def layout.FlatLayout.row_major_projection
+  (self : layout.FlatLayout) (axes : Slice Std.Usize) :
+  Result (core.result.Result layout.AxisProjection layout.LayoutError)
+  := do
+  let i := alloc.vec.Vec.len self.modes
+  let src_strides ← alloc.vec.from_elem_global core.clone.CloneU64 1#u64 i
+  let k := alloc.vec.Vec.len self.modes
+  let (src_strides1, error) ←
+    layout.FlatLayout.row_major_projection_loop0 self.modes src_strides 1#u64 k
+      none
+  match error with
+  | none =>
+    let i1 := Slice.len axes
+    let dst_strides ← alloc.vec.from_elem_global core.clone.CloneU64 1#u64 i1
+    let j := Slice.len axes
+    let (error1, dst_strides1, dst_size) ←
+      layout.FlatLayout.row_major_projection_loop1 self.modes axes none
+        dst_strides 1#u64 j
+    match error1 with
+    | none =>
+      let i2 := Slice.len axes
+      let entries := alloc.vec.Vec.with_capacity layout.ProjectionAxis i2
+      let entries1 ←
+        layout.FlatLayout.row_major_projection_loop2 self.modes axes
+          src_strides1 dst_strides1 entries 0#usize
+      ok (core.result.Result.Ok
+        { axes := entries1, codomain_size := dst_size })
+    | some why => ok (core.result.Result.Err why)
+  | some why => ok (core.result.Result.Err why)
+
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::insert_mode]: loop body 0:
     Source: 'crates/rime-cute/src/layout.rs' -/
 @[rust_loop_body]

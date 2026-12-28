@@ -628,6 +628,18 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.layout.FlatLayout.crd2idx,
     proof := `Rime.Cute.flat_layout_crd2idx_spec
     domain := "every FlatLayout and flat index: exact colexicographical offset, strictly below cosize for all idx < size" },
+  { entry := `rime_cute.layout.FlatLayout.idx2crd,
+    proof := `Rime.Cute.flat_layout_idx2crd_spec
+    domain := "every FlatLayout and flat index: ZeroExtent iff not FlatLayoutOk; Ok coords gives exact colexicographical natural coordinates with evalCoordsPrefix(coords) = crd2idxPrefix(idx)" },
+  { entry := `rime_cute.layout.FlatLayout.row_major_idx2crd,
+    proof := `Rime.Cute.flat_layout_row_major_idx2crd_spec
+    domain := "every FlatLayout and flat index: ZeroExtent iff not FlatLayoutOk; Ok coords gives exact row-major coordinates (idx / prod_{j>k} shape[j]) % shape[k] and round-trips to idx for every idx < size(self) under compact row-major strides" },
+  { entry := `rime_cute.layout.FlatLayout.select,
+    proof := `Rime.Cute.flat_layout_select_spec
+    domain := "every FlatLayout and axis slice: exact OutOfBounds and ZeroExtent characterization; Ok sub is valid non-empty selected modes (normalized to [1:0] when axes is empty)" },
+  { entry := `rime_cute.layout.FlatLayout.row_major_projection,
+    proof := `Rime.Cute.flat_layout_row_major_projection_spec
+    domain := "every FlatLayout and axis slice: mutually exclusive rightmost-suffix ZeroExtent, OutOfBounds, and Overflow characterization; Ok proj satisfies AxisProjectionOk (discharging AxisProjection.project) with exact row-major src_stride, shape, dst_stride, and codomain_size" },
   { entry := `rime_cute.layout.FlatLayout.compact_col_major,
     proof := `Rime.Cute.flat_layout_compact_col_major_spec
     domain := "every shape slice: non-empty FlatLayoutOk with exact col-major prefix-product strides, cosize = size, and identity crd2idx on [0, size)" },
