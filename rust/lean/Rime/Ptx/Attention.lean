@@ -282,9 +282,9 @@ def wideLimit (dtype : codegen.ir.MmaDType) : Std.U32 :=
   | .Tf32 => 32#u32
   | _ => 128#u32
 
-/-- The shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`). -/
+/-- The shared memory of Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`). -/
 def hopperDqBufBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (walks_keys adds_dq _split ordered : Bool) (local_q hd dv : Nat) : Nat :=
+    (walks_keys adds_dq ordered : Bool) (local_q hd dv : Nat) : Nat :=
   match family with
   | .HopperWgmmaTma =>
     if walks_keys = false ∧ adds_dq = true ∧ ordered = false ∧
@@ -292,6 +292,10 @@ def hopperDqBufBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codege
     then alignedTileBytesNat .Tf32 (local_q * hd)
     else 0
   | _ => 0
+
+/-- Fitted Hopper dedicated `dQ` bytes (`hopper_fitted_dq_buf_bytes`): `dq_buf` when `base + dq_buf ≤ max_smem`, else `0`. -/
+def hopperFittedDqBufBytes (base dq_buf max_smem : Nat) : Nat :=
+  if dq_buf > 0 ∧ base + dq_buf ≤ max_smem then dq_buf else 0
 
 /-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide (a backward's at
 most 256, a forward's as wide as shared memory holds its tiles) and values `value_dim` wide, a part of which
@@ -1898,16 +1902,16 @@ private theorem wide_heads_spec (dtype : codegen.ir.MmaDType) (head_dim value_di
   unfold codegen.attention.plan.wide_heads
   cases dtype <;> simp only [bind_ok] <;> exact wide_heads_past _ head_dim value_dim
 
-/-- Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`), as `hopperDqBufBytes` has it. -/
+/-- Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`), as `hopperDqBufBytes` has it. -/
 @[step]
 private theorem hopper_dq_buf_bytes_spec
     (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (walks_keys adds_dq split ordered : Bool) (local_q head_dim value_dim : Std.U32) :
-    codegen.attention.plan.hopper_dq_buf_bytes family dtype walks_keys adds_dq split ordered
+    (walks_keys adds_dq ordered : Bool) (local_q head_dim value_dim : Std.U32) :
+    codegen.attention.plan.hopper_dq_buf_bytes family dtype walks_keys adds_dq ordered
       local_q head_dim value_dim ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok b => b.val = hopperDqBufBytes family dtype walks_keys adds_dq split ordered
+      | .Ok b => b.val = hopperDqBufBytes family dtype walks_keys adds_dq ordered
           local_q.val head_dim.val value_dim.val ⦄ := by
   unfold codegen.attention.plan.hopper_dq_buf_bytes
   cases family
@@ -1950,6 +1954,31 @@ private theorem hopper_dq_buf_bytes_spec
     · simp [hopperDqBufBytes, bind_ok]
   · simp [hopperDqBufBytes, bind_ok]
   · simp [hopperDqBufBytes, bind_ok]
+
+/-- Fitted Hopper dedicated `dQ` bytes (`hopper_fitted_dq_buf_bytes`), exact against `hopperFittedDqBufBytes`. -/
+@[step]
+private theorem hopper_fitted_dq_buf_bytes_spec (base_bytes dq_buf max_smem_bytes : Std.U32) :
+    codegen.attention.plan.hopper_fitted_dq_buf_bytes base_bytes dq_buf max_smem_bytes ⦃ r =>
+      r.val = hopperFittedDqBufBytes base_bytes.val dq_buf.val max_smem_bytes.val ⦄ := by
+  unfold codegen.attention.plan.hopper_fitted_dq_buf_bytes hopperFittedDqBufBytes
+  have h0 : (0#u32 : U32).val = 0 := by decide
+  by_cases hz : dq_buf = 0#u32
+  · simp only [hz, ↓reduceIte, WP.spec_ok, h0]; split_ifs <;> omega
+  · simp only [hz, ↓reduceIte]
+    by_cases hgt : base_bytes > max_smem_bytes
+    · simp only [hgt, ↓reduceIte, WP.spec_ok, h0]
+      have : max_smem_bytes.val < base_bytes.val := by scalar_tac
+      split_ifs <;> omega
+    · simp only [hgt, ↓reduceIte]
+      have hle : base_bytes.val ≤ max_smem_bytes.val := by scalar_tac
+      step as ⟨rem, hrem⟩
+      by_cases hfit : dq_buf ≤ rem
+      · simp only [hfit, ↓reduceIte, WP.spec_ok]
+        have : dq_buf.val ≤ rem.val := by scalar_tac
+        split_ifs <;> omega
+      · simp only [hfit, ↓reduceIte, WP.spec_ok, h0]
+        have : rem.val < dq_buf.val := by scalar_tac
+        split_ifs <;> omega
 
 @[step]
 private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
@@ -2819,6 +2848,48 @@ private theorem bwd_split_smem_spec (base : rime_ptx.rime_cute.storage.SmemStora
               exact ⟨hr5.1, Nat.max_le.mpr ⟨by omega, by omega⟩⟩
 
 @[step]
+private theorem bwd_tail_extra_spec
+    (smem : rime_ptx.rime_cute.storage.SmemStorage)
+    (cfg : codegen.attention.plan.PrefillTileConfig) (local_q : Std.U32)
+    (hsmem : PtxSmemStorageOk smem 1024) :
+    codegen.attention.plan.bwd_tail_extra smem cfg local_q ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok bytes =>
+        smem.end.val + bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ bytes.val ⦄ := by
+  unfold codegen.attention.plan.bwd_tail_extra
+  have h1 : (1#u32 : U32).val = 1 := rfl
+  step as ⟨rb, hrb⟩
+  cases rb with
+  | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+  | Ok bb =>
+    simp only [attn_try_branch_ok, bind_ok]
+    apply WP.spec_bind (smem_reserve_spec smem 1#u32 bb hsmem)
+    intro rs1 hrs1
+    cases rs1 with
+    | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+    | Ok s1 =>
+      simp only [attn_try_branch_ok, bind_ok]
+      step as ⟨rd, _⟩
+      cases rd with
+      | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+      | Ok dw =>
+        simp only [attn_try_branch_ok, bind_ok]
+        step as ⟨base, _⟩
+        step as ⟨db, _⟩
+        apply WP.spec_bind (smem_reserve_spec s1 1#u32 db hrs1.1)
+        intro rs2 hrs2
+        cases rs2 with
+        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+        | Ok s2 =>
+          simp only [attn_try_branch_ok, bind_ok]
+          step as ⟨bytes, hbytes⟩
+          rw [hbytes]
+          have h1a := hrs1.2.2; rw [h1, Nat.one_mul] at h1a
+          have h2a := hrs2.2.2; rw [h1, Nat.one_mul] at h2a
+          omega
+
+@[step]
 private theorem bwd_tail_smem_spec
     (smem dq_wb : rime_ptx.rime_cute.storage.SmemStorage)
     (cfg : codegen.attention.plan.PrefillTileConfig) (local_q p_bytes : Std.U32)
@@ -2832,68 +2903,13 @@ private theorem bwd_tail_smem_spec
         else smem.end.val) +
         (if ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities = true
           then p_bytes.val else 0) +
-        bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val +
-        hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-          cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val ≤ bytes.val ⦄ := by
+        bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ bytes.val ⦄ := by
   let goalBase :=
     (if cfg.walks_keys = true then
       max smem.end.val (dq_wb.end.val + local_q.val * (cfg.head_dim.val * 4 + 32))
     else smem.end.val) +
     (if ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities = true
       then p_bytes.val else 0)
-  have hband : ∀ (cur : rime_ptx.rime_cute.storage.SmemStorage), PtxSmemStorageOk cur 1024 → goalBase ≤ cur.end.val →
-      (do
-        let r3 ← codegen.attention.plan.band_scratch_bytes cfg.ordered_band cfg.walks_keys local_q cfg.block_kv
-        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-        match cf3 with
-        | core.ops.control_flow.ControlFlow.Continue val3 =>
-          let r4 ← codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype cfg.walks_keys
-            cfg.adds_query_grads cfg.split_grads cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-          match cf4 with
-          | core.ops.control_flow.ControlFlow.Continue val4 =>
-            let r5 ← codegen.attention.plan.smem_reserve_pair cur val3 val4
-            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-            match cf5 with
-            | core.ops.control_flow.ControlFlow.Continue val5 =>
-              let i ← rime_ptx.rime_cute.storage.SmemStorage.bytes val5
-              ok (core.result.Result.Ok i)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
-        match r with
-        | .Err _ => True
-        | .Ok bytes =>
-          goalBase +
-          bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val +
-          hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-            cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val ≤ bytes.val ⦄ := by
-    intro cur hcur hge
-    step as ⟨rb, hrb⟩
-    cases rb with
-    | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-    | Ok bb =>
-      simp only [attn_try_branch_ok, bind_ok]
-      step as ⟨rd, hrd⟩
-      cases rd with
-      | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-      | Ok db =>
-        simp only [attn_try_branch_ok, bind_ok]
-        apply WP.spec_bind (smem_reserve_pair_spec cur bb db hcur)
-        intro rp hrp
-        cases rp with
-        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-        | Ok out =>
-          simp only [attn_try_branch_ok, bind_ok]
-          step as ⟨bytes, hbytes⟩
-          rw [hbytes]
-          omega
   have howns : ∀ (cur : rime_ptx.rime_cute.storage.SmemStorage), PtxSmemStorageOk cur 1024 →
       (if cfg.walks_keys = true then
         max smem.end.val (dq_wb.end.val + local_q.val * (cfg.head_dim.val * 4 + 32))
@@ -2906,76 +2922,27 @@ private theorem bwd_tail_smem_spec
           let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let r3 ← codegen.attention.plan.band_scratch_bytes cfg.ordered_band cfg.walks_keys local_q cfg.block_kv
-            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let r4 ← codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype cfg.walks_keys
-                cfg.adds_query_grads cfg.split_grads cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val4 =>
-                let r5 ← codegen.attention.plan.smem_reserve_pair val2 val3 val4
-                let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-                match cf5 with
-                | core.ops.control_flow.ControlFlow.Continue val5 =>
-                  let i ← rime_ptx.rime_cute.storage.SmemStorage.bytes val5
-                  ok (core.result.Result.Ok i)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
+            codegen.attention.plan.bwd_tail_extra val2 cfg local_q
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
         else
-          let r3 ← codegen.attention.plan.band_scratch_bytes cfg.ordered_band cfg.walks_keys local_q cfg.block_kv
-          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-          match cf3 with
-          | core.ops.control_flow.ControlFlow.Continue val3 =>
-            let r4 ← codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype cfg.walks_keys
-              cfg.adds_query_grads cfg.split_grads cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-            match cf4 with
-            | core.ops.control_flow.ControlFlow.Continue val4 =>
-              let r5 ← codegen.attention.plan.smem_reserve_pair cur val3 val4
-              let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-              match cf5 with
-              | core.ops.control_flow.ControlFlow.Continue val5 =>
-                let i ← rime_ptx.rime_cute.storage.SmemStorage.bytes val5
-                ok (core.result.Result.Ok i)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
+          codegen.attention.plan.bwd_tail_extra cur cfg local_q) ⦃ r =>
         match r with
         | .Err _ => True
         | .Ok bytes =>
-          goalBase +
-          bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val +
-          hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-            cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val ≤ bytes.val ⦄ := by
+          goalBase + bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ bytes.val ⦄ := by
     intro cur hcur hge
     apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim cfg.value_dim
       cfg.key_grads cfg.keeps_probabilities)
     intro owns howns_eq
     cases owns
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      apply hband cur hcur
-      dsimp only [goalBase]
-      rw [← howns_eq]
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      omega
+      apply WP.spec_mono (bwd_tail_extra_spec cur cfg local_q hcur)
+      intro r hr; cases r with
+      | Err _ => trivial
+      | Ok bytes =>
+        dsimp only [goalBase]; rw [← howns_eq]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
     · simp only [↓reduceIte]
       apply WP.spec_bind (smem_reserve_spec cur 1#u32 p_bytes hcur)
       intro rp hrp
@@ -2983,13 +2950,13 @@ private theorem bwd_tail_smem_spec
       | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
       | Ok cur1 =>
         simp only [attn_try_branch_ok, bind_ok]
-        apply hband cur1 hrp.1
-        have h1 : (1#u32 : U32).val = 1 := rfl
-        have hle := hrp.2.2; rw [h1, Nat.one_mul] at hle
-        dsimp only [goalBase]
-        rw [← howns_eq]
-        simp only [↓reduceIte]
-        omega
+        apply WP.spec_mono (bwd_tail_extra_spec cur1 cfg local_q hrp.1)
+        intro r hr; cases r with
+        | Err _ => trivial
+        | Ok bytes =>
+          have h1 : (1#u32 : U32).val = 1 := rfl
+          have hle := hrp.2.2; rw [h1, Nat.one_mul] at hle
+          dsimp only [goalBase]; rw [← howns_eq]; simp only [↓reduceIte]; omega
   unfold codegen.attention.plan.bwd_tail_smem
   split
   · rename_i hwk
@@ -3884,7 +3851,7 @@ private theorem try_prefill_candidate_spec
             { family := facts.family, is_bwd := false, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
               one_tile, walks_keys := false, key_grads := true, query_grads := true, adds_query_grads := false,
               keeps_probabilities := keeps, staged_key_bytes := staged, values_in_key, split_grads := split,
-              ordered_band := false } rfl)
+              ordered_band := false, max_smem_bytes := facts.max_smem_bytes } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -3905,7 +3872,8 @@ private theorem try_prefill_candidate_spec
               one_tile, walks_keys := wk, key_grads := makes.key_grads,
               query_grads := makesGradients makes,
               adds_query_grads := makes.adds_query_grads, keeps_probabilities := keeps, staged_key_bytes := staged,
-              values_in_key, split_grads := split, ordered_band := makes.ordered_band } rfl)
+              values_in_key, split_grads := split, ordered_band := makes.ordered_band,
+              max_smem_bytes := facts.max_smem_bytes } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]

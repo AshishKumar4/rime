@@ -2717,6 +2717,31 @@ fn validated_gqa_splits(gqa_raw: u32, surface: AttentionCostSurface) -> Option<u
     }
 }
 
+/// Charges global atomic reduction work for backward `dQ` and GQA-split `dK`/`dV` writes according to the
+/// emitted instruction route: TMA `cp.reduce.async.bulk.tensor` (`bulk_reductions` in bytes), Blackwell
+/// `red.global.add.v4.f32` (`quad_reductions` in 512 B warp requests + lane `control`), Hopper/SM120
+/// `red.global.add.v2.f32` (`pair_reductions` in 256 B warp requests), or Ampere scalar `red.global.add.f32`
+/// (`global_reductions` in 128 B warp requests).
+fn charge_bwd_global_reductions(work: &mut Work, family: NvidiaIsaFamily, bytes: f64, bulk: bool) {
+    if bytes <= 0.0 {
+        return;
+    }
+    if bulk {
+        work.bulk_reductions += bytes;
+        return;
+    }
+    match family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            work.quad_reductions += bytes / 512.0;
+            work.control += bytes / 16.0;
+        }
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+            work.pair_reductions += bytes / 256.0;
+        }
+        NvidiaIsaFamily::AmpereAdaMmaSync => work.global_reductions += bytes / 128.0,
+    }
+}
+
 /// What a prefill backward of `plan` makes the device do: walks query tiles per key tile (× GQA ratio) issuing up to
 /// 5 contractions (`S`, `dP`, `dV`, `dK`, `dQ`), softmax exponentials, `P`/`dS` SMEM staging, and `dQ` reductions.
 fn backward_attention_work_with_grid(
@@ -2917,21 +2942,19 @@ fn backward_attention_work_with_grid(
         + held_bytes * gqa_split_f
         + dk_dv_l2
         + dq_l2_bytes;
+    if !walks_keys && makes.query_grads && makes.adds_query_grads && dq_l2_bytes > 0.0 {
+        let dq_bulk = crate::codegen::attention::hopper_reduces_dq(
+            plan.family,
+            req.dtype,
+            plan.block_q,
+            plan.head_dim,
+            plan.value_dim,
+            req.split_grads,
+        );
+        charge_bwd_global_reductions(&mut work, plan.family, dq_l2_bytes, dq_bulk);
+    }
     if gqa_splits > 1 && dk_dv_l2 > 0.0 {
-        // `rime-facts` prices `pair_reductions` / `global_reductions` in 32-lane warp requests
-        // (`256 B` per `v2.f32` warp request, `128 B` per `f32` warp request); Blackwell `red.global.add.v4.f32`
-        // issues `16 B` per lane (`512 B` per 32-lane warp), charged in lane units via `work.control` -> `work.issued()`
-        // (and recorded in `work.quad_reductions`, distinct from unrated TMA `bulk_reductions`).
-        match plan.family {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-                work.quad_reductions += dk_dv_l2 / 512.0;
-                work.control += dk_dv_l2 / 16.0;
-            }
-            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-                work.pair_reductions += dk_dv_l2 / 256.0;
-            }
-            NvidiaIsaFamily::AmpereAdaMmaSync => work.global_reductions += dk_dv_l2 / 128.0,
-        }
+        charge_bwd_global_reductions(&mut work, plan.family, dk_dv_l2, false);
     }
     let p_stage_bytes = if dq_tmem_ds {
         0.0
@@ -5481,8 +5504,12 @@ mod tests {
             expected_issue_delta,
         );
         assert!(
-            (w_bw2.quad_reductions - expected_dk_dv_l2 / 512.0).abs() < 1.0,
-            "Blackwell quad_reductions must match warp request count",
+            w_bw1.quad_reductions > 0.0
+                && ((w_bw2.quad_reductions - w_bw1.quad_reductions) - expected_dk_dv_l2 / 512.0).abs() < 1.0,
+            "Blackwell quad_reductions must charge both dQ (base={}) and dKV delta ({} vs expected {})",
+            w_bw1.quad_reductions,
+            w_bw2.quad_reductions - w_bw1.quad_reductions,
+            expected_dk_dv_l2 / 512.0,
         );
     }
 
@@ -6743,13 +6770,15 @@ mod tests {
 
         // Hopper wide-head (`D=Dv=256`, 64x64) two-walk pricing agrees with `bwd::hopper_bwd_two_walk_wide`:
         // spans+dropout triggers two sequential walks (`2x S`, `2x` chain barriers/copies), strictly raising
-        // work, analytic seconds, and the CM02 quote over bare `(false, false)`.
+        // work, analytic seconds, and the CM02 quote over bare `(false, false)` (tested on two-pass `dKV`
+        // where `dQ` TMA `bulk_reductions` at 11.8 B/clk/SM do not mask the tensor/L2 roofline).
         let wide_h100 = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillBackward,
             head_dim: 256,
             value_dim: 256,
             requested_block_q: 64,
             requested_block_kv: 64,
+            makes: BackwardMakes { query_grads: false, adds_query_grads: false, ..GRADIENTS_MADE },
             ..base
         };
         let wide_plan = derive_attention_plan(wide_h100, sm90).unwrap();
@@ -7838,9 +7867,91 @@ mod tests {
             }
         }
 
-        // 2. Hopper `sm_90a` BF16 `D=128` `split_grads=true` `64x128 st=2` fits within 228 KiB opt-in SMEM
-        //    with its dedicated `dQ` staging buffer (`225 KiB <= 227 KiB`).
+        // 2. Exact `dQ` global reduction accounting across all routes (shared with `dKV`):
+        //    - Full 128x128 D=128 Blackwell pair (`gqa_splits=1`): 65,536 B -> 128 quad_reductions + 4096 control lanes.
+        //    - Hopper `reduces_dq` (`D=Dv=128`): TMA `bulk_reductions == dq_l2`, zero `pair_reductions`.
+        //    - Hopper non-TMA fallback (`D=128, Dv=64, !split_grads`): `pair_reductions == dq_l2 / 256`, zero `bulk_reductions`.
+        //    - Ampere `sm_80`: scalar `global_reductions == dq_l2 / 128`.
+        let unit_pair_spec = AttentionCodegenSpec {
+            symbol: "pair_unit_128".into(),
+            target_sm: TargetSm::Sm103a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 128,
+            head_dim: 128,
+            value_dim: 128,
+            stages: 1,
+            cluster_ctas: 2,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: true,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let unit_pair_plan = plan_attention_with_facts(&unit_pair_spec, sm103).unwrap().to_launch_plan();
+        let unit_bwd_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 128,
+            seq_kv: 128,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 128,
+            value_dim: 128,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 128,
+            requested_block_kv: 128,
+            requested_stages: 1,
+            requested_splits: 1,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let (unit_pair_w, _) =
+            backward_attention_work_with_grid(&unit_bwd_req, &unit_pair_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+        assert_eq!(unit_pair_w.quad_reductions, 128.0);
+        assert_eq!(unit_pair_w.control, 4096.0);
+
         let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let h_bulk_req = AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, ..unit_bwd_req };
+        let h_bulk_plan = derive_attention_plan(h_bulk_req, sm90).unwrap();
+        let (h_bulk_w, _) =
+            backward_attention_work_with_grid(&h_bulk_req, &h_bulk_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+        let h_dq_bytes = 4.0 * 64.0 * 128.0 * 4.0;
+        assert_eq!(h_bulk_w.bulk_reductions, h_dq_bytes);
+        assert_eq!(h_bulk_w.pair_reductions, 0.0);
+
+        let h_pair_req = AttentionPlanRequest { value_dim: 64, ..h_bulk_req };
+        let h_pair_plan = derive_attention_plan(h_pair_req, sm90).unwrap();
+        let (h_pair_w, _) =
+            backward_attention_work_with_grid(&h_pair_req, &h_pair_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+        assert_eq!(h_pair_w.bulk_reductions, 0.0);
+        assert_eq!(h_pair_w.pair_reductions, h_dq_bytes / 256.0);
+
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let a_plan = derive_attention_plan(h_bulk_req, sm80).unwrap();
+        let (a_w, _) =
+            backward_attention_work_with_grid(&h_bulk_req, &a_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+        assert_eq!(a_w.global_reductions, h_dq_bytes / 128.0);
+
+        // 3. Hopper `sm_90a` optional dedicated `dQ` staging fits when room remains (`64x128 D=128 st=2 split_grads`:
+        //    1 KiB hdr + 64 held + 2*(16+32) ring + 32 P/dS + 32 dQ = 225 KiB <= 227 KiB) and falls back to
+        //    stage-`t` reuse when tight pins leave no room (`64x128 D=Dv=96 st=4 split_grads B64`: 225 KiB, NOT 249 KiB).
         let hopper_sg = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillBackward,
             dtype: MmaDType::Bf16,
@@ -7870,6 +7981,70 @@ mod tests {
         };
         let h_plan = derive_attention_plan(hopper_sg, sm90).expect("Hopper 64x128 st=2 split_grads must fit");
         assert_eq!((h_plan.block_q, h_plan.block_kv, h_plan.stages, h_plan.threads_per_block), (64, 128, 2, 384));
-        assert!(h_plan.smem_bytes <= sm90.max_smem_bytes);
+        assert_eq!(h_plan.smem_bytes, 225 * 1024, "dedicated 32 KiB dQ buffer must be reserved over 193 KiB base");
+
+        let tight_req = AttentionPlanRequest {
+            head_dim: 96,
+            value_dim: 96,
+            mask: AttentionMask::Full,
+            requested_stages: 4,
+            ..hopper_sg
+        };
+        let tight_plan = derive_attention_plan(tight_req, sm90)
+            .expect("Hopper 64x128 D=96 st=4 split_grads must stay admissible via stage reuse");
+        assert_eq!(tight_plan.smem_bytes, 225 * 1024, "must omit 24 KiB optional dQ buffer instead of rejecting 249 KiB");
+        let tight_spec = AttentionCodegenSpec {
+            symbol: "hopper_d96_st4_stage_reuse".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 128,
+            head_dim: 96,
+            value_dim: 96,
+            stages: 4,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B64,
+            surface: AttentionSurface { split_grads: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let tight_gen = crate::codegen::attention::emit_attention_ptx_with_facts(&tight_spec, sm90)
+            .expect("Hopper 64x128 D=96 st=4 split_grads B64 must emit and audit cleanly");
+        assert_eq!(tight_gen.smem_bytes, 225 * 1024);
+
+        // 4. `PlannedAttentionKernel::to_launch_plan` matches output-form delta (1 stage, vector when `!accurate`).
+        for accurate in [false, true] {
+            let delta_spec = AttentionCodegenSpec {
+                symbol: "delta_to_plan".into(),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 128,
+                head_dim: 128,
+                value_dim: 128,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { delta: true, dq_only: true, accurate, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let lp = plan_attention_with_facts(&delta_spec, sm103).unwrap().to_launch_plan();
+            assert_eq!((lp.uses_tensor_core, lp.stages, lp.block_kv), (accurate, 1, 64));
+        }
     }
 }

@@ -2864,123 +2864,143 @@ fn attention_forward_handles_zero_and_negative_scales_under_causal_mask() {
 #[test]
 fn attention_bwd_wide_split_grads_with_skipped_bit_tiles_keeps_passes_apart() {
     let (gpu, mut stream, target) = device();
-    let (b, h, sq, skv, d) = (1usize, 1usize, 128usize, 64usize, 256usize);
-    let q_host = filled(h * sq * d, 31);
-    let k_host = filled(h * skv * d, 37);
-    let v_host = filled(h * skv * d, 41);
-    let do_host = filled(h * sq * d, 43);
-    // Only queries 0..64 see keys 0..64 (bit word 0 and 1 = 0xFFFF_FFFF); queries 64..128 see no keys (skipped tile!).
-    let start_host = vec![0i32; b * sq];
-    let end_host = vec![skv as i32; b * sq];
-    let words = skv.div_ceil(32);
-    let mut bits_host = vec![0i32; b * words * sq];
-    for w in 0..words {
-        for qi in 0..64 {
-            bits_host[w * sq + qi] = -1i32;
+    let (b, h) = (1usize, 1usize);
+    // Cover both wide `two_walk_wide` (`D=256, st=1`) and narrow Hopper-overlapped `overlapped_next`
+    // (`D=64, st=3`, 5 active tiles with skipped gaps wrapping the 3-stage ring).
+    for (tag, sq, skv, d, stages, active_tiles) in [
+        ("wide", 128usize, 64usize, 256usize, 1u32, &[0usize][..]),
+        ("overlapped", 448, 64, 64, 3, &[0, 2, 3, 5, 6][..]),
+    ] {
+        let q_host = filled(h * sq * d, 31);
+        let k_host = filled(h * skv * d, 37);
+        let v_host = filled(h * skv * d, 41);
+        let do_host = filled(h * sq * d, 43);
+        let start_host = vec![0i32; b * sq];
+        let end_host = vec![skv as i32; b * sq];
+        let words = skv.div_ceil(32);
+        let mut bits_host = vec![0i32; b * words * sq];
+        let mut active_q = vec![false; sq];
+        for &tile in active_tiles {
+            for qi in tile * 64..((tile + 1) * 64).min(sq) {
+                active_q[qi] = true;
+                for w in 0..words {
+                    bits_host[w * sq + qi] = -1i32;
+                }
+            }
         }
-    }
-    let scale_nat = (d as f64).powf(-0.5);
-    let scale_log2e = (scale_nat * std::f64::consts::LOG2_E) as f32;
+        let scale_nat = (d as f64).powf(-0.5);
+        let scale_log2e = (scale_nat * std::f64::consts::LOG2_E) as f32;
 
-    // Exact reference in f64 over visible pairs (only qi < 64 sees keys 0..64).
-    let mut lse_host = vec![f32::NEG_INFINITY; b * h * sq];
-    let mut drow_host = vec![0.0f32; b * h * sq];
-    let mut want_dq = vec![0.0f64; sq * d];
-    let mut want_dk = vec![0.0f64; skv * d];
-    let mut want_dv = vec![0.0f64; skv * d];
-    for qi in 0..64 {
-        let mut logits = vec![0.0f64; skv];
-        let mut m = f64::NEG_INFINITY;
-        for ki in 0..skv {
-            let mut s = 0.0f64;
-            for c in 0..d {
-                s += bf16(f64::from(q_host[qi * d + c])) * bf16(f64::from(k_host[ki * d + c]));
+        // Exact reference in f64 over visible pairs.
+        let mut lse_host = vec![f32::NEG_INFINITY; b * h * sq];
+        let mut drow_host = vec![0.0f32; b * h * sq];
+        let mut want_dq = vec![0.0f64; sq * d];
+        let mut want_dk = vec![0.0f64; skv * d];
+        let mut want_dv = vec![0.0f64; skv * d];
+        for qi in 0..sq {
+            if !active_q[qi] {
+                continue;
             }
-            logits[ki] = s * scale_nat;
-            m = m.max(logits[ki]);
-        }
-        let mut denom = 0.0f64;
-        let mut probs = vec![0.0f64; skv];
-        for ki in 0..skv {
-            probs[ki] = (logits[ki] - m).exp();
-            denom += probs[ki];
-        }
-        lse_host[qi] = ((m + denom.ln()) * std::f64::consts::LOG2_E) as f32;
-        let mut out_q = vec![0.0f64; d];
-        for ki in 0..skv {
-            probs[ki] /= denom;
+            let mut logits = vec![0.0f64; skv];
+            let mut m = f64::NEG_INFINITY;
+            for ki in 0..skv {
+                let mut s = 0.0f64;
+                for c in 0..d {
+                    s += bf16(f64::from(q_host[qi * d + c])) * bf16(f64::from(k_host[ki * d + c]));
+                }
+                logits[ki] = s * scale_nat;
+                m = m.max(logits[ki]);
+            }
+            let mut denom = 0.0f64;
+            let mut probs = vec![0.0f64; skv];
+            for ki in 0..skv {
+                probs[ki] = (logits[ki] - m).exp();
+                denom += probs[ki];
+            }
+            lse_host[qi] = ((m + denom.ln()) * std::f64::consts::LOG2_E) as f32;
+            let mut out_q = vec![0.0f64; d];
+            for ki in 0..skv {
+                probs[ki] /= denom;
+                for c in 0..d {
+                    out_q[c] += probs[ki] * bf16(f64::from(v_host[ki * d + c]));
+                }
+            }
+            let mut drow = 0.0f64;
             for c in 0..d {
-                out_q[c] += probs[ki] * bf16(f64::from(v_host[ki * d + c]));
+                drow += f64::from(do_host[qi * d + c]) * out_q[c];
+            }
+            drow_host[qi] = drow as f32;
+            for ki in 0..skv {
+                let mut dp = 0.0f64;
+                for c in 0..d {
+                    dp += f64::from(do_host[qi * d + c]) * bf16(f64::from(v_host[ki * d + c]));
+                }
+                let ds = probs[ki] * (dp - drow) * scale_nat;
+                for c in 0..d {
+                    want_dv[ki * d + c] += probs[ki] * f64::from(do_host[qi * d + c]);
+                    want_dk[ki * d + c] += ds * bf16(f64::from(q_host[qi * d + c]));
+                    want_dq[qi * d + c] += ds * bf16(f64::from(k_host[ki * d + c]));
+                }
             }
         }
-        let mut drow = 0.0f64;
-        for c in 0..d {
-            drow += f64::from(do_host[qi * d + c]) * out_q[c];
-        }
-        drow_host[qi] = drow as f32;
-        for ki in 0..skv {
-            let mut dp = 0.0f64;
-            for c in 0..d {
-                dp += f64::from(do_host[qi * d + c]) * bf16(f64::from(v_host[ki * d + c]));
-            }
-            let ds = probs[ki] * (dp - drow) * scale_nat;
-            for c in 0..d {
-                want_dv[ki * d + c] += probs[ki] * f64::from(do_host[qi * d + c]);
-                want_dk[ki * d + c] += ds * bf16(f64::from(q_host[qi * d + c]));
-                want_dq[qi * d + c] += ds * bf16(f64::from(k_host[ki * d + c]));
-            }
-        }
-    }
 
-    let surface = AttentionSurface {
-        layout: AttentionLayout::Bshd,
-        heads: h as u32,
-        spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
-        split_grads: true,
-        ..AttentionSurface::default()
-    };
-    let spec = AttentionCodegenSpec {
-        symbol: "wide_split_skip_bits_bwd".into(),
-        target_sm: target,
-        direction: AttentionDirection::BackwardDkvDq,
-        dtype: MmaDType::Bf16,
-        block_q: if matches!(family(target, MmaDType::Bf16), NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) { 32 } else { 64 },
-        block_kv: if matches!(family(target, MmaDType::Bf16), NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) { 32 } else { 64 },
-        head_dim: d as u32,
-        value_dim: d as u32,
-        stages: 1,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_cta_group_2: false,
-        uses_pdl: false,
-        mask: AttentionMask::Full,
-        softcap: false,
-        gqa_ratio: 1,
-        swizzle: derive_gemm_swizzle(family(target, MmaDType::Bf16), MmaDType::Bf16, d as u32),
-        surface,
-        kv_splits: 1,
-        packed_heads: 1,
-    };
-    let bwd = load(&gpu, &emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit wide skip_bits: {e}")));
-    let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, h, d]), &q_host, MmaDType::Bf16);
-    let k = upload_as(&gpu, &mut stream, &sizes(&[b, skv, h, d]), &k_host, MmaDType::Bf16);
-    let v = upload_as(&gpu, &mut stream, &sizes(&[b, skv, h, d]), &v_host, MmaDType::Bf16);
-    let d_out = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, sq, h, d]), &do_host).unwrap();
-    let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, h, sq]), &lse_host).unwrap();
-    let tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, h, sq])).unwrap();
-    let drow = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, h, sq]), &drow_host).unwrap();
-    let dq = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, sq, h, d])).unwrap();
-    let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, h, d])).unwrap();
-    let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, h, d])).unwrap();
-    let st = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &start_host).unwrap();
-    let en = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &end_host).unwrap();
-    let bt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, words, sq]), &bits_host).unwrap();
-    stream
-        .run(bwd.launch(&[&q, &k, &v, &d_out, &lse, &tail, &drow, &dq, &st, &en, &bt], &[&dq, &dk, &dv], &[Scalar::F32(scale_log2e)]).unwrap())
-        .unwrap();
-    assert_near("wide split_grads skip_bits dV", &values(&mut stream, &dv), &want_dv, 0.02);
-    assert_near("wide split_grads skip_bits dK", &values(&mut stream, &dk), &want_dk, 0.02);
-    assert_near("wide split_grads skip_bits dQ", &values(&mut stream, &dq), &want_dq, 0.02);
+        let surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: h as u32,
+            spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+            split_grads: true,
+            ..AttentionSurface::default()
+        };
+        let tile = if d > 128
+            && matches!(family(target, MmaDType::Bf16), NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+        {
+            32
+        } else {
+            64
+        };
+        let spec = AttentionCodegenSpec {
+            symbol: format!("{tag}_split_skip_bits_bwd"),
+            target_sm: target,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: tile,
+            block_kv: tile,
+            head_dim: d as u32,
+            value_dim: d as u32,
+            stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: derive_gemm_swizzle(family(target, MmaDType::Bf16), MmaDType::Bf16, d as u32),
+            surface,
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let bwd = load(&gpu, &emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {tag} skip_bits: {e}")));
+        let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, h, d]), &q_host, MmaDType::Bf16);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[b, skv, h, d]), &k_host, MmaDType::Bf16);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[b, skv, h, d]), &v_host, MmaDType::Bf16);
+        let d_out = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, sq, h, d]), &do_host).unwrap();
+        let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, h, sq]), &lse_host).unwrap();
+        let tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, h, sq])).unwrap();
+        let drow = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, h, sq]), &drow_host).unwrap();
+        let dq = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, sq, h, d])).unwrap();
+        let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, h, d])).unwrap();
+        let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, h, d])).unwrap();
+        let st = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &start_host).unwrap();
+        let en = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &end_host).unwrap();
+        let bt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, words, sq]), &bits_host).unwrap();
+        stream
+            .run(bwd.launch(&[&q, &k, &v, &d_out, &lse, &tail, &drow, &dq, &st, &en, &bt], &[&dq, &dk, &dv], &[Scalar::F32(scale_log2e)]).unwrap())
+            .unwrap();
+        assert_near(&format!("{tag} split_grads skip_bits dV"), &values(&mut stream, &dv), &want_dv, 0.02);
+        assert_near(&format!("{tag} split_grads skip_bits dK"), &values(&mut stream, &dk), &want_dk, 0.02);
+        assert_near(&format!("{tag} split_grads skip_bits dQ"), &values(&mut stream, &dq), &want_dq, 0.02);
+    }
 }
 
 /// Vector `DecodeDirect` with head-major pages (`page_size=16`), 1-run `spans`, `softcap=0.5`, and head `sinks`

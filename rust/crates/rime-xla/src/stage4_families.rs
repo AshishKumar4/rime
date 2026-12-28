@@ -2567,6 +2567,7 @@ fn build_family_plan(
                                         values_in_key: surface.values_in_key,
                                         split_grads: surface.split_grads,
                                         ordered_band: surface.orders_band_grads(),
+                                        max_smem_bytes: facts.max_smem_bytes,
                                     })
                                 };
                                 let Ok(res) = resources else {
@@ -4676,7 +4677,9 @@ mod tests {
             );
 
             // Full-occupancy causal D=256 split_grads RoPE (`B=8, S=512, Hq=16, Hkv=4` -> 256 CTAs):
-            // 1-pass wins on CM02 (1 launch, `zeroed_output_indices = [0]`).
+            // on Blackwell (`sm_100`), 1-pass wins on CM02 (`zeroed_output_indices = [0]`), while on Hopper
+            // (`sm_90`) pricing `dQ` TMA `bulk_reductions` beside `two_walk_wide` lets 2-pass compete cleanly;
+            // pinning 1-pass (`64x64 st=1`) still compiles with `zeroed_output_indices = [0]` on both targets.
             let make_short_ops = |laid: bool| {
                 vec![
                     tensor(Dtype::Bf16, &[8, 512, 16, 256], laid),
@@ -4729,9 +4732,35 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("short d256 rope compile");
-            assert_row_support_launches(&short_compiled, 1, 1, 4 * 8 * 512);
-            let want_zeroed = if short_surf.gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
-            assert_eq!(short_compiled.launches[1].zeroed_output_indices, want_zeroed);
+            if sm_major >= 10 {
+                assert!(!short_surf.separate_dq, "Blackwell causal S=512 D=256 split_grads RoPE selects 1-pass");
+                assert_row_support_launches(&short_compiled, 1, 1, 4 * 8 * 512);
+                let want_zeroed = if short_surf.gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
+                assert_eq!(short_compiled.launches[1].zeroed_output_indices, want_zeroed);
+            } else {
+                assert_row_support_launches(&short_compiled, 1, 2, 4 * 8 * 512);
+                let mut pin1_req = short_req.clone();
+                pin1_req.attrs.extend([
+                    ("block_q".into(), AttrValue::I64(64)),
+                    ("block_kv".into(), AttrValue::I64(64)),
+                    ("stages".into(), AttrValue::I64(1)),
+                ]);
+                let PlanOutcome::Accepted(pin1_plan) = plan_region(&pin1_req).expect("pinned 1-pass plan") else {
+                    panic!("Hopper pinned 1-pass causal S=512 D=256 split_grads RoPE must be admitted");
+                };
+                let pin1_compiled = compile_kernel(&CompileKernelRequest {
+                    backend_config: pin1_plan.backend_config,
+                    target,
+                    operands: make_short_ops(true),
+                    results: make_short_rets(true),
+                    output_aliases: pin1_plan.output_aliases,
+                    ptxas_path: None,
+                    scratch_dir: None,
+                })
+                .expect("pinned 1-pass compile");
+                assert_row_support_launches(&pin1_compiled, 1, 1, 4 * 8 * 512);
+                assert_eq!(pin1_compiled.launches[1].zeroed_output_indices, vec![0]);
+            }
 
             // Deterministic mode keeps prep + two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
             let mut det_req = req;

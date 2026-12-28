@@ -6191,9 +6191,8 @@ def codegen.attention.plan.wide_heads
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.hopper_dq_buf_bytes
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-  (walks_keys : Bool) (adds_query_grads : Bool) (_split_grads : Bool)
-  (ordered_band : Bool) (local_q : Std.U32) (head_dim : Std.U32)
-  (value_dim : Std.U32) :
+  (walks_keys : Bool) (adds_query_grads : Bool) (ordered_band : Bool)
+  (local_q : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
   := do
   let is_hopper ←
@@ -6229,6 +6228,23 @@ def codegen.attention.plan.hopper_dq_buf_bytes
                   codegen.ir.MmaDType.Tf32 v
       else ok (core.result.Result.Ok 0#u32)
   else ok (core.result.Result.Ok 0#u32)
+
+/-- [rime_ptx::codegen::attention::plan::hopper_fitted_dq_buf_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.hopper_fitted_dq_buf_bytes
+  (base_bytes : Std.U32) (dq_buf : Std.U32) (max_smem_bytes : Std.U32) :
+  Result Std.U32
+  := do
+  if dq_buf = 0#u32
+  then ok 0#u32
+  else
+    if base_bytes > max_smem_bytes
+    then ok 0#u32
+    else
+      let i ← max_smem_bytes - base_bytes
+      if dq_buf <= i
+      then ok dq_buf
+      else ok 0#u32
 
 /-- [rime_ptx::codegen::attention::plan::smem_cursor_1024]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -6395,6 +6411,57 @@ def codegen.attention.plan.owns_probability_tile
     else ok false
   else ok false
 
+/-- [rime_ptx::codegen::attention::plan::bwd_tail_extra]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.bwd_tail_extra
+  (smem : rime_cute.storage.SmemStorage)
+  (cfg : codegen.attention.plan.PrefillTileConfig) (local_q : Std.U32) :
+  Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
+  := do
+  let r ←
+    codegen.attention.plan.band_scratch_bytes cfg.ordered_band cfg.walks_keys
+      local_q cfg.block_kv
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← codegen.attention.plan.smem_reserve smem 1#u32 val
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let r2 ←
+        codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype
+          cfg.walks_keys cfg.adds_query_grads cfg.ordered_band local_q
+          cfg.head_dim cfg.value_dim
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let base_bytes ← rime_cute.storage.SmemStorage.bytes val1
+        let dq_buf ←
+          codegen.attention.plan.hopper_fitted_dq_buf_bytes base_bytes val2
+            cfg.max_smem_bytes
+        let r3 ← codegen.attention.plan.smem_reserve val1 1#u32 dq_buf
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let i ← rime_cute.storage.SmemStorage.bytes val3
+          ok (core.result.Result.Ok i)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Std.U32 (core.convert.FromSame
+            codegen.attention.plan.AttentionPlanError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Std.U32 (core.convert.FromSame
+          codegen.attention.plan.AttentionPlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.U32 (core.convert.FromSame
+        codegen.attention.plan.AttentionPlanError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError)
+      residual
+
 /-- [rime_ptx::codegen::attention::plan::bwd_tail_smem]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.bwd_tail_smem
@@ -6436,77 +6503,12 @@ def codegen.attention.plan.bwd_tail_smem
               let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let r3 ←
-                  codegen.attention.plan.band_scratch_bytes cfg.ordered_band
-                    cfg.walks_keys local_q cfg.block_kv
-                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                match cf3 with
-                | core.ops.control_flow.ControlFlow.Continue val3 =>
-                  let r4 ←
-                    codegen.attention.plan.hopper_dq_buf_bytes cfg.family
-                      cfg.dtype cfg.walks_keys cfg.adds_query_grads
-                      cfg.split_grads cfg.ordered_band local_q cfg.head_dim
-                      cfg.value_dim
-                  let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                  match cf4 with
-                  | core.ops.control_flow.ControlFlow.Continue val4 =>
-                    let r5 ←
-                      codegen.attention.plan.smem_reserve_pair val2 val3 val4
-                    let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-                    match cf5 with
-                    | core.ops.control_flow.ControlFlow.Continue val5 =>
-                      let i ← rime_cute.storage.SmemStorage.bytes val5
-                      ok (core.result.Result.Ok i)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        Std.U32 (core.convert.FromSame
-                        codegen.attention.plan.AttentionPlanError) residual
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      Std.U32 (core.convert.FromSame
-                      codegen.attention.plan.AttentionPlanError) residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    Std.U32 (core.convert.FromSame
-                    codegen.attention.plan.AttentionPlanError) residual
+                codegen.attention.plan.bwd_tail_extra val2 cfg local_q
               | core.ops.control_flow.ControlFlow.Break residual =>
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                   Std.U32 (core.convert.FromSame
                   codegen.attention.plan.AttentionPlanError) residual
-            else
-              let r2 ←
-                codegen.attention.plan.band_scratch_bytes cfg.ordered_band
-                  cfg.walks_keys local_q cfg.block_kv
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let r3 ←
-                  codegen.attention.plan.hopper_dq_buf_bytes cfg.family
-                    cfg.dtype cfg.walks_keys cfg.adds_query_grads
-                    cfg.split_grads cfg.ordered_band local_q cfg.head_dim
-                    cfg.value_dim
-                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                match cf3 with
-                | core.ops.control_flow.ControlFlow.Continue val3 =>
-                  let r4 ←
-                    codegen.attention.plan.smem_reserve_pair val1 val2 val3
-                  let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                  match cf4 with
-                  | core.ops.control_flow.ControlFlow.Continue val4 =>
-                    let i ← rime_cute.storage.SmemStorage.bytes val4
-                    ok (core.result.Result.Ok i)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      Std.U32 (core.convert.FromSame
-                      codegen.attention.plan.AttentionPlanError) residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    Std.U32 (core.convert.FromSame
-                    codegen.attention.plan.AttentionPlanError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  Std.U32 (core.convert.FromSame
-                  codegen.attention.plan.AttentionPlanError) residual
+            else codegen.attention.plan.bwd_tail_extra val1 cfg local_q
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               Std.U32 (core.convert.FromSame
@@ -6525,73 +6527,12 @@ def codegen.attention.plan.bwd_tail_smem
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let r1 ←
-          codegen.attention.plan.band_scratch_bytes cfg.ordered_band
-            cfg.walks_keys local_q cfg.block_kv
-        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let r2 ←
-            codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype
-              cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-              cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let r3 ← codegen.attention.plan.smem_reserve_pair val val1 val2
-            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let i ← rime_cute.storage.SmemStorage.bytes val3
-              ok (core.result.Result.Ok i)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.U32 (core.convert.FromSame
-                codegen.attention.plan.AttentionPlanError) residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.U32 (core.convert.FromSame
-              codegen.attention.plan.AttentionPlanError) residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            Std.U32 (core.convert.FromSame
-            codegen.attention.plan.AttentionPlanError) residual
+        codegen.attention.plan.bwd_tail_extra val cfg local_q
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           Std.U32 (core.convert.FromSame
           codegen.attention.plan.AttentionPlanError) residual
-    else
-      let r ←
-        codegen.attention.plan.band_scratch_bytes cfg.ordered_band
-          cfg.walks_keys local_q cfg.block_kv
-      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let r1 ←
-          codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype
-            cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-            cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let r2 ← codegen.attention.plan.smem_reserve_pair smem val val1
-          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let i ← rime_cute.storage.SmemStorage.bytes val2
-            ok (core.result.Result.Ok i)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.U32 (core.convert.FromSame
-              codegen.attention.plan.AttentionPlanError) residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            Std.U32 (core.convert.FromSame
-            codegen.attention.plan.AttentionPlanError) residual
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          Std.U32 (core.convert.FromSame
-          codegen.attention.plan.AttentionPlanError) residual
+    else codegen.attention.plan.bwd_tail_extra smem cfg local_q
 
 /-- [rime_ptx::codegen::attention::plan::code_areas]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -11642,7 +11583,8 @@ def codegen.attention.plan.try_prefill_candidate
             staged_key_bytes := staged,
             values_in_key,
             split_grads,
-            ordered_band := b6
+            ordered_band := b6,
+            max_smem_bytes := facts.max_smem_bytes
           }
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with

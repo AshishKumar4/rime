@@ -710,6 +710,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   values_in_key : Bool
   split_grads : Bool
   ordered_band : Bool
+  max_smem_bytes : Std.U32
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'

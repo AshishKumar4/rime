@@ -230,6 +230,9 @@ pub struct PrefillTileConfig {
     pub split_grads: bool,
     /// Backward: stages fp32 logits' gradients and row origins for deterministic query-shared band bias gradients.
     pub ordered_band: bool,
+    /// Target opt-in shared-memory budget available to this CTA (excluding any extra backward skip/bias header),
+    /// used to decide whether optional Hopper dedicated `dQ` staging fits or falls back to stage reuse.
+    pub max_smem_bytes: u32,
 }
 
 /// The type of the output gradient's tiles in a call of `dtype`: fp32 words, as TF32's, where it arrives in fp32
@@ -277,17 +280,16 @@ pub(crate) fn band_scratch_bytes(
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
 }
 
-/// Shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`, aligned to
-/// 1024 B): allocated for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `ordered_band` (including
-/// `split_grads`, where `64x128 D=128` fits `stages=2` at `225 KiB <= 227 KiB`), letting `dQ` stage and fire
-/// `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}` without draining WGMMA.
+/// Shared memory of Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`,
+/// aligned to 1024 B): eligible for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `ordered_band`
+/// (including `split_grads`), letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK`
+/// and `S_{t+1}`+`dP_{t+1}` whenever it fits within `max_smem_bytes` (`hopper_fitted_dq_buf_bytes`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_dq_buf_bytes(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
     walks_keys: bool,
     adds_query_grads: bool,
-    _split_grads: bool,
     ordered_band: bool,
     local_q: u32,
     head_dim: u32,
@@ -308,6 +310,24 @@ pub(crate) fn hopper_dq_buf_bytes(
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
+}
+
+/// Optional Hopper dedicated `dQ` bytes reserved when `base_bytes + dq_buf <= max_smem_bytes`, else `0`
+/// (falling back to stage-`t` reuse so tighter pinned SMEM configurations remain admissible).
+/// Single source of truth shared between `plan::bwd_tail_extra` and `bwd::build_hopper_wgmma_attn_bwd_kernel`.
+pub(crate) const fn hopper_fitted_dq_buf_bytes(
+    base_bytes: u32,
+    dq_buf: u32,
+    max_smem_bytes: u32,
+) -> u32 {
+    if dq_buf == 0 || base_bytes > max_smem_bytes {
+        return 0;
+    }
+    if dq_buf <= max_smem_bytes - base_bytes {
+        dq_buf
+    } else {
+        0
+    }
 }
 
 fn smem_cursor_1024() -> Result<SmemStorage, AttentionPlanError> {
@@ -385,19 +405,29 @@ fn bwd_tail_smem(
     } else {
         smem
     };
+    bwd_tail_extra(smem, cfg, local_q)
+}
+
+fn bwd_tail_extra(
+    smem: SmemStorage,
+    cfg: PrefillTileConfig,
+    local_q: u32,
+) -> Result<u32, AttentionPlanError> {
     let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
-    let dq_buf = hopper_dq_buf_bytes(
+    let smem = smem_reserve(smem, 1, band)?;
+    let dq_want = hopper_dq_buf_bytes(
         cfg.family,
         cfg.dtype,
         cfg.walks_keys,
         cfg.adds_query_grads,
-        cfg.split_grads,
         cfg.ordered_band,
         local_q,
         cfg.head_dim,
         cfg.value_dim,
     )?;
-    let smem = smem_reserve_pair(smem, band, dq_buf)?;
+    let base_bytes = smem.bytes();
+    let dq_buf = hopper_fitted_dq_buf_bytes(base_bytes, dq_want, cfg.max_smem_bytes);
+    let smem = smem_reserve(smem, 1, dq_buf)?;
     Ok(smem.bytes())
 }
 
@@ -2242,6 +2272,7 @@ pub fn derive_prefill_resources(
             values_in_key,
             split_grads,
             ordered_band: is_bwd && makes.ordered_band,
+            max_smem_bytes: facts.max_smem_bytes,
         })?
     };
     if res.smem_bytes > facts.max_smem_bytes {

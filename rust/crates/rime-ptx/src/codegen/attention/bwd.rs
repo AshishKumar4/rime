@@ -25,6 +25,7 @@ use rime_cute::{ComposedLayout, SmemStorage};
 use crate::codegen::attention::surface::{self, AttentionSurface, Side};
 use crate::codegen::attention::plan::{
     band_scratch_bytes, dq_asym_staged, dq_packs_ds_in_tmem, hopper_bwd_consumers, hopper_dq_buf_bytes,
+    hopper_fitted_dq_buf_bytes,
     split_bf16_128_bwd, wide_heads,
 };
 use crate::codegen::attention::{
@@ -419,15 +420,38 @@ fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
+/// Whether a Hopper query-walking backward reduces each `dQ` tile through shared memory via TMA
+/// (`cp.reduce.async.bulk.tensor`): requires `HopperWgmmaTma` and `4 * block_q * head_cols <= q_slot + do_slot`.
+/// Single source of truth shared between `reduces_dq` and `cost.rs`.
+pub(crate) fn hopper_reduces_dq(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_q: u32,
+    head_cols: u32,
+    value_cols: u32,
+    split_grads: bool,
+) -> bool {
+    let grad = super::plan::grad_dtype(dtype, split_grads);
+    let q_slot = align_up(dtype.checked_tile_bytes(block_q * head_cols).unwrap_or(0), 1024);
+    let do_slot = align_up(grad.checked_tile_bytes(block_q * value_cols).unwrap_or(0), 1024);
+    matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && 4 * block_q * head_cols <= q_slot + do_slot
+}
+
 /// Whether the walk of the queries adds each tile's part of `dQ` through a tile of fp32 words in shared memory that TMA
 /// adds into `dQ` (`tmap_dq`, `cp.reduce.async.bulk.tensor`), as FlashAttention-3 does: Hopper's, wherever a walk adds
 /// `dQ` (`walk_adds_dq`) and the tile fits the stage of queries and their gradient the step has done with (`dq_tile`),
 /// which it takes. Its rows past the queries and columns past the head lie outside the tensor, which takes none of them.
 pub(super) fn reduces_dq(spec: &AttentionCodegenSpec) -> bool {
-    let (q_slot, do_slot) = query_slots(spec);
     walk_adds_dq(spec)
         && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)))
-        && dq_tile(spec).1 <= q_slot + do_slot
+        && hopper_reduces_dq(
+            NvidiaIsaFamily::HopperWgmmaTma,
+            spec.dtype,
+            spec.block_q,
+            spec.head_cols(),
+            spec.value_cols(),
+            spec.surface.split_grads,
+        )
 }
 
 /// `reduces_dq`'s tile of fp32 `dQ`: the widest swizzle whose lines its rows fill, its boxes a line wide, and its bytes,
@@ -7839,7 +7863,11 @@ fn emit_hopper_bwd_phase2_ds(
 ///     and syncs on its own named barrier (`bar.sync 2/3, 128`) with zero cross-WG stall.
 ///   - `col_split` (`D > 128`, 2 consumer WGs): each WG owns half of the head columns in a single pass.
 ///   - single-WG (`block_kv == 64`, `D <= 128`, 1 consumer WG): same producer/consumer split + overlapped pipeline.
-pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, threads: u32) -> PtxKernel {
+pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
+    spec: &AttentionCodegenSpec,
+    threads: u32,
+    allocated_smem: u32,
+) -> PtxKernel {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let wide = wide_heads(spec.dtype, head_cols, value_cols);
     let keys_walk = spec.walks_keys();
@@ -7899,20 +7927,18 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let (dq_swizzle, _) = dq_tile(spec);
     let span = tma_atom_bytes(MmaDType::Tf32, dq_swizzle, head_cols);
     let adds_dq = walk_adds_dq(spec);
-    let dedicated_dq = reduces
-        && hopper_dq_buf_bytes(
-            NvidiaIsaFamily::HopperWgmmaTma,
-            spec.dtype,
-            keys_walk,
-            adds_dq,
-            split,
-            spec.surface.orders_band_grads(),
-            spec.block_q,
-            head_cols,
-            value_cols,
-        )
-        .unwrap_or(0)
-            > 0;
+    let dq_want = hopper_dq_buf_bytes(
+        NvidiaIsaFamily::HopperWgmmaTma,
+        spec.dtype,
+        keys_walk,
+        adds_dq,
+        spec.surface.orders_band_grads(),
+        spec.block_q,
+        head_cols,
+        value_cols,
+    )
+    .unwrap_or(0);
+    let dedicated_dq = reduces && hopper_fitted_dq_buf_bytes(dq_buf_off, dq_want, allocated_smem) > 0;
     let dq_stage_base = if dedicated_dq { "%r_dq_buf" } else { "%r_q_addr" };
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
