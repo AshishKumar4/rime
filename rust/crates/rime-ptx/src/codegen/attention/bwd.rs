@@ -142,6 +142,15 @@ fn bwd_d_parts(
     }
 }
 
+/// Exact Hopper backward SMEM header bytes (`held_off`), shared by `hopper_bwd_smem_regions` and `bwd_header_bytes`.
+fn hopper_bwd_header_bytes(spec: &AttentionCodegenSpec, threads: u32) -> u32 {
+    let slots_off = 64u32.saturating_add(16u32.saturating_mul(spec.stages));
+    let skip_bits = bwd_skips_bits(spec);
+    let stage_meta_off = align_up(slots_off.saturating_add(8 * (threads / 32)), 8);
+    let hdr_end = stage_meta_off.saturating_add(if skip_bits { 8u32.saturating_mul(spec.stages) } else { 0 });
+    align_up(hdr_end.max(1024), 1024)
+}
+
 /// Derives Hopper backward SMEM region offsets via `rime_cute::SmemStorage` (single source of truth
 /// shared by `hopper_bwd_staged_dk_rope` admission and `build_hopper_wgmma_attn_bwd_kernel` codegen).
 #[allow(clippy::type_complexity)]
@@ -155,7 +164,7 @@ fn hopper_bwd_smem_regions(spec: &AttentionCodegenSpec, threads: u32) -> (u32, u
     let p_bytes = products_tile_bytes(spec);
     let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), keys_walk, spec.block_q, spec.block_kv).unwrap_or(0);
     let mut smem = SmemStorage::new(1024).expect("1024-byte alignment");
-    let _ = smem.tile(1, hdr_end, 1).expect("hopper bwd header fits u32");
+    let _ = smem.tile(1, hopper_bwd_header_bytes(spec, threads), 1).expect("hopper bwd header fits u32");
     let held_off = smem.tile(1, held_a + held_b, 1).expect("hopper bwd held fits u32");
     let q_off = smem.tile(spec.stages, ring_a + ring_b, 1).expect("hopper bwd ring fits u32");
     let p_off = smem.bytes();
@@ -882,14 +891,76 @@ pub(super) struct BwdSkipSmem {
     pub(super) k_off: u32,
 }
 
+/// Exact backward SMEM header reservation (`k_off` / `held_off`) shared by `to_isa_request` and all backward emitters.
+pub(super) fn bwd_header_bytes(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily, threads: u32) -> u32 {
+    match family {
+        NvidiaIsaFamily::HopperWgmmaTma => hopper_bwd_header_bytes(spec, threads),
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            let slots_off = bwd_blackwell_slots_off(spec);
+            BwdSkipSmem::of(spec, slots_off, threads).k_off
+        }
+        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+            BwdSkipSmem::of(spec, 64u32.saturating_add(8u32.saturating_mul(spec.stages)), threads).k_off
+        }
+    }
+}
+
+/// Whether 1-CTA Blackwell `BackwardDq` uses asymmetric `2×K + 1×V` staging (`dq_asym_staged`).
+fn is_dq_asym_staged(spec: &AttentionCodegenSpec) -> bool {
+    dq_asym_staged(
+        NvidiaIsaFamily::BlackwellTcgen05Tmem,
+        true,
+        true,
+        spec.dtype,
+        spec.block_q,
+        spec.block_kv,
+        spec.head_cols(),
+        spec.value_cols(),
+        spec.stages,
+        spec.surface.split_grads,
+    )
+}
+
+/// Whether 1-CTA Blackwell `BackwardDkvDq` uses the `128×64` split-CTA BF16/FP8 pipeline (`split_bf16_128_bwd`).
+fn is_split_bf16_128_bwd(spec: &AttentionCodegenSpec) -> bool {
+    split_bf16_128_bwd(
+        NvidiaIsaFamily::BlackwellTcgen05Tmem,
+        true,
+        false,
+        spec.dtype,
+        spec.block_q,
+        spec.block_kv,
+        spec.head_cols(),
+        spec.value_cols(),
+        spec.makes_key_grads(),
+        !spec.surface.delta,
+        walk_adds_dq(spec),
+        spec.stages,
+        spec.surface.split_grads,
+        spec.surface.orders_band_grads(),
+    )
+}
+
+/// Exact `slots_off` for 1-CTA Blackwell backward kernels (`BackwardDkvDq` and `BackwardDq`), shared between
+/// `bwd_header_bytes` and the two Blackwell backward emitters.
+fn bwd_blackwell_slots_off(spec: &AttentionCodegenSpec) -> u32 {
+    if spec.walks_keys() {
+        if is_dq_asym_staged(spec) { 88 } else { 64u32.saturating_add(8u32.saturating_mul(spec.stages)) }
+    } else if is_split_bf16_128_bwd(spec) {
+        80
+    } else {
+        64u32.saturating_add(8u32.saturating_mul(spec.stages))
+    }
+}
+
 impl BwdSkipSmem {
     pub(super) fn of(spec: &AttentionCodegenSpec, slots_off: u32, threads: u32) -> Self {
-        let slots_end = slots_off + 8 * (threads / 32);
+        let slots_end = slots_off.saturating_add(8 * (threads / 32));
         let warp_or_off = align_up(slots_end, 4);
-        let active_q_off = warp_or_off + 32;
-        let stage_meta_off = active_q_off + 4 * BWD_Q_CHUNK;
+        let active_q_off = warp_or_off.saturating_add(32);
+        let stage_meta_off = active_q_off.saturating_add(4 * BWD_Q_CHUNK);
         let after_skip = if bwd_skips_bits(spec) {
-            stage_meta_off + 8 * spec.stages
+            stage_meta_off.saturating_add(8u32.saturating_mul(spec.stages))
         } else {
             slots_end
         };
@@ -897,11 +968,11 @@ impl BwdSkipSmem {
         let needs_key_ids = bwd_uses_fast_vis(spec) && spec.surface.spans.is_some_and(|s| s.ids);
         // 8-byte aligned for `ld/st.shared.v2.u32` (2 warps x 8 B = 16 B).
         let key_ids_reduce_off = align_up(after_skip, 8);
-        let key_ids_off = key_ids_reduce_off + if needs_key_ids { 16 } else { 0 };
-        let after_key_ids = key_ids_off + if needs_key_ids { 4 * spec.block_kv } else { 0 };
+        let key_ids_off = key_ids_reduce_off.saturating_add(if needs_key_ids { 16 } else { 0 });
+        let after_key_ids = key_ids_off.saturating_add(if needs_key_ids { 4u32.saturating_mul(spec.block_kv) } else { 0 });
         let needs_columns = blackwell && !spec.walks_keys() && surface::bias_sums_columns(spec);
         let columns_off = align_up(after_key_ids, 4);
-        let end = columns_off + if needs_columns { 4 * spec.block_kv } else { 0 };
+        let end = columns_off.saturating_add(if needs_columns { 4u32.saturating_mul(spec.block_kv) } else { 0 });
         Self {
             warp_or_off,
             active_q_off,
@@ -2327,7 +2398,6 @@ fn emit_bwd_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: 
 fn bwd_uses_fast_vis(spec: &AttentionCodegenSpec) -> bool {
     matches!(spec.tile_family(), Ok((NvidiaIsaFamily::BlackwellTcgen05Tmem, _)))
         && spec.block_kv == 64
-        && spec.stages <= 8
         && !spec.surface.fill
         && !spec.surface.spans.is_some_and(|s| s.runs > 1)
 }
@@ -2549,25 +2619,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let dq_bar_off = 40u32;
     let dv_bar_off = 48u32;
     let dk_bar_off = 56u32;
-    let split_bf16_128 = split_bf16_128_bwd(
-        NvidiaIsaFamily::BlackwellTcgen05Tmem,
-        true,
-        false,
-        spec.dtype,
-        spec.block_q,
-        spec.block_kv,
-        head_cols,
-        value_cols,
-        keys_too,
-        !spec.surface.delta,
-        walk_adds_dq(spec),
-        spec.stages,
-        spec.surface.split_grads,
-        spec.surface.orders_band_grads(),
-    );
+    let split_bf16_128 = is_split_bf16_128_bwd(spec);
     let q_bars_off = 64u32;
     let do_bars_off = 72u32;
-    let slots_off = if split_bf16_128 { 80u32 } else { q_bars_off + 8 * spec.stages };
+    let slots_off = bwd_blackwell_slots_off(spec);
     let skip_smem = BwdSkipSmem::of(spec, slots_off, threads_per_block);
     let k_off = skip_smem.k_off;
     let v_off = k_off + align_up(raw_k_tile, 1024);
@@ -4309,7 +4364,6 @@ fn emit_tcgen05_pair_gemm_issue(
 /// and warps 2..3 write columns `[width/2..width)` of local rows `0..63`, returning the body index right
 /// after the final `tcgen05.wait::ld.sync.aligned` (for `ReleaseBeforeStore` dealloc / barrier insertion).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn emit_pair_tmem_grad_out(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -4478,7 +4532,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         format!("add.u32 %r_q_slots, %r_smem32, {q_slots_off};"),
         format!("add.u32 %r_p_addr, %r_smem32, {p_t_off};"),
         format!("add.u32 %r_ds_q_addr, %r_smem32, {ds_q_off};"),
-        format!("mad.lo.u32 %r_ds_q_half, %r_half, 8192, %r_ds_q_addr;"),
+        "mad.lo.u32 %r_ds_q_half, %r_half, 8192, %r_ds_q_addr;".into(),
         format!("add.u32 %r_ds_t_addr, %r_smem32, {ds_t_off};"),
         format!("mul.lo.u32 %r_k_col_base, %r_rank, {half_d};"),
         format!("mul.lo.u32 %r_v_col_base, %r_rank, {half_dv};"),
@@ -4699,8 +4753,9 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
         "mov.f32 %f_lse, 0f00000000;".into(),
         "mov.f32 %f_drow, 0f00000000;".into(),
-        "@!%p_in_q bra L_P2_SKIP_LSE;".into(),
     ]);
+    surface::emit_lse_tail_zero(&mut body, spec, "0");
+    body.push("@!%p_in_q bra L_P2_SKIP_LSE;".into());
     surface::emit_stats_row_offset(&mut body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
     body.extend([
         "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
@@ -4708,7 +4763,9 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     ]);
     emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
     emit_d_row_load(&mut body, spec, "%f_drow");
+    surface::emit_lse_tail_load(&mut body, spec, "0");
     body.push("L_P2_SKIP_LSE:".into());
+    emit_gradient_row(&mut body, spec, "0", "%r_q_tok", "P2");
 
     // Build 64-bit visibility bitmask `(%r_vm0, %r_vm1)` for `%r_kv_half_base .. %r_kv_half_base + 64`.
     match spec.walk_mask() {
@@ -4868,11 +4925,13 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                 } else {
                     body.push(format!("fma.rn.f32 %f_p{c}, %f_s{c}, %f_scale, %f_neg_lse;"));
                 }
+                surface::emit_lse_tail(&mut body, spec, "0", &format!("%f_p{c}"));
                 body.extend([
                     format!("{ex2} %f_p{c}, %f_p{c};"),
                     format!("selp.f32 %f_p{c}, %f_p{c}, 0f00000000, %p_mask;"),
-                    format!("sub.f32 %f_dp{c}, %f_dp{c}, %f_drow;"),
                 ]);
+                let dp = format!("%f_dp{c}");
+                emit_centered(&mut body, spec, "0", col, (&dp, &dp, "%f_drow"));
                 if spec.softcap {
                     body.push(format!("mul.f32 %f_tmp, %f_p{c}, %f_dcap;"));
                     body.push("mul.f32 %f_tmp, %f_tmp, %f_scale_ln;".into());
@@ -5186,20 +5245,9 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
     // tensor memory's slot, the spans' reach and the skipped tiles' words; the held query tile and output gradient; the
     // ring's stages of keys and values; `dS`; an fp32 output gradient's halves (`plan::compute_prefill_smem_for_cfg`).
     let (held_bar, s_bar, dp_bar, dq_bar, tmem_slot) = (0u32, 8u32, 16u32, 24u32, 32u32);
-    let dq_asym = dq_asym_staged(
-        NvidiaIsaFamily::BlackwellTcgen05Tmem,
-        true,
-        true,
-        spec.dtype,
-        spec.block_q,
-        spec.block_kv,
-        head_cols,
-        value_cols,
-        spec.stages,
-        spec.surface.split_grads,
-    );
+    let dq_asym = is_dq_asym_staged(spec);
     let (q_bars_off, v_bar_off) = (64u32, 80u32);
-    let slots_off = if dq_asym { 88u32 } else { q_bars_off + 8 * spec.stages };
+    let slots_off = bwd_blackwell_slots_off(spec);
     let skip_smem = BwdSkipSmem::of(spec, slots_off, threads);
     let (held_off, q_off) = (skip_smem.k_off, skip_smem.k_off + held_a + held_b);
     let ds_off = q_off + spec.stages * (ring_a + ring_b);

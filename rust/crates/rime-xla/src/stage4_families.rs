@@ -1934,6 +1934,7 @@ fn build_family_plan(
                         };
                         let cost_surface_of = |s: &AttentionSurface, splits: u32| AttentionCostSurface {
                             has_spans: s.spans.is_some(),
+                            has_key_bits: s.spans.is_some_and(|sp| sp.bits),
                             has_dropout: s.dropout.is_some(),
                             split_products: s.highest && dtype == MmaDType::Tf32,
                             gqa_splits: splits,
@@ -1942,33 +1943,6 @@ fn build_family_plan(
                         };
                         if split_cands.len() == 1 {
                             let cost_surface = cost_surface_of(&pass_surface, 1);
-                            // Sparse `spans.bits` prefill forward on Blackwell: prefer `128x64` (`stages >= 2`,
-                            // full 128-row `tcgen05` MMA width + 2-stage TMA overlap + fine 64-key bitmask skipping)
-                            // over dense wide tiles (`256x64 st=1` or `128x160 st=1`) that hurt sparsity and pipelining.
-                            let sparse_fwd = pass_dir == AttentionDirection::Forward
-                                && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                                && pass_surface.spans.is_some_and(|s| s.bits)
-                                && !pass_surface.fill
-                                && req_block_q == 0
-                                && req_block_kv == 0
-                                && req_stages == 0;
-                            if sparse_fwd {
-                                let sparse_admit = admit_for(pass_surface);
-                                if let Ok(pair) = cheapest_attention_request_with_surface_admit(
-                                    pass_req,
-                                    grid_z,
-                                    cost_surface,
-                                    &facts,
-                                    |plan| {
-                                        if plan.block_q != 128 || plan.block_kv != 64 || plan.stages < 2 {
-                                            return Err(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily));
-                                        }
-                                        sparse_admit(plan)
-                                    },
-                                ) {
-                                    return Ok((0u32, pair.0, pair.1));
-                                }
-                            }
                             return cheapest_attention_request_with_surface_admit(
                                 pass_req,
                                 grid_z,
@@ -2392,11 +2366,16 @@ fn build_family_plan(
                                         kv_splits: 1,
                                         packed_heads: 1,
                                     };
-                                    if plan_attention_with_facts(&cand, facts).is_ok() {
-                                        picked = Some((bq, bkv, st));
-                                        break 'search;
+                                    match plan_attention_with_facts(&cand, facts) {
+                                        Ok(_) => {
+                                            picked = Some((bq, bkv, st));
+                                            break 'search;
+                                        }
+                                        Err(EmitError::Plan(_)) => continue,
+                                        Err(internal) => {
+                                            return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
+                                        }
                                     }
-                                    continue;
                                 }
                                 // A delta of the output runs a kernel of its own (`output_delta_resources`).
                                 let resources = if is_bwd && surface.delta && !surface.delta_products {
@@ -4930,25 +4909,26 @@ mod tests {
             assert_eq!(compiled.launches[0].cluster_dims, [2, 1, 1]);
         }
 
-        // Blackwell sparse `spans.bits` D=256 forward auto-selects `128x64 st=2` (`split_kv_d256` + `fwd_sparse_meta`).
+        // Blackwell sparse `spans.bits` D=256 forward auto-selects `128x64 st=2` (`split_kv_d256` + `fwd_sparse_meta`)
+        // via pure cost-model ranking at saturated QSA geometry (`B=1, S=1024, Hq=32, Hkv=8, D=256`).
         {
             let make_ops = |laid: bool| {
                 vec![
-                    tensor(Dtype::Bf16, &[1, 512, 16, 256], laid),
-                    tensor(Dtype::Bf16, &[1, 512, 4, 256], laid),
-                    tensor(Dtype::Bf16, &[1, 512, 4, 256], laid),
-                    tensor(Dtype::S32, &[1, 512], laid),
-                    tensor(Dtype::S32, &[1, 512], laid),
-                    tensor(Dtype::S32, &[1, 512], laid),
-                    tensor(Dtype::S32, &[1, 512], laid),
-                    tensor(Dtype::S32, &[1, 16, 512], laid),
+                    tensor(Dtype::Bf16, &[1, 1024, 32, 256], laid),
+                    tensor(Dtype::Bf16, &[1, 1024, 8, 256], laid),
+                    tensor(Dtype::Bf16, &[1, 1024, 8, 256], laid),
+                    tensor(Dtype::S32, &[1, 1024], laid),
+                    tensor(Dtype::S32, &[1, 1024], laid),
+                    tensor(Dtype::S32, &[1, 1024], laid),
+                    tensor(Dtype::S32, &[1, 1024], laid),
+                    tensor(Dtype::S32, &[1, 32, 1024], laid),
                 ]
             };
             let make_rets = |laid: bool| {
                 vec![
-                    tensor(Dtype::F32, &[1, 512, 16, 256], laid),
-                    tensor(Dtype::F32, &[1, 16, 512], laid),
-                    tensor(Dtype::F32, &[1, 16, 512], laid),
+                    tensor(Dtype::F32, &[1, 1024, 32, 256], laid),
+                    tensor(Dtype::F32, &[1, 32, 1024], laid),
+                    tensor(Dtype::F32, &[1, 32, 1024], laid),
                 ]
             };
             let req = RegionPlanRequest {
@@ -4960,7 +4940,7 @@ mod tests {
                 attrs: vec![
                     ("direction".into(), AttrValue::Str("forward".into())),
                     ("layout".into(), AttrValue::Str("bshd".into())),
-                    ("heads".into(), AttrValue::I64(16)),
+                    ("heads".into(), AttrValue::I64(32)),
                     ("mask".into(), AttrValue::Str("causal".into())),
                     ("scale".into(), AttrValue::F64(0.0625)),
                     ("spans".into(), AttrValue::Bool(true)),

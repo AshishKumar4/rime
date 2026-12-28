@@ -91,6 +91,7 @@ pub(crate) fn buffer_address(index: usize) -> u64 {
 struct Clock {
     sync: Vec<u32>,
     proxy: Vec<u32>,
+    cluster_proxy: Vec<u32>,
     tmem: Vec<u32>,
     /// What had happened before, observed or not: an operation that proves nothing of what came before it still came
     /// after that. It says when an arrival can happen, and orders no access.
@@ -133,8 +134,9 @@ impl Clock {
     fn acquire(&mut self, from: &Self) {
         join(&mut self.sync, &from.sync);
         join(&mut self.proxy, &from.proxy);
+        join(&mut self.cluster_proxy, &from.cluster_proxy);
         join(&mut self.over, &from.over);
-        self.lanes.retain(|word| word.says_more_than(&self.over, &self.proxy));
+        self.lanes.retain(|word| word.says_more_than(&self.over, &self.proxy, &self.cluster_proxy));
         from.lanes.iter().for_each(|word| self.hear(word));
     }
 
@@ -146,7 +148,8 @@ impl Clock {
         let whole = |lanes: &[u32; LANES]| lanes.iter().copied().min().unwrap_or(0);
         raise(&mut self.over, word.comp, whole(&both.waited));
         raise(&mut self.proxy, word.comp, whole(&both.fenced));
-        if both.says_more_than(&self.over, &self.proxy) {
+        raise(&mut self.cluster_proxy, word.comp, whole(&both.cluster_fenced));
+        if both.says_more_than(&self.over, &self.proxy, &self.cluster_proxy) {
             self.lanes.push(both);
         }
     }
@@ -164,6 +167,7 @@ impl Clock {
         match view {
             View::Sync => &self.sync,
             View::Proxy => &self.proxy,
+            View::ClusterProxy => &self.cluster_proxy,
             View::Tmem => &self.tmem,
         }
     }
@@ -173,6 +177,7 @@ impl Clock {
 enum View {
     Sync,
     Proxy,
+    ClusterProxy,
     Tmem,
 }
 
@@ -255,6 +260,7 @@ struct Word {
     comp: u32,
     waited: [u32; LANES],
     fenced: [u32; LANES],
+    cluster_fenced: [u32; LANES],
 }
 
 impl Word {
@@ -263,13 +269,16 @@ impl Word {
         for lane in 0..LANES {
             self.waited[lane] = self.waited[lane].max(other.waited[lane]);
             self.fenced[lane] = self.fenced[lane].max(other.fenced[lane]);
+            self.cluster_fenced[lane] = self.cluster_fenced[lane].max(other.cluster_fenced[lane]);
         }
     }
 
     /// Whether it says more of some lane than these say of the whole warp.
-    fn says_more_than(&self, over: &[u32], proxy: &[u32]) -> bool {
-        let (over, proxy) = (at(over, self.comp), at(proxy, self.comp));
-        self.waited.iter().any(|time| *time > over) || self.fenced.iter().any(|time| *time > proxy)
+    fn says_more_than(&self, over: &[u32], proxy: &[u32], cluster_proxy: &[u32]) -> bool {
+        let (over, proxy, cproxy) = (at(over, self.comp), at(proxy, self.comp), at(cluster_proxy, self.comp));
+        self.waited.iter().any(|time| *time > over)
+            || self.fenced.iter().any(|time| *time > proxy)
+            || self.cluster_fenced.iter().any(|time| *time > cproxy)
     }
 }
 
@@ -2345,11 +2354,14 @@ struct Warp {
     /// Advances at every synchronization of all lanes of the warp.
     epoch: u32,
     /// Per lane, a time up to which a `fence.proxy.async` of its own followed whatever it did in shared memory, and the
-    /// lanes that did something there since.
+    /// lanes that did something there since (split by CTA-local vs remote cluster-peer shared accesses).
     fenced: [u32; LANES],
     unfenced: u32,
     /// [`Self::fenced_by`] of each lane when all lanes last met.
     met: [u32; LANES],
+    cluster_fenced: [u32; LANES],
+    cluster_unfenced: u32,
+    cluster_met: [u32; LANES],
     steps: u64,
     /// Per register, and how many there are.
     busy: Vec<Option<Busy>>,
@@ -2473,6 +2485,9 @@ impl Warp {
             fenced: [0; LANES],
             unfenced: 0,
             met: [u32::MAX; LANES],
+            cluster_fenced: [0; LANES],
+            cluster_unfenced: 0,
+            cluster_met: [u32::MAX; LANES],
             steps: 0,
             busy: vec![None; program.n_regs],
             n_busy: 0,
@@ -2548,28 +2563,38 @@ impl Warp {
         }
     }
 
-    /// The time up to which `lane` fenced its generic accesses.
-    const fn fenced_by(&self, lane: usize) -> u32 {
-        if self.unfenced >> lane & 1 == 1 { self.fenced[lane] } else { u32::MAX }
+    /// The time up to which `lane` fenced its generic accesses (`cluster`: remote `shared::cluster` accesses).
+    const fn fenced_by(&self, lane: usize, cluster: bool) -> u32 {
+        let (unfenced, fenced) = if cluster { (self.cluster_unfenced, &self.cluster_fenced) } else { (self.unfenced, &self.fenced) };
+        if unfenced >> lane & 1 == 1 { fenced[lane] } else { u32::MAX }
     }
 
     /// The time up to which the lanes `mask` know `lane` (or every lane) to have fenced its generic accesses. Of a fence
     /// after all lanes last met, only the lane that made it knows.
-    fn known_fenced(&self, mask: u32, lane: u8) -> u32 {
-        let until = |lane: usize| if mask >> lane & 1 == 1 { self.fenced_by(lane) } else { self.met[lane] };
+    fn known_fenced(&self, mask: u32, lane: u8, cluster: bool) -> u32 {
+        let met = if cluster { &self.cluster_met } else { &self.met };
+        let until = |lane: usize| if mask >> lane & 1 == 1 { self.fenced_by(lane, cluster) } else { met[lane] };
         match lane {
             MANY_LANES => (0..LANES).map(until).fold(u32::MAX, u32::min),
             lane => until(lane.into()),
         }
     }
 
-    /// The lanes of `mask` touch shared memory now.
+    /// The lanes of `mask` touch CTA-local shared memory now.
     fn touch(&mut self, mask: u32) {
         for lane in lanes(mask & !self.unfenced) {
             self.fenced[lane] = self.now - 1;
         }
         self.unfenced |= mask;
         self.touches.note(mask, self.now);
+    }
+
+    /// The lanes of `mask` touch remote peer (`shared::cluster`) shared memory now.
+    fn touch_cluster(&mut self, mask: u32) {
+        for lane in lanes(mask & !self.cluster_unfenced) {
+            self.cluster_fenced[lane] = self.now - 1;
+        }
+        self.cluster_unfenced |= mask;
     }
 
     /// Lanes standing at `pc`.
@@ -2649,7 +2674,8 @@ impl Warp {
             self.clock.acquire(&clock);
             join(&mut self.clock.tmem, &clock.tmem);
         }
-        self.met = std::array::from_fn(|lane| self.fenced_by(lane));
+        self.met = std::array::from_fn(|lane| self.fenced_by(lane, false));
+        self.cluster_met = std::array::from_fn(|lane| self.fenced_by(lane, true));
         self.epoch += 1;
     }
 
@@ -3654,11 +3680,12 @@ impl<'a> Machine<'a> {
         let warp = &self.ctas[by.cta].warps[by.warp];
         let sees = |clock: &Clock| {
             let of_lane = |word: &Word| {
-                let fenced = word.fenced.get(usize::from(event.lane));
+                let bank = if view == View::ClusterProxy { &word.cluster_fenced } else { &word.fenced };
+                let fenced = bank.get(usize::from(event.lane));
                 word.comp == event.comp && fenced.is_some_and(|time| *time >= event.time)
             };
             at(clock.view(view), event.comp) >= event.time
-                || view == View::Proxy && clock.lanes.iter().any(of_lane)
+                || matches!(view, View::Proxy | View::ClusterProxy) && clock.lanes.iter().any(of_lane)
         };
         // What it was told by whoever it waited for.
         let told = || {
@@ -3670,7 +3697,8 @@ impl<'a> Machine<'a> {
             let met = event.lane == by.lane || warp.epoch > event.epoch;
             // Of its own warp's accesses, a clock's `sync` does not say whose they are.
             return match view {
-                View::Proxy => met && warp.known_fenced(mask, event.lane) >= event.time || told(),
+                View::Proxy => met && warp.known_fenced(mask, event.lane, false) >= event.time || told(),
+                View::ClusterProxy => met && warp.known_fenced(mask, event.lane, true) >= event.time || told(),
                 View::Sync | View::Tmem => met,
             };
         }
@@ -3683,13 +3711,19 @@ impl<'a> Machine<'a> {
         told()
     }
 
-    /// Whether `by` may touch shared memory after `earlier`: crossing between proxies also takes a
-    /// proxy fence, unless the completion `by` observed implies it.
-    fn shared_order(&self, by: Agent, earlier: Access) -> bool {
+    /// Whether `by` may touch CTA `c`'s shared memory after `earlier`: crossing between proxies takes a proxy fence
+    /// whose state space covers CTA `c` (`shared::cluster` for peer CTAs, `shared::cta` or `shared::cluster` locally).
+    fn shared_order(&self, c: usize, by: Agent, earlier: Access) -> bool {
         let earlier = self.events.get(earlier);
+        let warps = (self.ctas.len() * self.n_warps()) as u32;
         let view = match (by.proxy, earlier.proxy) {
-            (Proxy::Async | Proxy::Tensor, Proxy::Generic)
-            | (Proxy::Generic, Proxy::Tensor) => View::Proxy,
+            (Proxy::Async | Proxy::Tensor, Proxy::Generic) => {
+                let remote = earlier.comp < warps && (earlier.comp as usize) / self.n_warps() != c;
+                if remote { View::ClusterProxy } else { View::Proxy }
+            }
+            (Proxy::Generic, Proxy::Tensor) => {
+                if by.cta != c { View::ClusterProxy } else { View::Proxy }
+            }
             (Proxy::Generic, Proxy::Generic | Proxy::Async)
             | (Proxy::Async | Proxy::Tensor, Proxy::Async | Proxy::Tensor) => View::Sync,
         };
@@ -3771,14 +3805,17 @@ impl<'a> Machine<'a> {
             comp: self.warp_comp(c, w),
             waited: std::array::from_fn(|lane| warp.waits.until(lane, mask, warp.now)),
             fenced: std::array::from_fn(|lane| {
-                warp.touches.until(lane, mask, warp.now).min(warp.known_fenced(mask, lane as u8))
+                warp.touches.until(lane, mask, warp.now).min(warp.known_fenced(mask, lane as u8, false))
+            }),
+            cluster_fenced: std::array::from_fn(|lane| {
+                warp.touches.until(lane, mask, warp.now).min(warp.known_fenced(mask, lane as u8, true))
             }),
         }
     }
 
     /// [`Self::word`] of an operation that arrives when it is done, and not for what its lanes did in shared memory.
     fn word_of_operation(&self, place: (usize, usize), mask: u32) -> Word {
-        Word { fenced: [0; LANES], ..self.word(place, mask) }
+        Word { fenced: [0; LANES], cluster_fenced: [0; LANES], ..self.word(place, mask) }
     }
 
     /// The clock lanes `mask` publish when they release, after which the warp's time moves on.
@@ -3787,7 +3824,14 @@ impl<'a> Machine<'a> {
         let Clock { over, .. } = self.before_now((c, w), mask);
         let warp = &mut self.ctas[c].warps[w];
         let known = warp.observed(mask);
-        let mut clock = Clock { sync: known.sync, proxy: known.proxy, tmem: Vec::new(), over, lanes: known.lanes };
+        let mut clock = Clock {
+            sync: known.sync,
+            proxy: known.proxy,
+            cluster_proxy: known.cluster_proxy,
+            tmem: Vec::new(),
+            over,
+            lanes: known.lanes,
+        };
         raise(&mut clock.sync, comp, warp.now);
         clock.hear(&word);
         warp.close_time();
@@ -3819,7 +3863,7 @@ impl<'a> Machine<'a> {
             let missing = part.words & !smem.pages[part.page].written(touched);
             bits(missing).next().map(|word| part.page * PAGE + word)
         });
-        let after = |write| self.shared_order(by, write);
+        let after = |write| self.shared_order(c, by, write);
         let blocked = smem.blocked(parts(span.clone(), touched, access.lane), &[Kind::Write], None, after);
         if let Some(word) = unwritten
             && blocked.is_none_or(|(blocked, _, _)| word <= blocked)
@@ -3984,7 +4028,7 @@ impl<'a> Machine<'a> {
             if !self.may_follow((c, w), &part, Kind::Write, &mut seen) {
                 for lane in lanes(mask) {
                     let by = self.agent(c, w, lane, Proxy::Generic);
-                    let after = |write| self.shared_order(by, write);
+                    let after = |write| self.shared_order(c, by, write);
                     let blocked = self.ctas[c].smem.blocked([part.clone()], &[Kind::Write], None, after);
                     if let Some((word, _, write)) = blocked {
                         return Err(self.race(c, word, "may read", "a write", by, write));
@@ -4032,7 +4076,7 @@ impl<'a> Machine<'a> {
             let words = part.words & smem.pages[part.page].barrier;
             bits(words).next().map(|word| part.page * PAGE + word)
         });
-        let after = |earlier| self.shared_order(by, earlier);
+        let after = |earlier| self.shared_order(c, by, earlier);
         let blocked = smem.blocked(parts(), &[Kind::Write, Kind::Read], overlap, after);
         if let Some(word) = barrier
             && blocked.is_none_or(|(blocked, _, _)| word <= blocked)
@@ -4223,6 +4267,9 @@ impl<'a> Machine<'a> {
         let access = self.access(c, w, mask);
         for lane in lanes(mask) {
             let (peer, at) = self.cluster_addr((c, w, lane), addr)?;
+            if peer != c {
+                self.ctas[c].warps[w].touch_cluster(1 << lane);
+            }
             self.check_aligned(at, total)?;
             let by = self.agent(c, w, lane, Proxy::Generic);
             self.shared_write(peer, by, (at, total), access.by_lane(lane), None, Val::unknown(pc))?;
@@ -4241,6 +4288,9 @@ impl<'a> Machine<'a> {
         for lane in lanes(mask) {
             let place = (c, w, lane);
             let (peer, at) = self.cluster_addr(place, addr)?;
+            if peer != c {
+                self.ctas[c].warps[w].touch_cluster(1 << lane);
+            }
             self.check_aligned(at, total)?;
             let by = self.agent(c, w, lane, Proxy::Generic);
             self.shared_read(peer, by, at, total, access.by_lane(lane))?;
@@ -4289,7 +4339,7 @@ impl<'a> Machine<'a> {
                 ));
             }
         } else if let Some(init) = init
-            && !self.shared_order(by, init)
+            && !self.shared_order(c, by, init)
         {
             return Err(self.race(c, at as usize / 4, "uses", "the mbarrier.init", by, init));
         }
@@ -4382,7 +4432,9 @@ impl<'a> Machine<'a> {
             for (comp, time) in clock.sync.iter().enumerate().skip(warps) {
                 raise(&mut before.over, comp as u32, *time);
             }
-            clock.lanes.iter().for_each(|word| before.hear(&Word { fenced: [0; LANES], ..word.clone() }));
+            clock.lanes.iter().for_each(|word| {
+                before.hear(&Word { fenced: [0; LANES], cluster_fenced: [0; LANES], ..word.clone() })
+            });
         }
         before
     }
@@ -5410,18 +5462,24 @@ impl<'a> Machine<'a> {
                 warp.park(waiting, Park::Poll);
                 if passed == 0 { Ok(Next::Wait(Park::Poll)) } else { Ok(Next::Moved(passed)) }
             }
-            PtxInst::ProxyFence { .. } => {
+            PtxInst::ProxyFence { cluster } => {
                 // A bidirectional proxy fence "takes effect within a single thread": it covers what its
-                // own lanes did and which asynchronous operations they saw finish, not what other
-                // warps did before a barrier.
+                // own lanes did and which asynchronous operations they saw finish, limited to the fence's
+                // state space (`shared::cta` covers CTA-local SMEM; `shared::cluster` covers local + peer SMEM).
                 let warps = (self.ctas.len() * self.n_warps()) as u32;
                 let warp = &mut self.ctas[c].warps[w];
                 warp.unfenced &= !mask;
+                if *cluster {
+                    warp.cluster_unfenced &= !mask;
+                }
                 warp.close_time();
                 warp.observe(mask, |clock| {
                     for comp in warps..clock.sync.len() as u32 {
                         let time = at(&clock.sync, comp);
                         raise(&mut clock.proxy, comp, time);
+                        if *cluster {
+                            raise(&mut clock.cluster_proxy, comp, time);
+                        }
                     }
                 });
                 Ok(Next::Advance)

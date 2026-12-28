@@ -22,7 +22,8 @@ use crate::codegen::attention::{
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, forward_part_ctas, hopper_rows_hold_values, prefill_pv_k, value_part, value_parts,
+    blackwell_prefill_consumers, blackwell_prefill_lookahead, forward_part_ctas, hopper_rows_hold_values, prefill_pv_k,
+    value_part, value_parts,
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;
@@ -1986,6 +1987,8 @@ pub struct AttentionCostSurface {
     pub narrow_output: bool,
     /// Direct decode surface permits Blackwell persistent batch-strided execution when tile geometry fits.
     pub persistent_decode: bool,
+    /// Forward/backward carries packed `spans.bits` bitmasks (enabling `fwd_sparse_meta` on Blackwell `128×64`).
+    pub has_key_bits: bool,
 }
 
 /// Resident CTAs per SM for an attention launch bounded by threads, shared memory (including hardware reservation),
@@ -2065,7 +2068,31 @@ fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
 /// most tiles is the longest chain.
 #[cfg(test)]
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
-    attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), 0)
+    attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), 0, u32::MAX)
+}
+
+/// Total walked KV tiles per query tile for cached decode (`DecodeDirect` / `DecodeSplitKv`),
+/// applying the right-aligned cache shift `kv_len - seq_q` before splitting across `kv_splits`
+/// (matching `attention::emit_kv_loop_bounds`).
+fn decode_key_tiles(req: &AttentionPlanRequest, tile_tokens: u32, block_kv: u32) -> Vec<u64> {
+    let (seq_q, seq_kv, block_q, block_kv) =
+        (u64::from(req.seq_q), u64::from(req.seq_kv), u64::from(tile_tokens), u64::from(block_kv));
+    let q_shift = seq_kv.saturating_sub(seq_q);
+    (0..seq_q.div_ceil(block_q))
+        .map(|tile| {
+            let q_first = tile * block_q;
+            let q_last = (q_first + block_q).min(seq_q).saturating_sub(1);
+            let (start, end) = match req.mask {
+                AttentionMask::Full => (0, seq_kv),
+                AttentionMask::Causal => (0, (q_last + q_shift + 1).min(seq_kv)),
+                AttentionMask::SlidingWindow { window_size } => {
+                    let lo = (q_first + q_shift + 1).saturating_sub(u64::from(window_size)) / block_kv * block_kv;
+                    (lo, (q_last + q_shift + 1).min(seq_kv))
+                }
+            };
+            end.saturating_sub(start).div_ceil(block_kv)
+        })
+        .collect()
 }
 
 fn attention_work_with_grid(
@@ -2074,16 +2101,30 @@ fn attention_work_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
     persistent_batch_ctas: u32,
+    max_smem_bytes: u32,
 ) -> Option<Work> {
     let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
     let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
     let tile_tokens = (plan.block_q / packed).max(1);
     let kv_splits = if is_decode { plan.kv_splits.max(1) } else { 1 };
     let groups = if packed > 1 { (plan.gqa_ratio / packed).max(1) } else { 1 };
-    let split_req = AttentionPlanRequest { seq_kv: req.seq_kv.div_ceil(kv_splits), ..*req };
-    let tiles = prefill_key_tiles(&split_req, tile_tokens, plan.block_kv);
-    let walked = (tiles.iter().sum::<u64>() as f64) * f64::from(kv_splits);
-    let longest = tiles.iter().copied().max().unwrap_or(0) as f64;
+    let (tiles, walked, max_tiles_u64) = if is_decode {
+        let total = decode_key_tiles(req, tile_tokens, plan.block_kv);
+        let walked = total.iter().sum::<u64>() as f64;
+        let max_per_split = total
+            .iter()
+            .copied()
+            .map(|t| t.div_ceil(u64::from(kv_splits)))
+            .max()
+            .unwrap_or(0);
+        (total, walked, max_per_split)
+    } else {
+        let total = prefill_key_tiles(req, tile_tokens, plan.block_kv);
+        let walked = total.iter().sum::<u64>() as f64;
+        let max_t = total.iter().copied().max().unwrap_or(0);
+        (total, walked, max_t)
+    };
+    let longest = max_tiles_u64 as f64;
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let heads = if packed > 1 { kv_heads * f64::from(groups) } else { q_heads };
@@ -2108,14 +2149,17 @@ fn attention_work_with_grid(
     let scores = part_ctas * walked * block_q * block_kv * heads;
     // A mask cuts the tiles that hold the diagonal or the end of the keys, which take a compare and a select a score.
     let cut = match req.mask {
-        AttentionMask::Full => f64::from(u32::from(!split_req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
+        AttentionMask::Full => f64::from(u32::from(!req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
         _ => (f64::from(tile_tokens) / block_kv).ceil().max(1.0) * tiles.len() as f64,
     }
     .min(walked)
         * part_ctas;
     let split_mult = tf32_split_mult(req.dtype, surface);
     let base_macs = walked * block_q * (part_ctas * block_kv * head_cols + parts * pv_k * part) * heads;
-    let mut work = products_of(req.dtype, 2.0 * split_mult * base_macs)?;
+    // Blackwell `tcgen05.mma.cta_group::1` executes on a 128-lane TMEM datapath, so `M = 64` takes
+    // the same tensor-core issue cycles as `M = 128` (`2x` tensor work per useful MAC).
+    let tcgen05_m_scale = if blackwell && !plan.uses_cta_group_2 && plan.block_q < 128 { 2.0 } else { 1.0 };
+    let mut work = products_of(req.dtype, 2.0 * split_mult * tcgen05_m_scale * base_macs)?;
     // Each `m16n8k8` split-product tile adds 4 FP32 accumulator adds (`0.125/MAC`) + B-operand 3-part split
     // (`0.375/MAC`) plus A-operand 3-part split (`6` ops per A element).
     let split_ops = if split_mult > 1.0 {
@@ -2145,10 +2189,43 @@ fn attention_work_with_grid(
     let out_splits = if partials { f64::from(kv_splits) } else { 1.0 };
     let outputs = rows * f64::from(req.value_dim) * out_elem * out_splits;
     let values = if req.values_in_key { 0.0 } else { f64::from(req.value_dim) };
+    let blackwell_split_d256 = blackwell
+        && !plan.uses_cta_group_2
+        && !is_decode
+        && !shares
+        && req.staged_key_bytes == 0
+        && plan.block_q == 128
+        && plan.block_kv == 64
+        && plan.head_dim == 256
+        && value_part(false, plan.value_dim) == 256
+        && req.dtype.element_bits() == 16
+        && plan.stages == 2
+        && max_tiles_u64 > 1;
+    // Blackwell `fwd_sparse_meta` (`128×64`, `spans.bits`) publishes bitmasks and key IDs once in SMEM and
+    // evaluates a 64-bit visibility mask; non-meta tiles reload bitmask/key-ID words per softmax thread in L2
+    // and evaluate per-column span/doc predicates across every score.
+    let meta_extra = crate::codegen::ir::checked_align_up(plan.stages.saturating_mul(1288).saturating_add(256), 1024)
+        .unwrap_or(u32::MAX)
+        .saturating_sub(1024);
+    let sparse_meta = surface.has_key_bits
+        && blackwell
+        && !plan.uses_cta_group_2
+        && !is_decode
+        && !shares
+        && req.staged_key_bytes == 0
+        && plan.block_q == 128
+        && plan.block_kv == 64
+        && (blackwell_split_d256 || plan.smem_bytes.saturating_add(meta_extra) <= max_smem_bytes);
+    let sparse_ops = if surface.has_key_bits && !sparse_meta { 6.0 * scores } else { 0.0 };
+    let sparse_l2 = if surface.has_key_bits && !sparse_meta {
+        part_ctas * walked * block_q * (block_kv * 4.0 + (block_kv / 32.0 + 1.0) * 4.0) * heads
+    } else {
+        0.0
+    };
     work.exponentials = scores + part_ctas * walked * block_q * heads;
     // Per-tile softmax + causal masking + `O` accumulator rescale (`parts * walked * block_q * part * heads`).
     work.operations =
-        4.0 * scores + 3.0 * cut * block_q * block_kv * heads + parts * walked * block_q * part * heads + split_ops;
+        4.0 * scores + 3.0 * cut * block_q * block_kv * heads + parts * walked * block_q * part * heads + split_ops + sparse_ops;
     work.conversions = scores / 2.0 + if out_narrow { rows * f64::from(req.value_dim) / 2.0 } else { 0.0 };
     let stats_bytes = if is_decode { 1.0 } else { 2.0 } * rows * 4.0 * out_splits;
     // Multi-page decode tiles (`block_kv > page_size`) issue `block_kv / page_size` separate page TMA
@@ -2167,7 +2244,7 @@ fn attention_work_with_grid(
         + (f64::from(req.seq_kv) + page_overread) * (f64::from(req.head_dim) + values) * element * kv_heads
         + outputs
         + stats_bytes;
-    work.l2_bytes = staged + outputs;
+    work.l2_bytes = staged + outputs + sparse_l2;
     // Each warpgroup's products read its queries, the keys and the values of a tile, and the probabilities each tile
     // hands over are written once and read by each other part.
     work.shared_bytes = staged
@@ -2191,26 +2268,28 @@ fn attention_work_with_grid(
         && (plan.stages >= 3 || (values_ring && plan.stages >= 2));
     let q_cta_bytes = block_q * head_cols * element;
     let o_cta_bytes = block_q * f64::from(req.value_dim) * out_elem;
-    let blackwell_split_d256 = blackwell
-        && !plan.uses_cta_group_2
-        && !is_decode
-        && !shares
-        && req.staged_key_bytes == 0
-        && plan.block_q == 128
-        && plan.block_kv == 64
-        && plan.head_dim == 256
-        && value_part(false, plan.value_dim) == 256
-        && req.dtype.element_bits() == 16
-        && plan.stages == 2;
+    let blackwell_lookahead = if blackwell_split_d256 {
+        2
+    } else if blackwell {
+        blackwell_prefill_lookahead(
+            blackwell_prefill_consumers(plan.block_q / cta_div),
+            plan.block_kv,
+            value_part(false, plan.value_dim),
+            plan.stages,
+            512,
+        )
+    } else {
+        1
+    };
+    let overlapped = (hopper_overlapped || blackwell_lookahead >= 2) && longest >= 1.0;
     let eff_stages = if values_ring || blackwell_split_d256 { plan.stages + 1 } else { plan.stages };
-    let max_tiles_u64 = tiles.iter().copied().max().unwrap_or(0);
     if persistent_batch_ctas > 0 {
         let items_u64 = u64::from(req.batch.div_ceil(persistent_batch_ctas));
         let items = items_u64 as f64;
         let cta_tiles = longest * items;
         let waited = Chain {
-            products: 2.0 * split_mult * cta_tiles,
-            columns: cta_tiles * (block_kv + part),
+            products: if overlapped { split_mult * (cta_tiles + 1.0) } else { 2.0 * split_mult * cta_tiles },
+            columns: if overlapped { cta_tiles * block_kv + part } else { cta_tiles * (block_kv + part) },
             barriers: cta_tiles,
             whole_copies: 1.0,
             whole_copy_bytes: q_cta_bytes,
@@ -2230,7 +2309,7 @@ fn attention_work_with_grid(
             },
         }];
     } else {
-        let mut waited = if hopper_overlapped && longest >= 1.0 {
+        let mut waited = if overlapped {
             Chain {
                 products: split_mult * (longest + 1.0),
                 columns: longest * block_kv + part,
@@ -2250,6 +2329,11 @@ fn attention_work_with_grid(
             waited.whole_copy_bytes = q_cta_bytes;
             waited.stores = 1.0;
             waited.store_bytes = o_cta_bytes;
+        }
+        // Without `fwd_sparse_meta`, softmax stalls on unoverlapped global bitmask + `key_ids` reads after `S` lands.
+        if surface.has_key_bits && !sparse_meta {
+            waited.whole_copies += longest;
+            waited.whole_copy_bytes += longest * (block_kv * 4.0 + (block_kv / 32.0).ceil() * 4.0);
         }
         // A ring has no more loads on their way than the walk makes, and with one stage waits for each in turn (`gemm_chain`).
         // Hopper's split K/V ring (`values_ring` at `stages == 2`) releases K immediately after `QK` and V after `PV`,
@@ -2612,13 +2696,15 @@ fn attention_launch_geometry_with_grid(
     Some(entries.into_iter().map(|(w, g, regs, _, _)| (w, g, regs)).collect())
 }
 
+type AttentionLaunchEntry = (Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>);
+
 fn attention_launch_entries_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
-) -> Option<Vec<(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>)>> {
+) -> Option<Vec<AttentionLaunchEntry>> {
     let (work, programs, feature_programs, threads_override, serial, zero_dkv_bytes) = match req.kind {
         AttentionScheduleKind::PrefillForward
         | AttentionScheduleKind::DecodeDirect
@@ -2626,7 +2712,7 @@ fn attention_launch_entries_with_grid(
             if plan.uses_tensor_core =>
         {
             let p_ctas = persistent_decode_batch_ctas(req, plan, surface.persistent_decode, facts);
-            let work = attention_work_with_grid(req, plan, grid_z, surface, p_ctas)?;
+            let work = attention_work_with_grid(req, plan, grid_z, surface, p_ctas, facts.max_smem_bytes)?;
             let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
             let packed = if is_decode { plan.gqa_group_tile.max(1) } else { 1 };
             let tile_tokens = (plan.block_q / packed).max(1);
@@ -6525,5 +6611,26 @@ mod tests {
             let profile = HookReadProfile::from_read(Some(read), Some(read.stored.raw()), 8, [64, 128], Some(128), 1.0, 1.0);
             assert_eq!(profile.l2_stall_ops * 128.0, sectors, "{col:?}");
         }
+
+        // Cached causal decode (`Sq=1, Skv=4096, Bq=Bkv=64, Hq=4, Hkv=1`) applies `kv_len - seq_q` shift
+        // before splitting across `kv_splits`, walking all 64 tiles (`longest=64` unsplit, `longest=16` at splits=4).
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let dec_req = |kind, splits| AttentionPlanRequest {
+            kind, dtype: MmaDType::Bf16, batch: 1, seq_q: 1, seq_kv: 4096,
+            num_q_heads: 4, num_kv_heads: 1, head_dim: 128, value_dim: 128, page_size: 64,
+            mask: AttentionMask::Causal, softcap: false, has_sinks: false, has_doc_ids: false,
+            accurate: false, uses_pdl: false, requested_block_q: 64, requested_block_kv: 64,
+            requested_stages: 3, requested_splits: splits, keeps_probabilities: false,
+            staged_key_bytes: 0, values_in_key: false, makes: crate::codegen::attention::GRADIENTS_MADE, split_grads: false,
+        };
+        let req1 = dec_req(AttentionScheduleKind::DecodeDirect, 1);
+        let plan1 = derive_attention_plan(req1, b200).unwrap();
+        let w1 = attention_work_with_grid(&req1, &plan1, (1, 1), AttentionCostSurface::default(), 0, b200.max_smem_bytes).unwrap();
+        assert_eq!(w1.chains[0].copies, 64.0, "unsplit causal decode must walk all 64 shifted KV tiles");
+        let req4 = dec_req(AttentionScheduleKind::DecodeSplitKv, 4);
+        let plan4 = derive_attention_plan(req4, b200).unwrap();
+        let w4 = attention_work_with_grid(&req4, &plan4, (1, 1), AttentionCostSurface::default(), 0, b200.max_smem_bytes).unwrap();
+        assert_eq!(w4.chains[0].copies, 16.0, "splits=4 causal decode must walk 16 tiles per split chain");
+        assert!((w4.exponentials - w1.exponentials).abs() < 1e-3, "total walked tiles stay 64 across splits");
     }
 }

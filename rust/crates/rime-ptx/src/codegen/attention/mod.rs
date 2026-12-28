@@ -485,40 +485,29 @@ impl AttentionCodegenSpec {
     /// visibility mask `(%r_vm0, %r_vm1)` in softmax (eliminating duplicate global bitmask reloads and
     /// 8,192 global `key_ids` loads/tile).
     pub(super) fn fwd_sparse_meta(&self, family: NvidiaIsaFamily, cta_div: u32) -> bool {
-        let skip_bits = self.surface.spans.is_some_and(|s| s.bits && s.runs == 1)
+        let eligible = family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+            && self.direction == AttentionDirection::Forward
+            && self.surface.spans.is_some_and(|s| s.bits && s.runs == 1)
             && !self.surface.fill
             && self.surface.rounds.is_none()
             && cta_div == 1
             && self.surface.codes().is_none()
             && !self.gathers_keys()
-            && self.block_kv == 64;
-        let fits_smem = self.split_kv_d256_fwd(family, cta_div) || {
-            let q_b = align_up(self.dtype.checked_tile_bytes(128 * self.head_cols()).unwrap_or(u32::MAX), 1024);
-            let k_b = self.dtype.checked_tile_bytes(64 * self.head_cols()).unwrap_or(u32::MAX);
-            let pv_k = align_up(64, self.dtype.tcgen05_k());
-            let v_b = if self.values_share_keys() {
-                0
-            } else {
-                self.dtype.checked_tile_bytes(pv_k * self.pv_cols(cta_div)).unwrap_or(u32::MAX)
-            };
-            let kv_s = align_up(k_b.saturating_add(v_b), 1024);
-            let hdr = align_up(512 + self.stages * 1288, 1024);
-            hdr.saturating_add(q_b).saturating_add(self.stages.saturating_mul(kv_s)) <= 227 * 1024
-        };
-        family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-            && self.direction == AttentionDirection::Forward
-            && skip_bits
-            && fits_smem
+            && self.block_kv == 64
             && !self.persistent_decode()
             && self.block_q == 128
             && self.packed_heads == 1
-            && self.stages <= 4
             && !self.varying_key_ids()
             && self.surface.bias.is_none()
             && !self.surface.key_scales
             && !self.surface.query_scales
             && !self.surface.output_only
-            && self.surface.dropout.is_none()
+            && self.surface.dropout.is_none();
+        if !eligible {
+            return false;
+        }
+        let max_smem = NvidiaTargetFacts::for_sm(self.target_sm).map_or(0, |f| f.max_smem_bytes);
+        BlackwellFwdSmem::try_of(self, family, cta_div, 192, true).is_some_and(|s| s.total_smem <= max_smem)
     }
 
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
@@ -736,16 +725,28 @@ impl AttentionCodegenSpec {
         })
         .map_err(|err| self.plan_error(err))?;
         if self.persistent_decode() {
-            let q_bytes = align_up(self.dtype.checked_tile_bytes(local_q * self.head_cols()).unwrap_or(0), 1024);
-            let k_stride = align_up(self.dtype.checked_tile_bytes(self.block_kv * self.head_cols()).unwrap_or(0), 1024);
-            let v_stride = align_up(self.dtype.checked_tile_bytes(res.pv_k * local_dv).unwrap_or(0), 1024);
-            let (_, _, _, total) = persistent_decode_smem_regions(q_bytes, k_stride, v_stride, self.stages);
-            res.smem_bytes = total;
             // 4 softmax warps (WG0) + 4 dedicated producer/MMA warps (WG1: Q, K, V, MMA) with zero warp divergence.
             res.threads_per_block = 256;
-        } else if !is_bwd && is_blackwell_dc && (self.split_kv_d256_fwd(family, cta_div) || self.fwd_sparse_meta(family, cta_div)) {
-            let smem_layout = BlackwellFwdSmem::of(self, family, cta_div, res.threads_per_block);
-            res.smem_bytes = smem_layout.total_smem;
+            res.smem_bytes = BlackwellFwdSmem::try_of(self, family, cta_div, res.threads_per_block, false)
+                .ok_or(IsaLegalityError::ArithmeticOverflow)?
+                .total_smem;
+        } else if !is_bwd && is_blackwell_dc {
+            let split = self.split_kv_d256_fwd(family, cta_div);
+            let meta = self.fwd_sparse_meta(family, cta_div);
+            if split || meta {
+                res.smem_bytes = BlackwellFwdSmem::try_of(self, family, cta_div, res.threads_per_block, meta)
+                    .ok_or(IsaLegalityError::ArithmeticOverflow)?
+                    .total_smem;
+            }
+        } else if is_bwd && !self.uses_cta_group_2 {
+            let base_hdr = align_up(self.stages.saturating_mul(16).saturating_add(288), 1024);
+            let actual_hdr = bwd::bwd_header_bytes(self, family, res.threads_per_block);
+            if actual_hdr > base_hdr {
+                res.smem_bytes = res
+                    .smem_bytes
+                    .checked_add(actual_hdr - base_hdr)
+                    .ok_or(IsaLegalityError::ArithmeticOverflow)?;
+            }
         }
         if is_blackwell_dc && let Some(single) = self.single_visit() {
             res.tmem_columns = single.columns;
@@ -879,20 +880,6 @@ impl SingleVisit {
         };
         Some(Self { columns: live.next_power_of_two().max(32), dq })
     }
-}
-
-/// Validates, legalizes, and derives the formal kernel ABI for a Stage 4 prefill attention kernel
-/// without generating or verifying PTX text.
-/// `rime_cute::SmemStorage` region offsets `(q_off, k_base, v_base, total_bytes)` for persistent Blackwell
-/// `tcgen05` decode's split `2×Q + stages×K + (stages-1)×V` ring (identical byte footprint to `1×Q + stages×(K+V)`
-/// whenever `q_bytes == v_stride`, preserving 2-CTA/SM half-SMEM occupancy at `64×64 D=128 st=3`).
-fn persistent_decode_smem_regions(q_bytes: u32, k_stride: u32, v_stride: u32, stages: u32) -> (u32, u32, u32, u32) {
-    let mut storage = rime_cute::SmemStorage::new(1024).expect("1024-byte alignment");
-    let _ = storage.tile(1, 1024, 1).expect("persistent header");
-    let q_off = storage.tile(2, q_bytes, 1).expect("2-stage Q ring");
-    let k_base = storage.tile(stages, k_stride, 1).expect("K ring");
-    let v_base = storage.tile(stages - 1, v_stride, 1).expect("V ring");
-    (q_off, k_base, v_base, storage.bytes())
 }
 
 /// Tile-level eligibility for Blackwell `tcgen05` persistent batch-strided cache decode (`stages >= 3`,
@@ -1139,9 +1126,10 @@ pub fn plan_attention_with_facts(
     if !bwd::supports_gqa_splits_surface(spec) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
-    // Packed heads of none are one, as every emitter reads them.
+    // Packed heads of none are one, as every emitter reads them. Persistent decode rings carry tiles across batch
+    // items, so their stage depth is preserved even when one item's window walks a single tile (`window_size == 1`).
     let normalized_spec = AttentionCodegenSpec {
-        stages: spec.stages.min(spec.most_tiles()),
+        stages: if spec.persistent_decode() { spec.stages } else { spec.stages.min(spec.most_tiles()) },
         swizzle,
         packed_heads: packed,
         ..spec.clone()
@@ -1882,9 +1870,10 @@ fn build_attention_formal_abi(
         }
     }
     if spec.persistent_decode() {
-        // Exercise >= 3 batch items per CTA (`batch = 2 * persistent_batch_ctas + 1`) so the 2-stage `Q` ring
-        // refills (`q_empty`), `o_empty` turns over, and `2` `Q` stages are live in flight simultaneously.
-        samples.turns.push((q, 0, 2 * u64::from(spec.surface.persistent_batch_ctas) + 1));
+        // Exercise enough batch items per CTA so the 2-stage `Q` ring (`q_empty`), `o_empty`, and the
+        // cross-item `K`/`V` rings all turn over even when each item's window walks a single tile (`most_tiles == 1`).
+        let turns_per_cta = (spec.stages / spec.most_tiles().max(1)).max(2);
+        samples.turns.push((q, 0, u64::from(turns_per_cta) * u64::from(spec.surface.persistent_batch_ctas) + 1));
     }
     let (grid_rules, required_cluster) = if forward {
         // Packed, a tile of queries for each group of a key head's query heads; each part of the keys its own CTAs.
@@ -3964,6 +3953,17 @@ struct BlackwellFwdSmem {
 
 impl BlackwellFwdSmem {
     fn of(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily, cta_group: u32, threads_per_block: u32) -> Self {
+        Self::try_of(spec, family, cta_group, threads_per_block, spec.fwd_sparse_meta(family, cta_group))
+            .expect("legalized Blackwell forward SMEM fits u32")
+    }
+
+    fn try_of(
+        spec: &AttentionCodegenSpec,
+        family: NvidiaIsaFamily,
+        cta_group: u32,
+        threads_per_block: u32,
+        fwd_sparse_meta: bool,
+    ) -> Option<Self> {
         let pair = cta_group == 2;
         let local_q = spec.block_q / cta_group;
         let local_kv = spec.block_kv / cta_group;
@@ -3978,41 +3978,44 @@ impl BlackwellFwdSmem {
         let persistent = spec.persistent_decode();
         let split_kv_d256 = spec.split_kv_d256_fwd(family, cta_group);
         let split_kv_ring = persistent || split_kv_d256;
-        let fwd_sparse_meta = spec.fwd_sparse_meta(family, cta_group);
         let lookahead = if split_kv_d256 {
             2
         } else {
             blackwell_prefill_lookahead(consumers, spec.block_kv, n_pv, spec.stages, 512)
         };
-        let slots = consumers * lookahead;
+        let slots = consumers.checked_mul(lookahead)?;
         let q_stages = if persistent { 2u32 } else { 1u32 };
         let k_stages = if split_kv_d256 { 3u32 } else { spec.stages };
-        let v_stages = if persistent { spec.stages - 1 } else if split_kv_d256 { 2u32 } else { spec.stages };
-        let raw_q_bytes = spec.dtype.checked_tile_bytes(local_q * spec.head_cols()).unwrap_or(0);
+        let v_stages = if persistent { spec.stages.checked_sub(1)? } else if split_kv_d256 { 2u32 } else { spec.stages };
+        let raw_q_bytes = spec.dtype.checked_tile_bytes(local_q.checked_mul(spec.head_cols())?)?;
         let q_bytes = align_up(raw_q_bytes, 1024);
-        let k_tile_bytes = spec.dtype.checked_tile_bytes(local_kv * spec.head_cols()).unwrap_or(0);
-        let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * local_dv).unwrap_or(0) };
-        let v_stage_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(pv_k * local_dv).unwrap_or(0) };
-        let kv_stage_stride = align_up(k_tile_bytes + v_stage_bytes, 1024);
+        let k_tile_bytes = spec.dtype.checked_tile_bytes(local_kv.checked_mul(spec.head_cols())?)?;
+        let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv.checked_mul(local_dv)?)? };
+        let v_stage_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(pv_k.checked_mul(local_dv)?)? };
+        let kv_stage_stride = align_up(k_tile_bytes.checked_add(v_stage_bytes)?, 1024);
         let k_stride = align_up(k_tile_bytes, 1024);
         let v_stride = align_up(v_stage_bytes, 1024);
 
-        let q_empty_off = 8 * q_stages;
-        let kv_full_off = if persistent { q_empty_off + 8 * q_stages } else { 8 };
-        let kv_empty_off = kv_full_off + 8 * k_stages;
-        let v_full_off = kv_empty_off + 8 * k_stages;
-        let v_empty_off = v_full_off + 8 * v_stages;
-        let meta_full_off = if split_kv_ring { v_empty_off + 8 * v_stages } else { kv_empty_off + 8 * k_stages };
-        let s_full_off = meta_full_off + if fwd_sparse_meta { 8 * v_stages } else { 0 };
-        let p_full_off = s_full_off + 8 * slots;
-        let o_full_off = p_full_off + 8 * slots;
+        let q_empty_off = 8u32.checked_mul(q_stages)?;
+        let kv_full_off = if persistent { q_empty_off.checked_add(8u32.checked_mul(q_stages)?)? } else { 8 };
+        let kv_empty_off = kv_full_off.checked_add(8u32.checked_mul(k_stages)?)?;
+        let v_full_off = kv_empty_off.checked_add(8u32.checked_mul(k_stages)?)?;
+        let v_empty_off = v_full_off.checked_add(8u32.checked_mul(v_stages)?)?;
+        let meta_full_off = if split_kv_ring {
+            v_empty_off.checked_add(8u32.checked_mul(v_stages)?)?
+        } else {
+            kv_empty_off.checked_add(8u32.checked_mul(k_stages)?)?
+        };
+        let s_full_off = meta_full_off.checked_add(if fwd_sparse_meta { 8u32.checked_mul(v_stages)? } else { 0 })?;
+        let p_full_off = s_full_off.checked_add(8u32.checked_mul(slots)?)?;
+        let o_full_off = p_full_off.checked_add(8u32.checked_mul(slots)?)?;
         let prologue = spec.surface.query_prologue.is_some();
-        let q_ready_off = o_full_off + 8 * consumers;
-        let q_landed_off = q_ready_off + 8;
+        let q_ready_off = o_full_off.checked_add(8u32.checked_mul(consumers)?)?;
+        let q_landed_off = q_ready_off.checked_add(8)?;
         let o_empty_off = q_ready_off;
-        let tmem_slot_off = q_ready_off + if prologue { 8 * cta_group } else if persistent { 8 } else { 0 };
-        let slots_off = align_up(tmem_slot_off + 4, 8);
-        let slots_end = slots_off + 8 * threads_per_block / 32;
+        let tmem_slot_off = q_ready_off.checked_add(if prologue { 8 * cta_group } else if persistent { 8 } else { 0 })?;
+        let slots_off = align_up(tmem_slot_off.checked_add(4)?, 8);
+        let slots_end = slots_off.checked_add(8 * threads_per_block / 32)?;
         let skip_bits = spec.surface.spans.is_some_and(|s| s.bits)
             && !spec.surface.fill
             && !rounds
@@ -4021,31 +4024,32 @@ impl BlackwellFwdSmem {
             && !gathers
             && spec.block_kv.is_multiple_of(32);
         let stage_kv_off = align_up(slots_end, 4);
-        let s_kv_off = stage_kv_off + if skip_bits { 4 * k_stages } else { 0 };
-        let after_kv = s_kv_off + if skip_bits { 4 * slots } else { 0 };
+        let s_kv_off = stage_kv_off.checked_add(if skip_bits { 4u32.checked_mul(k_stages)? } else { 0 })?;
+        let after_kv = s_kv_off.checked_add(if skip_bits { 4u32.checked_mul(slots)? } else { 0 })?;
         let has_ids = fwd_sparse_meta && spec.surface.spans.is_some_and(|s| s.ids);
         let v_bits_off = align_up(after_kv, 8);
-        let v_kids_off = v_bits_off + if fwd_sparse_meta { v_stages * 1024 } else { 0 };
-        let v_uni_off = align_up(v_kids_off + if has_ids { v_stages * 256 } else { 0 }, 8);
-        let header_end = v_uni_off + if has_ids { v_stages * 8 } else { 0 };
+        let v_kids_off = v_bits_off.checked_add(if fwd_sparse_meta { v_stages.checked_mul(1024)? } else { 0 })?;
+        let v_uni_off = align_up(v_kids_off.checked_add(if has_ids { v_stages.checked_mul(256)? } else { 0 })?, 8);
+        let header_end = v_uni_off.checked_add(if has_ids { v_stages.checked_mul(8)? } else { 0 })?;
 
+        let mut sm = rime_cute::SmemStorage::new(1024).ok()?;
+        let _ = sm.tile(1, header_end.max(1024), 1).ok()?;
         let (q_off, kv_base, v_base, total_smem) = if persistent {
-            persistent_decode_smem_regions(q_bytes, k_stride, v_stride, spec.stages)
+            let qo = sm.tile(2, q_bytes, 1).ok()?;
+            let kb = sm.tile(k_stages, k_stride, 1).ok()?;
+            let vb = sm.tile(v_stages, v_stride, 1).ok()?;
+            (qo, kb, vb, sm.bytes())
         } else if split_kv_d256 {
-            let mut sm = rime_cute::SmemStorage::new(1024).expect("1024-byte alignment");
-            let _ = sm.tile(1, header_end.max(1024), 1).expect("split d256 header");
-            let qo = sm.tile(1, q_bytes, 1).expect("Q tile");
-            let kb = sm.tile(k_stages, k_stride, 1).expect("3-stage K ring");
-            let vb = sm.tile(v_stages, v_stride, 1).expect("2-stage V ring");
+            let qo = sm.tile(1, q_bytes, 1).ok()?;
+            let kb = sm.tile(k_stages, k_stride, 1).ok()?;
+            let vb = sm.tile(v_stages, v_stride, 1).ok()?;
             (qo, kb, vb, sm.bytes())
         } else {
-            let mut sm = rime_cute::SmemStorage::new(1024).expect("1024-byte alignment");
-            let _ = sm.tile(1, header_end.max(1024), 1).expect("fwd header");
-            let qo = sm.tile(1, q_bytes, 1).expect("Q tile");
-            let kb = sm.tile(k_stages, kv_stage_stride, 1).expect("KV ring");
-            (qo, kb, kb + k_tile_bytes, sm.bytes())
+            let qo = sm.tile(1, q_bytes, 1).ok()?;
+            let kb = sm.tile(k_stages, kv_stage_stride, 1).ok()?;
+            (qo, kb, kb.checked_add(k_tile_bytes)?, sm.bytes())
         };
-        Self {
+        Some(Self {
             k_stages,
             v_stages,
             q_stages,
@@ -4084,7 +4088,7 @@ impl BlackwellFwdSmem {
             k_tile_bytes,
             v_tile_bytes,
             total_smem,
-        }
+        })
     }
 }
 
@@ -4772,7 +4776,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.u32 %r_qk_kv, %r_kv;".into(),
             "mov.u32 %r_qk_b, %r_b;".into(),
         ]);
-        for b in 0..lookahead {
+        for b in 0..lookahead.min(tiles) {
             body.extend([
                 "setp.lt.u32 %p_more, %r_qk_kv, %r_kv_end;".into(),
                 format!("@!%p_more bra L_MMA_FIRST_{b};"),
@@ -4784,6 +4788,26 @@ fn build_blackwell_tcgen05_attn_kernel(
                 body.push("xor.b32 %r_qk_b, %r_qk_b, 1;".into());
             }
             body.push(format!("L_MMA_FIRST_{b}:"));
+        }
+        if tiles <= lookahead {
+            // Every tile of this item was scored above; release `Q[%r_qs]` before `L_MMA_LOOP` so `Q[next]` never waits on `P` or `V`.
+            body.extend([
+                "mad.lo.u32 %r_bar, %r_qs, 8, %r_smem32;".into(),
+                format!("add.u32 %r_bar, %r_bar, {q_empty_off};"),
+            ]);
+            commit(&mut body, "%r_bar");
+        } else {
+            body.extend([
+                "setp.ge.u32 %p_q_done, %r_qk_kv, %r_kv_end;".into(),
+                "@!%p_q_done bra L_MMA_Q_FIRST_KEPT;".into(),
+                "mad.lo.u32 %r_bar, %r_qs, 8, %r_smem32;".into(),
+                format!("add.u32 %r_bar, %r_bar, {q_empty_off};"),
+            ]);
+            commit(&mut body, "%r_bar");
+            body.extend([
+                "setp.eq.u32 %p_q_sent, %r_tid, %r_tid;".into(),
+                "L_MMA_Q_FIRST_KEPT:".into(),
+            ]);
         }
         body.extend([
             "L_MMA_LOOP:".into(),
@@ -5097,7 +5121,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
     advance_qk(&mut body);
     body.push("L_MMA_SAME:".into());
-    if persistent {
+    if persistent && tiles > lookahead {
         // Release `Q[%r_qs]` SMEM immediately once the final `QK` of this batch item has been issued.
         body.extend([
             "setp.ge.u32 %p_q_done, %r_qk_kv, %r_kv_end;".into(),
@@ -12722,14 +12746,20 @@ pub(crate) mod tests {
         emit_attention_ptx(&bw_band).expect("Blackwell vectorized Bias::Band forward must certify");
 
         // Persistent Blackwell `tcgen05` decode (paged & unpaged, Full & Causal) certifies multi-item handoff cleanly.
-        for (tag, pages, mask) in [
-            ("paged_full", Some(Pages { size: 64, head_major: true }), AttentionMask::Full),
-            ("paged_causal", Some(Pages { size: 64, head_major: true }), AttentionMask::Causal),
-            ("unpaged_full", None, AttentionMask::Full),
+        for (tag, pages, mask, heads, gqa, hd, stages) in [
+            ("paged_full", Some(Pages { size: 64, head_major: true }), AttentionMask::Full, 32u32, 4u32, 128u32, 3u32),
+            ("paged_causal", Some(Pages { size: 64, head_major: true }), AttentionMask::Causal, 32, 4, 128, 3),
+            ("unpaged_full", None, AttentionMask::Full, 32, 4, 128, 3),
+            ("win1_pack64", None, AttentionMask::SlidingWindow { window_size: 1 }, 64, 64, 128, 3),
+            ("st32_d16", None, AttentionMask::Full, 32, 4, 16, 32),
         ] {
             let pdec = AttentionCodegenSpec {
-                stages: 3,
-                packed_heads: 4,
+                head_dim: hd,
+                value_dim: hd,
+                gqa_ratio: gqa,
+                stages,
+                swizzle: if hd >= 64 { SwizzleMode::B128 } else { SwizzleMode::B32 },
+                packed_heads: gqa,
                 ..bshd_fwd(
                     format!("rime_test_bw_persistent_decode_{tag}"),
                     TargetSm::Sm100a,
@@ -12737,7 +12767,7 @@ pub(crate) mod tests {
                     mask,
                     AttentionSurface {
                         layout: AttentionLayout::Bshd,
-                        heads: 32,
+                        heads,
                         cache: Some(KeyCache { pages, sources: false, partials: false, codes: None }),
                         persistent_batch_ctas: 2,
                         ..AttentionSurface::default()
@@ -12745,16 +12775,21 @@ pub(crate) mod tests {
                 )
             };
             let emitted = emit_attention_ptx(&pdec).unwrap_or_else(|e| panic!("persistent decode {tag}: {e}"));
+            if tag == "st32_d16" {
+                assert!(emitted.smem_bytes >= 135_168, "st=32 persistent header must reserve >=2 KiB");
+            }
             assert!(matches!(
                 emitted.formal_abi.grid_rules[1],
                 crate::codegen::abi::GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, max: 2, .. }
             ));
         }
 
-        // Blackwell `cta_group::2` Layout B (`M=128`) 128x128 single-pass backward certifies for D=128 and D=256.
-        for (tag, hd, dv, stages, mask, softcap, gqa, layout) in [
-            ("d256_causal", 256u32, 256u32, 1u32, AttentionMask::Causal, false, 1u32, AttentionLayout::Bhsd),
-            ("d128_gqa4_bshd_softcap", 128, 128, 2, AttentionMask::SlidingWindow { window_size: 96 }, true, 4, AttentionLayout::Bshd),
+        // Blackwell `cta_group::2` Layout B (`M=128`) 128x128 single-pass backward certifies for D=128 and D=256
+        // (including `output_only`), and weakening `fence.proxy.async.shared::cluster` -> `shared::cta` fails certification.
+        for (tag, hd, dv, stages, mask, softcap, gqa, layout, output_only) in [
+            ("d256_causal", 256u32, 256u32, 1u32, AttentionMask::Causal, false, 1u32, AttentionLayout::Bhsd, false),
+            ("d128_gqa4_bshd_softcap", 128, 128, 2, AttentionMask::SlidingWindow { window_size: 96 }, true, 4, AttentionLayout::Bshd, false),
+            ("d128_output_only", 128, 128, 2, AttentionMask::Causal, false, 1, AttentionLayout::Bhsd, true),
         ] {
             let pair_bwd = AttentionCodegenSpec {
                 symbol: format!("rime_test_bw_pair_bwd_{tag}"),
@@ -12777,6 +12812,7 @@ pub(crate) mod tests {
                 surface: AttentionSurface {
                     layout,
                     heads: 8,
+                    output_only,
                     ..AttentionSurface::default()
                 },
                 kv_splits: 1,
@@ -12787,6 +12823,78 @@ pub(crate) mod tests {
             assert_eq!(emitted.formal_abi.required_cluster, [2, 1, 1]);
             assert!(emitted.ptx_text.contains("tcgen05.mma.cta_group::2.kind::f16"));
             assert!(emitted.ptx_text.contains("st.shared::cluster.v4.b32"));
+            if tag == "d256_causal" {
+                let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+                let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
+                let mut mutated = bwd::build_blackwell_pair_attn_bwd_kernel(
+                    &planned.normalized_spec,
+                    planned.tmem_columns,
+                    planned.threads_per_block,
+                );
+                let mut stmts = mutated.body.stmts().unwrap().to_vec();
+                let mut weakened = 0usize;
+                for stmt in &mut stmts {
+                    if let crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::ProxyFence { cluster },
+                        ..
+                    } = stmt
+                        && *cluster
+                    {
+                        *cluster = false;
+                        weakened += 1;
+                    }
+                }
+                assert!(weakened >= 2);
+                let rings = mutated.body.rings().to_vec();
+                mutated.body = crate::codegen::inst::PtxBody::from(stmts).with_rings(&rings);
+                mutated.body.samples = planned.samples;
+                assert!(
+                    certify_kernel::<AttentionPlanError>(
+                        Emitter::AttentionBackward,
+                        facts,
+                        planned.isa_plan,
+                        planned.tmem_columns,
+                        mutated,
+                        planned.formal_abi,
+                    )
+                    .is_err(),
+                    "weakening fence.proxy.async.shared::cluster to shared::cta after peer stores must fail certification"
+                );
+            }
+        }
+
+        // Deep-stage Blackwell backward header (`D=16 st=20 spans.bits + Key bias_grads`) reserves `k_off=2048` cleanly.
+        {
+            let deep_bwd = AttentionCodegenSpec {
+                symbol: "rime_test_bw_bwd_d16_st20_hdr".into(),
+                target_sm: TargetSm::Sm100a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 128,
+                head_dim: 16,
+                value_dim: 16,
+                stages: 20,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B32,
+                surface: AttentionSurface {
+                    heads: 4,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                    bias: Some(Bias::Key { rows: false, heads: true }),
+                    bias_grads: true,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let emitted = emit_attention_ptx(&deep_bwd).expect("deep-stage bwd header must fit and certify");
+            assert!(emitted.smem_bytes > 40 * 1024);
         }
 
         // Blackwell `split_kv_d256` (`3xK + 2xV`, `lookahead=2`) and `fwd_sparse_meta` (`v_bits`/`v_kids`/`v_uni`
@@ -12826,6 +12934,19 @@ pub(crate) mod tests {
                     ..AttentionSurface::default()
                 },
                 132 * 1024,
+            ),
+            (
+                "d128_st5_sparse_ids",
+                128,
+                5,
+                AttentionMask::Causal,
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 16,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                    ..AttentionSurface::default()
+                },
+                199 * 1024,
             ),
         ] {
             let fwd_spec = AttentionCodegenSpec {
