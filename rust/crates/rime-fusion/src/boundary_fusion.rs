@@ -22,6 +22,8 @@
 
 use std::collections::HashSet;
 
+use rime_ptx::codegen::gemm::plan::GemmOutputDType;
+use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::BlockQuantFormat;
@@ -32,8 +34,8 @@ use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, match_dense_matmul, match_plain_gemm_composite,
-    parse_b_layout_str,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, PrologueCapture, match_dense_matmul,
+    match_plain_gemm_composite, parse_b_layout_str, wire_to_gemm_out_dtype,
 };
 use crate::{RewriteOptions, deterministic_splits, dram_bytes_per_sec, kernel_launch_seconds};
 
@@ -215,20 +217,25 @@ pub fn fuse_product_boundaries(
             && name == "rime.swiglu"
         {
             let rep = try_fuse_apart_gemm_swiglu_and_quant(
-                graph, index, target, options, claimed, node.id, attrs,
-            );
+                graph, index, target, options, claimed, node.id, attrs, None, None,
+            )
+            .map(|f| f.replacement);
             record_admitted(rep, admit, claimed, &mut out);
             continue;
         }
         if options.recognize_patterns && matches!(node.op, Op::Binary(BinaryOp::Mul)) {
             let rep = try_fuse_raw_swiglu_gemm_and_quant(
-                graph, index, target, options, claimed, node.id,
-            );
+                graph, index, target, options, claimed, node.id, None, None,
+            )
+            .map(|f| f.replacement);
             record_admitted(rep, admit, claimed, &mut out);
             continue;
         }
         if let Some(mm) = match_plain_product(graph, node.id) {
-            let rep = try_fuse_gemm_swiglu_and_quant(graph, index, target, options, claimed, node.id, &mm);
+            let rep = try_fuse_gemm_swiglu_and_quant(
+                graph, index, target, options, claimed, node.id, &mm, None,
+            )
+            .map(|f| f.replacement);
             record_admitted(rep, admit, claimed, &mut out);
         }
     }
@@ -257,14 +264,23 @@ pub fn fuse_post_boundaries(
 
 /// Parses row-kernel control attrs shared by `rime.swiglu` and `rime.row_norm_fwd`.
 /// Returns `Ok(true)` if consumed, `Ok(false)` if unrecognized, or `Err(())` on wrong value type.
-fn parse_common_row_attr(k: &str, v: &AttrVal, accurate: &mut bool) -> Result<bool, ()> {
+fn parse_common_row_attr(
+    k: &str,
+    v: &AttrVal,
+    accurate: &mut bool,
+    uses_pdl: &mut bool,
+) -> Result<bool, ()> {
     match k {
         "accurate" => {
             let AttrVal::Bool(b) = v else { return Err(()) };
             *accurate = *b;
             Ok(true)
         }
-        "uses_pdl" => matches!(v, AttrVal::Bool(_)).then_some(true).ok_or(()),
+        "uses_pdl" => {
+            let AttrVal::Bool(b) = v else { return Err(()) };
+            *uses_pdl = *b;
+            Ok(true)
+        }
         "threads_per_block" | "row_width_hint" => matches!(v, AttrVal::I64(_)).then_some(true).ok_or(()),
         _ => Ok(false),
     }
@@ -301,10 +317,15 @@ fn is_empty_slices(v: &AttrVal) -> bool {
 }
 
 /// Typed attribute parser for forward `rime.swiglu` (`packed` or `apart`, strict allow-list against `SWIGLU_ATTRS`).
-fn parse_fwd_swiglu_attrs(attrs: &[(String, AttrVal)], expected: SwigluMatchLayout) -> Option<bool> {
+/// Returns `(accurate, uses_pdl)`.
+fn parse_fwd_swiglu_attrs(
+    attrs: &[(String, AttrVal)],
+    expected: SwigluMatchLayout,
+) -> Option<(bool, bool)> {
     let mut layout_ok = false;
     let mut backward = false;
     let mut accurate = false;
+    let mut uses_pdl = false;
     let want = match expected {
         SwigluMatchLayout::Packed => "packed",
         SwigluMatchLayout::Apart => "apart",
@@ -323,7 +344,7 @@ fn parse_fwd_swiglu_attrs(attrs: &[(String, AttrVal)], expected: SwigluMatchLayo
                 backward = *b;
             }
             other => {
-                if !parse_common_row_attr(other, v, &mut accurate).ok()? {
+                if !parse_common_row_attr(other, v, &mut accurate, &mut uses_pdl).ok()? {
                     return None;
                 }
             }
@@ -332,7 +353,7 @@ fn parse_fwd_swiglu_attrs(attrs: &[(String, AttrVal)], expected: SwigluMatchLayo
     if !layout_ok || backward {
         return None;
     }
-    Some(accurate)
+    Some((accurate, uses_pdl))
 }
 
 struct PostGemmBqAttrs {
@@ -341,6 +362,7 @@ struct PostGemmBqAttrs {
     dynamic_tensor_scale: bool,
     tensor_scale: Option<f64>,
     accurate: bool,
+    uses_pdl: bool,
 }
 
 /// Strict allow-list parser for `rime.block_quantize` eligible to fold into `rime.gemm`
@@ -351,6 +373,7 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
     let mut dynamic_tensor_scale = false;
     let mut tensor_scale: Option<f64> = None;
     let mut accurate = false;
+    let mut uses_pdl = false;
     for (k, v) in attrs {
         match k.as_str() {
             "format" => {
@@ -378,7 +401,8 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
                 accurate = *b;
             }
             "uses_pdl" => {
-                let AttrVal::Bool(_) = v else { return None };
+                let AttrVal::Bool(b) = v else { return None };
+                uses_pdl = *b;
             }
             "threads_per_block" => {
                 let AttrVal::I64(_) = v else { return None };
@@ -409,6 +433,7 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
         dynamic_tensor_scale,
         tensor_scale,
         accurate,
+        uses_pdl,
     })
 }
 
@@ -608,6 +633,7 @@ struct GatedRmsNormAttrs {
     gate_activation: &'static str,
     eps: f64,
     accurate: bool,
+    uses_pdl: bool,
 }
 
 /// Strict allow-list parser for `rime.row_norm_fwd(kind="rmsnorm", ...)` (`ROW_NORM_ATTRS`).
@@ -622,6 +648,7 @@ fn parse_rmsnorm_fwd_attrs(
     let mut gate_activation: &'static str = "silu";
     let mut eps = 1e-6;
     let mut accurate = false;
+    let mut uses_pdl = false;
     for (k, v) in attrs {
         match k.as_str() {
             "kind" => {
@@ -684,7 +711,7 @@ fn parse_rmsnorm_fwd_attrs(
                 eps = *f;
             }
             other => {
-                if !parse_common_row_attr(other, v, &mut accurate).ok()? {
+                if !parse_common_row_attr(other, v, &mut accurate, &mut uses_pdl).ok()? {
                     return None;
                 }
             }
@@ -694,7 +721,7 @@ fn parse_rmsnorm_fwd_attrs(
         return None;
     }
     let (gate_first, norm_rounded) = if want_gate { gate_form? } else { (false, false) };
-    Some(GatedRmsNormAttrs { gate_first, norm_rounded, gate_activation, eps, accurate })
+    Some(GatedRmsNormAttrs { gate_first, norm_rounded, gate_activation, eps, accurate, uses_pdl })
 }
 
 /// Strict allow-list check for `rime.attention` attributes eligible for BSHD layout rewriting
@@ -857,6 +884,7 @@ struct MatchedBlockQuant {
     tensor_scale: Option<f64>,
     scale_operand: Option<ValueId>,
     accurate: bool,
+    uses_pdl: bool,
     results: Vec<SlotShape>,
 }
 
@@ -918,10 +946,38 @@ fn match_post_gemm_block_quantize(
             tensor_scale,
             scale_operand,
             accurate: parsed.accurate,
+            uses_pdl: parsed.uses_pdl,
             results,
         },
         views,
     ))
+}
+
+/// Synthetic `prologue_a` supplied by `rms_split_fusion` when fusing a split `rime.row_norm_fwd`
+/// directly into a packed or split (`b_parts=2`) SwiGLU / block-quantized GEMM or grouped GMM.
+pub(crate) struct NormPrologueA<'a> {
+    pub(crate) capture: &'a PrologueCapture,
+    pub(crate) accurate: bool,
+}
+
+/// Complete candidate produced by [`finalize_gemm_swiglu_and_quant`], carrying the exact plan
+/// metadata needed by `rms_split_fusion`'s CM02 cost gate.
+pub(crate) struct SwigluQuantFusion {
+    pub(crate) replacement: Replacement,
+    pub(crate) matmul_nodes: Vec<NodeId>,
+    pub(crate) mm: DenseMatmul,
+    pub(crate) fused_b_kn: bool,
+    pub(crate) b_parts: u8,
+    pub(crate) swiglu_fused: bool,
+    pub(crate) round_pre_act: bool,
+    pub(crate) hook_program: Option<HookProgram>,
+    pub(crate) output_dtype: GemmOutputDType,
+    /// `accurate` flag for the baseline SwiGLU/quant launch without `prologue_a`.
+    pub(crate) base_accurate: bool,
+    /// `accurate` flag for the fused launch (`base_accurate || norm.accurate`).
+    pub(crate) fused_accurate: bool,
+    pub(crate) has_out_tensor_scale_buf: bool,
+    pub(crate) tiled_scales: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -932,11 +988,13 @@ fn finalize_gemm_swiglu_and_quant(
     options: &RewriteOptions,
     anchor_id: NodeId,
     mm_adj: &DenseMatmul,
+    matmul_nodes: Vec<NodeId>,
     b_parts: &[ValueId],
     b_kn: bool,
     swiglu_fused: bool,
     swiglu_accurate: bool,
-    hook_program: Option<String>,
+    swiglu_uses_pdl: bool,
+    hook_program: Option<HookProgram>,
     post_val: ValueId,
     post_cols: u64,
     mut replaced_nodes: Vec<NodeId>,
@@ -944,15 +1002,18 @@ fn finalize_gemm_swiglu_and_quant(
     mut saved_launches: u32,
     quant_match: Option<(MatchedBlockQuant, Vec<NodeId>)>,
     b_transposes: &[Option<(NodeId, u64)>],
-) -> Option<Replacement> {
+    prologue_a: Option<NormPrologueA<'_>>,
+) -> Option<SwigluQuantFusion> {
+    let mut mm_fused = mm_adj.clone();
+    let a_val = prologue_a.as_ref().map_or(mm_fused.a_val, |p| p.capture.root_val);
     let mut operands = vec![
-        SlotShape::bound(mm_adj.a_val, graph.value_shape(mm_adj.a_val).dtype, vec![mm_adj.m, mm_adj.k]),
+        SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![mm_fused.m, mm_fused.k]),
     ];
-    let b_dims = gemm_b_dims(mm_adj.grouped.map(|(_, g)| g), b_kn, mm_adj.k, mm_adj.n);
+    let b_dims = gemm_b_dims(mm_fused.grouped.map(|(_, g)| g), b_kn, mm_fused.k, mm_fused.n);
     for &bv in b_parts {
         operands.push(SlotShape::bound(bv, graph.value_shape(bv).dtype, b_dims.clone()));
     }
-    if let Some((offsets_val, g)) = mm_adj.grouped {
+    if let Some((offsets_val, g)) = mm_fused.grouped {
         operands.push(SlotShape::bound(
             offsets_val,
             graph.value_shape(offsets_val).dtype,
@@ -960,15 +1021,20 @@ fn finalize_gemm_swiglu_and_quant(
         ));
     }
 
+    let post_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
     let mut quant_accurate = false;
-    let (results, output_dtype_str, extra_quant_attrs): (Vec<SlotShape>, Option<&'static str>, Vec<(String, AttrVal)>) =
+    let mut quant_uses_pdl = false;
+    let mut has_out_tensor_scale_buf = false;
+    let mut tiled_scales = false;
+    let (results, output_dtype_str, output_dtype, extra_quant_attrs) =
         if let Some((bq, bq_views)) = quant_match {
             replaced_nodes.extend(&bq_views);
             replaced_nodes.push(bq.node_id);
-            let inter_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
-            saved_bytes = saved_bytes.saturating_add(inter_bytes.saturating_mul(2));
+            saved_bytes = saved_bytes.saturating_add(post_bytes.saturating_mul(2));
             saved_launches += 1;
             quant_accurate = bq.accurate;
+            quant_uses_pdl = bq.uses_pdl;
+            tiled_scales = bq.tiled_scales;
             let mut q_attrs = Vec::new();
             if bq.tiled_scales {
                 q_attrs.push(("tiled_scales".to_owned(), AttrVal::Bool(true)));
@@ -976,15 +1042,31 @@ fn finalize_gemm_swiglu_and_quant(
             if let Some(sc_val) = bq.scale_operand {
                 let sc_sh = graph.value_shape(sc_val);
                 operands.push(SlotShape::bound(sc_val, sc_sh.dtype, sc_sh.dims.clone()));
+                has_out_tensor_scale_buf = true;
                 q_attrs.push(("has_out_tensor_scale_buf".to_owned(), AttrVal::Bool(true)));
             } else if let Some(ts) = bq.tensor_scale {
                 q_attrs.push(("out_tensor_scale".to_owned(), AttrVal::F64(ts)));
             }
-            (bq.results, Some(bq.format), q_attrs)
+            let out_dt = match bq.format {
+                "mxfp8" => GemmOutputDType::MxFp8,
+                "nvfp4" => GemmOutputDType::NvFp4,
+                _ => return None,
+            };
+            (bq.results, Some(bq.format), out_dt, q_attrs)
         } else {
             let sh = graph.value_shape(post_val);
-            (vec![SlotShape::bound(post_val, sh.dtype, vec![mm_adj.m, post_cols])], None, Vec::new())
+            let out_dt = wire_to_gemm_out_dtype(sh.dtype)?;
+            (
+                vec![SlotShape::bound(post_val, sh.dtype, vec![mm_fused.m, post_cols])],
+                None,
+                out_dt,
+                Vec::new(),
+            )
         };
+
+    if let Some(pro_a) = &prologue_a {
+        operands.extend(pro_a.capture.hook.sides.iter().cloned());
+    }
 
     // Include each unwrapped B transpose only when it has no surviving external user.
     for &(tid, tbytes) in b_transposes.iter().flatten() {
@@ -1000,28 +1082,36 @@ fn finalize_gemm_swiglu_and_quant(
     replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
     replaced_nodes.dedup();
 
+    mm_fused.controls.uses_pdl |= swiglu_uses_pdl || quant_uses_pdl;
+    let base_accurate = options.accurate
+        || mm_fused.controls.accurate
+        || swiglu_accurate
+        || quant_accurate;
+    let fused_accurate = base_accurate || prologue_a.as_ref().is_some_and(|p| p.accurate);
     let mut attrs = vec![
         ("b_layout".to_owned(), AttrVal::Str(if b_kn { "kn" } else { "nk" }.to_owned())),
-        (
-            "accurate".to_owned(),
-            AttrVal::Bool(options.accurate || mm_adj.controls.accurate || swiglu_accurate || quant_accurate),
-        ),
+        ("accurate".to_owned(), AttrVal::Bool(fused_accurate)),
     ];
     if b_parts.len() == 2 {
         attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
     }
-    mm_adj.controls.push_attrs(&mut attrs, mm_adj.grouped.is_some());
+    mm_fused.controls.push_attrs(&mut attrs, mm_fused.grouped.is_some());
+    let mut round_pre_act = false;
     if swiglu_fused {
         attrs.push(("epilogue".to_owned(), AttrVal::Str("swiglu".to_owned())));
-        if let Some(hook_text) = hook_program {
-            attrs.push(("hook".to_owned(), AttrVal::Str(hook_text)));
+        if let Some(hook_prog) = &hook_program {
+            attrs.push(("hook".to_owned(), AttrVal::Str(hook_prog.canonical())));
         } else if output_dtype_str.is_none()
-            && matches!(graph.value_shape(mm_adj.out_val).dtype, Dtype::Bf16 | Dtype::F16)
+            && matches!(graph.value_shape(mm_fused.out_val).dtype, Dtype::Bf16 | Dtype::F16)
         {
             // `stage4_gemm.rs:427`: `round_pre_act` applies only to f32/bf16/f16 outputs (not block-quant
             // `mxfp8`/`nvfp4` outputs, which quantize directly from the epilogue's f32 registers).
+            round_pre_act = true;
             attrs.push(("round_pre_act".to_owned(), AttrVal::Bool(true)));
         }
+    }
+    if let Some(pro_a) = &prologue_a {
+        attrs.push(("prologue_a".to_owned(), AttrVal::Str(pro_a.capture.hook.program.canonical())));
     }
     if let Some(out_dt) = output_dtype_str {
         attrs.push(("output_dtype".to_owned(), AttrVal::Str(out_dt.to_owned())));
@@ -1029,8 +1119,8 @@ fn finalize_gemm_swiglu_and_quant(
     attrs.extend(extra_quant_attrs);
 
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    let composite_name = if mm_adj.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned();
-    Some(Replacement {
+    let composite_name = if mm_fused.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned();
+    let replacement = Replacement {
         anchor: anchor_id,
         replaced_nodes,
         composite_name,
@@ -1040,6 +1130,21 @@ fn finalize_gemm_swiglu_and_quant(
         estimated_saved_seconds: saved_seconds,
         model_flops: 0.0,
         hardware_flops: 0.0,
+    };
+    Some(SwigluQuantFusion {
+        replacement,
+        matmul_nodes,
+        mm: mm_fused,
+        fused_b_kn: b_kn,
+        b_parts: b_parts.len() as u8,
+        swiglu_fused,
+        round_pre_act,
+        hook_program,
+        output_dtype,
+        base_accurate,
+        fused_accurate,
+        has_out_tensor_scale_buf,
+        tiled_scales,
     })
 }
 
@@ -1052,7 +1157,8 @@ fn try_fuse_gemm_swiglu_and_quant(
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     mm: &DenseMatmul,
-) -> Option<Replacement> {
+    prologue_a: Option<NormPrologueA<'_>>,
+) -> Option<SwigluQuantFusion> {
     let mut mm_adj = mm.clone();
     if options.deterministic && mm_adj.grouped.is_none() {
         mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
@@ -1073,6 +1179,7 @@ fn try_fuse_gemm_swiglu_and_quant(
     // Check optional packed `rime.swiglu` right after the matmul.
     let mut swiglu_id: Option<NodeId> = None;
     let mut swiglu_accurate = false;
+    let mut swiglu_uses_pdl = false;
     let mut post_val = mm_adj.out_val;
     let mut post_cols = mm_adj.n;
     let mut replaced_nodes = vec![anchor_id];
@@ -1083,7 +1190,7 @@ fn try_fuse_gemm_swiglu_and_quant(
         && name == "rime.swiglu"
         && graph.node(next_id).operands.as_slice() == [after_dot]
         && graph.node(next_id).results.len() == 1
-        && let Some(sw_acc) = parse_fwd_swiglu_attrs(attrs, SwigluMatchLayout::Packed)
+        && let Some((sw_acc, sw_pdl)) = parse_fwd_swiglu_attrs(attrs, SwigluMatchLayout::Packed)
         && mm_adj.n.is_multiple_of(2)
         // Preserve exact gate/up pairing along the trailing dimension (a reshape changing the last
         // axis would re-pair `(j, j + last/2)` across different columns than `(j, j + n/2)`).
@@ -1097,6 +1204,7 @@ fn try_fuse_gemm_swiglu_and_quant(
         {
             swiglu_id = Some(next_id);
             swiglu_accurate = sw_acc;
+            swiglu_uses_pdl = sw_pdl;
             post_val = sw_res;
             post_cols = mm_adj.n / 2;
             replaced_nodes.extend(&dot_views);
@@ -1130,24 +1238,10 @@ fn try_fuse_gemm_swiglu_and_quant(
     let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
         unwrap_gemm_b_transpose(graph, index, claimed, mm_adj.b_val, mm_adj.b_kn, mm_adj.grouped.is_some());
     finalize_gemm_swiglu_and_quant(
-        graph,
-        index,
-        target,
-        options,
-        anchor_id,
-        &mm_adj,
-        &[b_val],
-        b_kn,
-        swiglu_id.is_some(),
-        swiglu_accurate,
-        None,
-        post_val,
-        post_cols,
-        replaced_nodes,
-        saved_bytes,
-        saved_launches,
-        quant_match,
-        &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))],
+        graph, index, target, options, anchor_id, &mm_adj, vec![anchor_id],
+        &[b_val], b_kn, swiglu_id.is_some(), swiglu_accurate, swiglu_uses_pdl, None,
+        post_val, post_cols, replaced_nodes, saved_bytes, saved_launches,
+        quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
 }
 
@@ -1158,6 +1252,7 @@ struct ApartSwigluCandidate {
     out_val: ValueId,
     swiglu_nodes: Vec<NodeId>,
     accurate: bool,
+    uses_pdl: bool,
     raw: bool,
 }
 
@@ -1200,7 +1295,7 @@ fn compile_raw_swiglu_hook(
     extra_views: &[&[NodeId]],
     swiglu_nodes: &[NodeId],
     out_val: ValueId,
-) -> Option<String> {
+) -> Option<HookProgram> {
     let mut hook_nodes: Vec<NodeId> = Vec::with_capacity(
         swiglu_nodes.len() + extra_views.iter().map(|vs| vs.len()).sum::<usize>(),
     );
@@ -1220,8 +1315,117 @@ fn compile_raw_swiglu_hook(
         &[out_val],
         true,
     )?;
-    (compiled.sides.is_empty() && compiled.outputs.len() == 1)
-        .then(|| compiled.program.canonical())
+    (compiled.sides.is_empty() && compiled.outputs.len() == 1).then_some(compiled.program)
+}
+
+fn step_views_and_optional_f32_upcast(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    v: ValueId,
+) -> ValueId {
+    let (v, _) = walk_view_chain(graph, index, claimed, v, WalkDir::Forward);
+    let v = if matches!(graph.value_shape(v).dtype, Dtype::Bf16 | Dtype::F16)
+        && !index.is_graph_output(v)
+        && let &[cid] = index.users_of(v)
+        && !claimed.contains(&cid)
+        && matches!(graph.node(cid).op, Op::Convert)
+        && let Some(&dst) = graph.node(cid).results.first()
+        && graph.value_shape(dst).dtype == Dtype::F32
+    {
+        dst
+    } else {
+        v
+    };
+    walk_view_chain(graph, index, claimed, v, WalkDir::Forward).0
+}
+
+/// Checks if a `Matmul` consumer of a split `rime.row_norm_fwd` pairs with another matmul consumer
+/// of the same norm via explicit `rime.swiglu(apart)` or raw `silu(gate) * up` (+ optional
+/// `rime.block_quantize`), emitting one `b_parts=2, epilogue="swiglu", prologue_a=...` candidate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_fuse_norm_apart_swiglu(
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
+    claimed: &HashSet<NodeId>, allowed_matmuls: &HashSet<NodeId>, mm: &DenseMatmul,
+    prologue_a: NormPrologueA<'_>,
+) -> Option<SwigluQuantFusion> {
+    let fed = step_views_and_optional_f32_upcast(graph, index, claimed, mm.out_val);
+    if index.is_graph_output(fed) {
+        return None;
+    }
+    let &[uid] = index.users_of(fed) else { return None };
+    if claimed.contains(&uid) {
+        return None;
+    }
+    match &graph.node(uid).op {
+        Op::Composite { name, version: 1, attrs } if name == "rime.swiglu" => {
+            try_fuse_apart_gemm_swiglu_and_quant(
+                graph, index, target, options, claimed, uid, attrs,
+                Some(allowed_matmuls), Some(prologue_a),
+            )
+        }
+        Op::Binary(BinaryOp::Mul) if options.recognize_patterns => {
+            try_fuse_raw_swiglu_gemm_and_quant(
+                graph, index, target, options, claimed, uid,
+                Some(allowed_matmuls), Some(prologue_a),
+            )
+            .filter(|f| f.b_parts == 2)
+        }
+        _ => None,
+    }
+}
+
+/// Checks if a single `Matmul` consumer of a split `rime.row_norm_fwd` feeds packed `rime.swiglu`,
+/// raw half-slice SwiGLU, or `rime.block_quantize`, fusing `prologue_a` + SwiGLU/quant together.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_fuse_norm_packed_swiglu_or_quant(
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
+    claimed: &HashSet<NodeId>, mm_node: NodeId, mm: &DenseMatmul,
+    prologue_a: NormPrologueA<'_>,
+) -> Option<SwigluQuantFusion> {
+    if let Some(f) = try_fuse_gemm_swiglu_and_quant(
+        graph, index, target, options, claimed, mm_node, mm,
+        Some(NormPrologueA { capture: prologue_a.capture, accurate: prologue_a.accurate }),
+    ) {
+        return Some(f);
+    }
+    if !options.recognize_patterns {
+        return None;
+    }
+    let (after_dot, _) = walk_view_chain(graph, index, claimed, mm.out_val, WalkDir::Forward);
+    if index.is_graph_output(after_dot) {
+        return None;
+    }
+    let &[s0, s1] = index.users_of(after_dot) else { return None };
+    if claimed.contains(&s0)
+        || claimed.contains(&s1)
+        || !matches!(graph.node(s0).op, Op::Slice { .. })
+        || !matches!(graph.node(s1).op, Op::Slice { .. })
+    {
+        return None;
+    }
+    for sid in [s0, s1] {
+        let fed = step_views_and_optional_f32_upcast(graph, index, claimed, graph.node(sid).results[0]);
+        if index.is_graph_output(fed) {
+            continue;
+        }
+        if let &[mul_id] = index.users_of(fed)
+            && !claimed.contains(&mul_id)
+            && matches!(graph.node(mul_id).op, Op::Binary(BinaryOp::Mul))
+            && let Some(raw) = crate::recognize::match_raw_swiglu(graph, index, claimed, mul_id)
+            && let Some((packed_val, h0, h1)) = crate::recognize::match_packed_halves(
+                graph, index, claimed, raw.gate_val, raw.up_val,
+            )
+            && let Some(f) = try_fuse_packed_raw_swiglu_gemm(
+                graph, index, target, options, claimed, &raw, packed_val, h0, h1,
+                Some(NormPrologueA { capture: prologue_a.capture, accurate: prologue_a.accurate }),
+            )
+            && f.matmul_nodes == [mm_node]
+        {
+            return Some(f);
+        }
+    }
+    None
 }
 
 /// Fuses two split gate/up matmuls (`A @ W_gate` and `A @ W_up`) feeding `rime.swiglu(layout="apart")`
@@ -1236,8 +1440,10 @@ fn try_fuse_apart_gemm_swiglu_and_quant(
     claimed: &HashSet<NodeId>,
     swiglu_id: NodeId,
     sw_attrs: &[(String, AttrVal)],
-) -> Option<Replacement> {
-    let sw_acc = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Apart)?;
+    allowed_matmuls: Option<&HashSet<NodeId>>,
+    prologue_a: Option<NormPrologueA<'_>>,
+) -> Option<SwigluQuantFusion> {
+    let (sw_acc, sw_pdl) = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Apart)?;
     let sw_node = graph.node(swiglu_id);
     if sw_node.operands.len() != 2 || sw_node.results.len() != 1 {
         return None;
@@ -1255,8 +1461,11 @@ fn try_fuse_apart_gemm_swiglu_and_quant(
             out_val: sw_node.results[0],
             swiglu_nodes: vec![swiglu_id],
             accurate: sw_acc,
+            uses_pdl: sw_pdl,
             raw: false,
         },
+        allowed_matmuls,
+        prologue_a,
     )
 }
 
@@ -1272,13 +1481,15 @@ fn try_fuse_raw_swiglu_gemm_and_quant(
     options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     mul_id: NodeId,
-) -> Option<Replacement> {
+    allowed_matmuls: Option<&HashSet<NodeId>>,
+    prologue_a: Option<NormPrologueA<'_>>,
+) -> Option<SwigluQuantFusion> {
     let raw = crate::recognize::match_raw_swiglu(graph, index, claimed, mul_id)?;
     if let Some((packed_val, s0, s1)) =
         crate::recognize::match_packed_halves(graph, index, claimed, raw.gate_val, raw.up_val)
     {
         return try_fuse_packed_raw_swiglu_gemm(
-            graph, index, target, options, claimed, &raw, packed_val, s0, s1,
+            graph, index, target, options, claimed, &raw, packed_val, s0, s1, prologue_a,
         );
     }
     try_fuse_apart_gemm_swiglu_candidate(
@@ -1294,8 +1505,11 @@ fn try_fuse_raw_swiglu_gemm_and_quant(
             out_val: raw.out_val,
             swiglu_nodes: raw.nodes,
             accurate: options.accurate,
+            uses_pdl: false,
             raw: true,
         },
+        allowed_matmuls,
+        prologue_a,
     )
 }
 
@@ -1310,7 +1524,8 @@ fn try_fuse_packed_raw_swiglu_gemm(
     packed_val: ValueId,
     s0: NodeId,
     s1: NodeId,
-) -> Option<Replacement> {
+    prologue_a: Option<NormPrologueA<'_>>,
+) -> Option<SwigluQuantFusion> {
     let (dot_out, dot_views) = walk_view_chain(graph, index, claimed, packed_val, WalkDir::Backward);
     let (dot_id, _) = index.producer_of(dot_out)?;
     if claimed.contains(&dot_id) {
@@ -1340,7 +1555,7 @@ fn try_fuse_packed_raw_swiglu_gemm(
         return None;
     }
 
-    let hook_text = compile_raw_swiglu_hook(
+    let hook_prog = compile_raw_swiglu_hook(
         graph,
         index,
         mm_adj.m,
@@ -1374,24 +1589,10 @@ fn try_fuse_packed_raw_swiglu_gemm(
         mm_adj.grouped.is_some(),
     );
     finalize_gemm_swiglu_and_quant(
-        graph,
-        index,
-        target,
-        options,
-        raw.anchor,
-        &mm_adj,
-        &[b_val],
-        b_kn,
-        true,
-        options.accurate,
-        Some(hook_text),
-        raw.out_val,
-        post_cols,
-        replaced_nodes,
-        inter_bytes.saturating_mul(2),
-        1,
-        quant_match,
-        &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))],
+        graph, index, target, options, raw.anchor, &mm_adj, vec![dot_id],
+        &[b_val], b_kn, true, options.accurate, false, Some(hook_prog),
+        raw.out_val, post_cols, replaced_nodes, inter_bytes.saturating_mul(2), 1,
+        quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
 }
 
@@ -1403,12 +1604,19 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     cand: ApartSwigluCandidate,
-) -> Option<Replacement> {
+    allowed_matmuls: Option<&HashSet<NodeId>>,
+    prologue_a: Option<NormPrologueA<'_>>,
+) -> Option<SwigluQuantFusion> {
     let (gate_dot_out, gate_views) = walk_view_chain(graph, index, claimed, cand.gate_in, WalkDir::Backward);
     let (up_dot_out, up_views) = walk_view_chain(graph, index, claimed, cand.up_in, WalkDir::Backward);
     let (dot_gate, _) = index.producer_of(gate_dot_out)?;
     let (dot_up, _) = index.producer_of(up_dot_out)?;
     if dot_gate == dot_up || claimed.contains(&dot_gate) || claimed.contains(&dot_up) {
+        return None;
+    }
+    if let Some(allowed) = allowed_matmuls
+        && (!allowed.contains(&dot_gate) || !allowed.contains(&dot_up))
+    {
         return None;
     }
     if index.reaches_any(graph, &[dot_gate], &HashSet::from([dot_up]))
@@ -1418,7 +1626,12 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     }
     let mut mm_gate = match_plain_product(graph, dot_gate)?;
     let mm_up = match_plain_product(graph, dot_up)?;
-    if mm_gate.a_val != mm_up.a_val
+    let same_a = match (&prologue_a, allowed_matmuls) {
+        (Some(_), Some(_)) => true,
+        (None, _) => mm_gate.a_val == mm_up.a_val,
+        (Some(_), None) => return None,
+    };
+    if !same_a
         || mm_gate.grouped != mm_up.grouped
         || mm_gate.m != mm_up.m
         || mm_gate.n != mm_up.n
@@ -1501,24 +1714,10 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     let pre_bytes = graph.value_shape(mm_gate.out_val).byte_size().unwrap_or(0);
     let saved_bytes = a_bytes.saturating_add(pre_bytes.saturating_mul(4));
     finalize_gemm_swiglu_and_quant(
-        graph,
-        index,
-        target,
-        options,
-        cand.anchor,
-        &mm_gate,
-        &[b_gate, b_up],
-        b_kn,
-        true,
-        cand.accurate,
-        hook_program,
-        sw_res,
-        mm_gate.n,
-        replaced_nodes,
-        saved_bytes,
-        2,
-        quant_match,
-        &[tr_g, tr_u],
+        graph, index, target, options, cand.anchor, &mm_gate, vec![dot_gate, dot_up],
+        &[b_gate, b_up], b_kn, true, cand.accurate, cand.uses_pdl, hook_program,
+        sw_res, mm_gate.n, replaced_nodes, saved_bytes, 2,
+        quant_match, &[tr_g, tr_u], prologue_a,
     )
 }
 
@@ -2118,6 +2317,9 @@ fn try_fuse_attention_boundary(
         b.operands.push(SlotShape::bound(qn.weight, w_sh.dtype, w_sh.dims.clone()));
         set_attr(&mut b.attrs, "query_norm", AttrVal::Bool(true));
         set_attr(&mut b.attrs, "query_norm_eps", AttrVal::F64(qn.eps));
+        if qn.uses_pdl {
+            set_attr(&mut b.attrs, "uses_pdl", AttrVal::Bool(true));
+        }
         if qn.keeps_prologued {
             b.results.push(SlotShape::bound(
                 qn.normed_q,
@@ -2553,6 +2755,7 @@ struct MatchedQueryNorm {
     normed_q: ValueId,
     weight: ValueId,
     eps: f64,
+    uses_pdl: bool,
     keeps_prologued: bool,
     nodes: Vec<NodeId>,
 }
@@ -2628,6 +2831,7 @@ fn match_attention_query_norm(
         normed_q: norm_y,
         weight,
         eps,
+        uses_pdl: parsed.uses_pdl,
         keeps_prologued,
         nodes,
     })
@@ -2710,6 +2914,9 @@ fn try_fuse_recurrence_step_staged(
                             AttrVal::Str(parsed_norm.gate_activation.to_owned()),
                         );
                         set_attr(&mut attrs, "norm_eps", AttrVal::F64(parsed_norm.eps));
+                        if parsed_norm.uses_pdl {
+                            set_attr(&mut attrs, "uses_pdl", AttrVal::Bool(true));
+                        }
                         saved_bytes = saved_bytes.saturating_add(out_sh.byte_size().unwrap_or(0).saturating_mul(2));
                         saved_launches += 1;
                         active_out = norm_y;
@@ -3174,7 +3381,7 @@ fn try_fuse_swiglu_into_block_quantize(
     if name != "rime.swiglu" || sw_node.operands.len() != 1 || sw_node.results.len() != 1 {
         return None;
     }
-    let sw_accurate = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Packed)?;
+    let (sw_accurate, sw_uses_pdl) = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Packed)?;
     if sw_accurate != bq_accurate {
         return None;
     }
@@ -3219,6 +3426,9 @@ fn try_fuse_swiglu_into_block_quantize(
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "fused_gated_swiglu", AttrVal::Bool(true));
     set_attr(&mut attrs, "input_parts", AttrVal::I64(2));
+    if sw_uses_pdl {
+        set_attr(&mut attrs, "uses_pdl", AttrVal::Bool(true));
+    }
     if sw_escapes {
         results.push(bound_slot(graph, sw_val));
         set_attr(&mut attrs, "keep_activation", AttrVal::Bool(true));

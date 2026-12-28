@@ -698,7 +698,7 @@ impl Stage4GemmPlan {
 
     /// A dense or hooked TGMM split pair (`plan_stage4_gemm_pair` / `plan_grouped_tgmm_pair`): none for another kind,
     /// or a product planned whole.
-    fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
+    pub(crate) fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
             (Stage4GemmKernelSpec::Dense(s, hooks), facts) => plan_stage4_gemm_pair(s, facts, hooks).map_err(emit_reason),
             (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
