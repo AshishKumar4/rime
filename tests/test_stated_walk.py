@@ -622,4 +622,38 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
             GoodHi(sample_fn, "boom"), domain=dom, stated_functions=StatedBase, unstated=UnstatedErr
         )
 
+    # `StatedWalk(..., jax_values=True)` must enforce portable plain-program semantics inside
+    # `ClosedJaxpr`/`Jaxpr` rather than delegating callback params to `ask`.
+    seen = []
+
+    @jax.jit
+    def observed(v):
+        jax.debug.callback(seen.append, v)
+        return v
+
+    cb_closed = jax.make_jaxpr(lambda v: observed(v) * 2)(1.0)
+    assert rime.plain_key(cb_closed, domain=dom, stated_functions=StatedBase, unstated=UnstatedErr) is None
+    w_cb = rime.StatedWalk(
+        ask_with_fns,
+        records,
+        {},
+        Refused,
+        jax_values=True,
+        own=True,
+        here=True,
+        stated_functions=StatedBase,
+        unstated=UnstatedErr,
+    )
+    with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
+        w_cb.digest(cb_closed, "prog", ROOT)
+    with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
+        w_cb.digest(cb_closed.jaxpr, "prog", ROOT)
+    # Pure programs (including repeated occurrences and distinct captured constants) stay stated.
+    d_c1 = w_cb.digest((with_c1, with_c1), "prog", ROOT)[0]
+    d_c2 = w_cb.digest((with_c2, with_c2), "prog", ROOT)[0]
+    assert d_c1 != d_c2
+    assert w_cb.digest(closed, "prog", ROOT)[0] == w_cb.digest(closed2, "prog", ROOT)[0]
+    assert w_cb.digest(closed, "prog", ROOT)[0] != w_cb.digest(closed_diff, "prog", ROOT)[0]
+
+
 

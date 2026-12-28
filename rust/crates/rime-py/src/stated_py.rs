@@ -375,6 +375,7 @@ enum Frame<'py> {
 }
 
 /// NumPy's types and functions, where a process has imported it (one that has not holds no array).
+#[derive(Clone)]
 struct Numpy<'py> {
     generic: Bound<'py, PyAny>,
     ndarray: Bound<'py, PyAny>,
@@ -384,6 +385,7 @@ struct Numpy<'py> {
 }
 
 /// JAX's types and helpers, loaded strictly when `jax_values=True` and `jax` is already imported.
+#[derive(Clone)]
 struct Jax<'py> {
     array_cls: Bound<'py, PyAny>,
     typeof_fn: Bound<'py, PyAny>,
@@ -643,6 +645,48 @@ impl<'py> Walk<'py> {
             unstated,
             HashMap::new(),
         )
+    }
+
+    fn subwalk_plain_program(&self) -> PyResult<Self> {
+        let dc = self.py.import("dataclasses")?;
+        let object_eq = self.py.import("builtins")?.getattr("object")?.getattr("__eq__")?;
+        Ok(Self {
+            py: self.py,
+            mode: KeyMode::Param {
+                resolve: None,
+                dc_is_dataclass: dc.getattr("is_dataclass")?,
+                dc_fields: dc.getattr("fields")?,
+                object_eq,
+                resolved: HashMap::new(),
+                resolving: HashSet::new(),
+                fail_fast_opaque: true,
+                opaques: Vec::new(),
+                opaque_slots: HashMap::new(),
+            },
+            flags: WalkFlags {
+                unordered: true,
+                jax_values: true,
+                own: true,
+                sized: self.flags.sized,
+                placed: self.flags.placed,
+                here: self.flags.here,
+            },
+            stated_functions: self.stated_functions.clone(),
+            unstated: self.unstated.clone(),
+            known: HashMap::new(),
+            mapping: self.mapping.clone(),
+            partial: self.partial.clone(),
+            enum_cls: self.enum_cls.clone(),
+            numpy: self.numpy.clone(),
+            jax: self.jax.clone(),
+            arena: CanonArena::new(),
+            pinned: Vec::new(),
+            contexts: PyDict::new(self.py),
+            entries: HashMap::new(),
+            records: HashMap::new(),
+            slots: Vec::new(),
+            stack: Vec::new(),
+        })
     }
 
     fn is_portable(&self) -> bool {
@@ -1741,14 +1785,43 @@ impl<'py> Walk<'py> {
             }
             return Ok(Some(node));
         }
-        if value.is_instance(&jax.closed_jaxpr_cls)?
-            && !value.getattr("jaxpr")?.is(value)
-        {
-            return self
-                .walk_closed_jaxpr(value, at, entry, use_known)
-                .map(Some);
-        }
-        if value.is_instance(&jax.jaxpr_cls)? {
+        let is_closed = value.is_instance(&jax.closed_jaxpr_cls)?
+            && !value.getattr("jaxpr")?.is(value);
+        let is_open = !is_closed && value.is_instance(&jax.jaxpr_cls)?;
+        if is_closed || is_open {
+            if let KeyMode::Ask { refused, .. } = &self.mode {
+                let key = value.as_ptr() as usize;
+                let context = self.context(entry, use_known)?;
+                if let KeyMode::Ask { leaves, .. } = &self.mode
+                    && let Some((kind, payload)) = leaves.get(&(key, context))
+                {
+                    return self.arena.alloc_node(*kind, payload).map_err(val_err).map(Some);
+                }
+                let refused = refused.clone();
+                let mut sub = self.subwalk_plain_program()?;
+                let root = sub.run(value.clone(), at.string(self.py)?, entry.clone())?;
+                if !sub.is_portable() {
+                    return Err(PyErr::from_type(
+                        refused,
+                        format!("{}: a program with a local dependency", at.text()?),
+                    ));
+                }
+                let payload = ConfigKey::derive("rime.jaxpr.v1", &sub.arena, root)
+                    .map_err(val_err)?
+                    .to_hex()
+                    .into_bytes();
+                let node = self.alloc(NodeKind::Jaxpr, &payload)?;
+                if let KeyMode::Ask { leaves, .. } = &mut self.mode {
+                    leaves.insert((key, context), (NodeKind::Jaxpr, payload));
+                }
+                self.pinned.push(value.clone());
+                return Ok(Some(node));
+            }
+            if is_closed {
+                return self
+                    .walk_closed_jaxpr(value, at, entry, use_known)
+                    .map(Some);
+            }
             return self.walk_open_jaxpr(value, at, entry, use_known).map(Some);
         }
         if value.is_instance(&jax.primitive_cls)? {
