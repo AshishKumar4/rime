@@ -69,6 +69,62 @@ fn is_vector(at: &Index, axis: usize, per: u64, needs: &[Needs]) -> bool {
         && at.terms.iter().all(|(atom, by)| *atom == Atom::Dim(axis) || by % per as i64 == 0)
 }
 
+/// Maximum 16-byte vector width along `axis` (whose extent is `extent`) across all side-by-side
+/// loads and stores of `part`, or `1` when that width exceeds `extent`.
+fn column_vector_width(
+    part: &Part,
+    inputs: &[Buffer],
+    outputs: &[Buffer],
+    axis: usize,
+    extent: u64,
+    needs: &[Needs],
+) -> u64 {
+    let load_lanes = part.nodes.iter().filter_map(|node| match node {
+        Node::Load { input, at } if factor(at, axis, needs) == Some(1) => {
+            Some(VECTOR / inputs[*input].ty.bytes())
+        }
+        _ => None,
+    });
+    let store_lanes = part.stores.iter().filter_map(|store| {
+        (factor(&store.at, axis, needs) == Some(1)).then(|| VECTOR / outputs[store.output].ty.bytes())
+    });
+    let width = load_lanes.chain(store_lanes).max().unwrap_or(1);
+    if width <= extent { width } else { 1 }
+}
+
+/// Whether every store of `part` supports 16-byte vectorized emission along `axis`.
+fn stores_vectorize(
+    part: &Part,
+    outputs: &[Buffer],
+    axis: usize,
+    needs: &[Needs],
+    sums: bool,
+    streaming: bool,
+) -> bool {
+    part.stores.iter().all(|store| {
+        let ty = outputs[store.output].ty;
+        let alike = store.when.is_none_or(|when| !needs[when].axis);
+        let has = store.unique || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32));
+        alike && has && (streaming || is_vector(&store.at, axis, VECTOR / ty.bytes(), needs))
+    })
+}
+
+/// Exact non-folding column vector lane width that [`shares`] selects for a simplified `part`
+/// (with `vectorize_non_folding = true`), returning `1` when any store forces scalar emission.
+pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
+    let Some((&extent, prefix)) = part.dims.split_last() else {
+        return 1;
+    };
+    let axis = prefix.len();
+    let needs = needs(part, Some(axis));
+    let width = column_vector_width(part, inputs, outputs, axis, extent, &needs);
+    if width > 1 && stores_vectorize(part, outputs, axis, &needs, false, false) {
+        width
+    } else {
+        1
+    }
+}
+
 /// How the steps of one part are shared out. A split fold's long pieces and
 /// remainder share a grid, whose total number of active vectors is checked below.
 /// When `vectorize_non_folding` is false (the whole `Loops` already fits in one
@@ -87,13 +143,6 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         let whole = loads().filter(|(at, buffer)| is_vector(at, axis, VECTOR / buffer.ty.bytes(), needs));
         whole.map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes())).max().unwrap_or(0)
     };
-    let stores = || part.stores.iter().map(|store| (&store.at, &loops.outputs[store.output]));
-    // The smallest elements that lie side by side along it fill a vector with the most steps.
-    let lanes = |axis: usize, extent: u64, needs: &[Needs]| {
-        let side_by_side = loads().chain(stores()).filter(|(at, _)| factor(at, axis, needs) == Some(1));
-        let lanes = side_by_side.map(|(_, buffer)| VECTOR / buffer.ty.bytes()).max().unwrap_or(1);
-        if lanes <= extent { lanes } else { 1 }
-    };
     let warp = part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty() && !fold.dims.is_empty());
     let fold = part.fold.as_ref().and_then(|fold| fold.dims.last()).copied();
     let along_fold = kept + part.fold.as_ref().map_or(0, |fold| fold.dims.len()).saturating_sub(1);
@@ -101,7 +150,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
     let columns = part.dims.split_last().filter(|_| !warp).and_then(|(&extent, prefix)| {
         let axis = prefix.len();
         let needs = needs(part, Some(axis));
-        let width = lanes(axis, extent, &needs);
+        let width = column_vector_width(part, &loops.inputs, &loops.outputs, axis, extent, &needs);
         let largest = widest(axis, &needs);
         let candidates = fold.filter(|&n| n >= AHEAD).and_then(|_| {
             part.nodes.iter().enumerate().filter_map(|(nth, node)| {
@@ -126,18 +175,13 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         {
             return None;
         }
-        let whole = part.stores.iter().all(|store| {
-            let ty = loops.outputs[store.output].ty;
-            let alike = store.when.is_none_or(|when| !needs[when].axis);
-            let has = store.unique || store.by.is_none_or(|by| device.sums && (by, ty) == (Binary::Add, Ty::F32));
-            alike && has && (stream.is_some() || is_vector(&store.at, axis, VECTOR / ty.bytes(), &needs))
-        });
+        let whole = stores_vectorize(part, &loops.outputs, axis, &needs, device.sums, stream.is_some());
         whole.then_some((axis, width, largest, stream))
     });
     let along_it = fold.and_then(|extent| {
         let needs = needs(part, Some(along_fold));
         let whole = widest(along_fold, &needs);
-        let width = lanes(along_fold, extent, &needs);
+        let width = column_vector_width(part, &loops.inputs, &loops.outputs, along_fold, extent, &needs);
         (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
     });
     let (axis, lanes, folds, streaming) = if let Some(width) = along_it {
