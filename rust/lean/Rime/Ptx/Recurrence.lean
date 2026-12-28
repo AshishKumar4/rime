@@ -2924,7 +2924,8 @@ theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
 private theorem wy_copies_ahead_spec (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Std.U32) :
     codegen.recurrence.plan.wy_copies_ahead facts vb dv ⦃ b => b = copiesAhead facts vb.val dv.val ⦄ := by
   unfold codegen.recurrence.plan.wy_copies_ahead copiesAhead
-  cases facts.family <;> by_cases e : vb = dv <;> simp [WP.spec_ok, e] <;> scalar_tac
+  cases hf : facts.family <;> simp only [hf, WP.spec_ok, ↓reduceIte, Bool.false_and, Bool.true_and,
+    Bool.false_eq_true, reduceCtorEq] <;> by_cases e : vb.val = dv.val <;> simp [e] <;> scalar_tac
 
 @[step]
 private theorem resident_backward_tiles_spec
@@ -2958,6 +2959,7 @@ private theorem resident_backward_tiles_spec
     step as ⟨avail, havail⟩
     rw [hbytes, dims, Nat.add_sub_cancel_left] at havail
     have size := hr.1
+    step as ⟨ahead, hahead⟩
     by_cases big : lay.total_bytes > facts.max_smem_bytes
     · have h : facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac
       rw [size] at h
@@ -2966,10 +2968,9 @@ private theorem resident_backward_tiles_spec
     · have h : ¬ facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac
       rw [size] at h
       cases wy
-      · simpa [big, reuseInputs, h, residentRegisters, havail] using
+      · simpa [big, reuseInputs, h, residentRegisters, havail, hahead] using
           backward_tiles_spec false req.decay req.delta_rule chunk req.key_dim vb false avail
-      · step as ⟨ahead, hahead⟩
-        cases hc : copiesAhead facts vb.val req.value_dim.val
+      · cases hc : copiesAhead facts vb.val req.value_dim.val
         · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc] using
             backward_tiles_spec true req.decay req.delta_rule chunk req.key_dim vb true avail
         · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc] using
@@ -3114,7 +3115,9 @@ private theorem try_chunk_bwd_vb_spec
                   obtain ⟨hq, hk, hdo, hw, hs, hs_mod, _⟩ := hr.2.2.2.1 rfl
                   have hstage : lay.s_off.val - lay.g_off.val =
                       residentStageBytes facts req.decay req.delta_rule chunk_size.val req.key_dim.val vb.val := by
-                    unfold residentStageBytes chunkBwdStageBytes; dsimp only; omega
+                    unfold residentStageBytes chunkBwdStageBytes
+                    simp only [reuseInputs, Bool.false_and, Bool.or_false] at hdo hw ⊢
+                    dsimp only; omega
                   simp only [h1, ↓reduceIte] at hrb ⊢
                   exact ⟨by rw [hrb, hstage, htot], by rw [hrb]; omega⟩
               obtain ⟨hsm_eq, hsm_mod⟩ := hsm
