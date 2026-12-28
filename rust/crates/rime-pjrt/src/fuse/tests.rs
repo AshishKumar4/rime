@@ -2122,6 +2122,34 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         let device = DeviceTarget { sm_major: 8, sm_minor, arch_suffix: ArchSuffix::Base, sm_count: processors, ..B200 };
         assert_eq!(on(DeviceTarget { smem_per_block_optin: 99 * 1024, l2_bytes: l2, ..device }, 32, 16, 1024), loops);
     }
+    // `rime.gemm` composite with `explicit` absent or `false` folds identically to a plain dot,
+    // while `explicit=true` pins the GEMM kernel instead of folding to loops.
+    let b200_148 = DeviceTarget { sm_count: 148, ..B200 };
+    for (explicit, expect_loops) in [(None, true), (Some(false), true), (Some(true), false)] {
+        let mut maker = Maker::new(3);
+        let (x, w) = (maker.param(Element::Bf16, &[32, 1024]), maker.param(Element::Bf16, &[1024, 16]));
+        let mut comp = projection(&mut maker, x, w, 32, 16);
+        if let Some(flag) = explicit {
+            comp.attrs.push(("explicit".into(), crate::program::Setting::Bool(flag)));
+        }
+        let y = maker.op(0, Op::Composite(comp), &[x, w], (Element::Bf16, &[32, 16]));
+        let program = maker.returns(&[y]);
+        let (compiled, found, want) = both_on(&program, &mut maker.random, b200_148);
+        near(&found, &want, &compiled);
+        let names: BTreeSet<String> = compiled
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::Launch(kernel) => Some(kernel.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names == loops,
+            expect_loops,
+            "explicit={explicit:?} expected loops={expect_loops}, got {names:?}"
+        );
+    }
 }
 
 /// A small loops that updates in place what the program is given, at a place that the loops before it found, is a phase
@@ -6650,41 +6678,41 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
     //     1-ULP BF16 parity against Host (which runs the portable Gather + Grouped + SwiGLU body).
     {
         let mut m = Maker::new(207402);
-        let x = m.param(Element::Bf16, &[128, 128]);
-        let nw = m.param(Element::Bf16, &[128]);
-        let w_router = m.param(Element::Bf16, &[128, 128]);
-        let w_gate = m.param(Element::Bf16, &[2, 128, 128]);
-        let w_up = m.param(Element::Bf16, &[2, 128, 128]);
+        let x = m.param(Element::Bf16, &[256, 256]);
+        let nw = m.param(Element::Bf16, &[256]);
+        let w_router = m.param(Element::Bf16, &[256, 256]);
+        let w_gate = m.param(Element::Bf16, &[2, 256, 256]);
+        let w_up = m.param(Element::Bf16, &[2, 256, 256]);
         let offs = m.param(Element::S32, &[3]);
-        let gather_idx = m.param(Element::S32, &[256]);
-        let (y_norm, msq_out) = build_rms_composite(&mut m, x, nw, 128, 128);
+        let gather_idx = m.param(Element::S32, &[512]);
+        let (y_norm, msq_out) = build_rms_composite(&mut m, x, nw, 256, 256);
         let router = m.op(
             0,
             Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() }),
             &[y_norm, w_router],
-            (Element::Bf16, &[128, 128]),
+            (Element::Bf16, &[256, 256]),
         );
         let gmm_body = m.body(&[y_norm, w_gate, w_up, offs, gather_idx]);
         let [da, dwg, dwu, doffs, dgath] = m.program.bodies[gmm_body].args[..] else { unreachable!() };
         let gathered = m.op(
             gmm_body,
             Op::Gather(Gather {
-                from: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 128 }],
+                from: vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 256 }],
                 starts: vec![Some(0)],
             }),
             &[da, dgath],
-            (Element::Bf16, &[256, 128]),
+            (Element::Bf16, &[512, 256]),
         );
-        let dg = m.op(gmm_body, Op::Grouped(crate::program::Grouped::Forward), &[gathered, dwg, doffs], (Element::F32, &[256, 128]));
-        let du = m.op(gmm_body, Op::Grouped(crate::program::Grouped::Forward), &[gathered, dwu, doffs], (Element::F32, &[256, 128]));
-        let dout = raw_f32_swiglu_in(&mut m, gmm_body, dg, du, &[256, 128]);
+        let dg = m.op(gmm_body, Op::Grouped(crate::program::Grouped::Forward), &[gathered, dwg, doffs], (Element::F32, &[512, 256]));
+        let du = m.op(gmm_body, Op::Grouped(crate::program::Grouped::Forward), &[gathered, dwu, doffs], (Element::F32, &[512, 256]));
+        let dout = raw_f32_swiglu_in(&mut m, gmm_body, dg, du, &[512, 256]);
         m.program.bodies[gmm_body].results = vec![dout];
         let gmm_fn = m.program.functions.len();
         m.program.functions.push(Function {
             name: "moe_gath_sw_def".into(), body: gmm_body,
             params: vec![Param::default(); 5], results: vec![None], spaces: vec![Space::Device],
         });
-        let moe_out = m.value(Element::Bf16, &[256, 128]);
+        let moe_out = m.value(Element::Bf16, &[512, 256]);
         m.node(
             0,
             Op::Composite(crate::program::Composite {
@@ -6712,19 +6740,27 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             "RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
             launch_names(&dev)
         );
-        assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [128,128]/[256,128] intermediates, got {}", dev.workspace);
-        let offsets_256: Vec<u8> = [0i32, 128, 256].into_iter().flat_map(i32::to_le_bytes).collect();
-        let gather_bytes: Vec<u8> = (0..256i32)
-            .map(|r| (r * 7 + 3) % 128)
+        assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [256,256]/[512,256] intermediates, got {}", dev.workspace);
+        let offsets_512: Vec<u8> = [0i32, 256, 512].into_iter().flat_map(i32::to_le_bytes).collect();
+        let gather_bytes: Vec<u8> = (0..512i32)
+            .map(|r| (r * 7 + 3) % 256)
             .flat_map(i32::to_le_bytes)
             .collect();
+        let scaled_weight = |m: &mut Maker, shape: &Shape| {
+            let mut bytes = m.random.tensor(shape);
+            for chunk in bytes.chunks_exact_mut(shape.element.bytes()) {
+                let v = Number::read(shape.element, chunk).float() / 16.0;
+                Number::Float(v).write(shape.element, chunk);
+            }
+            bytes
+        };
         let inputs: Held = vec![vec![
             m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
             m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
-            offsets_256,
+            scaled_weight(&mut m, &dev.tensors[dev.inputs[2]].shape),
+            scaled_weight(&mut m, &dev.tensors[dev.inputs[3]].shape),
+            scaled_weight(&mut m, &dev.tensors[dev.inputs[4]].shape),
+            offsets_512,
             gather_bytes,
         ]];
         let found = run(&dev, &inputs);
