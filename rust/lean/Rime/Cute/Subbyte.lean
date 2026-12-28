@@ -341,9 +341,18 @@ theorem blackwell_scale_factor_flat_128x4_spec (m_tiles k_sf_tiles : U64) :
       | .Ok flat =>
           0 < m_tiles.val ∧ 0 < k_sf_tiles.val ∧ k_sf_tiles.val * 512 ≤ U64.max ∧
             FlatLayoutOk flat ∧
+            (∃ m_stride : U64,
+              m_stride.val = k_sf_tiles.val * 512 ∧
+              flat.modes.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride) ∧
             flat.modes.val.length = 5 ∧
             modeListSize flat.modes.val = 512 * m_tiles.val * k_sf_tiles.val ∧
             modeListSpanSum flat.modes.val + 1 = 512 * m_tiles.val * k_sf_tiles.val ∧
+            (∀ idx < 512 * m_tiles.val * k_sf_tiles.val,
+              crd2idxPrefix flat.modes.val idx 5 =
+                blockScaleOffsetNat
+                  ((idx / 128) % m_tiles.val * 128 + (idx / 32) % 4 * 32 + idx % 32)
+                  (idx / (512 * m_tiles.val) * 4 + (idx / (128 * m_tiles.val)) % 4)
+                  k_sf_tiles.val) ∧
             (∀ idx < 512 * m_tiles.val * k_sf_tiles.val,
               crd2idxPrefix flat.modes.val idx 5 < 512 * m_tiles.val * k_sf_tiles.val) ∧
             (∀ i j, i < 512 * m_tiles.val * k_sf_tiles.val →
@@ -428,7 +437,9 @@ theorem blackwell_scale_factor_flat_128x4_spec (m_tiles k_sf_tiles : U64) :
           _ = ((m_tiles.val - 1) + 1) * (k_sf_tiles.val * 512) := by ring
           _ = m_tiles.val * (k_sf_tiles.val * 512) := by rw [← hm1]
           _ = 512 * m_tiles.val * k_sf_tiles.val := by ring
-      refine ⟨hm_pos, hk_pos, hstr_le, hok, hlen, hsz, hspan, ?_, ?_, ?_⟩
+      refine ⟨hm_pos, hk_pos, hstr_le, hok, ⟨m_stride, hstr_eq, hmodes⟩, hlen, hsz, hspan,
+        fun idx hidx => by rw [hmodes]; exact blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride idx hm_pos hk_pos hstr_eq hidx,
+        ?_, ?_, ?_⟩
       · intro idx hidx
         rw [hmodes, blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride idx hm_pos hk_pos hstr_eq hidx]
         have hlt_m : (idx / 128) % m_tiles.val < m_tiles.val := Nat.mod_lt _ hm_pos

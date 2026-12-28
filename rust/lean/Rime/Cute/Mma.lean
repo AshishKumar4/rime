@@ -1,4 +1,5 @@
 import RimeCute.Funs
+import Rime.Cute.Storage
 import Rime.Cute.Subbyte
 
 /-!
@@ -57,18 +58,6 @@ def TiledMmaOk (t : mma.TiledMma) : Prop :=
   0 < t.atom.m.val ∧ 0 < t.atom.n.val ∧ 0 < t.atom.k.val ∧
   0 < (t.atom_grid.val[0]!).val ∧ 0 < (t.atom_grid.val[1]!).val ∧ 0 < (t.atom_grid.val[2]!).val ∧
   0 < (t.val_reps.val[0]!).val ∧ 0 < (t.val_reps.val[1]!).val ∧ 0 < (t.val_reps.val[2]!).val
-
-private theorem u32_checked_mul_some_mma {a b r : U32} (h : U32.checked_mul a b = some r) :
-    r.val = a.val * b.val := by
-  have hs := U32.checked_mul_bv_spec a b
-  rw [h] at hs
-  exact hs.2.1
-
-private theorem u32_checked_mul_none_mma {a b : U32} (h : U32.checked_mul a b = none) :
-    U32.max < a.val * b.val := by
-  have hs := U32.checked_mul_bv_spec a b
-  rw [h] at hs
-  omega
 
 private theorem u32_val_le_max_mma (x : U32) : x.val ≤ U32.max := by
   have h : x.val < 2 ^ 32 := by scalar_tac
@@ -252,9 +241,9 @@ theorem tiled_mma_tile_mnk_spec (self : mma.TiledMma) :
   simp only [lift, bind_ok]
   cases hm0 : U32.checked_mul self.atom.m g0 with
   | none =>
-    rw [WP.spec_ok]; left; have h := u32_checked_mul_none_mma hm0; rwa [hg0] at h
+    rw [WP.spec_ok]; left; have h := u32_checked_mul_none hm0; rwa [hg0] at h
   | some tm =>
-    have htm := u32_checked_mul_some_mma hm0
+    have htm := u32_checked_mul_some hm0
     have htm_le : self.atom.m.val * (self.atom_grid.val[0]!).val ≤ U32.max := by
       rw [← hg0, ← htm]; exact u32_val_le_max_mma tm
     dsimp only
@@ -262,9 +251,9 @@ theorem tiled_mma_tile_mnk_spec (self : mma.TiledMma) :
     cases hm1 : U32.checked_mul tm r0 with
     | none =>
       rw [WP.spec_ok]; right; left
-      have h := u32_checked_mul_none_mma hm1; rwa [htm, hg0, hr0] at h
+      have h := u32_checked_mul_none hm1; rwa [htm, hg0, hr0] at h
     | some tm1 =>
-      have htm1 := u32_checked_mul_some_mma hm1
+      have htm1 := u32_checked_mul_some hm1
       have htm1_le : self.atom.m.val * (self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val ≤ U32.max := by
         rw [← hg0, ← hr0, ← htm, ← htm1]; exact u32_val_le_max_mma tm1
       dsimp only
@@ -272,9 +261,9 @@ theorem tiled_mma_tile_mnk_spec (self : mma.TiledMma) :
       cases hn0 : U32.checked_mul self.atom.n g1 with
       | none =>
         rw [WP.spec_ok]; right; right; left
-        have h := u32_checked_mul_none_mma hn0; rwa [hg1] at h
+        have h := u32_checked_mul_none hn0; rwa [hg1] at h
       | some tn =>
-        have htn := u32_checked_mul_some_mma hn0
+        have htn := u32_checked_mul_some hn0
         have htn_le : self.atom.n.val * (self.atom_grid.val[1]!).val ≤ U32.max := by
           rw [← hg1, ← htn]; exact u32_val_le_max_mma tn
         dsimp only
@@ -282,9 +271,9 @@ theorem tiled_mma_tile_mnk_spec (self : mma.TiledMma) :
         cases hn1 : U32.checked_mul tn r1 with
         | none =>
           rw [WP.spec_ok]; right; right; right; left
-          have h := u32_checked_mul_none_mma hn1; rwa [htn, hg1, hr1] at h
+          have h := u32_checked_mul_none hn1; rwa [htn, hg1, hr1] at h
         | some tn1 =>
-          have htn1 := u32_checked_mul_some_mma hn1
+          have htn1 := u32_checked_mul_some hn1
           have htn1_le : self.atom.n.val * (self.atom_grid.val[1]!).val * (self.val_reps.val[1]!).val ≤ U32.max := by
             rw [← hg1, ← hr1, ← htn, ← htn1]; exact u32_val_le_max_mma tn1
           dsimp only
@@ -292,9 +281,9 @@ theorem tiled_mma_tile_mnk_spec (self : mma.TiledMma) :
           cases hk0 : U32.checked_mul self.atom.k g2 with
           | none =>
             rw [WP.spec_ok]; right; right; right; right; left
-            have h := u32_checked_mul_none_mma hk0; rwa [hg2] at h
+            have h := u32_checked_mul_none hk0; rwa [hg2] at h
           | some tk =>
-            have htk := u32_checked_mul_some_mma hk0
+            have htk := u32_checked_mul_some hk0
             have htk_le : self.atom.k.val * (self.atom_grid.val[2]!).val ≤ U32.max := by
               rw [← hg2, ← htk]; exact u32_val_le_max_mma tk
             dsimp only
@@ -302,9 +291,9 @@ theorem tiled_mma_tile_mnk_spec (self : mma.TiledMma) :
             cases hk1 : U32.checked_mul tk r2 with
             | none =>
               rw [WP.spec_ok]; right; right; right; right; right
-              have h := u32_checked_mul_none_mma hk1; rwa [htk, hg2, hr2] at h
+              have h := u32_checked_mul_none hk1; rwa [htk, hg2, hr2] at h
             | some tk1 =>
-              have htk1 := u32_checked_mul_some_mma hk1
+              have htk1 := u32_checked_mul_some hk1
               have htk1_le : self.atom.k.val * (self.atom_grid.val[2]!).val * (self.val_reps.val[2]!).val ≤ U32.max := by
                 rw [← hg2, ← hr2, ← htk, ← htk1]; exact u32_val_le_max_mma tk1
               rw [WP.spec_ok]
@@ -331,9 +320,9 @@ theorem tiled_mma_consumer_threads_spec (self : mma.TiledMma) :
   simp only [lift, bind_ok]
   cases hm0 : U32.checked_mul g0 g1 with
   | none =>
-    rw [WP.spec_ok]; left; have h := u32_checked_mul_none_mma hm0; rwa [hg0, hg1] at h
+    rw [WP.spec_ok]; left; have h := u32_checked_mul_none hm0; rwa [hg0, hg1] at h
   | some g =>
-    have hg := u32_checked_mul_some_mma hm0
+    have hg := u32_checked_mul_some hm0
     have hg_le : (self.atom_grid.val[0]!).val * (self.atom_grid.val[1]!).val ≤ U32.max := by
       rw [← hg0, ← hg1, ← hg]; exact u32_val_le_max_mma g
     dsimp only
@@ -341,18 +330,18 @@ theorem tiled_mma_consumer_threads_spec (self : mma.TiledMma) :
     cases hm1 : U32.checked_mul g g2 with
     | none =>
       rw [WP.spec_ok]; right; left
-      have h := u32_checked_mul_none_mma hm1; rwa [hg, hg0, hg1, hg2] at h
+      have h := u32_checked_mul_none hm1; rwa [hg, hg0, hg1, hg2] at h
     | some gp =>
-      have hgp := u32_checked_mul_some_mma hm1
+      have hgp := u32_checked_mul_some hm1
       have hgp_le : (self.atom_grid.val[0]!).val * (self.atom_grid.val[1]!).val * (self.atom_grid.val[2]!).val ≤ U32.max := by
         rw [← hg0, ← hg1, ← hg2, ← hg, ← hgp]; exact u32_val_le_max_mma gp
       dsimp only
       step with mma_atom_threads_spec self.atom as ⟨th, hth⟩
       cases hm2 : U32.checked_mul gp th with
       | none =>
-        right; right; have h := u32_checked_mul_none_mma hm2; rwa [hgp, hg, hg0, hg1, hg2, hth] at h
+        right; right; have h := u32_checked_mul_none hm2; rwa [hgp, hg, hg0, hg1, hg2, hth] at h
       | some tot =>
-        have htot := u32_checked_mul_some_mma hm2
+        have htot := u32_checked_mul_some hm2
         exact ⟨hg_le, hgp_le, by rw [htot, hgp, hg, hg0, hg1, hg2, hth]⟩
 
 /-- `TiledMma::tmem_columns` returns `some 0` when the atom uses no TMEM (`MmaSync`/`Wgmma` or
@@ -400,9 +389,9 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
   | none =>
     rw [WP.spec_ok]
     refine ⟨hcpos, Or.inl ?_⟩
-    have h := u32_checked_mul_none_mma hrows; rwa [hg0, hr0] at h
+    have h := u32_checked_mul_none hrows; rwa [hg0, hr0] at h
   | some rows =>
-    have hrv := u32_checked_mul_some_mma hrows
+    have hrv := u32_checked_mul_some hrows
     have hrv_eq : rows.val = (self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val := by
       rw [hrv, hg0, hr0]
     have hrv_le : (self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val ≤ U32.max := by
@@ -424,9 +413,9 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
     cases hm1 : U32.checked_mul cols bands with
     | none =>
       rw [WP.spec_ok]; refine ⟨hcpos, Or.inr (Or.inl ?_)⟩
-      have h := u32_checked_mul_none_mma hm1; rwa [hcols, hbands] at h
+      have h := u32_checked_mul_none hm1; rwa [hcols, hbands] at h
     | some c1 =>
-      have hc1 := u32_checked_mul_some_mma hm1
+      have hc1 := u32_checked_mul_some hm1
       have hc1_eq : c1.val = tmemAccumColsNat self.atom *
           tmemBandsNat self.atom.m.val ((self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val) := by
         rw [hc1, hcols, hbands]
@@ -438,9 +427,9 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
       cases hm2 : U32.checked_mul c1 g1 with
       | none =>
         rw [WP.spec_ok]; refine ⟨hcpos, Or.inr (Or.inr (Or.inl ?_))⟩
-        have h := u32_checked_mul_none_mma hm2; rwa [hc1_eq, hg1] at h
+        have h := u32_checked_mul_none hm2; rwa [hc1_eq, hg1] at h
       | some c2 =>
-        have hc2 := u32_checked_mul_some_mma hm2
+        have hc2 := u32_checked_mul_some hm2
         have hc2_eq : c2.val = tmemAccumColsNat self.atom *
             tmemBandsNat self.atom.m.val ((self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val) *
             (self.atom_grid.val[1]!).val := by
@@ -454,9 +443,9 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
         cases hm3 : U32.checked_mul c2 r1 with
         | none =>
           rw [WP.spec_ok]; refine ⟨hcpos, Or.inr (Or.inr (Or.inr (Or.inl ?_)))⟩
-          have h := u32_checked_mul_none_mma hm3; rwa [hc2_eq, hr1] at h
+          have h := u32_checked_mul_none hm3; rwa [hc2_eq, hr1] at h
         | some c3 =>
-          have hc3 := u32_checked_mul_some_mma hm3
+          have hc3 := u32_checked_mul_some hm3
           have hc3_eq : c3.val = tmemAccumColsNat self.atom *
               tmemBandsNat self.atom.m.val ((self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val) *
               (self.atom_grid.val[1]!).val * (self.val_reps.val[1]!).val := by
@@ -470,9 +459,9 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
           cases hm4 : U32.checked_mul c3 g2 with
           | none =>
             rw [WP.spec_ok]; refine ⟨hcpos, Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ?_))))⟩
-            have h := u32_checked_mul_none_mma hm4; rwa [hc3_eq, hg2] at h
+            have h := u32_checked_mul_none hm4; rwa [hc3_eq, hg2] at h
           | some c4 =>
-            have hc4 := u32_checked_mul_some_mma hm4
+            have hc4 := u32_checked_mul_some hm4
             have hc4_eq : c4.val = tmemAccumColsNat self.atom *
                 tmemBandsNat self.atom.m.val ((self.atom_grid.val[0]!).val * (self.val_reps.val[0]!).val) *
                 (self.atom_grid.val[1]!).val * (self.val_reps.val[1]!).val * (self.atom_grid.val[2]!).val := by
@@ -485,10 +474,10 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
             cases hm5 : U32.checked_mul c4 accum_buffers with
             | none =>
               refine ⟨hcpos, Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ?_))))⟩
-              have h := u32_checked_mul_none_mma hm5; rwa [hc4_eq] at h
+              have h := u32_checked_mul_none hm5; rwa [hc4_eq] at h
             | some tot =>
               right
-              have htot := u32_checked_mul_some_mma hm5
+              have htot := u32_checked_mul_some hm5
               exact ⟨hcpos, hrv_le, hc1_le, hc2_le, hc3_le, hc4_le, by rw [htot, hc4_eq]⟩
 
 end Rime.Cute
