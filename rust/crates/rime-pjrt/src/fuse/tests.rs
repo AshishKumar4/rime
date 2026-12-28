@@ -4445,15 +4445,15 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
             .expect("deterministic deep-K TGMM");
         assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM]);
         assert_eq!(launch_names(&det), vec![COMPOSITE_GROUPED_TGMM]);
-        let kernel_of = |c: &Compiled| {
+        fn kernel_of(c: &Compiled) -> &crate::kernel::Kernel {
             c.steps
                 .iter()
                 .find_map(|s| match &s.action {
-                    Action::Launch(k) => Some(k),
+                    Action::Launch(k) => Some(k.as_ref()),
                     _ => None,
                 })
                 .expect("tgmm kernel")
-        };
+        }
         assert!(!kernel_of(&auto).repeatable(), "auto deep-K TGMM should split K on 132 SMs");
         assert!(kernel_of(&det).repeatable(), "deterministic deep-K TGMM must stay repeatable (splits=1)");
     }

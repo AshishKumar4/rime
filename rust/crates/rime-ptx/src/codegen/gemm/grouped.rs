@@ -2063,14 +2063,7 @@ fn build_gmm_mma_sync(
         // A group's matrix: B's rows, or a part's where B lies in two (`b_parts`).
         body.push(format!("mul.wide.u32 %rd_w_stride, {}, {w_row};", b_rows(spec.b_parts)));
     }
-    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_N", tile_n);
-    emit_pos_ceil_div_u32(&mut body, "%r_kt", "%r_K", tile_k);
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_cx, %ctaid.x;".into());
-    body.push("mov.u64 %rd_smem, smem_pool;".into());
-    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+    emit_gmm_tile_and_smem_setup(&mut body, tile_n, tile_k);
     body.push(format!("add.u32 %r_bars, %r_smem, {bar_off};"));
     if w_uses_tma || ws_cp {
         let ebar_off = bar_off + stages * 8;
@@ -3184,14 +3177,7 @@ fn build_gmm_weight_only(
     }
     body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_wkbytes;".into());
     body.push("mul.wide.u32 %rd_sf_stride, %r_N, %r_kblks;".into());
-    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_N", tile_n);
-    emit_pos_ceil_div_u32(&mut body, "%r_kt", "%r_K", tile_k);
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_cx, %ctaid.x;".into());
-    body.push("mov.u64 %rd_smem, smem_pool;".into());
-    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+    emit_gmm_tile_and_smem_setup(&mut body, tile_n, tile_k);
 
     // `warps_m × warps_n` warp grid; precompute `ldmatrix.x4` A-lane address and `m16n8k16` B coords.
     body.push("shr.u32 %r_w, %r_tid, 5;".into());
@@ -5042,6 +5028,17 @@ pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, oper
         body.push(format!("L_AUX_ROWS_{i}_DONE:"));
     }
     body.push("L_AUX_ROWS_ZEROED:".into());
+}
+
+/// Shared `gmm` tile-count (`%r_tn`, `%r_kt`) and thread/CTA/shared-memory prologue setup.
+fn emit_gmm_tile_and_smem_setup(body: &mut Vec<String>, tile_n: u32, tile_k: u32) {
+    emit_pos_ceil_div_u32(body, "%r_tn", "%r_N", tile_n);
+    emit_pos_ceil_div_u32(body, "%r_kt", "%r_K", tile_k);
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("mov.u32 %r_cx, %ctaid.x;".into());
+    body.push("mov.u64 %rd_smem, smem_pool;".into());
+    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
+    body.push("shl.b32 %r_t16, %r_tid, 4;".into());
 }
 
 /// Ceiling division `(src - 1) / tile + 1` in `u32` for positive extents (`src >= 1`),
