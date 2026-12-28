@@ -2985,7 +2985,7 @@ private theorem backward_tiles_spec
         simp only [h0, h1, h2, h4, h1024, ha, hb, Nat.one_mul, Nat.mul_one, Nat.zero_add] at *
         simp only [alignUp128, alignUp1024] at *
         repeat' apply And.intro
-        all_goals first | rfl | omega
+        all_goals omega
     · cases uses_tmem <;> cases delta_rule <;> cases single <;>
         simp (config := { decide := true }) only [↓reduceIte]
       all_goals
@@ -3026,7 +3026,7 @@ private theorem backward_tiles_spec
         simp only [h0, h1, h2, h4, h1024, ha, hb, Nat.one_mul, Nat.mul_one, Nat.zero_add] at *
         simp only [alignUp128] at *
         repeat' apply And.intro
-        all_goals first | rfl | omega
+        all_goals omega
 
 /-- The public layout reserves the input tiles before their reuse is considered. -/
 @[step]
@@ -3116,6 +3116,7 @@ private theorem resident_backward_tiles_mode_spec
     cases facts.family <;> simp [WP.spec_ok]
   apply rec_spec_bind_prod2 hfam
   rintro nif uses_tmem ⟨hnif, htmem⟩
+  dsimp only at hnif htmem
   have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
     cases facts; cases hnif; rfl
   rw [hfeq]
@@ -3703,26 +3704,26 @@ private theorem plan_chunk_bwd_mode_spec
           by_cases hcw : req.conv_width > 0#u32
           · simp only [hcw, ↓reduceIte, WP.spec_ok]
           · simp only [hcw, ↓reduceIte]
-            -- Each flag read where the call tests it, the request the stages take left as it is.
+            -- Each flag's test alone rewritten, the request the stages take left as it is.
             by_cases hsilu : req.has_silu = true
-            · simp only [hsilu, ↓reduceIte, WP.spec_ok]
-            simp only [hsilu, ↓reduceIte]
+            · rw [if_pos hsilu, WP.spec_ok]; trivial
+            rw [if_neg hsilu]
             by_cases hbias : req.has_bias = true
-            · simp only [hbias, ↓reduceIte, WP.spec_ok]
-            simp only [hbias, ↓reduceIte]
+            · rw [if_pos hbias, WP.spec_ok]; trivial
+            rw [if_neg hbias]
             by_cases hskip : req.has_skip = true
-            · simp only [hskip, ↓reduceIte, WP.spec_ok]
-            simp only [hskip, ↓reduceIte]
+            · rw [if_pos hskip, WP.spec_ok]; trivial
+            rw [if_neg hskip]
             by_cases hin : req.has_state_in = true
-            · simp only [hin, ↓reduceIte, WP.spec_ok]
-            simp only [hin, ↓reduceIte]
+            · rw [if_pos hin, WP.spec_ok]; trivial
+            rw [if_neg hin]
             cases is_wy_key
             · rw [ite_eq_right Bool.false_ne_true]
               exact plan_chunk_bwd_core_spec req facts false striped md hmd hbf16 hmatch hpdl
             · rw [ite_eq_left rfl]
               by_cases hout : req.has_state_out = true
-              · simp only [hout, ↓reduceIte, WP.spec_ok]
-              simp only [hout, ↓reduceIte]
+              · rw [if_pos hout, WP.spec_ok]; trivial
+              rw [if_neg hout]
               exact plan_chunk_bwd_core_spec req facts true striped md hmd hbf16 hmatch hpdl
 
 /-- A specification holds of a branch where it holds of both arms. -/
