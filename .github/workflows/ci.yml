@@ -22,6 +22,10 @@ on:
         type: choice
         options: ["all", "rust", "packages", "verus", "miri", "kani", "lean"]
         default: "all"
+      candidate:
+        description: "A release candidate: both architectures' wheels too, kept as artifacts"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       upload_artifacts:
@@ -39,11 +43,12 @@ permissions:
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
 # branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping cells already passed on the
-# commit or on the branch parent of a disjoint clean merge); Linux x86-64 and aarch64 release wheels build only when
-# called by release.yml (inputs.upload_artifacts == true). A newer push ends a branch's run, and waits for main's.
+# commit, or on the branch it merges where they read nothing that differs there); both architectures' release wheels build
+# only when called by release.yml (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no
+# candidate's, and waits for main's.
 concurrency:
-  group: ${{ inputs.upload_artifacts && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
-  cancel-in-progress: ${{ !inputs.upload_artifacts && github.ref != 'refs/heads/main' }}
+  group: ${{ (inputs.upload_artifacts || inputs.candidate) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
+  cancel-in-progress: ${{ !inputs.upload_artifacts && !inputs.candidate && github.ref != 'refs/heads/main' }}
 
 jobs:
   # Apart from the others, which run whatever it finds: as the first step of all, a block copied by one merge hid
@@ -101,6 +106,7 @@ jobs:
           INPUT_JOB: ${{ inputs.job }}
           INPUT_UPLOAD_ARTIFACTS: ${{ inputs.upload_artifacts }}
           INPUT_PACKAGES_ONLY: ${{ inputs.packages_only }}
+          INPUT_CANDIDATE: ${{ inputs.candidate }}
         run: python3 tools/ci/plan.py --write-github-output
 
   # Isolated Clippy, doc tests, and JAX host PJRT plugin check.
@@ -198,6 +204,7 @@ jobs:
     if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_rust_build == 'true' }}
     outputs:
       bundle_name: ${{ steps.bundle.outputs.name }}
+      auditor: ${{ steps.auditor.outputs.digest }}
     concurrency:
       group: linux-x86_64-test-build-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -246,6 +253,13 @@ jobs:
 
       - name: Ensure pinned Rust toolchain
         run: sh tools/rust_toolchain.sh rustc -vV
+
+      # Under the settings and toolchain the test binaries are built with.
+      - id: auditor
+        name: Name the auditor they hold
+        run: |
+          digest=$(sh tools/rust_toolchain.sh python3 tools/rust_inputs.py auditor-digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - id: bundle
         name: Build and enumerate workspace test binaries once
@@ -316,31 +330,25 @@ jobs:
       - name: Set up ptxas environment
         run: python3 tools/ci/setup_env.py --mode test-run
 
-      # The audits this shard's kernels passed under the same auditor. A shard's tests are the same from run to run.
-      - name: Name the auditor
-        id: auditor
-        run: |
-          mkdir -p ~/.cache/dew/audited
-          auditor=$(python3 tools/rust_inputs.py auditor-digest)
-          echo "audits=rime-audited-$auditor-${{ matrix.share }}-" >> "$GITHUB_OUTPUT"
-
-      - name: Restore its audits
+      # A shard's tests are the same from run to run.
+      - name: Restore the audits this shard's kernels passed under the same auditor
         id: audits
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/audited
-          key: ${{ steps.auditor.outputs.audits }}${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ steps.auditor.outputs.audits }}
+          key: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-
 
       - name: Rust workspace tests
         env:
           RIME_AUDIT: "1"
         run: |
           export RIME_AUDITED="$HOME/.cache/dew/audited"
+          mkdir -p "$RIME_AUDITED"
           echo "AUDITS=$(ls "$RIME_AUDITED" | wc -l)" >> "$GITHUB_ENV"
           python3 tools/ci/test_bundle.py run \
             --bundle "$RUNNER_TEMP/rust-test-bundle/rust-tests.tar.zst" \
-            --target-dir "$CARGO_TARGET_DIR" \
+            --target-dir "$RUNNER_TEMP/rust-tests" \
             --share "${{ matrix.share }}" \
             -- --nocapture
 
@@ -474,11 +482,11 @@ jobs:
           PY
 
       - name: Keep the manylinux dependencies for the next release
-        if: inputs.upload_artifacts
+        if: inputs.upload_artifacts || inputs.candidate
         run: bash tools/ci/wheel_deps.sh save
 
       - uses: actions/upload-artifact@v4
-        if: inputs.upload_artifacts
+        if: inputs.upload_artifacts || inputs.candidate
         with:
           name: ${{ env.DEPS }}
           path: ${{ runner.temp }}/wheel-deps.tar.zst
@@ -487,7 +495,7 @@ jobs:
           retention-days: 7
 
       - name: Upload release artifacts
-        if: inputs.upload_artifacts
+        if: inputs.upload_artifacts || inputs.candidate
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
@@ -715,9 +723,9 @@ jobs:
             rust/lean/.lake/build
           key: ${{ steps.lean-built.outputs.cache-primary-key }}
 
-  # The checks of rime-runtime and rime-pjrt-cuda, workspaces of their own, on main where the commit or its disjoint merge
-  # branch parent has not passed them, and in a branch's full run. Beside the others: after them, any red elsewhere hid
-  # that a merge no longer compiled there.
+  # The checks of rime-runtime and rime-pjrt-cuda, workspaces of their own, on main where neither the commit nor the branch
+  # it merges passed them on what they read, and in a branch's full run. Beside the others: after them, any red elsewhere
+  # hid that a merge no longer compiled there.
   runtime:
     name: Runtime
     needs: passed
