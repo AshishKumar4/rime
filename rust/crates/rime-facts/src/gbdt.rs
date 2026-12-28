@@ -122,6 +122,47 @@ pub struct LaunchFeatureInput {
     pub shared_bytes_cta: u64,
 }
 
+/// Borrowed per-launch workload summary avoiding `Work` clones across pricing calls.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchFeatureRef<'a> {
+    pub work: &'a Work,
+    pub programs: u64,
+    pub resident: u64,
+    pub warps: f64,
+    pub live_regs: f64,
+    pub shared_bytes_cta: u64,
+}
+
+/// Zero-allocation slice view over any per-launch workload representation.
+pub trait LaunchFeatureView {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_>;
+}
+
+impl LaunchFeatureInput {
+    pub fn as_ref(&self) -> LaunchFeatureRef<'_> {
+        LaunchFeatureRef {
+            work: &self.work,
+            programs: self.programs,
+            resident: self.resident,
+            warps: self.warps,
+            live_regs: self.live_regs,
+            shared_bytes_cta: self.shared_bytes_cta,
+        }
+    }
+}
+
+impl LaunchFeatureView for LaunchFeatureInput {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_> {
+        self.as_ref()
+    }
+}
+
+impl LaunchFeatureView for LaunchFeatureRef<'_> {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_> {
+        *self
+    }
+}
+
 /// Computes the `nvgpu-lean` physics runtime bound (seconds) and the canonical 23 dimensionless
 /// residual features for a sequence of launches on a SKU.
 pub fn extract_residual_features_from_facts(
@@ -291,6 +332,16 @@ pub(crate) fn launch_features(
     sm_clock_mhz: Option<f64>,
     compulsory_l2: impl Fn(&Work) -> f64,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
+    launch_features_from(facts, launches, rime_seconds, sm_clock_mhz, compulsory_l2)
+}
+
+pub(crate) fn launch_features_from<T: LaunchFeatureView>(
+    facts: &NvgpuLeanFacts,
+    launches: &[T],
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+    compulsory_l2: impl Fn(&Work) -> f64,
+) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
     if launches.is_empty() {
         return Err(BoundsError::InvalidModel(
             "extract_residual_features requires at least one launch".into(),
@@ -336,8 +387,9 @@ pub(crate) fn launch_features(
     let mut max_regs_per_thread = 0.0f64;
     let mut max_smem_pressure = 0.0f64;
 
-    for launch in launches {
-        let w = &launch.work;
+    for entry in launches {
+        let launch = entry.as_feature_ref();
+        let w = launch.work;
         let t_dram = demand_time(w.device_bytes, Some(rates.dram_per_s), "device_bytes")?;
         let t_l2 = demand_time(w.l2_bytes, rates.l2_per_s, "l2_bytes")?;
         let t_shared = demand_time(w.shared_bytes, rates.shared_per_s, "shared_bytes")?;
