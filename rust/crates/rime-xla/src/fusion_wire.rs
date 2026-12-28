@@ -1492,6 +1492,29 @@ mod tests {
         let assert_all_plan_and_compile = |label: &str, graph: &Graph, want_names: &[&str]| -> RewritePlan {
             assert_all_plan_and_compile_with(label, graph, want_names, true)
         };
+        let assert_all_plan_and_compile_declined =
+            |label: &str, graph: &Graph, want_ungated: &[&str], want_gated: &[&str]| -> RewritePlan {
+                let gated = rewrite_graph_admitted(graph, target, &RewriteOptions::default())
+                    .expect("gated rms split rewrite");
+                let got_gated: Vec<&str> = gated
+                    .replacements
+                    .iter()
+                    .map(|r| r.composite_name.as_str())
+                    .collect();
+                assert_eq!(got_gated, want_gated, "[{label}] default cost-gated admission mismatch");
+                let ungated = assert_all_plan_and_compile_with(label, graph, want_ungated, false);
+                let saved = ungated
+                    .replacements
+                    .iter()
+                    .find(|r| r.composite_name == "rime.row_norm_fwd")
+                    .expect("ungated split must emit rime.row_norm_fwd")
+                    .estimated_saved_seconds;
+                assert!(
+                    saved.is_finite() && saved < 0.0,
+                    "[{label}] declined split must carry finite negative measured net_saved_s, got {saved:?}"
+                );
+                ungated
+            };
 
         // (i) Dense bf16 + f32-master B + grouped experts + in-graph training + escaped-msq.
         // Single N-tile `n = 128` over `16384` rows fills B300's SMs and avoids replaying the staged
@@ -1618,7 +1641,12 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [256, split_n])],
                     );
                     mg.outputs = vec![mout[0]];
-                    let p = assert_all_plan_and_compile_with(kind, &mg, &["rime.row_norm_fwd", "rime.gemm"], false);
+                    let p = assert_all_plan_and_compile_declined(
+                        kind,
+                        &mg,
+                        &["rime.row_norm_fwd", "rime.gemm"],
+                        &["rime.gemm"],
+                    );
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_a"));
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
                 }
@@ -1637,7 +1665,12 @@ mod tests {
                     g.outputs = vec![out[0]];
                     // GroupedGmm hardcodes `tile_k=64` (no tile search yet), so test structural
                     // split-norm + grouped_gmm composition with `use_cost_gate: false`.
-                    let p = assert_all_plan_and_compile_with("experts", &g, &["rime.row_norm_fwd", "rime.grouped_gmm"], false);
+                    let p = assert_all_plan_and_compile_declined(
+                        "experts",
+                        &g,
+                        &["rime.row_norm_fwd", "rime.grouped_gmm"],
+                        &[],
+                    );
                     assert_eq!(p.replacements[1].operands.len(), 5);
                 }
                 "train" => {
@@ -1739,11 +1772,11 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
         );
         hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
-        let hc_plan = assert_all_plan_and_compile_with(
+        let hc_plan = assert_all_plan_and_compile_declined(
             "hc_fwd",
             &hcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
-            false,
+            &[],
         );
         assert_eq!(hc_plan.replacements.len(), 3);
         assert_eq!(hc_plan.replacements[0].results.len(), 3);
@@ -1833,11 +1866,11 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 8192, 260])],
         );
         tcg.outputs = vec![tc_down[0], tc_read[0], tc_read_bwd[0], tc_read_bwd[1], tc_tgmm[0], tc_norm[1], tc_norm[2]];
-        let tc_plan = assert_all_plan_and_compile_with(
+        let tc_plan = assert_all_plan_and_compile_declined(
             "hc_train_tgmm",
             &tcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read", "rime.gated_read", "rime.grouped_tgmm"],
-            false,
+            &[],
         );
         assert_eq!(tc_plan.replacements.len(), 5);
         assert!(tc_plan.replacements[3].attrs.iter().any(|(k, _)| k == "streams_prologue"));
@@ -1898,11 +1931,11 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 1024, split_n])],
         );
         wg.outputs = vec![wfwd, wtgmm[0], wnorm[1]];
-        let w_plan = assert_all_plan_and_compile_with(
+        let w_plan = assert_all_plan_and_compile_declined(
             "weights_gemm_tgmm",
             &wg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
-            false,
+            &[],
         );
         assert_eq!(w_plan.replacements.len(), 3);
         assert!(w_plan.replacements[2].attrs.iter().any(|(k, _)| k == "prologue_a"));

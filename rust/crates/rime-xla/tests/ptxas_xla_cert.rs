@@ -510,6 +510,24 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         KernelArgBinding::Scratch { index: 0, byte_offset: 0 }, Res(0),
         ScalarU32(256), ScalarU32(256), ScalarU32(512),
     ];
+    let kn_b300 = CertCase {
+        label: "gemm_bf16_b_layout_kn_b300",
+        target: b300,
+        operands: vec![tensor(Dtype::Bf16, &[512, 1024]), tensor(Dtype::Bf16, &[1024, 256])],
+        results: vec![tensor(Dtype::Bf16, &[512, 256])],
+        expect_tma: 2,
+        expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(512), ScalarU32(256), ScalarU32(1024)],
+        ..kn.clone()
+    };
+    let mut kn_b300_split = kn_b300.clone();
+    kn_b300_split.label = "gemm_bf16_b_layout_kn_b300_split";
+    kn_b300_split.attrs.push(("requested_splits".into(), AttrValue::I64(2)));
+    kn_b300_split.expect_bindings = vec![
+        Operand(0), Operand(1), KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+        ScalarU32(512), ScalarU32(256), ScalarU32(1024),
+        KernelArgBinding::Scratch { index: 0, byte_offset: 0 }, Res(0),
+        ScalarU32(512), ScalarU32(256), ScalarU32(1024),
+    ];
 
     let cases = vec![
         // 1. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
@@ -3443,33 +3461,10 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(4096),
             ],
         },
-        // B300 dense `b_layout="kn"` (`B[K, N]` zero-copy MN-major TMA + tcgen05) and grouped `gmm` KN.
-        CertCase {
-            label: "gemm_bf16_b_layout_kn_b300",
-            composite: COMPOSITE_STAGE4_GEMM,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[512, 1024]),
-                tensor(Dtype::Bf16, &[1024, 256]),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[512, 256])],
-            attrs: vec![
-                ("output_dtype".into(), AttrValue::Str("bf16".into())),
-                ("b_layout".into(), AttrValue::Str("kn".into())),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Res(0),
-                ScalarU32(512),
-                ScalarU32(256),
-                ScalarU32(1024),
-            ],
-        },
+        // B300 dense `b_layout="kn"` (`B[K, N]` zero-copy MN-major TMA + tcgen05), unsplit and
+        // pinned `requested_splits=2` split-pair scratch ABI, plus grouped `gmm` KN.
+        kn_b300,
+        kn_b300_split,
         CertCase {
             label: "grouped_gmm_bf16_swiglu_b_layout_kn_b300",
             composite: COMPOSITE_GROUPED_GMM,
