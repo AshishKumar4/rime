@@ -1391,7 +1391,8 @@ fn parameterized_loops_share_one_kernel_across_layer_offsets_and_scalars() {
 }
 
 /// Builds the IEEE 754 `totalOrder` comparator matching `rime-pjrt/src/composed.rs::key()`.
-fn total_order_before(of: &[Ty], op: Compare) -> Loops {
+/// When `swapped` is true, places operand `b` on the LHS and `a` on the RHS (`op(b, a)`).
+fn total_order_before(of: &[Ty], op: Compare, swapped: bool) -> Loops {
     let ty = of[0];
     let int_ty = match ty {
         Ty::F16 | Ty::Bf16 => Ty::S16,
@@ -1402,6 +1403,7 @@ fn total_order_before(of: &[Ty], op: Compare) -> Loops {
     let last = ty.bytes() * 8 - 1;
     let most = (1u64 << last) - 1;
     let inputs = of.iter().flat_map(|t| [buffer(*t, 1); 2]).collect();
+    let (lhs, rhs) = if swapped { (11, 6) } else { (6, 11) };
     let nodes = vec![
         load(0, Index::default()),                         // 0: a
         Node::Bitcast(int_ty, 0),                          // 1: a_bits
@@ -1415,7 +1417,7 @@ fn total_order_before(of: &[Ty], op: Compare) -> Loops {
         Node::Binary(Binary::ShiftRightArithmetic, 8, 2),  // 9: b_sign
         Node::Binary(Binary::And, 9, 4),                   // 10: b_turned
         Node::Binary(Binary::Xor, 8, 10),                  // 11: b_key
-        Node::Compare(op, 6, 11),                          // 12: compare
+        Node::Compare(op, lhs, rhs),                       // 12: compare
     ];
     one(inputs, buffer(Ty::Pred, 1), each(&[], nodes))
 }
@@ -1531,7 +1533,7 @@ fn radix_sort_keys_descending_and_stability() {
                 1,
                 n,
                 n,
-                total_order_before(&of, op),
+                total_order_before(&of, op, false),
                 vec![
                     keys.iter().flat_map(|v| v.to_le_bytes()).collect(),
                     vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -1541,6 +1543,125 @@ fn radix_sort_keys_descending_and_stability() {
             let want_v: Vec<u8> = order.iter().flat_map(|&i| vals[i].to_le_bytes()).collect();
             assert_eq!(out[0], want_k, "f32 totalOrder keys desc={desc}");
             assert_eq!(out[1], want_v, "f32 totalOrder stability desc={desc}");
+        }
+    }
+
+    // 3b. Swapped-operand (`Lt(b, a)` = descending, `Gt(b, a)` = ascending) 16-bit float (`Bf16`
+    //     and `F16`) IEEE `totalOrder` with `-NaN`, `-inf`, `-0.0`, `+0.0`, `+inf`, `+NaN`, and
+    //     original-index payload stability, plus ABI SMEM reduction proof against a generic
+    //     equivalent comparator (`Or(Lt(a, b), Const(false))`) so the test fails if bitonic skips.
+    {
+        let of_u16 = [Ty::U16, Ty::U32];
+        let pass_2048 = Pass { from: 1, to: 2048, keep: 2048 };
+        let bitonic_k = emit_sort(
+            &Sort { of: of_u16.to_vec(), lines: 1, length: 2048, pass: pass_2048, before: lesser(&of_u16) },
+            &sm90a,
+        )
+        .expect("emit bitonic u16");
+        let generic_before = one(
+            of_u16.iter().flat_map(|t| [buffer(*t, 1); 2]).collect(),
+            buffer(Ty::Pred, 1),
+            each(
+                &[],
+                vec![
+                    load(0, Index::default()),
+                    load(1, Index::default()),
+                    Node::Compare(Compare::Lt, 0, 1),
+                    Node::Const(Ty::Pred, 0),
+                    Node::Binary(Binary::Or, 2, 3),
+                ],
+            ),
+        );
+        let generic_k = emit_sort(
+            &Sort { of: of_u16.to_vec(), lines: 1, length: 2048, pass: pass_2048, before: generic_before },
+            &sm90a,
+        )
+        .expect("emit generic u16");
+        assert!(
+            bitonic_k.formal_abi.smem_bytes < generic_k.formal_abi.smem_bytes,
+            "bitonic path must reduce SMEM vs generic merge sort ({} vs {})",
+            bitonic_k.formal_abi.smem_bytes,
+            generic_k.formal_abi.smem_bytes
+        );
+
+        let n = 520u64;
+        for (ty, specials) in [
+            (
+                Ty::Bf16,
+                [
+                    0xffffu16, // -NaN
+                    0xffc1,    // -qNaN
+                    0xff80,    // -inf
+                    0xc020,    // -2.5
+                    0x8000,    // -0.0
+                    0x0000,    // +0.0
+                    0x4020,    // +2.5
+                    0x7f80,    // +inf
+                    0x7fc1,    // +qNaN
+                    0x7fff,    // +NaN
+                ],
+            ),
+            (
+                Ty::F16,
+                [
+                    0xffffu16, // -NaN
+                    0xfe01,    // -qNaN
+                    0xfc00,    // -inf
+                    0xc100,    // -2.5
+                    0x8000,    // -0.0
+                    0x0000,    // +0.0
+                    0x4100,    // +2.5
+                    0x7c00,    // +inf
+                    0x7e01,    // +qNaN
+                    0x7fff,    // +NaN
+                ],
+            ),
+        ] {
+            let keys: Vec<u16> = (0..n).map(|i| specials[(i.wrapping_mul(7) % 10) as usize]).collect();
+            let vals: Vec<u32> = (0..n as u32).collect();
+            let key_ord = |bits: u16| {
+                let s = bits as i16;
+                s ^ ((s >> 15) & i16::MAX)
+            };
+            // Swapped operands: `Lt(b, a)` is descending, `Gt(b, a)` is ascending.
+            for (op, desc) in [(Compare::Lt, true), (Compare::Gt, false)] {
+                let mut order: Vec<usize> = (0..n as usize).collect();
+                if desc {
+                    order.sort_by(|&i, &j| key_ord(keys[j]).cmp(&key_ord(keys[i])));
+                } else {
+                    order.sort_by_key(|&i| key_ord(keys[i]));
+                }
+                let of = [ty, Ty::U32];
+                let before = total_order_before(&of, op, true);
+                let sort_check = Sort {
+                    of: of.to_vec(),
+                    lines: 1,
+                    length: n,
+                    pass: Pass { from: 1, to: 1024, keep: 1024 },
+                    before: before.clone(),
+                };
+                let k_bitonic = emit_sort(&sort_check, &sm90a).expect("emit swapped 16-bit float bitonic");
+                assert_eq!(
+                    k_bitonic.formal_abi.smem_bytes,
+                    ((1024 * 6 + 1024 * 4) as u32).next_multiple_of(128),
+                    "{ty:?} swapped {op:?} must hit bitonic SMEM layout"
+                );
+                let out = run_sort(
+                    &of,
+                    1,
+                    n,
+                    n,
+                    before,
+                    vec![
+                        keys.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    ],
+                );
+                let want_k: Vec<u8> = order.iter().flat_map(|&i| keys[i].to_le_bytes()).collect();
+                let want_v: Vec<u8> = order.iter().flat_map(|&i| vals[i].to_le_bytes()).collect();
+                assert_eq!(out[0], want_k, "{ty:?} swapped {op:?} totalOrder keys");
+                assert_eq!(out[1], want_v, "{ty:?} swapped {op:?} totalOrder stability");
+            }
         }
     }
 

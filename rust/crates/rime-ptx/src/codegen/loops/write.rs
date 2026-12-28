@@ -1302,7 +1302,7 @@ impl<'a> Body<'a> {
     }
 
     /// What the thread `apart` from this one in its warp has in `from`, a register of `bank`.
-    fn shuffled(&mut self, bank: Bank, from: &str, apart: u32) -> String {
+    pub(super) fn shuffled(&mut self, bank: Bank, from: &str, apart: u32) -> String {
         let apart = apart.to_string();
         let shuffle = |out: &mut Writer, word: &str| {
             out.op(Bank::B32, "shfl.sync.bfly.b32", &[word, &apart, "31", "0xffffffff"])
