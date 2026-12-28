@@ -3949,13 +3949,21 @@ fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() 
     let serialized = offline.serialize().expect("offline executable serializes");
     assert!(!serialized.is_empty());
 
-    // Offline-compiled artifact must load onto a live device target with non-zero clock and a
-    // newer driver PTX ISA, while refusing an older driver PTX ISA or mismatched SM count.
-    let live_h100 = DeviceTarget {
+    // Offline-compiled artifact defaults to PTX 8.7 (CUDA 12.8 floor), so it loads onto both a
+    // CUDA 12.8 (`8.7`) and newer (`9.1`) live device with non-zero clock, while refusing an older
+    // driver PTX ISA (`8.6`) or mismatched SM count.
+    assert_eq!((h100.device.unwrap().driver_ptx_major, h100.device.unwrap().driver_ptx_minor), (8, 7));
+    let live_h100_128 = DeviceTarget {
         clock_mhz: 1980,
+        driver_ptx_major: 8,
+        driver_ptx_minor: 7,
+        ..h100.device.unwrap()
+    };
+    assert!(crate::serial::read(&serialized, Some(&live_h100_128)).is_ok());
+    let live_h100 = DeviceTarget {
         driver_ptx_major: 9,
         driver_ptx_minor: 1,
-        ..h100.device.unwrap()
+        ..live_h100_128
     };
     assert!(crate::serial::read(&serialized, Some(&live_h100)).is_ok());
     let older_driver = DeviceTarget {

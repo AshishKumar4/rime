@@ -58,10 +58,14 @@ fn check_driver_floor(version: i32) -> Result<(), Error> {
 }
 
 fn unavailable_driver_error(why: DriverError, load_error: Option<&sys::DynLoadError>) -> Error {
-    if let Some(sys::DynLoadError::RuntimeTooOld { runtime_version, .. }) = load_error {
-        driver_too_old_error(*runtime_version as i32)
-    } else {
-        Error::unavailable(RuntimeError::from(why).to_string())
+    match load_error {
+        Some(sys::DynLoadError::RuntimeTooOld { runtime_version, .. })
+            if (*runtime_version as i32) < MIN_CUDA_DRIVER_VERSION =>
+        {
+            driver_too_old_error(*runtime_version as i32)
+        }
+        Some(err @ sys::DynLoadError::RuntimeTooOld { .. }) => Error::unavailable(err.to_string()),
+        _ => Error::unavailable(RuntimeError::from(why).to_string()),
     }
 }
 
@@ -2558,10 +2562,14 @@ mod tests {
         assert!(check_driver_floor(13_040).is_ok());
         let why = DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_INITIALIZED);
         let old = sys::DynLoadError::RuntimeTooOld { compile_version: 12_080, runtime_version: 11_080 };
+        let mismatch = sys::DynLoadError::RuntimeTooOld { compile_version: 13_040, runtime_version: 12_080 };
         let floor_err = unavailable_driver_error(why, Some(&old));
+        let mismatch_err = unavailable_driver_error(why, Some(&mismatch));
         let raw_err = unavailable_driver_error(why, None);
         assert_eq!(floor_err.code, rime_pjrt::Code::Unavailable);
+        assert_eq!(mismatch_err.code, rime_pjrt::Code::Unavailable);
         assert_eq!(raw_err.code, rime_pjrt::Code::Unavailable);
         assert_ne!(floor_err.message, raw_err.message);
+        assert_eq!(mismatch_err.message, mismatch.to_string());
     }
 }

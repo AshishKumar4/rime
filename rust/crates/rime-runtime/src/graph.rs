@@ -1848,7 +1848,9 @@ impl Builder<'_> {
         struct ChildGraphNodeParams {
             graph: sys::CUgraph,
             ownership: u32,
+            reserved: u32,
         }
+        const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
         const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
         const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
         let can_move = !empty
@@ -1858,13 +1860,14 @@ impl Builder<'_> {
             let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
             assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
             assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
-            // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` fits and aligns inside
-            // `node.__bindgen_anon_1`, and `{ CUgraph, u32 }` matches both CUDA 12.8 (`CUgraph`
-            // at offset 0 with zeroed tail) and CUDA 12.9+ (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+            // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
+            // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
+            // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
+            // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
             unsafe {
                 (&raw mut node.__bindgen_anon_1)
                     .cast::<ChildGraphNodeParams>()
-                    .write(ChildGraphNodeParams { graph: captured.graph, ownership });
+                    .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
             }
         }
         // SAFETY: as in `launch`; the captured graph is no part of another.
