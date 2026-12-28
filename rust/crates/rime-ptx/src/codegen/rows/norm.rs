@@ -25,7 +25,7 @@ use crate::codegen::rows::plan::{
     RowSpecError, validate_row_norm_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, ReduceOp, emit_b32_global_load_to_f32, emit_b32_global_store_from_f32,
+    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_b32_global_load_to_f32, emit_b32_global_store_from_f32,
     emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32, emit_scalar_load_to_f32,
     emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32,
     emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
@@ -1720,30 +1720,19 @@ fn build_norm_fwd_abi_and_params(
         ScalarParamRule::Any,
     ]);
 
+    let grid0 = if warp_per_row && plan.warps_per_block > 1 {
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.warps_per_block, mul: 1 }
+    } else {
+        GridDimRule::EqArgDim { arg: 0, dim: 0 }
+    };
     Ok((
         params,
-        plain_row_abi(
-            param_roles,
-            scalar_rules,
-            arg_specs,
-            ret_specs,
-            plan.threads_per_block,
-            [
-                if warp_per_row && plan.warps_per_block > 1 {
-                    GridDimRule::CeilDivArgDim {
-                        arg: 0,
-                        dim: 0,
-                        div: plan.warps_per_block,
-                        mul: 1,
-                    }
-                } else {
-                    GridDimRule::EqArgDim { arg: 0, dim: 0 }
-                },
-                GridDimRule::Fixed(1),
-                GridDimRule::Fixed(1),
-            ],
-            plan.total_smem_bytes,
-        ),
+        plain_row_abi(PlainRowAbi {
+            param_roles, scalar_rules, arg_specs, ret_specs,
+            threads_per_block: plan.threads_per_block,
+            grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+            smem_bytes: plan.total_smem_bytes,
+        }),
     ))
 }
 
@@ -3613,14 +3602,11 @@ fn build_norm_bwd_abi_and_params(
 
     Ok((
         params,
-        plain_row_abi(
-            param_roles,
-            scalar_rules,
-            arg_specs,
-            ret_specs,
-            plan.threads_per_block,
-            [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-            plan.total_smem_bytes,
-        ),
+        plain_row_abi(PlainRowAbi {
+            param_roles, scalar_rules, arg_specs, ret_specs,
+            threads_per_block: plan.threads_per_block,
+            grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+            smem_bytes: plan.total_smem_bytes,
+        }),
     ))
 }

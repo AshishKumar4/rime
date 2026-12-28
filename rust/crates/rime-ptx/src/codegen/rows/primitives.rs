@@ -1118,30 +1118,33 @@ pub fn row_legalize_dtype(
     }
 }
 
+/// Named fields for [`plain_row_abi`], preventing positional swaps between same-typed ABI fields.
+pub struct PlainRowAbi {
+    pub param_roles: Vec<FormalParamRole>,
+    pub scalar_rules: Vec<ScalarParamRule>,
+    pub arg_specs: Vec<FormalBufferSpec>,
+    pub ret_specs: Vec<FormalBufferSpec>,
+    pub threads_per_block: u32,
+    pub grid_rules: [GridDimRule; 3],
+    pub smem_bytes: u32,
+}
+
 /// Builds the standard non-TMA, single-CTA-cluster [`FormalKernelAbi`] shared across Stage 4
 /// `rows` kernels (zero scratch buffers, no aliases or pre-zeroed returns unless the caller sets
 /// them).
-pub fn plain_row_abi(
-    param_roles: Vec<FormalParamRole>,
-    scalar_rules: Vec<ScalarParamRule>,
-    arg_specs: Vec<FormalBufferSpec>,
-    ret_specs: Vec<FormalBufferSpec>,
-    threads_per_block: u32,
-    grid_rules: [GridDimRule; 3],
-    smem_bytes: u32,
-) -> FormalKernelAbi {
+pub fn plain_row_abi(abi: PlainRowAbi) -> FormalKernelAbi {
     FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
+        param_roles: abi.param_roles,
+        scalar_rules: abi.scalar_rules,
+        arg_specs: abi.arg_specs,
+        ret_specs: abi.ret_specs,
         scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
-        required_block: [threads_per_block, 1, 1],
+        required_block: [abi.threads_per_block, 1, 1],
         required_cluster: [1, 1, 1],
-        grid_rules,
-        smem_bytes,
+        grid_rules: abi.grid_rules,
+        smem_bytes: abi.smem_bytes,
         subbyte_fp4: false,
         tma_expectations: Vec::new(),
         starts: Default::default(),
