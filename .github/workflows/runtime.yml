@@ -34,11 +34,11 @@ jobs:
       - id: lock
         name: Name the crates it downloads
         run: |
-          digest=$(python3 tools/rust_inputs.py lock-digest rust/crates/rime-runtime/Cargo.lock rust/crates/rime-pjrt-cuda/Cargo.lock)
+          digest=$(python3 tools/rust_inputs.py lock-digest rust/Cargo.lock)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - &cache
-        name: Cache runtime Rust toolchain and registry
+        name: Cache shared Rust toolchain, registry, and HiGHS
         uses: actions/cache@v4
         with:
           path: |
@@ -46,16 +46,17 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ steps.lock.outputs.digest }}
-          restore-keys: runtime-${{ runner.os }}-
+            ~/.cache/dew/rust/highs
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ steps.lock.outputs.digest }}
+          restore-keys: rime-rust-base-
 
       - name: Restore the runtime's Cargo target
         id: runtime-target
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target-runtime
-          key: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.toml', 'rust/crates/rime-runtime/Cargo.*', 'rust/crates/rime-pjrt-cuda/Cargo.*') }}-${{ github.sha }}
-          restore-keys: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.toml', 'rust/crates/rime-runtime/Cargo.*', 'rust/crates/rime-pjrt-cuda/Cargo.*') }}-
+          key: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: runtime-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
 
       - name: Give unchanged sources the times they were built with
         run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target-runtime/source-times.json

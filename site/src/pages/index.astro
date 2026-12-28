@@ -18,7 +18,7 @@ arena.set_children(root, &[x, x])?;
 let digest = arena.finalize(root)?;`;
 
 const buildSnippet = `# Test the Rust workspace (Linux; no CUDA linkage required)
-cargo test --manifest-path rust/Cargo.toml --workspace --release
+cargo test --manifest-path rust/Cargo.toml --release
 
 # Build a standalone cp312-abi3 Python wheel
 python3 rust/packaging/release.py wheel --out-dir dist`;

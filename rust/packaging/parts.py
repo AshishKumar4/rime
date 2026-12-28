@@ -81,13 +81,6 @@ class _Sources:
         self.root = next(path for path in self.files if path.endswith("src/lib.rs"))
         self.modules = {Path(path).parent.name if Path(path).name == "mod.rs" else Path(path).stem: path for path in self.files}
         self.lock = self._lock((rust / "Cargo.lock").read_text(encoding="utf-8"))
-        cuda_lock = rust / "crates" / "rime-pjrt-cuda" / "Cargo.lock"
-        if cuda_lock.is_file():
-            for pkg_name, entries in self._lock(cuda_lock.read_text(encoding="utf-8")).items():
-                existing = self.lock.setdefault(pkg_name, [])
-                for entry in entries:
-                    if entry not in existing:
-                        existing.append(entry)
         self.shared = self._text(rust / "Cargo.toml") + self._text(repo / "rust-toolchain.toml")
         build = self.crates["rime-py"] / "build.rs"
         self.built = set(re.findall(r"cargo:rustc-env=(\w+)=", build.read_text(encoding="utf-8"))) if build.exists() else set()
@@ -144,11 +137,17 @@ class _Sources:
                 left.append(self.root)
         return frozenset(seen)
 
+    @cache
+    def taken_from(self, path: str) -> frozenset[str]:
+        """The workspace crates that a `rime-py` file names something of."""
+        return frozenset(crate for crate in self.crates if crate != "rime-py"
+                         and re.search(rf"\b{crate.replace('-', '_')}::", self.files[path]))
+
     def digest(self, reached: frozenset[str], own: str | None, roots: frozenset[str]) -> str:
         """The digest of `reached` `rime-py` files (none for the library), the workspace crates they and `roots` use,
         with those crates' workspace dependencies, and the external crates behind them."""
         others = set(self.crates) - {"rime-py"}
-        used = set(roots) | {crate for crate in others for path in reached if re.search(rf"\b{crate.replace('-', '_')}::", self.files[path])}
+        used = set(roots).union(*map(self.taken_from, reached))
         left = list(used)
         while left:
             for dep in self._depends(left.pop()) - used:

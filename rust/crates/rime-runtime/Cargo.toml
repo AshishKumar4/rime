@@ -1,6 +1,3 @@
-# Its own workspace: building it needs CUDA 13 headers, which `cargo test --workspace` in rust/ never does.
-[workspace]
-
 [package]
 name = "rime-runtime"
 version = "0.1.0"

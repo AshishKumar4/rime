@@ -2317,7 +2317,7 @@ pub fn compile_stage4_gemm_kernel(
     )
 }
 
-// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test`;
 // skip under Miri so `rime-xla` Miri UB checks focus on the `c_api`/`wire` boundary within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {

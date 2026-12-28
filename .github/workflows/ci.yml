@@ -71,9 +71,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         run: |
           python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py tests/test_rime_fs_trace.py
-          # The one left out packs a wheel of a built extension.
-          uvx --python 3.12 --with packaging pytest -q tests/test_highs_archive.py tests/test_kept_ptxas.py tests/test_rime_packaging.py \
-            --deselect tests/test_rime_packaging.py::test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without_dew
+          uvx --python 3.12 --with packaging pytest -q tests/test_highs_archive.py tests/test_kept_ptxas.py tests/test_rime_packaging.py
           python3 tools/duplicates.py --base "$BASE"
 
   # Derive which cells must run from event inputs and completed successful job evidence (skipping already-passed cells
@@ -174,14 +172,17 @@ jobs:
         run: python3 tools/ci/setup_env.py --mode clippy
 
       - name: Install pinned Rust toolchain and clippy
-        run: sh tools/rust_toolchain.sh rustup component add clippy
+        run: |
+          sh tools/rust_toolchain.sh rustup component add clippy
+          # All the lock names, for the cache this job may be the one to leave.
+          sh tools/rust_toolchain.sh cargo fetch --manifest-path rust/Cargo.toml --locked
 
       - name: Clippy and doc tests
         run: |
           set -euo pipefail
           # Every crate's findings in one run: `-- -D warnings` stopped at the first crate that had one.
-          CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked --keep-going
-          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --doc --release --locked --no-fail-fast
+          CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --all-targets --release --locked --keep-going
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --doc --release --locked --no-fail-fast
 
       # The digest that names the audits the test shards keep leaves the emitters out. This builds the auditor without them.
       - name: Build the auditor without the emitters
@@ -261,7 +262,9 @@ jobs:
         run: python3 tools/ci/setup_env.py --mode test-build
 
       - name: Ensure pinned Rust toolchain
-        run: sh tools/rust_toolchain.sh rustc -vV
+        run: |
+          sh tools/rust_toolchain.sh rustc -vV
+          sh tools/rust_toolchain.sh cargo fetch --manifest-path rust/Cargo.toml --locked
 
       # Under the settings and toolchain the test binaries are built with.
       - id: auditor
@@ -575,7 +578,7 @@ jobs:
           c++ -std=c++17 -fno-exceptions -I rust/crates/rime-xla/include rust/crates/rime-xla/tests/wire_client.cpp -ldl \
             -o "$RUNNER_TEMP/wire_client"
           "$RUNNER_TEMP/wire_client" "$("$smoke_py" -c 'import pathlib, rime; print(pathlib.Path(rime.__file__).with_name("librime_xla.so"))')"
-          "$smoke_py" -m pytest -n auto -q -rs --durations=5 --junitxml="$RUNNER_TEMP/smoke-junit.xml" tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_stated_walk.py tests/test_calibrator.py tests/test_algebra_boundary.py tests/test_rime_packaging.py::test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without_dew
+          "$smoke_py" -m pytest -n auto -q -rs --durations=5 --junitxml="$RUNNER_TEMP/smoke-junit.xml" tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_stated_walk.py tests/test_calibrator.py tests/test_algebra_boundary.py tests/test_rime_wheel.py
           "$smoke_py" - "$RUNNER_TEMP/smoke-junit.xml" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
@@ -834,7 +837,7 @@ jobs:
             rust/lean/.lake/build
           key: ${{ steps.lean-built.outputs.cache-primary-key }}
 
-  # The checks of rime-runtime and rime-pjrt-cuda, workspaces of their own, on main where neither the commit nor the branch
+  # The checks of rime-runtime and rime-pjrt-cuda, which need CUDA's headers, on main where neither the commit nor the branch
   # it merges passed them on what they read, and in a branch's full run. Beside the others: after them, any red elsewhere
   # hid that a merge no longer compiled there.
   runtime:

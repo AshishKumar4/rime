@@ -345,7 +345,6 @@ def _cmd_build(args: argparse.Namespace) -> int:
         "test",
         "--manifest-path",
         str(args.manifest_path),
-        "--workspace",
         "--tests",
         "--no-run",
         "--release",
