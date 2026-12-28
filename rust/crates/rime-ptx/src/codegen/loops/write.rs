@@ -85,9 +85,11 @@ fn column_vector_width(
         }
         _ => None,
     });
-    let store_lanes = part.stores.iter().filter_map(|store| {
-        (factor(&store.at, axis, needs) == Some(1)).then(|| VECTOR / outputs[store.output].ty.bytes())
-    });
+    let store_lanes = part
+        .stores
+        .iter()
+        .filter(|store| factor(&store.at, axis, needs) == Some(1))
+        .map(|store| VECTOR / outputs[store.output].ty.bytes());
     let width = load_lanes.chain(store_lanes).max().unwrap_or(1);
     if width <= extent { width } else { 1 }
 }
