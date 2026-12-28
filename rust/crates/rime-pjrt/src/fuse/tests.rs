@@ -7391,7 +7391,11 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
                 _ => None,
             })
             .collect();
-        assert_eq!(launch_steps.len(), 3, "expected 1 shared scalar prep launch + 2 parameter update launches");
+        assert_eq!(
+            launch_steps.len(),
+            2,
+            "expected 1 shared scalar prep launch + 1 packed multi-part parameter update launch"
+        );
         assert_eq!(
             launch_steps[0].1.code.abi.grid_rules[0],
             rime_ptx::codegen::abi::GridDimRule::Fixed(1),
@@ -7399,8 +7403,8 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         );
         let scalar_tid = launch_steps[0].0.writes[0];
         assert!(
-            launch_steps[1].0.reads.contains(&scalar_tid) && launch_steps[2].0.reads.contains(&scalar_tid),
-            "both parameter update launches must read the materialized 0-D scalar directly"
+            launch_steps[1].0.reads.contains(&scalar_tid) && launch_steps[1].0.writes.len() == 2,
+            "packed parameter update launch must read the materialized 0-D scalar and write both outputs"
         );
         assert!(
             launch_steps.iter().all(|(_, l)| !l.code.ptx.contains(".f64")),

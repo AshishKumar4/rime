@@ -1901,9 +1901,10 @@ impl Pass<'_, '_> {
             return few && !self.is_pure_linear_copy(node, asked, of);
         }
         let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
-        let groups: BTreeSet<usize> = asked.iter().map(|(group, _, _)| *group).collect();
+        let (first, _, _) = asked[0];
+        let single_group = asked.iter().all(|(group, _, _)| *group == first);
         if of.count() == 1
-            && groups.len() > 1
+            && !single_group
             && all > self.fuser.parallel.resident
             && self.scalar_expensive(node, of.element)
         {
@@ -1951,8 +1952,7 @@ impl Pass<'_, '_> {
         if of.count() == 1 {
             return few && once_each;
         }
-        let (first, _, _) = asked[0];
-        let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);
+        let alone = once_each && single_group;
         let steps = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps());
         few && alone && steps.sum::<u64>() <= of.count() as u64
     }
