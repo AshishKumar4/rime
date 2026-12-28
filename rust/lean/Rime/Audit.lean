@@ -26,6 +26,7 @@ import Rime.Cute.Subbyte
 import Rime.Cute.Layout
 import Rime.Cute.Algebra
 import Rime.Cute.Compose
+import Rime.Cute.Injective
 import Rime.Ptx.Ir
 import Rime.Ptx.Storage
 import Rime.Ptx.Descriptors
@@ -672,6 +673,10 @@ def guarantees : List Guarantee := [
     domain := "every FlatLayout self (len < Usize.max) and tiler (64*tiler.len <= Usize.max): on Ok (a, rep), a = self, size(rep) = size(tiler), valid complement comp with DisjointTiling (posModes self) comp, cosize(tiler) <= size(comp), mathematical Nat-offset identity crd2idxPrefix(rep, j) = crd2idxPrefix(comp, crd2idxPrefix(tiler, j)), and disjoint tile offsets across all (i, j) with distinct tiler offsets"
     trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.FlatLayout.is_injective,
+    proof := `Rime.Cute.flat_layout_is_injective_spec
+    domain := "every FlatLayout: sound and complete — ZeroExtent iff not FlatLayoutOk, Overflow only when spanSum > u64::MAX, Ok b proves FlatLayoutOk and b = true iff mathematical Nat-offset map crd2idxPrefix is injective on [0, size)"
+    trusts := [`core.num.U64.abs_diff] },
   { entry := `rime_cute.layout.AxisProjection.project,
     proof := `Rime.Cute.axis_projection_project_spec
     domain := "every valid AxisProjectionOk and rank: panic-free exact projected rank strictly below codomain_size" },

@@ -261,7 +261,7 @@ theorem crd2idxMod_eq_crd2idx (ms : List layout.Mode) (idx : ℕ)
 /-! ## Bijection equivalence between reordered / unit-stripped mode lists -/
 
 /-- Two mode lists evaluate the same `crd2idxMod` multiset via an explicit domain bijection. -/
-private def ModeEquiv (l₁ l₂ : List layout.Mode) : Prop :=
+def ModeEquiv (l₁ l₂ : List layout.Mode) : Prop :=
   ∃ (σ τ : ℕ → ℕ),
     (∀ i < modeListSize l₁, σ i < modeListSize l₂ ∧ τ (σ i) = i ∧
       crd2idxMod l₂ (σ i) = crd2idxMod l₁ i) ∧
@@ -1146,7 +1146,7 @@ private theorem insert_mode_spec (active : alloc.vec.Vec layout.Mode) (mode : la
     rw [hback, alloc.vec.Vec.set_val_eq]
     exact ⟨hperm2, hsort2⟩
 
-private theorem ordered_modes_spec (self : layout.FlatLayout) :
+theorem ordered_modes_spec (self : layout.FlatLayout) :
     layout.FlatLayout.ordered_modes self ⦃ r =>
       match r with
       | .Err e => e = layout.LayoutError.ZeroExtent ∧ ¬FlatLayoutOk self
