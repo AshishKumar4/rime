@@ -32,7 +32,8 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
-    emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_scattered_row, emit_tgmm_mn_rows_copy,
+    emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_pos_ceil_div_u32,
+    emit_scattered_row, emit_tgmm_grid_setup, emit_tgmm_mn_rows_copy,
     emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
     tgmm_copy_registers, tgmm_element, tgmm_mn_copies, tgmm_reads, tgmm_stage_registers,
 };
@@ -2363,13 +2364,10 @@ fn build_ws_tcgen05_kernel(
     }
 
     let cluster_n = plan.tile_n * if has_a_mcast { n_peers } else { 1 };
-    body.push(format!("add.u32 %r_tn, %r_N, {};", cluster_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {cluster_n};"));
-    body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
+    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_N", cluster_n);
+    emit_pos_ceil_div_u32(&mut body, "%r_kt", "%r_K", plan.tile_k);
     if !is_gmm {
-        body.push(format!("add.u32 %r_tm, %r_M, {};", plan.tile_m - 1));
-        body.push(format!("div.u32 %r_tm, %r_tm, {};", plan.tile_m));
+        emit_pos_ceil_div_u32(&mut body, "%r_tm", "%r_M", plan.tile_m);
         body.push("mul.lo.u32 %r_total_tiles, %r_tm, %r_tn;".into());
         if cfg.dense_split_k {
             // Each split takes `kt / splits` steps, the first `kt % splits` of them one more: none waits on a longer one.
@@ -4053,17 +4051,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         }
     }
 
-    body.push("mul.wide.u32 %rd_dw_stride, %r_N, %r_K;".into());
-    if out_eb > 1 {
-        body.push(format!("mul.lo.u64 %rd_dw_stride, %rd_dw_stride, {out_eb};"));
-    }
-    body.push(format!("add.u32 %r_tm, %r_N, {};", tile_m - 1));
-    body.push(format!("div.u32 %r_tm, %r_tm, {tile_m};"));
-    body.push(format!("add.u32 %r_tn, %r_K, {};", tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
-    body.push("mul.lo.u32 %r_tiles_per_g, %r_tm, %r_tn;".into());
-    body.push(format!("mul.lo.u32 %r_tiles_per_sg, %r_tiles_per_g, {splits};"));
-    body.push("mul.lo.u32 %r_total_tiles, %r_tiles_per_sg, %r_G;".into());
+    emit_tgmm_grid_setup(&mut body, out_eb, tile_m, tile_n, splits);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
