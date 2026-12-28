@@ -83,7 +83,7 @@ theorem u64_checked_mul_some {a b r : U64} (h : U64.checked_mul a b = some r) :
   rw [h] at hs
   exact hs.2.1
 
-private theorem u64_checked_mul_none {a b : U64} (h : U64.checked_mul a b = none) :
+theorem u64_checked_mul_none {a b : U64} (h : U64.checked_mul a b = none) :
     U64.max < a.val * b.val := by
   have hs := U64.checked_mul_bv_spec a b
   rw [h] at hs

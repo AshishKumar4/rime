@@ -519,8 +519,8 @@ impl AttentionCodegenSpec {
         matches!(self.direction, AttentionDirection::Forward) && self.surface.batch_on_x
     }
 
-    /// Whether the forward's output takes the queries' type: a cache's whole call, as decoding takes it,
-    /// or a prefill forward whose caller requested narrow output (`AttentionSurface::narrow_output`).
+    /// Whether the output (or output-form delta's `O` input) takes the queries' type: a cache's whole call,
+    /// as decoding takes it, or a prefill forward / output-form delta with `AttentionSurface::narrow_output`.
     pub(super) fn narrow_output(&self) -> bool {
         self.surface.narrow_output || self.surface.cache.is_some_and(|cache| !cache.partials)
     }
@@ -814,7 +814,9 @@ pub fn plan_attention_with_facts(
                 || !forward)
         || surface.cache.is_some() && (!forward || spec.uses_cta_group_2 || spec.cluster_ctas > 1)
         || surface.batch_on_x && (!forward || surface.cache.is_none())
-        || surface.narrow_output && (!forward || spec.writes_partials() || !matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16))
+        || surface.narrow_output
+            && (!(forward && !spec.writes_partials() || surface.delta && !surface.delta_products)
+                || !matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16))
         || spec.kv_splits == 0
         || spec.kv_splits > 1 && !spec.writes_partials()
         || spec.writes_partials() && (surface.fill || surface.starts_with_state())
@@ -1269,7 +1271,8 @@ fn build_attention_formal_abi(
         // `D`; an output-form delta call passes `O` there, and a products-form one nothing. A delta call passes the other
         // terms where `dQ`'s zeros lie, into which `D` adds up.
         if !spec.delta_walks() {
-            args.push(if surface.delta { out_rows(f32_mask, spec.value_dim) } else { stats });
+            let o_mask = if surface.narrow_output { in_mask } else { f32_mask };
+            args.push(if surface.delta { out_rows(o_mask, spec.value_dim) } else { stats });
         }
         // `dQ` (a delta call's `D`), added up into an operand of zeros by a walk of the queries of one pass; a walk of the
         // keys writes every element of it, which no other CTA adds into, and a walk of the queries of two passes leaves it
@@ -3385,7 +3388,9 @@ fn can_fast_empty_fwd(spec: &AttentionCodegenSpec, pair: bool) -> bool {
         spec.dtype.checked_tile_bytes(1).unwrap_or(2)
     };
     !pair
+        && spec.cluster_ctas == 1
         && !spec.uses_pdl
+        && !spec.surface.spans.is_some_and(|s| s.bits)
         && spec.value_parts() == 1
         && !spec.surface.fill
         && spec.surface.sinks.is_none()
@@ -6154,6 +6159,25 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push("wgmma.commit_group.sync.aligned;".into());
     };
     let fwd_cached_kids = cache_fwd_key_ids.then_some("%r_kids_stage");
+    let emit_softmax_with_skip = |body: &mut Vec<String>| {
+        if !cache_fwd_key_ids {
+            free_keys(body);
+        }
+        if skip_dead_warps {
+            body.push("@!%p_warp_active bra L_H_SKIP_SM;".into());
+        }
+        emit_two_row_softmax_cached(body, spec, s_groups, fwd_cached_kids, |b| {
+            if cache_fwd_key_ids && !skip_dead_warps {
+                free_keys(b);
+            }
+        });
+        if skip_dead_warps {
+            body.push("L_H_SKIP_SM:".into());
+            if cache_fwd_key_ids {
+                free_keys(body);
+            }
+        }
+    };
     if overlapped {
         // The values of the tile before multiply behind these scores; the softmax needs only the scores.
         body.push("@%p_first_kv bra L_H_SCORES_ONLY;".into());
@@ -6170,23 +6194,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         if pingpong {
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pp_sig];".into());
         }
-        if !cache_fwd_key_ids {
-            free_keys(&mut body);
-        }
-        if skip_dead_warps {
-            body.push("@!%p_warp_active bra L_H_SKIP_SM;".into());
-        }
-        emit_two_row_softmax_cached(&mut body, spec, s_groups, fwd_cached_kids, |b| {
-            if cache_fwd_key_ids && !skip_dead_warps {
-                free_keys(b);
-            }
-        });
-        if skip_dead_warps {
-            body.push("L_H_SKIP_SM:".into());
-            if cache_fwd_key_ids {
-                free_keys(&mut body);
-            }
-        }
+        emit_softmax_with_skip(&mut body);
         // The output and `P` are free, and the stage before with them, once its values are multiplied.
         // Emit `wait_group 0` unconditionally before `@%p_first_kv` so ptxas sees no path reading `%f_o*` with `PV` in flight (C7514).
         body.extend([
@@ -6211,22 +6219,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         }
     } else {
         body.push("wgmma.wait_group.sync.aligned 0;".into());
-        if !cache_fwd_key_ids {
-            free_keys(&mut body);
-        }
+        emit_softmax_with_skip(&mut body);
         if skip_dead_warps {
-            body.push("@!%p_warp_active bra L_H_SKIP_SM;".into());
-        }
-        emit_two_row_softmax_cached(&mut body, spec, s_groups, fwd_cached_kids, |b| {
-            if cache_fwd_key_ids && !skip_dead_warps {
-                free_keys(b);
-            }
-        });
-        if skip_dead_warps {
-            body.push("L_H_SKIP_SM:".into());
-            if cache_fwd_key_ids {
-                free_keys(&mut body);
-            }
             body.push("@!%p_warp_active bra L_H_SKIP_PACK;".into());
         }
         emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
@@ -7602,7 +7596,7 @@ fn build_mma_sync_attn_kernel(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The merge of the vector kernels' split decode `req` plans for `target_sm` (its splits), of no sinks or carried
     /// state.
     fn merge_of(
@@ -11029,33 +11023,7 @@ mod tests {
                 AttentionScheduleKind::DecodeDirect,
                 AttentionScheduleKind::DecodeMerge,
             ] {
-                let request = AttentionPlanRequest {
-                    kind,
-                    dtype: MmaDType::Bf16,
-                    batch: 1,
-                    seq_q: 1,
-                    seq_kv: 384,
-                    num_q_heads: 32,
-                    num_kv_heads: 4,
-                    head_dim: 128,
-                    value_dim: 128,
-                    page_size: 96,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    has_sinks: false,
-                    has_doc_ids: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    requested_block_q: 0,
-                    requested_block_kv: 0,
-                    requested_stages: 0,
-                    requested_splits: 0,
-                    keeps_probabilities: false,
-                    staged_key_bytes: 0,
-                    values_in_key: false,
-                    makes: GRADIENTS_MADE,
-                    split_grads: false,
-                };
+                let request = decode_plan_req(kind, 1, 1, 384, 32, 4, 128, 96, AttentionMask::Full, 0);
                 let p = derive_attention_plan(request, facts103).unwrap();
                 if kind == AttentionScheduleKind::DecodeMerge {
                     let split = derive_attention_plan(AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..request }, facts103).unwrap();
@@ -11104,33 +11072,18 @@ mod tests {
             let q: Vec<f32> = (0..batch * (h_q as usize) * d)
                 .map(|i| (((i * 13 + 1) % 23) as f32 - 11.0) * 0.0625)
                 .collect();
-            let req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::DecodeDirect,
-                dtype: MmaDType::Bf16,
-                batch: batch as u32,
-                seq_q: 1,
-                seq_kv: (max_pages * page_size) as u32,
-                num_q_heads: h_q,
-                num_kv_heads: h_kv as u32,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                page_size: page_size as u32,
-                mask: AttentionMask::Full,
-                softcap: false,
-                has_sinks: false,
-                has_doc_ids: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 1,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
+            let req = decode_plan_req(
+                AttentionScheduleKind::DecodeDirect,
+                batch as u32,
+                1,
+                (max_pages * page_size) as u32,
+                h_q,
+                h_kv as u32,
+                d as u32,
+                page_size as u32,
+                AttentionMask::Full,
+                1,
+            );
             let scale_log2e = (1.0f32 / (d as f32).sqrt()) * std::f32::consts::LOG2_E;
             let k_pm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
                 target_sm: TargetSm::Sm103a,
@@ -11586,6 +11539,48 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_plan_req(
+        kind: AttentionScheduleKind,
+        batch: u32,
+        seq_q: u32,
+        seq_kv: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        page_size: u32,
+        mask: AttentionMask,
+        requested_splits: u32,
+    ) -> AttentionPlanRequest {
+        AttentionPlanRequest {
+            kind,
+            dtype: MmaDType::Bf16,
+            batch,
+            seq_q,
+            seq_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            value_dim: head_dim,
+            page_size,
+            mask,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        }
+    }
+
     /// Behavioral witness covering:
     /// 1. `rime_cute::ComposedLayout` (`cute_tile_layout`) agrees bit-for-bit with TMA swizzled atom addressing;
     /// 2. 64-row Blackwell decode planning when `seq_q * gqa_ratio <= 64`;
@@ -11612,32 +11607,8 @@ mod tests {
         }
         // Blackwell decode with `seq_q * gqa_ratio = 4 <= 64` picks 64 rows; `seq_q * gqa_ratio = 128 > 64` picks 128.
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
-        let decode_req = |seq_q: u32| AttentionPlanRequest {
-            kind: AttentionScheduleKind::DecodeDirect,
-            dtype: MmaDType::Bf16,
-            batch: 32,
-            seq_q,
-            seq_kv: 1280,
-            num_q_heads: 32,
-            num_kv_heads: 8,
-            head_dim: 128,
-            value_dim: 128,
-            page_size: 64,
-            mask: AttentionMask::Full,
-            softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 1,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
+        let decode_req = |seq_q: u32| {
+            decode_plan_req(AttentionScheduleKind::DecodeDirect, 32, seq_q, 1280, 32, 8, 128, 64, AttentionMask::Full, 1)
         };
         let p_b200_1 = crate::codegen::attention::plan::derive_attention_plan(decode_req(1), b200).unwrap();
         let p_b200_32 = crate::codegen::attention::plan::derive_attention_plan(decode_req(32), b200).unwrap();
@@ -11657,37 +11628,60 @@ mod tests {
         assert_eq!((p_h100_32.block_q, p_h100_32.block_kv, p_h100_32.stages), (128, 64, 2));
         assert!(p_h100_32.smem_bytes <= h100_f.max_smem_bytes / 2, "H100 Sq=32 page64 decode must fit 2 CTAs/SM");
 
-        // Emit & protocol-audit narrow prefill forward, serving mixed spans, and vectorized Blackwell Bias::Band.
-        for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
-            let narrow = AttentionCodegenSpec {
-                symbol: format!("rime_test_narrow_fwd_{sm:?}"),
-                target_sm: sm,
-                direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
-                block_q: 64,
-                block_kv: 64,
+        // Emit & protocol-audit narrow prefill forward, narrow-O delta, serving mixed spans, and vectorized Blackwell Bias::Band.
+        let bshd_fwd = |symbol: String, target_sm: TargetSm, block_q: u32, mask: AttentionMask, surface: AttentionSurface| {
+            AttentionCodegenSpec {
+                symbol,
+                block_q,
                 head_dim: 128,
                 value_dim: 128,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Causal,
-                softcap: false,
+                mask,
                 gqa_ratio: 4,
                 swizzle: SwizzleMode::B128,
-                surface: AttentionSurface {
+                surface,
+                ..deterministic_of(target_sm, AttentionDirection::Forward, Bias::Separable)
+            }
+        };
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
+            let narrow = bshd_fwd(
+                format!("rime_test_narrow_fwd_{sm:?}"),
+                sm,
+                64,
+                AttentionMask::Causal,
+                AttentionSurface {
                     layout: AttentionLayout::Bshd,
                     heads: 32,
                     narrow_output: true,
                     ..AttentionSurface::default()
                 },
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+            );
             let emitted = emit_attention_ptx(&narrow).unwrap_or_else(|e| panic!("narrow {sm:?}: {e}"));
             assert_eq!(emitted.formal_abi.ret_specs[0].dtype_mask, 1u16 << (crate::codegen::tma::BufferDType::Bf16 as u16));
+
+            for accurate in [false, true] {
+                let narrow_delta = AttentionCodegenSpec {
+                    symbol: format!("rime_test_narrow_delta_{sm:?}_{accurate}"),
+                    direction: AttentionDirection::BackwardDkvDq,
+                    stages: 1,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 32,
+                        delta: true,
+                        dq_only: true,
+                        accurate,
+                        narrow_output: true,
+                        ..AttentionSurface::default()
+                    },
+                    ..narrow.clone()
+                };
+                let emitted_d = emit_attention_ptx(&narrow_delta)
+                    .unwrap_or_else(|e| panic!("narrow delta {sm:?} accurate={accurate}: {e}"));
+                // Operands: Q(0), K(1), V(2), dO(3), LSE(4), tail(5), O(6), D_init(7).
+                assert_eq!(
+                    emitted_d.formal_abi.arg_specs[6].dtype_mask,
+                    1u16 << (crate::codegen::tma::BufferDType::Bf16 as u16)
+                );
+            }
 
             let mixed = AttentionCodegenSpec {
                 symbol: format!("rime_test_serving_mixed_{sm:?}"),
@@ -11710,33 +11704,18 @@ mod tests {
             };
             emit_attention_ptx(&mixed).unwrap_or_else(|e| panic!("mixed {sm:?}: {e}"));
         }
-        let bw_band = AttentionCodegenSpec {
-            symbol: "rime_test_bw_vec_band".into(),
-            target_sm: TargetSm::Sm100a,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 128,
-            block_kv: 64,
-            head_dim: 128,
-            value_dim: 128,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: 4,
-            swizzle: SwizzleMode::B128,
-            surface: AttentionSurface {
+        let bw_band = bshd_fwd(
+            "rime_test_bw_vec_band".into(),
+            TargetSm::Sm100a,
+            128,
+            AttentionMask::Full,
+            AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 8,
                 bias: Some(Bias::Band { width: 128, rows: true, heads: true, queries: true, origin_rows: true }),
                 ..AttentionSurface::default()
             },
-            kv_splits: 1,
-            packed_heads: 1,
-        };
+        );
         emit_attention_ptx(&bw_band).expect("Blackwell vectorized Bias::Band forward must certify");
     }
 }

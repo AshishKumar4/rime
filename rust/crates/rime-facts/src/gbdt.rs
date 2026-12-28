@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use crate::FactsError;
-use crate::bounds::{BoundsError, RatedResource, SkuBounds, SplitMix64, sample_variance};
+use crate::bounds::{BoundsError, SplitMix64};
 use crate::catalog::pinned_facts_for;
 use crate::nvgpu_lean::NvgpuLeanFacts;
 use crate::work::Work;
@@ -136,6 +136,154 @@ pub fn extract_residual_features_from_facts(
 /// Keep the fitted features on the same transfer estimates used at
 /// training. A planner can also identify the compulsory L2 traffic
 /// when its estimate includes repeated accesses across tiles.
+/// Stack-only hardware throughput rates derived directly from `NvgpuLeanFacts` for
+/// [`launch_features`], matching `SkuBounds::from_facts` bit-for-bit without heap allocations
+/// (`BTreeMap`/`String` construction in `SkuBounds`).
+#[derive(Clone, Copy)]
+struct SkuFeatureRates {
+    sms: f64,
+    clock_hz: f64,
+    dram_per_s: f64,
+    l2_per_s: Option<f64>,
+    shared_per_s: Option<f64>,
+    tensor16_flops_per_s: f64,
+    tensor8_flops_per_s: Option<f64>,
+    tensor_tf32_flops_per_s: Option<f64>,
+    nvfp4_flops_per_s: Option<f64>,
+    nvfp4_k96_flops_per_s: Option<f64>,
+    exp_per_s: Option<f64>,
+    issue_ops_per_s: f64,
+    threads_per_sm: f64,
+    regs_per_sm: f64,
+    smem_per_sm: f64,
+    kernel_gap_s: f64,
+}
+
+impl SkuFeatureRates {
+    fn from_facts(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
+        let (sms_u32, smsps, clock_mhz) = crate::bounds::sku_core_geometry(facts)?;
+
+        let sms = f64::from(sms_u32);
+        let clock_u = u128::from(clock_mhz);
+        let clock_hz = (clock_mhz as f64) * 1e6;
+        let pos_f64 = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+
+        let dram_per_s = facts
+            .dram_bytes_per_sec
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .map(|x| x.round() as u128)
+            .filter(|&x| x > 0)
+            .map(|bps| crate::bounds::ExactRate::per_second(bps, clock_u))
+            .transpose()?
+            .and_then(|rate| pos_f64(rate.per_cycle_f64() * clock_hz))
+            .ok_or_else(|| {
+                BoundsError::InvalidModel(format!("SKU {:?} missing positive DRAM rate", facts.part))
+            })?;
+
+        let l2_per_s = if let Some((instances, units, cycles)) = facts.l2_resource {
+            let rate = crate::bounds::ExactRate::new(u128::from(units), u128::from(cycles))?;
+            pos_f64((instances as f64) * rate.per_cycle_f64() * clock_hz)
+        } else {
+            facts
+                .l2_slices
+                .filter(|&v| v > 0)
+                .zip(facts.l2_slice_bytes_per_cycle.filter(|&v| v > 0))
+                .and_then(|(slices, bpc)| pos_f64((slices as f64) * (bpc as f64) * clock_hz))
+        };
+
+        let shared_per_s = facts
+            .l1_bytes_per_cycle
+            .filter(|&v| v > 0)
+            .and_then(|bpc| pos_f64(sms * (bpc as f64) * clock_hz));
+
+        let mac_rate = |fma: Option<i64>| -> Option<f64> {
+            fma.filter(|&v| v > 0)
+                .and_then(|v| pos_f64(sms * (v as f64) * clock_hz))
+        };
+        let tensor16_flops_per_s = 2.0
+            * mac_rate(facts.tensor_fma_per_cycle_16).ok_or_else(|| {
+                BoundsError::InvalidModel(format!(
+                    "SKU {:?} missing positive 16-bit tensor rate",
+                    facts.part
+                ))
+            })?;
+        let tensor8_flops_per_s = mac_rate(facts.tensor_fma_per_cycle_8).map(|v| 2.0 * v);
+        let tensor_tf32_flops_per_s = mac_rate(facts.tensor_fma_per_cycle_tf32).map(|v| 2.0 * v);
+        let (fp4, k96) = facts.packed_rates();
+        let nvfp4_flops_per_s = fp4
+            .and_then(|v| pos_f64(sms * (v as f64) * clock_hz))
+            .map(|v| 2.0 * v);
+        let nvfp4_k96_flops_per_s = k96
+            .and_then(|v| pos_f64(sms * (v as f64) * clock_hz))
+            .map(|v| 2.0 * v);
+
+        // Canonical exponential throughput uses `MUFU.EX2` when present (e.g. B300 interval 4 -> 32/clk),
+        // falling back to `MUFU` (interval 8 -> 16/clk) via `NvgpuLeanFacts::exponentials_per_clock`.
+        let exp_per_s = facts
+            .exponentials_per_clock()
+            .and_then(|per_sm_clk| pos_f64(per_sm_clk * sms * clock_hz));
+        let issue_ops_per_s = (u128::from(sms_u32) * u128::from(smsps)) as f64 * 32.0 * clock_hz;
+        let threads_per_sm = facts
+            .max_threads_per_sm
+            .map(|v| v as f64)
+            .filter(|&v| v > 0.0)
+            .ok_or_else(|| {
+                BoundsError::InvalidModel(format!("SKU {:?} missing max_threads_per_sm", facts.part))
+            })?;
+        let regs_per_sm = facts
+            .regs_per_sm
+            .map(|v| v as f64)
+            .filter(|&v| v > 0.0)
+            .ok_or_else(|| {
+                BoundsError::InvalidModel(format!("SKU {:?} missing regs_per_sm", facts.part))
+            })?;
+        let smem_per_sm = facts
+            .smem_per_sm
+            .map(|v| v as f64)
+            .filter(|&v| v > 0.0)
+            .ok_or_else(|| {
+                BoundsError::InvalidModel(format!("SKU {:?} missing smem_per_sm", facts.part))
+            })?;
+        let kernel_gap_s = facts
+            .launch_kernel_gap_ps
+            .map_or(0.0, |ps| (ps as f64) * 1e-12);
+
+        Ok(Self {
+            sms,
+            clock_hz,
+            dram_per_s,
+            l2_per_s,
+            shared_per_s,
+            tensor16_flops_per_s,
+            tensor8_flops_per_s,
+            tensor_tf32_flops_per_s,
+            nvfp4_flops_per_s,
+            nvfp4_k96_flops_per_s,
+            exp_per_s,
+            issue_ops_per_s,
+            threads_per_sm,
+            regs_per_sm,
+            smem_per_sm,
+            kernel_gap_s,
+        })
+    }
+
+    fn cached_or_compute(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
+        static CACHE: std::sync::OnceLock<Vec<(&'static NvgpuLeanFacts, SkuFeatureRates)>> =
+            std::sync::OnceLock::new();
+        let table = CACHE.get_or_init(|| {
+            crate::catalog::pinned_sku_facts()
+                .iter()
+                .filter_map(|doc| Self::from_facts(doc).ok().map(|rates| (doc, rates)))
+                .collect()
+        });
+        if let Some(&(_, rates)) = table.iter().find(|(doc, _)| std::ptr::eq(*doc, facts)) {
+            return Ok(rates);
+        }
+        Self::from_facts(facts)
+    }
+}
+
 pub(crate) fn launch_features(
     facts: &NvgpuLeanFacts,
     launches: &[LaunchFeatureInput],
@@ -148,58 +296,7 @@ pub(crate) fn launch_features(
             "extract_residual_features requires at least one launch".into(),
         ));
     }
-    let bounds = SkuBounds::from_facts(facts)?;
-    let sms = f64::from(bounds.sms);
-    let clock_hz = (bounds.clock_mhz as f64) * 1e6;
-    let opt_res_per_s = |res: Option<&RatedResource>| -> Option<f64> {
-        res.map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
-            .filter(|&v| v.is_finite() && v > 0.0)
-    };
-    let req_res_per_s = |res: Option<&RatedResource>, label: &str| -> Result<f64, BoundsError> {
-        opt_res_per_s(res).ok_or_else(|| {
-            BoundsError::InvalidModel(format!("SKU {:?} missing positive {label} rate", facts.part))
-        })
-    };
-    let dram_per_s = req_res_per_s(bounds.dram.as_ref(), "DRAM")?;
-    let l2_per_s = opt_res_per_s(bounds.l2.as_ref());
-    let shared_per_s = opt_res_per_s(bounds.l1.as_ref());
-    let tensor16_flops_per_s = 2.0 * req_res_per_s(bounds.tensor_macs_16.as_ref(), "16-bit tensor")?;
-    let tensor8_flops_per_s = opt_res_per_s(bounds.tensor_macs_8.as_ref()).map(|v| 2.0 * v);
-    let tensor_tf32_flops_per_s = opt_res_per_s(bounds.tensor_macs_tf32.as_ref()).map(|v| 2.0 * v);
-    let nvfp4_flops_per_s = opt_res_per_s(bounds.tensor_macs_4.as_ref()).map(|v| 2.0 * v);
-    let nvfp4_k96_flops_per_s = opt_res_per_s(bounds.tensor_macs_4_k96.as_ref()).map(|v| 2.0 * v);
-    // Canonical exponential throughput uses `MUFU.EX2` when present (e.g. B300 interval 4 -> 32/clk),
-    // falling back to `MUFU` (interval 8 -> 16/clk) via `NvgpuLeanFacts::exponentials_per_clock`.
-    let exp_per_s = facts
-        .exponentials_per_clock()
-        .map(|per_sm_clk| per_sm_clk * sms * clock_hz)
-        .filter(|&v| v.is_finite() && v > 0.0);
-    let issue_ops_per_s =
-        (bounds.issue.instances as f64 / bounds.issue.interval as f64) * 32.0 * clock_hz;
-    let threads_per_sm = facts
-        .max_threads_per_sm
-        .map(|v| v as f64)
-        .filter(|&v| v > 0.0)
-        .ok_or_else(|| {
-            BoundsError::InvalidModel(format!("SKU {:?} missing max_threads_per_sm", facts.part))
-        })?;
-    let regs_per_sm = facts
-        .regs_per_sm
-        .map(|v| v as f64)
-        .filter(|&v| v > 0.0)
-        .ok_or_else(|| {
-            BoundsError::InvalidModel(format!("SKU {:?} missing regs_per_sm", facts.part))
-        })?;
-    let smem_per_sm = facts
-        .smem_per_sm
-        .map(|v| v as f64)
-        .filter(|&v| v > 0.0)
-        .ok_or_else(|| {
-            BoundsError::InvalidModel(format!("SKU {:?} missing smem_per_sm", facts.part))
-        })?;
-    let kernel_gap_s = facts
-        .launch_kernel_gap_ps
-        .map_or(0.0, |ps| (ps as f64) * 1e-12);
+    let rates = SkuFeatureRates::cached_or_compute(facts)?;
 
     let check_nonneg = |val: f64, label: &str| -> Result<f64, BoundsError> {
         if !val.is_finite() || val < 0.0 {
@@ -241,20 +338,20 @@ pub(crate) fn launch_features(
 
     for launch in launches {
         let w = &launch.work;
-        let t_dram = demand_time(w.device_bytes, Some(dram_per_s), "device_bytes")?;
-        let t_l2 = demand_time(w.l2_bytes, l2_per_s, "l2_bytes")?;
-        let t_shared = demand_time(w.shared_bytes, shared_per_s, "shared_bytes")?;
+        let t_dram = demand_time(w.device_bytes, Some(rates.dram_per_s), "device_bytes")?;
+        let t_l2 = demand_time(w.l2_bytes, rates.l2_per_s, "l2_bytes")?;
+        let t_shared = demand_time(w.shared_bytes, rates.shared_per_s, "shared_bytes")?;
         // Canonical Work tensor counters (`flops`, `tf32_flops`, `fp8_flops`, `nvfp4_flops`,
         // `nvfp4_k96_flops`) are distinct additive demands on the tensor unit (`work.rs:1302-1306`).
-        let t_tensor16 = demand_time(w.flops, Some(tensor16_flops_per_s), "flops")?;
-        let t_tf32 = demand_time(w.tf32_flops, tensor_tf32_flops_per_s, "tf32_flops")?;
-        let t_fp8 = demand_time(w.fp8_flops, tensor8_flops_per_s, "fp8_flops")?;
-        let t_nvfp4 = demand_time(w.nvfp4_flops, nvfp4_flops_per_s, "nvfp4_flops")?;
+        let t_tensor16 = demand_time(w.flops, Some(rates.tensor16_flops_per_s), "flops")?;
+        let t_tf32 = demand_time(w.tf32_flops, rates.tensor_tf32_flops_per_s, "tf32_flops")?;
+        let t_fp8 = demand_time(w.fp8_flops, rates.tensor8_flops_per_s, "fp8_flops")?;
+        let t_nvfp4 = demand_time(w.nvfp4_flops, rates.nvfp4_flops_per_s, "nvfp4_flops")?;
         let t_nvfp4_k96 =
-            demand_time(w.nvfp4_k96_flops, nvfp4_k96_flops_per_s, "nvfp4_k96_flops")?;
+            demand_time(w.nvfp4_k96_flops, rates.nvfp4_k96_flops_per_s, "nvfp4_k96_flops")?;
         let t_tensor_narrow = t_fp8 + t_nvfp4 + t_nvfp4_k96;
         let t_tensor_total = t_tensor16 + t_tensor_narrow + t_tf32;
-        let t_mufu = demand_time(w.exponentials, exp_per_s, "exponentials")?;
+        let t_mufu = demand_time(w.exponentials, rates.exp_per_s, "exponentials")?;
 
         let _ = check_nonneg(w.operations, "operations")?;
         let _ = check_nonneg(w.conversions, "conversions")?;
@@ -264,7 +361,7 @@ pub(crate) fn launch_features(
         let _ = check_nonneg(w.control, "control")?;
         let _ = check_nonneg(w.issue_excess, "issue_excess")?;
         let issued = w.scalars().issued().max(0.0);
-        let t_issue = demand_time(issued, Some(issue_ops_per_s), "issued")?;
+        let t_issue = demand_time(issued, Some(rates.issue_ops_per_s), "issued")?;
         let terms = [
             t_dram,
             t_l2,
@@ -278,7 +375,7 @@ pub(crate) fn launch_features(
 
         let programs = launch.programs.max(1) as f64;
         let resident = launch.resident.max(1);
-        let slots = sms * (resident as f64);
+        let slots = rates.sms * (resident as f64);
         let waves = programs / slots;
         let tail = if waves > 0.0 {
             waves.ceil() / waves
@@ -288,9 +385,9 @@ pub(crate) fn launch_features(
         let other = [t_dram, t_shared, t_tensor_total, t_mufu, t_issue]
             .into_iter()
             .fold(0.0f64, f64::max);
-        let service = |l2: f64| other.max(l2) * tail + kernel_gap_s;
+        let service = |l2: f64| other.max(l2) * tail + rates.kernel_gap_s;
         lean_total += service(t_l2);
-        floor += service(demand_time(compulsory_l2(w), l2_per_s, "compulsory L2 bytes")?);
+        floor += service(demand_time(compulsory_l2(w), rates.l2_per_s, "compulsory L2 bytes")?);
 
         for i in 0..8 {
             term_sums[i] += terms[i];
@@ -312,14 +409,14 @@ pub(crate) fn launch_features(
         let live_regs = check_nonneg(launch.live_regs, "live_regs")?;
         let resident_f = resident as f64;
         let threads = warps * 32.0;
-        let occ_threads = (resident_f * threads) / threads_per_sm;
+        let occ_threads = (resident_f * threads) / rates.threads_per_sm;
         let regs_pressure = if threads > 0.0 {
-            (live_regs * threads * resident_f) / regs_per_sm
+            (live_regs * threads * resident_f) / rates.regs_per_sm
         } else {
             0.0
         };
         let regs_per_thread = live_regs / 255.0;
-        let smem_pressure = ((launch.shared_bytes_cta as f64) * resident_f) / smem_per_sm;
+        let smem_pressure = ((launch.shared_bytes_cta as f64) * resident_f) / rates.smem_per_sm;
         max_occ_threads = max_occ_threads.max(occ_threads);
         max_regs_pressure = max_regs_pressure.max(regs_pressure);
         max_regs_per_thread = max_regs_per_thread.max(regs_per_thread);
@@ -345,9 +442,9 @@ pub(crate) fn launch_features(
     .fold(0.0f64, f64::max)
     .max(1e-30);
     let bytes_denom = total_device_bytes + 1.0;
-    let balance = tensor16_flops_per_s / dram_per_s;
+    let balance = rates.tensor16_flops_per_s / rates.dram_per_s;
     let clock_ratio = match sm_clock_mhz {
-        Some(mhz) if mhz.is_finite() && mhz > 0.0 => (mhz * 1e6) / clock_hz,
+        Some(mhz) if mhz.is_finite() && mhz > 0.0 => (mhz * 1e6) / rates.clock_hz,
         _ => 1.0,
     };
     let (log_rime_over_lean, rime_priced) = match rime_seconds {
@@ -1123,6 +1220,27 @@ impl GbdtEnsemble {
     }
 
     /// Validates an explicit/deserialized `GbdtEnsemble`.
+    /// Validates ensemble hyperparameters and every member tree in place without cloning.
+    pub fn validate(&self) -> Result<(), BoundsError> {
+        if self.feature_dim == 0
+            || self.feature_dim > usize::from(u16::MAX)
+            || !self.oob_var.is_finite()
+            || self.oob_var < 0.0
+            || !self.min_target.is_finite()
+            || !self.max_target.is_finite()
+            || self.min_target > self.max_target
+            || self.members.is_empty()
+        {
+            return Err(BoundsError::InvalidModel(
+                "invalid GbdtEnsemble parameters".into(),
+            ));
+        }
+        for member in &self.members {
+            member.validate(self.feature_dim)?;
+        }
+        Ok(())
+    }
+
     pub fn from_parts(
         feature_dim: usize,
         oob_var: f64,
@@ -1130,29 +1248,15 @@ impl GbdtEnsemble {
         max_target: f64,
         members: Vec<GbdtMember>,
     ) -> Result<Self, BoundsError> {
-        if feature_dim == 0
-            || feature_dim > usize::from(u16::MAX)
-            || !oob_var.is_finite()
-            || oob_var < 0.0
-            || !min_target.is_finite()
-            || !max_target.is_finite()
-            || min_target > max_target
-            || members.is_empty()
-        {
-            return Err(BoundsError::InvalidModel(
-                "invalid GbdtEnsemble parameters".into(),
-            ));
-        }
-        for member in &members {
-            member.validate(feature_dim)?;
-        }
-        Ok(Self {
+        let ensemble = Self {
             feature_dim,
             oob_var,
             min_target,
             max_target,
             members,
-        })
+        };
+        ensemble.validate()?;
+        Ok(ensemble)
     }
 
     /// Fits a deterministic bootstrap ensemble of L2-regularized histogram regression trees with
@@ -1348,28 +1452,22 @@ impl GbdtEnsemble {
 
     /// Evaluates clipped ensemble mean and predictive log-variance `(mean, epistemic_var + oob_var)`.
     pub fn predict_mean_and_var(&self, features: &[f64]) -> Result<(f64, f64), BoundsError> {
-        if features.len() != self.feature_dim || features.iter().any(|v| !v.is_finite()) {
-            return Err(BoundsError::InvalidModel(format!(
-                "expected {} finite features, got {}",
-                self.feature_dim,
-                features.len()
-            )));
-        }
-        let lo = self.min_target - 0.5;
-        let hi = self.max_target + 0.5;
-        let mut preds = Vec::with_capacity(self.members.len());
-        for member in &self.members {
-            preds.push(member.predict(features).clamp(lo, hi));
-        }
-        let mean = preds.iter().sum::<f64>() / (preds.len() as f64);
-        let epistemic_var = sample_variance(preds.iter().copied());
-        Ok((mean, (epistemic_var + self.oob_var).max(0.0)))
+        crate::bounds::eval_ensemble_members(
+            self.feature_dim,
+            features,
+            self.oob_var,
+            self.min_target - 0.5,
+            self.max_target + 0.5,
+            self.members.len(),
+            |m| self.members[m].predict(features),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bounds::SkuBounds;
 
     #[test]
     fn feature_extractor_produces_23_finite_dimensionless_features_on_all_pinned_skus() {

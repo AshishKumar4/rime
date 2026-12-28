@@ -3,8 +3,7 @@
 
 use crate::codegen::block_scales::emit_place;
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::{Extent, Kind, Program};
@@ -28,7 +27,7 @@ use crate::codegen::rows::primitives::{
     emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_softplus_f32,
     emit_subwarp_max_u32, emit_warp_argmax_key_idx_val, emit_warp_reduce_f32,
     finalize_planned_row_kernel, finalize_planned_row_kernel_turning, io_to_buffer_dtype,
-    plan_row_kernel, results_per_store,
+    plain_row_abi, plan_row_kernel, results_per_store, row_legalize_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -455,32 +454,23 @@ fn plan_block_quantize_single_inner(
     } else {
         GridDimRule::Fixed(1)
     };
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [grid0, grid1, grid2],
+        threads,
+        [grid0, grid1, grid2],
         smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+    );
     let min_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
-    let legalize_dt = if matches!(spec.io_dtype, ReductionIoDType::Bf16)
-        || matches!(opts.decoded_dtype, Some(ReductionIoDType::Bf16))
-        || (keep_act && matches!(kept_dt, ReductionIoDType::Bf16))
-    {
-        ReductionIoDType::Bf16
-    } else {
-        spec.io_dtype
-    };
+    let legalize_dt = row_legalize_dtype(
+        spec.io_dtype,
+        &[
+            opts.decoded_dtype.unwrap_or(spec.io_dtype),
+            if keep_act { kept_dt } else { spec.io_dtype },
+        ],
+    );
     plan_row_kernel(
         spec.target_sm,
         legalize_dt,
@@ -597,27 +587,19 @@ fn plan_block_quantize_dual_inner(
     } else {
         GridDimRule::Fixed(1)
     };
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+        threads,
+        [
             GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 32, mul: 1 },
             GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 32, mul: 1, max: 65_535 },
             grid2,
         ],
-        smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        BLOCK_QUANT_DUAL_SMEM_BYTES,
+    );
     let fits_two = BLOCK_QUANT_DUAL_SMEM_BYTES <= facts.max_smem_bytes / 2
         && threads <= 512
         && threads * 2 <= facts.resident_threads;
@@ -1299,6 +1281,86 @@ fn emit_block_quantize_dual_ptx(
     body.push("setp.ge.u32 %p_tcdone, %r_tc, %r_ntc; @%p_tcdone bra L_TC_DONE;".into());
     body.push("shl.b32 %r_c0, %r_tc, 5; add.u32 %r_c, %r_c0, %r_lane;".into());
 
+    struct DualMxfp8Store<'a> {
+        across: &'a str,
+        along: &'a str,
+        along_len: &'a str,
+        blk: &'a str,
+        nblks: &'a str,
+        codes_ptr: &'a str,
+        scales_ptr: &'a str,
+        tiled: bool,
+    }
+    let emit_dual_mxfp8_quant_store =
+        |body: &mut Vec<String>, dst: &DualMxfp8Store<'_>, skip_lbl: &str| {
+            body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
+            emit_subwarp_max_u32(body, "%r_abs", "%r_peak", false);
+            emit_mxfp8_scale_from_peak(
+                body,
+                "%r_peak",
+                "%r_biased",
+                "%r_tmp",
+                "%r_inv_b",
+                "%r_stored",
+                "%f_inv",
+                "%p_fin",
+                "%p_gt8",
+            );
+            body.push("mul.f32 %f_sc, %f_val, %f_inv;".into());
+            body.push(
+                "cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc; mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;"
+                    .into(),
+            );
+            body.push(format!(
+                "mul.wide.u32 %rd_co, {}, {}; cvt.u64.u32 %rd_tmp, {}; add.u64 %rd_co, %rd_co, %rd_tmp;",
+                dst.across, dst.along_len, dst.along
+            ));
+            body.push(format!(
+                "add.u64 %rd_ptr, {}, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;",
+                dst.codes_ptr
+            ));
+            body.push(format!("@!%p_l0 bra {skip_lbl};"));
+            if dst.tiled {
+                emit_place(
+                    body,
+                    "%rd_soff",
+                    (dst.across, dst.blk, dst.nblks),
+                    ["%r_st0", "%r_st1"],
+                    "%rd_st_tmp",
+                );
+            } else {
+                body.push(format!(
+                    "mul.wide.u32 %rd_soff, {}, {}; cvt.u64.u32 %rd_tmp, {}; add.u64 %rd_soff, %rd_soff, %rd_tmp;",
+                    dst.across, dst.nblks, dst.blk
+                ));
+            }
+            body.push(format!(
+                "add.u64 %rd_ptr, {}, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;",
+                dst.scales_ptr
+            ));
+            body.push(format!("{skip_lbl}:"));
+        };
+    let row_dst = DualMxfp8Store {
+        across: "%r_r",
+        along: "%r_c",
+        along_len: "%r_cols",
+        blk: "%r_tc",
+        nblks: "%r_ntc",
+        codes_ptr: "%rd_cr",
+        scales_ptr: "%rd_sr",
+        tiled: spec.tiled_scales,
+    };
+    let col_dst = DualMxfp8Store {
+        across: "%r_c",
+        along: "%r_r",
+        along_len: "%r_rows",
+        blk: "%r_tr",
+        nblks: "%r_ntr",
+        codes_ptr: "%rd_cc",
+        scales_ptr: "%rd_sc",
+        tiled: spec.tiled_scales_col,
+    };
+
     // Phase 1: coalesced row loads -> padded SMEM[lr * 33 + lane] + immediate row-orientation MXFP8.
     for i in 0..8u32 {
         body.push(format!("add.u32 %r_lr, %r_w8, {i}; add.u32 %r_r, %r_r0, %r_lr;"));
@@ -1317,32 +1379,7 @@ fn emit_block_quantize_dual_ptx(
         }
         body.push("mad.lo.u32 %r_soff, %r_lr, 33, %r_lane; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
         body.push("st.shared.f32 [%r_saddr], %f_val;".into());
-
-        body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
-        emit_subwarp_max_u32(&mut body, "%r_abs", "%r_peak", false);
-        emit_mxfp8_scale_from_peak(
-            &mut body,
-            "%r_peak",
-            "%r_biased",
-            "%r_tmp",
-            "%r_inv_b",
-            "%r_stored",
-            "%f_inv",
-            "%p_fin",
-            "%p_gt8",
-        );
-        body.push("mul.f32 %f_sc, %f_val, %f_inv;".into());
-        body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc; mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;".into());
-        body.push("mul.wide.u32 %rd_co, %r_r, %r_cols; cvt.u64.u32 %rd_tmp, %r_c; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
-        body.push("add.u64 %rd_ptr, %rd_cr, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
-        body.push(format!("@!%p_l0 bra L_D1S_{i};"));
-        if spec.tiled_scales {
-            emit_place(&mut body, "%rd_soff", ("%r_r", "%r_tc", "%r_ntc"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
-        } else {
-            body.push("mul.wide.u32 %rd_soff, %r_r, %r_ntc; cvt.u64.u32 %rd_tmp, %r_tc; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
-        }
-        body.push("add.u64 %rd_ptr, %rd_sr, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
-        body.push(format!("L_D1S_{i}:"));
+        emit_dual_mxfp8_quant_store(&mut body, &row_dst, &format!("L_D1S_{i}"));
     }
 
     body.push("bar.sync 0;".into());
@@ -1353,31 +1390,7 @@ fn emit_block_quantize_dual_ptx(
         body.push(format!("add.u32 %r_lc, %r_w8, {i}; add.u32 %r_c, %r_c0, %r_lc;"));
         body.push("mad.lo.u32 %r_soff, %r_lane, 33, %r_lc; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
         body.push("ld.shared.f32 %f_val, [%r_saddr];".into());
-        body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
-        emit_subwarp_max_u32(&mut body, "%r_abs", "%r_peak", false);
-        emit_mxfp8_scale_from_peak(
-            &mut body,
-            "%r_peak",
-            "%r_biased",
-            "%r_tmp",
-            "%r_inv_b",
-            "%r_stored",
-            "%f_inv",
-            "%p_fin",
-            "%p_gt8",
-        );
-        body.push("mul.f32 %f_sc, %f_val, %f_inv;".into());
-        body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc; mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;".into());
-        body.push("mul.wide.u32 %rd_co, %r_c, %r_rows; cvt.u64.u32 %rd_tmp, %r_r; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
-        body.push("add.u64 %rd_ptr, %rd_cc, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
-        body.push(format!("@!%p_l0 bra L_D2S_{i};"));
-        if spec.tiled_scales_col {
-            emit_place(&mut body, "%rd_soff", ("%r_c", "%r_tr", "%r_ntr"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
-        } else {
-            body.push("mul.wide.u32 %rd_soff, %r_c, %r_ntr; cvt.u64.u32 %rd_tmp, %r_tr; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
-        }
-        body.push("add.u64 %rd_ptr, %rd_sc, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
-        body.push(format!("L_D2S_{i}:"));
+        emit_dual_mxfp8_quant_store(&mut body, &col_dst, &format!("L_D2S_{i}"));
     }
 
     body.push("bar.sync 0;".into());
@@ -1728,23 +1741,18 @@ fn plan_router_inner(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
+    let mut formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: if spec.emit_counts && opts.atomic_counts { vec![3] } else { Vec::new() },
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        plan.threads_per_block,
+        [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        plan.total_smem_bytes,
+    );
+    if spec.emit_counts && opts.atomic_counts {
+        formal_abi.zeroed_ret_indices = vec![3];
+    }
     let planned = plan_row_kernel(
         spec.target_sm,
         ReductionIoDType::F32,
@@ -2690,30 +2698,16 @@ fn plan_gather_row_inner(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        plan.threads_per_block,
+        [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
-    let legalize_dtype = if matches!(spec.io_dtype, ReductionIoDType::Bf16)
-        || matches!(spec.out_dtype, ReductionIoDType::Bf16)
-    {
-        ReductionIoDType::Bf16
-    } else {
-        spec.io_dtype
-    };
+    );
+    let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.out_dtype]);
     let planned = plan_row_kernel(
         spec.target_sm,
         legalize_dtype,

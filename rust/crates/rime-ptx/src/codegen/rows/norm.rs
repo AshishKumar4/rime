@@ -31,7 +31,8 @@ use crate::codegen::rows::primitives::{
     emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
     emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32,
     emit_vec_global_load_matching, emit_vec_global_store_matching, emit_warp_reduce_f32,
-    finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel,
+    finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
+    row_legalize_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -215,18 +216,15 @@ impl RowNormOperands<'_> {
     }
 
     fn legalize_dtype(self, spec: RowNormSpec) -> ReductionIoDType {
-        let all = [
+        row_legalize_dtype(
             spec.io_dtype,
-            self.out_dtype(spec),
-            self.weight_dtype(spec),
-            self.gate_dtype(spec),
-            self.branch_dtype(spec),
-        ];
-        if all.iter().any(|dt| matches!(dt, ReductionIoDType::Bf16)) {
-            ReductionIoDType::Bf16
-        } else {
-            spec.io_dtype
-        }
+            &[
+                self.out_dtype(spec),
+                self.weight_dtype(spec),
+                self.gate_dtype(spec),
+                self.branch_dtype(spec),
+            ],
+        )
     }
 }
 
@@ -1724,17 +1722,13 @@ fn build_norm_fwd_abi_and_params(
 
     Ok((
         params,
-        FormalKernelAbi {
+        plain_row_abi(
             param_roles,
             scalar_rules,
             arg_specs,
             ret_specs,
-            scratch_specs: Vec::new(),
-            allowed_aliases: Vec::new(),
-            zeroed_ret_indices: Vec::new(),
-            required_block: [plan.threads_per_block, 1, 1],
-            required_cluster: [1, 1, 1],
-            grid_rules: [
+            plan.threads_per_block,
+            [
                 if warp_per_row && plan.warps_per_block > 1 {
                     GridDimRule::CeilDivArgDim {
                         arg: 0,
@@ -1748,12 +1742,8 @@ fn build_norm_fwd_abi_and_params(
                 GridDimRule::Fixed(1),
                 GridDimRule::Fixed(1),
             ],
-            smem_bytes: plan.total_smem_bytes,
-            subbyte_fp4: false,
-            tma_expectations: Vec::new(),
-            starts: Default::default(),
-            ptx_blake3: [0u8; 32],
-        },
+            plan.total_smem_bytes,
+        ),
     ))
 }
 
@@ -3623,22 +3613,14 @@ fn build_norm_bwd_abi_and_params(
 
     Ok((
         params,
-        FormalKernelAbi {
+        plain_row_abi(
             param_roles,
             scalar_rules,
             arg_specs,
             ret_specs,
-            scratch_specs: Vec::new(),
-            allowed_aliases: Vec::new(),
-            zeroed_ret_indices: Vec::new(),
-            required_block: [plan.threads_per_block, 1, 1],
-            required_cluster: [1, 1, 1],
-            grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-            smem_bytes: plan.total_smem_bytes,
-            subbyte_fp4: false,
-            tma_expectations: Vec::new(),
-            starts: Default::default(),
-            ptx_blake3: [0u8; 32],
-        },
+            plan.threads_per_block,
+            [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+            plan.total_smem_bytes,
+        ),
     ))
 }

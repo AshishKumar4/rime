@@ -85,8 +85,9 @@ pub struct ChunkRecurrenceBwdSpec {
     /// reads it wider than the tokens (an epilogue's sum, the earlier shards' states a sequence split adds) and
     /// rounds it once; false, in the tokens' dtype. Every other launch reads the tokens alone.
     pub wide: bool,
-    /// Only a readout with no adjoint consumer can store entering states in
-    /// the tokens' dtype. The running state and slot transfers stay fp32.
+    /// The tape of states and of their adjoints in the tokens' dtype (`tape_dtype`), as the tensor cores read
+    /// them: the states' launch's result and the output's and WY-key backward's operand, the adjoint walk's
+    /// result and the WY-key backward's operand. The running state, its adjoint and slot transfers stay fp32.
     pub token_tape: bool,
     /// Store the masked scores before any own-write term in the output
     /// launch, or reuse them instead of repeating QK for each value stripe.
@@ -282,13 +283,18 @@ impl ChunkRecurrenceBwdSpec {
         if self.token_tape { self.io_dtype } else { ReductionIoDType::F32 }
     }
 
+    /// The specialization key's mark of a tape in the tokens' dtype, so the two storages are two kernels.
+    pub(super) const fn tape_tag(&self) -> &'static str {
+        if self.token_tape { "_ht16" } else { "" }
+    }
+
     /// Head-wide gates retain a second bf16 term in the state adjoint.
     pub const fn split_head_gate(&self) -> bool {
         matches!(self.req.dtype, MmaDType::Bf16) && matches!(self.req.decay, DecayKind::PerHead)
     }
 
-    /// A stage accepts exactly the options it implements. In particular a
-    /// backward walk must never interpret a rounded state as its fp32 tape.
+    /// A stage accepts exactly the options it implements: a tape in the tokens' dtype is a launch's that stores
+    /// or reads one, never the WY launch's or its backward's.
     pub const fn options_taken(&self) -> bool {
         self.reads_taken() && self.gated_taken() && self.slots_taken() && self.readout_taken()
             && self.own_taken()
@@ -296,7 +302,8 @@ impl ChunkRecurrenceBwdSpec {
             && (!self.score_tape || matches!(self.req.kind,
                 RecurrenceKernelKind::ChunkOutput | RecurrenceKernelKind::ChunkBwdDqDh))
             && (!self.token_tape || matches!(self.req.kind,
-                RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkOutput))
+                RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkOutput
+                    | RecurrenceKernelKind::ChunkBwdDqDh | RecurrenceKernelKind::ChunkBwdWyKey))
     }
 
     /// Whether the launch takes the reads `spec` asks of it (`reads`): the WY launch and its backward alone
@@ -1445,7 +1452,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
-    let facts = super::walk_facts(facts)?;
+    let facts = super::chunk_facts(facts)?;
     if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
@@ -1476,7 +1483,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     let smem_bytes = plan.smem_bytes;
 
     let spec_key = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -1486,6 +1493,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         bv,
         table_tag(spec),
         spec.readout.tag(),
+        spec.tape_tag(),
         if spec.score_tape { "_scores" } else { "" },
         if req.has_state_out { "_dhf" } else { "" },
         if req.accurate { "_acc" } else { "" },
@@ -1747,6 +1755,8 @@ pub fn emit_scaled_query_adjoint(
     // Initialize `smem_dh_f32[dk_pad, bv]` from `p_dh_final[bh, :, v_off..]` or `0.0`.
     body.push(format!("mul.wide.u32 %rd_dh_bh, %r_bh, {};", dk * dv * 4));
     body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
+    let tape_bytes = spec.tape_dtype().element_bytes();
+    body.push(format!("mul.wide.u32 %rd_voff_tape, %r_voff, {tape_bytes};"));
     body.push("add.u64 %rd_dh0_h, %rd_dh0, %rd_dh_bh;".into());
     body.push("add.u64 %rd_dh0_h, %rd_dh0_h, %rd_voff_f32;".into());
     if req.has_state_out {
@@ -1871,18 +1881,20 @@ pub fn emit_scaled_query_adjoint(
         body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
         body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
         body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", dk * dv * 4));
+        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", dk * dv * tape_bytes));
         body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_dhc_c;".into());
-        body.push("add.u64 %rd_dhc_c, %rd_dhc_c, %rd_voff_f32;".into());
+        body.push("add.u64 %rd_dhc_c, %rd_dhc_c, %rd_voff_tape;".into());
         if spec.requested_chunks > 0 {
             // A gap in the table has no token span. It only owns a zero slice
             // of the adjoint tape, not a second copy of the live carry.
             body.push("setp.ne.u32 %p_in, %r_valid, 0;".into());
             body.push("@%p_in bra L_PRESENT;".into());
             body.push("mov.f32 %f_tmp, 0f00000000;".into());
+            // A quad's four zeros take as many 32-bit words as an element has bytes.
+            let words = vec!["%f_tmp"; tape_bytes as usize].join(", ");
             emit_each_quad(body, dk, bv, threads, "EMPTY_CHUNK", |body| {
-                emit_block_element(body, "%rd_dhc_c", dv, 4);
-                body.push("st.global.v4.f32 [%rd_ptr], {%f_tmp, %f_tmp, %f_tmp, %f_tmp};".into());
+                emit_block_element(body, "%rd_dhc_c", dv, tape_bytes);
+                body.push(format!("st.global.v{}.f32 [%rd_ptr], {{{words}}};", tape_bytes));
             });
             body.push("bra L_CHUNK_SKIP;".into());
             body.push("L_PRESENT:".into());
@@ -2226,7 +2238,7 @@ pub fn emit_scaled_query_adjoint(
             PtxType::U64,
             &[
                 "%rd_q", "%rd_k", "%rd_do", "%rd_w", "%rd_g", "%rd_dhf", "%rd_dhc", "%rd_dh0",
-                "%rd_dvn", "%rd_scores", "%rd_smem", "%rd_dh_bh", "%rd_voff_f32", "%rd_dh0_h",
+                "%rd_dvn", "%rd_scores", "%rd_smem", "%rd_dh_bh", "%rd_voff_f32", "%rd_voff_tape", "%rd_dh0_h",
                 "%rd_dhf_h", "%rd_tmp", "%rd_cidx", "%rd_load", "%rd_load_src", "%rd_do_v",
                 "%rd_dvn_c", "%rd_bhc", "%rd_dhc_c", "%rd_off",
                 "%rd_ptr",
@@ -2276,6 +2288,7 @@ fn plan_chunk_bwd_wy_key_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
+    let facts = super::chunk_facts(facts)?;
     if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
@@ -2303,7 +2316,7 @@ fn plan_chunk_bwd_wy_key_internal(
     let layout = resident_backward_tiles(super::wy_tile(req, stripe, vq), facts, true, c, vq)?;
 
     let spec_key = format!(
-        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -2314,6 +2327,7 @@ fn plan_chunk_bwd_wy_key_internal(
         if stripe == dk { String::new() } else { format!("_bk{stripe}") },
         table_tag(spec),
         spec.readout.tag(),
+        spec.tape_tag(),
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         spec.target_sm,
@@ -2537,17 +2551,38 @@ impl StatePairs {
         }
     }
 
-    fn stage(&self, body: &mut Vec<String>, req: RecurrencePlanRequest) {
+    /// A 16-bit tape (`tape`, the tokens' dtype) holds the two operands as the tensor cores read them: its words
+    /// go to shared memory and to the adjoint as they are, and the decay gradient widens them, as fla's does.
+    fn stage(&self, body: &mut Vec<String>, req: RecurrencePlanRequest, tape: ReductionIoDType) {
         let pack = gram::pack_instruction(req.dtype);
+        let narrow = tape != ReductionIoDType::F32;
         self.packets(body, 0, self.keys, |body, group, word, pred| {
+            let adjoint: [String; 4] = std::array::from_fn(|pair| format!("%b_adj{}", word + pair as u32));
             body.push(format!("mad.lo.u32 %r_idx, %r_lr, {}, %r_lc;", req.value_dim));
-            body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-            for (base, index) in [("%rd_hc_v", 0), ("%rd_dhc_v", 8)] {
-                body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
-                for lane in [0, 4] {
-                    let start = index + lane;
-                    let quad = STAGE_F32[start..start + 4].join(", ");
-                    body.push(format!("{pred}ld.global.v4.f32 {{{quad}}}, [%rd_ptr + {}];", lane * 4));
+            body.push(format!("mul.wide.u32 %rd_off, %r_idx, {};", tape.element_bytes()));
+            if narrow {
+                let state = "%r_pk0, %r_pk1, %r_pk2, %r_pk3".to_string();
+                for (base, words) in [("%rd_hc_v", state), ("%rd_dhc_v", adjoint.join(", "))] {
+                    body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
+                    body.push(format!("{pred}ld.global.v4.b32 {{{words}}}, [%rd_ptr];"));
+                }
+                if req.decay != DecayKind::None {
+                    for (pair, word) in adjoint.iter().enumerate() {
+                        let held = [(format!("%r_pk{pair}"), 2 * pair), (word.clone(), 8 + 2 * pair)];
+                        for (source, index) in held {
+                            let high = STAGE_F32[index + 1].to_string();
+                            super::lanes::emit_widened(body, &source, STAGE_F32[index], Some(&high), tape);
+                        }
+                    }
+                }
+            } else {
+                for (base, index) in [("%rd_hc_v", 0), ("%rd_dhc_v", 8)] {
+                    body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
+                    for lane in [0, 4] {
+                        let start = index + lane;
+                        let quad = STAGE_F32[start..start + 4].join(", ");
+                        body.push(format!("{pred}ld.global.v4.f32 {{{quad}}}, [%rd_ptr + {}];", lane * 4));
+                    }
                 }
             }
             emit_tile_addr(body, self.core, "%r_sb_addr", "%r_lr", "%r_lcb", self.values * 2);
@@ -2556,10 +2591,12 @@ impl StatePairs {
                     body.push(format!("{pred}fma.rn.f32 %f_state{group}, %f_sg{i}, %f_sg{}, %f_state{group};", i + 8));
                 }
             }
-            for pair in 0..4 {
-                let lo = 8 + pair * 2;
-                body.push(format!("{pred}{pack} %b_adj{}, %f_sg{}, %f_sg{lo};", word + pair, lo + 1));
-                body.push(format!("{pred}{pack} %r_pk{pair}, %f_sg{}, %f_sg{};", lo - 7, lo - 8));
+            if !narrow {
+                for (pair, word) in adjoint.iter().enumerate() {
+                    let lo = 8 + pair * 2;
+                    body.push(format!("{pred}{pack} {word}, %f_sg{}, %f_sg{lo};", lo + 1));
+                    body.push(format!("{pred}{pack} %r_pk{pair}, %f_sg{}, %f_sg{};", lo - 7, lo - 8));
+                }
             }
             body.push(format!("{pred}st.shared.v4.b32 [%r_saddr], {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}};"));
             if let Some(tile) = self.tile(group * self.rows) {
@@ -2839,7 +2876,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
     body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
     body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
-    body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", width * dv * 4));
+    let tape = spec.tape_dtype();
+    let tape_bytes = tape.element_bytes();
+    body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", width * dv * tape_bytes));
 
     // Each stripe consumes the same score gradient. The first forms and packs it; the others
     // restart just the key-indexed accumulators and advance their global pointers by one stripe.
@@ -2918,19 +2957,19 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push(format!("setp.ge.u32 %p_done, %r_voff, {dv};"));
     body.push("@%p_done bra L_VLOOP_END;".into());
     body.push("mul.wide.u32 %rd_voff_16, %r_voff, 2;".into());
-    body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
+    body.push(format!("mul.wide.u32 %rd_voff_tape, %r_voff, {tape_bytes};"));
     body.push("add.u64 %rd_do_v, %rd_do_c, %rd_voff_16;".into());
     body.push("add.u64 %rd_vn_v, %rd_vn_c, %rd_voff_16;".into());
     // H and its adjoint use the same [head, chunk, key, value] index.
     // Only the byte offset, shared by both, spans the key walk.
     if striped {
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_stripe, {};", dv * 4));
-        body.push("add.u64 %rd_voff_f32, %rd_voff_f32, %rd_tmp;".into());
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_stripe, {};", dv * tape_bytes));
+        body.push("add.u64 %rd_voff_tape, %rd_voff_tape, %rd_tmp;".into());
     }
-    body.push("add.u64 %rd_voff_f32, %rd_voff_f32, %rd_h_off;".into());
+    body.push("add.u64 %rd_voff_tape, %rd_voff_tape, %rd_h_off;".into());
     for (ptr, source) in [("%rd_hc_v", "p_h_chunks"), ("%rd_dhc_v", "p_dh_chunks")] {
         emit_load_global_ptr(&mut body, ptr, source);
-        body.push(format!("add.u64 {ptr}, {ptr}, %rd_voff_f32;"));
+        body.push(format!("add.u64 {ptr}, {ptr}, %rd_voff_tape;"));
     }
 
     // Operands turn over one at a time: dV and H, dO and H, dO and V,
@@ -2984,7 +3023,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             }
         }
     };
-    pairs.stage(&mut body, req);
+    pairs.stage(&mut body, req, tape);
     if req.delta_rule {
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
         tokens(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNV");
@@ -3196,6 +3235,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::bank(PtxType::F32, "%f_state", pairs.groups()),
         PtxRegDecl::bank(PtxType::F32, "%f_end", 4 * dk.div_ceil(KEYS_PER_WARP)),
         PtxRegDecl::bank(PtxType::B32, "%b_adj", pairs.words()),
+        // A 16-bit tape's words widened for the decay gradient (`lanes::emit_widened`).
+        PtxRegDecl::named(PtxType::B32, &["%b_t"]),
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -3246,7 +3287,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 "%rd_vn", "%rd_do", "%rd_dvn", "%rd_smem", "%rd_bht", "%rd_tmp",
                 "%rd_dst", "%rd_col_off", "%rd_q_c", "%rd_k_c", "%rd_dq_c", "%rd_dk_c", "%rd_dw_c",
                 "%rd_v_off", "%rd_vn_c", "%rd_do_c", "%rd_dvn_c", "%rd_bhc", "%rd_h_off",
-                "%rd_g_c", "%rd_dg_c", "%rd_voff_16", "%rd_voff_f32",
+                "%rd_g_c", "%rd_dg_c", "%rd_voff_16", "%rd_voff_tape",
                 "%rd_do_v", "%rd_vn_v", "%rd_hc_v", "%rd_dhc_v", "%rd_dvn_v", "%rd_off",
                 "%rd_off4", "%rd_ptr",
             ],

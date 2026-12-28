@@ -556,6 +556,83 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
     }
 }
 
+/// Sentinel bit reserved in the 64-bit flow-sensitive buffer-provenance word for pointers of
+/// unknown origin (8-byte global/shared loads, 8-byte `AtomGlobalCas` results, `Pack`).
+const UNKNOWN_PTR_BIT: u64 = 1u64 << 63;
+
+/// Number of concrete buffer parameters tracked per flow-sensitive provenance pass (bit 63 is
+/// reserved for [`UNKNOWN_PTR_BIT`]).
+const PROVENANCE_CHUNK: usize = 63;
+
+/// Flow-sensitive set of buffer indices that may reach a global memory instruction's address base.
+#[derive(Clone, Copy, Default)]
+struct OpBufferMask {
+    bits: [u64; 4],
+    all: bool,
+}
+
+impl OpBufferMask {
+    fn set(&mut self, idx: usize) {
+        if idx < 256 {
+            self.bits[idx / 64] |= 1u64 << (idx % 64);
+        } else {
+            self.all = true;
+        }
+    }
+
+    fn contains(&self, idx: usize) -> bool {
+        self.all || (idx < 256 && ((self.bits[idx / 64] >> (idx % 64)) & 1) != 0)
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.all && self.bits == [0; 4]
+    }
+}
+
+/// Instructions that propagate a base address without inspecting its value: sums, differences,
+/// copies, selects between addresses, and a product added to an address.
+fn ptr_goes_on(op: &Op) -> bool {
+    use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovB64, MovU64, SelpB64, SubU64};
+    matches!(
+        op.inst,
+        PtxInst::Scalar {
+            op: AddU64 | SubU64 | MovU64 | MovB64 | CvtaGlobalU64 | MadLoU64 | SelpB64,
+            ..
+        }
+    )
+}
+
+/// Instructions that can introduce a 64-bit pointer whose origin is not a tracked kernel parameter.
+fn is_unknown_ptr_def(op: &Op) -> bool {
+    matches!(
+        &op.inst,
+        PtxInst::Load { space: Space::Shared | Space::Global, ty, .. }
+        | PtxInst::AtomGlobalCas { ty, .. }
+            if ty.bytes() == 8
+    ) || matches!(op.inst, PtxInst::Pack { .. })
+}
+
+/// Returns `(base_reg, transfer_bytes)` for every global-memory-touching PTX instruction.
+fn global_access_of(op: &Op) -> Option<(u32, u32)> {
+    match &op.inst {
+        PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+            Some((reg_of(&addr.base), ty.bytes() * dst.len() as u32))
+        }
+        PtxInst::Store { space: Space::Global, ty, addr, src } => {
+            Some((reg_of(&addr.base), ty.bytes() * src.len() as u32))
+        }
+        PtxInst::RedGlobal { op, addr, src } => {
+            Some((reg_of(&addr.base), op.bytes() * src.len() as u32))
+        }
+        PtxInst::AtomGlobalCas { ty, addr, .. } => Some((reg_of(&addr.base), ty.bytes())),
+        PtxInst::AtomGlobalAddU32 { addr, .. }
+        | PtxInst::LoadAcquireU32 { addr, .. }
+        | PtxInst::StoreReleaseU32 { addr, .. } => Some((reg_of(&addr.base), 4)),
+        PtxInst::CpAsync { src, bytes, .. } => Some((reg_of(&src.base), *bytes)),
+        _ => None,
+    }
+}
+
 impl<'a> Program<'a> {
     pub(crate) fn lower(stmts: &'a [PtxStmt]) -> Result<Self, String> {
         let mut labels = HashMap::<&str, usize>::new();
@@ -894,39 +971,45 @@ impl<'a> Program<'a> {
     /// Which of the parameters `names` hold an address that the kernel does anything else with than read and write
     /// global memory some way from it.
     pub(crate) fn looks_at(&self, names: &[&str]) -> Vec<bool> {
-        let each = names.chunks(u64::BITS as usize).map(|names| (names.len(), self.looks_at_each(names)));
-        each.flat_map(|(count, looks)| (0..count).map(move |nth| (looks >> nth) & 1 == 1)).collect()
+        self.buffer_access_profile(names).into_iter().map(|(looked, _)| looked).collect()
     }
 
-    /// Of no more parameters `names` than a word has bits, the word of those whose address the kernel looks at, as each
-    /// statement finds what its registers may hold where each path to it leaves them.
-    fn looks_at_each(&self, names: &[&str]) -> u64 {
-        let mut symbols = vec![0u64; self.n_regs];
-        for (reg, constant) in &self.constants {
-            if let Constant::Symbol(name) = constant {
-                let nths = names.iter().enumerate().filter(|(_, known)| **known == name.as_str());
-                symbols[*reg as usize] = nths.fold(0, |bits, (nth, _)| bits | (1 << nth));
+    /// For each parameter in `names`: `(looked_at, max_global_bytes)`, where `looked_at` says whether any reachable
+    /// instruction inspects the address beyond pointer arithmetic and global loads/stores, and `max_global_bytes` is
+    /// the widest global memory transfer reachable from that parameter's address (`0` if never accessed directly).
+    pub(crate) fn buffer_access_profile(&self, names: &[&str]) -> Vec<(bool, u32)> {
+        let mut out = Vec::with_capacity(names.len());
+        for chunk in names.chunks(PROVENANCE_CHUNK) {
+            let (looks, max_bytes) = self.buffer_access_profile_each(chunk);
+            for (nth, bytes) in max_bytes.into_iter().enumerate() {
+                out.push(((looks >> nth) & 1 == 1, bytes));
             }
         }
-        // What goes some way from an address: a sum or difference with it, a copy, and a product added to it.
-        let goes_on = |op: &Op| {
-            use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovU64, SubU64};
-            matches!(op.inst, PtxInst::Scalar { op: AddU64 | SubU64 | MovU64 | CvtaGlobalU64 | MadLoU64, .. })
-        };
+        out
+    }
+
+    /// Flow-sensitive per-op pointer provenance over up to 63 tracked buffers (bits `0..63`), with
+    /// bit 63 (`UNKNOWN_PTR_BIT`) as the absorbing unknown-origin sentinel for 8-byte global/shared
+    /// loads, 8-byte `AtomGlobalCas` results, and `Pack` reconstructions. Shared single source of
+    /// truth for both [`Self::buffer_access_profile`] (`static_buffer_starts`) and
+    /// [`Self::global_op_buffer_masks`] (`audit_protocol`).
+    fn run_buffer_provenance_chunk(&self, symbols: &[u64]) -> (Vec<bool>, Vec<Vec<u64>>, Vec<usize>) {
         let named = |op: &Op| match &op.inst {
             PtxInst::Load { space: Space::Param, addr, .. } => symbols[reg_of(&addr.base) as usize],
             _ => 0,
         };
-        // The registers that may hold some way from one on some path, and where each is among them.
         let mut may = vec![false; self.n_regs];
-        self.spread(&mut may, |op, has| named(op) != 0 || has && goes_on(op));
+        self.spread(&mut may, |op, has| {
+            named(op) != 0 || is_unknown_ptr_def(op) || (has && ptr_goes_on(op))
+        });
         let mut place = vec![usize::MAX; self.n_regs];
         let mayhold: Vec<u32> = (0..self.n_regs as u32).filter(|reg| may[*reg as usize]).collect();
         mayhold.iter().enumerate().for_each(|(at, reg)| place[*reg as usize] = at);
         let of = |held: &[u64], regs: &[u32]| {
-            regs.iter().filter(|reg| place[**reg as usize] != usize::MAX).fold(0, |bits, reg| bits | held[place[*reg as usize]])
+            regs.iter()
+                .filter(|reg| place[**reg as usize] != usize::MAX)
+                .fold(0, |bits, reg| bits | held[place[*reg as usize]])
         };
-        // What each may hold as each statement begins, on the paths to it so far, and which statements those reach.
         let mut begins = vec![vec![0u64; mayhold.len()]; self.ops.len()];
         let mut reached = vec![false; self.ops.len()];
         let mut next = Vec::new();
@@ -937,7 +1020,16 @@ impl<'a> Program<'a> {
         while let Some(pc) = next.pop() {
             let op = &self.ops[pc];
             let mut held = begins[pc].clone();
-            let carried = named(op) | if goes_on(op) { of(&held, &op.srcs) } else { 0 };
+            let carried = named(op)
+                | if is_unknown_ptr_def(op) {
+                    UNKNOWN_PTR_BIT
+                } else {
+                    match &op.inst {
+                        PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&held, &op.srcs[..2]),
+                        _ if ptr_goes_on(op) => of(&held, &op.srcs),
+                        _ => 0,
+                    }
+                };
             for def in op.defs.iter().map(|def| place[*def as usize]).filter(|at| *at != usize::MAX) {
                 // A guarded statement may leave what was there.
                 held[def] = carried | if op.guard.is_some() { held[def] } else { 0 };
@@ -955,16 +1047,106 @@ impl<'a> Program<'a> {
                 }
             }
         }
+        (reached, begins, place)
+    }
+
+    /// Per-op flow-sensitive set of `launch.buffers` indices whose address may reach each global
+    /// memory op's base register at that exact instruction (absorbing unknown-origin pointers to
+    /// all buffers).
+    fn global_op_buffer_masks(&self, launch: &Launch) -> Vec<OpBufferMask> {
+        let mut out = vec![OpBufferMask::default(); self.ops.len()];
+        let n_buffers = launch.buffers.len();
+        if n_buffers == 0 {
+            return out;
+        }
+        for chunk_start in (0..n_buffers).step_by(PROVENANCE_CHUNK) {
+            let chunk_end = (chunk_start + PROVENANCE_CHUNK).min(n_buffers);
+            let mut symbols = vec![0u64; self.n_regs];
+            for (reg, constant) in &self.constants {
+                if let Constant::Symbol(name) = constant
+                    && let Some((_, ParamValue::Buffer { buffer, .. })) =
+                        launch.params.iter().find(|(p, _)| p == name)
+                    && *buffer >= chunk_start
+                    && *buffer < chunk_end
+                {
+                    symbols[*reg as usize] |= 1u64 << (*buffer - chunk_start);
+                }
+            }
+            let (reached, begins, place) = self.run_buffer_provenance_chunk(&symbols);
+            for (pc, ((op, held), is_reached)) in
+                self.ops.iter().zip(&begins).zip(&reached).enumerate()
+            {
+                if !*is_reached {
+                    continue;
+                }
+                let Some((base, _)) = global_access_of(op) else {
+                    continue;
+                };
+                let slot = place[base as usize];
+                if slot == usize::MAX {
+                    continue;
+                }
+                let mask = held[slot];
+                if mask & UNKNOWN_PTR_BIT != 0 {
+                    out[pc].all = true;
+                } else {
+                    let mut bits = mask & !UNKNOWN_PTR_BIT;
+                    while bits != 0 {
+                        let nth = bits.trailing_zeros() as usize;
+                        out[pc].set(chunk_start + nth);
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Of at most 63 parameters `names`, the word of those whose address the kernel looks at and the
+    /// widest global access bytes reachable from each, as each statement finds what its registers may hold where each
+    /// path to it leaves them.
+    fn buffer_access_profile_each(&self, names: &[&str]) -> (u64, Vec<u32>) {
+        debug_assert!(names.len() <= PROVENANCE_CHUNK);
+        let mut symbols = vec![0u64; self.n_regs];
+        for (reg, constant) in &self.constants {
+            if let Constant::Symbol(name) = constant {
+                let nths = names.iter().enumerate().filter(|(_, known)| **known == name.as_str());
+                symbols[*reg as usize] = nths.fold(0, |bits, (nth, _)| bits | (1 << nth));
+            }
+        }
+        let (reached, begins, place) = self.run_buffer_provenance_chunk(&symbols);
+        let of = |held: &[u64], regs: &[u32]| {
+            regs.iter()
+                .filter(|reg| place[**reg as usize] != usize::MAX)
+                .fold(0, |bits, reg| bits | held[place[*reg as usize]])
+        };
         // A product added to an address goes on from it; a product of the address looks at it, as does anything else.
-        let mut looks = 0;
+        let mut looks = 0u64;
+        let mut max_bytes = vec![0u32; names.len()];
         for ((op, held), _) in self.ops.iter().zip(&begins).zip(&reached).filter(|(_, reached)| **reached) {
             looks |= match &op.inst {
                 PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(held, &op.srcs[..2]),
-                _ if goes_on(op) => 0,
+                PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(held, &op.srcs[2..]),
+                _ if ptr_goes_on(op) => 0,
                 _ => of(held, &op.srcs) | of(held, &op.decides),
             };
+            if let Some((base, bytes)) = global_access_of(op) {
+                let mask = of(held, &[base]);
+                if mask & UNKNOWN_PTR_BIT != 0 {
+                    for slot in &mut max_bytes {
+                        *slot = (*slot).max(bytes);
+                    }
+                } else {
+                    let mut bits = mask & !UNKNOWN_PTR_BIT;
+                    while bits != 0 {
+                        let nth = bits.trailing_zeros() as usize;
+                        max_bytes[nth] = max_bytes[nth].max(bytes);
+                        bits &= bits - 1;
+                    }
+                }
+            }
         }
-        looks
+        (looks & !UNKNOWN_PTR_BIT, max_bytes)
     }
 
     /// Every instruction the audit must witness: the synchronization itself, and the back edges of
@@ -2399,6 +2581,11 @@ pub(crate) struct Machine<'a> {
     scratch_adds: Vec<Option<Spans>>,
     /// Registers that may statically carry a pointer derived from any scratch buffer parameter.
     may_scratch: Vec<bool>,
+    /// Per op, flow-sensitive set of `launch.buffers` indices whose base address may reach that
+    /// op's global address register (with `all = true` for unknown-origin pointers), shared with
+    /// `buffer_access_profile` so static and audited start alignments never diverge on reused
+    /// pointer registers.
+    op_buffers: Vec<OpBufferMask>,
     /// The statement being executed.
     pc: u32,
     /// Tensor data, where a run is for its numbers too.
@@ -2486,6 +2673,7 @@ impl<'a> Machine<'a> {
         } else {
             affine::compute_may_point_to_scratch(program, launch, &scratch_set)
         };
+        let op_buffers = program.global_op_buffer_masks(launch);
         // What it holds is of another leader, with other followers.
         coverage.moved.fill(None);
         let mut machine = Machine {
@@ -2514,6 +2702,7 @@ impl<'a> Machine<'a> {
             scratch_reads,
             scratch_adds,
             may_scratch,
+            op_buffers,
             pc: 0,
             numbers,
             tally,
@@ -5829,12 +6018,18 @@ impl<'a> Machine<'a> {
     }
 
     /// Checks that a lane that moves `bytes` at once does so at a multiple of them, or in a buffer that does not start at
-    /// one. An address that is not known is taken to be where any of the buffers starts.
+    /// one. An address that is not known is attributed to the buffers that may statically reach this op's address register
+    /// (or all buffers if its static provenance is empty or unknown-origin).
     fn check_global_aligned(&mut self, at: Val, bytes: u32) -> Step<()> {
         let launch = self.launch;
         let fits = |buffer: &Buffer| buffer.first.is_multiple_of(bytes.into());
         if !at.is_known() {
+            let mask = self.op_buffers.get(self.pc as usize).copied().unwrap_or_default();
+            let empty = mask.is_empty();
             for (i, buffer) in launch.buffers.iter().enumerate() {
+                if !empty && !mask.contains(i) {
+                    continue;
+                }
                 self.note_move(i, bytes);
                 if !fits(buffer) || !self.followers.runs().all(|run| fits(&run.launch.buffers[i])) {
                     self.coverage.note_need(i, bytes);
