@@ -11,6 +11,7 @@ mod facts_py;
 mod hooks_py;
 mod native_algebra_py;
 mod online_cal_py;
+mod plan_py;
 mod remat_py;
 mod schedule_py;
 mod sharding_py;
@@ -343,14 +344,6 @@ fn kernel_cubin_list_to_py<'py>(
         list.append(kd)?;
     }
     Ok(list)
-}
-
-/// What the executable that Rime's PJRT plugin serialized as `serialized` holds of memory and when, as JSON (its
-/// steps in the order they run, each tensor's bytes, type, use and origin, and the stacks of its loops), for a planner
-/// that prices what keeping or freeing each would take.
-#[pyfunction]
-fn plan(serialized: &[u8]) -> PyResult<String> {
-    rime_pjrt::plan::plan(serialized).map_err(|why| val_err(why.message))
 }
 
 /// Inspects an existing ELF64 CUBIN binary directly in Rust.
@@ -725,7 +718,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(probe_ptxas_binary, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_and_inspect, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_cubin_bytes, m)?)?;
-    m.add_function(wrap_pyfunction!(plan, m)?)?;
+    plan_py::register_plan(m)?;
     m.add_function(wrap_pyfunction!(install_verified_image, m)?)?;
     m.add_function(wrap_pyfunction!(encode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(decode_launch_descriptor, m)?)?;

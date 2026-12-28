@@ -323,6 +323,7 @@ pub struct NvgpuLeanFacts {
     pub tensor_fma_per_cycle_4: Option<i64>,
     pub tensor_fma_per_cycle_4_k96: Option<i64>,
     pub tensor_fma_per_cycle_f64: Option<i64>,
+    pub tensor_tcgen05_min_cycles: Option<u32>,
     pub tma_issue_bytes_per_sec: Option<f64>,
     pub max_cluster_ctas: Option<i64>,
     pub pipes: BTreeMap<String, PipeSpec>,
@@ -539,6 +540,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let mut tensor_fma_per_cycle_4: Option<i64> = None;
     let mut tensor_fma_per_cycle_4_k96: Option<i64> = None;
     let mut tensor_fma_per_cycle_f64: Option<i64> = None;
+    let mut tensor_tcgen05_min_cycles: Option<u32> = None;
     let mut tma_issue_bytes_per_sec: Option<f64> = None;
     let mut max_cluster_ctas: Option<i64> = None;
     let mut pipes: BTreeMap<String, PipeSpec> = BTreeMap::new();
@@ -632,6 +634,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                 "tensor.fmaPerCycle4" => tensor_fma_per_cycle_4 = number.map(|v| v as i64),
                 "tensor.fmaPerCycle4K96" => tensor_fma_per_cycle_4_k96 = number.map(|v| v as i64),
                 "tensor.fmaPerCycleF64" => tensor_fma_per_cycle_f64 = number.map(|v| v as i64),
+                "tensor.tcgen05MinCycles" => tensor_tcgen05_min_cycles = as_u32(number),
                 "tma.issueBytesPerSec" => tma_issue_bytes_per_sec = number,
                 "maxClusterCtas" => max_cluster_ctas = number.map(|v| v as i64),
                 "sync.mbarrierLatency" => sync_mbarrier_latency = as_u32(number),
@@ -701,6 +704,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         tensor_fma_per_cycle_4,
         tensor_fma_per_cycle_4_k96,
         tensor_fma_per_cycle_f64,
+        tensor_tcgen05_min_cycles,
         tma_issue_bytes_per_sec,
         max_cluster_ctas,
         pipes,

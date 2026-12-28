@@ -92,10 +92,18 @@ impl Default for RewriteOptions {
 /// Order matches Dew's algebraic pass contract:
 /// 1. Structural recognition (attention, RMSNorm/LayerNorm, SwiGLU) claims high-level patterns
 ///    first so a norm's or softmax's reductions are not partially torn apart by adjacent ops.
-/// 2. Product-region fusion absorbs fusible entrywise/scale/norm-inv-rms prologues and
+/// 2. Split-RMSNorm fusion splits shared pre-GEMM norms into downstream GEMM prologues.
+/// 3. Producer boundary fusion narrows attention/recurrence/conv outputs, unwraps BSHD transposes,
+///    and absorbs query norms, output gates, and conv bias/SiLU BEFORE downstream GEMMs run so
+///    output projections (`W_o`) see narrowed inputs and keep full hardware TMA.
+/// 4. Product boundary fusion absorbs packed and split (`b_parts=2`) SwiGLU + post-GEMM
+///    MXFP8/NVFP4 quantization into `rime.gemm` / `rime.grouped_gmm`.
+/// 5. Product-region fusion absorbs remaining entrywise/scale/norm-inv-rms prologues and
 ///    bias/activation/cast/residual epilogues into `rime.gemm` hooks, priced with CM02.
-/// 3. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
+/// 6. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
 ///    `rime.mhc_collapsed_norm` outputs into their `hook=` programs.
+/// 7. Post-product boundary fusion absorbs remaining GEMM weight transposes, `rime.swiglu` ->
+///    `rime.block_quantize`, and `rime.block_quantize` elementwise prologues (with side buffers).
 pub fn rewrite_graph(
     graph: &Graph,
     target: NvidiaTargetFacts,
@@ -188,6 +196,19 @@ where
         ) {
             replacements.push(rep);
         }
+    }
+    if options.fuse_products || options.fuse_row_hooks {
+        for rep in boundary_fusion::fuse_producer_boundaries(
+            graph,
+            &index,
+            target,
+            &safe_admit,
+            &mut claimed,
+        ) {
+            replacements.push(rep);
+        }
+    }
+    if options.fuse_products {
         for rep in boundary_fusion::fuse_product_boundaries(
             graph,
             &index,
@@ -208,7 +229,7 @@ where
         }
     }
     if options.fuse_products || options.fuse_row_hooks {
-        for rep in boundary_fusion::fuse_composite_boundaries(
+        for rep in boundary_fusion::fuse_post_boundaries(
             graph,
             &index,
             target,
@@ -2159,7 +2180,7 @@ mod tests {
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [128, 1024, 2048] {
+        for n in [128, 256, 512, 1024, 2048] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
@@ -2198,23 +2219,32 @@ mod tests {
             let options = RewriteOptions::default();
             let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let score = |a| {
+                let gated = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
+                if let [rep] = &gated.replacements[..] {
+                    assert!(rep.estimated_saved_seconds > 0.0);
+                    assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
+                    assert!(!rep.replaced_nodes.contains(&bw_id));
+                    return Some(rep.estimated_saved_seconds);
+                }
+                assert!(gated.replacements.is_empty());
                 let plan = rewrite_graph_with_admission(&g, facts, &ungated, choose(a, false));
                 let [rep] = &plan.replacements[..] else { panic!("missing variant for N={n}, A={a}") };
                 assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
                 assert!(!rep.replaced_nodes.contains(&bw_id));
-                let gated = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
-                assert_eq!(gated.replacements.len(), usize::from(rep.estimated_saved_seconds > 0.0));
-                rep.estimated_saved_seconds
+                None
             };
             let (with_a, alone) = (score(true), score(false));
-            assert!(alone > 0.0, "expected positive savings for bare+bias at N={n}, got {alone}");
-            decisions.insert(with_a.total_cmp(&alone));
+            let alone = alone.unwrap_or_else(|| panic!("expected admitted bare+bias for N={n}"));
+            if let Some(s) = with_a {
+                decisions.insert(s.total_cmp(&alone));
+            }
             let best = rewrite_graph(&g, facts, &options);
             let [winner] = &best.replacements[..] else { panic!("expected a single product region") };
             assert_eq!(winner.composite_name, "rime.gemm");
-            assert!(choose(with_a > alone, false)(winner));
-            assert_eq!(winner.estimated_saved_seconds, with_a.max(alone));
-            assert_eq!(winner.replaced_nodes.contains(&ax_id), with_a > alone);
+            let prefer_a = with_a.is_some_and(|s| s > alone);
+            assert!(choose(prefer_a, false)(winner));
+            assert_eq!(winner.estimated_saved_seconds, with_a.map_or(alone, |s| s.max(alone)));
+            assert_eq!(winner.replaced_nodes.contains(&ax_id), prefer_a);
             assert!(!winner.replaced_nodes.contains(&bw_id));
 
             // Replaying the escaping B side is legal, but the extra

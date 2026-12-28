@@ -475,6 +475,7 @@ fn gemm_chains(
         }
         Some((fenced, settles))
     };
+    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             // Aux warps (`L_AUX_K` in `ring.rs`) settle non-TMA staged rows in parallel with
@@ -508,17 +509,25 @@ fn gemm_chains(
             } else {
                 0.0
             };
-            let drains = if req.scale_mode.is_per_step() || plan.stages <= 1 {
-                steps
+            // On pipelined multi-stage TMA `tcgen05` rings (`!is_per_step && stages > 1`),
+            // `tma_ring_service` prices steady-state per-K-step MMA issue and L2/TMA service +
+            // ring-fill bounds; the dependent wait chain then pays only the exposed tile-end sync
+            // drain (`1 / tiles_per_cta` when double-buffered TMEM overlaps turns, `1.0` otherwise).
+            let products = if req.scale_mode.is_per_step()
+                || plan.stages <= 1
+                || !(a_tma || b_tma)
+                || req.scale_mode.is_weight_only()
+            {
+                mma_steps
+            } else if plan.tmem_turns > 1 {
+                let total_tiles = gemm_tiles(req, plan)?;
+                let active_clusters = (plan.active_ctas / cta_div).max(1);
+                1.0 / (total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64)
             } else {
-                // Pipelined multi-stage `tcgen05` rings issue all K-steps into the same TMEM
-                // accumulator without an inter-step `tcgen05_commit + barrier_wait` drain; only
-                // the final tile-end commit drains TMEM (`products = 1`), while `columns` scales
-                // linearly with total K-depth (`steps * k_units * tile_n`).
                 1.0
             };
             Chain {
-                products: drains,
+                products,
                 columns,
                 fences: ep_tma_fences,
                 fence_bytes: ep_tma_fence_bytes,
@@ -560,9 +569,7 @@ fn gemm_chains(
             let drain_barriers = if hopper_drains_each_step(req, plan, family) { steps } else { 0.0 };
             let mcast_barriers = if hopper_mcast { steps } else { 0.0 };
             Chain {
-                // Hopper commits and waits once per K-step (`steps * wgs_per_tile`), while
-                // `columns` scales with total K-depth (`steps * k_units * tile_n * wgs_per_tile`).
-                products: steps * wgs_per_tile,
+                products: mma_steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
                 fences: (if fenced > 0.0 { 2.0 * steps } else { 0.0 }) + ep_tma_fences,
                 fence_bytes: fenced + ep_tma_fence_bytes,
@@ -682,7 +689,7 @@ fn column_sectors(axis: Axis, columns: u32, bytes: u32) -> u64 {
 }
 
 /// Derives exact [`GatedReadPriceOpts`] for `hooks` over `[rows, cols]` using the shared
-/// [`side_footprint_bytes`] footprint model while keeping per-element conversion counts distinct.
+/// [`side_footprint_and_narrow_loads`] footprint model while keeping per-element conversion counts distinct.
 pub fn gated_read_price_opts(
     hooks: GatedReadHooks<'_>,
     ways: u32,
@@ -707,31 +714,126 @@ pub fn gated_read_price_opts(
                 narrow_convs = narrow_convs.saturating_add(lanes);
             }
         }
-        let mut seen: HashSet<(u8, Option<u16>)> = HashSet::new();
-        for node in prog.nodes() {
-            let (s, entry) = match *node {
-                Node::Side(s) => (s, None),
-                Node::Entry(s, at) => (s, Some(at)),
-                _ => continue,
-            };
-            if seen.insert((s, entry))
-                && prog.sides().get(usize::from(s)).is_some_and(|side| side.dtype.bytes() < 4)
-            {
-                narrow_convs = narrow_convs.saturating_add(1);
-            }
-        }
+        let (side_bytes, narrow_sides) = side_footprint_and_narrow_loads(prog, [rows, cols], 1);
         opts.cotangent_out_bytes_per_elem = Some(out_bytes);
-        opts.cotangent_side_bytes = side_footprint_bytes(prog, [rows, cols], 1);
-        opts.cotangent_narrow_convs_per_elem = narrow_convs;
+        opts.cotangent_side_bytes = side_bytes;
+        opts.cotangent_narrow_convs_per_elem = narrow_convs.saturating_add(narrow_sides);
     }
     opts
 }
 
-/// Distinct side-operand bytes touched by a program across its domain and groups.
-fn side_footprint_bytes(program: &crate::codegen::hooks::Program, total: [u32; 2], groups: u32) -> u64 {
+/// Per-element and side-traffic prologue pricing summary for [`RowPriceSpec::BlockQuantize`],
+/// derived from the hook `Program` via [`block_quantize_price_opts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockQuantizePriceOpts {
+    pub prologue_side_bytes: u64,
+    pub prologue_fp_ops: u32,
+    pub prologue_special_ops: u32,
+    pub prologue_int_ops: u32,
+    pub prologue_convs: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookNodeWork {
+    Fp,
+    Special,
+    Int,
+    Conv,
+    None,
+}
+
+fn classify_hook_node(node: &Node) -> HookNodeWork {
+    match node {
+        Node::Unary(
+            Unary::Rsqrt
+            | Unary::Exp
+            | Unary::Exp2
+            | Unary::Log
+            | Unary::Log2
+            | Unary::Tanh
+            | Unary::Recip
+            | Unary::Sqrt
+            | Unary::Sigmoid
+            | Unary::Silu
+            | Unary::GeluTanh
+            | Unary::Erf,
+            _,
+        )
+        | Node::Binary(Binary::Div, _, _) => HookNodeWork::Special,
+        Node::Unary(
+            Unary::Abs
+            | Unary::Neg
+            | Unary::Floor
+            | Unary::Ceil
+            | Unary::RoundEven
+            | Unary::Trunc,
+            _,
+        )
+        | Node::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Min | Binary::Max, _, _) => {
+            HookNodeWork::Fp
+        }
+        Node::Round(HookDtype::F32, _) => HookNodeWork::None,
+        Node::Round(_, _) | Node::Convert(_, _) => HookNodeWork::Conv,
+        Node::Bits(..)
+        | Node::Compare(..)
+        | Node::Logic(..)
+        | Node::Not(_)
+        | Node::Select(..)
+        | Node::Coordinate(_)
+        | Node::Index(_) => HookNodeWork::Int,
+        Node::Side(_) | Node::Entry(..) | Node::Lane(_) | Node::Constant(_) | Node::Integer(_) => {
+            HookNodeWork::None
+        }
+    }
+}
+
+/// Derives exact [`BlockQuantizePriceOpts`] for an optional `block_quantize` prologue over
+/// `[rows, cols]`, sharing [`side_footprint_and_narrow_loads`] and [`classify_hook_node`], and
+/// including the final narrow output round emitted by `quantize.rs` when `outputs()[0].dtype < 4 B`.
+pub fn block_quantize_price_opts(
+    prologue: Option<&crate::codegen::hooks::Program>,
+    rows: u32,
+    cols: u32,
+) -> BlockQuantizePriceOpts {
+    let Some(prog) = prologue else {
+        return BlockQuantizePriceOpts::default();
+    };
+    let (side_bytes, narrow_sides) = side_footprint_and_narrow_loads(prog, [rows, cols], 1);
+    let final_round = u32::from(
+        prog.outputs()
+            .first()
+            .is_some_and(|out| out.dtype.bytes() < 4),
+    );
+    let mut opts = BlockQuantizePriceOpts {
+        prologue_side_bytes: side_bytes,
+        prologue_convs: narrow_sides.saturating_add(final_round),
+        ..BlockQuantizePriceOpts::default()
+    };
+    for node in prog.nodes() {
+        match classify_hook_node(node) {
+            HookNodeWork::Fp => opts.prologue_fp_ops = opts.prologue_fp_ops.saturating_add(1),
+            HookNodeWork::Special => {
+                opts.prologue_special_ops = opts.prologue_special_ops.saturating_add(1);
+            }
+            HookNodeWork::Int => opts.prologue_int_ops = opts.prologue_int_ops.saturating_add(1),
+            HookNodeWork::Conv => opts.prologue_convs = opts.prologue_convs.saturating_add(1),
+            HookNodeWork::None => {}
+        }
+    }
+    opts
+}
+
+/// Single-pass distinct side-operand scan returning `(total_footprint_bytes, narrow_load_count)`
+/// across `program`'s domain and groups.
+fn side_footprint_and_narrow_loads(
+    program: &crate::codegen::hooks::Program,
+    total: [u32; 2],
+    groups: u32,
+) -> (u64, u32) {
     let [total_rows, total_cols] = total;
     let mut seen: HashSet<(u8, Option<u16>)> = HashSet::new();
     let mut bytes: u64 = 0;
+    let mut narrow_loads: u32 = 0;
     for node in program.nodes() {
         let (s, entry) = match *node {
             Node::Side(s) => (s, None),
@@ -749,9 +851,17 @@ fn side_footprint_bytes(program: &crate::codegen::hooks::Program, total: [u32; 2
                 .saturating_mul(axis_touched_extent(col_ax, total_cols))
                 .saturating_mul(u64::from(side.dtype.bytes()));
             bytes = bytes.saturating_add(fp);
+            if side.dtype.bytes() < 4 {
+                narrow_loads = narrow_loads.saturating_add(1);
+            }
         }
     }
-    bytes
+    (bytes, narrow_loads)
+}
+
+/// Distinct side-operand bytes touched by a program across its domain and groups.
+fn side_footprint_bytes(program: &crate::codegen::hooks::Program, total: [u32; 2], groups: u32) -> u64 {
+    side_footprint_and_narrow_loads(program, total, groups).0
 }
 
 /// Per-element work profile of a GEMM operand read hook (`HookProgram`), derived from its exact
@@ -796,75 +906,42 @@ impl HookReadProfile {
             let mut out = Self::default();
             for (idx, node) in read.program.nodes().iter().enumerate() {
                 let w = if held[idx] { per_element } else { 1.0 };
-                match node {
-                    Node::Unary(
-                        Unary::Rsqrt
-                        | Unary::Exp
-                        | Unary::Exp2
-                        | Unary::Log
-                        | Unary::Log2
-                        | Unary::Tanh
-                        | Unary::Recip
-                        | Unary::Sqrt
-                        | Unary::Sigmoid
-                        | Unary::Silu
-                        | Unary::GeluTanh
-                        | Unary::Erf,
-                        _,
-                    )
-                    | Node::Binary(Binary::Div, _, _) => out.special_ops += w,
-                    Node::Unary(
-                        Unary::Abs
-                        | Unary::Neg
-                        | Unary::Floor
-                        | Unary::Ceil
-                        | Unary::RoundEven
-                        | Unary::Trunc,
-                        _,
-                    )
-                    | Node::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Min | Binary::Max, _, _) => {
-                        out.fp_ops += w;
-                    }
-                    Node::Round(HookDtype::F32, _) => {}
-                    Node::Round(_, _) | Node::Convert(_, _) => out.convs += w,
-                    Node::Bits(..)
-                    | Node::Compare(..)
-                    | Node::Logic(..)
-                    | Node::Not(_)
-                    | Node::Select(..)
-                    | Node::Coordinate(_)
-                    | Node::Index(_) => out.int_ops += w,
-                    Node::Side(s) | Node::Entry(s, _) => {
-                        let entry = match *node {
-                            Node::Entry(_, at) => Some(at),
-                            _ => None,
+                match classify_hook_node(node) {
+                    HookNodeWork::Special => out.special_ops += w,
+                    HookNodeWork::Fp => out.fp_ops += w,
+                    HookNodeWork::Conv => out.convs += w,
+                    HookNodeWork::Int => out.int_ops += w,
+                    HookNodeWork::None => {}
+                }
+                if let Node::Side(s) | Node::Entry(s, _) = node {
+                    let entry = match *node {
+                        Node::Entry(_, at) => Some(at),
+                        _ => None,
+                    };
+                    if let Some(side) = read.program.sides().get(usize::from(*s)) {
+                        let (row_ax, col_ax) = resolved_side_axes(side, entry);
+                        let bytes = f64::from(side.dtype.bytes());
+                        // Distinct L2 bytes fetched per CTA tile along each axis.
+                        let axis_l2_scale = |axis, extent| axis_touched_extent(axis, extent) as f64 / f64::from(extent);
+                        let l2_scale = axis_l2_scale(row_ax, tile_rows) * axis_l2_scale(col_ax, columns);
+                        out.side_bytes += bytes * l2_scale;
+                        let l1_per_elem = if held[idx] {
+                            per_element
+                        } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
+                            vector_share * bytes / 16.0 + (1.0 - vector_share)
+                        } else {
+                            1.0
                         };
-                        if let Some(side) = read.program.sides().get(usize::from(*s)) {
-                            let (row_ax, col_ax) = resolved_side_axes(side, entry);
-                            let bytes = f64::from(side.dtype.bytes());
-                            // Distinct L2 bytes fetched per CTA tile along each axis.
-                            let axis_l2_scale = |axis, extent| axis_touched_extent(axis, extent) as f64 / f64::from(extent);
-                            let l2_scale = axis_l2_scale(row_ax, tile_rows) * axis_l2_scale(col_ax, columns);
-                            out.side_bytes += bytes * l2_scale;
-                            let l1_per_elem = if held[idx] {
-                                per_element
-                            } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
-                                vector_share * bytes / 16.0 + (1.0 - vector_share)
-                            } else {
-                                1.0
-                            };
-                            out.l1_stall_ops = out.l1_stall_ops.max(l1_per_elem);
-                            if l2_miss_frac > 0.0 {
-                                // Plain global loads fetch individual sectors. In
-                                // particular, a warp loading four F32 columns per
-                                // lane can touch four sectors of the same line.
-                                let sectors = column_sectors(col_ax, columns, side.dtype.bytes());
-                                let l2_per_elem = sectors as f64 / f64::from(columns);
-                                out.l2_stall_ops += l2_miss_frac * l2_per_elem.min(l1_per_elem);
-                            }
+                        out.l1_stall_ops = out.l1_stall_ops.max(l1_per_elem);
+                        if l2_miss_frac > 0.0 {
+                            // Plain global loads fetch individual sectors. In
+                            // particular, a warp loading four F32 columns per
+                            // lane can touch four sectors of the same line.
+                            let sectors = column_sectors(col_ax, columns, side.dtype.bytes());
+                            let l2_per_elem = sectors as f64 / f64::from(columns);
+                            out.l2_stall_ops += l2_miss_frac * l2_per_elem.min(l1_per_elem);
                         }
                     }
-                    Node::Lane(_) | Node::Constant(_) | Node::Integer(_) => {}
                 }
             }
             out
@@ -1552,6 +1629,9 @@ fn gemm_work(
         .is_some_and(|t| t.spec().store_latency().is_some());
     let mut chains = gemm_chains(req, plan, family, reads, drain, store_priced)?;
     chains.extend(extra_prod_chains);
+    if let Some(ring_svc) = tma_ring_service(req, plan, facts, reads, b_kn, programs, resident) {
+        chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
+    }
     if let Some(prod_chain) = staged_producer_chain(
         facts,
         programs,
@@ -1580,26 +1660,244 @@ fn gemm_work(
     })
 }
 
-fn gemm_launch_geometry_with_hooks(
+/// Actual per-operand TMA issue flags matching `ring.rs` (`GatheredRows` uses `TMA gather4` when
+/// `blackwell_gmm_a_gather4` holds, otherwise stages A via the copier) and `TgmmLoads::planned`.
+fn blackwell_actual_tma(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    reads: GemmReads,
+) -> (bool, bool) {
+    match req.kind {
+        GemmKernelKind::GroupedTgmm => match TgmmLoads::planned(*req, *plan, reads) {
+            TgmmLoads::KMajor => (true, true),
+            TgmmLoads::MnMajor { a, b } => (a.tma, b.tma),
+            TgmmLoads::Transposed => (false, false),
+        },
+        GemmKernelKind::GroupedGmm
+            if matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows) =>
+        {
+            (crate::codegen::gemm::plan::blackwell_gmm_a_gather4(*req, *plan), plan.b_uses_tma)
+        }
+        _ => (plan.uses_tma, plan.b_uses_tma),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TmaRingService {
+    seconds: f64,
+    #[cfg(test)]
+    load_busy_s: f64,
+    ring_starved: bool,
+}
+
+/// Steady-state TMA ring service lower bound (`Pipeline.lean`: `max(load_busy, mma_busy,
+/// (load_done + mma_done) / stages)` per K-step plus exposed tile-end sync drain) for a Blackwell
+/// `tcgen05` TMA pipeline, derived from `facts.ring` (`nvgpu-lean` L2/TMA/tensor capacities) and
+/// separate L2 boost vs SM loaded clock domains. Uses `blackwell_actual_tma` so `GatheredRows` A
+/// and non-TMA operands charge raw L2 bytes without TMA issue throttling, applies the per-SM TMA
+/// cap divided by `ctas_per_sm` across all occupancy tiers, separates NVFP4 K96 full triples from
+/// K64 remainder steps per split, and amortizes tile-end drain across double-buffered persistent
+/// TMEM turns (`plan.tmem_turns > 1`).
+fn tma_ring_service(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
-    (reads, read_hooks): (GemmReads, OperandReadHooks<'_>),
+    reads: GemmReads,
     b_kn: bool,
-    drain: DrainMode,
-) -> Option<(Work, (i64, i64, u32, u32))> {
-    if req.kind.is_gemv() {
-        let work = gemv_work(req, plan, facts, reads, read_hooks)?;
-        let threads = plan.threads_per_block;
-        let resident = if req.kind.is_gemv_merge() {
-            facts.resident_threads / threads
-        } else {
-            gemv_resident(*facts, threads, gemv_registers(plan.tile_m, plan.tile_k, req.scale_mode))
-        };
-        return Some((work, (plan.active_ctas.into(), resident.into(), threads, 0)));
+    programs: i64,
+    resident: i64,
+) -> Option<TmaRingService> {
+    let exec_family = plan.exec_family();
+    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !matches!(
+            req.kind,
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+        )
+        || req.scale_mode.is_weight_only()
+    {
+        return None;
     }
-    let clusters = gemm_tiles(req, plan)?;
-    let programs = i64::try_from(clusters * u64::from(plan.cluster_ctas)).ok()?;
+    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
+    if !(a_tma || b_tma) {
+        return None;
+    }
+    let ring = facts.ring?;
+    let target = priced_target(facts).ok()?;
+    let pinned = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for);
+    let boost_clock_hz = pinned
+        .and_then(|p| p.clock_mhz)
+        .filter(|&m| m > 0.0)
+        .map(|m| m * 1e6)
+        .or_else(|| target.spec().clock_hz.filter(|&c| c > 0.0))?;
+    let loaded_clock_hz = target
+        .spec()
+        .loaded_clock_hz()
+        .filter(|&c| c > 0.0)
+        .unwrap_or(boost_clock_hz);
+    let sms = facts.multiprocessors.max(1);
+    let wave_ctas = i64::from(sms).saturating_mul(resident.max(1)).max(1);
+    let active_ctas = programs.clamp(1, wave_ctas) as u64;
+    let ctas_per_sm = active_ctas.div_ceil(u64::from(sms)).max(1);
+    let l2_total_per_kcycle = pinned
+        .and_then(|p| p.l2_resource)
+        .and_then(|(inst, units, cyc)| {
+            (u128::from(inst) * u128::from(units) * 1000).checked_div(u128::from(cyc))
+        })
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| u64::from(ring.copy_bytes_per_kcycle) * u64::from(sms));
+    let l2_per_cta_kcycle = (l2_total_per_kcycle / active_ctas).max(1);
+    let tma_per_cta_kcycle = pinned.and_then(|p| match (p.tma_issue_bytes_per_sec, p.clock_mhz) {
+        (Some(bps), Some(mhz)) if bps > 0.0 && mhz > 0.0 => {
+            let per_sm = (bps / (mhz * 1e3)).floor() as u64;
+            (per_sm > 0).then_some((per_sm / ctas_per_sm).max(1))
+        }
+        _ => None,
+    });
+
+    let cta_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let local_a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan);
+    let local_b_rows = plan.tile_n / cta_div;
+    let placed_row = u64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
+    let raw_row = |raw: Option<RawOperand>| -> Option<u64> {
+        match raw {
+            Some(r) => Some(u64::from(r.row_bytes(plan.tile_k)?)),
+            None => Some(placed_row),
+        }
+    };
+    let mut tma_bytes = 0u64;
+    let mut raw_l2_bytes = 0u64;
+    for (uses_tma, rows, raw) in [
+        (a_tma, u64::from(local_a_rows), reads.a),
+        (b_tma, u64::from(local_b_rows), reads.b),
+    ] {
+        let bytes = if uses_tma { rows * placed_row } else { rows * raw_row(raw)? };
+        raw_l2_bytes = raw_l2_bytes.saturating_add(bytes);
+        if uses_tma {
+            tma_bytes = tma_bytes.saturating_add(bytes);
+        }
+    }
+    let scale_bytes = u64::from(
+        crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
+            *req,
+            exec_family,
+            plan.uses_tma,
+            plan.tile_n,
+            plan.tile_k,
+        ),
+    );
+    raw_l2_bytes = raw_l2_bytes.saturating_add(scale_bytes);
+    if raw_l2_bytes == 0 {
+        return None;
+    }
+
+    let l2_busy = crate::codegen::legalize::div_ceil_u64(
+        raw_l2_bytes.saturating_mul(1000),
+        l2_per_cta_kcycle,
+    );
+    let tma_busy = match tma_per_cta_kcycle {
+        Some(rate) if tma_bytes > 0 => {
+            crate::codegen::legalize::div_ceil_u64(tma_bytes.saturating_mul(1000), rate)
+        }
+        _ => 0,
+    };
+    let load_busy_cycles = l2_busy.max(tma_busy);
+    let load_done_cycles = load_busy_cycles.saturating_add(u64::from(ring.copy_latency_cycles));
+    let mut load_busy_s = (load_busy_cycles as f64) / boost_clock_hz;
+    let mut load_done_s = (load_done_cycles as f64) / boost_clock_hz;
+    let gather4_insts: u64 = match req.kind {
+        GemmKernelKind::GroupedGmm if crate::codegen::gemm::plan::blackwell_gmm_a_gather4(*req, *plan) => {
+            let row_b = u64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
+            let atom_b = u64::from(crate::codegen::tma::tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k).max(1));
+            let atoms = row_b.div_ceil(atom_b).max(1);
+            u64::from(local_a_rows / 4) * atoms
+        }
+        GemmKernelKind::GroupedTgmm => match TgmmLoads::planned(*req, *plan, reads) {
+            TgmmLoads::MnMajor { a, b } => {
+                let mut n = 0u64;
+                for (rows, cols) in [(a, plan.tile_m / cta_div), (b, plan.tile_n / cta_div)] {
+                    if rows.gather4 {
+                        let col_b = u64::from(req.dtype.checked_tile_bytes(cols)?);
+                        let atom_b = u64::from(crate::codegen::tma::tma_atom_bytes(req.dtype, rows.swizzle, cols).max(1));
+                        n += u64::from(plan.tile_k / 4) * col_b.div_ceil(atom_b).max(1);
+                    }
+                }
+                n
+            }
+            _ => 0,
+        },
+        _ => 0,
+    };
+    if gather4_insts > 0
+        && let Some((g4_fixed, g4_per_inst)) = target.spec().gather_latency()
+    {
+        let g4_busy = (gather4_insts as f64) * g4_per_inst * (ctas_per_sm as f64);
+        if g4_busy > load_busy_s {
+            load_busy_s = g4_busy;
+        }
+        load_done_s = load_done_s.max(g4_fixed + g4_busy);
+    }
+
+    let local_m = u64::from(plan.tile_m / cta_div);
+    let base_macs = local_m * u64::from(plan.tile_n) * u64::from(plan.tile_k);
+    let bits = u64::from(req.dtype.element_bits());
+    let eff_macs_16 = (u64::from(ring.macs_per_cycle_16) / ctas_per_sm).max(1);
+    let per_cycle_slots = eff_macs_16 * 16;
+    let k_unit = req.dtype.tcgen05_k();
+    let k_insts = u64::from((plan.tile_k / k_unit).max(1));
+    let min_inst_cyc = u64::from(
+        pinned.and_then(|p| p.tensor_tcgen05_min_cycles).unwrap_or(0),
+    );
+    let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
+
+    let step_timing = |macs: u64, inst_num: u64, inst_den: u64| -> (f64, bool) {
+        let mac_cyc =
+            crate::codegen::legalize::div_ceil_u64(macs.saturating_mul(bits), per_cycle_slots);
+        let min_cyc = min_inst_cyc
+            .saturating_mul(ctas_per_sm)
+            .saturating_mul(inst_num)
+            .div_ceil(inst_den.max(1));
+        let mma_busy_s = (mac_cyc.max(min_cyc) as f64) / loaded_clock_hz;
+        let busy_s = load_busy_s.max(mma_busy_s);
+        let ring_fill_s = (load_done_s + mma_busy_s + drain_s) / f64::from(plan.stages.max(1));
+        (busy_s.max(ring_fill_s), ring_fill_s > busy_s)
+    };
+
+    let k_steps = gemm_cta_k_steps(req, plan);
+    if k_steps == 0 {
+        return None;
+    }
+    let is_k96 = matches!(req.dtype, MmaDType::NvFp4 | MmaDType::MxFp4)
+        && crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
+    let triple_steps = if is_k96 { (k_steps / 3) * 3 } else { 0 };
+    let rem_steps = k_steps - triple_steps;
+    let (k64_s, k64_starved) = step_timing(base_macs, k_insts, 1);
+    let (k96_s, k96_starved) = if triple_steps > 0 {
+        step_timing(base_macs.saturating_mul(2).div_ceil(3), k_insts.saturating_mul(2), 3)
+    } else {
+        (0.0, false)
+    };
+    let loop_s = f64::from(triple_steps) * k96_s + f64::from(rem_steps) * k64_s;
+    let total_tiles = gemm_tiles(req, plan)?;
+    let active_clusters = (plan.active_ctas / cta_div).max(1);
+    let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
+    let drain_share = if plan.tmem_turns > 1 { 1.0 / tiles_per_cta } else { 1.0 };
+    let ring_starved = k_steps > plan.stages
+        && ((triple_steps > 0 && k96_starved) || (rem_steps > 0 && k64_starved));
+    Some(TmaRingService {
+        seconds: loop_s + drain_share * drain_s,
+        #[cfg(test)]
+        load_busy_s,
+        ring_starved,
+    })
+}
+
+fn gemm_resident_ctas(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    reads: GemmReads,
+) -> i64 {
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let cta_smem = u64::from(plan.smem_bytes) + u64::from(facts.reserved_smem_per_cta);
     let by_memory = u64::from(facts.smem_per_sm)
@@ -1607,13 +1905,17 @@ fn gemm_launch_geometry_with_hooks(
         .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
     let (by_regs, by_tmem) = match facts.family {
         _ if req.scale_mode.is_weight_only() => (
-            weight_only_ctas_per_sm(facts.max_smem_bytes, plan.smem_bytes, plan.threads_per_block), u32::MAX,
+            weight_only_ctas_per_sm(facts.max_smem_bytes, plan.smem_bytes, plan.threads_per_block),
+            u32::MAX,
         ),
         NvidiaIsaFamily::HopperWgmmaTma => {
-            let (prod_regs, cons_regs) = crate::codegen::gemm::persistent::hopper_gemm_setmaxnreg_budgets(
-                plan.warpgroups, reads.a.is_some() || reads.b.is_some(),
-                req.scale_mode == GemmScaleMode::StepScales1x128, plan.tile_n,
-            );
+            let (prod_regs, cons_regs) =
+                crate::codegen::gemm::persistent::hopper_gemm_setmaxnreg_budgets(
+                    plan.warpgroups,
+                    reads.a.is_some() || reads.b.is_some(),
+                    req.scale_mode == GemmScaleMode::StepScales1x128,
+                    plan.tile_n,
+                );
             let cta_regs = 128u32
                 .saturating_mul(prod_regs)
                 .saturating_add(plan.warpgroups.saturating_mul(128).saturating_mul(cons_regs));
@@ -1636,8 +1938,35 @@ fn gemm_launch_geometry_with_hooks(
     };
     // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
     // multiprocessor than it gives one, though more would fit.
-    let launched = if plan.persistent { plan.active_ctas.div_ceil(facts.multiprocessors.max(1)) } else { u32::MAX };
-    let resident = i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).max(1));
+    let launched = if plan.persistent {
+        plan.active_ctas.div_ceil(facts.multiprocessors.max(1))
+    } else {
+        u32::MAX
+    };
+    i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).max(1))
+}
+
+fn gemm_launch_geometry_with_hooks(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    (reads, read_hooks): (GemmReads, OperandReadHooks<'_>),
+    b_kn: bool,
+    drain: DrainMode,
+) -> Option<(Work, (i64, i64, u32, u32))> {
+    if req.kind.is_gemv() {
+        let work = gemv_work(req, plan, facts, reads, read_hooks)?;
+        let threads = plan.threads_per_block;
+        let resident = if req.kind.is_gemv_merge() {
+            facts.resident_threads / threads
+        } else {
+            gemv_resident(*facts, threads, gemv_registers(plan.tile_m, plan.tile_k, req.scale_mode))
+        };
+        return Some((work, (plan.active_ctas.into(), resident.into(), threads, 0)));
+    }
+    let clusters = gemm_tiles(req, plan)?;
+    let programs = i64::try_from(clusters * u64::from(plan.cluster_ctas)).ok()?;
+    let resident = gemm_resident_ctas(req, plan, facts, reads);
     let work = gemm_work(req, plan, facts, (reads, read_hooks), b_kn, drain, [programs, resident])?;
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
@@ -2121,9 +2450,16 @@ fn rank_dense_gemm_tiles_pass(
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
-        let hopper_drains = hopper_drains_each_step(&req, plan, plan.exec_family());
+        let clusters = gemm_tiles(&req, plan).unwrap_or(1);
+        let progs = i64::try_from(clusters.saturating_mul(u64::from(plan.cluster_ctas)))
+            .unwrap_or(i64::MAX);
+        let res = gemm_resident_ctas(&req, plan, facts, reads);
+        let bw_ring_starved = tma_ring_service(&req, plan, facts, reads, b_layout.0, progs, res)
+            .is_some_and(|svc| svc.ring_starved);
+        let ring_starved =
+            hopper_drains_each_step(&req, plan, plan.exec_family()) || bw_ring_starved;
         let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
-        (hopper_drains, std::cmp::Reverse(in_flight_k), k_steps)
+        (ring_starved, std::cmp::Reverse(in_flight_k), k_steps)
     };
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
     let price = |tile: &GemmLaunchPlan| product_price(
@@ -3905,6 +4241,7 @@ pub enum RowPriceSpec {
         decoded_dtype: Option<ReductionIoDType>,
         kept_dtype: Option<ReductionIoDType>,
         scale_group_blocks: u32,
+        prologue: BlockQuantizePriceOpts,
     },
     Router(RouterSpec, RouterOptions),
     GatherRow(GatherRowSpec),
@@ -3969,12 +4306,14 @@ impl RowPriceSpec {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                prologue,
             } => Self::BlockQuantize {
                 spec: BlockQuantizeSpec { threads_per_block: threads, ..spec },
                 input_parts,
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                prologue,
             },
             Self::Router(spec, opts) => {
                 Self::Router(RouterSpec { threads_per_block: threads, ..spec }, opts)
@@ -4672,6 +5011,7 @@ fn row_launch_work(
             decoded_dtype,
             kept_dtype,
             scale_group_blocks,
+            prologue,
         } => {
             let group_blocks = if scale_group_blocks == 0 { 1 } else { scale_group_blocks };
             let base_spec = BlockQuantizeSpec {
@@ -4706,7 +5046,8 @@ fn row_launch_work(
             } else {
                 copies * (elems * code_bytes_per_elem + elems / block_sz)
             };
-            let device_bytes = parts * elems * elem + out_bytes + kept_bytes;
+            let device_bytes =
+                parts * elems * elem + out_bytes + kept_bytes + prologue.prologue_side_bytes as f64;
             let (programs, shared, shared_traffic) = if spec.dual_orientation {
                 let p = i64::from(rows.div_ceil(32)) * i64::from(cols.div_ceil(32));
                 (p, BLOCK_QUANT_DUAL_SMEM_BYTES, elems * 8.0)
@@ -4721,9 +5062,18 @@ fn row_launch_work(
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes: shared_traffic,
-                operations: elems * (5.0 * copies + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }),
-                exponentials: if spec.fused_gated_swiglu { elems } else { 0.0 },
-                conversions: elems * (2.0 * copies + if elem < 4.0 { parts } else { 0.0 }),
+                operations: elems
+                    * (5.0 * copies
+                        + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }
+                        + f64::from(prologue.prologue_fp_ops)),
+                exponentials: elems
+                    * (if spec.fused_gated_swiglu { 1.0 } else { 0.0 }
+                        + f64::from(prologue.prologue_special_ops)),
+                integer_operations: elems * f64::from(prologue.prologue_int_ops),
+                conversions: elems
+                    * (2.0 * copies
+                        + if elem < 4.0 { parts } else { 0.0 }
+                        + f64::from(prologue.prologue_convs)),
                 shuffles: elems * 4.0 * copies,
                 kernels: 1.0,
                 ..Work::default()
@@ -5289,6 +5639,13 @@ mod tests {
         assert_eq!(values.l2_bytes - codes.l2_bytes, as_values - as_codes);
         assert_eq!(values.device_bytes - codes.device_bytes, 1.5 * f64::from(req.n * req.k));
         assert_eq!(values.shared_bytes - codes.shared_bytes, 2.0 * (as_values - as_codes));
+        let svc_codes = tma_ring_service(&req, &plan, &b200, packed, false, 148, 1).unwrap();
+        let svc_values = tma_ring_service(&req, &plan, &b200, stored, false, 148, 1).unwrap();
+        assert!(
+            svc_codes.seconds < svc_values.seconds,
+            "4-bit packed B raw L2 bytes must yield strictly lower ring service ({}) than BF16 ({})",
+            svc_codes.seconds, svc_values.seconds,
+        );
     }
 
     #[test]
@@ -5941,6 +6298,27 @@ mod tests {
         }
     }
 
+    fn block_quantize_spec(sm: TargetSm, threads_per_block: u32) -> BlockQuantizeSpec {
+        BlockQuantizeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block,
+        }
+    }
+
     #[test]
     fn every_rows_family_quotes_above_physics_and_picks_cheapest_threads() {
         for sm in [
@@ -6153,28 +6531,12 @@ mod tests {
             if facts.supports_fp8 {
                 cases.push((
                     RowPriceSpec::BlockQuantize {
-                        spec: BlockQuantizeSpec {
-                            target_sm: sm,
-                            io_dtype: ReductionIoDType::Bf16,
-                            format: BlockQuantFormat::MxFp8,
-                            transpose: false,
-                            tiled_scales: false,
-                            dual_orientation: false,
-                            tiled_scales_col: false,
-                            batched: false,
-                            has_live: false,
-                            rounded_to: None,
-                            dynamic_tensor_scale: false,
-                            fused_gated_swiglu: false,
-                            keep_activation: false,
-                            accurate: false,
-                            uses_pdl: false,
-                            threads_per_block: 0,
-                        },
+                        spec: block_quantize_spec(sm, 0),
                         input_parts: 1,
                         decoded_dtype: None,
                         kept_dtype: None,
                         scale_group_blocks: 1,
+                        prologue: BlockQuantizePriceOpts::default(),
                     },
                     1024,
                     4096,
@@ -6325,6 +6687,7 @@ mod tests {
                 decoded_dtype: None,
                 kept_dtype: None,
                 scale_group_blocks: 4,
+                prologue: BlockQuantizePriceOpts::default(),
             },
             1024,
             2048,
@@ -6332,6 +6695,61 @@ mod tests {
         )
         .unwrap();
         assert!(bq_g4.requested_threads() >= 128 && bq_g4.requested_threads().is_multiple_of(128));
+        // Direct witness that `block_quantize_price_opts` bills side bytes, per-element hook work
+        // (`rsqrt`, 2x `mul`), narrow side loads, and final narrow BF16 output rounding.
+        {
+            let mut hb = crate::codegen::hooks::Builder::new(1);
+            let s_msq = hb.declare(HookDtype::F32, crate::codegen::hooks::Index::ROW).unwrap();
+            let s_w = hb.declare(HookDtype::Bf16, crate::codegen::hooks::Index::COL).unwrap();
+            let x = hb.lane(0).unwrap();
+            let msq = hb.read(s_msq).unwrap();
+            let inv = hb.unary(Unary::Rsqrt, msq).unwrap();
+            let w = hb.read(s_w).unwrap();
+            let scaled = hb.binary(Binary::Mul, x, inv).unwrap();
+            let y = hb.binary(Binary::Mul, scaled, w).unwrap();
+            hb.output(y, HookDtype::Bf16).unwrap();
+            let prog = hb.finish().unwrap();
+            let pro_opts = block_quantize_price_opts(Some(&prog), 512, 1024);
+            assert_eq!(pro_opts.prologue_side_bytes, 512 * 4 + 1024 * 2);
+            assert_eq!(pro_opts.prologue_fp_ops, 2);
+            assert_eq!(pro_opts.prologue_special_ops, 1);
+            // 1 narrow BF16 side load (`s_w`) + 1 final BF16 output round.
+            assert_eq!(pro_opts.prologue_convs, 2);
+            let bq_spec = block_quantize_spec(TargetSm::Sm103a, 128);
+            let (w_bare, ..) = row_launch_work(
+                RowPriceSpec::BlockQuantize {
+                    spec: bq_spec,
+                    input_parts: 1,
+                    decoded_dtype: None,
+                    kept_dtype: None,
+                    scale_group_blocks: 1,
+                    prologue: BlockQuantizePriceOpts::default(),
+                },
+                512,
+                1024,
+                &sm103,
+            )
+            .unwrap();
+            let (w_pro, ..) = row_launch_work(
+                RowPriceSpec::BlockQuantize {
+                    spec: bq_spec,
+                    input_parts: 1,
+                    decoded_dtype: None,
+                    kept_dtype: None,
+                    scale_group_blocks: 1,
+                    prologue: pro_opts,
+                },
+                512,
+                1024,
+                &sm103,
+            )
+            .unwrap();
+            let elems = 512.0 * 1024.0;
+            assert_eq!(w_pro.device_bytes - w_bare.device_bytes, (512 * 4 + 1024 * 2) as f64);
+            assert_eq!(w_pro.operations - w_bare.operations, 2.0 * elems);
+            assert_eq!(w_pro.exponentials - w_bare.exponentials, elems);
+            assert_eq!(w_pro.conversions - w_bare.conversions, 2.0 * elems);
+        }
         let rm_best = cheapest_row_spec(
             RowPriceSpec::RowMap {
                 spec: RowMapSpec {
@@ -7919,12 +8337,8 @@ mod tests {
             let p128 = crate::codegen::gemm::plan::derive_gemm_plan(r128, sm_facts).unwrap();
             let c64 = gemm_chains(&r64, &p64, sm_facts.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
             let c128 = gemm_chains(&r128, &p128, sm_facts.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+            assert_eq!(c64.products, c128.products);
             assert_eq!(c64.columns, c128.columns);
-            if matches!(sm_facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                assert_eq!((c64.products, c128.products), (1.0, 1.0));
-            } else {
-                assert_eq!(c64.products, 2.0 * c128.products);
-            }
         }
         let h_st3 = GemmPlanRequest {
             persistent: true, uses_pdl: false,
@@ -8168,5 +8582,83 @@ mod tests {
         let prod_gath = w_gath.chains.iter().find(|c| c.seconds > 0.0).unwrap();
         let prod_nongath = w_nongath.chains.iter().find(|c| c.seconds > 0.0).unwrap();
         assert_eq!(prod_gath.seconds, prod_nongath.seconds);
+
+        // 8. Direct `tma_ring_service` witnesses:
+        // (a) NVFP4 K96 discounts full triples (K=768) without discounting K=256/512 K64 remainders.
+        let fp4_req = |k: u32| GemmPlanRequest {
+            dtype: MmaDType::NvFp4, output_dtype: GemmOutputDType::Bf16,
+            scale_mode: GemmScaleMode::BlockScaledNvFp4, persistent: true, uses_pdl: false,
+            requested_tile_m: 256, requested_tile_n: 256, requested_tile_k: 256,
+            ..request(4096, 4096, k)
+        };
+        let p_k256 = crate::codegen::gemm::plan::derive_gemm_plan(fp4_req(256), b300).unwrap();
+        let p_k512 = crate::codegen::gemm::plan::derive_gemm_plan(fp4_req(512), b300).unwrap();
+        let p_k768 = crate::codegen::gemm::plan::derive_gemm_plan(fp4_req(768), b300).unwrap();
+        let p_k1024 = crate::codegen::gemm::plan::derive_gemm_plan(fp4_req(1024), b300).unwrap();
+        let s256 = tma_ring_service(&fp4_req(256), &p_k256, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
+        let s512 = tma_ring_service(&fp4_req(512), &p_k512, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
+        let s768 = tma_ring_service(&fp4_req(768), &p_k768, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
+        let s1024 = tma_ring_service(&fp4_req(1024), &p_k1024, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
+        let k64_step = s512 - s256;
+        let tail_step = s1024 - s768;
+        assert!((tail_step - k64_step).abs() <= 1e-12, "K=1024 tail ({tail_step}) must match K64 step ({k64_step})");
+        assert!(s768 - s256 < 2.0 * k64_step, "K=768 full triple must discount below 3x K64 steps");
+
+        // (b) Partial resident wave (`persistent: false`, `stages: 3`, actual `gemm_resident_ctas == 2`)
+        //     enforces per-SM TMA cap / 2 at 149 CTAs on 148 B300 SMs (252.5 ns/step > 239.7 ns MMA >
+        //     231.6 ns L2 share), and an underfilled wave (32 CTAs, actual `gemm_resident_ctas == 1`)
+        //     separates Dense TMA (A+B via TMA -> 126.2 ns/step TMA-capped) from hooked non-TMA A
+        //     (only B via TMA -> 94.7 ns/step TMA load) and verifies Blackwell `TMA gather4` pricing.
+        let pw_req = GemmPlanRequest {
+            persistent: false, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 192,
+            requested_tile_k: 64, requested_stages: 3, ..request(64, 149 * 192, 4096)
+        };
+        let pw_plan = crate::codegen::gemm::plan::derive_gemm_plan(pw_req, b300).unwrap();
+        let pw_res = gemm_resident_ctas(&pw_req, &pw_plan, &b300, GemmReads::NONE);
+        assert_eq!(pw_res, 2, "nonpersistent 3-stage 64x192x64 must actually fit 2 resident CTAs/SM");
+        let svc_148 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 148, pw_res).unwrap();
+        let svc_149 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 149, pw_res).unwrap();
+        let l2_only_149 = 32_768.0 / (21_081_600_000_000.0 / 149.0);
+        assert!(
+            svc_149.load_busy_s > l2_only_149 + 15e-9 && svc_149.load_busy_s > svc_148.load_busy_s + 15e-9,
+            "149 CTAs on 148 SMs (2 CTAs on busiest SM) must enforce per-SM TMA cap / 2: 149={svc_149:?}, 148={svc_148:?}, l2_only={l2_only_149}",
+        );
+        let uf_dense_req = GemmPlanRequest {
+            persistent: true, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 192,
+            requested_tile_k: 64, ..request(64, 32 * 192, 4096)
+        };
+        let uf_hook_reads = GemmReads { a: Some(RawOperand::Elements(MmaDType::Bf16)), b: None };
+        let uf_gath_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm, groups: 1,
+            gather_mode: GemmGatherMode::GatheredRows, ..uf_dense_req
+        };
+        let uf_dense_plan = crate::codegen::gemm::plan::derive_gemm_plan(uf_dense_req, b300).unwrap();
+        let (uf_hook_plan, _) = derive_gemm_plan_for_layout(uf_dense_req, b300, (false, 1), uf_hook_reads).unwrap();
+        let uf_gath_plan = crate::codegen::gemm::plan::derive_gemm_plan(uf_gath_req, b300).unwrap();
+        assert!(!uf_hook_plan.uses_tma && uf_hook_plan.b_uses_tma);
+        assert!(crate::codegen::gemm::plan::blackwell_gmm_a_gather4(uf_gath_req, uf_gath_plan));
+        let uf_res = gemm_resident_ctas(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE);
+        assert_eq!(uf_res, 1);
+        let svc_32_dense = tma_ring_service(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
+        let svc_32_hook = tma_ring_service(&uf_dense_req, &uf_hook_plan, &b300, uf_hook_reads, false, 32, uf_res).unwrap();
+        let svc_32_gath = tma_ring_service(&uf_gath_req, &uf_gath_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
+        assert!(
+            svc_32_dense.load_busy_s > svc_32_hook.load_busy_s + 25e-9
+                && svc_32_gath.load_busy_s >= svc_32_dense.load_busy_s,
+            "underfilled wave must exclude non-TMA A from TMA cap and charge gather4 on gathered GMM: dense={svc_32_dense:?}, hook={svc_32_hook:?}, gath={svc_32_gath:?}",
+        );
+
+        // (c) Double-buffered persistent TMEM (`tmem_turns == 2`) amortizes tile-end drain across tiles_per_cta.
+        let db_2tiles = GemmPlanRequest {
+            persistent: true, uses_pdl: false, requested_tile_m: 256, requested_tile_n: 256,
+            requested_tile_k: 64, ..request(4096, 2048, 1024)
+        };
+        let db_4tiles = GemmPlanRequest { m: 4096, n: 4096, ..db_2tiles };
+        let p_db2 = crate::codegen::gemm::plan::derive_gemm_plan(db_2tiles, b300).unwrap();
+        let p_db4 = crate::codegen::gemm::plan::derive_gemm_plan(db_4tiles, b300).unwrap();
+        assert_eq!((p_db2.tmem_turns, p_db4.tmem_turns), (2, 2));
+        let s_db2 = tma_ring_service(&db_2tiles, &p_db2, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
+        let s_db4 = tma_ring_service(&db_4tiles, &p_db4, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
+        assert!(s_db4 < s_db2, "4-tile double-buffered TMEM ({s_db4}) must expose less per-tile drain than 2-tile ({s_db2})");
     }
 }

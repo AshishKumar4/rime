@@ -12,7 +12,9 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec, gated_read_price_opts};
+use rime_ptx::codegen::cost::{
+    RowPriceSpec, block_quantize_price_opts, cheapest_row_spec, gated_read_price_opts,
+};
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -626,6 +628,7 @@ impl Stage4RowsPlan {
                 }
                 Self::BlockQuantize {
                     spec,
+                    prologue,
                     input_parts,
                     decoded_dtype,
                     kept_dtype,
@@ -652,6 +655,7 @@ impl Stage4RowsPlan {
                             decoded_dtype: *decoded_dtype,
                             kept_dtype: *kept_dtype,
                             scale_group_blocks: *scale_group_blocks,
+                            prologue: block_quantize_price_opts(prologue.as_ref(), rows, cols),
                         },
                         rows,
                         cols,
