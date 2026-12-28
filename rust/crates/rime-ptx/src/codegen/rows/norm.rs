@@ -60,6 +60,27 @@ pub struct RowNormBwdPlan {
     pub warp_per_row: bool,
 }
 
+/// Unified forward row-norm launch geometry, SMEM staging, and fast-path eligibility shared across
+/// pricing (`codegen::cost`), ABI planning, and PTX emission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowNormFwdPlan {
+    pub launch: RowLaunchPlan,
+    pub warp_per_row: bool,
+    pub single_reg_eligible: bool,
+    pub single_reg_col_align: u32,
+    pub single_reg: bool,
+}
+
+impl RowNormFwdPlan {
+    /// Whether the single-register multi-warp fast path activates at runtime for width `cols`.
+    pub const fn single_reg_at_cols(self, cols: u32) -> bool {
+        self.single_reg_eligible
+            && cols > 0
+            && cols <= self.launch.threads_per_block * self.launch.vec_elems
+            && cols.is_multiple_of(self.single_reg_col_align)
+    }
+}
+
 /// Whether a forward row-norm launch uses the zero-SMEM multi-row warp-per-row fast path.
 pub const fn row_norm_fwd_warp_per_row(spec: RowNormSpec, opts: RowNormPriceOpts) -> bool {
     let row_bytes = (spec.row_width_hint as u64) * (spec.io_dtype.element_bytes() as u64);
@@ -68,6 +89,79 @@ pub const fn row_norm_fwd_warp_per_row(spec: RowNormSpec, opts: RowNormPriceOpts
         && !opts.has_total
         && !opts.has_epilogue_hook
         && matches!(spec.epilogue, RowNormEpilogue::Plain | RowNormEpilogue::StatsOnly)
+}
+
+/// Single source of truth for forward row-norm launch geometry, SMEM staging, and single-register
+/// fast-path eligibility shared across pricing (`codegen::cost`), ABI planning, and PTX emission.
+pub const fn derive_row_norm_fwd_plan(
+    spec: RowNormSpec,
+    opts: RowNormPriceOpts,
+    facts: NvidiaTargetFacts,
+) -> Result<RowNormFwdPlan, RowSpecError> {
+    let mut launch = match validate_row_norm_spec(spec, facts) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let warp_per_row = row_norm_fwd_warp_per_row(spec, opts);
+    let io_bytes = spec.io_dtype.element_bytes();
+    let out_bytes = opts.out_dtype(spec).element_bytes();
+    let w_bytes = opts.weight_dtype(spec).element_bytes();
+    let g_bytes = opts.gate_dtype(spec).element_bytes();
+    let br_bytes = opts.branch_dtype(spec).element_bytes();
+    let mut min_op_bytes = io_bytes;
+    if out_bytes < min_op_bytes {
+        min_op_bytes = out_bytes;
+    }
+    if spec.has_weight && w_bytes < min_op_bytes {
+        min_op_bytes = w_bytes;
+    }
+    if spec.gate_form.is_gated() && g_bytes < min_op_bytes {
+        min_op_bytes = g_bytes;
+    }
+    if !matches!(spec.residual, ResidualMode::None) && br_bytes < min_op_bytes {
+        min_op_bytes = br_bytes;
+    }
+    let single_reg_col_align = if io_bytes == 4 && min_op_bytes == 2 {
+        8
+    } else {
+        16 / io_bytes
+    };
+    let single_reg_eligible = !warp_per_row
+        && !opts.has_total
+        && !matches!(
+            spec.epilogue,
+            RowNormEpilogue::StatsOnly | RowNormEpilogue::RowQuantizeFp8E4M3
+        )
+        && !(spec.accurate && matches!(spec.kind, RowNormKind::LayerNorm))
+        && !opts.has_epilogue_hook;
+    let single_reg = single_reg_eligible
+        && spec.row_width_hint > 0
+        && spec.row_width_hint <= launch.threads_per_block * launch.vec_elems
+        && spec.row_width_hint.is_multiple_of(single_reg_col_align);
+    if warp_per_row {
+        // Multi-row-per-CTA warp-resident path: one warp owns one row with zero SMEM and zero CTA barriers.
+        launch.reduce_scratch_bytes = 0;
+        launch.stage_smem_bytes = 0;
+        launch.total_smem_bytes = 0;
+        launch.min_cta_per_sm = if launch.threads_per_block <= 512
+            && launch.threads_per_block * 2 <= facts.resident_threads
+        {
+            2u32
+        } else {
+            1u32
+        };
+    } else if opts.has_total || single_reg {
+        // Supplied `total` or eligible single-register multi-warp forward needs no row staging SMEM.
+        launch.stage_smem_bytes = 0;
+        launch.total_smem_bytes = launch.reduce_scratch_bytes;
+    }
+    Ok(RowNormFwdPlan {
+        launch,
+        warp_per_row,
+        single_reg_eligible,
+        single_reg_col_align,
+        single_reg,
+    })
 }
 
 /// Single source of truth for backward row-norm launch geometry, SMEM staging, and WPR eligibility
@@ -566,55 +660,25 @@ fn emit_u32_div_or_rem_const(
     }
 }
 
-fn row_norm_fwd_can_single_reg(spec: RowNormSpec, ops: RowNormOperands<'_>) -> bool {
-    !ops.has_total
-        && !matches!(spec.epilogue, RowNormEpilogue::StatsOnly | RowNormEpilogue::RowQuantizeFp8E4M3)
-        && !spec.accurate
-        && ops.epilogue_hook.is_none()
-}
-
 fn plan_row_norm_fwd_inner(
     spec: RowNormSpec,
     ops: RowNormOperands<'_>,
     facts: NvidiaTargetFacts,
-) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
+) -> Result<(RowNormFwdPlan, PlannedRowKernel), RowSpecError> {
     validate_row_norm_operands(spec, ops, false, facts)?;
-    let mut plan = validate_row_norm_spec(spec, facts)?;
-    let warp_per_row = row_norm_fwd_warp_per_row(spec, ops.price_opts());
-    let can_single_reg_fwd = !warp_per_row && row_norm_fwd_can_single_reg(spec, ops);
-    if warp_per_row {
-        // Multi-row-per-CTA warp-resident path: one warp owns one row with zero SMEM and zero CTA barriers.
-        plan.reduce_scratch_bytes = 0;
-        plan.stage_smem_bytes = 0;
-        plan.total_smem_bytes = 0;
-        plan.min_cta_per_sm = if plan.threads_per_block <= 512
-            && plan.threads_per_block * 2 <= facts.resident_threads
-        {
-            2u32
-        } else {
-            1u32
-        };
-    } else if ops.has_total
-        || (can_single_reg_fwd
-            && spec.row_width_hint > 0
-            && spec.row_width_hint <= plan.threads_per_block * plan.vec_elems)
-    {
-        // Supplied `total` or single-register multi-warp forward (`cols <= threads * vlen`) needs no row staging SMEM.
-        plan.stage_smem_bytes = 0;
-        plan.total_smem_bytes = plan.reduce_scratch_bytes;
-    }
-    let (params, formal_abi) = build_norm_fwd_abi_and_params(spec, ops, plan, warp_per_row)?;
+    let fwd = derive_row_norm_fwd_plan(spec, ops.price_opts(), facts)?;
+    let (params, formal_abi) = build_norm_fwd_abi_and_params(spec, ops, fwd.launch, fwd.warp_per_row)?;
     let planned = plan_row_kernel(
         spec.target_sm,
         ops.legalize_dtype(spec),
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
+        fwd.launch.threads_per_block,
+        fwd.launch.min_cta_per_sm,
         spec.uses_pdl,
         facts,
         params,
         formal_abi,
     )?;
-    Ok((plan, planned))
+    Ok((fwd, planned))
 }
 
 /// Plans a Stage 4 forward row-norm kernel (hardware plan + ISA legality + [`FormalKernelAbi`])
@@ -650,8 +714,9 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
     ops: RowNormOperands<'_>,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_row_norm_fwd_inner(spec, ops, facts)?;
-    let warp_per_row = row_norm_fwd_warp_per_row(spec, ops.price_opts());
+    let (fwd, planned) = plan_row_norm_fwd_inner(spec, ops, facts)?;
+    let plan = fwd.launch;
+    let warp_per_row = fwd.warp_per_row;
     let kernel_name = norm_kernel_name(
         spec,
         ops,
@@ -1183,7 +1248,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
     }
     body.push("cvt.rn.f32.u32 %f_cols, %r_cols;".into());
 
-    let can_single_reg_fwd = row_norm_fwd_can_single_reg(spec, ops);
+    let can_single_reg_fwd = fwd.single_reg_eligible;
     let emit_p1_vec_step = |body: &mut Vec<String>, stage_to_smem: bool| {
         body.push("add.u64 %rd_ptr, %rd_x_row, %rd_coff;".into());
         emit_v4_global_load_to_f32(body, &X_VEC_REGS[..vlen], "%rd_ptr", spec.io_dtype);
@@ -1255,12 +1320,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
             // Single-register multi-warp fast path (`cols <= threads * vlen`, aligned 16B):
             // loads `x` once into `X_VEC_REGS[..vlen]` with zero SMEM staging and zero re-reads.
             let max_single_cols = stride * (vlen as u32);
-            let min_op_bytes = io_bytes
-                .min(out_bytes)
-                .min(if spec.has_weight { w_bytes } else { 4 })
-                .min(if is_gated { g_bytes } else { 4 })
-                .min(if has_stream { br_bytes } else { 4 });
-            let col_align = if io_bytes == 4 && min_op_bytes == 2 { 8u32 } else { vlen as u32 };
+            let col_align = fwd.single_reg_col_align;
             body.push(format!("setp.le.u32 %p_single, %r_cols, {max_single_cols};"));
             body.push("and.pred %p_single, %p_single, %p_vec;".into());
             body.push(format!(
