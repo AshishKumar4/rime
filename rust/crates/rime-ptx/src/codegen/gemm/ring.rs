@@ -813,6 +813,32 @@ fn emit_tcgen05_ld_regs(
     body.push("tcgen05.wait::ld.sync.aligned;".into());
 }
 
+/// Vector store/reduce width in bytes (`16` or `8`, or `0` for scalar) used by
+/// `emit_coalesced_row_stores`, shared with `cost.rs` drain classification.
+pub(crate) fn blackwell_coalesced_vec_bytes(
+    out_dtype: GemmOutputDType,
+    chunk_cols: u32,
+    dense_split_k: bool,
+    vec_red: bool,
+) -> u32 {
+    if dense_split_k {
+        if vec_red && matches!(out_dtype, GemmOutputDType::F32) && chunk_cols.is_multiple_of(4) {
+            16
+        } else {
+            0
+        }
+    } else {
+        match out_dtype {
+            GemmOutputDType::F32 if chunk_cols.is_multiple_of(4) => 16,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 if chunk_cols.is_multiple_of(8) => 16,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 if chunk_cols.is_multiple_of(4) => 8,
+            GemmOutputDType::F8E4M3 if chunk_cols.is_multiple_of(16) => 16,
+            GemmOutputDType::F8E4M3 if chunk_cols.is_multiple_of(8) => 8,
+            _ => 0,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_coalesced_row_stores(
     body: &mut Vec<String>,
@@ -827,22 +853,7 @@ pub(crate) fn emit_coalesced_row_stores(
     tag: &str,
 ) {
     let n = regs.len() as u32;
-    let vec_bytes: u32 = if dense_split_k {
-        if vec_red && matches!(out_dtype, GemmOutputDType::F32) && n.is_multiple_of(4) {
-            16
-        } else {
-            0
-        }
-    } else {
-        match out_dtype {
-            GemmOutputDType::F32 if n.is_multiple_of(4) => 16,
-            GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(8) => 16,
-            GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(4) => 8,
-            GemmOutputDType::F8E4M3 if n.is_multiple_of(16) => 16,
-            GemmOutputDType::F8E4M3 if n.is_multiple_of(8) => 8,
-            _ => 0,
-        }
-    };
+    let vec_bytes = blackwell_coalesced_vec_bytes(out_dtype, n, dense_split_k, vec_red);
     if vec_bytes > 0 {
         let elem_bytes: u32 = match out_dtype {
             GemmOutputDType::F32 => 4,
@@ -1130,6 +1141,85 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
     }
 }
 
+/// Single owner for the Blackwell `tcgen05` non-TMA epilogue drain chunk width and coalesced
+/// F32-accumulate flag across `Dense`, `GroupedGmm`, `GroupedTgmm`, and `cost.rs`.
+pub(crate) fn blackwell_tcgen05_lsu_drain_chunk(
+    req: GemmPlanRequest,
+    has_elem_ops: bool,
+    plan: GemmLaunchPlan,
+    cta_group: u32,
+    has_smem_ep: bool,
+    dense_split_k: bool,
+    is_scattered: bool,
+) -> (u32, bool) {
+    if req.kind.is_tgmm() {
+        let coalesced_acc = has_smem_ep
+            && req.accumulate
+            && !dense_split_k
+            && !req.scale_mode.is_per_step()
+            && matches!(req.output_dtype, GemmOutputDType::F32)
+            && !has_elem_ops;
+        let needs_elem = has_elem_ops || (req.accumulate && !dense_split_k && !coalesced_acc);
+        return (derive_drain_chunk_cols_capped(plan.tile_n, if needs_elem { 16 } else { 32 }), coalesced_acc);
+    }
+    if req.epilogue.is_gated_packed() {
+        let chunk = if req.scale_mode.is_per_step() {
+            let seg = (plan.tile_n / cta_group) / 2;
+            let max_pair = 16u32.min(seg);
+            if seg.is_multiple_of(max_pair) { max_pair } else if seg >= 8 { 8 } else { 4 }
+        } else {
+            blackwell_tcgen05_drain_chunk(req, has_elem_ops, plan, cta_group)
+        };
+        return (chunk, false);
+    }
+    let coalesced_acc = has_smem_ep
+        && req.accumulate
+        && !dense_split_k
+        && !is_scattered
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !has_elem_ops;
+    let chunk = if coalesced_acc {
+        derive_drain_chunk_cols_capped(plan.tile_n, 32)
+    } else {
+        blackwell_tcgen05_drain_chunk(req, has_elem_ops, plan, cta_group)
+    };
+    (chunk, coalesced_acc)
+}
+
+/// Warp-local SMEM coalescing sub-chunk width in bytes (`128`/`64`/`32`, or `0` when the chunk
+/// bypasses SMEM and dispatches directly through `emit_coalesced_row_stores`), shared with `cost.rs`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blackwell_smem_coalesced_sub_bytes(
+    row_bytes: u32,
+    total_bytes: u32,
+    elem_bytes: u32,
+    local_m: u32,
+    out_dtype: GemmOutputDType,
+    dense_split_k: bool,
+    vec_red: bool,
+    has_acc_in: bool,
+    is_scattered: bool,
+) -> u32 {
+    if row_bytes == 0
+        || elem_bytes == 0
+        || (local_m != 64 && local_m != 128)
+        || (dense_split_k && !(vec_red && matches!(out_dtype, GemmOutputDType::F32)))
+        || (has_acc_in
+            && !(matches!(out_dtype, GemmOutputDType::F32) && !dense_split_k && !is_scattered))
+    {
+        0
+    } else if row_bytes >= 128 && total_bytes.is_multiple_of(128) {
+        128
+    } else if row_bytes >= 64 && total_bytes.is_multiple_of(64) {
+        64
+    } else if row_bytes >= 32 && total_bytes.is_multiple_of(32) {
+        32
+    } else {
+        0
+    }
+}
+
 /// Maps a Blackwell epilogue SMEM box row stride (`32`/`64`/`128` B) to its `rime-cute` `SwizzleMode`.
 fn blackwell_epilogue_swizzle(row_bytes: u32) -> SwizzleMode {
     match row_bytes {
@@ -1309,22 +1399,17 @@ fn emit_blackwell_smem_coalesced_stores(
     let n = regs.len() as u32;
     let total_bytes = n.saturating_mul(elem_bytes);
     let sub_bytes: u32 = smem_ep.map_or(0, |ep| {
-        if elem_bytes == 0
-            || (local_m != 64 && local_m != 128)
-            || (dense_split_k && !(vec_red && matches!(out_dtype, GemmOutputDType::F32)))
-            || (acc_in_ptr.is_some()
-                && !(matches!(out_dtype, GemmOutputDType::F32) && !dense_split_k && !is_scattered))
-        {
-            0
-        } else if ep.row_bytes >= 128 && total_bytes.is_multiple_of(128) {
-            128
-        } else if ep.row_bytes >= 64 && total_bytes.is_multiple_of(64) {
-            64
-        } else if ep.row_bytes >= 32 && total_bytes.is_multiple_of(32) {
-            32
-        } else {
-            0
-        }
+        blackwell_smem_coalesced_sub_bytes(
+            ep.row_bytes,
+            total_bytes,
+            elem_bytes,
+            local_m,
+            out_dtype,
+            dense_split_k,
+            vec_red,
+            acc_in_ptr.is_some(),
+            is_scattered,
+        )
     });
     let Some(ep) = smem_ep.filter(|_| sub_bytes > 0) else {
         if let Some(acc_in) = acc_in_ptr {
@@ -1784,17 +1869,15 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         }
     } else if is_swiglu {
         let seg = local_n / 2;
-        let pair_chunk = if from_step_acc {
-            let max_pair = 16u32.min(seg);
-            if seg.is_multiple_of(max_pair) { max_pair } else if seg >= 8 { 8 } else { 4 }
-        } else {
-            blackwell_tcgen05_drain_chunk(
-                req,
-                epilogue_scales.has_b_column_scales || hooked.is_some(),
-                plan,
-                cta_group,
-            )
-        };
+        let (pair_chunk, _) = blackwell_tcgen05_lsu_drain_chunk(
+            req,
+            epilogue_scales.has_b_column_scales || hooked.is_some(),
+            plan,
+            cta_group,
+            tma_ep.is_none() && smem_ep.is_some(),
+            dense_split_k,
+            is_scattered,
+        );
         let mut total_chunks = 0u32;
         for _ in 0..cta_group {
             let mut o = 0u32;
@@ -1844,31 +1927,21 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     } else if !from_step_acc {
         // Fold F32 plain unhooked `accumulate` into warp-local Phase B (`coalesced_acc`) so
         // TMEM drains at full 32-col `.x32` with 128 B/row coalesced `ld.global.v4.f32 + add`.
-        let coalesced_acc = tma_ep.is_none()
-            && smem_ep.is_some()
-            && req.accumulate
-            && !dense_split_k
-            && !is_scattered
-            && matches!(req.output_dtype, GemmOutputDType::F32)
-            && matches!(req.epilogue, GemmEpilogue::Plain)
-            && !epilogue_scales.has_b_column_scales
-            && hooked.is_none();
+        let has_elem_ops = epilogue_scales.has_b_column_scales || hooked.is_some();
+        let (chunk, coalesced_acc) = blackwell_tcgen05_lsu_drain_chunk(
+            req,
+            has_elem_ops,
+            plan,
+            cta_group,
+            tma_ep.is_none() && smem_ep.is_some(),
+            dense_split_k,
+            is_scattered,
+        );
         // Scalar tensor scales (`has_a_tensor_scale`/`has_b_tensor_scale`) need no per-element
         // bounds checks or side loads: keep full 32-col TMEM drain and apply one combined multiply.
-        let needs_elem_ops = epilogue_scales.has_b_column_scales
+        let needs_elem_ops = has_elem_ops
             || !matches!(req.epilogue, GemmEpilogue::Plain)
-            || (req.accumulate && !coalesced_acc)
-            || hooked.is_some();
-        let chunk = if coalesced_acc {
-            derive_drain_chunk_cols_capped(plan.tile_n, 32)
-        } else {
-            blackwell_tcgen05_drain_chunk(
-                req,
-                epilogue_scales.has_b_column_scales || hooked.is_some(),
-                plan,
-                cta_group,
-            )
-        };
+            || (req.accumulate && !coalesced_acc);
         let n_chunks = plan.tile_n / chunk;
         if n_chunks > 1 {
             body.push("mov.u32 %r_ch_off, 0;".into());
@@ -4997,17 +5070,17 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         row_bytes: ep_row_bytes,
     });
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
-    let tgmm_coalesced_acc = tgmm_smem_ep.is_some()
-        && req.accumulate
-        && splits == 1
-        && !has_step_scales
-        && matches!(req.output_dtype, GemmOutputDType::F32)
-        && !spec.epilogue_scales.has_b_column_scales
-        && hooked.is_none();
-    let needs_elem = spec.epilogue_scales.has_b_column_scales
-        || (req.accumulate && splits == 1 && !tgmm_coalesced_acc)
-        || hooked.is_some();
-    let chunk = derive_drain_chunk_cols_capped(tile_n, if needs_elem { 16 } else { 32 });
+    let has_elem_ops = spec.epilogue_scales.has_b_column_scales || hooked.is_some();
+    let (chunk, tgmm_coalesced_acc) = blackwell_tcgen05_lsu_drain_chunk(
+        req,
+        has_elem_ops,
+        plan,
+        cta_group,
+        tgmm_smem_ep.is_some(),
+        splits > 1,
+        false,
+    );
+    let needs_elem = has_elem_ops || (req.accumulate && splits == 1 && !tgmm_coalesced_acc);
     let n_chunks = tile_n / chunk;
     let side_eb = epilogue_side_elem_bytes(req.output_dtype);
 
