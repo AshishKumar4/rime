@@ -95,9 +95,40 @@ private theorem u64_checked_add_some {a b r : U64} (h : U64.checked_add a b = so
   rw [h] at hs
   exact hs.2.1
 
+theorem modeListSize_cons (m : layout.Mode) (ms : List layout.Mode) :
+    modeListSize (m :: ms) = m.shape.val * modeListSize ms := by
+  have hfold : ∀ (xs : List layout.Mode) (a : ℕ),
+      xs.foldl (fun acc x => acc * x.shape.val) a = a * xs.foldl (fun acc x => acc * x.shape.val) 1 := by
+    intro xs
+    induction xs with
+    | nil => intro a; simp
+    | cons x xs ih =>
+      intro a
+      simp only [List.foldl_cons, Nat.one_mul]
+      rw [ih (a * x.shape.val), ih x.shape.val, Nat.mul_assoc]
+  unfold modeListSize
+  simp only [List.foldl_cons, Nat.one_mul]
+  exact hfold ms m.shape.val
+
+theorem modeListSize_append_list (l₁ l₂ : List layout.Mode) :
+    modeListSize (l₁ ++ l₂) = modeListSize l₁ * modeListSize l₂ := by
+  induction l₁ with
+  | nil => simp [modeListSize]
+  | cons m xs ih =>
+    rw [List.cons_append, modeListSize_cons, modeListSize_cons, ih, Nat.mul_assoc]
+
 theorem modeListSize_append (ms : List layout.Mode) (m : layout.Mode) :
     modeListSize (ms ++ [m]) = modeListSize ms * m.shape.val := by
-  simp [modeListSize, List.foldl_append]
+  rw [modeListSize_append_list, modeListSize_cons]
+  simp [modeListSize]
+
+theorem modeListSize_pos_of_ok (ms : List layout.Mode) (hok : ∀ m ∈ ms, ModeOk m) :
+    0 < modeListSize ms := by
+  induction ms with
+  | nil => simp [modeListSize]
+  | cons m xs ih =>
+    rw [modeListSize_cons]
+    exact Nat.mul_pos (hok m (List.mem_cons_self ..)) (ih fun x hx => hok x (List.mem_cons_of_mem m hx))
 
 theorem modeListSpanSum_append (ms : List layout.Mode) (m : layout.Mode) :
     modeListSpanSum (ms ++ [m]) = modeListSpanSum ms + (m.shape.val - 1) * m.stride.val := by
@@ -351,7 +382,7 @@ theorem flat_layout_cosize_spec (self : layout.FlatLayout) :
     · simpa using h rfl
 
 @[step]
-private theorem add_offset_spec (at_ coord stride : U64) :
+theorem add_offset_spec (at_ coord stride : U64) :
     layout.FlatLayout.add_offset at_ coord stride ⦃ o =>
       match o with
       | none => True
@@ -369,17 +400,13 @@ private theorem add_offset_spec (at_ coord stride : U64) :
       rw [u64_checked_add_some ha, u64_checked_mul_some hm]
 
 theorem modeListSize_take_pos (ms : List layout.Mode) (n : ℕ)
-    (h : ∀ j < n, j < ms.length → ModeOk (ms[j]!)) : 0 < modeListSize (ms.take n) := by
-  induction n with
-  | zero => simp [modeListSize]
-  | succ k ih =>
-    by_cases hk : k < ms.length
-    · rw [modeListSize_take_succ ms hk]
-      exact Nat.mul_pos (ih fun j hj hj' => h j (by omega) hj') (h k (by omega) hk)
-    · rw [List.take_of_length_le (by omega)]
-      have htake : ms.take k = ms := List.take_of_length_le (by omega)
-      rw [← htake]
-      exact ih fun j hj hj' => h j (by omega) hj'
+    (h : ∀ j < n, j < ms.length → ModeOk (ms[j]!)) : 0 < modeListSize (ms.take n) :=
+  modeListSize_pos_of_ok (ms.take n) (fun m hm => by
+    obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hm
+    have hjn : j < n := by rw [List.length_take] at hj; omega
+    have hjl : j < ms.length := by rw [List.length_take] at hj; omega
+    rw [List.getElem_take, ← getElem!_pos ms j hjl]
+    exact h j hjn hjl)
 
 /-- Every accepted `eval_coords` evaluates `∑ coords[i] * stride_i` exactly and stays strictly
 below `modeListCosize`. -/

@@ -25,6 +25,7 @@ import Rime.Cute.Storage
 import Rime.Cute.Subbyte
 import Rime.Cute.Layout
 import Rime.Cute.Algebra
+import Rime.Cute.Compose
 import Rime.Ptx.Ir
 import Rime.Ptx.Storage
 import Rime.Ptx.Descriptors
@@ -653,6 +654,22 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.layout.FlatLayout.complement,
     proof := `Rime.Cute.flat_layout_complement_spec
     domain := "every FlatLayout (len < Usize.max) and cotarget: characterizes every error variant, produces valid non-empty complement c satisfying exact disjoint-tiling bijection (posModes self, c) <-> [0, posModeSize(self)*size(c)) (and concatenated (self, c) bijection when self has positive strides), spanSum(self)+spanSum(c)+1 = posModeSize(self)*size(c) >= cotarget"
+    runs := [`rime_cute.layout.FlatLayout.ordered_modes]
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.FlatLayout.compose,
+    proof := `Rime.Cute.flat_layout_compose_spec
+    domain := "every FlatLayout self and rhs (64*rhs.len <= Usize.max): on Ok res, valid non-empty res with size(res) = size(rhs) and exact CuTe composition law over mathematical Nat offsets crd2idxPrefix(res, i) = crd2idxPrefix(self, crd2idxPrefix(rhs, i)) for all i < size(rhs) across both the fast no-carry digit path and carry verification"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.FlatLayout.logical_divide,
+    proof := `Rime.Cute.flat_layout_logical_divide_spec
+    domain := "every FlatLayout self and tiler (128*tiler.len + 128 <= Usize.max): on Ok (tile, rest), valid non-empty halves and valid complement comp of tiler up to size(self) satisfying DisjointTiling (posModes tiler) comp and mathematical Nat-offset identity crd2idxPrefix(tile, i) + crd2idxPrefix(rest, j) = crd2idxPrefix(self, crd2idxPrefix(tiler, i) + crd2idxPrefix(comp, j)) for all i < size(tiler), j < size(comp)"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.FlatLayout.logical_product,
+    proof := `Rime.Cute.flat_layout_logical_product_spec
+    domain := "every FlatLayout self (len < Usize.max) and tiler (64*tiler.len <= Usize.max): on Ok (a, rep), a = self, size(rep) = size(tiler), valid complement comp with DisjointTiling (posModes self) comp, cosize(tiler) <= size(comp), mathematical Nat-offset identity crd2idxPrefix(rep, j) = crd2idxPrefix(comp, crd2idxPrefix(tiler, j)), and disjoint tile offsets across all (i, j) with distinct tiler offsets"
     trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   { entry := `rime_cute.layout.AxisProjection.project,

@@ -4208,3 +4208,171 @@ fn offline_cuda_targets_match_driver_reported_h100_b200_b300_devices() {
             .unwrap_or_else(|e| panic!("{sku} offline target {:?} failed live load: {e}", offline.device));
     }
 }
+
+/// When a large training step (>255 total buffer slots across parameter banks) updates donated Adam
+/// `m`/`v` moments before late `bf16` compute-weight casts absorb the `p` update, co-packing and
+/// alias-aware ordering must preserve every requested input/output alias without losing `m`/`v`
+/// donation to horizontal `MOST_BUFFERS` saturation.
+#[test]
+fn donated_adam_moments_survive_late_bf16_casts_past_255_slots() {
+    // 45 banks × (p, m, v, g) = 180 inputs + 45 × (p, m, v, p_bf16) = 180 outputs (360 slots > 255).
+    const BANKS: usize = 45;
+    let dims = &[512u64];
+    let mut maker = Maker::new(207321);
+    let pred = maker.param(Element::Pred, &[]);
+    let mut ps = Vec::with_capacity(BANKS);
+    let mut ms = Vec::with_capacity(BANKS);
+    let mut vs = Vec::with_capacity(BANKS);
+    let mut gs = Vec::with_capacity(BANKS);
+    for _ in 0..BANKS {
+        ps.push(maker.param(Element::F32, dims));
+        ms.push(maker.param(Element::F32, dims));
+        vs.push(maker.param(Element::F32, dims));
+        gs.push(maker.param(Element::F32, dims));
+    }
+    let b1 = maker.splat(0, Element::F32, dims, 2);
+    let b2 = maker.splat(0, Element::F32, dims, 2);
+    let lr = maker.splat(0, Element::F32, dims, 1);
+    let eps = maker.splat(0, Element::F32, dims, 1);
+    let mut p_sels = Vec::with_capacity(BANKS);
+    let mut m_sels = Vec::with_capacity(BANKS);
+    let mut v_sels = Vec::with_capacity(BANKS);
+    let mut p_bf16s = Vec::with_capacity(BANKS);
+    // Emit all m_new / v_new first, then p_select, then m_select / v_select, then late bf16 casts
+    // (mirroring the trainer's exact IR order where `stores_where_asked` pulls `p_select` late).
+    let mut m_news = Vec::with_capacity(BANKS);
+    let mut v_news = Vec::with_capacity(BANKS);
+    for i in 0..BANKS {
+        let bm = maker.op(0, Op::Binary(Binary::Multiply), &[b1, ms[i]], (Element::F32, dims));
+        let m_new = maker.op(0, Op::Binary(Binary::Add), &[bm, gs[i]], (Element::F32, dims));
+        let g2 = maker.op(0, Op::Binary(Binary::Multiply), &[gs[i], gs[i]], (Element::F32, dims));
+        let abs_v = maker.op(0, Op::Unary(Unary::Abs), &[vs[i]], (Element::F32, dims));
+        let bv = maker.op(0, Op::Binary(Binary::Multiply), &[b2, abs_v], (Element::F32, dims));
+        let v_new = maker.op(0, Op::Binary(Binary::Add), &[bv, g2], (Element::F32, dims));
+        m_news.push(m_new);
+        v_news.push(v_new);
+    }
+    for i in 0..BANKS {
+        let sq = maker.op(0, Op::Unary(Unary::Sqrt), &[v_news[i]], (Element::F32, dims));
+        let den = maker.op(0, Op::Binary(Binary::Add), &[sq, eps], (Element::F32, dims));
+        let step = maker.op(0, Op::Binary(Binary::Divide), &[m_news[i], den], (Element::F32, dims));
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[lr, step], (Element::F32, dims));
+        let p_new = maker.op(0, Op::Binary(Binary::Subtract), &[ps[i], scaled], (Element::F32, dims));
+        p_sels.push(maker.op(0, Op::Select, &[pred, p_new, ps[i]], (Element::F32, dims)));
+    }
+    for i in 0..BANKS {
+        m_sels.push(maker.op(0, Op::Select, &[pred, m_news[i], ms[i]], (Element::F32, dims)));
+        v_sels.push(maker.op(0, Op::Select, &[pred, v_news[i], vs[i]], (Element::F32, dims)));
+    }
+    for &p_sel in &p_sels {
+        p_bf16s.push(maker.op(0, Op::Convert, &[p_sel], (Element::Bf16, dims)));
+    }
+    let mut results = Vec::with_capacity(BANKS * 4);
+    for i in 0..BANKS {
+        let p_out = results.len();
+        results.push(p_sels[i]);
+        let m_out = results.len();
+        results.push(m_sels[i]);
+        let v_out = results.len();
+        results.push(v_sels[i]);
+        results.push(p_bf16s[i]);
+        // Params start at index 1 (after `pred`), 4 per bank: (p, m, v, g).
+        let base = 1 + 4 * i;
+        maker.program.functions[0].params[base].alias = Some(p_out);
+        maker.program.functions[0].params[base + 1].alias = Some(m_out);
+        maker.program.functions[0].params[base + 2].alias = Some(v_out);
+    }
+    let prog = maker.returns(&results);
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want);
+    for i in 0..BANKS {
+        let base = 1 + 4 * i;
+        assert_eq!(compiled.aliases[base], Some(4 * i), "bank {i} p lost alias");
+        assert_eq!(compiled.aliases[base + 1], Some(4 * i + 1), "bank {i} m lost alias");
+        assert_eq!(compiled.aliases[base + 2], Some(4 * i + 2), "bank {i} v lost alias");
+    }
+}
+
+/// Co-packing an earlier alias writer (`X = x + y[0, :]`) forward into a later reader of `x`
+/// (`R = x * Y[0, :]`) must not cross an intervening kernel (`Y = dot(a, b)`) that aliases `y`:
+/// delaying the `y[0, :]` view read past `Y` would permanently destroy `Y`'s much larger donation
+/// because `Y -> R` is a true data dependency.
+#[test]
+fn copack_does_not_delay_view_read_past_intervening_donated_gemm() {
+    const N: u64 = 128;
+    let mut maker = Maker::new(207322);
+    let x = maker.param(Element::Bf16, &[N]);
+    let y = maker.param(Element::Bf16, &[N, N]);
+    let a = maker.param(Element::Bf16, &[N, N]);
+    let b = maker.param(Element::Bf16, &[N, N]);
+    let y_row_2d = maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[y], (Element::Bf16, &[1, N]));
+    let y_row = maker.op(0, Op::Reshape, &[y_row_2d], (Element::Bf16, &[N]));
+    let x_out = maker.op(0, Op::Binary(Binary::Add), &[x, y_row], (Element::Bf16, &[N]));
+    let dot = crate::program::Dot {
+        batch: Vec::new(),
+        contract: vec![(1, 0)],
+        accumulator: Some(Element::F32),
+        tf32: false,
+    };
+    let y_out = maker.op(0, Op::Dot(dot), &[a, b], (Element::Bf16, &[N, N]));
+    let y_out_row_2d =
+        maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[y_out], (Element::Bf16, &[1, N]));
+    let y_out_row = maker.op(0, Op::Reshape, &[y_out_row_2d], (Element::Bf16, &[N]));
+    let r_out = maker.op(0, Op::Binary(Binary::Multiply), &[x, y_out_row], (Element::Bf16, &[N]));
+    maker.program.functions[0].params[0].alias = Some(0); // x -> x_out
+    maker.program.functions[0].params[1].alias = Some(1); // y -> y_out (GEMM)
+    let prog = maker.returns(&[x_out, y_out, r_out]);
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want);
+    assert_eq!(
+        compiled.aliases[1],
+        Some(1),
+        "intervening donated GEMM output Y must keep its y alias (not lost to X->R co-packing)"
+    );
+
+    // Adjacent safe reader before an alias writer (`bf16(x)` returned before donated `x + 1`)
+    // must still merge into one launch while keeping `x` aliased.
+    let mut maker = Maker::new(207323);
+    let x = maker.param(Element::F32, &[512]);
+    let one = maker.splat(0, Element::F32, &[512], 1);
+    let narrow = maker.op(0, Op::Convert, &[x], (Element::Bf16, &[512]));
+    let bumped = maker.op(0, Op::Binary(Binary::Add), &[x, one], (Element::F32, &[512]));
+    maker.program.functions[0].params[0].alias = Some(1);
+    let prog = maker.returns(&[narrow, bumped]);
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want);
+    assert_eq!(compiled.aliases[0], Some(1), "adjacent reader + alias writer must preserve donation");
+    let launches: usize = compiled.steps.iter().filter(|s| matches!(s.action, Action::Launch(_))).count();
+    assert_eq!(launches, 1, "bf16(x) and donated x + 1 must stay fused into one launch");
+
+    // Host transfers (`Doing::Transfer`) act as fences: `recv` donated to `x` followed by an
+    // independent `send(x)` on another token branch must never reorder `recv` after `send`.
+    let mut maker = Maker::new(207324);
+    let x = maker.param(Element::F32, &[16]);
+    let token = Shape::token();
+    let tok = (token.element, token.dims.as_slice());
+    let t_recv = maker.op(0, Op::After, &[], tok);
+    let t_send = maker.op(0, Op::After, &[], tok);
+    let received = maker.value(Element::F32, &[16]);
+    let t_recv_out = maker.like(t_recv);
+    maker.node(0, Op::Recv { channel: 1 }, &[t_recv], vec![received, t_recv_out]);
+    let t_send_out = maker.op(0, Op::Send { channel: 2 }, &[x, t_send], tok);
+    let done = maker.op(0, Op::After, &[t_recv_out, t_send_out], tok);
+    maker.program.functions[0].params[0].alias = Some(0);
+    let prog = maker.returns(&[received, done]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(prog, &Options::default(), &target).expect("compile host transfer program");
+    let transfers: Vec<(i64, bool)> = compiled
+        .steps
+        .iter()
+        .filter_map(|s| match s.action {
+            Action::Transfer { channel, to_host } => Some((channel, to_host)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transfers,
+        vec![(1, false), (2, true)],
+        "defer_alias_writers must not reorder recv (channel 1) after send (channel 2)"
+    );
+}
