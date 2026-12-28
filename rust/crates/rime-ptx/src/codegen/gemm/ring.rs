@@ -2062,6 +2062,53 @@ fn emit_mma_wait_full_stage(body: &mut Vec<String>, cta_group: u32, aux_uses_cp:
     emit_mma_wait_full_stage_tagged(body, cta_group, aux_uses_cp, "");
 }
 
+/// Emits post-mbarrier-init CTA/cluster sync, `%r_tmem_base` load, and optional constant-scale FP4
+/// unit scale panel initialization in TMEM (shared by dense/GMM and TGMM `tcgen05` rings).
+fn emit_ring_post_init_sync_and_const_fp4(
+    body: &mut Vec<String>,
+    cta_group: u32,
+    is_const_fp4: bool,
+    dtype: MmaDType,
+    sf_tmem_off: u32,
+    sfb_chunks: u32,
+) {
+    body.push("fence.proxy.async.shared::cta;".into());
+    if cta_group == 2 {
+        body.push("fence.mbarrier_init.release.cluster;".into());
+        body.push("tcgen05.fence::before_thread_sync;".into());
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
+    } else {
+        body.push("tcgen05.fence::before_thread_sync;".into());
+        body.push("bar.sync 0;".into());
+    }
+    body.push("tcgen05.fence::after_thread_sync;".into());
+    body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
+    if is_const_fp4 {
+        let unit_sf: u32 = if matches!(dtype, MmaDType::NvFp4) { 0x3838_3838 } else { 0x7F7F_7F7F };
+        body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
+        body.push("@!%p_role bra L_AFTER_UNIT_SF;".into());
+        body.push(format!("mov.b32 %r_sfa0, 0x{unit_sf:08X};"));
+        body.push("shl.b32 %r_sf_row, %r_warp, 21;".into());
+        body.push("add.u32 %r_sf_row, %r_sf_row, %r_tmem_base;".into());
+        body.push(format!("add.u32 %r_sf_col, %r_sf_row, {sf_tmem_off};"));
+        body.push(
+            "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
+                .into(),
+        );
+        for ch in 0..sfb_chunks {
+            body.push(format!("add.u32 %r_sf_col, %r_sf_row, {};", sf_tmem_off + 4 + ch * 4));
+            body.push(
+                "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
+                    .into(),
+            );
+        }
+        body.push("tcgen05.wait::st.sync.aligned;".into());
+        body.push("L_AFTER_UNIT_SF:".into());
+        emit_tmem_barrier(body, cta_group);
+    }
+}
+
 /// Emits one `tcgen05.commit` arrival on `bar_base + boff`.
 fn emit_tcgen05_commit(
     body: &mut Vec<String>,
@@ -2835,51 +2882,9 @@ fn build_ws_tcgen05_kernel(
     if let Some(pfx_off) = prefix_off {
         emit_expert_prefix_smem(&mut body, plan.tile_m, plan.threads_per_block, pfx_off);
     }
-    body.push("fence.proxy.async.shared::cta;".into());
-    if cta_group == 2 {
-        body.push("fence.mbarrier_init.release.cluster;".into());
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-    }
-    body.push("tcgen05.fence::after_thread_sync;".into());
-    body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
-
-    // Constant-scale FP4 (`scale_mode == None`): initialize unit scale panels ONCE per turn at
-    // kernel entry (zero per-K-step TMEM scale writes or barriers!).
-    if is_const_fp4 {
-        let unit_sf: u32 = if matches!(req.dtype, MmaDType::NvFp4) {
-            0x3838_3838
-        } else {
-            0x7F7F_7F7F
-        };
-        body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
-        body.push("@!%p_role bra L_AFTER_UNIT_SF;".into());
-        body.push(format!("mov.b32 %r_sfa0, 0x{unit_sf:08X};"));
-        body.push("shl.b32 %r_sf_row, %r_warp, 21;".into());
-        body.push("add.u32 %r_sf_row, %r_sf_row, %r_tmem_base;".into());
-        body.push(format!("add.u32 %r_sf_col, %r_sf_row, {sf_tmem_off};"));
-        body.push(
-            "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
-                .into(),
-        );
-        for ch in 0..sfb_chunks {
-            body.push(format!(
-                "add.u32 %r_sf_col, %r_sf_row, {};",
-                sf_tmem_off + 4 + ch * 4
-            ));
-            body.push(
-                "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
-                    .into(),
-            );
-        }
-        body.push("tcgen05.wait::st.sync.aligned;".into());
-        body.push("L_AFTER_UNIT_SF:".into());
-        emit_tmem_barrier(&mut body, cta_group);
-    }
+    emit_ring_post_init_sync_and_const_fp4(
+        &mut body, cta_group, is_const_fp4, req.dtype, sf_tmem_off, sfb_chunks,
+    );
 
     // Shared role tile-walker helpers (Dense planar-snake vs GroupedGmm ragged group walker).
     let emit_role_init = |body: &mut Vec<String>| {
@@ -3631,18 +3636,7 @@ fn build_ws_tcgen05_kernel(
         body.push("@!%p_last_k bra L_MMA_K_NEXT;".into());
     }
     body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
-    body.push("add.u32 %r_bar, %r_tfull_bars, %r_tmp;".into());
-    if cta_group == 2 {
-        body.push(
-            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
-                .into(),
-        );
-    } else {
-        body.push(
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
-                .into(),
-        );
-    }
+    emit_tcgen05_commit(&mut body, cta_group, "%r_tfull_bars", "%r_tmp");
     if has_step_scales {
         body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
         emit_next_turn(&mut body, turns);
@@ -4395,49 +4389,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         ));
     }
     body.push("L_AFTER_MBAR:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    if cta_group == 2 {
-        body.push("fence.mbarrier_init.release.cluster;".into());
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-    }
-    body.push("tcgen05.fence::after_thread_sync;".into());
-    body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
-
-    if is_const_fp4 {
-        let unit_sf: u32 = if matches!(req.dtype, MmaDType::NvFp4) {
-            0x3838_3838
-        } else {
-            0x7F7F_7F7F
-        };
-        body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
-        body.push("@!%p_role bra L_AFTER_UNIT_SF;".into());
-        body.push(format!("mov.b32 %r_sfa0, 0x{unit_sf:08X};"));
-        body.push("shl.b32 %r_sf_row, %r_warp, 21;".into());
-        body.push("add.u32 %r_sf_row, %r_sf_row, %r_tmem_base;".into());
-        body.push(format!("add.u32 %r_sf_col, %r_sf_row, {sf_tmem_off};"));
-        body.push(
-            "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
-                .into(),
-        );
-        for ch in 0..sfb_chunks {
-            body.push(format!(
-                "add.u32 %r_sf_col, %r_sf_row, {};",
-                sf_tmem_off + 4 + ch * 4
-            ));
-            body.push(
-                "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
-                    .into(),
-            );
-        }
-        body.push("tcgen05.wait::st.sync.aligned;".into());
-        body.push("L_AFTER_UNIT_SF:".into());
-        emit_tmem_barrier(&mut body, cta_group);
-    }
+    emit_ring_post_init_sync_and_const_fp4(
+        &mut body, cta_group, is_const_fp4, req.dtype, sf_tmem_off, sfb_chunks,
+    );
 
     let emit_tgmm_init = |body: &mut Vec<String>| {
         if cta_group == 2 {
@@ -4953,18 +4907,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("@!%p_last_k bra L_MMA_K_NEXT;".into());
     }
     body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
-    body.push("add.u32 %r_bar, %r_tfull_bars, %r_tmp;".into());
-    if cta_group == 2 {
-        body.push(
-            "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
-                .into(),
-        );
-    } else {
-        body.push(
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
-                .into(),
-        );
-    }
+    emit_tcgen05_commit(&mut body, cta_group, "%r_tfull_bars", "%r_tmp");
     if has_step_scales {
         body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
         emit_next_turn(&mut body, turns);

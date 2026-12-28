@@ -220,6 +220,18 @@ struct DrainMode {
     scratch: bool,
 }
 
+/// Whether a Hopper `wgmma` schedule emits `WsRing::consume_wgmma_read` (`wgmma.wait_group 0` per
+/// K-step): true at `stages < 3` (`ring.rs:475`) and for per-step scales (`persistent.rs:1892`,
+/// `grouped.rs:1493,5629`) which read accumulators after every K-step.
+fn hopper_drains_each_step(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    family: NvidiaIsaFamily,
+) -> bool {
+    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && (plan.stages < 3 || req.scale_mode.is_per_step())
+}
+
 /// Execution chains for one tile launch of `req` under `plan`.
 fn gemm_chains(
     req: &GemmPlanRequest,
@@ -285,7 +297,8 @@ fn gemm_chains(
                 let out_bytes =
                     f64::from(local_m) * f64::from(out_tile_n) * f64::from(req.output_dtype.element_bytes());
                 let total_tiles = gemm_tiles(req, plan)?;
-                let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
+                let active_clusters = (plan.active_ctas / a_m_mult).max(1);
+                let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
                 let drain_share = if plan.pingpong { 1.0 / tiles_per_cta } else { 1.0 };
                 (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
             }
@@ -314,7 +327,8 @@ fn gemm_chains(
             .is_some()
             {
                 let total_tiles = gemm_tiles(req, plan)?;
-                let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
+                let active_clusters = (plan.active_ctas / cta_div).max(1);
+                let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
                 let drain_share = 1.0 / tiles_per_cta;
                 (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
             } else {
@@ -426,9 +440,7 @@ fn gemm_chains(
             } else {
                 stage_settle(local_a_rows, plan.tile_n)?
             };
-            // `WsRing::consume_wgmma` falls back to per-step `wgmma.wait_group.sync.aligned 0`
-            // drain at `stages < 3`, and Hopper `2×1` multicast adds a per-step cluster sync.
-            let drain_barriers = if plan.stages < 3 { steps } else { 0.0 };
+            let drain_barriers = if hopper_drains_each_step(req, plan, family) { steps } else { 0.0 };
             let mcast_barriers = if hopper_mcast { steps } else { 0.0 };
             Chain {
                 products: mma_steps * wgs_per_tile,
@@ -468,11 +480,16 @@ fn gemm_chains(
             whole_copies: steps, whole_copy_bytes: staged, barriers: waited.barriers + steps, ..waited
         });
     } else {
-        // A one-stage consumer cannot overlap any of the arrivals.
+        // A one-stage consumer cannot overlap any of the arrivals; combine producer and consumer
+        // barriers/fences in series.
         for path in &mut producers {
             *path = Chain {
-                whole_copies: steps, whole_copy_bytes: path.copy_bytes, barriers: path.barriers + steps,
-                fences: path.fences, fence_bytes: path.fence_bytes, ..waited
+                whole_copies: steps,
+                whole_copy_bytes: path.copy_bytes,
+                barriers: waited.barriers + path.barriers + steps,
+                fences: waited.fences + path.fences,
+                fence_bytes: waited.fence_bytes + path.fence_bytes,
+                ..waited
             };
         }
     }
@@ -1830,7 +1847,9 @@ fn rank_dense_gemm_tiles_pass(
                 || (req.k >= row_k
                     && (plan.uses_tma || plan.b_uses_tma)
                     && plan.swizzle.bytes() < SwizzleMode::B64.bytes())
-                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes()))
+                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes())
+                || (req.requested_tile_m == 0
+                    && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)))
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
@@ -1839,7 +1858,7 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             req.k
         };
-        let hopper_drains = matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) && plan.stages < 3;
+        let hopper_drains = hopper_drains_each_step(&req, plan, plan.exec_family());
         let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
         (hopper_drains, std::cmp::Reverse(in_flight_k), k_steps)
     };
@@ -1892,7 +1911,9 @@ fn rank_dense_gemm_tiles_pass(
             (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            let ms = if matches!(req.kind, GemmKernelKind::Dense)
+            let can_cluster =
+                crate::codegen::gemm::plan::hopper_cluster_ctas(req, *facts, 256) > 1 && req.m > 128;
+            let mut ms = if matches!(req.kind, GemmKernelKind::Dense)
                 && facts.supports_pingpong
                 && (req.persistent || req.uses_clc)
                 && req.m >= 128
@@ -1901,6 +1922,13 @@ fn rank_dense_gemm_tiles_pass(
             } else {
                 vec![64, 128]
             };
+            if can_cluster && req.requested_tile_m == 0 {
+                if part_rows_only {
+                    ms.push(256);
+                } else {
+                    has_part_rows = true;
+                }
+            }
             (ms, 8, 256, 256 * 256, dtype.wgmma_k(), 8)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
@@ -6646,6 +6674,40 @@ mod tests {
         let ch_mc = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default()).unwrap()[0];
         assert_eq!((ch_st2.barriers - ch_st3.barriers).round(), 64.0);
         assert!(ch_mc.barriers - ch_st3.barriers >= 64.0);
+        let fp8_plain = GemmPlanRequest {
+            dtype: MmaDType::F8E4M3, persistent: true, uses_pdl: false,
+            requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 128, requested_stages: 3,
+            ..request(256, 4096, 4096)
+        };
+        let fp8_step = GemmPlanRequest { scale_mode: GemmScaleMode::StepScales1x128, ..fp8_plain };
+        let pf_plain = crate::codegen::gemm::plan::derive_gemm_plan(fp8_plain, h100).unwrap();
+        let pf_step = crate::codegen::gemm::plan::derive_gemm_plan(fp8_step, h100).unwrap();
+        let cf_plain = gemm_chains(&fp8_plain, &pf_plain, h100.family, GemmReads::NONE, DrainMode::default()).unwrap()[0];
+        let cf_step = gemm_chains(&fp8_step, &pf_step, h100.family, GemmReads::NONE, DrainMode::default()).unwrap()[0];
+        assert_eq!((cf_step.barriers - cf_plain.barriers).round(), 32.0);
+        let tg_st1 = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm, groups: 1, persistent: true, uses_pdl: false,
+            requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 64, requested_stages: 1,
+            ..request(256, 64, 64)
+        };
+        let pt_st1 = crate::codegen::gemm::plan::derive_gemm_plan(tg_st1, h100).unwrap();
+        let ct_st1 = gemm_chains(&tg_st1, &pt_st1, h100.family, GemmReads::NONE, DrainMode::default()).unwrap();
+        // 4 K-steps: producer cleared barrier (4) + 1-stage arrival wait (4) + consumer wait_group 0 drain (4) >= 12.
+        assert!(ct_st1[0].barriers >= 12.0, "1-stage producer merge must retain consumer drains: {:?}", ct_st1[0]);
+        // Unpinned Hopper TM=256 multicast remains reachable in the deferred fallback pass when `admit` requires `cluster_ctas == 2`.
+        let cl2_req = GemmPlanRequest {
+            persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
+            ..request(256, 4096, 4096)
+        };
+        let (_, cl2_plan, _) = cheapest_gemm_request_for_layout(
+            cl2_req,
+            &h100,
+            (true, 1),
+            GemmReads::NONE,
+            |plan, _| if plan.cluster_ctas == 2 { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
+        )
+        .expect("deferred Hopper 2x1 mcast must stay admissible when admit requires cluster_ctas == 2");
+        assert_eq!((cl2_plan.tile_m, cl2_plan.cluster_ctas), (256, 2));
 
         // 5b. Ungathered GroupedGmm global TMA `[M, K]` map reads next group's rows on interior
         //     tails (`M=256, G=4, TM=128`: 128+128+128+64 = 448 A rows/N-tile), whereas gathered

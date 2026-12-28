@@ -3084,6 +3084,7 @@ pub const fn blackwell_gmm_prefix_smem_bytes(
 /// cooperative O(log G) SMEM expert prefix-sum / binary-search schedule (shared by `grouped.rs`
 /// ABI binding and `ring.rs` PTX emission).
 /// Combined Blackwell `tcgen05` epilogue box + GMM prefix-sum SMEM reservation inside `slack`.
+#[allow(clippy::too_many_arguments)]
 fn blackwell_epilogue_and_prefix_smem(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
