@@ -2322,6 +2322,7 @@ pub fn compile_stage4_gemm_kernel(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use rime_ptx::codegen::hooks::Dtype as HookDtype;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
