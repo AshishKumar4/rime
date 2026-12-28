@@ -1018,8 +1018,7 @@ pub fn plan_attention_with_facts(
     let packed = spec.packed_heads.max(1);
     let gqa_packs = spec.gqa_ratio.is_multiple_of(packed) && spec.block_q >= packed;
     if surface.spans.is_some_and(|spans| spans.runs == 0)
-        || surface.key_id_heads.is_some_and(|n|
-            !surface.spans.is_some_and(|s| s.ids) || n != 1 && n != surface.heads)
+        || !surface::valid_key_id_heads(surface.spans, surface.key_id_heads, surface.heads)
         || surface.output_only && (forward || surface.delta || surface.fill)
         || surface.precomputed_support && (forward || !surface.needs_precomputed_support(spec.walk_mask()))
         || packed > 1
@@ -2089,9 +2088,9 @@ pub(super) fn emit_row_support_ptr(body: &mut Vec<String>, h_eff: u32, head_reg:
     ]);
 }
 
-/// Emits a certified warp-parallel kernel that computes the exact per-row `at_most_one` visible-key flag
-/// (`u32`, `1` iff at most one distinct key is visible to row `(b, h, q)`, else `0`) once into `ptr_row_support`
-/// so every backward KV tile reads it in `O(1)` instead of rescanning sparse spans.
+/// Emits a certified warp-parallel kernel that computes the per-row visible-key support flag
+/// (`u32`, `0` iff at most one distinct key is visible to row `(b, h, q)`, `1` if two or more) into pre-zeroed
+/// `ptr_row_support` so every backward KV tile reads it in `O(1)` instead of rescanning sparse spans.
 pub fn emit_attention_row_support_ptx(
     mask: AttentionMask,
     spans: KeySpans,
@@ -2111,11 +2110,11 @@ pub fn emit_attention_row_support_ptx(
     if matches!(mask, AttentionMask::SlidingWindow { window_size: 0 | 1 }) {
         return Err(AttentionPlanError::InvalidWindowSize.into());
     }
-    let h_eff = match key_id_heads {
-        Some(n) if n > 1 => heads,
-        _ => 1,
-    };
-    if h_eff == 0 || h_eff > u32::from(u16::MAX) {
+    if heads == 0 || !surface::valid_key_id_heads(Some(spans), key_id_heads, heads) {
+        return Err(AttentionPlanError::InvalidGqaRatio.into());
+    }
+    let h_eff = surface::support_heads_of(key_id_heads, heads);
+    if h_eff > u32::from(u16::MAX) {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
     let threads = 128u32;
@@ -13675,6 +13674,22 @@ pub(crate) mod tests {
             assert_eq!(scan.formal_abi.scratch_specs.len(), 1);
             assert!(scan.formal_abi.scratch_specs[0].needs_initialized);
             assert!(scan.formal_abi.scratch_specs[0].writes_output);
+        }
+        // Reject invalid `key_id_heads` directly on `emit_attention_row_support_ptx` (same contract as `plan_attention_with_facts`).
+        for (spans, kid_heads, heads) in [
+            (KeySpans { runs: 1, ids: true, bits: false }, Some(2), 4),
+            (KeySpans { runs: 1, ids: true, bits: false }, Some(0), 4),
+            (KeySpans { runs: 1, ids: true, bits: false }, None, 0),
+            (KeySpans { runs: 1, ids: false, bits: true }, Some(4), 4),
+            (KeySpans { runs: 1, ids: false, bits: true }, Some(1), 4),
+        ] {
+            assert!(
+                matches!(
+                    emit_attention_row_support_ptx(AttentionMask::Causal, spans, kid_heads, heads, TargetSm::Sm100a),
+                    Err(EmitError::Plan(AttentionPlanError::InvalidGqaRatio))
+                ),
+                "expected InvalidGqaRatio for {spans:?} kid_heads={kid_heads:?} heads={heads}"
+            );
         }
         for (sm, dir, layout, kid_heads, bq, bkv) in [
             (TargetSm::Sm80, AttentionDirection::BackwardDkvDq, AttentionLayout::Bshd, Some(4), 64u32, 64u32),

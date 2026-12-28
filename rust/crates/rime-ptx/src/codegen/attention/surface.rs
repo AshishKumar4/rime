@@ -392,6 +392,34 @@ impl Default for AttentionSurface {
     }
 }
 
+/// Whether `key_id_heads` obeys the per-head key-ID contract: unset unless `spans.ids`, and when set
+/// must be `1` or `heads` (`heads > 0`). Shared by `plan_attention_with_facts` and `emit_attention_row_support_ptx`.
+pub(super) const fn valid_key_id_heads(
+    spans: Option<KeySpans>,
+    key_id_heads: Option<u32>,
+    heads: u32,
+) -> bool {
+    match key_id_heads {
+        None => true,
+        Some(n) => {
+            heads > 0
+                && match spans {
+                    Some(s) => s.ids && (n == 1 || n == heads),
+                    None => false,
+                }
+        }
+    }
+}
+
+/// Effective head planes in `ptr_row_support` (`heads` when per-head `key_ids` `[B, Hq, K]` have `n > 1`, else `1`),
+/// shared by `AttentionSurface::support_heads` and `emit_attention_row_support_ptx`.
+pub(super) const fn support_heads_of(key_id_heads: Option<u32>, heads: u32) -> u32 {
+    match key_id_heads {
+        Some(n) if n > 1 => heads,
+        _ => 1,
+    }
+}
+
 impl AttentionSurface {
     /// Whether an `output_only` backward has sparse spans (`runs > 1 || bits || ids`) whose per-row
     /// `at_most_one` support flag is precomputed once per row instead of rescanned inside every KV tile.
@@ -407,10 +435,7 @@ impl AttentionSurface {
 
     /// Number of head planes in `ptr_row_support` (`heads` when per-head `key_ids` `[B, Hq, K]` are used, else `1`).
     pub const fn support_heads(&self) -> u32 {
-        match self.key_id_heads {
-            Some(n) if n > 1 => self.heads,
-            _ => 1,
-        }
+        support_heads_of(self.key_id_heads, self.heads)
     }
     /// Whether a carried sum of values is in the output before the first key.
     pub fn starts_with_values(&self) -> bool {
