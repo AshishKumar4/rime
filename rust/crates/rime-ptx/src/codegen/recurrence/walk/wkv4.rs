@@ -164,9 +164,7 @@ impl WalkBody<'_> {
         self.wkv_inputs(body);
         // The reverse replays a turn from its entering frame, as its
         // checkpoint holds it; the forward ages its frame on across turns.
-        if self.backward {
-            emit_frame_origin(body);
-        }
+        emit_frame_origin(body);
         for i in 0..self.layout.turn {
             self.emit_token(body, i);
             if spec.has_starts {
