@@ -1092,6 +1092,18 @@ def test_stage4_attention_decode_direct_ptx_codegen_and_abi() -> None:
     assert plan_dec["admitted"] is True and plan_dec["reason"] is None
     assert plan_dec["gqa_ratio"] == 8 and plan_dec["gqa_packed_q"] is True
     assert plan_dec["kv_splits"] >= 8 and plan_dec["page_size"] == 16
+    plan_dec_small_sm = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True, sm_count=8,
+    )
+    assert plan_dec_small_sm["admitted"] is True
+    assert plan_dec_small_sm["kv_splits"] < plan_dec["kv_splits"]
+    plan_dec_tight_smem = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
+        smem_per_block_optin=1024,
+    )
+    assert plan_dec_tight_smem["admitted"] is False and plan_dec_tight_smem["reason"]
 
     for bad_plan in (
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
@@ -1228,6 +1240,23 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         "sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_bwd", conv_width=31, has_state_in=True, has_state_out=True
     )
     assert conv31_plan["conv_width"] == 31
+    rec_tight_smem = rime.codegen_plan_recurrence_launch(
+        "sm_103a", 2, 1, 16, 128, 128, kind="step", decay="per_key_dim",
+        delta_rule=True, has_state_in=True, has_state_out=True, smem_per_block_optin=1024,
+    )
+    assert rec_tight_smem["admitted"] is False and rec_tight_smem["reason"]
+    staged_ok = rime.codegen_plan_recurrence_step_staged(
+        "sm_103a", 2, 1, 16, 128, 128, decay="per_head", delta_rule=True,
+    )
+    staged_tight = rime.codegen_plan_recurrence_step_staged(
+        "sm_103a", 2, 1, 16, 128, 128, decay="per_head", delta_rule=True, smem_per_block_optin=1024,
+    )
+    assert staged_ok["admitted"] is True
+    assert staged_tight["admitted"] is False and staged_tight["reason"]
+    walk_tight = rime.codegen_plan_channel_walk(
+        "sm_103a", 1, 4096, 5120, states=16, backward=True, sm_count=8, smem_per_block_optin=256,
+    )
+    assert walk_tight["admitted"] is False and walk_tight["reason"]
 
     kernels = [
         rime.codegen_emit_recurrence_step_ptx(
