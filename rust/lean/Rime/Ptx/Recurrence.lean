@@ -171,8 +171,9 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
       head + grad + grad + dw + sa + max (sa + ds) (alignUp128 (max c dk * vb * 2))
     else
       let sb := max (alignUp128 (max c dk * vb * 2)) (alignUp128 (c * dk * 2))
-      let qk := alignUp128 (c * dk * 2)
-      let do_b := alignUp128 (c * vb * 2)
+      -- The copied inputs' tiles are sized as a chunk tile is (`chunk_tile_bytes`), in whole 1024s.
+      let qk := alignUp1024 (c * dk * 2)
+      let do_b := alignUp1024 (c * vb * 2)
       head + ds + grad + grad + dw + sa + sb + prefetchedBytes reuse qk qk + prefetchedBytes reuse qk qk +
         prefetchedBytes reuse do_b do_b
 
@@ -287,8 +288,8 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
       lay.total_bytes.val = lay.sb_off.val + max (sa + ds) (alignUp128 (max c dk * vb * 2))) ∧
     (overlay = false →
       let sb := max (alignUp128 (max c dk * vb * 2)) (alignUp128 (c * dk * 2))
-      let qk := alignUp128 (c * dk * 2)
-      let do_b := alignUp128 (c * vb * 2)
+      let qk := alignUp1024 (c * dk * 2)
+      let do_b := alignUp1024 (c * vb * 2)
       lay.ds_off.val = head + g ∧
       lay.dq_off.val = lay.ds_off.val + ds ∧
       lay.dk_off.val = lay.dq_off.val + grad ∧
