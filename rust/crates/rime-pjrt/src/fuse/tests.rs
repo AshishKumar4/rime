@@ -2091,9 +2091,20 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         let (x, w) = (maker.param(Element::Bf16, &[rows, depth]), maker.param(Element::Bf16, &[depth, columns]));
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[rows, columns]));
+        maker.program.origins.insert(y, crate::program::Origin {
+            name: Some("jit(step)/rematted_computation/router_dot".into()),
+            ..Default::default()
+        });
         let program = maker.returns(&[y]);
         let (compiled, found, want) = both_on(&program, &mut maker.random, device);
         near(&found, &want, &compiled);
+        let cost = crate::plan::cost_analysis(&compiled);
+        assert_eq!(cost.hardware_flops, 2.0 * (rows as f64) * (columns as f64) * (depth as f64));
+        assert_eq!(
+            cost.model_flops,
+            Some(0.0),
+            "remat dot must preserve provenance whether GEMM or Found::Loops inlines the composite definition"
+        );
         let names = compiled.steps.iter().filter_map(|step| match &step.action {
             Action::Launch(kernel) => Some(kernel.name.clone()),
             _ => None,

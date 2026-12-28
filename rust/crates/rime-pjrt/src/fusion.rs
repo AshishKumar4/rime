@@ -305,7 +305,11 @@ impl Read {
         for value in inside.iter_mut().flat_map(|node| node.results.iter_mut()) {
             let shape = program.values[*value].clone();
             let renamed = fresh(program, shape);
-            own.insert(std::mem::replace(value, renamed), renamed);
+            let old = std::mem::replace(value, renamed);
+            if let Some(origin) = program.origins.get(&old).cloned() {
+                program.origins.insert(renamed, origin);
+            }
+            own.insert(old, renamed);
         }
         for value in inside.iter_mut().flat_map(|node| node.operands.iter_mut().chain(node.captures.iter_mut())) {
             *value = own.get(value).copied().unwrap_or(*value);
