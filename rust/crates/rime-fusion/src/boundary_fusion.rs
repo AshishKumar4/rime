@@ -1829,13 +1829,13 @@ fn match_gate_act_core(
         Op::Binary(BinaryOp::Mul) if node.operands.len() == 2 => {
             let (a, b) = (node.operands[0], node.operands[1]);
             // `silu(x) = x * sigmoid(x)`
-            if let Some((g, mut sn)) = match_sigmoid_val(graph, index, claimed, a)
+            if let Some((g, mut sn)) = crate::recognize::match_sigmoid(graph, index, claimed, a)
                 && g == b
             {
                 sn.push(nid);
                 return Some(("silu", g, sn));
             }
-            if let Some((g, mut sn)) = match_sigmoid_val(graph, index, claimed, b)
+            if let Some((g, mut sn)) = crate::recognize::match_sigmoid(graph, index, claimed, b)
                 && g == a
             {
                 sn.push(nid);
@@ -4347,6 +4347,28 @@ mod tests {
                         || attr_str(&r.attrs, "epilogue") == Some("swiglu")
                 }),
                 "non-unit numerator {bad_num:?} must not match SwiGLU: {plan:?}"
+            );
+        }
+
+        // 4. Standalone BF16 raw SwiGLU without intermediate SiLU rounding (widened F32 silu*up -> Bf16)
+        //    or with native BF16 sigmoid rounding must NOT be rewritten to standalone `rime.swiglu`,
+        //    which rounds F32 SiLU to BF16 before multiplying `up` (`rows/pointwise.rs:115-117`).
+        for native_bf16 in [false, true] {
+            let mut g = Graph::default();
+            let gate = g.add_param(0, Shape::new(Dtype::Bf16, [128, 256]));
+            let up = g.add_param(1, Shape::new(Dtype::Bf16, [128, 256]));
+            let out = if native_bf16 {
+                let sig = g.add_node(Op::Unary(UnaryOp::Sigmoid), vec![gate], vec![Shape::new(Dtype::Bf16, [128, 256])])[0];
+                let silu = g.add_node(Op::Binary(BinaryOp::Mul), vec![gate, sig], vec![Shape::new(Dtype::Bf16, [128, 256])])[0];
+                g.add_node(Op::Binary(BinaryOp::Mul), vec![silu, up], vec![Shape::new(Dtype::Bf16, [128, 256])])[0]
+            } else {
+                add_raw_swiglu(&mut g, gate, up, Dtype::Bf16, true)
+            };
+            g.outputs = vec![out];
+            let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
+            assert!(
+                plan.replacements.is_empty(),
+                "native_bf16={native_bf16}: standalone raw SwiGLU with incompatible rounding must not become rime.swiglu: {plan:?}"
             );
         }
     }

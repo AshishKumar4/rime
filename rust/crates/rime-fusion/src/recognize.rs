@@ -130,7 +130,63 @@ pub(crate) struct RawSwiglu {
     pub out_val: ValueId,
     pub gate_val: ValueId,
     pub up_val: ValueId,
+    /// True when the raw expression matches `rime.swiglu`'s exact rounding contract
+    /// (`rows/pointwise.rs:115-117`): pure F32 `silu(gate)` rounded once to `out_val`'s dtype
+    /// before multiplying by `up` (or all-F32 with no narrow rounding).
+    pub matches_standalone_swiglu: bool,
     pub nodes: Vec<NodeId>,
+}
+
+fn unwrap_f32_to_io_downcast(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    v: ValueId,
+    io_dtype: Dtype,
+) -> (ValueId, Option<NodeId>) {
+    if !matches!(io_dtype, Dtype::Bf16 | Dtype::F16) || graph.value_shape(v).dtype != io_dtype {
+        return (v, None);
+    }
+    if let Some((cid, _)) = index.producer_of(v)
+        && !claimed.contains(&cid)
+        && matches!(graph.node(cid).op, Op::Convert)
+        && let Some(&src) = graph.node(cid).operands.first()
+        && graph.value_shape(src).dtype == Dtype::F32
+    {
+        return (src, Some(cid));
+    }
+    (v, None)
+}
+
+fn match_silu_branch(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    operand: ValueId,
+    out_dtype: Dtype,
+) -> Option<(ValueId, Vec<NodeId>, bool)> {
+    let (after_downcast, silu_upcast) = unwrap_f32_upcast(graph, index, claimed, operand, out_dtype);
+    let (silu_expr, silu_downcast) =
+        unwrap_f32_to_io_downcast(graph, index, claimed, after_downcast, out_dtype);
+    let (gate_raw, mut silu_nodes) = match_silu_operand(graph, index, claimed, silu_expr)?;
+    let all_silu_f32 = silu_nodes
+        .iter()
+        .all(|&nid| graph.value_shape(graph.node(nid).results[0]).dtype == Dtype::F32);
+    let single_narrow_silu = silu_nodes.len() == 1
+        && matches!(graph.node(silu_nodes[0]).op, Op::Unary(UnaryOp::Silu))
+        && graph.value_shape(graph.node(silu_nodes[0]).results[0]).dtype == out_dtype;
+    let silu_exact = if out_dtype == Dtype::F32 {
+        all_silu_f32 && silu_upcast.is_none() && silu_downcast.is_none()
+    } else {
+        (all_silu_f32 && silu_downcast.is_some()) || single_narrow_silu
+    };
+    if let Some(n) = silu_downcast {
+        silu_nodes.push(n);
+    }
+    if let Some(n) = silu_upcast {
+        silu_nodes.push(n);
+    }
+    Some((gate_raw, silu_nodes, silu_exact))
 }
 
 /// Matches raw `silu(gate) * up` anchored on the outer `Mul`, shared between standalone
@@ -149,6 +205,7 @@ pub(crate) fn match_raw_swiglu(
         return None;
     }
     let mul_res = mul.results[0];
+    let mul_dt = graph.value_shape(mul_res).dtype;
 
     // Allow optional final narrowing cast from f32 to bf16/f16 when mul ran in f32.
     let (out_val, anchor, mut nodes) = unwrap_optional_downcast(graph, index, claimed, mul_id, mul_res);
@@ -156,12 +213,13 @@ pub(crate) fn match_raw_swiglu(
     let _ = out_shape.dtype.to_row_io_dtype()?;
 
     // Check either operand order: silu(gate) * up OR up * silu(gate).
-    let (gate_raw, up_raw, silu_nodes) = match_silu_operand(graph, index, claimed, mul.operands[0])
-        .map(|(g, ns)| (g, mul.operands[1], ns))
-        .or_else(|| {
-            match_silu_operand(graph, index, claimed, mul.operands[1])
-                .map(|(g, ns)| (g, mul.operands[0], ns))
-        })?;
+    let (gate_raw, up_raw, silu_nodes, silu_exact) =
+        match_silu_branch(graph, index, claimed, mul.operands[0], out_shape.dtype)
+            .map(|(g, ns, ex)| (g, mul.operands[1], ns, ex))
+            .or_else(|| {
+                match_silu_branch(graph, index, claimed, mul.operands[1], out_shape.dtype)
+                    .map(|(g, ns, ex)| (g, mul.operands[0], ns, ex))
+            })?;
 
     // Unwrap optional lossless widening upcasts (bf16/f16 -> f32) matching the output dtype.
     let (up_val, up_cast_node) = unwrap_f32_upcast(graph, index, claimed, up_raw, out_shape.dtype);
@@ -181,7 +239,12 @@ pub(crate) fn match_raw_swiglu(
         nodes.push(n);
     }
 
-    Some(RawSwiglu { anchor, out_val, gate_val, up_val, nodes })
+    let matches_standalone_swiglu = silu_exact
+        && (out_shape.dtype == Dtype::F32
+            || mul_dt == out_shape.dtype
+            || mul_dt == Dtype::F32);
+
+    Some(RawSwiglu { anchor, out_val, gate_val, up_val, matches_standalone_swiglu, nodes })
 }
 
 /// Matches `silu(g) * u` (either `UnaryOp::Silu`, `g * sigmoid(g)`, or `g / (1 + exp(-g))`),
@@ -195,6 +258,9 @@ fn try_recognize_swiglu(
     mul_id: NodeId,
 ) -> Option<Replacement> {
     let raw = match_raw_swiglu(graph, index, claimed, mul_id)?;
+    if !raw.matches_standalone_swiglu {
+        return None;
+    }
     let out_val = raw.out_val;
     let out_node = raw.anchor;
     let region = raw.nodes;

@@ -921,7 +921,9 @@ mod tests {
         let (_, c1) = g.push_node(Op::Constant(ScalarConst::from_f32(1.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
         let (_, denom) = g.push_node(Op::Binary(BinaryOp::Add), vec![c1[0], eg[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
         let (_, silu) = g.push_node(Op::Binary(BinaryOp::Div), vec![g32[0], denom[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
-        let (_, sw32) = g.push_node(Op::Binary(BinaryOp::Mul), vec![silu[0], u32[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
+        let (_, silu_bf16) = g.push_node(Op::Convert, vec![silu[0]], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+        let (_, silu_f32) = g.push_node(Op::Convert, vec![silu_bf16[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
+        let (_, sw32) = g.push_node(Op::Binary(BinaryOp::Mul), vec![silu_f32[0], u32[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
         let (_, sw_out) = g.push_node(Op::Convert, vec![sw32[0]], vec![Shape::new(Dtype::Bf16, [64, 256])]);
 
         // 3. `rime.row_norm_bwd` + residual cotangent sum `dx + d_res` absorbed into `hook=`

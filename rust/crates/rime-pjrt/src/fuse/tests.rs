@@ -6539,6 +6539,15 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_eq!(cost.model_flops, Some(0.0));
     }
 
+    let widened_swiglu = |m: &mut Maker, gate: Value, up: Value| {
+        let gf = m.op(0, Op::Convert, &[gate], (Element::F32, &[128, 128]));
+        let uf = m.op(0, Op::Convert, &[up], (Element::F32, &[128, 128]));
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[gf], (Element::F32, &[128, 128]));
+        let silu = m.op(0, Op::Binary(Binary::Multiply), &[gf, sig], (Element::F32, &[128, 128]));
+        let sw = m.op(0, Op::Binary(Binary::Multiply), &[silu, uf], (Element::F32, &[128, 128]));
+        m.op(0, Op::Convert, &[sw], (Element::Bf16, &[128, 128]))
+    };
+
     // 1b. Exact rounding witness for widened BF16 raw SwiGLU (`gate=1.0`, `up=129/128`):
     //     F32 `silu(1.0) * (129/128)` rounds once to BF16 `189/256` (`0x3f3d`), whereas
     //     `round_pre_act=true` would round `silu(1.0)` first and produce `188/256` (`0x3f3c`).
@@ -6572,12 +6581,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             }
             (g, u, vec![wg_bytes, wu_bytes])
         };
-        let gf = m.op(0, Op::Convert, &[gate], (Element::F32, &[128, 128]));
-        let uf = m.op(0, Op::Convert, &[up], (Element::F32, &[128, 128]));
-        let sig = m.op(0, Op::Unary(Unary::Logistic), &[gf], (Element::F32, &[128, 128]));
-        let silu = m.op(0, Op::Binary(Binary::Multiply), &[gf, sig], (Element::F32, &[128, 128]));
-        let sw = m.op(0, Op::Binary(Binary::Multiply), &[silu, uf], (Element::F32, &[128, 128]));
-        let out = m.op(0, Op::Convert, &[sw], (Element::Bf16, &[128, 128]));
+        let out = widened_swiglu(&mut m, gate, up);
 
         let prog = m.returns(&[out]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host bf16 raw swiglu");
@@ -6598,6 +6602,44 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         );
         assert_eq!(launch_names(&dev), vec!["rime.gemm"], "packed={packed}: expected 1 hooked rime.gemm launch");
         assert_eq!(dev.workspace, 0, "packed={packed}: expected zero intermediate workspace");
+    }
+
+    // 1c. Standalone (no matmuls) BF16 raw SwiGLU rounding witnesses:
+    //     - Widened F32 `silu(1.0) * (129/128) -> Bf16` must stay raw and round once to `0x3f3d` (`189/256`).
+    //     - Native BF16 `(-1.25) * logistic(-1.25) * 1.0` rounds logistic to `228/1024`, tying `-285/1024`
+    //       to `-142/512` (`0xbe8e`, not `-143/512` = `0xbe8f`), so it must also stay raw.
+    for (native_bf16, g_bits, u_bits, want_bits) in [
+        (false, 0x3f80u16, 0x3f81u16, 0x3f3du16),
+        (true, 0xbfa0u16, 0x3f80u16, 0xbe8eu16),
+    ] {
+        let mut m = Maker::new(207395);
+        let gate = m.param(Element::Bf16, &[128, 128]);
+        let up = m.param(Element::Bf16, &[128, 128]);
+        let out = if native_bf16 {
+            let sig = m.op(0, Op::Unary(Unary::Logistic), &[gate], (Element::Bf16, &[128, 128]));
+            let silu = m.op(0, Op::Binary(Binary::Multiply), &[gate, sig], (Element::Bf16, &[128, 128]));
+            m.op(0, Op::Binary(Binary::Multiply), &[silu, up], (Element::Bf16, &[128, 128]))
+        } else {
+            widened_swiglu(&mut m, gate, up)
+        };
+        let prog = m.returns(&[out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host standalone swiglu");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev standalone swiglu");
+        assert!(
+            !launch_names(&dev).contains(&"rime.swiglu"),
+            "native_bf16={native_bf16}: standalone raw SwiGLU must not rewrite to rime.swiglu"
+        );
+        let fill = |bits: u16| -> Vec<u8> {
+            (0..128 * 128).flat_map(|_| bits.to_le_bytes()).collect()
+        };
+        let inputs: Held = vec![vec![fill(g_bits), fill(u_bits)]];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_eq!(found, want, "native_bf16={native_bf16}: standalone raw SwiGLU must match Host bit-for-bit");
+        assert!(
+            found[0][0].chunks_exact(2).all(|b| u16::from_le_bytes([b[0], b[1]]) == want_bits),
+            "native_bf16={native_bf16}: expected exact BF16 {want_bits:#06x}"
+        );
     }
 
     // 2. MoE `Op::Grouped(Grouped::Input)` (`b_layout="nk"`) `dX_gate + dX_up` -> native in-place
