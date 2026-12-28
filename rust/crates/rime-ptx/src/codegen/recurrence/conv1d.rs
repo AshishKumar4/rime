@@ -165,9 +165,17 @@ fn thread_registers(
     per_channel * u64::from(vec) + prefetch_registers(spec, vec, backward, streamed) + scalars
 }
 
+/// Whether the held backward walk prefetches the next token's oldest input at the start of the
+/// current token (`NEXT_WORDS`). Disabled at `vec >= 4` where holding `NEXT_WORDS` + document id
+/// across the full token body pushes `ptxas` past the 128-register 2-CTA/SM cliff on `block = 256`.
+const fn prefetches_next_input(vec: u32, streamed: bool) -> bool {
+    !streamed && vec < 4
+}
+
 /// Words held in flight by backward software prefetch (`emit_dy_fetch`, `emit_window_fetch`) across `vec`
 /// channels: two 16-bit channels pack into one 32-bit word (`ceil(vec / 2)`), while fp32 channels take one
-/// register each. The streamed walk prefetches only `dy`; the held walk prefetches both `dy` and the next input.
+/// register each. The streamed walk and `vec >= 4` held walks prefetch only `dy`; narrower held walks
+/// prefetch both `dy` and the next input.
 fn prefetch_registers(spec: &DepthwiseConv1dSpec, vec: u32, backward: bool, streamed: bool) -> u64 {
     if !backward {
         return 0;
@@ -176,18 +184,17 @@ fn prefetch_registers(spec: &DepthwiseConv1dSpec, vec: u32, backward: bool, stre
         if dtype == ReductionIoDType::F32 { u64::from(vec) } else { u64::from(vec.div_ceil(2)) }
     };
     let dy_words = spec.pieces.iter().map(|piece| packed(piece.out_dtype)).max().unwrap_or(0);
-    let next_words = if streamed { 0 } else { packed(spec.io_dtype) };
+    let next_words = if prefetches_next_input(vec, streamed) { packed(spec.io_dtype) } else { 0 };
     dy_words + next_words
 }
 
 /// A thread's base registers a channel at a walk's peak over `taps` taps (excluding in-flight backward prefetch
-/// words counted by `prefetch_registers`): the forward's taps, window and bias, its pre-activation, sigmoid and
-/// quotient; the backward's taps, window, later tokens' gradients, tap and bias sums (twice compensated,
-/// `accurate`) and its token's live working values.
+/// words counted by `prefetch_registers`): the forward's taps, window and working scalar; the backward's taps,
+/// window, later tokens' gradients, tap and bias sums (twice compensated, `accurate`) and live working values.
 fn channel_registers(taps: u32, backward: bool, accurate: bool) -> u64 {
     let taps = u64::from(taps);
     if !backward {
-        2 * taps + 4
+        2 * taps + 1
     } else if accurate {
         5 * taps + 7
     } else {
@@ -352,11 +359,12 @@ pub fn derive_conv1d_layout(
     let mut target = length.div_ceil(spans_wanted);
     if backward && !req.accurate {
         // Balance the two serial depths: tokens in a span and partials
-        // per accumulator in the second pass. More spans also expose more
-        // independent channel blocks when the first pass is bandwidth bound.
+        // per accumulator in the second pass. Floor the split target at
+        // `32 * taps` so long sequences keep halo recompute and partial
+        // dW traffic bounded without collapsing short multi-span walks.
         let streams = sum_streams(facts, threads, vec, false);
         let terms = (u64::from(req.batch) * u64::from(length)).div_ceil(u64::from(streams));
-        target = target.min(terms.isqrt() as u32);
+        target = target.min((terms.isqrt() as u32).max(taps.saturating_mul(32)));
     }
     let tokens = target.max(length.min(taps.saturating_mul(8))).max(fewest).max(1);
     let spans = length.div_ceil(tokens);
@@ -1784,10 +1792,13 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         // The token's output gradient and the next token's oldest input, whatever the filter's taps, issued before
         // the token's work so it hides their transfers: no next input past the walk's last token, the span's first
         // (before a row's first token, `state_in`'s slots end there).
+        let prefetch_next = prefetches_next_input(vec, false);
         emit_dy_fetch(&mut body, &spec, &dys, &dy, "T");
-        body.push("setp.ne.u32 %p_more, %r_r, 0;".into());
-        body.push(format!("sub.u32 %r_pos, %r_t, {};", hist + 1));
-        emit_window_fetch(&mut body, &spec, &NEXT_WORDS, &next, "%r_dnext", Some("%p_more"));
+        if prefetch_next {
+            body.push("setp.ne.u32 %p_more, %r_r, 0;".into());
+            body.push(format!("sub.u32 %r_pos, %r_t, {};", hist + 1));
+            emit_window_fetch(&mut body, &spec, &NEXT_WORDS, &next, "%r_dnext", Some("%p_more"));
+        }
         if spec.has_documents {
             for (j, doc) in docs.iter().enumerate().take(hist as usize) {
                 body.push(format!("setp.eq.u32 %p_m{j}, {doc}, {};", docs[hist as usize]));
@@ -1867,20 +1878,25 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
                 body.push(format!("mov.u32 {}, {};", docs[j], docs[j - 1]));
             }
         }
-        // The next token's oldest input, fetched as this token began.
+        // The next token's oldest input, fetched at token start when `prefetch_next`, else loaded now.
         body.push("setp.eq.u32 %p_done, %r_r, 0;".into());
         body.push("@%p_done bra L_TE;".into());
         body.push("sub.u32 %r_r, %r_r, 1;".into());
-        let oldest = at(&window, 0);
-        if spec.io_dtype == ReductionIoDType::F32 {
-            for (input, fetched) in oldest.iter().zip(&next) {
-                body.push(format!("mov.f32 {input}, {fetched};"));
+        if prefetch_next {
+            let oldest = at(&window, 0);
+            if spec.io_dtype == ReductionIoDType::F32 {
+                for (input, fetched) in oldest.iter().zip(&next) {
+                    body.push(format!("mov.f32 {input}, {fetched};"));
+                }
+            } else {
+                emit_lanes_widen(&mut body, &NEXT_WORDS, &oldest, spec.io_dtype);
+            }
+            if spec.has_documents {
+                body.push(format!("mov.u32 {}, %r_dnext;", docs[0]));
             }
         } else {
-            emit_lanes_widen(&mut body, &NEXT_WORDS, &oldest, spec.io_dtype);
-        }
-        if spec.has_documents {
-            body.push(format!("mov.u32 {}, %r_dnext;", docs[0]));
+            body.push(format!("sub.u32 %r_pos, %r_t, {};", hist + 1));
+            emit_window_input(&mut body, &spec, &window, &docs, 0);
         }
         body.push("bra L_T;".into());
         body.push("L_TE:".into());

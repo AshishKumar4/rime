@@ -1970,6 +1970,7 @@ pub fn emit_scaled_query_adjoint(
             body.push("fence.proxy.async.shared::cta;".into());
         }
         body.push("bar.sync 0;".into());
+        carry.publish_tape(body, spec, threads);
 
         // The tape already consumed the terminal decay. The readout
         // used Q and K unscaled, so only now can they change in place. A head's decay of a key's write is its row's,
@@ -3097,8 +3098,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 body.push("bar.sync 0;".into());
             }
             if single && matches!(sign, SmemAccumMode::Sub) {
-                use super::chunk_fwd::{ProductOutput, emit_store_product};
-                emit_store_product(body, req.dtype, n, offset, dk, token_stride(hv, width), ProductOutput::Negated);
+                use super::chunk_fwd::{ProductOutput, emit_store_product_staged};
+                let tag = format!("DW_V4_{offset}");
+                emit_store_product_staged(
+                    body, core_matrix, req.dtype, n, offset, dk, token_stride(hv, width),
+                    ProductOutput::Negated, Some(("%r_dq_addr", threads, &tag)),
+                );
                 body.push("bar.sync 0;".into());
             } else {
                 emit_drain_tc_to_smem_f32(

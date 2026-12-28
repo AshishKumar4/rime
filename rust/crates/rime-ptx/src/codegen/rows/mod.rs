@@ -7112,7 +7112,6 @@ mod tests {
         let n_src = 6usize;
         let pre = 4usize;
         let exp_n = n_src - 1;
-        let r_knots = 2usize;
         let rows = 3usize;
         let wrows = 1usize;
         let g = 2usize;
@@ -7138,7 +7137,7 @@ mod tests {
                 .collect()
         };
 
-        for cols in [16usize, 10usize] {
+        for (r_knots, threads, cols) in [(2usize, 32u32, 16usize), (2, 32, 10), (1, 64, 16), (1, 64, 10)] {
             let spec = MixedSourcesSpec {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
@@ -7150,7 +7149,7 @@ mod tests {
                 shifted: true,
                 accurate: true,
                 uses_pdl: false,
-                threads_per_block: 32,
+                threads_per_block: threads,
                 row_width_hint: cols as u32,
             };
             let opts = MixedSourcesOptions {
@@ -7163,6 +7162,12 @@ mod tests {
                 stream_f32: true,
             };
             let kern = emit_mixed_sources_ptx_with_options(spec, opts, facts).unwrap();
+            if r_knots == 1 && cols % 4 == 0 {
+                assert!(
+                    kern.ptx_text.contains("L_f1_entry:"),
+                    "expected fast_r1 path emitted for r_knots=1 cols={cols}"
+                );
+            }
 
             let mut src_f = vec![0.0_f32; rows * exp_n * cols];
             for (i, x) in src_f.iter_mut().enumerate() {
@@ -7174,7 +7179,7 @@ mod tests {
             let anch_f: Vec<f32> = (0..rows * cols)
                 .map(|i| bf16_round((((i * 13 + 7) % 19) as f32 - 9.0) * 0.05))
                 .collect();
-            let weights_f = vec![0.35_f32, 0.65_f32];
+            let weights_f = if r_knots == 1 { vec![0.75_f32] } else { vec![0.35_f32, 0.65_f32] };
             let q_f: Vec<f32> = (0..r_knots * cols)
                 .map(|i| (((i * 29 + 3) % 25) as f32 - 12.0) * 0.04)
                 .collect();

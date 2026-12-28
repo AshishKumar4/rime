@@ -562,6 +562,87 @@ impl Program {
         &self.outputs
     }
 
+    /// Returns a compact program retaining only the outputs selected by `keep`, with dead nodes
+    /// and unread sides eliminated, together with the original indices of the retained sides.
+    pub fn prune_outputs(&self, keep: &[bool]) -> Result<(Self, Vec<usize>), HookError> {
+        if keep.len() != self.outputs.len() {
+            return Err(HookError::Unreadable);
+        }
+        let kept_outputs: Vec<Output> = self
+            .outputs
+            .iter()
+            .zip(keep.iter().copied())
+            .filter_map(|(&out, live)| live.then_some(out))
+            .collect();
+        if kept_outputs.is_empty() {
+            return Err(HookError::NoOutput);
+        }
+        if kept_outputs[0].summed.is_some() {
+            return Err(HookError::Unreadable);
+        }
+        let mut read = vec![false; self.nodes.len()];
+        for out in &kept_outputs {
+            read[out.value.index()] = true;
+        }
+        for at in (0..self.nodes.len()).rev() {
+            if read[at] {
+                for op in operands(&self.nodes[at]) {
+                    read[op.index()] = true;
+                }
+            }
+        }
+        let mut side_used = vec![false; self.sides.len()];
+        for (at, node) in self.nodes.iter().enumerate() {
+            if !read[at] {
+                continue;
+            }
+            if let Node::Side(s) | Node::Entry(s, _) = *node {
+                side_used[usize::from(s)] = true;
+            }
+        }
+        let mut side_remap = vec![0u8; self.sides.len()];
+        let mut sides = Vec::new();
+        let mut kept_sides = Vec::new();
+        for (old, &used) in side_used.iter().enumerate() {
+            if used {
+                side_remap[old] = u8::try_from(sides.len()).map_err(|_| HookError::TooLarge)?;
+                sides.push(self.sides[old]);
+                kept_sides.push(old);
+            }
+        }
+        let mut val_remap = vec![Value(0); self.nodes.len()];
+        let mut nodes = Vec::new();
+        let mut kinds = Vec::new();
+        for (at, node) in self.nodes.iter().enumerate() {
+            if !read[at] {
+                continue;
+            }
+            let r = |v: Value| val_remap[v.index()];
+            let mapped = match *node {
+                Node::Side(s) => Node::Side(side_remap[usize::from(s)]),
+                Node::Entry(s, e) => Node::Entry(side_remap[usize::from(s)], e),
+                Node::Unary(op, a) => Node::Unary(op, r(a)),
+                Node::Binary(op, a, b) => Node::Binary(op, r(a), r(b)),
+                Node::Bits(op, a, b) => Node::Bits(op, r(a), r(b)),
+                Node::Convert(op, a) => Node::Convert(op, r(a)),
+                Node::Compare(op, a, b) => Node::Compare(op, r(a), r(b)),
+                Node::Logic(op, a, b) => Node::Logic(op, r(a), r(b)),
+                Node::Not(a) => Node::Not(r(a)),
+                Node::Select(p, a, b) => Node::Select(r(p), r(a), r(b)),
+                Node::Round(dt, a) => Node::Round(dt, r(a)),
+                other => other,
+            };
+            val_remap[at] = Value(u16::try_from(nodes.len()).map_err(|_| HookError::TooLarge)?);
+            nodes.push(mapped);
+            kinds.push(self.kinds[at]);
+        }
+        let outputs = kept_outputs
+            .into_iter()
+            .map(|out| Output { value: val_remap[out.value.index()], ..out })
+            .collect();
+        Ok((Self { lanes: self.lanes.clone(), sides, nodes, kinds, outputs }, kept_sides))
+    }
+
     /// Whether an output past the first is summed over runs of a row's columns (`Output::summed`), which only a
     /// family that holds each run among one row's elements stores.
     pub fn sums_rows(&self) -> bool {

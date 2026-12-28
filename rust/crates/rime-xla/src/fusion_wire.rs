@@ -3955,4 +3955,94 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dead_hook_outputs_pruned_on_parted_moe_grouped_gmm_fwd_and_recompute() {
+        use rime_fusion::ir::{AttrVal, Dtype as FusionDtype, Graph, Op, Shape};
+        use rime_ptx::codegen::hooks::Program;
+
+        let target = sm103_target();
+        let hook_3out =
+            "h1 l2;lane 0;round bf16 0;lane 1;round bf16 2;sigmoid 1;mul 1 4;mul 5 3;o 1 bf16;o 3 bf16;o 6 bf16";
+        let build = |keep_indices: &[usize]| {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 2048])]);
+            let (_, w0) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [8, 2048, 512])]);
+            let (_, w1) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [8, 2048, 512])]);
+            let (_, offs) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [9])]);
+            let (_, outs) = g.push_node(
+                Op::Composite {
+                    name: "rime.grouped_gmm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("kn".into())),
+                        ("b_parts".into(), AttrVal::I64(2)),
+                        ("epilogue".into(), AttrVal::Str("swiglu".into())),
+                        ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                        ("hook".into(), AttrVal::Str(hook_3out.into())),
+                    ],
+                },
+                vec![x[0], w0[0], w1[0], offs[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [4096, 512]),
+                    Shape::new(FusionDtype::Bf16, [4096, 512]),
+                    Shape::new(FusionDtype::Bf16, [4096, 512]),
+                ],
+            );
+            g.outputs = keep_indices.iter().map(|&i| outs[i]).collect();
+            g
+        };
+        let compile_check = |rep: &rime_fusion::ir::Replacement| {
+            let plan = plan_replacement(target, rep).unwrap().expect("pruned grouped_gmm must admit");
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target,
+                backend_config: plan.backend_config.clone(),
+                operands: slot_descs(&rep.operands),
+                results: slot_descs(&rep.results),
+                output_aliases: plan.output_aliases.clone(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("pruned grouped_gmm must compile PTX");
+            assert!(!compiled.launches.is_empty());
+        };
+
+        // Forward-only remat: only `hidden` (output 2) escapes -> 1-output SwiGLU hook admitted & compilable.
+        let g_fwd = build(&[2]);
+        let plan_fwd = rewrite_graph_admitted(&g_fwd, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(plan_fwd.replacements.len(), 1);
+        let rep_fwd = &plan_fwd.replacements[0];
+        assert_eq!(rep_fwd.results.len(), 1);
+        assert_eq!(rep_fwd.results[0].value, Some(g_fwd.outputs[0]));
+        let fwd_hook = rep_fwd
+            .attrs
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                ("hook", AttrVal::Str(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .expect("pruned forward hook");
+        let fwd_prog = Program::parse(fwd_hook).unwrap();
+        assert_eq!(fwd_prog.outputs().len(), 1);
+        compile_check(rep_fwd);
+
+        // Backward recompute: only `(gate, up)` (outputs 0, 1) escape -> 2-output plain pair, zero `sigmoid`.
+        let g_bwd = build(&[0, 1]);
+        let plan_bwd = rewrite_graph_admitted(&g_bwd, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(plan_bwd.replacements.len(), 1);
+        let rep_bwd = &plan_bwd.replacements[0];
+        assert_eq!(rep_bwd.results.len(), 2);
+        let bwd_hook = rep_bwd
+            .attrs
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                ("hook", AttrVal::Str(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .expect("pruned recompute hook");
+        assert!(!bwd_hook.contains("sigmoid"), "dead silu/sigmoid must be pruned: {bwd_hook}");
+        let bwd_prog = Program::parse(bwd_hook).unwrap();
+        assert_eq!(bwd_prog.outputs().len(), 2);
+        compile_check(rep_bwd);
+    }
 }
