@@ -116,20 +116,39 @@ right = integers(0, N, K)
 DOTS = lax.DotAlgorithmPreset
 
 
-@check
-def exact_products():
+def exact(dtype, rows):
     # Products are exact, by the columns of the second or its rows. One program runs on other arrays each time, before
     # the times before have ended.
-    columns = jax.jit(jnp.dot)
-    rows = jax.jit(lambda a, b: lax.dot_general(a, b, (((1,), (1,)), ((), ()))))
-    for dtype in BF16, np.float16:
-        other = right.astype(dtype)
-        for run, given in (columns, other.T.copy()), (rows, other):
-            lefts = [integers(seed, M, K).astype(dtype) for seed in range(1, 5)]
-            found = [run(jax.device_put(left), jax.device_put(given)) for left in lefts]
-            for left, result in zip(lefts, found, strict=True):
-                assert result.dtype == dtype and result.shape == (M, N)
-                np.testing.assert_array_equal(np.asarray(result), product(left, other.T))
+    other = right.astype(dtype)
+    if rows:
+        run, given = jax.jit(lambda a, b: lax.dot_general(a, b, (((1,), (1,)), ((), ())))), other
+    else:
+        run, given = jax.jit(jnp.dot), other.T.copy()
+    lefts = [integers(seed, M, K).astype(dtype) for seed in range(1, 5)]
+    found = [run(jax.device_put(left), jax.device_put(given)) for left in lefts]
+    for left, result in zip(lefts, found, strict=True):
+        assert result.dtype == dtype and result.shape == (M, N)
+        np.testing.assert_array_equal(np.asarray(result), product(left, other.T))
+
+
+@check
+def exact_bf16_columns():
+    exact(BF16, rows=False)
+
+
+@check
+def exact_bf16_rows():
+    exact(BF16, rows=True)
+
+
+@check
+def exact_f16_columns():
+    exact(np.float16, rows=False)
+
+
+@check
+def exact_f16_rows():
+    exact(np.float16, rows=True)
 
 
 @check
