@@ -32,7 +32,8 @@ mod tally;
 mod shadow;
 mod values;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 pub(crate) use affine::{
@@ -992,12 +993,68 @@ impl<'a> Program<'a> {
         out
     }
 
+    /// Advances flow-sensitive pointer provenance `held` across a single instruction `op`.
+    fn step_provenance_op(op: &Op, symbols: &[u64], place: &[usize], held: &mut [u64]) {
+        let of = |held: &[u64], regs: &[u32]| {
+            regs.iter()
+                .filter(|reg| place[**reg as usize] != usize::MAX)
+                .fold(0, |bits, reg| bits | held[place[*reg as usize]])
+        };
+        let named = match &op.inst {
+            PtxInst::Load { space: Space::Param, addr, .. } => symbols[reg_of(&addr.base) as usize],
+            _ => 0,
+        };
+        let carried = named
+            | if is_unknown_ptr_def(op) {
+                UNKNOWN_PTR_BIT
+            } else {
+                match &op.inst {
+                    PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(held, &op.srcs[..2]),
+                    // `ptr - ptr` yields an integer difference (no provenance); `ptr - off`
+                    // preserves `srcs[0]`'s provenance without absorbing `srcs[1]`.
+                    PtxInst::Scalar { op: ScalarOp::SubU64, .. } => {
+                        let rhs_known = of(held, &op.srcs[1..2]) & !UNKNOWN_PTR_BIT;
+                        if rhs_known != 0 { 0 } else { of(held, &op.srcs[..1]) }
+                    }
+                    // `mad.lo.u64 d, a, b, c`: only the addend `c` (`srcs[2]`) can carry a
+                    // base address (`a * b` is always an integer offset).
+                    PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(held, &op.srcs[2..]),
+                    // `ptr + ptr` is never a valid address, so adding a loaded 64-bit offset to
+                    // a known parameter pointer preserves the known buffer provenance without
+                    // absorbing `UNKNOWN_PTR_BIT` (`SelpB64`/`Mov*` remain absorbing).
+                    PtxInst::Scalar { op: ScalarOp::AddU64, .. } => {
+                        let bits = of(held, &op.srcs);
+                        let known = bits & !UNKNOWN_PTR_BIT;
+                        if known != 0 { known } else { bits }
+                    }
+                    _ if ptr_goes_on(op) => of(held, &op.srcs),
+                    _ => 0,
+                }
+            };
+        for def in op.defs.iter().map(|def| place[*def as usize]).filter(|at| *at != usize::MAX) {
+            // A guarded statement may leave what was there.
+            held[def] = carried | if op.guard.is_some() { held[def] } else { 0 };
+        }
+    }
+
     /// Flow-sensitive per-op pointer provenance over up to 63 tracked buffers (bits `0..63`), with
     /// bit 63 (`UNKNOWN_PTR_BIT`) as the absorbing unknown-origin sentinel for 8-byte global/shared
     /// loads, 8-byte `AtomGlobalCas` results, and `Pack` reconstructions. Shared single source of
     /// truth for both [`Self::buffer_access_profile`] (`static_buffer_starts`) and
     /// [`Self::global_op_buffer_masks`] (`audit_protocol`).
-    fn run_buffer_provenance_chunk(&self, symbols: &[u64]) -> (Vec<bool>, Vec<Vec<u64>>, Vec<usize>) {
+    ///
+    /// Runs exact basic-block dataflow over cross-block-live pointer registers in ascending block
+    /// order, then replays each reachable block once to invoke `visit` with the exact pre-op state
+    /// without allocating an `O(|ops| * |regs|)` table.
+    fn visit_buffer_provenance_chunk(
+        &self,
+        symbols: &[u64],
+        mut visit: impl FnMut(usize, &Op, &[u64], &[usize]),
+    ) {
+        let n_ops = self.ops.len();
+        if n_ops == 0 {
+            return;
+        }
         let named = |op: &Op| match &op.inst {
             PtxInst::Load { space: Space::Param, addr, .. } => symbols[reg_of(&addr.base) as usize],
             _ => 0,
@@ -1007,70 +1064,147 @@ impl<'a> Program<'a> {
             named(op) != 0 || is_unknown_ptr_def(op) || (has && ptr_goes_on(op))
         });
         let mut place = vec![usize::MAX; self.n_regs];
-        let mayhold: Vec<u32> = (0..self.n_regs as u32).filter(|reg| may[*reg as usize]).collect();
-        mayhold.iter().enumerate().for_each(|(at, reg)| place[*reg as usize] = at);
-        let of = |held: &[u64], regs: &[u32]| {
-            regs.iter()
-                .filter(|reg| place[**reg as usize] != usize::MAX)
-                .fold(0, |bits, reg| bits | held[place[*reg as usize]])
-        };
-        let mut begins = vec![vec![0u64; mayhold.len()]; self.ops.len()];
-        let mut reached = vec![false; self.ops.len()];
-        let mut next = Vec::new();
-        if !self.ops.is_empty() {
-            reached[0] = true;
-            next.push(0);
+        let mut n_mayhold = 0usize;
+        for (reg, &flag) in may.iter().enumerate() {
+            if flag {
+                place[reg] = n_mayhold;
+                n_mayhold += 1;
+            }
         }
-        while let Some(pc) = next.pop() {
-            let op = &self.ops[pc];
-            let mut held = begins[pc].clone();
-            let carried = named(op)
-                | if is_unknown_ptr_def(op) {
-                    UNKNOWN_PTR_BIT
-                } else {
-                    match &op.inst {
-                        PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&held, &op.srcs[..2]),
-                        // `ptr - ptr` yields an integer difference (no provenance); `ptr - off`
-                        // preserves `srcs[0]`'s provenance without absorbing `srcs[1]`.
-                        PtxInst::Scalar { op: ScalarOp::SubU64, .. } => {
-                            let rhs_known = of(&held, &op.srcs[1..2]) & !UNKNOWN_PTR_BIT;
-                            if rhs_known != 0 { 0 } else { of(&held, &op.srcs[..1]) }
-                        }
-                        // `mad.lo.u64 d, a, b, c`: only the addend `c` (`srcs[2]`) can carry a
-                        // base address (`a * b` is always an integer offset).
-                        PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => {
-                            of(&held, &op.srcs[2..])
-                        }
-                        // `ptr + ptr` is never a valid address, so adding a loaded 64-bit offset to
-                        // a known parameter pointer preserves the known buffer provenance without
-                        // absorbing `UNKNOWN_PTR_BIT` (`SelpB64`/`Mov*` remain absorbing).
-                        PtxInst::Scalar { op: ScalarOp::AddU64, .. } => {
-                            let bits = of(&held, &op.srcs);
-                            let known = bits & !UNKNOWN_PTR_BIT;
-                            if known != 0 { known } else { bits }
-                        }
-                        _ if ptr_goes_on(op) => of(&held, &op.srcs),
-                        _ => 0,
+
+        // Partition instructions into basic blocks so joins occur only at CFG boundaries.
+        let mut is_leader = vec![false; n_ops];
+        is_leader[0] = true;
+        for (pc, op) in self.ops.iter().enumerate() {
+            match op.inst {
+                PtxInst::Bra { .. } => {
+                    if op.target < n_ops {
+                        is_leader[op.target] = true;
+                    }
+                    if pc + 1 < n_ops {
+                        is_leader[pc + 1] = true;
+                    }
+                }
+                PtxInst::Ret => {
+                    if pc + 1 < n_ops {
+                        is_leader[pc + 1] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut block_start = Vec::new();
+        let mut block_of_pc = vec![0usize; n_ops];
+        for (pc, &leader) in is_leader.iter().enumerate() {
+            if leader {
+                block_start.push(pc);
+            }
+            block_of_pc[pc] = block_start.len() - 1;
+        }
+        let n_blocks = block_start.len();
+        block_start.push(n_ops);
+
+        // Identify registers whose values can cross a basic-block boundary; block-local address
+        // temporaries unconditionally defined before first read in one block need no boundary state.
+        let mut owner_block = vec![usize::MAX; n_mayhold];
+        let mut is_cross = vec![false; n_mayhold];
+        for b in 0..n_blocks {
+            for op in &self.ops[block_start[b]..block_start[b + 1]] {
+                let mut mark_read = |reg: u32| {
+                    let slot = place[reg as usize];
+                    if slot != usize::MAX && owner_block[slot] != b {
+                        is_cross[slot] = true;
                     }
                 };
-            for def in op.defs.iter().map(|def| place[*def as usize]).filter(|at| *at != usize::MAX) {
-                // A guarded statement may leave what was there.
-                held[def] = carried | if op.guard.is_some() { held[def] } else { 0 };
-            }
-            let to = matches!(op.inst, PtxInst::Bra { .. }).then_some(op.target);
-            let ends = matches!(op.inst, PtxInst::Ret | PtxInst::Bra { .. }) && op.guard.is_none();
-            for after in to.into_iter().chain((!ends).then_some(pc + 1)).filter(|after| *after < self.ops.len()) {
-                let mut grown = !std::mem::replace(&mut reached[after], true);
-                for (was, now) in begins[after].iter_mut().zip(&held) {
-                    grown |= now & !*was != 0;
-                    *was |= now;
+                for &r in &op.srcs {
+                    mark_read(r);
                 }
-                if grown {
-                    next.push(after);
+                for &r in &op.decides {
+                    mark_read(r);
+                }
+                if let Some((base, _)) = global_access_of(op) {
+                    mark_read(base);
+                }
+                if op.guard.is_some() {
+                    for &r in &op.defs {
+                        mark_read(r);
+                    }
+                } else {
+                    for &r in &op.defs {
+                        let slot = place[r as usize];
+                        if slot != usize::MAX {
+                            if owner_block[slot] == usize::MAX {
+                                owner_block[slot] = b;
+                            } else if owner_block[slot] != b {
+                                is_cross[slot] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
-        (reached, begins, place)
+        let cross_regs: Vec<usize> = is_cross
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, &cross)| cross.then_some(slot))
+            .collect();
+        let n_cross = cross_regs.len();
+
+        let mut block_in = vec![0u64; n_blocks * n_cross];
+        let mut reached = vec![false; n_blocks];
+        let mut in_queue = vec![false; n_blocks];
+        let mut worklist = BinaryHeap::new();
+        reached[0] = true;
+        in_queue[0] = true;
+        worklist.push(Reverse(0usize));
+
+        let mut held = vec![0u64; n_mayhold];
+        while let Some(Reverse(b)) = worklist.pop() {
+            in_queue[b] = false;
+            let row = &block_in[b * n_cross..(b + 1) * n_cross];
+            for (c, &slot) in cross_regs.iter().enumerate() {
+                held[slot] = row[c];
+            }
+            let (start, end) = (block_start[b], block_start[b + 1]);
+            for op in &self.ops[start..end] {
+                Self::step_provenance_op(op, symbols, &place, &mut held);
+            }
+            let last_pc = end - 1;
+            let last = &self.ops[last_pc];
+            let target = matches!(last.inst, PtxInst::Bra { .. })
+                .then_some(last.target)
+                .filter(|&t| t < n_ops)
+                .map(|t| block_of_pc[t]);
+            let ends = matches!(last.inst, PtxInst::Ret | PtxInst::Bra { .. }) && last.guard.is_none();
+            let fall = (!ends && last_pc + 1 < n_ops).then(|| block_of_pc[last_pc + 1]);
+            for succ in target.into_iter().chain(fall.filter(|&f| Some(f) != target)) {
+                let mut grown = !std::mem::replace(&mut reached[succ], true);
+                let dst = &mut block_in[succ * n_cross..(succ + 1) * n_cross];
+                for (c, &slot) in cross_regs.iter().enumerate() {
+                    let now = held[slot];
+                    grown |= (now & !dst[c]) != 0;
+                    dst[c] |= now;
+                }
+                if grown && !std::mem::replace(&mut in_queue[succ], true) {
+                    worklist.push(Reverse(succ));
+                }
+            }
+        }
+
+        for b in 0..n_blocks {
+            if !reached[b] {
+                continue;
+            }
+            let row = &block_in[b * n_cross..(b + 1) * n_cross];
+            for (c, &slot) in cross_regs.iter().enumerate() {
+                held[slot] = row[c];
+            }
+            for pc in block_start[b]..block_start[b + 1] {
+                let op = &self.ops[pc];
+                visit(pc, op, &held, &place);
+                Self::step_provenance_op(op, symbols, &place, &mut held);
+            }
+        }
     }
 
     /// Per-op flow-sensitive set of `launch.buffers` indices whose address may reach each global
@@ -1095,19 +1229,13 @@ impl<'a> Program<'a> {
                     symbols[*reg as usize] |= 1u64 << (*buffer - chunk_start);
                 }
             }
-            let (reached, begins, place) = self.run_buffer_provenance_chunk(&symbols);
-            for (pc, ((op, held), is_reached)) in
-                self.ops.iter().zip(&begins).zip(&reached).enumerate()
-            {
-                if !*is_reached {
-                    continue;
-                }
+            self.visit_buffer_provenance_chunk(&symbols, |pc, op, held, place| {
                 let Some((base, _)) = global_access_of(op) else {
-                    continue;
+                    return;
                 };
                 let slot = place[base as usize];
                 if slot == usize::MAX {
-                    continue;
+                    return;
                 }
                 let mask = held[slot];
                 if mask & UNKNOWN_PTR_BIT != 0 {
@@ -1120,7 +1248,7 @@ impl<'a> Program<'a> {
                         bits &= bits - 1;
                     }
                 }
-            }
+            });
         }
         out
     }
@@ -1137,24 +1265,23 @@ impl<'a> Program<'a> {
                 symbols[*reg as usize] = nths.fold(0, |bits, (nth, _)| bits | (1 << nth));
             }
         }
-        let (reached, begins, place) = self.run_buffer_provenance_chunk(&symbols);
-        let of = |held: &[u64], regs: &[u32]| {
-            regs.iter()
-                .filter(|reg| place[**reg as usize] != usize::MAX)
-                .fold(0, |bits, reg| bits | held[place[*reg as usize]])
-        };
         // A product added to an address goes on from it; a product of the address looks at it, as does anything else.
         let mut looks = 0u64;
         let mut max_bytes = vec![0u32; names.len()];
-        for ((op, held), _) in self.ops.iter().zip(&begins).zip(&reached).filter(|(_, reached)| **reached) {
+        self.visit_buffer_provenance_chunk(&symbols, |_pc, op, held, place| {
+            let of = |regs: &[u32]| {
+                regs.iter()
+                    .filter(|reg| place[**reg as usize] != usize::MAX)
+                    .fold(0, |bits, reg| bits | held[place[*reg as usize]])
+            };
             looks |= match &op.inst {
-                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(held, &op.srcs[..2]),
-                PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(held, &op.srcs[2..]),
+                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(&op.srcs[..2]),
+                PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&op.srcs[2..]),
                 _ if ptr_goes_on(op) => 0,
-                _ => of(held, &op.srcs) | of(held, &op.decides),
+                _ => of(&op.srcs) | of(&op.decides),
             };
             if let Some((base, bytes)) = global_access_of(op) {
-                let mask = of(held, &[base]);
+                let mask = of(&[base]);
                 if mask & UNKNOWN_PTR_BIT != 0 {
                     for slot in &mut max_bytes {
                         *slot = (*slot).max(bytes);
@@ -1168,7 +1295,7 @@ impl<'a> Program<'a> {
                     }
                 }
             }
-        }
+        });
         (looks & !UNKNOWN_PTR_BIT, max_bytes)
     }
 

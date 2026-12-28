@@ -113,10 +113,13 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
         });
         let (largest, stream) = candidates.map_or((largest, None), |(bytes, grid)| (bytes, Some(grid)));
         let width = stream.map_or(width, |grid| grid.lanes);
+        // Non-folding loops vectorize once vectorized work spans more than one block (`> BLOCK`
+        // threads), avoiding sub-warp unrolling and PTX bloat in single-block `Phases` kernels
+        // while keeping full 16-byte vector bandwidth for multi-block layout loops below
+        // `device.resident`.
+        let min_threads = if part.fold.is_some() { device.resident } else { super::BLOCK + 1 };
         if stream.is_none()
-            && (width == 1
-                || (part.fold.is_some()
-                    && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident))
+            && (width == 1 || outer.saturating_mul(Shares::vectors(extent, width)) < min_threads)
         {
             return None;
         }

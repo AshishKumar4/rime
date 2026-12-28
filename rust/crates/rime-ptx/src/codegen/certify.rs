@@ -367,5 +367,18 @@ mod tests {
             profile_of(&["sub.u64 %rd_d, %rd_a, %rd_b;", "add.u64 %rd_p, %rd_u, %rd_d;"]),
             vec![(false, 4), (false, 4)]
         );
+        // Cyclic loop with a guarded pointer update and a block-local offset temporary must carry
+        // both `p_a` and `p_b` across the back-edge into the 16-byte load without losing either.
+        assert_eq!(
+            profile_of(&[
+                "mov.u64 %rd_p, %rd_a;",
+                "L_loop:",
+                "add.u64 %rd_tmp, %rd_p, 16;",
+                "ld.global.v4.b32 {%r2, %r3, %r4, %r5}, [%rd_tmp];",
+                "@%p0 mov.u64 %rd_p, %rd_b;",
+                "@%p0 bra L_loop;",
+            ]),
+            vec![(false, 16), (false, 16)]
+        );
     }
 }
