@@ -81,7 +81,11 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
-def _diff_paths_no_renames(repo: Path, old_rev: str, new_rev: str) -> set[str]:
+def _diff_paths_no_renames(repo: Path, old_rev: str, new_rev: str) -> set[str] | None:
+    """The paths `new_rev` changed since `old_rev`; None where the checkout holds no `old_rev` commit (a push's
+    `before` that created its branch, all zeros, or that a rewrite left behind), which changed what it may have."""
+    if _git(repo, "cat-file", "-e", f"{old_rev}^{{commit}}", check=False).returncode:
+        return None
     proc = _git(repo, "diff", "--no-renames", "-z", "--name-only", old_rev, new_rev)
     return {
         raw.decode("utf-8", errors="surrogateescape")
@@ -97,10 +101,10 @@ def unread(changed: Iterable[str], cells: Iterable[str]) -> set[str]:
     return {cell for cell in cells if all(read_by is not None and cell not in read_by for read_by in readers)}
 
 
-def seeds(changed: Iterable[str]) -> set[str]:
-    """The cells that main runs though a branch passed them, where it has `changed` these paths: only main keeps a build that
-    branches start from, and one is of its lock, its profiles and its toolchain alone."""
-    if {"rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"}.isdisjoint(changed):
+def seeds(changed: Iterable[str] | None) -> set[str]:
+    """The cells that main runs though a branch passed them, where it has `changed` these paths (any, where None): only
+    main keeps a build that branches start from, and one is of its lock, its profiles and its toolchain alone."""
+    if changed is not None and {"rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"}.isdisjoint(changed):
         return set()
     return {"rust-clippy", "runtime", *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))}
 
@@ -134,9 +138,9 @@ def credit(repo: Path, head_sha: str, runs: Iterable[tuple[str, str]], jobs_of: 
     cells = frozenset(JOB_NAME_TO_CELL.values())
     passed: set[str] = set()
     for run_id, sha in runs:
-        if _git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+        if (changed := _diff_paths_no_renames(repo, sha, head_sha)) is None:
             continue
-        same = unread(_diff_paths_no_renames(repo, sha, head_sha), cells) - passed
+        same = unread(changed, cells) - passed
         if same and (found := same & extract_passed_cells(jobs_of(run_id))):
             print(f"run {run_id} of {sha[:9]} passed {' '.join(sorted(found))}")
             passed |= found

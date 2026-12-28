@@ -132,8 +132,9 @@ class MergeCreditTests(TestCase):
 
     def test_main_builds_what_a_new_lock_leaves_no_branch_to_start_from(self):
         self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "docs/a.md"}), set())
-        for path in ("rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"):
-            self.assertEqual(seeds({path}), {"rust-1", "rust-2", "rust-3", "rust-4", "rust-5", "rust-clippy", "runtime"}, path)
+        for changed in ({"rust/Cargo.lock"}, {"rust/Cargo.toml"}, {"rust-toolchain.toml"}, None):
+            self.assertEqual(seeds(changed), {"rust-1", "rust-2", "rust-3", "rust-4", "rust-5", "rust-clippy", "runtime"},
+                             changed)
 
 
 class CiMatrixDerivationTests(TestCase):
