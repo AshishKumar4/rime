@@ -6019,9 +6019,9 @@ mod tests {
         assert_eq!(kernel(160, STORE, &both(NOINC)), Ok(()));
     }
 
-    /// The audit of a block whose first thread writes two words of its shared memory, and of which each thread then runs
-    /// `access` with tensor data under `mask` in `%r2`, and `after` past a barrier.
-    fn picked(mask: u32, access: &str, after: &str) -> Result<(), String> {
+    /// The audit of a block whose first thread writes two words of its shared memory, and of which each thread then has
+    /// `pick` make an address of the tensor data in `%r2`, runs `access`, and `after` past a barrier.
+    fn picked(pick: &str, access: &str, after: &str) -> Result<(), String> {
         handwritten(1, format!(
             "ld.param.u64 %rd0, [in];
              ld.param.u64 %rd1, [out];
@@ -6035,7 +6035,7 @@ mod tests {
              mul.wide.u32 %rd2, %r0, 4;
              add.u64 %rd3, %rd0, %rd2;
              ld.global.u32 %r2, [%rd3];
-             and.b32 %r2, %r2, {mask};
+             {pick}
              {access}
              bar.sync 0;
              {after}
@@ -6049,7 +6049,7 @@ mod tests {
     /// count no more than the first's: a store at an address made of it is refused.
     #[test]
     fn a_counter_the_data_picks_holds_no_known_count() {
-        let kernel = |after: &str| picked(4, "@%p0 atom.shared.add.u32 %r3, [%r2], 1;", after);
+        let kernel = |after: &str| picked("and.b32 %r2, %r2, 4;", "@%p0 atom.shared.add.u32 %r3, [%r2], 1;", after);
         assert_eq!(kernel("ld.shared.u32 %r4, [%r1+4];"), Ok(()));
         for counter in ["%r1", "%r1+4"] {
             let stored = format!("ld.shared.u32 %r4, [{counter}]; shl.b32 %r5, %r4, 2; bar.sync 0; @%p0 st.shared.u32 [%r5], %r1;");
@@ -6058,17 +6058,25 @@ mod tests {
         }
     }
 
-    /// All of a range that data picks an address from has to be the block's shared memory. A mask up to the last word of
-    /// 32 bits reaches past its end, and an offset of -4 moves a range from 0 to before its start.
+    /// Each address that data may pick has to be a whole word of the block's shared memory. A mask up to the last word of 32
+    /// bits reaches past its end, an offset of -4 moves a range from 0 to before its start, and the least of a number and 4
+    /// may be 1.
     #[test]
-    fn an_address_the_data_picks_is_shared_memory_wherever_it_falls() {
+    fn an_address_the_data_picks_is_a_word_of_shared_memory_wherever_it_falls() {
+        let words = "and.b32 %r2, %r2, 4;";
         for access in ["@%p0 atom.shared.add.u32 %r3, [AT], 1;", "@%p0 st.shared.u32 [AT], %r1;", "ld.shared.u32 %r3, [AT];"] {
-            let kernel = |mask: u32, at: &str| picked(mask, &access.replace("AT", at), "");
-            assert_eq!(kernel(4, "%r2"), Ok(()), "{access}");
-            let outside = [(0xffff_fffc, "%r2", "exceed the"), (4, "%r2+-4", "a shared-memory address depends on")];
-            for (mask, at, why) in outside {
-                let refused = kernel(mask, at).expect_err(access);
-                assert!(refused.contains(why), "{access} at {at} under {mask}: {refused}");
+            let kernel = |pick: &str, at: &str| picked(pick, &access.replace("AT", at), "");
+            for pick in [words, "and.b32 %r2, %r2, 1; shl.b32 %r2, %r2, 2;", "min.u32 %r2, %r2, 1; mad.lo.u32 %r2, %r2, 4, 0;"] {
+                assert_eq!(kernel(pick, "%r2"), Ok(()), "{access} of {pick}");
+            }
+            for (pick, at, why) in [
+                ("and.b32 %r2, %r2, 4294967292;", "%r2", "exceed the"),
+                (words, "%r2+-4", "a shared-memory address depends on"),
+                ("min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
+                ("@%p0 and.b32 %r2, %r2, 4; min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
+            ] {
+                let refused = kernel(pick, at).expect_err(access);
+                assert!(refused.contains(why), "{access} at {at} of {pick}: {refused}");
             }
         }
     }

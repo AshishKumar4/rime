@@ -30,11 +30,13 @@ pub(crate) mod launch;
 pub mod numbers;
 mod tally;
 mod shadow;
+mod stride;
 mod values;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 pub(crate) use affine::{
     AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, effective_dim_rule,
@@ -488,6 +490,8 @@ pub(crate) struct Program<'a> {
     /// every step looks at.
     alike: Vec<Option<Box<alike::Alike>>>,
     arithmetic_runs: usize,
+    /// [`stride::low_zeros`], once tensor data picked an address.
+    low_zeros: OnceLock<Vec<u32>>,
     #[cfg(test)]
     reused: std::sync::atomic::AtomicBool,
 }
@@ -809,6 +813,7 @@ impl<'a> Program<'a> {
             n_regs,
             alike: Vec::new(),
             arithmetic_runs: 0,
+            low_zeros: OnceLock::new(),
             #[cfg(test)]
             reused: std::sync::atomic::AtomicBool::new(false),
         };
@@ -820,6 +825,11 @@ impl<'a> Program<'a> {
         program.alike = alike::find(&program);
         program.lower_arithmetic();
         Ok(program)
+    }
+
+    /// How many low bits of the shared address at `pc` are 0 but for its offset, whatever tensor data its base is made of.
+    fn low_zeros(&self, pc: usize) -> u32 {
+        self.low_zeros.get_or_init(|| stride::low_zeros(&self.ops, &self.constants, self.n_regs))[pc]
     }
 
     /// A run stops at every loop header so the machine still accounts for its
@@ -3455,7 +3465,7 @@ impl<'a> Machine<'a> {
                 let bytes = ty.bytes() * src.len() as u32;
                 let access = self.access(c, w, mask);
                 for lane in lanes(mask) {
-                    let range = self.shared_range((c, w, lane), addr, bytes)?;
+                    let range = self.shared_range((c, w, lane), pc, addr, bytes)?;
                     self.scatter((c, w, lane), pc, range, bytes, access.by_lane(lane))?;
                 }
             }
@@ -3560,7 +3570,7 @@ impl<'a> Machine<'a> {
         addr: &Addr<u32>,
         add: Val,
     ) -> Step<()> {
-        let (at, last) = self.shared_range((c, w, lane), addr, 4)?;
+        let (at, last) = self.shared_range((c, w, lane), pc, addr, 4)?;
         self.check_aligned(at, 4)?;
         let by = self.agent(c, w, lane, Proxy::Generic);
         let access = self.access(c, w, 1 << lane).by_many();
@@ -3621,9 +3631,9 @@ impl<'a> Machine<'a> {
         if val.by == NOTHING { Err("stores a value nothing wrote".into()) } else { Ok(()) }
     }
 
-    /// The first and last byte offset `addr` may name `bytes` at: the same one unless tensor data picks it. All from the
-    /// first to the end of the last is this CTA's shared memory.
-    fn shared_range(&self, at: (usize, usize, usize), addr: &Addr<u32>, bytes: u32) -> Step<(u32, u32)> {
+    /// The first and last byte offset the `addr` of `pc` may name `bytes` at: the same one unless tensor data picks it. All
+    /// from the first to the end of the last is this CTA's shared memory, and each offset picked a multiple of `bytes`.
+    fn shared_range(&self, at: (usize, usize, usize), pc: usize, addr: &Addr<u32>, bytes: u32) -> Step<(u32, u32)> {
         let base = self.operand(at, &addr.base);
         let (low, high) = base.bounds();
         let [first, last] = [low, high].map(|bound| bound as i64 + addr.offset);
@@ -3632,7 +3642,20 @@ impl<'a> Machine<'a> {
             return self.shared_addr(at, addr).map(|at| (at, at));
         }
         self.shared_span(last as u32, bytes)?;
+        if first != last {
+            self.check_stride(pc, addr, bytes)?;
+        }
         Ok((first as u32, last as u32))
+    }
+
+    /// Whether all that tensor data may pick for the `addr` of `pc` are multiples of the `bytes` there.
+    fn check_stride(&self, pc: usize, addr: &Addr<u32>, bytes: u32) -> Step<()> {
+        let zeros = self.program.low_zeros(pc).min(addr.offset.trailing_zeros());
+        if bytes.next_power_of_two().trailing_zeros() <= zeros {
+            Ok(())
+        } else {
+            Err(format!("tensor data may pick a shared address that is not {bytes}-byte aligned"))
+        }
     }
 
     /// The byte offset in this CTA's shared memory that `addr` names.
@@ -4195,7 +4218,7 @@ impl<'a> Machine<'a> {
             staged = staged || (self.tally.is_some() && self.stages_loaded(pc, &vals));
             let (at, last) = match &places {
                 Some(places) => (places.at[lane], places.at[lane]),
-                None => self.shared_range(place, addr, total)?,
+                None => self.shared_range(place, pc, addr, total)?,
             };
             if at != last {
                 self.scatter(place, pc, (at, last), total, access.by_lane(lane))?;
@@ -6750,6 +6773,7 @@ impl<'a> Machine<'a> {
         let anywhere = |val: Val| !val.is_known() && val.bounds().1 == u64::from(u32::MAX);
         let base = self.ctas[c].warps[w].regs.same(reg_of(&addr.base), mask);
         if base.is_some_and(anywhere) {
+            self.check_stride(pc, addr, total)?;
             self.read_anywhere((c, w), mask, access)?;
             for &reg in dst {
                 self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
@@ -6757,7 +6781,7 @@ impl<'a> Machine<'a> {
             return Ok(());
         }
         if base.is_some_and(|val| !val.is_known()) {
-            let (at, last) = self.shared_range((c, w, mask.trailing_zeros() as usize), addr, total)?;
+            let (at, last) = self.shared_range((c, w, mask.trailing_zeros() as usize), pc, addr, total)?;
             // Data that picks one place picks none: what is there and whether it is aligned are known.
             if at != last && self.read_somewhere((c, w), mask, (at, last - at + total), access)? {
                 for &reg in dst {
@@ -6770,9 +6794,10 @@ impl<'a> Machine<'a> {
             let place = (c, w, lane);
             let base = self.operand(place, &addr.base);
             if anywhere(base) {
+                self.check_stride(pc, addr, total)?;
                 self.read_anywhere((c, w), 1 << lane, access)?;
             } else {
-                let (at, last) = self.shared_range(place, addr, total)?;
+                let (at, last) = self.shared_range(place, pc, addr, total)?;
                 if at == last {
                     self.check_aligned(at, total)?;
                 }
