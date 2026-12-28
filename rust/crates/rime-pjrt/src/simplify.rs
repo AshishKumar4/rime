@@ -757,6 +757,7 @@ fn hoist_across_barriers(program: &mut Program, hosted: &HashSet<Value>) {
                         if uses.get(&cur) == Some(&1)
                             && !hosted.contains(&cur)
                             && let (&[src], &[dst]) = (&def.operands[..], &def.results[..])
+                            && program.values[src].element == program.values[dst].element
                             && is_same_bytes(&def.op, &program.values[src], &program.values[dst])
                         {
                             chain.push(idx);
@@ -768,7 +769,7 @@ fn hoist_across_barriers(program: &mut Program, hosted: &HashSet<Value>) {
                     let Some((barrier_idx, slot, b_out)) = barrier_hit else {
                         continue;
                     };
-                    if uses.get(&b_out) != Some(&1) || hosted.contains(&b_out) {
+                    if uses.get(&b_out) != Some(&1) || hosted.contains(&b_out) || hosted.contains(&other) {
                         continue;
                     }
                     if def_idx.get(&other).is_some_and(|&oidx| oidx >= barrier_idx) {
@@ -796,6 +797,7 @@ fn hoist_across_barriers(program: &mut Program, hosted: &HashSet<Value>) {
                             break true;
                         }
                         if let (&[src], &[dst]) = (&pnode.operands[..], &pnode.results[..])
+                            && program.values[src].element == program.values[dst].element
                             && is_same_bytes(&pnode.op, &program.values[src], &program.values[dst])
                         {
                             pcur = src;

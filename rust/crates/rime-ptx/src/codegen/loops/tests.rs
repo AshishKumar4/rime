@@ -1404,16 +1404,6 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
         0.346_573_6, 0.693_147_2, 16.9, 17.33, 17.5, 88.722_83, 88.722_84,
         f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
     ];
-    let off = |found: f32, want: f64| {
-        let want = want as f32;
-        let place = |v: f32| if v < 0.0 { -((v.to_bits() & (u32::MAX >> 1)) as i64) } else { i64::from(v.to_bits()) };
-        match (found.is_nan(), want.is_nan()) {
-            (true, true) => 0u64,
-            (false, false) if found == want => if found.to_bits() == want.to_bits() { 0 } else { u64::MAX },
-            (false, false) => place(found).abs_diff(place(want)),
-            _ => u64::MAX,
-        }
-    };
     for (op, want_fn) in [
         (Unary::LogPlusOne, f64::ln_1p as fn(f64) -> f64),
         (Unary::ExpMinusOne, f64::exp_m1 as fn(f64) -> f64),
@@ -1433,10 +1423,12 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
     // 2. Aligned `Div`/`Mod` vectorization and vector-invariant head-broadcast hoisting:
     //    `dims = [8, 64]` (BF16 output, lanes=8) + odd-tail `[8, 67]` parity:
     //    - in0: F32 `[8, 4]` head-broadcast at `d0 * 4 + d1 / 16` (constant across all 8 lanes!)
-    //    - in1: BF16 `[16]` per-head weight at `d1 % 16` (`ld.global.v4.b32`)
-    //    - in2: BF16 `[4, 8, 16]` reshaped transpose at `(d1 / 16) * 128 + d0 * 16 + (d1 % 16)` (`ld.global.v4.b32`)
+    //    - in1: BF16 `[16]` per-head weight at `d1 % 16` (16B vector load)
+    //    - in2: BF16 `[4, 8, 16]` reshaped transpose at `(d1 / 16) * 128 + d0 * 16 + (d1 % 16)` (16B vector load)
     //    - in3: F32 `[4]` cyclic wrap load at `d1 % 4` (`per = 4 < lanes = 8`: tests `step=0` vs `step=4` wrap!)
     let rows = 8u64;
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90a facts");
+    let parallel = Parallelism::of(&facts).expect("sm90a parallelism");
     for cols in [64u64, 67u64] {
         let extents = [rows, cols];
         let d0 = Index::dim(0);
@@ -1480,21 +1472,20 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
             in_place: Vec::new(),
             scalars: Vec::new(),
         };
-        let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
-        // Verify head-broadcast `rsqrt` hoisted to 1 eval per 8-lane vector (2 total: 1 vector + 1 scalar
-        // fallback, vs 9 without hoisting) and aligned Div/Mod loads emitted `ld.global.v4.b32`.
+        // Verify 8-lane vectorization via the planned step count and lane selector (without pinning
+        // PTX instruction spellings), and check that head-broadcast `rsqrt` does not unroll 8x.
         if cols == 64 {
-            let rsqrt_count = kernel.ptx_text.matches("rsqrt.approx.f32").count();
-            assert_eq!(rsqrt_count, 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_count}");
-            let v4_loads = kernel.ptx_text.matches("ld.global.v4.b32").count();
-            assert!(v4_loads >= 3, "expected v4 loads for weight, transpose, and d1%4 wrap, got {v4_loads}");
+            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * (cols / 8));
+            let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
+            let rsqrt_ops = kernel.ptx_text.lines().filter(|l| l.trim_start().starts_with("rsqrt.")).count();
+            assert!(rsqrt_ops <= 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_ops}");
         }
         let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
-        let to_bf16 = |v: f32| (v.to_bits() >> 16) as u16;
         let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
-        let weights_u16: Vec<u16> = (0..16).map(|i| to_bf16(0.5 + (i as f32) * 0.125)).collect();
+        let weights_u16: Vec<u16> = (0..16).map(|i| f32_to_bf16(0.5 + (i as f32) * 0.125)).collect();
         let trans_u16: Vec<u16> = (0..(heads * rows * 16) as usize)
-            .map(|i| to_bf16(((i % 19) as f32 - 9.0) * 0.25))
+            .map(|i| f32_to_bf16(((i % 19) as f32 - 9.0) * 0.25))
             .collect();
         let wrap: Vec<f32> = vec![1.0, -2.5, 3.25, -0.75];
         let u16_bytes = |xs: &[u16]| xs.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>();
