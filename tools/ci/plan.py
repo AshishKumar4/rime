@@ -109,6 +109,14 @@ def unread(changed: Iterable[str], cells: Iterable[str]) -> set[str]:
     return {cell for cell in cells if all(read_by is not None and cell not in read_by for read_by in readers)}
 
 
+def seeds(changed: Iterable[str]) -> set[str]:
+    """The cells that main runs though a branch passed them, where it has `changed` these paths: only main keeps a build that
+    branches start from, and one is of its lock, its profiles and its toolchain alone."""
+    if {"rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"}.isdisjoint(changed):
+        return set()
+    return {"rust-clippy", "runtime", *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))}
+
+
 def extract_passed_cells(job_names: Iterable[str]) -> set[str]:
     """Map completed successful GitHub Actions job display names to cell IDs."""
     cells: set[str] = set()
@@ -181,7 +189,7 @@ def collect_passed_cells_from_github(repo: Path, repository: str, head_sha: str,
         kept = unread(changed, on_branch)
         print(f"{branch}, which this merges, passed {len(on_branch)} cells; {len(changed)} paths differ from it, "
               f"which {len(kept)} of those do not read")
-        passed |= kept
+        passed |= kept - seeds(_diff_paths_no_renames(repo, before_sha, head_sha))
     return passed
 
 

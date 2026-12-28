@@ -204,8 +204,8 @@ jobs:
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
 
-      - name: Save rolling Rust clippy target on main or initial seed
-        if: (github.ref == 'refs/heads/main' && steps.clippy-target.outputs.cache-hit != 'true') || steps.clippy-target.outputs.cache-matched-key == ''
+      - name: Keep main's Rust clippy target for every branch
+        if: github.ref == 'refs/heads/main' && steps.clippy-target.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target
@@ -295,8 +295,8 @@ jobs:
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
 
-      - name: Save rolling Rust test target on main or initial seed
-        if: (github.ref == 'refs/heads/main' && steps.tests-target.outputs.cache-hit != 'true') || steps.tests-target.outputs.cache-matched-key == ''
+      - name: Keep main's Rust test target for every branch
+        if: github.ref == 'refs/heads/main' && steps.tests-target.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target

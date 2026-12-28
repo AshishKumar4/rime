@@ -140,8 +140,8 @@ jobs:
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target-runtime/source-times.json
 
-      - name: Keep the runtime's Cargo target, on main or where there was none
-        if: (github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true') || steps.runtime-target.outputs.cache-matched-key == ''
+      - name: Keep main's runtime target for every branch
+        if: github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target-runtime

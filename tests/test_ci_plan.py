@@ -19,6 +19,7 @@ from tools.ci.plan import (
     compute_ci_plan,
     extract_passed_cells,
     merged_branch,
+    seeds,
     unread,
 )
 from tools.ci import source_times
@@ -118,6 +119,12 @@ class MergeCreditTests(TestCase):
                 repo = Path(tmp)
                 _init_repo(repo, {old: module})
                 self.assertEqual(self.credited(repo, topic=topic, main=main, amend=amend) & {"rust-1", "rust-clippy"}, set())
+
+
+    def test_main_builds_what_a_new_lock_leaves_no_branch_to_start_from(self):
+        self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "docs/a.md"}), set())
+        for path in ("rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"):
+            self.assertEqual(seeds({path}), {"rust-1", "rust-2", "rust-3", "rust-4", "rust-5", "rust-clippy", "runtime"}, path)
 
 
 class CiMatrixDerivationTests(TestCase):
