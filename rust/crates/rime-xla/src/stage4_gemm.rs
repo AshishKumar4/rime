@@ -299,8 +299,8 @@ impl Stage4GemmPlan {
     /// reference (cuBLAS / Triton) currently outruns Rime's default schedule are declined cleanly
     /// so XLA compiles its own product (for both plain `Op::Dot` and `rime.gemm` composites).
     /// Hooked, fused, grouped, packed, scaled, accumulated, multi-part, explicit-schedule
-    /// (`requested_tile_*`/`uses_clc`/`uses_pdl`/`requested_splits > 1`), and Hopper (`sm_90a`)
-    /// products stay on Rime.
+    /// (`persistent=false`/`requested_tile_*`/`uses_clc`/`uses_pdl`/`requested_splits > 1`),
+    /// and Hopper (`sm_90a`) products stay on Rime.
     ///
     /// Table of deferred architectures (each entry retires once native measurements match or beat
     /// the reference):
@@ -319,6 +319,7 @@ impl Stage4GemmPlan {
             && self.b_parts == 1
             && !self.req.accumulate
             && !self.epilogue_scales.any()
+            && self.req.persistent
             && !self.req.uses_clc
             && !self.req.uses_pdl
             && self.req.requested_tile_m == 0
@@ -2849,6 +2850,23 @@ mod tests {
                 );
             }
         }
+        // Explicit `persistent=false` overrides the schema default (`true`) and stays on Rime.
+        let nonpersistent_req = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[256, 512], false),
+                tensor(Dtype::Bf16, &[256, 512], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            attrs: vec![("persistent".into(), AttrValue::Bool(false))],
+            has_inplace_accumulator: false,
+        };
+        assert!(
+            matches!(plan_region(&nonpersistent_req).unwrap(), PlanOutcome::Accepted(_)),
+            "explicit persistent=false must not be deferred on sm_103a",
+        );
         // Verify the 3 B300 TMA-count cases matching `ptxas_xla_cert`:
         // saturated KN unsplit (pinned tile_m=256) -> 3 TMA, tiny 256^3 bias+residual -> 2 TMA,
         // tiny 256^3 MXFP8 -> 2 TMA (and 128x64 pinned MXFP8 -> 3 TMA).

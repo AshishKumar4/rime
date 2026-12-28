@@ -6503,8 +6503,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
                 assert!(
                     fv.is_finite()
                         && wv.is_finite()
-                        && ((fv.abs() < 1e-32 && wv.abs() < 1e-32)
-                            || ((f & 0x8000) == (w & 0x8000) && f.abs_diff(w) <= 1)),
+                        && ((fv == 0.0 && wv == 0.0) || ((f & 0x8000) == (w & 0x8000) && f.abs_diff(w) <= 1)),
                     "{tag}: BF16 mismatch > 1 ULP: found={fv} ({f:#06x}) want={wv} ({w:#06x})"
                 );
                 ulp1_diffs += 1;
@@ -6719,12 +6718,20 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             .map(|r| (r * 7 + 3) % 256)
             .flat_map(i32::to_le_bytes)
             .collect();
+        let scaled_weight = |m: &mut Maker, shape: &Shape| {
+            let mut bytes = m.random.tensor(shape);
+            for chunk in bytes.chunks_exact_mut(shape.element.bytes()) {
+                let v = Number::read(shape.element, chunk).float() / 16.0;
+                Number::Float(v).write(shape.element, chunk);
+            }
+            bytes
+        };
         let inputs: Held = vec![vec![
             m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
             m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
+            scaled_weight(&mut m, &dev.tensors[dev.inputs[2]].shape),
+            scaled_weight(&mut m, &dev.tensors[dev.inputs[3]].shape),
+            scaled_weight(&mut m, &dev.tensors[dev.inputs[4]].shape),
             offsets_512,
             gather_bytes,
         ]];
