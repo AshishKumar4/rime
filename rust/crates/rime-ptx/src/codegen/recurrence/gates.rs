@@ -163,17 +163,14 @@ pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
 }
 
 /// `dst = softplus(src)`, `max(src, 0) + log1p(exp(-|src|))`, delegating to the shared
-/// cancellation-safe lowering (`rows::primitives::emit_softplus_f32`). Through `%f_gl`, `%f_lu`,
-/// `%f_du` and `%p_gl` (`GATE_LAW_F32`); `dst` another register than `src`.
+/// cancellation-safe lowering (`rows::primitives::emit_softplus_f32`). Through `%f_gl`, `%f_lu` and
+/// `%f_du` (`GATE_LAW_F32`); `dst` another register than `src`.
 pub(crate) fn emit_softplus(body: &mut Vec<String>, src: &str, dst: &str, ex2: &str) {
-    crate::codegen::rows::primitives::emit_softplus_f32(
-        body, src, dst, ["%f_gl", "%f_lu", "%f_du"], "%p_gl", ex2, false,
-    );
+    crate::codegen::rows::primitives::emit_softplus_f32(body, src, dst, ["%f_gl", "%f_lu", "%f_du"], ex2, false);
 }
 
 /// The f32 registers the gate law's emission takes (`emit_log2_decay`, `emit_gate_law`, `emit_sigmoid`), which a
 /// launch forming its gates declares; `%f_rate` the head's rate it reads (`exp(log_a)`), `%f_step` the step.
-/// Its predicate register is `%p_gl`.
 pub(crate) const GATE_LAW_F32: [&str; 5] = ["%f_gl", "%f_lu", "%f_du", "%f_step", "%f_rate"];
 
 /// The gate law (`GateLaw`) of the pre-activation `pre` (`gate + gbias`) at the head's rate `%f_rate` (`exp(log_a)`):
