@@ -205,10 +205,9 @@ fn hoist_loops_group(instances: &[&Loops]) -> Option<(Loops, Vec<Vec<u64>>)> {
                 _,
                 rhs,
             ) = *node
+                && let Some(slot) = pinned_rhs.get_mut(rhs)
             {
-                if let Some(slot) = pinned_rhs.get_mut(rhs) {
-                    *slot = true;
-                }
+                *slot = true;
             }
         }
         for (n_idx, node) in part.nodes.iter_mut().enumerate() {
@@ -388,10 +387,10 @@ pub fn parameterize_phases(items: &[&Phases]) -> Vec<Option<(Phases, Vec<u64>)>>
         let mut call_scalars: Vec<Vec<u64>> = vec![Vec::new(); indices.len()];
         let mut ok = true;
         let mut any_hoisted = false;
-        for p in 0..first.phases.len() {
+        for (p, first_phase) in first.phases.iter().enumerate() {
             let group: Vec<&Loops> = indices.iter().map(|&idx| &items[idx].phases[p]).collect();
-            if group.iter().all(|&each| each == group[0]) {
-                new_phases.push(group[0].clone());
+            if group.iter().all(|&each| each == first_phase) {
+                new_phases.push(first_phase.clone());
             } else if let Some((tpl, per_call)) = hoist_loops_group(&group) {
                 any_hoisted = true;
                 new_phases.push(tpl);

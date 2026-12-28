@@ -744,6 +744,7 @@ fn a_run_keeps_its_arguments_while_the_next_is_given_others() {
         outputs: vec![buffer],
         parts: vec![part],
         in_place: vec![(0, 0)],
+        scalars: Vec::new(),
     };
     let add_one = load(&gpu, &loops::emit(&add_one, target).unwrap());
     let counts = |stream: &mut Stream, starts: &[f32]| -> Vec<Tensor> {

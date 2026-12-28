@@ -3151,7 +3151,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
     // warp-active softmax skip (`1` active token in `32`-token lane with non-zero padded `Q`), and full active lane,
     // with NaN-prefilled `O`/`LSE` so any missed store surfaces immediately on all 3 GPUs.
     {
-        use rime_ptx::codegen::attention::{GRADIENTS_MADE, KeyCache, Pages};
+        use rime_ptx::codegen::attention::{KeyCache, Pages};
         let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
         let (b, sq, hq, hkv, d, pg, max_pg, pool) = (4usize, 32usize, 8usize, 2usize, 128usize, 64usize, 4usize, 16usize);
         let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 31 + 7) % 19) as f32 - 9.0) * 0.05).collect();
@@ -3324,7 +3324,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             for h in 0..hq {
                 let mut sum = f64::from(d_init_h[h * s + t]);
                 for c in 0..d {
-                    sum += bf16(f64::from(do_h[(t * hq + h) * d + c])) * got_o[(t * hq + h) * d + c];
+                    sum += bf16(f64::from(do_h[(t * hq + h) * d + c])) * f64::from(got_o[(t * hq + h) * d + c]);
                 }
                 want_d[h * s + t] = sum;
             }

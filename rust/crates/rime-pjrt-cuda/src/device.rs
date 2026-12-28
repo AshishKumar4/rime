@@ -16,7 +16,7 @@ use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, Loaded, Memory, P
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::cluster::{Invocation, Team, Transfers as GlobalTransfers};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
-use rime_pjrt::kernel::{Kernel, Launch};
+use rime_pjrt::kernel::{Kernel, KernelParamBinding, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
@@ -1082,9 +1082,10 @@ fn launch(
     let scalars: Vec<Scalar> = free
         .into_iter()
         .map(|binding| match binding {
-            rime_ptx::codegen::tma::KernelParamBinding::ScalarU32(v) => Ok(Scalar::U32(v)),
-            rime_ptx::codegen::tma::KernelParamBinding::ScalarU64(v) => Ok(Scalar::U64(v)),
-            rime_ptx::codegen::tma::KernelParamBinding::ScalarF32Bits(bits) => Ok(Scalar::F32(f32::from_bits(bits))),
+            KernelParamBinding::ScalarU32(v) => Ok(Scalar::U32(v)),
+            KernelParamBinding::ScalarU64(v) => Ok(Scalar::U64(v)),
+            KernelParamBinding::ScalarF32Bits(bits) => Ok(Scalar::F32(f32::from_bits(bits))),
+            KernelParamBinding::ScalarF64Bits(bits) => Ok(Scalar::F64(f64::from_bits(bits))),
             other => Err(RuntimeError::Abi(format!("unsupported scalar parameter binding {other:?}"))),
         })
         .collect::<Result<_, _>>()?;

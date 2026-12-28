@@ -3142,6 +3142,13 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 GemmOutputDType::Bf16,
                 GemmGatherMode::GatheredRows,
             ),
+            (
+                "gemm_s4_weight_only_mxfp8_swiglu_rpa",
+                GemmScaleMode::WeightOnlyMxFp8,
+                GemmEpilogue::SwigluPacked,
+                GemmOutputDType::Bf16,
+                GemmGatherMode::GatheredRows,
+            ),
         ] {
             let wo = emit_grouped_gmm_ptx(GroupedGemmSpec {
                 target_sm: sm,
@@ -4000,6 +4007,96 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     );
                 }
             }
+        }
+
+        // Hopper 2×1 TMA cluster multicast (`tile_m = 256, cluster_ctas = 2, uses_cta_group_2 = false`):
+        // certify 0 B spills across K-minor, N-minor (`b_kn`), prefill peak `256×256×64`, SwiGLU, and
+        // hooked-A residual RMS prologue (`a_uses_tma = false, b_uses_tma = true`).
+        if matches!(sm, TargetSm::Sm90a) {
+            use rime_ptx::codegen::hooks as hk;
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (tag, tn, ep, b_kn) in [
+                ("hopper_mcast_256x128_kminor", 128u32, GemmEpilogue::Plain, false),
+                ("hopper_mcast_256x128_bkn", 128, GemmEpilogue::Plain, true),
+                ("hopper_mcast_256x256_bkn", 256, GemmEpilogue::Plain, true),
+                ("hopper_mcast_256x128_swiglu", 128, GemmEpilogue::SwigluPacked, false),
+            ] {
+                let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::Dense,
+                        dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: ep,
+                        m: 512,
+                        n: 4096,
+                        k: 4096,
+                        requested_tile_m: 256,
+                        requested_tile_n: tn,
+                        requested_tile_k: 64,
+                        ..base_req
+                    },
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                })
+                .unwrap();
+                assert_eq!(k.formal_abi.required_cluster, [2, 1, 1], "{tag}");
+                check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+            let mut rms_b = hk::Builder::new(1);
+            let (lx, s_inv, s_w, c1) = (
+                rms_b.lane(0).unwrap(), rms_b.side(hk::Dtype::F32, hk::Index::ROW).unwrap(),
+                rms_b.side(hk::Dtype::F32, hk::Index::COL).unwrap(), rms_b.constant(1.0).unwrap(),
+            );
+            let (xn, wp1) = (rms_b.binary(hk::Binary::Mul, lx, s_inv).unwrap(), rms_b.binary(hk::Binary::Add, s_w, c1).unwrap());
+            let rms_y = rms_b.binary(hk::Binary::Mul, xn, wp1).unwrap();
+            rms_b.output(rms_y, hk::Dtype::Bf16).unwrap();
+            let rms_a = rms_b.finish().unwrap();
+            let k_hk = emit_stage4_gemm_ptx_hooked(
+                Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::Dense,
+                        dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: GemmEpilogue::Plain,
+                        m: 512,
+                        n: 4096,
+                        k: 4096,
+                        requested_tile_m: 256,
+                        requested_tile_n: 128,
+                        requested_tile_k: 64,
+                        ..base_req
+                    },
+                    b_kn: true,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                Hooks {
+                    a: Some(rime_ptx::codegen::gemm::hooked::Read {
+                        stored: rime_ptx::codegen::gemm::hooked::Stored::Elements(MmaDType::Bf16),
+                        program: &rms_a,
+                    }),
+                    ..Hooks::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(k_hk.formal_abi.required_cluster, [2, 1, 1]);
+            check_clean_cubin(
+                "hopper_mcast_256x128_hooked_rms_bkn",
+                &k_hk,
+                sm,
+                &k_hk.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
         }
     }
     report

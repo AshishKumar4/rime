@@ -9,7 +9,8 @@ use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, Attentio
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, RecurrenceStage};
-use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding};
+use rime_ptx::codegen::tma::BufferContract;
+pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
@@ -190,6 +191,9 @@ pub enum Plain {
     Sort(Sort),
 }
 
+type PlainKey = (DeviceTarget, Option<String>, Plain);
+type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
+
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
 /// kernels ([`Kernels::plain`], keyed by `(DeviceTarget, sku, Plain)`), compiled once per key
@@ -199,7 +203,7 @@ pub enum Plain {
 #[derive(Clone, Debug, Default)]
 pub struct Kernels {
     nodes: Arc<Cache<Vec<u8>, Found, Error>>,
-    plains: Arc<Cache<(DeviceTarget, Option<String>, Plain), Arc<Kernel>, Error>>,
+    plains: Arc<PlainCache>,
 }
 
 impl Kernels {

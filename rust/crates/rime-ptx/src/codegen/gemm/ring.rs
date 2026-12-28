@@ -218,6 +218,7 @@ pub(crate) struct WsRing<'a> {
     pub empty: &'a str,
     pub wait: &'a str,
     pub arrive: &'a str,
+    pub cluster_peer: Option<&'a str>,
     pub turns: Option<Turns<'a>>,
 }
 
@@ -299,6 +300,28 @@ impl<'a> WsRing<'a> {
             empty,
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            cluster_peer: None,
+            turns: None,
+        }
+    }
+
+    /// A 2-CTA Hopper cluster ring whose sides acquire across the cluster and whose consumers free both their own
+    /// CTA's empty barrier and their peer CTA's (`peer` register, `%r_rank ^ 1`) via `mapa.shared::cluster`.
+    pub(crate) const fn acquiring_cluster(
+        stages: u32,
+        stride: u32,
+        full: &'a str,
+        empty: &'a str,
+        peer: &'a str,
+    ) -> Self {
+        Self {
+            stages,
+            stride,
+            full,
+            empty,
+            wait: "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64",
+            arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            cluster_peer: Some(peer),
             turns: None,
         }
     }
@@ -388,10 +411,17 @@ impl WsRing<'_> {
     }
 
     /// Once-per-warpgroup arrival freeing the WGMMA slot at `at`, guarded by `pred` (`%p_rel` or `%p_held`, which
-    /// holds only on thread `%r_twg == 0` of each consumer warpgroup).
+    /// holds only on thread `%r_twg == 0` of each consumer warpgroup), plus the cluster leader CTA's empty barrier
+    /// from non-leader CTAs (`%p_nonleader`) when running in a 2-CTA multicast cluster.
     fn free_wgmma_slot(&self, body: &mut Vec<String>, at: &str, pred: &str) {
         body.push(format!("@{pred} add.u32 %r_fbar, {}, {at};", self.empty));
         body.push(format!("@{pred} {} [%r_fbar];", self.arrive));
+        if let Some(peer) = self.cluster_peer {
+            body.push(format!("and.pred %p_peer_rel, {pred}, %p_nonleader;"));
+            body.push("@%p_peer_rel cvt.u64.u32 %rd_pbar, %r_fbar;".into());
+            body.push(format!("@%p_peer_rel mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+            body.push("@%p_peer_rel mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
+        }
     }
 
     /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
@@ -623,6 +653,7 @@ impl WsRing<'_> {
             empty: self.empty.into(),
             wait: self.wait.into(),
             arrive: self.arrive.into(),
+            cluster_peer: self.cluster_peer.map(Into::into),
             turns: self
                 .turns
                 .map(|turns| Box::new(OwnedTurns {
@@ -2074,7 +2105,7 @@ fn build_ws_tcgen05_kernel(
         has_tma_producer,
         a_bytes + b_bytes + scale_bytes,
     )
-    .with_hw_e2m1();
+    .with_hw_e2m1(crate::codegen::legalize::dtype_supported_on(cfg.target_sm, MmaDType::NvFp4));
     // Operands read through programs (`hooked::Read`): A's rows span `M_src` (M where dense), B's its N.
     let a_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
     let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some(("%r_g", gw)), req.accurate);
@@ -2877,6 +2908,7 @@ fn build_ws_tcgen05_kernel(
                 a_bytes,
                 if is_swiglu { 2 } else { 0 },
                 cfg.b_kn_swz,
+                None,
             );
         }
         if !staging.is_empty() {
@@ -4152,7 +4184,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 if rows.tma {
                     emit_tma_kn_b_atoms(
                         &mut body, req.dtype, rows.swizzle, tile_k, columns, map, base, first, "%r_t", None,
-                        (map, first), "%r_bar", false,
+                        (map, first), "%r_bar", false, None,
                     );
                 }
             }
@@ -4179,6 +4211,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_bar",
                 a_bytes,
                 0,
+                None,
                 None,
             );
         }

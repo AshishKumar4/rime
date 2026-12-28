@@ -39,6 +39,8 @@ use crate::partition::{Local, Speeds, partition};
 use crate::program::{Binary, Node, Op, Origin, Param, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
+type BoundPlain = (Plain, Vec<u64>);
+
 /// What programs are compiled for.
 #[derive(Clone, Debug, Default)]
 pub struct Target {
@@ -1163,8 +1165,8 @@ impl Placer<'_> {
     /// Deduplicates structurally identical `Loops` and `Phases` in `work` by hoisting varying
     /// scalar constants and affine offsets into runtime scalar parameters, then compiles all
     /// distinct uncached `Plain` kernels across CPU cores in deterministic order.
-    fn compile_plains(&mut self, work: &[Work]) -> Result<Vec<Option<(Plain, Vec<u64>)>>, Error> {
-        let mut bound: Vec<Option<(Plain, Vec<u64>)>> = vec![None; work.len()];
+    fn compile_plains(&mut self, work: &[Work]) -> Result<Vec<Option<BoundPlain>>, Error> {
+        let mut bound: Vec<Option<BoundPlain>> = vec![None; work.len()];
         let Some(device) = self.device else {
             return Ok(bound);
         };

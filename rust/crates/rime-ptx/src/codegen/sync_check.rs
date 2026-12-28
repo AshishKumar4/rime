@@ -59,6 +59,7 @@ pub(crate) struct WsSide {
     pub empty: String,
     pub wait: String,
     pub arrive: String,
+    pub cluster_peer: Option<String>,
     pub turns: Option<Box<OwnedTurns>>,
     pub role: WsRole,
 }
@@ -119,10 +120,11 @@ pub(crate) enum Ring {
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
 /// turn's owner, and the predicates of its branches. Nothing a caller's stage does may write one.
-const RING_REGISTERS: [&str; 26] = [
+const RING_REGISTERS: [&str; 31] = [
     "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_kidx", "%r_pk", "%r_boff",
-    "%r_hoff", "%r_fbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%r_twg",
-    "%p_kdone", "%p_kempty", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0", "%p_rel",
+    "%r_hoff", "%r_fbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%r_twg", "%r_rank", "%r_peer",
+    "%rh_mcast", "%rd_pbar",
+    "%p_kdone", "%p_kempty", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0", "%p_rel", "%p_leader",
 ];
 
 /// A ring's counters: the slot each side is at and its phase, or each slot's (a consumer taking turns).
@@ -241,8 +243,9 @@ enum Item {
     /// A statement the ring prints, exactly.
     Stmt(Box<PtxStmt>),
     /// What a step issues into its slot: `cp.async` copies, or TMA loads onto the barrier in `%r_pbar` where
-    /// `loads` (a producer completing its slot by transactions).
-    Issue { loads: bool },
+    /// `loads` (a producer completing its slot by transactions; when `cluster_mcast` holds, includes a leader-only
+    /// `@!%p_leader bra <own_label>;` multicast block with `peers = %rh_mcast`).
+    Issue { loads: bool, cluster_mcast: bool },
     /// What a step computes from its slot: no synchronization at all.
     Compute,
     /// The asynchronous products of a Hopper step (`wgmma`), between `wgmma.fence` and their commit: one at least,
@@ -267,6 +270,8 @@ struct Template {
     elected: bool,
     /// Whether the template guards per-warpgroup empty-barrier releases on `%p_rel` (`%r_twg < 1`).
     rel_wg: bool,
+    /// Whether this side runs in a 2-CTA Hopper cluster (uses `%r_rank`, `%p_leader`, `%r_peer`, `%rh_mcast`).
+    cluster_peer: Option<String>,
     /// Whether its template guards on `%r_tid` for inline warp-0 `elect.sync`, so `%r_tid` must read `%tid.x`.
     reads_tid: bool,
 }
@@ -278,13 +283,15 @@ fn template(
     mbarriers: bool,
     started_before: &'static [&'static str],
     rel_wg: bool,
+    cluster_peer: Option<String>,
     lines: &[String],
 ) -> Template {
+    let cluster_mcast = cluster_peer.is_some();
     let items: Vec<Item> = lines
         .iter()
         .map(|line| match line.as_str() {
-            "<issue>" => Item::Issue { loads: false },
-            "<load>" => Item::Issue { loads: true },
+            "<issue>" => Item::Issue { loads: false, cluster_mcast: false },
+            "<load>" => Item::Issue { loads: true, cluster_mcast },
             "<compute>" => Item::Compute,
             "<multiply>" => Item::Multiply,
             "<after>" => Item::After,
@@ -297,7 +304,7 @@ fn template(
     let reads_tid = items.iter().any(|item| {
         matches!(item, Item::Stmt(stmt) if matches!(&**stmt, PtxStmt::Op { inst: PtxInst::ElectSync { .. }, .. }))
     });
-    Template { name, items, inputs, mbarriers, started_before, elected, rel_wg, reads_tid }
+    Template { name, items, inputs, mbarriers, started_before, elected, rel_wg, cluster_peer, reads_tid }
 }
 
 /// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
@@ -374,7 +381,7 @@ fn pipelined(ring: &RingSkeleton) -> Template {
         ]
     };
     let started: &'static [&'static str] = if *stages > 1 { &[] } else { &["%r_stage", "%r_par"] };
-    template(format!("ring {tag}"), vec![kt.clone(), "%r_smem".into()], false, started, false, &lines)
+    template(format!("ring {tag}"), vec![kt.clone(), "%r_smem".into()], false, started, false, None, &lines)
 }
 
 /// The step of a warp-specialized side: the next slot, and the next phase where the slots wrap.
@@ -399,16 +406,23 @@ fn turn_select(turns: &OwnedTurns, full: &str) -> [String; 3] {
 
 /// A warp-specialized side's template (`WsRing::consume`, `WsRing::produce`).
 fn ws_side(side: &WsSide) -> Template {
-    let WsSide { stages, stride, full, empty, wait, arrive, turns, role } = side;
+    let WsSide { stages, stride, full, empty, wait, arrive, cluster_peer, turns, role } = side;
     let mut lines: Vec<String> = Vec::new();
     // The arrival on its CTA's empty barrier that frees the slot whose barrier lies `at` past the empty ones, where
     // `guard` holds.
     let free = |at: &str, guard: &str| -> Vec<String> {
         vec![format!("{guard}add.u32 %r_fbar, {empty}, {at};"), format!("{guard}{arrive} [%r_fbar];")]
     };
-    // Per-warpgroup arrival freeing a WGMMA slot at `at` under `pred`.
+    // Per-warpgroup arrival freeing a WGMMA slot at `at` under `pred` (and leader CTA's when non-leader in a cluster).
     let free_wgmma = |at: &str, pred: &str| -> Vec<String> {
-        vec![format!("@{pred} add.u32 %r_fbar, {empty}, {at};"), format!("@{pred} {arrive} [%r_fbar];")]
+        let mut out = vec![format!("@{pred} add.u32 %r_fbar, {empty}, {at};"), format!("@{pred} {arrive} [%r_fbar];")];
+        if let Some(peer) = cluster_peer.as_deref() {
+            out.push(format!("and.pred %p_peer_rel, {pred}, %p_nonleader;"));
+            out.push("@%p_peer_rel cvt.u64.u32 %rd_pbar, %r_fbar;".into());
+            out.push(format!("@%p_peer_rel mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+            out.push("@%p_peer_rel mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
+        }
+        out
     };
     // Per-warpgroup arrival freeing the slot its walk holds (`%r_hoff`), where its `steps` are not 0.
     let free_held = |steps: &str| -> Vec<String> {
@@ -634,7 +648,7 @@ fn ws_side(side: &WsSide) -> Template {
         _ => &["%r_stage", "%r_par"],
     };
     let rel_wg = matches!(role, WsRole::Consumer(Consumed::Wgmma { .. }));
-    template(name, inputs, true, started, rel_wg, &lines)
+    template(name, inputs, true, started, rel_wg, cluster_peer.clone(), &lines)
 }
 
 /// Whether every ring of `rings` in `stmts` is its template exactly (the module's rules), or the first statement
@@ -750,6 +764,35 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
             ));
         }
     }
+    // A 2-CTA cluster side reads `%r_rank = %cluster_ctarank`, `%p_leader = (%r_rank == 0)`,
+    // `%p_nonleader = (%r_rank != 0)`, `%r_peer = %r_rank ^ 1`, and `%rh_mcast = 3`, each set once before the side
+    // and never bypassed or overwritten.
+    let rank_def = stmt_of("mov.u32 %r_rank, %cluster_ctarank;");
+    let leader_def = stmt_of("setp.eq.u32 %p_leader, %r_rank, 0;");
+    let nonleader_def = stmt_of("setp.ne.u32 %p_nonleader, %r_rank, 0;");
+    let peer_def = stmt_of("xor.b32 %r_peer, %r_rank, 1;");
+    let mcast_def = stmt_of("mov.u16 %rh_mcast, 3;");
+    for (template, &(start, _)) in templates.iter().zip(&spans) {
+        if template.cluster_peer.is_none() {
+            continue;
+        }
+        let check_once = |reg: &str, expected: &PtxStmt| -> Option<usize> {
+            let ws = writes(reg);
+            (ws.len() == 1 && stmts[ws[0]] == *expected && ws[0] < start && !bypassed(ws[0], start)).then_some(ws[0])
+        };
+        let valid = check_once("%r_rank", &rank_def).is_some_and(|rk| {
+            check_once("%p_leader", &leader_def).is_some_and(|ld| rk < ld)
+                && check_once("%p_nonleader", &nonleader_def).is_some_and(|nl| rk < nl)
+                && check_once("%r_peer", &peer_def).is_some_and(|pr| rk < pr)
+                && check_once("%rh_mcast", &mcast_def).is_some()
+        });
+        if !valid {
+            return Err(format!(
+                "{}: cluster multicast registers (%r_rank, %p_leader, %p_nonleader, %r_peer, %rh_mcast) are not set once before the side",
+                template.name
+            ));
+        }
+    }
     // A ring whose template does not start its counters has their start before it, which no branch jumps over.
     for (template, &(start, _)) in templates.iter().zip(&spans) {
         for &counter in template.started_before {
@@ -815,10 +858,54 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
 fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String> {
     let own = |target: &str| span.iter().any(|stmt| matches!(stmt, PtxStmt::Label(l) if l == target));
     let unconditional = || span.iter().all(|stmt| matches!(stmt, PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. })));
-    if let Item::Issue { loads: true } = stage {
-        let loaded = span.iter().any(|stmt| matches!(stmt, PtxStmt::Op { inst: PtxInst::TmaLoad { .. }, .. }));
-        if !(unconditional() && loaded) {
-            return Err("its producer's loads are not unconditional, straight through and at least one".into());
+    if let Item::Issue { loads: true, cluster_mcast } = stage {
+        if !cluster_mcast {
+            let loaded = span.iter().any(|stmt| matches!(stmt, PtxStmt::Op { inst: PtxInst::TmaLoad { .. }, .. }));
+            if !(unconditional() && loaded) {
+                return Err("its producer's loads are not unconditional, straight through and at least one".into());
+            }
+        } else {
+            // Unicast A loads run straight through, followed by one leader-only `@!%p_leader bra <own_label>;`
+            // block of straight-through multicast B loads (`peers = %rh_mcast`) ending at `<own_label>:`.
+            let mut in_mcast = false;
+            let mut mcast_target: Option<&str> = None;
+            let mut mcast_blocks = 0usize;
+            let mut mcast_loads = 0usize;
+            for stmt in span {
+                match stmt {
+                    PtxStmt::Label(label) => {
+                        if in_mcast && mcast_target == Some(label.as_str()) {
+                            in_mcast = false;
+                            mcast_target = None;
+                        } else {
+                            return Err(format!("unexpected label `{label}` inside cluster TMA issue"));
+                        }
+                    }
+                    PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { target } }
+                        if g.negated && g.pred.as_str() == "%p_leader" && !in_mcast && own(target) =>
+                    {
+                        in_mcast = true;
+                        mcast_target = Some(target.as_str());
+                        mcast_blocks += 1;
+                    }
+                    PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. }) => {
+                        if let PtxInst::TmaLoad { peers, .. } = inst {
+                            if in_mcast {
+                                if !matches!(peers, Some(Operand::Reg(r)) if r.as_str() == "%rh_mcast") {
+                                    return Err("cluster leader TMA load must multicast with %rh_mcast".into());
+                                }
+                                mcast_loads += 1;
+                            } else if peers.is_some() {
+                                return Err("non-leader TMA load must be unicast".into());
+                            }
+                        }
+                    }
+                    _ => return Err(format!("unexpected `{stmt}` inside cluster TMA issue")),
+                }
+            }
+            if in_mcast || mcast_blocks != 1 || mcast_loads == 0 {
+                return Err("cluster TMA issue requires exactly one leader-only multicast B block".into());
+            }
         }
     }
     if let Item::Multiply = stage {
@@ -847,9 +934,11 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
             ),
             (_, PtxInst::Bra { target }) => own(target),
             (_, PtxInst::WgmmaMma { .. }) => false,
-            (Item::Issue { loads: false }, PtxInst::CpAsync { .. }) => true,
-            (Item::Issue { loads: true }, PtxInst::TmaLoad { bar, peers, .. }) => {
-                peers.is_none() && bar.offset == 0 && matches!(&bar.base, Operand::Reg(r) if r.as_str() == "%r_pbar")
+            (Item::Issue { loads: false, .. }, PtxInst::CpAsync { .. }) => true,
+            (Item::Issue { loads: true, cluster_mcast }, PtxInst::TmaLoad { bar, peers, .. }) => {
+                (peers.is_none() || *cluster_mcast)
+                    && bar.offset == 0
+                    && matches!(&bar.base, Operand::Reg(r) if r.as_str() == "%r_pbar")
             }
             (_, inst) => !synchronizes(inst),
         };
@@ -976,6 +1065,7 @@ mod tests {
             empty: "%r_ebars",
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            cluster_peer: None,
             turns: None,
         };
         let mut body = vec![
@@ -1031,6 +1121,7 @@ mod tests {
             empty: "%r_ebars",
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            cluster_peer: None,
             turns: None,
         };
         let product = hopper_product();
@@ -1513,6 +1604,7 @@ mod tests {
             empty: "%r_ebars",
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            cluster_peer: None,
             turns: None,
         };
         let kernel = |loads: &[&str], extra: &[&str]| {
@@ -1554,5 +1646,55 @@ mod tests {
         let at = skipped.iter().position(|s| *s == stmt("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;")).expect("the read");
         skipped.insert(at + 1, stmt("L_READ:"));
         assert!(expected_bytes(&skipped, &rings, &boxes).is_err(), "a branch past a map's read was not refused");
+    }
+
+    #[test]
+    fn hopper_cluster_multicast_ring_accepts_valid_and_rejects_broken() {
+        let ring = WsRing::acquiring_cluster(3, 8192, "%r_bars", "%r_ebars", "%r_peer");
+        let product = hopper_product();
+        let make = |emit_mcast: bool, bad_mask: bool| {
+            let mut body = vec![
+                "mov.u32 %r_tid, %tid.x;".to_owned(),
+                "and.b32 %r_twg, %r_tid, 127;".to_owned(),
+                "setp.lt.u32 %p_rel, %r_twg, 1;".to_owned(),
+                "mov.u32 %r_rank, %cluster_ctarank;".to_owned(),
+                "setp.eq.u32 %p_leader, %r_rank, 0;".to_owned(),
+                "setp.ne.u32 %p_nonleader, %r_rank, 0;".to_owned(),
+                "xor.b32 %r_peer, %r_rank, 1;".to_owned(),
+                "mov.u16 %rh_mcast, 3;".to_owned(),
+                "@%p_prod bra L_PROD;".to_owned(),
+            ];
+            WsRing::start(&mut body);
+            body.push("L_C_TILE:".to_owned());
+            let consumer = ring.consume_wgmma(&mut body, false, None, |body, _kidx, sbase| {
+                body.push(format!("shr.u32 %r_da, {sbase}, 4;"));
+                body.push("cvt.u64.u32 %rd_da, %r_da;".to_owned());
+                body.push(product.clone());
+            });
+            body.extend(["@%p_tile bra L_C_TILE;".to_owned(), "bra L_EXIT;".to_owned(), "L_PROD:".to_owned()]);
+            WsRing::start(&mut body);
+            body.push("L_P_TILE:".to_owned());
+            let producer = ring.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(8192), |body, _, _, _| {
+                body.push(TMA_LOAD.to_owned());
+                if emit_mcast {
+                    body.push("@!%p_leader bra L_MCAST_B_DONE;".to_owned());
+                    let mask = if bad_mask { "%rh_bad" } else { "%rh_mcast" };
+                    body.push(format!(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster [%r_bbase], [%rd_tmap_b, {{%r_x, %r_y}}], [%r_pbar], {mask};"
+                    ));
+                    body.push("L_MCAST_B_DONE:".to_owned());
+                }
+            });
+            body.extend(["L_P_NEXT:".to_owned(), "@%p_tile bra L_P_TILE;".to_owned(), "L_EXIT:".to_owned(), "ret;".to_owned()]);
+            (parsed(&body), vec![consumer, producer])
+        };
+        let (good, rings) = make(true, false);
+        check_rings(&good, &rings).expect("valid Hopper 2-CTA multicast ring passes");
+        let (no_mcast, r1) = make(false, false);
+        refused(&no_mcast, &r1, "cluster ring without leader multicast B block");
+        let (wrong_mask, r2) = make(true, true);
+        refused(&wrong_mask, &r2, "cluster ring with wrong multicast mask register");
+        let no_peer_arrive = without_nth(&good, "@%p_peer_rel mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_peer;", 0);
+        refused(&no_peer_arrive, &rings, "cluster consumer missing peer mapa arrive");
     }
 }

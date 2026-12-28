@@ -873,6 +873,7 @@ pub fn emit_tma_kn_b_atoms(
     (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
+    mcast_mask: Option<&str>,
 ) {
     let elem_bytes = match dtype {
         MmaDType::Tf32 => 4u32,
@@ -899,13 +900,18 @@ pub fn emit_tma_kn_b_atoms(
             }
             let off = (seg * b_seg_atoms + atom) * b_atom_smem_bytes;
             let dst = if off == 0 { format!("[{b_base_reg}]") } else { format!("[{b_base_reg} + {off}]") };
-            if let Some(g) = g_reg {
+            let (dim, coords) = if let Some(g) = g_reg {
+                ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
+            } else {
+                ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
+            };
+            if let Some(mask) = mcast_mask {
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}, {g}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.{dim}.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {dst}, [{map}, {coords}], [{bar_reg}], {mask};"
                 ));
             } else {
                 body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.{dim}.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {coords}], [{bar_reg}];"
                 ));
             }
         }
@@ -963,8 +969,7 @@ pub fn legalize_gemm_isa_request(
             plan.family,
             NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
         );
-    let transposed_wo =
-        req.scale_mode.is_weight_only() && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let transposed_wo = super::plan::is_weight_only_tcgen05(req, plan);
     let legalize_req = IsaRequest {
         target_sm,
         mma_dtype: req.dtype,
