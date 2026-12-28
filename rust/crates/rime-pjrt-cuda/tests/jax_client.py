@@ -166,7 +166,7 @@ def precisions():
 @check
 def algorithms():
     # An algorithm that sums products of parts of its operands is the nearer for each part it sums.
-    a, b = normal(12, 64, 256), normal(13, 256, 64)
+    a, b = normal(12, 64, 128), normal(13, 128, 64)
     wanted = a.astype(np.float64) @ b.astype(np.float64)
     presets = DOTS.BF16_BF16_F32, DOTS.BF16_BF16_F32_X3, DOTS.BF16_BF16_F32_X6, DOTS.BF16_BF16_F32_X9, DOTS.TF32_TF32_F32_X3, DOTS.F32_F32_F32
     off = {}
