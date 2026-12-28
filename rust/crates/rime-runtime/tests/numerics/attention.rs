@@ -4704,9 +4704,7 @@ fn precomputed_row_support_sparse_output_only_backward_matches_fp64() {
                     0x5555_5555u32 as i32
                 };
             }
-            if spans.ids {
-                bits_h[5 * sq + qi] |= 0b11;
-            } else if qi != 160 {
+            if spans.ids || qi != 160 {
                 bits_h[5 * sq + qi] |= 0b11;
             }
         }

@@ -3341,6 +3341,7 @@ impl AbsState {
         Self::const_u128_of(&self.regs[r as usize])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_scalar(
         &mut self,
         pc: u32,

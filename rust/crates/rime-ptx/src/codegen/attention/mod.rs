@@ -2044,6 +2044,8 @@ fn scalar_helper_isa_request(target_sm: TargetSm, threads_per_block: u32) -> Isa
 
 /// Scratch buffer specification for precomputed per-row `at_most_one` support flags (`u32 [B, H_eff, Sq]`),
 /// shared by `emit_attention_row_support_ptx` (producer) and `build_attention_formal_abi` (consumer).
+/// When `support_heads > 1`, `H_eff` is derived from `ptr_key_ids` (`arg = starts_arg + 3, dim = 1`, guaranteed
+/// `DimConstraint::Fixed(H_eff)` by `valid_key_id_heads`), keeping the fixed element width at 4 bytes (`u32`).
 pub fn row_support_scratch(
     support_heads: u32,
     starts_arg: u8,
@@ -2053,10 +2055,14 @@ pub fn row_support_scratch(
     FormalScratchSpec {
         min_align: 16,
         size_factors: [
-            ScratchFactor::Fixed(4 * u64::from(support_heads.max(1))),
+            ScratchFactor::Fixed(4),
             ScratchFactor::ArgDim { arg: starts_arg, dim: 0 },
             ScratchFactor::ArgDim { arg: starts_arg, dim: 1 },
-            ScratchFactor::One,
+            if support_heads > 1 {
+                ScratchFactor::ArgDim { arg: starts_arg + 3, dim: 1 }
+            } else {
+                ScratchFactor::One
+            },
         ],
         needs_initialized: true,
         writes_output: !consumer,
@@ -13660,16 +13666,17 @@ pub(crate) mod tests {
 
         // Precomputed per-row `at_most_one` support kernel (`emit_attention_row_support_ptx`) + `O(1)` consumer
         // backward across Ampere, Hopper, and Blackwell (`runs>1`, `bits`, `ids`, `[B, Hq, K]`, `SlidingWindow`).
-        for (mask, spans, kid_heads) in [
-            (AttentionMask::Causal, KeySpans { runs: 2, ids: false, bits: false }, None),
-            (AttentionMask::Full, KeySpans { runs: 1, ids: false, bits: true }, None),
-            (AttentionMask::Causal, KeySpans { runs: 2, ids: false, bits: true }, None),
-            (AttentionMask::SlidingWindow { window_size: 64 }, KeySpans { runs: 1, ids: false, bits: true }, None),
-            (AttentionMask::Causal, KeySpans { runs: 1, ids: true, bits: false }, None),
-            (AttentionMask::SlidingWindow { window_size: 64 }, KeySpans { runs: 1, ids: true, bits: true }, Some(1)),
-            (AttentionMask::Causal, KeySpans { runs: 2, ids: true, bits: true }, Some(4)),
+        for (mask, spans, kid_heads, heads) in [
+            (AttentionMask::Causal, KeySpans { runs: 2, ids: false, bits: false }, None, 4u32),
+            (AttentionMask::Full, KeySpans { runs: 1, ids: false, bits: true }, None, 4),
+            (AttentionMask::Causal, KeySpans { runs: 2, ids: false, bits: true }, None, 4),
+            (AttentionMask::SlidingWindow { window_size: 64 }, KeySpans { runs: 1, ids: false, bits: true }, None, 4),
+            (AttentionMask::Causal, KeySpans { runs: 1, ids: true, bits: false }, None, 4),
+            (AttentionMask::SlidingWindow { window_size: 64 }, KeySpans { runs: 1, ids: true, bits: true }, Some(1), 4),
+            (AttentionMask::Causal, KeySpans { runs: 2, ids: true, bits: true }, Some(4), 4),
+            (AttentionMask::Causal, KeySpans { runs: 1, ids: true, bits: true }, Some(16), 16),
         ] {
-            let scan = emit_attention_row_support_ptx(mask, spans, kid_heads, 4, TargetSm::Sm100a)
+            let scan = emit_attention_row_support_ptx(mask, spans, kid_heads, heads, TargetSm::Sm100a)
                 .unwrap_or_else(|e| panic!("row_support {mask:?} {spans:?} {kid_heads:?}: {e}"));
             assert_eq!(scan.formal_abi.scratch_specs.len(), 1);
             assert!(scan.formal_abi.scratch_specs[0].needs_initialized);
