@@ -2857,9 +2857,7 @@ private theorem backward_tiles_spec
   have h1 : (1#u32 : U32).val = 1 := rfl
   cases is_wy_key
   · simp (config := { decide := true }) only [rec_cursor_new 1024#u32 (by decide), rec_try_branch_ok,
-      Bool.not_true, Bool.not_false, Bool.false_or, Bool.true_or, Bool.or_false, Bool.or_true, Bool.and_true,
-      Bool.and_false, Bool.true_and, Bool.false_and, Bool.false_eq_true, Bool.true_eq_false, eq_self_iff_true,
-      not_false_eq_true, not_true_eq_false, decide_true, decide_false, ↓reduceIte, bind_ok]
+      ↓reduceIte, bind_ok]
     place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ 1#u32 1024#u32 1#u32 ⟨rfl, by decide, rfl⟩)
     rintro _ hdr ⟨_, ahdr, hhdr⟩
     have header : hdr.end.val = 1024 := hhdr
@@ -2924,14 +2922,11 @@ private theorem backward_tiles_spec
     simp only [hro, hrw, hrc, hw, hsep, qkSize, gateSize, ho.1, hd.1, hc.1, h2, h4, hdk] at hout hW hC hD hq hk
     exact ⟨by omega, fun _ => ⟨dmod, by omega, by omega, by omega, by omega, by omega, by omega,
       by omega, by omega, by omega, by omega⟩, fun h => by cases h⟩
-  · simp only [eq_self_iff_true, ↓reduceIte, rec_cursor_new 128#u32 (by decide), rec_try_branch_ok, bind_ok]
+  · simp only [↓reduceIte, rec_cursor_new 128#u32 (by decide), rec_try_branch_ok, bind_ok]
     -- Each mode's tiles in order; an absent tile (the header off tcgen05, `dW` over one value block) is empty.
     cases overlay
     · cases uses_tmem <;> cases delta_rule <;> cases single <;>
-        simp (config := { decide := true }) only [Bool.not_true, Bool.not_false, Bool.false_or, Bool.true_or,
-          Bool.or_false, Bool.or_true, Bool.and_true, Bool.and_false, Bool.true_and, Bool.false_and,
-          Bool.false_eq_true, Bool.true_eq_false, eq_self_iff_true, not_false_eq_true, not_true_eq_false,
-          decide_true, decide_false, ↓reduceIte, bind_ok]
+        simp (config := { decide := true }) only [↓reduceIte]
       all_goals
         place_tile (rec_wy_tile ⟨0#u32, 128#u32⟩ 1#u32 _ 1#u32 ⟨rfl, by decide, rfl⟩)
         rintro _ hdr ⟨_, ahdr, hhdr⟩
@@ -2984,18 +2979,15 @@ private theorem backward_tiles_spec
         have h0 : (0#u32 : U32).val = 0 := rfl
         have h1024 : (1024#u32 : U32).val = 1024 := rfl
         simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
-          chunkBwdSmemBytes, chunkWyHeader, Bool.true_eq_false, Bool.false_eq_true, eq_self_iff_true, and_self,
-          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false, not_false_eq_true,
-          not_true_eq_false]
+          chunkBwdSmemBytes, chunkWyHeader, Bool.true_eq_false, Bool.false_eq_true, and_self,
+          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false, 
+          ]
         simp only [h0, h1, h2, h4, h1024, ha, hb, Nat.one_mul, Nat.mul_one, Nat.zero_add] at *
         simp only [alignUp128, alignUp1024] at *
         repeat' apply And.intro
         all_goals first | rfl | omega
     · cases uses_tmem <;> cases delta_rule <;> cases single <;>
-        simp (config := { decide := true }) only [Bool.not_true, Bool.not_false, Bool.false_or, Bool.true_or,
-          Bool.or_false, Bool.or_true, Bool.and_true, Bool.and_false, Bool.true_and, Bool.false_and,
-          Bool.false_eq_true, Bool.true_eq_false, eq_self_iff_true, not_false_eq_true, not_true_eq_false,
-          decide_true, decide_false, ↓reduceIte, bind_ok]
+        simp (config := { decide := true }) only [↓reduceIte]
       all_goals
         place_tile (rec_wy_tile ⟨0#u32, 128#u32⟩ 1#u32 _ 1#u32 ⟨rfl, by decide, rfl⟩)
         rintro _ hdr ⟨_, ahdr, hhdr⟩
@@ -3028,11 +3020,11 @@ private theorem backward_tiles_spec
         have h0 : (0#u32 : U32).val = 0 := rfl
         have h1024 : (1024#u32 : U32).val = 1024 := rfl
         simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
-          chunkBwdSmemBytes, chunkWyHeader, Bool.true_eq_false, Bool.false_eq_true, eq_self_iff_true, and_self,
-          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false, not_false_eq_true,
-          not_true_eq_false]
+          chunkBwdSmemBytes, chunkWyHeader, Bool.true_eq_false, Bool.false_eq_true, and_self,
+          ↓reduceIte, false_implies, true_implies, and_true, true_and, and_false, 
+          ]
         simp only [h0, h1, h2, h4, h1024, ha, hb, Nat.one_mul, Nat.mul_one, Nat.zero_add] at *
-        simp only [alignUp128, alignUp1024] at *
+        simp only [alignUp128] at *
         repeat' apply And.intro
         all_goals first | rfl | omega
 
@@ -3104,6 +3096,7 @@ private theorem resident_backward_tiles_mode_spec
         simp [WP.spec_ok, wySingle, h, e]
   apply rec_spec_bind_prod2 modeSingle
   rintro req1 single ⟨hreq, hsingle⟩
+  dsimp only at hreq hsingle
   subst req1
   subst single
   have modeOverlay : (if wySingle wy vb.val req.value_dim.val then ok (decide (¬ striped = true)) else ok false)
@@ -3440,11 +3433,13 @@ private theorem pick_chunk_bwd_stages_spec
         dsimp only at hr1
         change ok (core.result.Result.Ok (2#u32, vb1, sm1, tm1)) ⦃ _ ⦄
         rw [WP.spec_ok]
-        exact ⟨by dsimp only; decide, by dsimp only; decide, (fun h => by cases h), hr1⟩
+        exact ⟨by dsimp only; decide, by dsimp only; decide, (fun h => by cases h),
+          by simpa only [eq_self_iff_true] using hr1⟩
       | Err _ =>
         change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄
         rw [WP.spec_ok]
-        exact ⟨by dsimp only; decide, by dsimp only; decide, (fun _ => by dsimp only; decide), hr⟩
+        exact ⟨by dsimp only; decide, by dsimp only; decide, (fun _ => by dsimp only; decide),
+          by simpa only [eq_self_iff_true] using hr⟩
     · simp only [↓reduceIte]
       change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄
       rw [WP.spec_ok]
@@ -3617,7 +3612,7 @@ private theorem plan_chunk_bwd_core_spec
                       (fun h => by rw [hk] at h; cases h),
                       (fun _ => ⟨hbf16, hcs_eq, rfl, hdk_lo, hdk_hi, hdk_mod, hvb16, hvb128, hvb_mod, hvd_mod, hbh_le, hi3_le,
                         by rw [rec_dqdh_unstriped facts req.decay req.delta_rule _ _ _ _ striped] at hsm1024; exact hsm1024,
-                        hsm_mod rfl, fun hbw => by simpa using htm_bw hbw⟩),
+                        hsm_mod, fun hbw => by simpa using htm_bw hbw⟩),
                       (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                       (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
           · rw [hwy_t]; simp only [↓reduceIte]
@@ -3708,26 +3703,27 @@ private theorem plan_chunk_bwd_mode_spec
           by_cases hcw : req.conv_width > 0#u32
           · simp only [hcw, ↓reduceIte, WP.spec_ok]
           · simp only [hcw, ↓reduceIte]
-            cases req.has_silu
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              cases req.has_bias
-              · simp only [Bool.false_eq_true, ↓reduceIte]
-                cases req.has_skip
-                · simp only [Bool.false_eq_true, ↓reduceIte]
-                  cases req.has_state_in
-                  · simp only [Bool.false_eq_true, ↓reduceIte]
-                    cases is_wy_key
-                    · rw [ite_eq_right Bool.false_ne_true]
-                      exact plan_chunk_bwd_core_spec req facts false striped md hmd hbf16 hmatch hpdl
-                    · rw [ite_eq_left rfl]
-                      cases req.has_state_out
-                      · rw [ite_eq_right Bool.false_ne_true]
-                        exact plan_chunk_bwd_core_spec req facts true striped md hmd hbf16 hmatch hpdl
-                      · rw [ite_eq_left rfl, WP.spec_ok]; trivial
-                  · simp only [↓reduceIte, WP.spec_ok]
-                · simp only [↓reduceIte, WP.spec_ok]
-              · simp only [↓reduceIte, WP.spec_ok]
-            · simp only [↓reduceIte, WP.spec_ok]
+            -- Each flag read where the call tests it, the request the stages take left as it is.
+            by_cases hsilu : req.has_silu = true
+            · simp only [hsilu, ↓reduceIte, WP.spec_ok]
+            simp only [hsilu, ↓reduceIte]
+            by_cases hbias : req.has_bias = true
+            · simp only [hbias, ↓reduceIte, WP.spec_ok]
+            simp only [hbias, ↓reduceIte]
+            by_cases hskip : req.has_skip = true
+            · simp only [hskip, ↓reduceIte, WP.spec_ok]
+            simp only [hskip, ↓reduceIte]
+            by_cases hin : req.has_state_in = true
+            · simp only [hin, ↓reduceIte, WP.spec_ok]
+            simp only [hin, ↓reduceIte]
+            cases is_wy_key
+            · rw [ite_eq_right Bool.false_ne_true]
+              exact plan_chunk_bwd_core_spec req facts false striped md hmd hbf16 hmatch hpdl
+            · rw [ite_eq_left rfl]
+              by_cases hout : req.has_state_out = true
+              · simp only [hout, ↓reduceIte, WP.spec_ok]
+              simp only [hout, ↓reduceIte]
+              exact plan_chunk_bwd_core_spec req facts true striped md hmd hbf16 hmatch hpdl
 
 /-- A specification holds of a branch where it holds of both arms. -/
 private theorem rec_spec_ite {α : Type} {c : Prop} [Decidable c] {a b : Result α} {p : α → Prop}
@@ -4006,7 +4002,7 @@ private theorem rec_plan_ok_mode {p : codegen.recurrence.plan.RecurrenceLaunchPl
     (striped : Bool) (hk : req.kind ≠ .ChunkBwdWyKey) (h : RecurrencePlanOk p req facts) :
     RecurrencePlanOk p req facts striped := by
   unfold RecurrencePlanOk at h ⊢
-  simp only [hk, false_implies, and_true, true_and] at h ⊢
+  simp only [hk, false_implies, true_and] at h ⊢
   exact h
 
 private theorem rec_plan_mode
