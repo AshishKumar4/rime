@@ -4071,9 +4071,36 @@ pub fn plan_grouped_gmm_called(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
-    let (plan, b_kn_swz) =
-        derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
-    admit_gmm(&plan, b_kn_swz)?;
+    // Keep the canonical default tile for GroupedGmm when admitted, falling back to CM02
+    // candidate search for sub-16 narrow-N Blackwell LoRA (`N <= 8` where `plan.rs` defaults to
+    // `tile_n = 16`) and for hooked requests (e.g. `output_summed`) whose constraints reject the
+    // default tile.
+    let narrow_n_search = !is_weight_only
+        && req.requested_tile_n == 0
+        && req.n > 0
+        && req.n <= 8
+        && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let default_pair = if narrow_n_search {
+        Err(GemmPlanError::TileUnsupportedOnFamily)
+    } else {
+        derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())
+            .and_then(|(plan, swz)| admit_gmm(&plan, swz).map(|()| (plan, swz)))
+    };
+    let (plan, b_kn_swz) = match default_pair {
+        Ok(pair) => pair,
+        Err(err) if is_weight_only => return Err(err.into()),
+        Err(_) => {
+            let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
+                req,
+                &facts,
+                (spec.b_kn, spec.b_parts),
+                hooks.reads(),
+                crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+                admit_gmm,
+            )?;
+            (plan, b_kn_swz)
+        }
+    };
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {

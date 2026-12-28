@@ -728,16 +728,16 @@ impl StagedRows<'_> {
         let elements = 16 / placed_bytes;
         let depths = self.placed_bytes / placed_bytes;
         let group = packing.group;
-        let fixed = depths.is_multiple_of(group) && group.is_multiple_of(elements);
-        let held = read.hooked.held(Run { along: Coordinate::Col, length: elements as u16 });
-        let reuse_group = fixed
-            && group > elements
-            && read.hooked.held(Run { along: Coordinate::Col, length: group as u16 }) == held;
-        let scaled = if fixed && placed == MmaDType::Bf16 {
-            scaled_e2m1(read.hooked.program, packing, &held, hw_e2m1)
-        } else {
-            None
-        };
+        let (packed_plan, held) = settle_packed_plan(
+            read.hooked.program,
+            packing,
+            placed,
+            depths,
+            hw_e2m1,
+        );
+        let fixed = packed_plan.fixed;
+        let reuse_group = packed_plan.reuse_group;
+        let scaled = packed_plan.scaled;
         body.push(format!("sub.u32 %r_sg_klast, {k}, 1;"));
         body.push(format!("sub.u32 %r_sg_rlast, {}, 1;", read.rows));
         body.push(format!("mul.lo.u32 %r_sg_k0, {}, {depths};", coords.step));
@@ -1123,10 +1123,44 @@ fn fixed_code(packing: Packing, plane: Plane, depth: u32) -> (u32, u32) {
 /// (`cvt.rn.f16x2.e2m1x2` + `2^112` lift) is selected for BOTH scale lift and nibble unpack (contiguous
 /// single-word 4-bit stream on a target with HW E2M1), and whether `scale` has enough headroom (`raised`).
 #[derive(Debug, Clone, Copy)]
-struct ScaledE2m1 {
-    scale: Value,
-    raised: bool,
-    hw: bool,
+pub(crate) struct ScaledE2m1 {
+    pub(crate) scale: Value,
+    pub(crate) raised: bool,
+    pub(crate) hw: bool,
+}
+
+/// Shared lowering decision for [`StagedRows::emit_settle_packed`] (used by both the PTX emitter
+/// and `cost.rs` staging pricing).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SettlePackedPlan {
+    pub(crate) fixed: bool,
+    pub(crate) reuse_group: bool,
+    pub(crate) scaled: Option<ScaledE2m1>,
+}
+
+/// Derives `emit_settle_packed`'s fixed-word, group-scale reuse, and `scaled_e2m1` decisions along
+/// with the per-piece held mask.
+pub(crate) fn settle_packed_plan(
+    program: &Program,
+    packing: Packing,
+    placed: MmaDType,
+    depths: u32,
+    hw_e2m1: bool,
+) -> (SettlePackedPlan, Vec<bool>) {
+    let elements = 16 / element_bytes(placed);
+    let group = packing.group;
+    let fixed = depths.is_multiple_of(group) && group.is_multiple_of(elements);
+    let hooked = Hooked::of(program, Role::A);
+    let held = hooked.held(Run { along: Coordinate::Col, length: elements as u16 });
+    let reuse_group = fixed
+        && group > elements
+        && hooked.held(Run { along: Coordinate::Col, length: group as u16 }) == held;
+    let scaled = if fixed && placed == MmaDType::Bf16 {
+        scaled_e2m1(program, packing, &held, hw_e2m1)
+    } else {
+        None
+    };
+    (SettlePackedPlan { fixed, reuse_group, scaled }, held)
 }
 
 /// Whether `program`, read over `packing`'s one stream of 4-bit codes, makes each element its code's E2M1 value
@@ -1419,20 +1453,20 @@ pub(crate) fn fragment_read_is_fixed(stored: Stored, placed: MmaDType, tile_k: u
         && (0..tile_k / mk).all(|ks| fragment_read_step_fixed(stored, placed, tile_k, ks * mk))
 }
 
-/// Returns `Some(raised)` when [`emit_read_fragment`] lowers `program` through its fused
+/// Returns `Some(scaled)` when [`emit_read_fragment`] lowers `program` through its fused
 /// `emit_scaled_e2m1_codes` pair path (`placed == Bf16`, fixed-word packed E2M1 stream).
-pub(crate) fn fragment_read_uses_scaled_e2m1(
+pub(crate) fn fragment_read_scaled_e2m1(
     stored: Stored,
     placed: MmaDType,
     tile_k: u32,
     program: &Program,
     held: &[bool],
-) -> Option<bool> {
+) -> Option<ScaledE2m1> {
     match stored {
         Stored::Packed(packing)
             if placed == MmaDType::Bf16 && fragment_read_is_fixed(stored, placed, tile_k) =>
         {
-            scaled_e2m1(program, packing, held, false).map(|s| s.raised)
+            scaled_e2m1(program, packing, held, false)
         }
         _ => None,
     }

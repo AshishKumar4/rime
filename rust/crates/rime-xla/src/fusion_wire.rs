@@ -1738,8 +1738,8 @@ mod tests {
 
         // (ii) HC `GatedResidual` fan-out: `row_norm_fwd(residual="injected", weight_offset=true,
         // weight_period=4)` -> shared reshape `[2048, 2048] -> [512, 8192]` feeding BOTH
-        // `down+inject` `rime.gemm` AND `rime.gated_read` (structural multi-consumer composition
-        // check: `N=260` spans 2 N-tiles plus `gated_read` replay, so B300 TMA cost gate declines).
+        // `down+inject` `rime.gemm` (`N=260`, 2 N-tiles) AND `rime.gated_read`: splitting the
+        // `[2048, 2048]` BF16 norm write out of HBM beats the split-K bare GEMM + replay cost.
         let mut hcg = Graph::default();
         let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
         let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
@@ -1790,11 +1790,10 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
         );
         hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
-        let hc_plan = assert_all_plan_and_compile_declined(
+        let hc_plan = assert_all_plan_and_compile(
             "hc_fwd",
             &hcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
-            &[],
         );
         assert_eq!(hc_plan.replacements.len(), 3);
         let hc_norm_rep = rep_by_anchor(&hc_plan, hc_norm_id, "rime.row_norm_fwd");
@@ -1887,11 +1886,10 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 8192, 260])],
         );
         tcg.outputs = vec![tc_down[0], tc_read[0], tc_read_bwd[0], tc_read_bwd[1], tc_tgmm[0], tc_norm[1], tc_norm[2]];
-        let tc_plan = assert_all_plan_and_compile_declined(
+        let tc_plan = assert_all_plan_and_compile(
             "hc_train_tgmm",
             &tcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read", "rime.gated_read", "rime.grouped_tgmm"],
-            &[],
         );
         assert_eq!(tc_plan.replacements.len(), 5);
         let _ = rep_by_anchor(&tc_plan, tc_norm_id, "rime.row_norm_fwd");
