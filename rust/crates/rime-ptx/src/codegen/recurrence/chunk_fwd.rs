@@ -299,8 +299,8 @@ impl ChunkStage {
 /// Required alignment quantum for chunked recurrence key/value dimensions (`16..=256`, multiple of 16).
 pub const CHUNK_DIM_QUANTUM: u32 = 16;
 
-/// `spec` checked against `stage` and `facts`, once for every chunk stage: the delta rule's kind `stage` plans; a
-/// state in or out only the states' launch holds; reads of the correction's own only the WY launch and its backward
+/// `spec` checked against `stage` and `facts`, once for every chunk stage: the delta rule's kind `stage` plans; none
+/// of a step's convolution, skip, SiLU or bias; a state in or out only the states' launch holds; reads of the correction's own only the WY launch and its backward
 /// read (the others read `W`); every product reading
 /// its fp32 operands in the tokens' dtype, as the template's do, so no `accurate` launch; tokens of the tensor
 /// cores' 16-bit dtypes; keys and values of 16 to 256 a multiple of 16; a batch and heads, the keys' dividing the
@@ -314,10 +314,16 @@ fn check_chunk_request(
     stage: ChunkStage,
 ) -> Result<(), RecurrencePlanError> {
     let req = spec.req;
+    if req.conv_width != 0 {
+        return Err(RecurrencePlanError::InvalidConvWidth);
+    }
     if facts.target_sm != spec.target_sm
         || req.kind != stage.kind()
         || (!req.delta_rule && matches!(stage, ChunkStage::Wu | ChunkStage::WuBwd))
         || (stage != ChunkStage::H && (req.has_state_in || req.has_state_out))
+        || req.has_skip
+        || req.has_silu
+        || req.has_bias
         || !spec.options_taken()
         || req.accurate
     {
@@ -686,7 +692,7 @@ fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str], 
         PtxRegDecl::named(
             PtxType::B32,
             &[
-                "%r_idesc", "%r_tmem", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1", "%r_pk0", "%r_pk1",
+                "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1", "%r_pk0", "%r_pk1",
                 "%r_pk2", "%r_pk3",
             ],
         ),
@@ -960,15 +966,14 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     emit_exit(&mut body, req.uses_pdl);
 
     let preds = [
-        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_lrow_ok", "%p_acc", "%p_wait",
+        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_wait",
         "%p_rowok",
     ];
     let u32s = [
         "%r_B", "%r_b", "%r_h", "%r_hk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_cidx", "%r_valid", "%r_last",
         "%r_smem_base", "%r_g_addr", "%r_b_addr", "%r_k_addr", "%r_v_addr", "%r_a_addr", "%r_t_addr", "%r_r_addr",
-        "%r_bar_mma",
-        "%r_taddr", "%r_tmem_row", "%r_tcol", "%r_lrow", "%r_turn", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
+        "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
         "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_i",
         "%r_d", "%r_lr", "%r_lc", "%r_lcb", "%r_dcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff", "%r_saddr", "%r_aptr",
         "%r_row", "%r_cvt", "%r_cm_rg", "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da", "%r_db", "%r_ar",
@@ -1627,7 +1632,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     emit_exit(&mut body, req.uses_pdl);
 
     let preds = [
-        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap",
+        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_wait", "%p_kdone", "%p_wrap",
         "%p_rowok",
     ];
     let u32s = [
@@ -1636,7 +1641,6 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_valid_ld",
         "%r_last_ld", "%r_g_word", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
         "%r_carry_addr", "%r_dha", "%r_h16_addr", "%r_b_addr",
-        "%r_tcol", "%r_lrow",
         "%r_tmp", "%r_grp",
         "%r_clane", "%r_c2", "%r_row0", "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol",
         "%r_lm_atrow", "%r_lm_atcol", "%r_i", "%r_lr", "%r_lc", "%r_lcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff",
@@ -2009,14 +2013,14 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     emit_exit(&mut body, req.uses_pdl);
 
     let preds = [
-        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_ddone", "%p_lrow_ok", "%p_acc", "%p_wait",
+        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_ddone", "%p_wait",
         "%p_rowok",
     ];
     let u32s = [
         "%r_B", "%r_b", "%r_h", "%r_hk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_cidx", "%r_voff", "%r_valid", "%r_last",
-        "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_vn_addr", "%r_h16_addr", "%r_s_addr", "%r_bar_mma",
-        "%r_taddr", "%r_tmem_row", "%r_tcol", "%r_lrow", "%r_turn", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
+        "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_vn_addr", "%r_h16_addr", "%r_s_addr",
+        "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
         "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_i",
         "%r_d", "%r_lr", "%r_lc", "%r_lcb", "%r_dcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff", "%r_saddr", "%r_cvt",
         "%r_cm_rg", "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da", "%r_db", "%r_ar", "%r_ac", "%r_br",
@@ -2713,15 +2717,15 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     emit_exit(&mut body, req.uses_pdl);
 
     let preds = [
-        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_ddone", "%p_lrow_ok", "%p_acc", "%p_wait",
+        "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_ddone", "%p_wait",
         "%p_rowok",
     ];
     let u32s = [
         "%r_B", "%r_b", "%r_h", "%r_hk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_cidx", "%r_valid", "%r_last",
         "%r_smem_base", "%r_vec_addr", "%r_k_addr", "%r_kg_addr", "%r_v_addr", "%r_dw_addr", "%r_du_addr", "%r_t_addr",
-        "%r_ts_addr", "%r_d16_addr", "%r_s16_addr", "%r_f1_addr", "%r_f2_addr", "%r_bar_mma", "%r_taddr",
-        "%r_tmem_row", "%r_tcol", "%r_lrow", "%r_turn", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0", "%r_row1",
+        "%r_ts_addr", "%r_d16_addr", "%r_s16_addr", "%r_f1_addr", "%r_f2_addr",
+        "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0", "%r_row1",
         "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_i", "%r_d", "%r_lr",
         "%r_lc", "%r_lcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff", "%r_saddr", "%r_aptr", "%r_cvt", "%r_cm_rg",
         "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da", "%r_db", "%r_ar", "%r_ac", "%r_br", "%r_ld",

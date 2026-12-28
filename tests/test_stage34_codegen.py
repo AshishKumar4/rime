@@ -1183,7 +1183,7 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         ("sm_103a", "wu", "chunk_intra", 2048, 128, 128),
         ("sm_103a", "wu", "chunk_intra", 192, 128, 128),
         ("sm_103a", "h", "chunk_state", 2048, 128, 8),
-        ("sm_103a", "o", "chunk_out", 64, 384, 64),
+        ("sm_103a", "o", "chunk_out", 64, 256, 64),
         ("sm_90a", "h", "chunk_state", 2048, 64, 96),
         ("sm_89", "o", "chunk_out", 2048, 64, 64),
     ):
@@ -1199,6 +1199,8 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     for bad_rec in (
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True),
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_out", has_skip=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_intra", conv_width=4),
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False),
         rime.codegen_plan_recurrence_launch(
             "sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra", requested_chunk_size=100

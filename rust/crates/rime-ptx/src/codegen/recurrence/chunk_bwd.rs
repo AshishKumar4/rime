@@ -2064,7 +2064,7 @@ pub fn emit_scaled_query_adjoint(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in",
-                "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_rowok",
+                "%p_wait", "%p_kdone", "%p_wrap", "%p_rowok",
             ],
         ),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
@@ -2078,7 +2078,7 @@ pub fn emit_scaled_query_adjoint(
         PtxRegDecl::named(
             PtxType::B32,
             &[
-                "%r_idesc", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
+                "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
                 "%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3",
             ],
         ),
@@ -2089,7 +2089,7 @@ pub fn emit_scaled_query_adjoint(
                 "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_g_word",
                 "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
                 "%r_dha", "%r_carry_addr", "%r_dh16_addr",
-                "%r_tcol", "%r_lrow", "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
+                "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
                 "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow",
                 "%r_lm_atcol", "%r_i", "%r_d", "%r_lr", "%r_lc", "%r_lcb", "%r_dcb", "%r_dr",
                 "%r_dc", "%r_idx", "%r_soff", "%r_saddr", "%r_gptr", "%r_cvt", "%r_cidx", "%r_load",
@@ -3048,7 +3048,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_vdone",
-                "%p_ddone", "%p_end", "%p_lrow_ok", "%p_acc", "%p_wait", "%p_first_stripe", "%p_rowok",
+                "%p_ddone", "%p_end", "%p_wait", "%p_first_stripe", "%p_rowok",
             ],
         ),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
@@ -3068,7 +3068,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::B32,
             &[
-                "%r_idesc", "%r_tmem", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
+                "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
                 "%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3",
             ],
         ),
@@ -3078,8 +3078,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
                 "%r_cidx", "%r_valid", "%r_last", "%r_voff", "%r_vi", "%r_stripe", "%r_smem_base", "%r_g_addr",
                 "%r_ds_addr", "%r_dq_addr", "%r_dk_addr", "%r_dw_addr", "%r_sa_addr", "%r_sb_addr",
-                "%r_dgs_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol",
-                "%r_lrow", "%r_turn", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
+                "%r_dgs_addr",
+                "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
                 "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow",
                 "%r_lm_atcol", "%r_i", "%r_j", "%r_d", "%r_lr", "%r_lc", "%r_lc1", "%r_lcb",
                 "%r_dcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff", "%r_soff2",
