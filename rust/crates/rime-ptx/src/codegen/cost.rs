@@ -1968,8 +1968,12 @@ fn product_price<E>(
             let coal_u = updates * coal_frac;
             let coal_s = scratch * coal_frac;
             let coal_vecs = coal_u / 16.0;
+            // Phase A (`ring.rs:1490`) writes all `ceil(rows / tile_m) * tile_m` tile rows to SMEM;
+            // Phase B (`ring.rs:1605-1636`) predicates reads on `row < rows`.
+            let padded_rows = f64::from(rows.div_ceil(plan.tile_m).saturating_mul(plan.tile_m));
+            let write_u = (padded_rows / f64::from(rows.max(1))) * coal_u;
             work.quad_reductions += coal_u / 512.0;
-            work.shared_bytes += 2.0 * coal_u;
+            work.shared_bytes += write_u + coal_u;
             work.control += coal_vecs;
             work.integer_operations += 6.0 * coal_vecs;
             work.l2_bytes += 2.0 * coal_u - coal_s;
@@ -2032,6 +2036,19 @@ fn product_price<E>(
             if pair {
                 auxiliary += launch + (scratch + output + extra) / rate;
             }
+        }
+    }
+    let zero_a_bytes = crate::codegen::gemm::ring::blackwell_dense_a_zero_bytes_per_cta(&product, plan);
+    if zero_a_bytes > 0 {
+        let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
+        if let Some(shared_rate) = target.core_rates().shared {
+            let launched_ctas = if plan.persistent {
+                u64::from(plan.active_ctas)
+            } else {
+                u64::try_from(geometry.0).unwrap_or(1)
+            };
+            let waves_per_sm = launched_ctas.div_ceil(u64::from(facts.multiprocessors.max(1)));
+            auxiliary += shared_rate.per((waves_per_sm as f64) * f64::from(zero_a_bytes));
         }
     }
     let seconds = score_launch(facts, "gemm", work, geometry, 0, scorer)
@@ -2304,6 +2321,17 @@ fn rank_dense_gemm_tiles_pass(
     let underfilled_bw_2cta = req.requested_tile_m == 0
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
         && tile_rows <= 128;
+    // A single-CTA 2-stage TMA ring buffers only 1 stage ahead of the executing MMA once the
+    // K loop wraps (`k_steps > stages`). Defer unpinned single-CTA 2-stage plans into `part_rows`
+    // so small prologue deltas never displace pipelined `>= 3`-stage rings, while paired 2-CTA
+    // rings keep wider K with fewer cluster relays and explicit pins stay admitted in pass 2.
+    let bw_c1_ring_starved = |plan: &GemmLaunchPlan| {
+        matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && plan.cluster_ctas == 1
+            && (plan.uses_tma || plan.b_uses_tma)
+            && plan.stages < 3
+            && gemm_cta_k_steps(&req, plan) > plan.stages
+    };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         hopper_or_blackwell
             && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
@@ -2315,6 +2343,7 @@ fn rank_dense_gemm_tiles_pass(
                 || (req.requested_tile_m == 0
                     && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
                 || (underfilled_bw_2cta && plan.uses_cta_group_2)
+                || (req.requested_stages == 0 && bw_c1_ring_starved(plan))
                 || plan.tile_n > n_fit_cap)
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
@@ -2324,16 +2353,8 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             req.k
         };
-        // A single-CTA 2-stage TMA ring buffers only 1 stage ahead of the executing MMA once the
-        // K loop wraps (`k_steps > stages`), so on equal-price ties prefer >= 3 stages before
-        // comparing total `stages * tile_k` and `k_steps`. Paired 2-CTA Blackwell rings pay a
-        // cluster relay per K-step, so they keep wider K with fewer steps instead.
-        let ring_starved = hopper_drains_each_step(&req, plan, plan.exec_family())
-            || (matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                && plan.cluster_ctas == 1
-                && (plan.uses_tma || plan.b_uses_tma)
-                && plan.stages < 3
-                && k_steps > plan.stages);
+        let ring_starved =
+            hopper_drains_each_step(&req, plan, plan.exec_family()) || bw_c1_ring_starved(plan);
         let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
         (ring_starved, std::cmp::Reverse(in_flight_k), k_steps)
     };
@@ -8811,6 +8832,67 @@ mod tests {
         )
         .expect("deferred underfilled 2-CTA must stay reachable when admit requires uses_cta_group_2");
         assert!(forced_2cta.1.uses_cta_group_2);
+
+        // (6) Compile-path (`plan_stage4_gemm_pair`) short-M Blackwell SplitPairs price the
+        //     serial tail-only `L_ZERO_A` SMEM prologue (`ring::blackwell_dense_a_zero_bytes_per_cta`)
+        //     and Phase A padded-row + Phase B valid-row coalesced SMEM, restoring `128x200x64 s5 sp7`
+        //     on `64x12288x4096 nk` while keeping the `64/128` `kn` winners and deferred 2-stage pins.
+        let pair_b300 = |m: u32, k: u32, n: u32, b_kn: bool| {
+            let spec = crate::codegen::gemm::Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest { persistent: true, uses_pdl: false, ..request(m, n, k) },
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let pair = crate::codegen::gemm::persistent::plan_stage4_gemm_pair(spec, b300, Hooks::default())
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected SplitPair for {m}x{k}x{n} kn={b_kn}"));
+            pair.sums.launch_plan.unwrap()
+        };
+        let p_nk64 = pair_b300(64, 12288, 4096, false);
+        assert_eq!(
+            (p_nk64.tile_m, p_nk64.tile_n, p_nk64.tile_k, p_nk64.stages, p_nk64.splits, p_nk64.cluster_ctas),
+            (128, 200, 64, 5, 7, 1),
+        );
+        assert_eq!(
+            crate::codegen::gemm::ring::blackwell_dense_a_zero_bytes_per_cta(
+                &GemmPlanRequest { persistent: true, uses_pdl: false, ..request(64, 4096, 12288) }.fp32_sums(),
+                &p_nk64,
+            ),
+            (128 - 64) * 64 * 2 * 5,
+        );
+        // Phase A writes all 128 tile rows while Phase B reads 64 valid rows (`3 * coal_u` SMEM).
+        let mut nk64_work = None;
+        let nk64_req = GemmPlanRequest { persistent: true, uses_pdl: false, ..request(64, 4096, 12288) };
+        product_price(
+            &nk64_req, &p_nk64, &b300, false, (GemmReads::NONE, Hooks::default()), (false, true),
+            |_, _, launches, _| -> Result<f64, ()> {
+                nk64_work = Some(launches[0].work.clone());
+                Ok(0.0)
+            },
+        ).unwrap().unwrap();
+        let nk64_u = 64.0 * 4096.0 * 4.0 * 7.0;
+        let nk64_staged = 21.0 * f64::from(12288u32 / 64) * f64::from((64 + 200) * 64 * 2);
+        assert_eq!(nk64_work.unwrap().shared_bytes, nk64_staged + 3.0 * nk64_u);
+
+        let p_kn64_6k = pair_b300(64, 4096, 6144, true);
+        assert_eq!((p_kn64_6k.tile_m, p_kn64_6k.tile_n, p_kn64_6k.tile_k, p_kn64_6k.stages, p_kn64_6k.splits), (64, 64, 256, 3, 3));
+        let p_kn64_24k = pair_b300(64, 4096, 24576, true);
+        assert_eq!((p_kn64_24k.tile_m, p_kn64_24k.tile_n, p_kn64_24k.tile_k, p_kn64_24k.stages, p_kn64_24k.splits), (128, 224, 64, 4, 4));
+        let p_kn128_6k = pair_b300(128, 4096, 6144, true);
+        assert_eq!((p_kn128_6k.tile_m, p_kn128_6k.tile_n, p_kn128_6k.tile_k, p_kn128_6k.stages, p_kn128_6k.splits), (128, 128, 128, 3, 3));
+        let pinned_s2 = cheapest_gemm_request_for_layout(
+            GemmPlanRequest {
+                persistent: true, uses_pdl: false, requested_tile_m: 128, requested_tile_n: 200,
+                requested_tile_k: 128, ..request(64, 4096, 12288).fp32_sums()
+            },
+            &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+        )
+        .expect("deferred single-CTA 2-stage ring must stay reachable when pinned tile only fits 2 stages");
+        assert_eq!(pinned_s2.1.stages, 2);
     }
 
     #[test]
