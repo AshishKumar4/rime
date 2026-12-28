@@ -683,7 +683,8 @@ jobs:
           path: ~/.cache/dew/miri-passed
           key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # rime-algebra's harnesses take 22 of all crates' 30 minutes, and run beside the others'.
+  # rime-algebra's harnesses take most of all crates' checking, 40 minutes of a checker's time: they run in shares
+  # (tools/ci/plan.py's ALGEBRA_KANI_SHARES) beside the others'.
   kani:
     name: Kani harnesses (${{ matrix.part }})
     needs: passed
@@ -728,9 +729,12 @@ jobs:
             rime-kani-passed-
 
       - name: Run every harness of every crate that moved
-        # Two at a time, for a checker can take half the runner's memory; one past ten minutes fails by name.
+        # Four at a time, one a core: the four dearest of rime-algebra's together take 8 of the runner's 16 GB. One past
+        # ten minutes fails by name. A share builds the crate first, to read which harnesses are its own
+        # (tools/ci/kani_share.py).
         env:
           CRATES: ${{ matrix.crates }}
+          SHARE: ${{ matrix.share }}
         run: |
           set -euo pipefail
           passed=~/.cache/dew/kani-passed
@@ -739,13 +743,18 @@ jobs:
             features=""
             # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
             [ "$crate" = rime-algebra ] && features="--features kani-pure"
-            kept="$passed/$crate-$(python3 tools/rust_inputs.py crate-digest "$crate" tools/kani.sh | tr -d '\n')-${features#--features }"
+            kept="$passed/$crate-$(python3 tools/rust_inputs.py crate-digest "$crate" tools/kani.sh tools/ci/kani_share.py | tr -d '\n')-${features#--features }${SHARE:+-${SHARE/\//of}}"
             if [ -e "$kept" ]; then
               echo "$crate: its harnesses passed on this build already"
               continue
             fi
+            chosen=()
+            if [ -n "$SHARE" ]; then
+              sh tools/kani.sh --manifest-path rust/Cargo.toml -p "$crate" $features -Z unstable-options --only-codegen
+              mapfile -t chosen < <(python3 tools/ci/kani_share.py rust/target/kani "$crate" "$SHARE")
+            fi
             sh tools/kani.sh --manifest-path rust/Cargo.toml -p "$crate" $features \
-              -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
+              -j 4 --output-format=terse -Z unstable-options --harness-timeout 10m "${chosen[@]}"
             touch "$kept"
           done
 

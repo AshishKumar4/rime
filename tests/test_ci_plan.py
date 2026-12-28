@@ -20,7 +20,7 @@ from tools.ci.plan import (
     extract_passed_cells,
     seeds,
 )
-from tools.ci import source_times
+from tools.ci import kani_share, source_times
 from tools.ci.setup_env import build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
     pack_bundle,
@@ -130,6 +130,18 @@ class MergeCreditTests(TestCase):
             _git(repo, "commit", "-qam", "lib")
             self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), set())
 
+    def test_a_crates_kani_shares_check_each_of_its_harnesses_once(self):
+        names = [f"m{i % 3}::proof_{i:02}" for i in range(7)]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            for crate, held in (("rime_algebra", names), ("rime_facts", ["other"])):
+                built = target / "x86_64-unknown-linux-gnu/debug/deps" / f"{crate}.kani-metadata.json"
+                built.parent.mkdir(parents=True, exist_ok=True)
+                built.write_text(json.dumps({"crate_name": crate, "proof_harnesses": [{"pretty_name": name} for name in held]}))
+            found = kani_share.harnesses(target, "rime-algebra")
+        shares = [kani_share.share(found, f"{i}/3") for i in (1, 2, 3)]
+        self.assertEqual(sorted(sum(shares, [])), sorted(names))
+
     def test_main_builds_what_a_new_lock_leaves_no_branch_to_start_from(self):
         self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "docs/a.md"}), set())
         for changed in ({"rust/Cargo.lock"}, {"rust/Cargo.toml"}, {"rust-toolchain.toml"}, None):
@@ -165,7 +177,7 @@ class CiMatrixDerivationTests(TestCase):
         self.assertTrue(plan["run_verus"])
         self.assertTrue(plan["run_miri"])
         self.assertTrue(plan["run_kani"])
-        self.assertEqual(len(plan["kani_matrix"]), 3)
+        self.assertEqual(len(plan["kani_matrix"]), 4)
         self.assertTrue(plan["run_lean"])
         self.assertTrue(plan["run_runtime"])
 
@@ -179,7 +191,8 @@ class CiMatrixDerivationTests(TestCase):
             "packages-x86_64",
             "verus",
             "miri",
-            "algebra-proofs",
+            "algebra-proofs-1",
+            "algebra-proofs-2",
             "ptx-proofs",
             "lean",
             "runtime",
@@ -280,7 +293,8 @@ class CiMatrixDerivationTests(TestCase):
             "packages-x86_64",
             "verus",
             "miri",
-            "algebra-proofs",
+            "algebra-proofs-1",
+            "algebra-proofs-2",
             "ptx-proofs",
             "crate-proofs",
             "lean",

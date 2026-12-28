@@ -18,8 +18,16 @@ VALID_JOBS = frozenset({"all", "rust", "packages", "verus", "miri", "kani", "lea
 PACKAGE_X86_64 = {"name": "linux-x86_64", "os": "ubuntu-latest", "glibc": "2.28"}
 PACKAGE_AARCH64 = {"name": "linux-aarch64", "os": "ubuntu-24.04-arm", "glibc": "2.28"}
 
+ALGEBRA_KANI_SHARES = 2
+"""The runners rime-algebra's harnesses share (`tools/ci/kani_share.py`): their 40 minutes of a checker's time, four
+at a time, take 10 on one, and on two about the 5 their dearest takes alone."""
+
 KANI_CELLS: tuple[tuple[str, dict[str, str]], ...] = (
-    ("algebra-proofs", {"part": "rime-algebra", "crates": "rime-algebra"}),
+    *(
+        (f"algebra-proofs-{i}", {"part": f"rime-algebra {i}/{ALGEBRA_KANI_SHARES}", "crates": "rime-algebra",
+                                 "share": f"{i}/{ALGEBRA_KANI_SHARES}"})
+        for i in range(1, ALGEBRA_KANI_SHARES + 1)
+    ),
     ("ptx-proofs", {"part": "rime-ptx", "crates": "rime-ptx"}),
     (
         "crate-proofs",
@@ -48,6 +56,7 @@ READERS: tuple[tuple[str, frozenset[str]], ...] = (
     ("tools/miri.sh", frozenset({"miri"})),
     ("tools/miri_checks.sh", frozenset({"miri"})),
     ("tools/kani.sh", KANI),
+    ("tools/ci/kani_share.py", KANI),
     ("rust/packaging/", PACKAGES),
     ("tests/", PACKAGES),
     ("tools/ci/wheel_deps.sh", PACKAGES),
@@ -64,9 +73,7 @@ JOB_NAME_TO_CELL: dict[str, str] = {
     "Build, test & package (linux-aarch64, packages)": "packages-aarch64",
     "Verus SMT verification": "verus",
     "Miri UB checks": "miri",
-    "Kani harnesses (rime-algebra)": "algebra-proofs",
-    "Kani harnesses (rime-ptx)": "ptx-proofs",
-    "Kani harnesses (the other crates)": "crate-proofs",
+    **{f"Kani harnesses ({entry['part']})": cell for cell, entry in KANI_CELLS},
     "Aeneas Lean 4 proofs & audit": "lean",
     "Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4": "runtime",
 }
