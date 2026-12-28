@@ -348,4 +348,34 @@ for mesh in explicit:
     want = np.einsum("bix,biy->xy", batches, np.tanh(batches @ w))
     np.testing.assert_allclose(np.asarray(total), want, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(np.asarray(again), want * 2, rtol=1e-4, atol=1e-5)
+
+# Verify PJRT_Executable_GetCostAnalysis exposes `rime.memory_plan` across live compiled,
+# cache-hit deserialized, compile-only (attached topology), and zero-tensor executables.
+from jax.experimental import serialize_executable, topologies
+
+with jax.default_device(RIME[0]):
+    live_arg = jax.device_put(x, RIME[0])
+    live_compiled = jax.jit(lambda a: jnp.sin(a) + 1.0).lower(live_arg).compile()
+    live_report = live_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert isinstance(live_report, str) and len(live_report) > 8
+
+    payload, in_tree, out_tree = serialize_executable.serialize(live_compiled)
+    cached_compiled = serialize_executable.deserialize_and_load(
+        payload, in_tree, out_tree, backend="rime_host", execution_devices=[RIME[0]]
+    )
+    cached_report = cached_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert cached_report == live_report
+
+    topo = topologies.TopologyDescription.deserialize(
+        topologies.get_attached_topology("rime_host").serialize()
+    )
+    abstract = jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(topo.devices[0]))
+    offline_compiled = jax.jit(lambda a: jnp.sin(a) + 1.0).lower(abstract).compile()
+    offline_report = offline_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert offline_report == live_report
+
+    empty_compiled = jax.jit(lambda: ()).lower().compile()
+    empty_report = empty_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert isinstance(empty_report, str) and len(empty_report) > 8
+
 print("JAX", jax.__version__, "ran on eight devices of", jax.devices("rime_host")[0].client.platform_version)

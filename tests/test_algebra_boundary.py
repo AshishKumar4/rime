@@ -370,3 +370,41 @@ def test_a_recorded_verdict_verifies_whole_under_its_own_name_and_store_version(
     path.write_bytes(raw[:8] + (99).to_bytes(4, "little") + raw[12:-32])
     path.write_bytes(path.read_bytes() + bytes.fromhex(rime.blake3_file(str(path))))
     assert not rime.algebra_store_verify_verdict_file(name, str(path))
+
+
+def test_memory_plan_decodes_executable_cost_analysis_and_empty_reports():
+    """`rime.memory_plan` exposes typed compiler-owned objects from executable `cost_analysis()`
+    and encoded reports, returns an empty `MemoryPlan` for zero-tensor reports, and refuses
+    wrong-format or missing-key inputs."""
+    import base64
+
+    empty_raw = b"RMPL" + rime.MEMORY_PLAN_FORMAT.to_bytes(4, "little") + bytes([0, 0, 0, 0, 0])
+    empty_b64 = base64.b64encode(empty_raw).decode("ascii")
+
+    class _NativeExec:
+        def cost_analysis(self):
+            return {rime.MEMORY_PLAN_COST_ANALYSIS_KEY: empty_b64}
+
+    class _Compiled:
+        def runtime_executable(self):
+            return _NativeExec()
+
+    for source in (empty_b64, _NativeExec(), _Compiled()):
+        plan = rime.memory_plan(source)
+        assert isinstance(plan, rime.MemoryPlan)
+        assert plan.format == rime.MEMORY_PLAN_FORMAT
+        assert plan.temporary_bytes == 0
+        assert plan.steps == () and plan.tensors == () and plan.loops == ()
+
+    bad_format = base64.b64encode(
+        b"RMPL" + (rime.MEMORY_PLAN_FORMAT + 1).to_bytes(4, "little") + bytes([0, 0, 0, 0, 0])
+    ).decode("ascii")
+    with pytest.raises(ValueError, match="unsupported memory plan report format"):
+        rime.memory_plan(bad_format)
+
+    class _MissingKey:
+        def cost_analysis(self):
+            return {"flops": 1.0}
+
+    with pytest.raises(ValueError, match=rime.MEMORY_PLAN_COST_ANALYSIS_KEY):
+        rime.memory_plan(_MissingKey())
