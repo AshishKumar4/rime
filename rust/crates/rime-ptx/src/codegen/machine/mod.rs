@@ -5498,7 +5498,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::MapaCluster { dst, addr, cta } => {
+            PtxInst::MapaCluster { dst, addr, cta, .. } => {
                 for lane in lanes(mask) {
                     let at = self.known_operand((c, w, lane), addr, "a shared-memory address")?;
                     let peer = self.known_operand((c, w, lane), cta, "a cluster rank")?;
@@ -5510,9 +5510,9 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::TmaLoad { dst, map, coords, bar, peers } => {
+            PtxInst::TmaLoad { dst, map, coords, bar, peers, cta_group_2 } => {
                 for lane in lanes(mask) {
-                    self.tma_load((c, w, lane), pc, (dst, *map, coords, bar), peers.as_ref())?;
+                    self.tma_load((c, w, lane), pc, (dst, *map, coords, bar), peers.as_ref(), *cta_group_2)?;
                 }
                 Ok(Next::Advance)
             }
@@ -6903,6 +6903,7 @@ impl<'a> Machine<'a> {
         pc: usize,
         (dst, map, coords, bar): (&Addr<u32>, u32, &[Operand<u32>], &Addr<u32>),
         peers: Option<&Operand<u32>>,
+        cta_group_2: bool,
     ) -> Step<()> {
         let (c, w, lane) = place;
         let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
@@ -6932,9 +6933,37 @@ impl<'a> Machine<'a> {
         }
         let at = self.shared_addr(place, dst)?;
         self.check_aligned(at, 128)?;
-        let bar = self.shared_addr(place, bar)?;
         let by = self.agent(c, w, lane, Proxy::Async);
         let pieces = shape.pieces(at);
+        if cta_group_2 {
+            // PTX §9.7.10.28.5.3: `.cta_group::2.shared::cluster` writes into each destination CTA's
+            // local shared memory while delivering `complete_tx` onto the `mapa`-selected partner rank
+            // (non-multicast: `bar_cta`; multicast: `(target / 2) * 2 + (bar_cta % 2)`).
+            let raw_bar = self.known_operand(place, &bar.base, "a barrier address")?;
+            let (bar_cta, bar_off) = if (raw_bar >> 32) > 0 {
+                self.cluster_addr(place, bar)?
+            } else {
+                (c, (raw_bar as u32).wrapping_add(bar.offset as u32))
+            };
+            let bar_parity = bar_cta & 1;
+            for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
+                let sig_cta = if peers.is_some() { (target & !1) | bar_parity } else { bar_cta };
+                if sig_cta != c || target != c {
+                    self.ctas[c].warps[w].touch_cluster(1 << lane);
+                }
+                let index = self.visible_barrier(sig_cta, by, bar_off)?;
+                if target == c {
+                    self.note_load(place, pc, index, &pieces, (shape.bytes(), targets))?;
+                }
+                let access = self.phase_access(index);
+                for &piece in &pieces {
+                    self.shared_write(target, by, piece, access, None, Val::unknown(pc))?;
+                }
+                self.deliver(sig_cta, by, bar_off, shape.bytes())?;
+            }
+            return Ok(());
+        }
+        let bar = self.shared_addr(place, bar)?;
         // Each CTA the load names takes the box at the same offsets of its shared memory, onto its own barrier there.
         for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
             let index = self.visible_barrier(target, by, bar)?;

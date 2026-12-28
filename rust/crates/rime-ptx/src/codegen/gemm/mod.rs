@@ -13077,6 +13077,134 @@ mod tests {
                 );
             }
         }
+        assert!(bs_gk.ptx_text.contains("L_MMA_PEER:"), "block-scaled 2-CTA with aux stager keeps peer relay");
+
+        // 5. Pure-TMA 2-CTA Dense, Dense CLC, and GroupedGmm use `.cta_group::2.shared::cluster.global`
+        //    + `mapa.shared::cluster.u32` direct leader arrival (zero `pfull_bars` / `L_MMA_PEER` relay)
+        //    and match exact float64 reference across both CTA 0 and CTA 1 halves.
+        let direct_dense_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm100a,
+            req: GemmPlanRequest {
+                output_dtype: GemmOutputDType::F32,
+                m: 256,
+                n: 128,
+                k: 128,
+                persistent: false,
+                requested_tile_m: 256,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                ..base_req(GemmKernelKind::Dense, 256, 128, 128, 1)
+            },
+            ..bw_few
+        };
+        let direct_dense_k = emit_stage4_gemm_ptx_with_facts(direct_dense_spec, sm100_2cta).unwrap();
+        let direct_clc_k = emit_stage4_gemm_ptx_with_facts(
+            Stage4GemmSpec {
+                req: GemmPlanRequest { persistent: true, uses_clc: true, ..direct_dense_spec.req },
+                ..direct_dense_spec
+            },
+            sm100_2cta,
+        )
+        .unwrap();
+        let direct_gmm_k = emit_grouped_gmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::F32,
+                    requested_tile_m: 256,
+                    requested_tile_n: 128,
+                    requested_tile_k: 64,
+                    ..base_req(GemmKernelKind::GroupedGmm, 512, 128, 128, 2)
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm100_2cta,
+        )
+        .unwrap();
+        for (label, k, dim) in [
+            ("dense_2cta", &direct_dense_k, "2d"),
+            ("dense_clc_2cta", &direct_clc_k, "2d"),
+            ("gmm_2cta", &direct_gmm_k, "3d"),
+        ] {
+            let expected_tma = format!("cp.async.bulk.tensor.{dim}.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes");
+            assert!(k.ptx_text.contains(&expected_tma), "{label} must emit {expected_tma}");
+            assert!(k.ptx_text.contains("mapa.shared::cluster.u32 %r_bar, %r_bar, %r_lrank;"), "{label} must map leader mbar");
+            assert!(!k.ptx_text.contains("L_MMA_PEER:"), "{label} must eliminate pfull_bars software relay");
+            assert!(!k.ptx_text.contains("L_MMA_SPIN_PF:"), "{label} must not spin on pfull_bars");
+        }
+        let (dm, dn, dk) = (256usize, 128usize, 128usize);
+        let mut da = vec![0.0f32; dm * dk];
+        let mut db = vec![0.0f32; dn * dk];
+        for r in 0..dm {
+            for k in 0..dk {
+                da[r * dk + k] = if r < 128 { 1.0 } else { -0.5 } * if k < 64 { 1.0 } else { 0.25 } + ((r + k) % 3) as f32 * 0.5;
+            }
+        }
+        for c in 0..dn {
+            for k in 0..dk {
+                db[c * dk + k] = if c < 64 { 0.5 } else { 1.5 } * if k % 2 == 0 { 1.0 } else { -0.5 };
+            }
+        }
+        let d_exp_a = &direct_dense_k.formal_abi.tma_expectations[0];
+        let d_exp_b = &direct_dense_k.formal_abi.tma_expectations[1];
+        let d_res = run_ptx_grid(
+            &direct_dense_k.ptx_text,
+            [2, 1],
+            direct_dense_k.threads_per_block,
+            direct_dense_k.smem_bytes,
+            &[
+                (
+                    "tmap_a",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma2d {
+                            buf: 0,
+                            rows: dm as u32,
+                            cols: dk as u32,
+                            box_rows: d_exp_a.box_dim[1],
+                            box_cols: d_exp_a.box_dim[0],
+                            elem_bytes: 2,
+                        }),
+                        d_exp_a.swizzle,
+                    ),
+                ),
+                (
+                    "tmap_b",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma2d {
+                            buf: 1,
+                            rows: dn as u32,
+                            cols: dk as u32,
+                            box_rows: d_exp_b.box_dim[1],
+                            box_cols: d_exp_b.box_dim[0],
+                            elem_bytes: 2,
+                        }),
+                        d_exp_b.swizzle,
+                    ),
+                ),
+                out_bound(&direct_dense_k, 2, dm as u32, dn as u32, 4),
+                ("p_m", ParamVal::U32(dm as u32)),
+                ("p_n", ParamVal::U32(dn as u32)),
+                ("p_k", ParamVal::U32(dk as u32)),
+            ],
+            vec![bf16_bytes(&da), bf16_bytes(&db), f32_bytes(&vec![0.0f32; dm * dn])],
+        );
+        let d_out = read_f32s(&d_res.buffers[2]);
+        for r in [0usize, 17, 127, 128, 191, 255] {
+            for c in [0usize, 31, 63, 64, 95, 127] {
+                let want: f64 = (0..dk)
+                    .map(|k| bf16_to_f32(f32_to_bf16(da[r * dk + k])) as f64 * bf16_to_f32(f32_to_bf16(db[c * dk + k])) as f64)
+                    .sum();
+                let got = d_out[r * dn + c] as f64;
+                assert!(
+                    (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                    "direct 2-CTA TMA ({r},{c}): got={got} want={want}"
+                );
+            }
+        }
 
         // 5. Non-dense `cost.rs` pricing returns positive seconds for GroupedGmm and GroupedTgmm.
         for kind in [GemmKernelKind::GroupedGmm, GemmKernelKind::GroupedTgmm] {

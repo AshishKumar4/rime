@@ -20,7 +20,7 @@ use crate::codegen::gemm::hooked::{
 };
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
+    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, TmaLoadCluster, emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store,
     NMinorB, StageLayout, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem,
@@ -627,7 +627,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     a_bytes: u32,
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
-    b_mcast_mask: Option<&str>,
+    cluster: TmaLoadCluster<'_>,
 ) {
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
@@ -640,21 +640,19 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     let dst_at = |base: &str, off: u32| {
         if off == 0 { format!("[{base}]") } else { format!("[{base} + {off}]") }
     };
-    let scope_tail = |mc: Option<&str>| match mc {
-        Some(mask) => (
-            "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
-            format!(", {mask}"),
-        ),
-        None => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
+    let a_cluster = match cluster {
+        TmaLoadCluster::Paired2Cta => TmaLoadCluster::Paired2Cta,
+        _ => TmaLoadCluster::Local,
     };
+    let (a_scope, _) = a_cluster.scope_tail();
     let emit_a_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32| {
         let a_dst = dst_at(a_base_reg, atom * a_atom_bytes);
         body.push(format!(
-            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_cur}, {m_reg}}}], [{bar_reg}];"
+            "cp.async.bulk.tensor.2d.{a_scope} {a_dst}, [%rd_tmap_a, {{{k_cur}, {m_reg}}}], [{bar_reg}];"
         ));
     };
-    let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, mc: Option<&str>| {
-        let (scope, tail) = scope_tail(mc);
+    let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, cl: TmaLoadCluster<'_>| {
+        let (scope, tail) = cl.scope_tail();
         let b_off = atom * b_atom_bytes;
         let segs: &[(u32, &str, &str)] = match swiglu_b_segments {
             2 => &[(0, n_reg, "%rd_tmap_b"), ((rows_b / 2) * atom_bytes, "%r_bcol_u", up_map)],
@@ -673,11 +671,11 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             ));
         }
     };
-    let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, mc: Option<&str>| {
+    let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, cl: TmaLoadCluster<'_>| {
         if let Some(b_swz) = b_kn_swz {
             emit_tma_kn_b_atoms(
                 body, dtype, b_swz, tile_k, rows_b, "%rd_tmap_b", b_base_reg, n_reg, k_cur,
-                None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, mc,
+                None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, cl,
             );
         } else if swiglu_b_segments == 2 {
             body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
@@ -688,7 +686,9 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
         }
     };
-    if let Some(mask) = b_mcast_mask.filter(|_| load_b) {
+    if let TmaLoadCluster::Multicast(mask) = cluster
+        && load_b
+    {
         let b_k_reg = if load_a && num_atoms > 1 {
             body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
             "%r_kcoord_b"
@@ -704,20 +704,25 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             }
         }
         body.push("@!%p_leader bra L_MCAST_B_DONE;".into());
-        emit_b_setup(body, b_k_reg, Some(mask));
+        let mc = TmaLoadCluster::Multicast(mask);
+        emit_b_setup(body, b_k_reg, mc);
         if b_kn_swz.is_none() {
             for atom in 0..num_atoms {
                 if atom > 0 {
                     body.push(format!("add.u32 {b_k_reg}, {b_k_reg}, {atom_elems};"));
                 }
-                emit_b_atom(body, b_k_reg, atom, Some(mask));
+                emit_b_atom(body, b_k_reg, atom, mc);
             }
         }
         body.push("L_MCAST_B_DONE:".into());
         return;
     }
+    let b_cluster = match cluster {
+        TmaLoadCluster::Paired2Cta => TmaLoadCluster::Paired2Cta,
+        _ => TmaLoadCluster::Local,
+    };
     if load_b {
-        emit_b_setup(body, k_reg, None);
+        emit_b_setup(body, k_reg, b_cluster);
     }
     for atom in 0..num_atoms {
         if atom > 0 {
@@ -727,7 +732,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             emit_a_atom(body, k_reg, atom);
         }
         if load_b && b_kn_swz.is_none() {
-            emit_b_atom(body, k_reg, atom, None);
+            emit_b_atom(body, k_reg, atom, b_cluster);
         }
     }
 }
@@ -1631,7 +1636,7 @@ fn build_stage4_hopper_wgmma(
             a_bytes,
             if is_swiglu { 2 } else { 0 },
             b_kn_swz,
-            mcast.then_some("%rh_mcast"),
+            if mcast { TmaLoadCluster::Multicast("%rh_mcast") } else { TmaLoadCluster::Local },
         );
     };
     if staged {
@@ -3213,7 +3218,7 @@ fn build_stage4_mma_sync(
                 a_region,
                 if is_swiglu { 4 } else { 0 },
                 None,
-                None,
+                TmaLoadCluster::Local,
             );
         };
         rings.push(ws_ring.produce(&mut body, ("P", "L_P_K", "L_P_NEXT"), Arrival::Transactions(tx_bytes), load_tma));

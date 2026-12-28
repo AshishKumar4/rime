@@ -491,8 +491,17 @@ fn gemm_chains(
                     ..Chain::default()
                 });
             }
-            let barriers = if plan.uses_cta_group_2 && matches!(req.kind, GemmKernelKind::GroupedGmm) {
-                // 2-CTA GroupedGmm peer relays each K-step via cluster `pfull_bars`.
+            let direct_2cta_tma = plan.uses_cta_group_2
+                && plan.uses_tma
+                && plan.b_uses_tma
+                && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+                && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::None)
+                && !req.scale_mode.is_block_scaled();
+            let barriers = if plan.uses_cta_group_2
+                && matches!(req.kind, GemmKernelKind::GroupedGmm)
+                && !direct_2cta_tma
+            {
+                // Relayed 2-CTA GroupedGmm peer relays each K-step via cluster `pfull_bars`.
                 steps
             } else {
                 0.0

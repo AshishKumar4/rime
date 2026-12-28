@@ -850,6 +850,34 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("L_KMASK_DONE_{tag}:"));
 }
 
+/// Cluster delivery mode for TMA bulk tensor loads (`cp.async.bulk.tensor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmaLoadCluster<'a> {
+    /// Standard single-CTA load onto local `shared::cta` mbarrier.
+    Local,
+    /// Cluster multicast load onto `.shared::cluster` mbarriers matching `mask`.
+    Multicast(&'a str),
+    /// Blackwell `cta_group::2` direct-arrive load onto partner-leader `shared::cluster` mbarrier
+    /// (PTX §9.7.10.28.5.3; eliminates `pfull_bars` software relay).
+    Paired2Cta,
+}
+
+impl<'a> TmaLoadCluster<'a> {
+    pub fn scope_tail(self) -> (&'static str, String) {
+        match self {
+            Self::Local => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
+            Self::Multicast(mask) => (
+                "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
+                format!(", {mask}"),
+            ),
+            Self::Paired2Cta => (
+                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes",
+                String::new(),
+            ),
+        }
+    }
+}
+
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /
 /// `W[G, K, N]` into SMEM `[b_base_reg ..]` as contiguous N-swizzle atoms (gate atoms followed by
 /// up atoms when `is_gated`, sharing uniform stride `LBO = tile_k * b_atom_bytes`).
@@ -873,7 +901,7 @@ pub fn emit_tma_kn_b_atoms(
     (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
-    mcast_mask: Option<&str>,
+    cluster: TmaLoadCluster<'_>,
 ) {
     let elem_bytes = match dtype {
         MmaDType::Tf32 => 4u32,
@@ -905,15 +933,10 @@ pub fn emit_tma_kn_b_atoms(
             } else {
                 ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
             };
-            if let Some(mask) = mcast_mask {
-                body.push(format!(
-                    "cp.async.bulk.tensor.{dim}.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {dst}, [{map}, {coords}], [{bar_reg}], {mask};"
-                ));
-            } else {
-                body.push(format!(
-                    "cp.async.bulk.tensor.{dim}.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {coords}], [{bar_reg}];"
-                ));
-            }
+            let (scope, tail) = cluster.scope_tail();
+            body.push(format!(
+                "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
+            ));
         }
     }
 }

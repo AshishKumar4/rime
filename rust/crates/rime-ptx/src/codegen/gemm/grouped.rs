@@ -27,7 +27,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TileRowSource,
+    GemmEpilogueScales, PlannedGemmKernel, TmaLoadCluster, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
@@ -222,7 +222,9 @@ pub(crate) fn emit_gmm_tma_atoms(
     a_bytes: u32,
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
+    cluster: TmaLoadCluster<'_>,
 ) {
+    let (scope, tail) = cluster.scope_tail();
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
     let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
@@ -250,7 +252,7 @@ pub(crate) fn emit_gmm_tma_atoms(
             (up_map, up_rows),
             bar_reg,
             swiglu_b_segments == 2,
-            None,
+            cluster,
         );
     } else if swiglu_b_segments == 2 {
         body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
@@ -272,7 +274,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                 format!("[{a_base_reg} + {a_off}]")
             };
             body.push(format!(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.2d.{scope} {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}]{tail};"
             ));
         }
         if b_kn_swz.is_some() || !load_b {
@@ -288,10 +290,10 @@ pub(crate) fn emit_gmm_tma_atoms(
             };
             let dst1 = format!("[{b_base_reg} + {}]", b_off + seg_bytes);
             body.push(format!(
-                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst0}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.3d.{scope} {dst0}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
             ));
             body.push(format!(
-                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u, {g_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.3d.{scope} {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u, {g_reg}}}], [{bar_reg}]{tail};"
             ));
         } else if swiglu_b_segments == 4 {
             let q_bytes = (rows_b / 4) * atom_bytes;
@@ -308,7 +310,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                     format!("[{b_base_reg} + {off}]")
                 };
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{{k_reg}, {row_r}, {g_reg}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.3d.{scope} {dst}, [{map}, {{{k_reg}, {row_r}, {g_reg}}}], [{bar_reg}]{tail};"
                 ));
             }
         } else {
@@ -318,7 +320,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                 format!("[{b_base_reg} + {b_off}]")
             };
             body.push(format!(
-                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {b_dst}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.3d.{scope} {b_dst}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
             ));
         }
     }
@@ -1284,6 +1286,7 @@ fn build_gmm_hopper(
             a_bytes,
             if is_gated { 2 } else { 0 },
             b_kn_swz,
+            TmaLoadCluster::Local,
         );
     };
     // A staged operand's rows come through raw slots beside the stages: the fetching lanes fill them (lane 0 having
@@ -2761,6 +2764,7 @@ fn build_gmm_mma_sync(
                 a_region,
                 if is_gated { 4 } else { 0 },
                 None,
+                TmaLoadCluster::Local,
             );
         };
         rings.push(ws_ring.produce(&mut body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
@@ -4130,6 +4134,7 @@ pub fn plan_grouped_gmm_called(
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
         None,
         admit_plan,
     )?;
@@ -5516,14 +5521,14 @@ fn build_tgmm_hopper(
                 if a.tma {
                     emit_tma_kn_b_atoms(
                         body, req.dtype, a.swizzle, tile_k, tile_m, "%rd_tmap_a", sbase, "%r_nbase", "%r_tld", None,
-                        ("%rd_tmap_a", "%r_nbase"), bar, false, None,
+                        ("%rd_tmap_a", "%r_nbase"), bar, false, TmaLoadCluster::Local,
                     );
                 }
                 if b.tma {
                     body.push(format!("add.u32 %r_bbase, {sbase}, {a_bytes};"));
                     emit_tma_kn_b_atoms(
                         body, req.dtype, b.swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld", None,
-                        ("%rd_tmap_b", "%r_kbase"), bar, false, None,
+                        ("%rd_tmap_b", "%r_kbase"), bar, false, TmaLoadCluster::Local,
                     );
                 }
             };
@@ -6439,6 +6444,7 @@ fn plan_grouped_tgmm_internal(
         (false, 1),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
         None,
         admit_plan,
     )?;

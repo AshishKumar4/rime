@@ -21,7 +21,7 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, emit_apply_epilogue_input_scales_f32,
+    GemmEpilogueScales, TileRowSource, TmaLoadCluster, emit_apply_epilogue_input_scales_f32,
     emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
@@ -2102,22 +2102,24 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     }
 }
 
-/// Waits for the current stage's `full_bars` (and peer CTA `pfull_bars` in 2-CTA mode), bridging
-/// generic `cp.async` writes into the async proxy when `aux_uses_cp` is true.
+/// Waits for the current stage's `full_bars` (and peer CTA `pfull_bars` in relayed 2-CTA mode),
+/// bridging generic `cp.async` writes into the async proxy when `aux_uses_cp` is true.
 fn emit_mma_wait_full_stage_tagged(
     body: &mut Vec<String>,
     cta_group: u32,
     aux_uses_cp: bool,
+    direct_2cta_tma: bool,
     tag: &str,
 ) {
     body.push("shl.b32 %r_boff, %r_stage, 3;".into());
     body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
     body.push(format!("L_MMA_SPIN_F{tag}:"));
-    body.push(
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into(),
-    );
+    let f_scope = if direct_2cta_tma { "cluster" } else { "cta" };
+    body.push(format!(
+        "mbarrier.try_wait.parity.acquire.{f_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
+    ));
     body.push(format!("@!%p_wait bra L_MMA_SPIN_F{tag};"));
-    if cta_group == 2 {
+    if cta_group == 2 && !direct_2cta_tma {
         body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
         body.push(format!("L_MMA_SPIN_PF{tag}:"));
         body.push(
@@ -2133,8 +2135,13 @@ fn emit_mma_wait_full_stage_tagged(
     }
 }
 
-fn emit_mma_wait_full_stage(body: &mut Vec<String>, cta_group: u32, aux_uses_cp: bool) {
-    emit_mma_wait_full_stage_tagged(body, cta_group, aux_uses_cp, "");
+fn emit_mma_wait_full_stage(
+    body: &mut Vec<String>,
+    cta_group: u32,
+    aux_uses_cp: bool,
+    direct_2cta_tma: bool,
+) {
+    emit_mma_wait_full_stage_tagged(body, cta_group, aux_uses_cp, direct_2cta_tma, "");
 }
 
 /// Emits post-mbarrier-init CTA/cluster sync, `%r_tmem_base` load, and optional constant-scale FP4
@@ -2443,7 +2450,7 @@ fn emit_sm103_k96_triple_loop(
     body.push("@%p_kdone bra L_MMA_K;".into());
 
     // Stage X (`%r_sbase`, barrier offset `%r_st0`): Pair 0 (`X+0`, `X+48`).
-    emit_mma_wait_full_stage_tagged(body, cta_group, false, "_K96X");
+    emit_mma_wait_full_stage_tagged(body, cta_group, false, false, "_K96X");
     body.push("mov.u32 %r_st0, %r_boff;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     emit_advance(body);
@@ -2452,7 +2459,7 @@ fn emit_sm103_k96_triple_loop(
     emit_mma_k96(body, "%r_sbase", 48, "%r_sbase", 1, 2, false);
 
     // Stage Y (`%r_bbase`, barrier offset `%r_st1`): Pair 1 (`X+96 -> Y`, release X, `Y+16`).
-    emit_mma_wait_full_stage_tagged(body, cta_group, false, "_K96Y");
+    emit_mma_wait_full_stage_tagged(body, cta_group, false, false, "_K96Y");
     body.push("mov.u32 %r_st1, %r_boff;".into());
     body.push(format!("mad.lo.u32 %r_bbase, %r_stage, {stage_stride}, %r_smem;"));
     emit_advance(body);
@@ -2462,7 +2469,7 @@ fn emit_sm103_k96_triple_loop(
     emit_mma_k96(body, "%r_bbase", 16, "%r_bbase", 1, 2, false);
 
     // Stage Z (reuses `%r_sbase`, `%r_st0`): Pair 2 (`Y+64`, `Y+112 -> Z`, release Y) + Pair 3 (`Z+32`, `Z+80`, release Z).
-    emit_mma_wait_full_stage_tagged(body, cta_group, false, "_K96Z");
+    emit_mma_wait_full_stage_tagged(body, cta_group, false, false, "_K96Z");
     body.push("mov.u32 %r_st0, %r_boff;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     emit_advance(body);
@@ -2757,6 +2764,10 @@ fn build_ws_tcgen05_kernel(
     );
     let has_loader = has_tma_producer || !staging.is_empty();
     let has_aux_stager = a_copied || !staging.is_empty() || is_block_scaled_in;
+    // Pure-TMA 2-CTA pairs (`cta_group::2`, no aux/staged operand) complete both CTAs' TMA loads
+    // directly onto the leader CTA's `full_bars` via `.cta_group::2.shared::cluster.global` +
+    // `mapa.shared::cluster.u32`, eliminating the per-K-step peer `pfull_bars` relay.
+    let direct_2cta_tma = cta_group == 2 && has_tma_producer && !has_aux_stager;
 
     let idesc = if is_block_scaled_tc {
         encode_tcgen05_idesc_scaled(req.dtype, plan.tile_m, plan.tile_n, false, false)
@@ -2970,7 +2981,7 @@ fn build_ws_tcgen05_kernel(
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars_off};"));
     staging.emit_bars(&mut body, "%r_smem", raw_bars_off);
-    if cta_group == 2 {
+    if cta_group == 2 && !direct_2cta_tma {
         body.push(format!("add.u32 %r_pfull_bars, %r_smem, {peer_full_bars_off};"));
     }
     body.push(format!("add.u32 %r_tfull_bars, %r_smem, {tmem_full_bars_off};"));
@@ -3030,7 +3041,7 @@ fn build_ws_tcgen05_kernel(
         ));
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
         staging.emit_bar_init(&mut body, s);
-        if cta_group == 2 {
+        if cta_group == 2 && !direct_2cta_tma {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_pfull_bars + {off}], 1;"));
         }
     }
@@ -3450,11 +3461,24 @@ fn build_ws_tcgen05_kernel(
                 body.push("@!%p_role bra L_TMA_ISSUED;".into());
             }
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-            body.push(format!(
-                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
-            ));
+            if direct_2cta_tma {
+                body.push(format!(
+                    "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {};",
+                    tx_bytes * 2
+                ));
+                body.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_lrank;".into());
+            } else {
+                body.push(format!(
+                    "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
+                ));
+            }
             body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
         }
+        let tma_cluster = if direct_2cta_tma {
+            TmaLoadCluster::Paired2Cta
+        } else {
+            TmaLoadCluster::Local
+        };
         if has_tma_producer && is_gmm {
             emit_gmm_tma_atoms(
                 &mut body,
@@ -3475,6 +3499,7 @@ fn build_ws_tcgen05_kernel(
                 a_bytes,
                 if is_swiglu { 2 } else { 0 },
                 cfg.b_kn_swz,
+                tma_cluster,
             );
         } else if has_tma_producer {
             emit_tma_2d_atoms_stage4(
@@ -3495,7 +3520,7 @@ fn build_ws_tcgen05_kernel(
                 a_bytes,
                 if is_swiglu { 2 } else { 0 },
                 cfg.b_kn_swz,
-                None,
+                tma_cluster,
             );
         }
         if !staging.is_empty() {
@@ -3654,6 +3679,9 @@ fn build_ws_tcgen05_kernel(
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
     if !plan.uses_clc {
         body.push("@!%p_l0 bra L_REJOIN;".into());
+        if direct_2cta_tma {
+            body.push("@!%p_leader bra L_REJOIN;".into());
+        }
     }
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
@@ -3664,9 +3692,12 @@ fn build_ws_tcgen05_kernel(
     emit_role_begin(&mut body, "MMA", "L_MMA_DRAIN", false, false, false);
     if plan.uses_clc {
         body.push("@!%p_l0 bra L_MMA_NEXT;".into());
+        if direct_2cta_tma {
+            body.push("@!%p_leader bra L_MMA_NEXT;".into());
+        }
     }
 
-    if cta_group == 2 {
+    if cta_group == 2 && !direct_2cta_tma {
         body.push("@!%p_leader bra L_MMA_PEER;".into());
     }
 
@@ -3732,7 +3763,7 @@ fn build_ws_tcgen05_kernel(
         }
     }
 
-    emit_mma_wait_full_stage(&mut body, cta_group, a_copied);
+    emit_mma_wait_full_stage(&mut body, cta_group, a_copied, direct_2cta_tma);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
 
@@ -3818,7 +3849,7 @@ fn build_ws_tcgen05_kernel(
         &mut body, cta_group, has_step_scales, turns, stages, "add.u32 %r_kidx, %r_kidx, 1;",
     );
 
-    if cta_group == 2 {
+    if cta_group == 2 && !direct_2cta_tma {
         emit_mma_peer_k_loop(
             &mut body,
             a_copied,
@@ -4643,7 +4674,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 if rows.tma {
                     emit_tma_kn_b_atoms(
                         &mut body, req.dtype, rows.swizzle, tile_k, columns, map, base, first, "%r_t", None,
-                        (map, first), "%r_bar", false, None,
+                        (map, first), "%r_bar", false, TmaLoadCluster::Local,
                     );
                 }
             }
@@ -4671,7 +4702,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 a_bytes,
                 0,
                 None,
-                None,
+                TmaLoadCluster::Local,
             );
         }
 
@@ -4953,7 +4984,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         emit_turn_wait(&mut body);
     }
 
-    emit_mma_wait_full_stage(&mut body, cta_group, copies_land_async);
+    emit_mma_wait_full_stage(&mut body, cta_group, copies_land_async, false);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     if is_block_scaled_in {
