@@ -136,17 +136,16 @@ impl Target {
             }
             (sm, Some(spec))
         } else {
-            let direct = TargetSm::parse_exact(device_name).or_else(|_| {
-                let lower = device_name.to_ascii_lowercase();
-                if let Some(rest) = lower.strip_prefix("sm").filter(|r| !r.starts_with('_')) {
-                    TargetSm::parse_exact(&format!("sm_{rest}a"))
-                        .or_else(|_| TargetSm::parse_exact(&format!("sm_{rest}")))
-                } else if lower.starts_with("sm_") && !lower.ends_with('a') {
-                    TargetSm::parse_exact(&format!("{lower}a"))
-                } else {
-                    Err(rime_facts::FactsError::UnknownTarget(device_name.to_owned()))
-                }
-            });
+            let lower = device_name.to_ascii_lowercase();
+            // Bare generation names without an underscore (`sm90`, `sm100`, `sm103`, `sm86`)
+            // resolve to their accelerated catalog variant when one exists; explicit PTX targets
+            // (`sm_90`, `sm_90a`) stay exact and never silently promote `sm_90` -> `sm_90a`.
+            let direct = if let Some(rest) = lower.strip_prefix("sm").filter(|r| !r.starts_with('_')) {
+                TargetSm::parse_exact(&format!("sm_{rest}a"))
+                    .or_else(|_| TargetSm::parse_exact(&format!("sm_{rest}")))
+            } else {
+                TargetSm::parse_exact(device_name)
+            };
             let sm = direct.map_err(|_| {
                 Error::invalid(format!("unknown offline CUDA topology {spec:?}"))
             })?;
