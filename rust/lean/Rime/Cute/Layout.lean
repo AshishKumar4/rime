@@ -92,13 +92,13 @@ theorem u64_checked_mul_none {a b : U64} (h : U64.checked_mul a b = none) :
   rw [h] at hs
   omega
 
-private theorem u64_checked_add_some {a b r : U64} (h : U64.checked_add a b = some r) :
+theorem u64_checked_add_some {a b r : U64} (h : U64.checked_add a b = some r) :
     r.val = a.val + b.val := by
   have hs := U64.checked_add_bv_spec a b
   rw [h] at hs
   exact hs.2.1
 
-private theorem u64_checked_add_none {a b : U64} (h : U64.checked_add a b = none) :
+theorem u64_checked_add_none {a b : U64} (h : U64.checked_add a b = none) :
     U64.max < a.val + b.val := by
   have hs := U64.checked_add_bv_spec a b
   rw [h] at hs
@@ -327,28 +327,52 @@ theorem flat_layout_size_spec (self : layout.FlatLayout) :
     · simp
     · simpa using h rfl
 
+private theorem modeListSpanSum_take_le (ms : List layout.Mode) :
+    ∀ k, modeListSpanSum (ms.take k) ≤ modeListSpanSum ms := by
+  intro k
+  by_cases hle : k ≤ ms.length
+  · have haux : ∀ n, n ≤ ms.length → modeListSpanSum (ms.take n) ≤ modeListSpanSum ms := by
+      intro n hn
+      have hrem : ∀ d, n + d ≤ ms.length → modeListSpanSum (ms.take n) ≤ modeListSpanSum (ms.take (n + d)) := by
+        intro d
+        induction d with
+        | zero => intro _; exact le_rfl
+        | succ d ih =>
+          intro hsum
+          have hstep := modeListSpanSum_take_succ ms (i := n + d) (by omega)
+          have hprev := ih (by omega)
+          rw [show n + (d + 1) = (n + d) + 1 by omega, hstep]
+          omega
+      have h := hrem (ms.length - n) (by omega)
+      rw [show n + (ms.length - n) = ms.length by omega, List.take_length] at h
+      exact h
+    exact haux k hle
+  · rw [List.take_of_length_le (by omega)]
+
 theorem flat_layout_cosize_spec (self : layout.FlatLayout) :
     layout.FlatLayout.cosize self ⦃ r =>
       match r with
-      | .Err e => e = .Overflow
+      | .Err e => e = .Overflow ∧ (FlatLayoutOk self → U64.max < modeListCosize self.modes.val)
       | .Ok c => FlatLayoutOk self ∧ c.val = modeListCosize self.modes.val ⦄ := by
   have hml : self.modes.length = self.modes.val.length := rfl
   unfold layout.FlatLayout.cosize
   apply WP.spec_bind (Pₘ := fun (p : U64 × Bool) =>
-    p.2 = true → FlatLayoutOk self ∧ p.1.val = modeListCosize self.modes.val)
+    (p.2 = false → FlatLayoutOk self → U64.max < modeListCosize self.modes.val) ∧
+    (p.2 = true → FlatLayoutOk self ∧ p.1.val = modeListCosize self.modes.val))
   · unfold layout.FlatLayout.cosize_loop
     apply loop.spec_decr_nat
       (fun (st : Std.Usize × U64 × Bool) => self.modes.length - st.1.val + if st.2.2 then 1 else 0)
       (fun st => st.1.val ≤ self.modes.length ∧
+        (st.2.2 = false → FlatLayoutOk self → U64.max < modeListCosize self.modes.val) ∧
         (st.2.2 = true → (∀ j < st.1.val, ModeOk (self.modes.val[j]!)) ∧
           st.2.1.val = 1 + modeListSpanSum (self.modes.val.take st.1.val)))
-    · rintro ⟨i, sz, valid⟩ ⟨hi, hsz⟩
-      dsimp only at hi hsz ⊢
+    · rintro ⟨i, sz, valid⟩ ⟨hi, hbad, hsz⟩
+      dsimp only at hi hbad hsz ⊢
       unfold layout.FlatLayout.cosize_loop.body
       by_cases hlt : i.val < self.modes.length
       swap
       · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
-        intro hv
+        refine ⟨hbad, fun hv => ?_⟩
         obtain ⟨hok, hval⟩ := hsz hv
         have htake : self.modes.val.take i.val = self.modes.val := List.take_of_length_le (by omega)
         refine ⟨fun m hm => ?_, by unfold modeListCosize; rw [hval, htake]⟩
@@ -358,7 +382,7 @@ theorem flat_layout_cosize_spec (self : layout.FlatLayout) :
       rw [if_pos' ((vlt_len_iff _ _).mpr hlt)]
       cases valid
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        intro h; exact nomatch h
+        exact ⟨fun _ => hbad rfl, fun h => nomatch h⟩
       simp only [↓reduceIte]
       step with alloc.vec.Vec.index_usize_spec as ⟨m, hm⟩
       have hmv : self.modes.val[i.val]! = m := by rw [getElem!_pos _ _ (by omega), hm]
@@ -367,7 +391,15 @@ theorem flat_layout_cosize_spec (self : layout.FlatLayout) :
       | none =>
         simp only [bind_ok]
         step as ⟨i1, hi1⟩
-        refine ⟨by omega, fun h => (nomatch h), by simp; omega⟩
+        refine ⟨by omega, fun _ hfl => ?_, fun h => (nomatch h), by simp; omega⟩
+        have hm_pos : 0 < m.shape.val := hfl m (by rw [hm]; exact List.getElem_mem (by omega))
+        rcases hospan with h0 | hov
+        · omega
+        · have hstep := modeListSpanSum_take_succ self.modes.val (i := i.val) (by omega)
+          have hle_all := modeListSpanSum_take_le self.modes.val (i.val + 1)
+          rw [hmv] at hstep
+          unfold modeListCosize
+          omega
       | some span =>
         simp only [bind_ok]
         obtain ⟨hmok, hspan⟩ := hospan
@@ -375,23 +407,30 @@ theorem flat_layout_cosize_spec (self : layout.FlatLayout) :
         | none =>
           simp only [bind_ok]
           step as ⟨i1, hi1⟩
-          refine ⟨by omega, fun h => (nomatch h), by simp; omega⟩
+          obtain ⟨_, hval⟩ := hsz rfl
+          have hov := u64_checked_add_none hadd
+          have hstep := modeListSpanSum_take_succ self.modes.val (i := i.val) (by omega)
+          have hle_all := modeListSpanSum_take_le self.modes.val (i.val + 1)
+          rw [hmv] at hstep
+          refine ⟨by omega, fun _ _ => ?_, fun h => (nomatch h), by simp; omega⟩
+          unfold modeListCosize
+          omega
         | some next =>
           simp only [bind_ok]
           step as ⟨i1, hi1⟩
           obtain ⟨hok, hval⟩ := hsz rfl
-          refine ⟨by omega, fun _ => ⟨fun j hj => ?_, ?_⟩, by simp; omega⟩
+          refine ⟨by omega, fun h => (nomatch h), fun _ => ⟨fun j hj => ?_, ?_⟩, by simp; omega⟩
           · rcases Nat.lt_or_ge j i.val with h | h
             · exact hok j h
             · rw [show j = i.val by omega, hmv]; exact hmok
           · rw [hi1, modeListSpanSum_take_succ self.modes.val (by omega), hmv,
               u64_checked_add_some hadd, hval, hspan]
             omega
-    · exact ⟨Nat.zero_le _, fun _ => ⟨fun j hj => absurd hj (Nat.not_lt_zero _), rfl⟩⟩
-  · rintro ⟨sz, valid⟩ h
+    · exact ⟨Nat.zero_le _, fun h => (nomatch h), fun _ => ⟨fun j hj => absurd hj (Nat.not_lt_zero _), rfl⟩⟩
+  · rintro ⟨sz, valid⟩ ⟨hbad, hok⟩
     rcases valid with _ | _
-    · simp
-    · simpa using h rfl
+    · simpa [WP.spec_ok] using hbad rfl
+    · simpa using hok rfl
 
 @[step]
 theorem add_offset_spec (at_ coord stride : U64) :
@@ -533,12 +572,29 @@ theorem flat_layout_eval_coords_spec (self : layout.FlatLayout) (coords : Slice 
     · simpa using And.intro hlen (h rfl)
     · simp
 
+private theorem crd2idxPrefix_mono (ms : List layout.Mode) (idx : ℕ) :
+    ∀ {k n : ℕ}, k ≤ n → crd2idxPrefix ms idx k ≤ crd2idxPrefix ms idx n := by
+  intro k n hkn
+  induction n with
+  | zero =>
+    have hk : k = 0 := by omega
+    subst hk; exact le_rfl
+  | succ m ih =>
+    rcases Nat.lt_or_eq_of_le hkn with hlt | rfl
+    · have h1 := ih (by omega)
+      dsimp only [crd2idxPrefix]
+      omega
+    · exact le_rfl
+
 /-- Every accepted `crd2idx` evaluates the colexicographical layout formula exactly, and every
-in-bounds flat index `idx < size(self)` maps strictly below `cosize(self)`. -/
+in-bounds flat index `idx < size(self)` maps strictly below `cosize(self)`, while errors arise
+only from zero extents (`¬FlatLayoutOk`) or `u64` offset overflow (`U64.max < crd2idxPrefix`). -/
 theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
     layout.FlatLayout.crd2idx self idx ⦃ r =>
       match r with
-      | .Err _ => True
+      | .Err e =>
+          (e = .ZeroExtent ∧ ¬FlatLayoutOk self) ∨
+          (e = .Overflow ∧ U64.max < crd2idxPrefix self.modes.val idx.val self.modes.length)
       | .Ok off =>
           FlatLayoutOk self ∧
             off.val = crd2idxPrefix self.modes.val idx.val self.modes.length ∧
@@ -546,15 +602,21 @@ theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
   have hml : self.modes.length = self.modes.val.length := rfl
   unfold layout.FlatLayout.crd2idx layout.FlatLayout.offset
   apply WP.spec_bind (Pₘ := fun (p : U64 × Option layout.LayoutError) =>
-    p.2 = none →
+    (∀ e, p.2 = some e →
+      (e = .ZeroExtent ∧ ¬FlatLayoutOk self) ∨
+      (e = .Overflow ∧ U64.max < crd2idxPrefix self.modes.val idx.val self.modes.length)) ∧
+    (p.2 = none →
       FlatLayoutOk self ∧
         p.1.val = crd2idxPrefix self.modes.val idx.val self.modes.length ∧
-        (idx.val < modeListSize self.modes.val → p.1.val < modeListCosize self.modes.val))
+        (idx.val < modeListSize self.modes.val → p.1.val < modeListCosize self.modes.val)))
   · unfold layout.FlatLayout.offset_loop
     apply loop.spec_decr_nat
       (fun (st : U64 × Option (Slice U64) × U64 × Std.Usize × Option layout.LayoutError) =>
         self.modes.length - st.2.2.2.1.val + if st.2.2.2.2.isNone then 1 else 0)
       (fun st => st.2.1 = none ∧ st.2.2.2.1.val ≤ self.modes.length ∧
+        (∀ e, st.2.2.2.2 = some e →
+          (e = .ZeroExtent ∧ ¬FlatLayoutOk self) ∨
+          (e = .Overflow ∧ U64.max < crd2idxPrefix self.modes.val idx.val self.modes.length)) ∧
         (st.2.2.2.2 = none →
           (∀ j < st.2.2.2.1.val, ModeOk (self.modes.val[j]!)) ∧
           (st.2.2.2.1.val < self.modes.length →
@@ -562,14 +624,14 @@ theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
           st.2.2.1.val = crd2idxPrefix self.modes.val idx.val st.2.2.2.1.val ∧
           (idx.val < modeListSize self.modes.val →
             st.2.2.1.val ≤ modeListSpanSum (self.modes.val.take st.2.2.2.1.val))))
-    · rintro ⟨cur, cs, at_, i, err⟩ ⟨hcs, hi, hinv⟩
-      dsimp only at hcs hi hinv ⊢
+    · rintro ⟨cur, cs, at_, i, err⟩ ⟨hcs, hi, herr_inv, hinv⟩
+      dsimp only at hcs hi herr_inv hinv ⊢
       subst hcs
       unfold layout.FlatLayout.offset_loop.body
       by_cases hlt : i.val < self.modes.length
       swap
       · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
-        intro herr
+        refine ⟨herr_inv, fun herr => ?_⟩
         obtain ⟨hok, _, hval, hle⟩ := hinv herr
         have hieq : i.val = self.modes.length := by omega
         have htake : self.modes.val.take i.val = self.modes.val := List.take_of_length_le (by omega)
@@ -587,7 +649,7 @@ theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
       | some e =>
         simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte,
           WP.spec_ok]
-        intro h; exact nomatch h
+        exact ⟨herr_inv, fun h => nomatch h⟩
       | none =>
         simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
         step with alloc.vec.Vec.index_usize_spec as ⟨m, hm⟩
@@ -595,7 +657,12 @@ theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
         by_cases hmz : m.shape = 0#u64
         · simp only [hmz, ite_true, bind_ok]
           step as ⟨i1, hi1⟩
-          refine ⟨by omega, fun h => (nomatch h), by simp; omega⟩
+          refine ⟨by omega, fun e he => by
+            injection he with he
+            exact Or.inl ⟨he.symm, fun hfl => by
+              have hm_pos : 0 < m.shape.val := hfl m (by rw [hm]; exact List.getElem_mem (by omega))
+              rw [hmz] at hm_pos; exact Nat.lt_irrefl 0 hm_pos⟩,
+            fun h => (nomatch h), by simp; omega⟩
         · have hmpos : 0 < m.shape.val := by scalar_tac
           simp only [hmz, ite_false]
           obtain ⟨hok, hcur_eq, hval, hle⟩ := hinv rfl
@@ -613,11 +680,21 @@ theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
             | none =>
               simp only [bind_ok]
               step as ⟨i1, hi1⟩
-              refine ⟨by omega, fun h => (nomatch h), by simp; omega⟩
+              have hcrd : crd2idxPrefix self.modes.val idx.val (i.val + 1) =
+                  at_.val + cur.val * m.stride.val := by
+                rw [crd2idxPrefix]; simp only [hlast_eq, ↓reduceIte, hmv, hval, hcur]
+              dsimp only at honext
+              have hmono := crd2idxPrefix_mono self.modes.val idx.val (show i.val + 1 ≤ self.modes.length by omega)
+              have hmono' : crd2idxPrefix self.modes.val idx.val (i.val + 1) ≤
+                  crd2idxPrefix self.modes.val idx.val self.modes.val.length := hmono
+              refine ⟨by omega, fun e he => by
+                injection he with he
+                exact Or.inr ⟨he.symm, by omega⟩,
+                fun h => (nomatch h), by simp; omega⟩
             | some next =>
               simp only [bind_ok]
               step as ⟨i1, hi1⟩
-              refine ⟨by omega, fun _ => ⟨fun j hj => ?_, fun hlt1 => by omega, ?_, fun hidx => ?_⟩,
+              refine ⟨by omega, fun _ h => (nomatch h), fun _ => ⟨fun j hj => ?_, fun hlt1 => by omega, ?_, fun hidx => ?_⟩,
                 by simp; omega⟩
               · rcases Nat.lt_or_ge j i.val with h | h
                 · exact hok j h
@@ -664,11 +741,21 @@ theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
             | none =>
               simp only [bind_ok]
               step as ⟨i1, hi1⟩
-              refine ⟨by omega, fun h => (nomatch h), by simp; omega⟩
+              have hcrd : crd2idxPrefix self.modes.val idx.val (i.val + 1) =
+                  at_.val + digit.val * m.stride.val := by
+                rw [crd2idxPrefix]; simp only [hlast_ne, ↓reduceIte, hmv, hval, hdigit, hcur]
+              dsimp only at honext
+              have hmono := crd2idxPrefix_mono self.modes.val idx.val (show i.val + 1 ≤ self.modes.length by omega)
+              have hmono' : crd2idxPrefix self.modes.val idx.val (i.val + 1) ≤
+                  crd2idxPrefix self.modes.val idx.val self.modes.val.length := hmono
+              refine ⟨by omega, fun e he => by
+                injection he with he
+                exact Or.inr ⟨he.symm, by omega⟩,
+                fun h => (nomatch h), by simp; omega⟩
             | some next =>
               simp only [bind_ok]
               step as ⟨i1, hi1⟩
-              refine ⟨by omega, fun _ => ⟨fun j hj => ?_, fun _ => ?_, ?_, fun hidx => ?_⟩,
+              refine ⟨by omega, fun _ h => (nomatch h), fun _ => ⟨fun j hj => ?_, fun _ => ?_, ?_, fun hidx => ?_⟩,
                 by simp; omega⟩
               · rcases Nat.lt_or_ge j i.val with h | h
                 · exact hok j h
@@ -683,13 +770,13 @@ theorem flat_layout_crd2idx_spec (self : layout.FlatLayout) (idx : U64) :
                   Nat.mul_le_mul_right m.stride.val (by omega)
                 have := hle hidx
                 omega
-    · exact ⟨rfl, Nat.zero_le _, fun _ =>
+    · exact ⟨rfl, Nat.zero_le _, fun _ h => (nomatch h), fun _ =>
         ⟨fun j hj => absurd hj (Nat.not_lt_zero _), fun _ => by simp [modeListSize], rfl,
           fun _ => le_rfl⟩⟩
-  · rintro ⟨at_, err⟩ h
-    rcases err with _ | _
+  · rintro ⟨at_, err⟩ ⟨herr_inv, h⟩
+    rcases err with _ | e
     · simpa using h rfl
-    · simp
+    · simpa [WP.spec_ok] using herr_inv e rfl
 
 /-- Running product of the first `k` shape entries in col-major (`row_major = false`) or
 row-major (`row_major = true`, from the innermost dimension) order. -/

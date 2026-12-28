@@ -10,7 +10,7 @@ mod orderly;
 mod qr;
 pub(crate) use eigh::Eigen;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rime_xla::loops::{BLOCK, sort_passes};
 use rime_xla::wire::DeviceTarget;
@@ -18,7 +18,7 @@ use rime_xla::wire::DeviceTarget;
 use crate::Error;
 use crate::kernel::{admits_single_group_tgmm, kernel_order, on_tensor_cores};
 use crate::number::{Class, Element, Number};
-use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Origin, Program, Scatter, Shape, Unary, Value};
 
 /// Operations being added to a body.
 pub(crate) struct Maker<'m> {
@@ -795,7 +795,7 @@ impl Maker<'_> {
     }
 
     /// Compute complex operations in the real type of their components.
-    fn complex(&mut self, node: &Node) -> bool {
+    fn complex(&mut self, node: &Node, origins: &mut Origins) -> bool {
         let is_complex = |maker: &Self, value: &Value| maker.values[*value].element.class() == Class::Complex;
         if !node.operands.iter().chain(&node.results).any(|value| is_complex(self, value)) {
             return false;
@@ -898,6 +898,11 @@ impl Maker<'_> {
                 let dims = self.values[result].dims.clone();
                 let [ab, cd, ad, cb] = [(a, b), (c, d), (a, d), (c, b)]
                     .map(|(x, y)| self.op(Op::Dot(dot.clone()), &[x, y], component, &dims));
+                if let Some(origin) = origins.get(&result).cloned() {
+                    for part in [ab, cd, ad, cb] {
+                        origins.insert(part, origin.clone());
+                    }
+                }
                 let parts = [self.binary(Binary::Subtract, ab, cd), self.binary(Binary::Add, ad, cb)];
                 self.of_parts(parts)
             }
@@ -1891,44 +1896,63 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
 /// A sort that the device has too little memory for stays one. Where runs are to agree to the bit (`deterministic`), the
 /// updates of a scatter that go to one place are combined in the order they are given (`orderly`).
+/// Promotes eligible unbatched K-major `Op::Dot` (`[K, M] × [K, N]` -> `A^T @ B`) to 1-group
+/// `Op::Grouped(Grouped::Weight)` before `fusion::recognize` so epilogue hooks (e.g. scalar scaling
+/// and `f32 -> bf16` narrowing) fuse directly into the single-launch TGMM kernel.
+pub(crate) fn promote_tgmm_dots(
+    program: &mut Program,
+    device: &DeviceTarget,
+    deterministic: bool,
+) -> Result<(), Error> {
+    try_rewrite(
+        program,
+        |_| (),
+        |maker, (), origins, node| {
+            let promoted = maker
+                .off_order_dot(&node)
+                .map(|dot| maker.try_single_group_tgmm(&dot, device, deterministic, origins))
+                .transpose()?
+                .unwrap_or(false);
+            if !promoted {
+                maker.nodes.push(node);
+            }
+            Ok(())
+        },
+    )
+}
+
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
-    rewrite(program, &mut |maker, _, node| {
+    rewrite(program, &mut |maker, _, _, node| {
         if !maker.complex_sums(&node) {
             maker.nodes.push(node);
         }
     });
-    rewrite(program, &mut |maker, _, node| {
-        if !maker.complex(&node) {
+    rewrite(program, &mut |maker, _, origins, node| {
+        if !maker.complex(&node, origins) {
             maker.nodes.push(node);
         }
     });
     // Convert byte floats through their bit fields.
-    rewrite(program, &mut |maker, _, node| {
+    rewrite(program, &mut |maker, _, _, node| {
         if !maker.small_floats(&node) {
             maker.nodes.push(node);
         }
     });
     // A product that tensor cores compute reads its operands in the order their kernels do.
-    for body in 0..program.bodies.len() {
-        let sole_transpose = sole_transpose_consumers(&program.bodies[body]);
-        let nodes = std::mem::take(&mut program.bodies[body].nodes);
-        let mut maker = Maker {
-            values: &mut program.values,
-            bodies: &mut program.bodies,
-            nodes: Vec::with_capacity(nodes.len()),
-        };
-        for node in nodes {
-            if !maker.in_kernel_order(&node, &sole_transpose, device, deterministic)? {
-                maker.nodes.push(node);
-            }
+    try_rewrite(program, sole_transpose_consumers, |maker, sole_transpose, origins, node| {
+        if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
+            maker.nodes.push(node);
         }
-        let written = maker.nodes;
-        program.bodies[body].nodes = written;
-    }
+        Ok(())
+    })?;
+    // Rewrite sparse `Add(x, Scatter_Add(0, idx, upd))` (e.g. tied-embedding gradients) using
+    // compact O(T*D + V) bucketed reduction + unique replace into `x + 0`, preserving bit-exact
+    // semantics (including colliding updates, -0.0, and deterministic `orderly` lowering).
+    compact_zero_scatter_adds(program);
     if deterministic {
         let mut failed = None;
-        rewrite(program, &mut |maker, _, node| {
+        rewrite(program, &mut |maker, _, _, node| {
             let is_made = match &node.op {
                 Op::Scatter(scatter) => maker.orderly(scatter, &node).unwrap_or_else(|why| {
                     failed = Some(why);
@@ -1945,7 +1969,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         }
     }
     // What a sort compares by becomes a part of it, and so comes first.
-    rewrite(program, &mut |maker, _, node| match node.op {
+    rewrite(program, &mut |maker, _, _, node| match node.op {
         Op::Order(op) => {
             let keys = [node.operands[0], node.operands[1]].map(|value| maker.key(value));
             let found = maker.compare(op, keys[0], keys[1]);
@@ -1954,7 +1978,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         _ => maker.nodes.push(node),
     });
     let mut failed = None;
-    rewrite(program, &mut |maker, read, node| {
+    rewrite(program, &mut |maker, read, _, node| {
         let is_made = match &node.op {
             Op::Sort { dim, body } => match maker.sort(*dim, *body, &node, read, device) {
                 Ok(is_made) => is_made,
@@ -1973,19 +1997,419 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     failed.map_or(Ok(()), Err)
 }
 
+/// Compact-bucket single-axis whole-slice geometry for a non-unique zero-seeded `Scatter(Add)`.
+struct CompactRowGeometry {
+    indexed_dim: usize,
+    start_slot: usize,
+    update_batch_dims: Vec<usize>,
+    update_window_dims: Vec<usize>,
+    v: u64,
+    t: u64,
+}
+
+/// Matched single-use zero-seeded `Scatter(Add)` consumed by `Add(x, s)` in the same barrier region.
+struct MatchedScatterAdd {
+    scatter: Scatter,
+    zero_val: Value,
+    starts: Value,
+    updates: Value,
+    x: Value,
+    s_on_left: bool,
+    geometry: Option<CompactRowGeometry>,
+}
+
+/// Whether `op` has no barrier, ordering, collective, or nested-body boundary that blocks moving a
+/// pure single-use `Scatter` to its sole `Add` consumer inside the same region.
+const fn same_scatter_region_op(op: &Op) -> bool {
+    !matches!(
+        op,
+        Op::Barrier
+            | Op::After
+            | Op::Exchange(_)
+            | Op::Send { .. }
+            | Op::Recv { .. }
+            | Op::While { .. }
+            | Op::Case { .. }
+            | Op::Call { .. }
+            | Op::Composite(_)
+            | Op::Manual { .. }
+            | Op::Place(_)
+            | Op::Unknown(_)
+    )
+}
+
+/// Analyzes whether a non-unique `Scatter(Add)` into `into_shape` is a sparse whole-slice scatter
+/// along a single indexed axis `indexed_dim` whose compact `O(T*D + V)` representation uses less
+/// than half the memory of materializing the full `[V, D...]` zero-seeded scatter buffer.
+fn compact_row_geometry(
+    scatter: &Scatter,
+    into_shape: &Shape,
+    starts_shape: &Shape,
+    updates_shape: &Shape,
+) -> Option<CompactRowGeometry> {
+    let mut indexed: Option<(usize, usize)> = None;
+    let mut update_window_dims = Vec::new();
+    for (dim, (along, &extent)) in scatter.to.iter().zip(&into_shape.dims).enumerate() {
+        match (along.start, along.at) {
+            (Some(slot), None) if along.size == 1 => {
+                if indexed.is_some() {
+                    return None;
+                }
+                indexed = Some((dim, slot));
+            }
+            (None, at) if along.size == extent => {
+                if let Some(u_dim) = at {
+                    update_window_dims.push(u_dim);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (indexed_dim, start_slot) = indexed?;
+    let update_batch_dims: Vec<usize> = scatter.starts.iter().flatten().copied().collect();
+    // Reject batched or overlapping dims: batch + window dims must partition `0..updates.rank()`.
+    if update_batch_dims.len() + update_window_dims.len() != updates_shape.dims.len() {
+        return None;
+    }
+    let mut seen = vec![false; updates_shape.dims.len()];
+    for &d in update_batch_dims.iter().chain(&update_window_dims) {
+        if d >= seen.len() || std::mem::replace(&mut seen[d], true) {
+            return None;
+        }
+    }
+    let v = into_shape.dims[indexed_dim];
+    let t: u64 = update_batch_dims.iter().map(|&d| updates_shape.dims[d]).product();
+    if v == 0 || t == 0 || v > i64::MAX as u64 {
+        return None;
+    }
+    let idx_el = starts_shape.element;
+    if !idx_el.represents(v as i128) && idx_el.width() >= 64 {
+        return None;
+    }
+    if t > 1 {
+        let key_el = if t <= i32::MAX as u64 { Element::S32 } else { Element::S64 };
+        let window_elems: u64 = update_window_dims.iter().map(|&d| updates_shape.dims[d]).product();
+        let compact_bytes = v
+            .saturating_mul(key_el.bytes() as u64)
+            .saturating_add(t.saturating_mul(window_elems).saturating_mul(into_shape.element.bytes() as u64));
+        if compact_bytes.saturating_mul(2) >= into_shape.bytes() as u64 {
+            return None;
+        }
+    }
+    Some(CompactRowGeometry { indexed_dim, start_slot, update_batch_dims, update_window_dims, v, t })
+}
+
+/// Rewrites single-use zero-seeded `Add(x, Scatter_Add(0, starts, updates))` in each barrier region
+/// so sparse scatters (such as tied-embedding gradients) never materialize a full `[V, D]` zero
+/// buffer or add pass, while preserving exact IEEE-754 semantics and `deterministic` ordering.
+fn compact_zero_scatter_adds(program: &mut Program) {
+    let hosted = crate::spaces::pinned(program);
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for &r in &body.results {
+            *uses.entry(r).or_insert(0) += 2;
+        }
+        for node in &body.nodes {
+            for &v in &node.captures {
+                *uses.entry(v).or_insert(0) += 2;
+            }
+            for &v in &node.operands {
+                *uses.entry(v).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut zero_splats: HashSet<Value> = HashSet::new();
+    for body in &program.bodies {
+        for node in &body.nodes {
+            if let (Op::Constant(lit), [dst]) = (&node.op, &node.results[..])
+                && lit.splat
+                && lit.bytes.iter().all(|&b| b == 0)
+            {
+                zero_splats.insert(*dst);
+            }
+        }
+    }
+
+    for body in 0..program.bodies.len() {
+        let mut scatters: HashMap<Value, (usize, Value, Value, Value, Scatter)> = HashMap::new();
+        let mut skip_scatters: HashSet<usize> = HashSet::new();
+        let mut replace_adds: HashMap<usize, MatchedScatterAdd> = HashMap::new();
+        {
+            let nodes = &program.bodies[body].nodes;
+            for (idx, node) in nodes.iter().enumerate() {
+                if !same_scatter_region_op(&node.op) {
+                    scatters.clear();
+                    continue;
+                }
+                if let (Op::Scatter(scatter), [into, starts, updates], [s]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && scatter.by == Some(Binary::Add)
+                    && uses.get(s) == Some(&1)
+                    && zero_splats.contains(into)
+                    && !hosted.contains(s)
+                    && !hosted.contains(into)
+                    && !hosted.contains(starts)
+                    && !hosted.contains(updates)
+                {
+                    let el = program.values[*s].element;
+                    let supported_el =
+                        matches!(el, Element::F16 | Element::Bf16 | Element::F32 | Element::F64) || el.is_integer();
+                    if supported_el && program.values[*s].count() > 0 && program.values[*updates].count() > 0 {
+                        scatters.insert(*s, (idx, *into, *starts, *updates, scatter.clone()));
+                    }
+                    continue;
+                }
+                if let (Op::Binary(Binary::Add), [a, b], [y]) = (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(y)
+                {
+                    let hit = scatters
+                        .get(a)
+                        .map(|entry| (entry, *b, true))
+                        .or_else(|| scatters.get(b).map(|entry| (entry, *a, false)));
+                    if let Some(((s_idx, zero_val, starts, updates, scatter), x, s_on_left)) = hit
+                        && !hosted.contains(&x)
+                    {
+                        let geometry = if scatter.unique {
+                            let el = program.values[*y].element;
+                            if !el.is_integer()
+                                && program.values[*updates].bytes().saturating_mul(2)
+                                    >= program.values[*y].bytes()
+                            {
+                                continue;
+                            }
+                            None
+                        } else {
+                            let Some(geom) = compact_row_geometry(
+                                scatter,
+                                &program.values[*y],
+                                &program.values[*starts],
+                                &program.values[*updates],
+                            ) else {
+                                continue;
+                            };
+                            Some(geom)
+                        };
+                        skip_scatters.insert(*s_idx);
+                        replace_adds.insert(
+                            idx,
+                            MatchedScatterAdd {
+                                scatter: scatter.clone(),
+                                zero_val: *zero_val,
+                                starts: *starts,
+                                updates: *updates,
+                                x,
+                                s_on_left,
+                                geometry,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if replace_adds.is_empty() {
+            continue;
+        }
+        let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        let mut maker = Maker {
+            values: &mut program.values,
+            bodies: &mut program.bodies,
+            nodes: Vec::with_capacity(nodes.len() + replace_adds.len() * 16),
+        };
+        for (idx, node) in nodes.into_iter().enumerate() {
+            if skip_scatters.contains(&idx) {
+                continue;
+            }
+            if let Some(matched) = replace_adds.remove(&idx) {
+                maker.emit_compact_scatter_add(matched, node.results[0]);
+            } else {
+                maker.nodes.push(node);
+            }
+        }
+        let written = maker.nodes;
+        program.bodies[body].nodes = written;
+    }
+}
+
+impl Maker<'_> {
+    fn emit_compact_scatter_add(&mut self, matched: MatchedScatterAdd, y: Value) {
+        let MatchedScatterAdd { scatter, zero_val, starts, updates, x, s_on_left, geometry } = matched;
+        let el = self.shape(y).element;
+        let is_int = el.is_integer();
+        let add_ordered = |maker: &mut Self, x_val: Value, s_val: Value| {
+            if s_on_left { maker.binary(Binary::Add, s_val, x_val) } else { maker.binary(Binary::Add, x_val, s_val) }
+        };
+
+        // Already unique (`scatter.unique`) or single row (`t == 1`): no leader/bucket/compact needed.
+        if scatter.unique || geometry.as_ref().is_some_and(|g| g.t == 1) {
+            if is_int {
+                let put = Op::Scatter(Scatter { unique: true, by: Some(Binary::Add), ..scatter });
+                let found = self.like(put, &[x, starts, updates]);
+                self.becomes(found, y);
+            } else {
+                let base = add_ordered(self, x, zero_val);
+                let upd_dims = self.shape(updates).dims;
+                let there = self.op(
+                    Op::Gather(Gather { from: scatter.to.clone(), starts: scatter.starts.clone() }),
+                    &[x, starts],
+                    el,
+                    &upd_dims,
+                );
+                let zero_upd = self.all(el, &upd_dims, 0);
+                let upd_z = self.binary(Binary::Add, zero_upd, updates);
+                let new_upd = add_ordered(self, there, upd_z);
+                let put = Op::Scatter(Scatter { unique: true, by: None, ..scatter });
+                let found = self.like(put, &[base, starts, new_upd]);
+                self.becomes(found, y);
+            }
+            return;
+        }
+
+        let CompactRowGeometry { indexed_dim, start_slot, update_batch_dims, update_window_dims, v, t } =
+            geometry.expect("non-unique match carries compact row geometry");
+
+        // 1. Flatten `starts` to `[T]` (extracting `start_slot` if an index-vector axis exists)
+        //    and widen only when the original index dtype cannot represent the OOB sentinel `V`.
+        let start_dims = self.shape(starts).dims;
+        let vector = scatter.starts.iter().position(Option::is_none);
+        let numbers = vector.map_or(1, |dim| start_dims[dim]);
+        let start_order: Vec<usize> = (0..start_dims.len()).filter(|dim| Some(*dim) != vector).chain(vector).collect();
+        let mut idx_flat = self.transpose(starts, start_order);
+        if numbers > 1 {
+            idx_flat = self.reshape(idx_flat, &[t, numbers]);
+            idx_flat = self.slice(idx_flat, 1, (start_slot as u64, start_slot as u64 + 1));
+        }
+        idx_flat = self.reshape(idx_flat, &[t]);
+        let mut idx_el = self.shape(idx_flat).element;
+        if !idx_el.represents(v as i128) {
+            idx_flat = self.convert(idx_flat, Element::S64);
+            idx_el = Element::S64;
+        }
+
+        // 2. Flatten `updates` to `[T, window...]` in matching batch order.
+        let upd_dims = self.shape(updates).dims;
+        let window_dims: Vec<u64> = update_window_dims.iter().map(|&d| upd_dims[d]).collect();
+        let compact_dims = [&[t][..], &window_dims[..]].concat();
+        let upd_order = [&update_batch_dims[..], &update_window_dims[..]].concat();
+        let upd_flat = self.transpose(updates, upd_order);
+        let upd_flat = self.reshape(upd_flat, &compact_dims);
+
+        // 3. `valid[t] = (0 <= idx[t] < V)` (avoiding signed check on unsigned index types).
+        let v_const = self.all(idx_el, &[t], v as i64);
+        let below = self.compare(Compare::Lt, idx_flat, v_const);
+        let valid = if idx_el.is_signed() {
+            let zero_i = self.all(idx_el, &[t], 0);
+            let above = self.compare(Compare::Ge, idx_flat, zero_i);
+            self.binary(Binary::And, above, below)
+        } else {
+            below
+        };
+
+        // 4. `leader[V] = Scatter(Max, zeros[V], idx, iota(T))` elects one unique compact slot per
+        //    touched row in O(T + V) without sorting.
+        let key_el = if t <= i32::MAX as u64 { Element::S32 } else { Element::S64 };
+        let zero_leader = self.all(key_el, &[v], 0);
+        let iota_t = self.iota(key_el, &[t], 0);
+        let one_axis = vec![Along { start: Some(0), at: None, size: 1 }];
+        let leader = self.like(
+            Op::Scatter(Scatter { unique: false, to: one_axis.clone(), starts: vec![Some(0)], by: Some(Binary::Maximum) }),
+            &[zero_leader, idx_flat, iota_t],
+        );
+
+        // 5. Map each valid update `t` to its row's leader slot (`bucket`), masking OOB to `T`,
+        //    and keep `idx` only on the unique leader (`uniq_idx`), masking duplicates/OOB to `V`.
+        let raw_bucket = self.op(
+            Op::Gather(Gather { from: one_axis, starts: vec![Some(0)] }),
+            &[leader, idx_flat],
+            key_el,
+            &[t],
+        );
+        let oob_t = self.all(key_el, &[t], t as i64);
+        let bucket = self.select(valid, raw_bucket, oob_t);
+        let is_own = self.compare(Compare::Eq, bucket, iota_t);
+        let is_leader = self.binary(Binary::And, valid, is_own);
+        let uniq_idx = self.select(is_leader, idx_flat, v_const);
+
+        // 6. Accumulate duplicates into compact `zeros[T, window...]` with the original Scatter_Add
+        //    policy (so `deterministic` runs `orderly` on `[T, window...]` automatically).
+        let zero_compact = self.all(el, &compact_dims, 0);
+        let mut compact_to = vec![Along { start: Some(0), at: None, size: 1 }];
+        compact_to.extend(window_dims.iter().enumerate().map(|(k, &sz)| Along { start: None, at: Some(1 + k), size: sz }));
+        let compact = self.like(
+            Op::Scatter(Scatter { unique: false, to: compact_to, starts: vec![Some(0)], by: Some(Binary::Add) }),
+            &[zero_compact, bucket, upd_flat],
+        );
+
+        // 7. Combine compact row sums with `x` and scatter uniquely into `base`.
+        let into_dims = self.shape(y).dims;
+        let mut put_to = Vec::with_capacity(into_dims.len());
+        let mut win_k = 0usize;
+        for (d, &sz) in into_dims.iter().enumerate() {
+            if d == indexed_dim {
+                put_to.push(Along { start: Some(0), at: None, size: 1 });
+            } else if scatter.to[d].at.is_some() {
+                put_to.push(Along { start: None, at: Some(1 + win_k), size: sz });
+                win_k += 1;
+            } else {
+                put_to.push(Along { start: None, at: None, size: 1 });
+            }
+        }
+        if is_int {
+            let put = Op::Scatter(Scatter { unique: true, to: put_to, starts: vec![Some(0)], by: Some(Binary::Add) });
+            let found = self.like(put, &[x, uniq_idx, compact]);
+            self.becomes(found, y);
+        } else {
+            let base = add_ordered(self, x, zero_val);
+            let there = self.op(
+                Op::Gather(Gather { from: put_to.clone(), starts: vec![Some(0)] }),
+                &[x, idx_flat],
+                el,
+                &compact_dims,
+            );
+            let new_upd = add_ordered(self, there, compact);
+            let put = Op::Scatter(Scatter { unique: true, to: put_to, starts: vec![Some(0)], by: None });
+            let found = self.like(put, &[base, uniq_idx, new_upd]);
+            self.becomes(found, y);
+        }
+    }
+}
+
 /// Bytes that memory brings at least for one element.
 const SECTOR: u64 = 32;
 
 /// How far along each of its dimensions elements of a value are read.
 type Ends = HashMap<Value, Vec<u64>>;
 
+type Origins = BTreeMap<Value, Origin>;
+
+/// Fallible body-by-body rewrite sharing the `Maker` setup across passes that can fail.
+fn try_rewrite<C>(
+    program: &mut Program,
+    mut prepare: impl FnMut(&Body) -> C,
+    mut each: impl FnMut(&mut Maker<'_>, &C, &mut Origins, Node) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for body in 0..program.bodies.len() {
+        let ctx = prepare(&program.bodies[body]);
+        let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        let mut maker = Maker {
+            values: &mut program.values,
+            bodies: &mut program.bodies,
+            nodes: Vec::with_capacity(nodes.len()),
+        };
+        for node in nodes {
+            each(&mut maker, &ctx, &mut program.origins, node)?;
+        }
+        program.bodies[body].nodes = maker.nodes;
+    }
+    Ok(())
+}
+
 /// Has `each` write what stands for every node of `program`. It is given the ends of what the same body reads.
-fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, Node)) {
+fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, &mut Origins, Node)) {
     for body in 0..program.bodies.len() {
         let read = read_to(&program.bodies[body], &program.values);
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         let mut maker = Maker { values: &mut program.values, bodies: &mut program.bodies, nodes: Vec::with_capacity(nodes.len()) };
-        nodes.into_iter().for_each(|node| each(&mut maker, &read, node));
+        nodes.into_iter().for_each(|node| each(&mut maker, &read, &mut program.origins, node));
         let written = maker.nodes;
         program.bodies[body].nodes = written;
     }
@@ -2018,7 +2442,101 @@ fn sole_transpose_consumers(body: &Body) -> HashSet<Value> {
         .collect()
 }
 
+/// Tensor-core-eligible `Op::Dot` whose operand axes are not already in kernel order.
+struct OffOrderDot<'a> {
+    dot: &'a Dot,
+    a: Value,
+    b: Value,
+    result: Value,
+    x: Shape,
+    y: Shape,
+    out: Shape,
+    rows: Vec<usize>,
+    columns: Vec<usize>,
+    over: Vec<usize>,
+    by: Vec<usize>,
+    b_kn_order: Vec<usize>,
+    b_k_major: bool,
+}
+
 impl Maker<'_> {
+    /// Parses a tensor-core-eligible off-order `Op::Dot` once so both single-group TGMM promotion
+    /// and kernel-order transposition/swapping share the same eligibility and layout analysis.
+    fn off_order_dot<'a>(&self, node: &'a Node) -> Option<OffOrderDot<'a>> {
+        let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
+            return None;
+        };
+        let (x, y, out) = (self.shape(*a), self.shape(*b), self.shape(*result));
+        if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
+            return None;
+        }
+        let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+        let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
+        let b_kn_order = [&by[..], &columns].concat();
+        let b_k_major =
+            dot.batch.is_empty() && !matches!(Op::transpose(b_kn_order.clone(), &y.dims), Op::Transpose { .. });
+        Some(OffOrderDot {
+            dot,
+            a: *a,
+            b: *b,
+            result: *result,
+            x,
+            y,
+            out,
+            rows,
+            columns,
+            over,
+            by,
+            b_kn_order,
+            b_k_major,
+        })
+    }
+
+    /// Promotes an unbatched K-major `OffOrderDot` (`[K, M] × [K, N]`) to a 1-group
+    /// `Grouped::Weight` (`rime.grouped_tgmm`) when admitted on `device`.
+    fn try_single_group_tgmm(
+        &mut self,
+        info: &OffOrderDot<'_>,
+        device: &DeviceTarget,
+        deterministic: bool,
+        origins: &mut Origins,
+    ) -> Result<bool, Error> {
+        if !info.b_k_major {
+            return Ok(false);
+        }
+        let a_kn_order = [&info.over[..], &info.rows].concat();
+        if matches!(Op::transpose(a_kn_order, &info.x.dims), Op::Transpose { .. }) {
+            return Ok(false);
+        }
+        let extent = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|&d| shape.dims[d]).product() };
+        let (k, m, n) = (extent(&info.x, &info.over), extent(&info.x, &info.rows), extent(&info.y, &info.columns));
+        if !admits_single_group_tgmm(device, deterministic, [k, m, n], [info.x.element, info.out.element])? {
+            return Ok(false);
+        }
+        let mut offsets_bytes = Vec::with_capacity(8);
+        offsets_bytes.extend_from_slice(&0i32.to_le_bytes());
+        offsets_bytes.extend_from_slice(&(k as i32).to_le_bytes());
+        let offsets = self.op(
+            Op::Constant(Literal { bytes: offsets_bytes, splat: false }),
+            &[],
+            Element::S32,
+            &[2],
+        );
+        let a_2d = self.reshape(info.a, &[k, m]);
+        let b_2d = self.reshape(info.b, &[k, n]);
+        let grouped = self.op(Op::Grouped(Grouped::Weight), &[a_2d, b_2d, offsets], info.out.element, &[1, m, n]);
+        if let Some(origin) = origins.get(&info.result).cloned() {
+            origins.insert(grouped, origin);
+        }
+        self.nodes.push(Node {
+            op: Op::Reshape,
+            operands: vec![grouped],
+            results: vec![info.result],
+            captures: Vec::new(),
+        });
+        Ok(true)
+    }
+
     /// Whether `node` is a product that tensor cores compute (`kernel::on_tensor_cores`) of operands whose dimensions are
     /// not in the order their kernels read them (`kernel::kernel_order`); then it is lowered to 1-group `Grouped::Weight`
     /// (`rime.grouped_tgmm`) when both operands are K-major (`[K, M] × [K, N]`), swapped when that avoids transposes, or
@@ -2029,48 +2547,16 @@ impl Maker<'_> {
         sole_transpose: &HashSet<Value>,
         device: &DeviceTarget,
         deterministic: bool,
+        origins: &mut Origins,
     ) -> Result<bool, Error> {
-        let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
+        let Some(info) = self.off_order_dot(node) else {
             return Ok(false);
         };
-        let (x, y) = (self.shape(*a), self.shape(*b));
-        let out = self.shape(*result);
-        if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
-            return Ok(false);
+        if self.try_single_group_tgmm(&info, device, deterministic, origins)? {
+            return Ok(true);
         }
-        let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+        let OffOrderDot { dot, a, b, result, x, y, out, rows, columns, over, by, b_kn_order, b_k_major } = info;
         let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
-        let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
-        let a_kn_order = [&over[..], &rows].concat();
-        let b_kn_order = [&by[..], &columns].concat();
-        let a_k_major = dot.batch.is_empty() && !matches!(Op::transpose(a_kn_order, &x.dims), Op::Transpose { .. });
-        let b_k_major =
-            dot.batch.is_empty() && !matches!(Op::transpose(b_kn_order.clone(), &y.dims), Op::Transpose { .. });
-        if a_k_major && b_k_major {
-            let extent = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|&d| shape.dims[d]).product() };
-            let (k, m, n) = (extent(&x, &over), extent(&x, &rows), extent(&y, &columns));
-            if admits_single_group_tgmm(device, deterministic, [k, m, n], [x.element, out.element])? {
-                let mut offsets_bytes = Vec::with_capacity(8);
-                offsets_bytes.extend_from_slice(&0i32.to_le_bytes());
-                offsets_bytes.extend_from_slice(&(k as i32).to_le_bytes());
-                let offsets = self.op(
-                    Op::Constant(Literal { bytes: offsets_bytes, splat: false }),
-                    &[],
-                    Element::S32,
-                    &[2],
-                );
-                let a_2d = self.reshape(*a, &[k, m]);
-                let b_2d = self.reshape(*b, &[k, n]);
-                let grouped = self.op(Op::Grouped(Grouped::Weight), &[a_2d, b_2d, offsets], out.element, &[1, m, n]);
-                self.nodes.push(Node {
-                    op: Op::Reshape,
-                    operands: vec![grouped],
-                    results: vec![*result],
-                    captures: Vec::new(),
-                });
-                return Ok(true);
-            }
-        }
         let a_order = [&a_batch[..], &rows, &over].concat();
         let b_order = [&b_batch[..], &columns, &by].concat();
         let operand_tx_bytes = (if matches!(Op::transpose(a_order.clone(), &x.dims), Op::Transpose { .. }) {
@@ -2093,7 +2579,7 @@ impl Maker<'_> {
             accumulator: dot.accumulator,
         };
         if kernel_order(&swapped, y.dims.len(), x.dims.len()).is_some()
-            && (sole_transpose.contains(result) || out.bytes() <= operand_tx_bytes)
+            && (sole_transpose.contains(&result) || out.bytes() <= operand_tx_bytes)
         {
             let nb = dot.batch.len();
             let (nr, nc) = (rows.len(), columns.len());
@@ -2101,7 +2587,10 @@ impl Maker<'_> {
             swapped_dims.extend(dot.batch.iter().map(|&(i, _)| x.dims[i]));
             swapped_dims.extend(columns.iter().map(|&j| y.dims[j]));
             swapped_dims.extend(rows.iter().map(|&i| x.dims[i]));
-            let swapped_out = self.op(Op::Dot(swapped), &[*b, *a], out.element, &swapped_dims);
+            let swapped_out = self.op(Op::Dot(swapped), &[b, a], out.element, &swapped_dims);
+            if let Some(origin) = origins.get(&result).cloned() {
+                origins.insert(swapped_out, origin);
+            }
             let mut perm = Vec::with_capacity(nb + nr + nc);
             perm.extend(0..nb);
             perm.extend(nb + nc..nb + nc + nr);
@@ -2109,19 +2598,19 @@ impl Maker<'_> {
             self.nodes.push(Node {
                 op: Op::transpose(perm, &swapped_dims),
                 operands: vec![swapped_out],
-                results: vec![*result],
+                results: vec![result],
                 captures: Vec::new(),
             });
             return Ok(true);
         }
-        let a = self.transpose(*a, a_order);
+        let a = self.transpose(a, a_order);
         let count = dot.batch.len();
         let (b, contract) = if b_k_major {
-            let b = self.transpose(*b, b_kn_order);
+            let b = self.transpose(b, b_kn_order);
             let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, nth)).collect();
             (b, contract)
         } else {
-            let b = self.transpose(*b, b_order);
+            let b = self.transpose(b, b_order);
             let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, count + columns.len() + nth)).collect();
             (b, contract)
         };

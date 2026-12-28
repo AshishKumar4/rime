@@ -196,11 +196,19 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
 
 type Insertions = HashMap<usize, (Vec<Step>, HashMap<usize, usize>)>;
 
+fn mark_recomputed(step: &mut Step) {
+    step.recomputed = true;
+    if let Action::Loop { steps, .. } = &mut step.action {
+        steps.iter_mut().for_each(mark_recomputed);
+    }
+}
+
 /// Each replay has its own outputs, including every scratch allocation.
 fn replay(
     step: &Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>,
 ) -> Step {
     let mut again = step.clone();
+    mark_recomputed(&mut again);
     for &tensor in &step.writes {
         tensors.push(tensors[tensor].clone());
         memory.push(memory[tensor]);
@@ -471,7 +479,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
         let groups = crate::exchange::together(4, joined.iter().map(|pair| &pair[..]));
         Step {
             action: Action::Exchange(Exchange { kind: Kind::Permute(pairs), groups }, vec![shape.clone()]),
-            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(), assembling: Vec::new(),
+            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(), assembling: Vec::new(), recomputed: false,
         }
     };
     let steps = [

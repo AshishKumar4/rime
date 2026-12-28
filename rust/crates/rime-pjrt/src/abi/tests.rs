@@ -893,19 +893,37 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
 
 #[test]
 fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_empty() {
-    let read_plan = |executable: *mut PJRT_Executable| -> crate::plan::Plan {
+    let read_cost = |executable: *mut PJRT_Executable| -> (crate::plan::Plan, HashMap<String, f32>) {
         let first = get!(Executable_GetCostAnalysis(PJRT_Executable_GetCostAnalysis_Args { executable }));
         let second = get!(Executable_GetCostAnalysis(PJRT_Executable_GetCostAnalysis_Args { executable }));
-        assert_eq!(first.num_properties, 1);
-        assert_eq!(second.num_properties, 1);
+        assert_eq!(first.num_properties, second.num_properties);
         assert_eq!(first.properties, second.properties, "lazy OnceLock must return stable pointer");
         let props = list(first.properties, first.num_properties);
-        let prop = &props[0];
-        assert_eq!(string(prop.name, prop.name_size), crate::plan::COST_ANALYSIS_KEY);
-        assert_eq!(prop.type_, PJRT_NamedValue_kString);
-        // SAFETY: `type_` was just checked to be `PJRT_NamedValue_kString`.
-        let payload = string(unsafe { prop.value.string_value }, prop.value_size);
-        crate::plan::decode_report(&payload).expect("valid encoded memory plan")
+        let mut plan = None;
+        let mut floats = HashMap::new();
+        for prop in props {
+            let key = string(prop.name, prop.name_size);
+            if key == crate::plan::COST_ANALYSIS_KEY {
+                assert_eq!(prop.type_, PJRT_NamedValue_kString);
+                // SAFETY: `type_` was just checked to be `PJRT_NamedValue_kString`.
+                let payload = string(unsafe { prop.value.string_value }, prop.value_size);
+                plan = Some(crate::plan::decode_report(&payload).expect("valid encoded memory plan"));
+            } else {
+                assert_eq!(prop.type_, PJRT_NamedValue_kFloat, "unexpected non-float property `{key}`");
+                // SAFETY: `type_` was just checked to be `PJRT_NamedValue_kFloat`.
+                floats.insert(key, unsafe { prop.value.float_value });
+            }
+        }
+        (plan.expect("cost_analysis must carry rime.memory_plan"), floats)
+    };
+    let read_plan = |executable: *mut PJRT_Executable| -> crate::plan::Plan {
+        let (plan, floats) = read_cost(executable);
+        assert_eq!(floats.get(crate::plan::FLOPS_KEY), Some(&0.0));
+        assert_eq!(floats.get(crate::plan::HARDWARE_FLOPS_KEY), Some(&0.0));
+        assert_eq!(floats.get(crate::plan::MODEL_FLOPS_KEY), Some(&0.0));
+        assert_eq!(floats.get(crate::plan::BOUNDED_FLOPS_KEY), Some(&0.0));
+        assert_eq!(floats.get(crate::plan::UNSIZED_LAUNCHES_KEY), Some(&0.0));
+        plan
     };
 
     // 1. Live compiled executable.

@@ -2091,9 +2091,20 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         let (x, w) = (maker.param(Element::Bf16, &[rows, depth]), maker.param(Element::Bf16, &[depth, columns]));
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[rows, columns]));
+        maker.program.origins.insert(y, crate::program::Origin {
+            name: Some("jit(step)/rematted_computation/router_dot".into()),
+            ..Default::default()
+        });
         let program = maker.returns(&[y]);
         let (compiled, found, want) = both_on(&program, &mut maker.random, device);
         near(&found, &want, &compiled);
+        let cost = crate::plan::cost_analysis(&compiled);
+        assert_eq!(cost.hardware_flops, 2.0 * (rows as f64) * (columns as f64) * (depth as f64));
+        assert_eq!(
+            cost.model_flops,
+            Some(0.0),
+            "remat dot must preserve provenance whether GEMM or Found::Loops inlines the composite definition"
+        );
         let names = compiled.steps.iter().filter_map(|step| match &step.action {
             Action::Launch(kernel) => Some(kernel.name.clone()),
             _ => None,
@@ -3249,20 +3260,32 @@ fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
     let mut maker = Maker::new(17);
     let shape = (Element::F32, &[128, 128][..]);
     let (x, w) = (maker.param(shape.0, shape.1), maker.param(shape.0, shape.1));
-    let product = |maker: &mut Maker, a, b| {
+    let product = |maker: &mut Maker, a, b, label: &str| {
         let op = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: true, ..Dot::default() });
-        maker.op(0, op, &[a, b], shape)
+        let v = maker.op(0, op, &[a, b], shape);
+        maker.program.origins.insert(v, crate::program::Origin { name: Some(label.into()), ..Default::default() });
+        v
     };
-    let saved = product(&mut maker, x, w);
+    let saved = product(&mut maker, x, w, "jit(step)/layer0/dot");
     let mut next = saved;
-    for _ in 0..3 { next = product(&mut maker, next, w); }
-    let result = product(&mut maker, next, saved);
+    for nth in 1..=3 { next = product(&mut maker, next, w, &format!("jit(step)/layer{nth}/dot")); }
+    let result = product(&mut maker, next, saved, "jit(step)/final/dot");
     let program = maker.returns(&[result]);
     let on = |memory| Target { device: Some(B200), devices: vec![0], memory, ..Target::default() };
     let full = compile(program.clone(), &Options::default(), &on(None)).unwrap();
     let budget = full.bytes() - 1;
     let fitted = compile(program, &Options::default(), &on(Some(budget))).unwrap();
     assert!(fitted.bytes() <= budget);
+    let one_prod = 2.0 * 128.0 * 128.0 * 128.0;
+    let full_cost = crate::plan::cost_analysis(&full);
+    let fitted_cost = crate::plan::cost_analysis(&fitted);
+    assert_eq!(full_cost.hardware_flops, 5.0 * one_prod);
+    assert_eq!(full_cost.model_flops, Some(5.0 * one_prod));
+    assert_eq!(fitted_cost.hardware_flops, 6.0 * one_prod, "replayed activation adds 1 hardware product");
+    assert_eq!(fitted_cost.model_flops, Some(5.0 * one_prod), "replayed activation must not inflate model_flops");
+    let fitted_bytes = crate::serial::write(&fitted, (&[], &[]), &[0], Some(&B200)).unwrap();
+    let (reloaded_fitted, _) = crate::serial::read(&fitted_bytes, Some(&B200)).unwrap();
+    assert_eq!(crate::plan::cost_analysis(&reloaded_fitted), fitted_cost);
     let words = |f: fn(usize) -> f32| (0..128 * 128).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<_>>();
     let inputs = vec![vec![words(|_| 1.0002441), words(|i| if i / 128 == i % 128 { 1. } else { 0. })]];
     let want = run(&full, &inputs);
@@ -4075,6 +4098,82 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
     assert_eq!(got[0], 1.0, "lossy f32->bf16->f32 must still round 1.0001 to 1.0");
     assert_ne!(got[2], std::f32::consts::PI, "lossy f32->bf16->f32 must still round pi");
     assert_ne!(&out[0][1][0..2], &input_b[0..2], "lossy bf16->f16->bf16 must still overflow 1e10");
+
+    // Bit-observed IEEE NaN payload canonicalization: `BF16`, `F16`, and `F32` round trips whose
+    // bits are inspected through `Bitcast` — directly or after payload-forwarding ops (`Sign`,
+    // `Tanh`, identity `Convert`) — must NOT cancel, preserving quiet/canonical NaNs on both
+    // Host (`number.rs`) and Device PTX (`semantics.rs:451-463`, `loops/math.rs:384-389,524-526`).
+    {
+        let mut maker = Maker::new(207374);
+        let u_bf = maker.param(Element::U16, &[4]);
+        let u_f16 = maker.param(Element::U16, &[4]);
+        let u_f32 = maker.param(Element::U32, &[4]);
+
+        let bf = maker.op(0, Op::Bitcast, &[u_bf], (Element::Bf16, &[4]));
+        let bf_w = maker.op(0, Op::Convert, &[bf], (Element::F32, &[4]));
+        let bf_n = maker.op(0, Op::Convert, &[bf_w], (Element::Bf16, &[4]));
+        let out_bf = maker.op(0, Op::Bitcast, &[bf_n], (Element::U16, &[4]));
+
+        let h = maker.op(0, Op::Bitcast, &[u_f16], (Element::F16, &[4]));
+        let h_w = maker.op(0, Op::Convert, &[h], (Element::F32, &[4]));
+        let h_n = maker.op(0, Op::Convert, &[h_w], (Element::F16, &[4]));
+        let out_f16 = maker.op(0, Op::Bitcast, &[h_n], (Element::U16, &[4]));
+
+        let f = maker.op(0, Op::Bitcast, &[u_f32], (Element::F32, &[4]));
+        let f_w = maker.op(0, Op::Convert, &[f], (Element::F64, &[4]));
+        let f_n = maker.op(0, Op::Convert, &[f_w], (Element::F32, &[4]));
+        let out_f32 = maker.op(0, Op::Bitcast, &[f_n], (Element::U32, &[4]));
+
+        // Separate F32 round trips feeding `Sign`, `Tanh`, and identity `Convert` -> `Bitcast`.
+        let mut f32_after = |post: Op| {
+            let p = maker.param(Element::U32, &[4]);
+            let x = maker.op(0, Op::Bitcast, &[p], (Element::F32, &[4]));
+            let wide = maker.op(0, Op::Convert, &[x], (Element::F64, &[4]));
+            let back = maker.op(0, Op::Convert, &[wide], (Element::F32, &[4]));
+            let done = maker.op(0, post, &[back], (Element::F32, &[4]));
+            maker.op(0, Op::Bitcast, &[done], (Element::U32, &[4]))
+        };
+        let out_sign = f32_after(Op::Unary(Unary::Sign));
+        let out_tanh = f32_after(Op::Unary(Unary::Tanh));
+        let out_id = f32_after(Op::Convert);
+
+        let prog = maker.returns(&[out_bf, out_f16, out_f32, out_sign, out_tanh, out_id]);
+        let host_compiled = compile(prog.clone(), &Options::default(), &Target::default()).expect("host compile");
+        let dev_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let dev_compiled = compile(prog, &Options::default(), &dev_target).expect("device compile");
+        let f32_nans: Vec<u8> = [0x7fc0_0001u32, 0xffc0_0001u32, 0x7f80_0001u32, 0xff80_0001u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let inputs = vec![vec![
+            [0x7fc1u16, 0xffc1u16, 0x7f81u16, 0xff81u16].into_iter().flat_map(u16::to_le_bytes).collect(),
+            [0x7e01u16, 0xfe01u16, 0x7c01u16, 0xfc01u16].into_iter().flat_map(u16::to_le_bytes).collect(),
+            f32_nans.clone(),
+            f32_nans.clone(),
+            f32_nans.clone(),
+            f32_nans,
+        ]];
+        let as_u16 = |bytes: &[u8]| bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect::<Vec<_>>();
+        let as_u32 = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>();
+
+        let host_out = run(&host_compiled, &inputs);
+        assert_eq!(as_u16(&host_out[0][0]), [0x7fc0, 0xffc0, 0x7fc0, 0xffc0]);
+        assert_eq!(as_u16(&host_out[0][1]), [0x7e00, 0xfe00, 0x7e00, 0xfe00]);
+        assert_eq!(as_u32(&host_out[0][2]), [0x7fc0_0000, 0xffc0_0000, 0x7fc0_0000, 0xffc0_0000]);
+        assert_eq!(as_u32(&host_out[0][3]), [0x7fc0_0000, 0xffc0_0000, 0x7fc0_0000, 0xffc0_0000]);
+        assert_eq!(as_u32(&host_out[0][5]), [0x7fc0_0000, 0xffc0_0000, 0x7fc0_0000, 0xffc0_0000]);
+
+        // Exact PTX outputs: BF16/F16 canonicalize to 0x7fff; F32->F64->F32 preserves quiet
+        // payloads and quiets signaling inputs (bit 22 set) for both signs.
+        let dev_out = run(&dev_compiled, &inputs);
+        assert_eq!(as_u16(&dev_out[0][0]), [0x7fff, 0x7fff, 0x7fff, 0x7fff], "PTX BF16 NaN");
+        assert_eq!(as_u16(&dev_out[0][1]), [0x7fff, 0x7fff, 0x7fff, 0x7fff], "PTX F16 NaN");
+        let want_ptx_f32 = [0x7fc0_0001u32, 0xffc0_0001, 0x7fc0_0001, 0xffc0_0001];
+        assert_eq!(as_u32(&dev_out[0][2]), want_ptx_f32, "PTX direct F32->F64->F32");
+        assert_eq!(as_u32(&dev_out[0][3]), want_ptx_f32, "PTX F32->F64->F32->Sign");
+        assert_eq!(as_u32(&dev_out[0][4]), want_ptx_f32, "PTX F32->F64->F32->Tanh");
+        assert_eq!(as_u32(&dev_out[0][5]), want_ptx_f32, "PTX F32->F64->F32->identity Convert");
+    }
 }
 
 /// Unrolled multi-layer loops that slice per-layer weights and stamp the layer index into
@@ -5235,4 +5334,1152 @@ fn sliced_stack_while_and_concat_simplifications() {
         compiled.steps.iter().map(|s| &s.action).collect::<Vec<_>>()
     );
     assert_eq!(compiled.workspace, 0, "sliced-stack init must allocate zero intermediate stack workspace");
+}
+
+/// Verifies per-call FLOP accounting (`plan::cost_analysis`) across dense GEMM, remat
+/// (`rematted_computation`) vs stripped provenance, counted vs dynamic `While` loops, exact
+/// 1-group vs bounded multi-group `Grouped`, tiny folded `Op::Dot` in `rime_loops`, and
+/// serialization roundtrip.
+#[test]
+fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() {
+    let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+
+    // 1. Dense GEMM (original + rematted_computation) + tiny folded dot + serialization roundtrip.
+    {
+        let mut maker = Maker::new(208471);
+        let a1 = maker.param(Element::Bf16, &[64, 128]);
+        let a2 = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let ta = maker.param(Element::F32, &[4, 4]);
+        let tb = maker.param(Element::F32, &[4, 4]);
+        let fwd = maker.op(0, Op::Dot(dot_n.clone()), &[a1, w], (Element::F32, &[64, 128]));
+        let remat = maker.op(0, Op::Dot(dot_n.clone()), &[a2, w], (Element::F32, &[64, 128]));
+        let tiny = maker.op(0, Op::Dot(dot_n.clone()), &[ta, tb], (Element::F32, &[4, 4]));
+        maker.program.origins.insert(fwd, crate::program::Origin {
+            name: Some("jit(step)/forward/dot".into()),
+            ..Default::default()
+        });
+        maker.program.origins.insert(remat, crate::program::Origin {
+            name: Some("jit(step)/transpose/checkpoint/rematted_computation/forward/dot".into()),
+            ..Default::default()
+        });
+        maker.program.origins.insert(tiny, crate::program::Origin {
+            name: Some("jit(step)/forward/tiny_dot".into()),
+            ..Default::default()
+        });
+        let prog = maker.returns(&[fwd, remat, tiny]);
+        let compiled = compile(prog.clone(), &Options::default(), &b200).expect("compile gemm+remat+folded");
+        let cost = crate::plan::cost_analysis(&compiled);
+        let gemm_flops = 2.0 * 64.0 * 128.0 * 128.0;
+        let tiny_flops = 2.0 * 4.0 * 4.0 * 4.0;
+        assert_eq!(cost.hardware_flops, 2.0 * gemm_flops + tiny_flops);
+        assert_eq!(cost.model_flops, Some(gemm_flops + tiny_flops));
+        assert_eq!(cost.bounded_flops, 0.0);
+        assert_eq!(cost.unsized_launches, 0.0);
+
+        let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], b200.device.as_ref()).expect("serialize");
+        let (reloaded, _) = crate::serial::read(&bytes, b200.device.as_ref()).expect("deserialize");
+        assert_eq!(crate::plan::cost_analysis(&reloaded), cost);
+
+        // Stripping locations omits `model_flops` (never guesses) while keeping exact `hardware_flops`.
+        let mut stripped = prog;
+        stripped.origins.clear();
+        let stripped_compiled = compile(stripped, &Options::default(), &b200).expect("compile stripped");
+        let stripped_cost = crate::plan::cost_analysis(&stripped_compiled);
+        assert_eq!(stripped_cost.hardware_flops, cost.hardware_flops);
+        assert_eq!(stripped_cost.model_flops, None);
+        assert_eq!(stripped_cost.bounded_flops, 0.0);
+        assert_eq!(stripped_cost.unsized_launches, 0.0);
+    }
+
+    // 2. Counted `While` loop (`Until::Count(4)`) multiplies matmul FLOPs by 4, while a dynamic
+    //    `Until::Zero` loop containing a matmul reports `unsized_launches == 1.0` instead of guessing.
+    {
+        let mut maker = Maker::new(208472);
+        let x = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let zero = maker.splat(0, Element::S32, &[], 0);
+
+        // Counted 4-turn loop.
+        let c_cond = maker.body(&[zero, x]);
+        let ci = maker.program.bodies[c_cond].args[0];
+        let c4 = maker.splat(c_cond, Element::S32, &[], 4);
+        let clt = maker.op(c_cond, Op::Compare(Compare::Lt), &[ci, c4], (Element::Pred, &[]));
+        maker.program.bodies[c_cond].results = vec![clt];
+        let c_body = maker.body(&[zero, x]);
+        let (bi, bx) = (maker.program.bodies[c_body].args[0], maker.program.bodies[c_body].args[1]);
+        let bprod = maker.op(c_body, Op::Dot(dot_n.clone()), &[bx, w], (Element::Bf16, &[64, 128]));
+        maker.program.origins.insert(bprod, crate::program::Origin {
+            name: Some("jit(step)/scan/dot".into()),
+            ..Default::default()
+        });
+        let b1 = maker.splat(c_body, Element::S32, &[], 1);
+        let bi_next = maker.op(c_body, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        maker.program.bodies[c_body].results = vec![bi_next, bprod];
+        let r_ci = maker.value(Element::S32, &[]);
+        let r_cx = maker.value(Element::Bf16, &[64, 128]);
+        maker.node(0, Op::While { condition: c_cond, body: c_body }, &[zero, x], vec![r_ci, r_cx]);
+        maker.program.bodies[0].nodes.last_mut().unwrap().captures.push(w);
+
+        let counted_compiled = compile(maker.returns(&[r_cx]), &Options::default(), &b200).expect("compile counted");
+        let counted_cost = crate::plan::cost_analysis(&counted_compiled);
+        assert_eq!(counted_cost.hardware_flops, 4.0 * 2.0 * 64.0 * 128.0 * 128.0);
+        assert_eq!(counted_cost.model_flops, Some(counted_cost.hardware_flops));
+        assert_eq!(counted_cost.bounded_flops, 0.0);
+        assert_eq!(counted_cost.unsized_launches, 0.0);
+
+        // Dynamic `Until::Zero` loop (bound is runtime parameter `lim`).
+        let mut maker2 = Maker::new(208473);
+        let x = maker2.param(Element::Bf16, &[64, 128]);
+        let w = maker2.param(Element::Bf16, &[128, 128]);
+        let lim = maker2.param(Element::S32, &[]);
+        let zero = maker2.splat(0, Element::S32, &[], 0);
+        let d_cond = maker2.body(&[zero, x]);
+        let di = maker2.program.bodies[d_cond].args[0];
+        let dlt = maker2.op(d_cond, Op::Compare(Compare::Lt), &[di, lim], (Element::Pred, &[]));
+        maker2.program.bodies[d_cond].results = vec![dlt];
+        let d_body = maker2.body(&[zero, x]);
+        let (bi, bx) = (maker2.program.bodies[d_body].args[0], maker2.program.bodies[d_body].args[1]);
+        let bprod = maker2.op(d_body, Op::Dot(dot_n), &[bx, w], (Element::Bf16, &[64, 128]));
+        let b1 = maker2.splat(d_body, Element::S32, &[], 1);
+        let bi_next = maker2.op(d_body, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        maker2.program.bodies[d_body].results = vec![bi_next, bprod];
+        let r_di = maker2.value(Element::S32, &[]);
+        let r_dx = maker2.value(Element::Bf16, &[64, 128]);
+        maker2.node(0, Op::While { condition: d_cond, body: d_body }, &[zero, x], vec![r_di, r_dx]);
+        maker2.program.bodies[0].nodes.last_mut().unwrap().captures.extend([lim, w]);
+        let dyn_compiled = compile(maker2.returns(&[r_dx]), &Options::default(), &b200).expect("compile dynamic");
+        let dyn_cost = crate::plan::cost_analysis(&dyn_compiled);
+        assert_eq!(dyn_cost.hardware_flops, 0.0);
+        assert_eq!(dyn_cost.unsized_launches, 1.0);
+    }
+
+    // 3. Multi-group runtime-offset `Grouped::Forward` counts as `bounded_flops == hardware_flops`,
+    //    whereas 1-group constant `[0, M]` `Grouped::Weight` is exact (`bounded_flops == 0.0`).
+    {
+        let mut maker = Maker::new(208474);
+        let a = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[2, 128, 128]);
+        let offs = maker.param(Element::S32, &[3]);
+        let gmm = maker.op(0, Op::Grouped(crate::program::Grouped::Forward), &[a, w, offs], (Element::Bf16, &[64, 128]));
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let mut exact_bytes = Vec::with_capacity(8);
+        exact_bytes.extend_from_slice(&0i32.to_le_bytes());
+        exact_bytes.extend_from_slice(&64i32.to_le_bytes());
+        let exact_offs = maker.op(0, Op::Constant(Literal { bytes: exact_bytes, splat: false }), &[], (Element::S32, &[2]));
+        let tgmm = maker.op(0, Op::Grouped(crate::program::Grouped::Weight), &[a, b, exact_offs], (Element::F32, &[1, 128, 128]));
+        for v in [gmm, tgmm] {
+            maker.program.origins.insert(v, crate::program::Origin {
+                name: Some("jit(step)/moe".into()),
+                ..Default::default()
+            });
+        }
+        let compiled = compile(maker.returns(&[gmm, tgmm]), &Options::default(), &b200).expect("compile grouped");
+        let cost = crate::plan::cost_analysis(&compiled);
+        let one = 2.0 * 64.0 * 128.0 * 128.0;
+        assert_eq!(cost.hardware_flops, 2.0 * one);
+        assert_eq!(cost.model_flops, Some(2.0 * one));
+        assert_eq!(cost.bounded_flops, one, "runtime-offset multi-group GMM is bounded; constant 1-group TGMM is exact");
+        assert_eq!(cost.unsized_launches, 0.0);
+    }
+
+    // 4. Tiny `4×4` dot consumed ONLY by `tanh` folds directly into the consumer via `Pass::within`
+    //    (bypassing `root`), yet must still report exact `2 * 4 * 4 * 4 = 128` FLOPs.
+    {
+        let mut maker = Maker::new(208475);
+        let a = maker.param(Element::F32, &[4, 4]);
+        let b = maker.param(Element::F32, &[4, 4]);
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let prod = maker.op(0, Op::Dot(dot_n), &[a, b], (Element::F32, &[4, 4]));
+        let act = maker.op(0, Op::Unary(Unary::Tanh), &[prod], (Element::F32, &[4, 4]));
+        maker.program.origins.insert(prod, crate::program::Origin {
+            name: Some("jit(step)/forward/within_dot".into()),
+            ..Default::default()
+        });
+        let compiled = compile(maker.returns(&[act]), &Options::default(), &b200).expect("compile within dot");
+        let names = launch_names(&compiled);
+        assert_eq!(names, vec!["loops"], "dot+tanh must fold into a single consumer loop via within");
+        let cost = crate::plan::cost_analysis(&compiled);
+        assert_eq!(cost.hardware_flops, 2.0 * 4.0 * 4.0 * 4.0);
+        assert_eq!(cost.model_flops, Some(2.0 * 4.0 * 4.0 * 4.0));
+        assert_eq!(cost.bounded_flops, 0.0);
+        assert_eq!(cost.unsized_launches, 0.0);
+    }
+
+    // 5. Direct (rank-preserving) and reshaped narrowed `f32 -> bf16` products preserve the
+    //    product's own remat provenance (even when the absorbed `Convert` is named as original
+    //    or unnamed).
+    {
+        let mut maker = Maker::new(208476);
+        let a1 = maker.param(Element::Bf16, &[64, 128]);
+        let a2 = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let p_direct = maker.op(0, Op::Dot(dot_n.clone()), &[a1, w], (Element::F32, &[64, 128]));
+        let c_direct = maker.op(0, Op::Convert, &[p_direct], (Element::Bf16, &[64, 128]));
+        let p_reshaped = maker.op(0, Op::Dot(dot_n), &[a2, w], (Element::F32, &[64, 128]));
+        let r_mid = maker.op(0, Op::Reshape, &[p_reshaped], (Element::F32, &[1, 64, 128]));
+        let c_reshaped = maker.op(0, Op::Convert, &[r_mid], (Element::Bf16, &[1, 64, 128]));
+        for p in [p_direct, p_reshaped] {
+            maker.program.origins.insert(p, crate::program::Origin {
+                name: Some("jit(step)/transpose/checkpoint/rematted_computation/dot".into()),
+                ..Default::default()
+            });
+        }
+        // Give the absorbed Convert a non-remat name to verify product provenance wins.
+        maker.program.origins.insert(c_direct, crate::program::Origin {
+            name: Some("jit(step)/convert_element_type".into()),
+            ..Default::default()
+        });
+        let compiled = compile(maker.returns(&[c_direct, c_reshaped]), &Options::default(), &b200)
+            .expect("compile narrowed remat products");
+        let cost = crate::plan::cost_analysis(&compiled);
+        let one = 2.0 * 64.0 * 128.0 * 128.0;
+        assert_eq!(cost.hardware_flops, 2.0 * one);
+        assert_eq!(cost.model_flops, Some(0.0), "both rank-preserving and reshaped narrowed remat dots must keep remat provenance");
+    }
+
+    // 6. Host `Action::Define` nested `Op::While` (counted & dynamic) and `Op::Case` (unequal arms)
+    //    follow the same counted / dynamic / max-arm rules as Device `Action::Loop`.
+    {
+        let host = Target::default();
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let one = 2.0 * 8.0 * 16.0 * 16.0;
+
+        // Host counted 3-turn While.
+        let mut m1 = Maker::new(208477);
+        let x = m1.param(Element::F32, &[8, 16]);
+        let w = m1.param(Element::F32, &[16, 16]);
+        let zero = m1.splat(0, Element::S32, &[], 0);
+        let cond = m1.body(&[zero, x]);
+        let ci = m1.program.bodies[cond].args[0];
+        let c3 = m1.splat(cond, Element::S32, &[], 3);
+        let lt = m1.op(cond, Op::Compare(Compare::Lt), &[ci, c3], (Element::Pred, &[]));
+        m1.program.bodies[cond].results = vec![lt];
+        let body = m1.body(&[zero, x]);
+        let (bi, bx) = (m1.program.bodies[body].args[0], m1.program.bodies[body].args[1]);
+        let prod = m1.op(body, Op::Dot(dot_n.clone()), &[bx, w], (Element::F32, &[8, 16]));
+        m1.program.origins.insert(prod, crate::program::Origin {
+            name: Some("jit(step)/host_scan/dot".into()),
+            ..Default::default()
+        });
+        let b1 = m1.splat(body, Element::S32, &[], 1);
+        let next_i = m1.op(body, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        m1.program.bodies[body].results = vec![next_i, prod];
+        let (ri, rx) = (m1.value(Element::S32, &[]), m1.value(Element::F32, &[8, 16]));
+        m1.node(0, Op::While { condition: cond, body }, &[zero, x], vec![ri, rx]);
+        m1.program.bodies[0].nodes.last_mut().unwrap().captures.push(w);
+        let hc = compile(m1.returns(&[rx]), &Options::default(), &host).expect("host counted while");
+        let hcost = crate::plan::cost_analysis(&hc);
+        assert_eq!(hcost.hardware_flops, 3.0 * one);
+        assert_eq!(hcost.model_flops, Some(3.0 * one));
+        assert_eq!(hcost.bounded_flops, 0.0);
+        assert_eq!(hcost.unsized_launches, 0.0);
+
+        // Host dynamic While + unequal Case (arm 0 computes 1 dot, arm 1 returns x).
+        let mut m2 = Maker::new(208478);
+        let x = m2.param(Element::F32, &[8, 16]);
+        let w = m2.param(Element::F32, &[16, 16]);
+        let lim = m2.param(Element::S32, &[]);
+        let idx = m2.param(Element::S32, &[]);
+        let zero = m2.splat(0, Element::S32, &[], 0);
+        let dcond = m2.body(&[zero, x]);
+        let di = m2.program.bodies[dcond].args[0];
+        let dlt = m2.op(dcond, Op::Compare(Compare::Lt), &[di, lim], (Element::Pred, &[]));
+        m2.program.bodies[dcond].results = vec![dlt];
+        let dbody = m2.body(&[zero, x]);
+        let (bi, bx) = (m2.program.bodies[dbody].args[0], m2.program.bodies[dbody].args[1]);
+        let dprod = m2.op(dbody, Op::Dot(dot_n.clone()), &[bx, w], (Element::F32, &[8, 16]));
+        m2.program.origins.insert(dprod, crate::program::Origin {
+            name: Some("jit(step)/host_dyn/dot".into()),
+            ..Default::default()
+        });
+        let b1 = m2.splat(dbody, Element::S32, &[], 1);
+        let bi_next = m2.op(dbody, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+        m2.program.bodies[dbody].results = vec![bi_next, dprod];
+        let (rdi, rdx) = (m2.value(Element::S32, &[]), m2.value(Element::F32, &[8, 16]));
+        m2.node(0, Op::While { condition: dcond, body: dbody }, &[zero, x], vec![rdi, rdx]);
+        m2.program.bodies[0].nodes.last_mut().unwrap().captures.extend([lim, w]);
+
+        let arm0 = m2.body(&[]);
+        let cprod = m2.op(arm0, Op::Dot(dot_n), &[x, w], (Element::F32, &[8, 16]));
+        m2.program.origins.insert(cprod, crate::program::Origin {
+            name: Some("jit(step)/host_case/dot".into()),
+            ..Default::default()
+        });
+        m2.program.bodies[arm0].results = vec![cprod];
+        let arm1 = m2.body(&[]);
+        m2.program.bodies[arm1].results = vec![x];
+        let rcase = m2.value(Element::F32, &[8, 16]);
+        m2.node(0, Op::Case { bodies: vec![arm0, arm1] }, &[idx], vec![rcase]);
+        m2.program.bodies[0].nodes.last_mut().unwrap().captures.extend([x, w]);
+        let hc2 = compile(m2.returns(&[rdx, rcase]), &Options::default(), &host).expect("host dyn+case");
+        let hcost2 = crate::plan::cost_analysis(&hc2);
+        assert_eq!(hcost2.hardware_flops, one);
+        assert_eq!(hcost2.bounded_flops, one, "unequal Case arms must be bounded");
+        assert_eq!(hcost2.model_flops, Some(one));
+        assert_eq!(hcost2.unsized_launches, 1.0, "dynamic Host While must report unsized_launches == 1");
+
+        // Host dynamic While with a dot-based convergence predicate (empty body work): evaluates
+        // the predicate once before the loop (sized) plus unsized repeats per turn.
+        let mut m3 = Maker::new(208482);
+        let x = m3.param(Element::F32, &[8, 16]);
+        let w = m3.param(Element::F32, &[16, 16]);
+        let thresh = m3.param(Element::F32, &[]);
+        let ccond = m3.body(&[x]);
+        let cx = m3.program.bodies[ccond].args[0];
+        let cdot = m3.op(ccond, Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false }), &[cx, w], (Element::F32, &[8, 16]));
+        m3.program.origins.insert(cdot, crate::program::Origin {
+            name: Some("jit(step)/host_conv_cond/dot".into()),
+            ..Default::default()
+        });
+        let zero_f = m3.splat(ccond, Element::F32, &[], 0);
+        let add_body = m3.body(&[zero_f, zero_f]);
+        let (ra, rb) = (m3.program.bodies[add_body].args[0], m3.program.bodies[add_body].args[1]);
+        let rsum = m3.op(add_body, Op::Binary(Binary::Add), &[ra, rb], (Element::F32, &[]));
+        m3.program.bodies[add_body].results = vec![rsum];
+        let norm = m3.op(ccond, Op::Reduce { dims: vec![0, 1], body: add_body }, &[cdot, zero_f], (Element::F32, &[]));
+        let cont = m3.op(ccond, Op::Compare(Compare::Gt), &[norm, thresh], (Element::Pred, &[]));
+        m3.program.bodies[ccond].results = vec![cont];
+        let cbody = m3.body(&[x]);
+        let bx = m3.program.bodies[cbody].args[0];
+        let half = m3.splat(cbody, Element::F32, &[8, 16], 1);
+        let bx_next = m3.op(cbody, Op::Binary(Binary::Subtract), &[bx, half], (Element::F32, &[8, 16]));
+        m3.program.bodies[cbody].results = vec![bx_next];
+        let rx = m3.value(Element::F32, &[8, 16]);
+        m3.node(0, Op::While { condition: ccond, body: cbody }, &[x], vec![rx]);
+        m3.program.bodies[0].nodes.last_mut().unwrap().captures.extend([w, thresh]);
+        let hc3 = compile(m3.returns(&[rx]), &Options::default(), &host).expect("host conv while");
+        let hcost3 = crate::plan::cost_analysis(&hc3);
+        assert_eq!(hcost3.hardware_flops, one, "initial convergence predicate evaluation must be counted once");
+        assert_eq!(hcost3.model_flops, Some(one));
+        assert_eq!(hcost3.unsized_launches, 1.0, "per-turn convergence predicate repeats must be unsized");
+    }
+
+    // 7. Integer `S32` dot earns 0 FLOPs (Host and folded Device), K-major `Op::Dot` promoted to
+    //    1-group TGMM preserves remat provenance via `composed.rs`, and dynamic While wrapping
+    //    uniform-FLOP `Case(1 full dot vs 2 half-work dots)` is arm-order-invariant (`unsized == 2`).
+    {
+        let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: None, tf32: false };
+        let mut mi = Maker::new(208479);
+        let ia = mi.param(Element::S32, &[4, 4]);
+        let ib = mi.param(Element::S32, &[4, 4]);
+        let ip = mi.op(0, Op::Dot(dot_n), &[ia, ib], (Element::S32, &[4, 4]));
+        mi.program.origins.insert(ip, crate::program::Origin {
+            name: Some("jit(step)/int_dot".into()),
+            ..Default::default()
+        });
+        let iprog = mi.returns(&[ip]);
+        for target in [Target::default(), b200.clone()] {
+            let ic = compile(iprog.clone(), &Options::default(), &target).expect("compile int dot");
+            let icost = crate::plan::cost_analysis(&ic);
+            assert_eq!(icost.hardware_flops, 0.0, "integer dot must not count as FLOPs");
+            assert_eq!(icost.model_flops, Some(0.0));
+            assert_eq!(icost.unsized_launches, 0.0);
+        }
+
+        // Promoted K-major 1-group TGMM (`[64, 128]^T @ [64, 128]`) preserves remat provenance.
+        let dot_k = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let mut mk = Maker::new(208480);
+        let ka = mk.param(Element::Bf16, &[64, 128]);
+        let kb = mk.param(Element::Bf16, &[64, 128]);
+        let kp = mk.op(0, Op::Dot(dot_k), &[ka, kb], (Element::F32, &[128, 128]));
+        mk.program.origins.insert(kp, crate::program::Origin {
+            name: Some("jit(step)/checkpoint/rematted_computation/tgmm_dot".into()),
+            ..Default::default()
+        });
+        let kc = compile(mk.returns(&[kp]), &Options::default(), &b200).expect("compile remat k-major dot");
+        let kcost = crate::plan::cost_analysis(&kc);
+        assert_eq!(kcost.hardware_flops, 2.0 * 64.0 * 128.0 * 128.0);
+        assert_eq!(kcost.model_flops, Some(0.0), "composed 1-group TGMM must preserve remat origin");
+        assert_eq!(kcost.bounded_flops, 0.0, "constant 1-group promoted TGMM is exact");
+
+        // Dynamic While around uniform-FLOP Case(1 dot vs 2 half-work dots): arm-order-invariant.
+        let dot_f = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        for swap_arms in [false, true] {
+            let mut mc = Maker::new(208481);
+            let x = mc.param(Element::F32, &[8, 16]);
+            let w = mc.param(Element::F32, &[16, 16]);
+            let w_half1 = mc.param(Element::F32, &[16, 8]);
+            let w_half2 = mc.param(Element::F32, &[16, 8]);
+            let lim = mc.param(Element::S32, &[]);
+            let sel = mc.param(Element::S32, &[]);
+            let zero = mc.splat(0, Element::S32, &[], 0);
+
+            let dcond = mc.body(&[zero, x]);
+            let di = mc.program.bodies[dcond].args[0];
+            let dlt = mc.op(dcond, Op::Compare(Compare::Lt), &[di, lim], (Element::Pred, &[]));
+            mc.program.bodies[dcond].results = vec![dlt];
+
+            let dbody = mc.body(&[zero, x]);
+            let (bi, bx) = (mc.program.bodies[dbody].args[0], mc.program.bodies[dbody].args[1]);
+            let one_arm = mc.body(&[]);
+            let full_p = mc.op(one_arm, Op::Dot(dot_f.clone()), &[bx, w], (Element::F32, &[8, 16]));
+            mc.program.origins.insert(full_p, crate::program::Origin {
+                name: Some("jit(step)/one_arm".into()),
+                ..Default::default()
+            });
+            mc.program.bodies[one_arm].results = vec![full_p];
+
+            let two_arm = mc.body(&[]);
+            let h1 = mc.op(two_arm, Op::Dot(dot_f.clone()), &[bx, w_half1], (Element::F32, &[8, 8]));
+            let h2 = mc.op(two_arm, Op::Dot(dot_f.clone()), &[bx, w_half2], (Element::F32, &[8, 8]));
+            for v in [h1, h2] {
+                mc.program.origins.insert(v, crate::program::Origin {
+                    name: Some("jit(step)/two_arm".into()),
+                    ..Default::default()
+                });
+            }
+            let cat = mc.op(two_arm, Op::Concatenate { dim: 1 }, &[h1, h2], (Element::F32, &[8, 16]));
+            mc.program.bodies[two_arm].results = vec![cat];
+
+            let arms = if swap_arms { vec![two_arm, one_arm] } else { vec![one_arm, two_arm] };
+            let rcase = mc.value(Element::F32, &[8, 16]);
+            mc.node(dbody, Op::Case { bodies: arms }, &[sel], vec![rcase]);
+            mc.program.bodies[dbody].nodes.last_mut().unwrap().captures.extend([bx, w, w_half1, w_half2]);
+            let b1 = mc.splat(dbody, Element::S32, &[], 1);
+            let bi_next = mc.op(dbody, Op::Binary(Binary::Add), &[bi, b1], (Element::S32, &[]));
+            mc.program.bodies[dbody].results = vec![bi_next, rcase];
+
+            let (ri, rx) = (mc.value(Element::S32, &[]), mc.value(Element::F32, &[8, 16]));
+            mc.node(0, Op::While { condition: dcond, body: dbody }, &[zero, x], vec![ri, rx]);
+            mc.program.bodies[0].nodes.last_mut().unwrap().captures.extend([lim, sel, w, w_half1, w_half2]);
+
+            let cc = compile(mc.returns(&[rx]), &Options::default(), &Target::default()).expect("host while+case");
+            let ccost = crate::plan::cost_analysis(&cc);
+            assert_eq!(ccost.unsized_launches, 2.0, "swap_arms={swap_arms}: max work_launches must be arm-order-invariant");
+        }
+    }
+
+    // 8. Complex `C64` dot charges 8 real FLOPs per MAC on both Host and Device (matching the
+    //    4 real dots emitted by `composed::complex`) and preserves remat provenance across that split.
+    {
+        let dot_c = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: None, tf32: false };
+        let expected_c64 = 8.0 * 8.0 * 16.0 * 16.0;
+        for (is_remat, scope) in [
+            (false, "jit(step)/complex_proj/dot"),
+            (true, "jit(step)/rematted_computation/complex_proj/dot"),
+        ] {
+            let mut m = Maker::new(208483);
+            let ca = m.param(Element::C64, &[8, 16]);
+            let cb = m.param(Element::C64, &[16, 16]);
+            let cp = m.op(0, Op::Dot(dot_c.clone()), &[ca, cb], (Element::C64, &[8, 16]));
+            m.program.origins.insert(cp, crate::program::Origin {
+                name: Some(scope.into()),
+                ..Default::default()
+            });
+            let cprog = m.returns(&[cp]);
+            let want_model = Some(if is_remat { 0.0 } else { expected_c64 });
+            for target in [Target::default(), b200.clone()] {
+                let cc = compile(cprog.clone(), &Options::default(), &target).expect("compile c64 dot");
+                let cost = crate::plan::cost_analysis(&cc);
+                assert_eq!(cost.hardware_flops, expected_c64, "is_remat={is_remat} complex MAC must charge 8 FLOPs");
+                assert_eq!(cost.model_flops, want_model, "is_remat={is_remat} complex dot must preserve provenance");
+                assert_eq!(cost.bounded_flops, 0.0);
+                assert_eq!(cost.unsized_launches, 0.0);
+            }
+        }
+    }
+
+    // 9. User scopes containing `rematted_computation` as a substring (e.g. `non_rematted_computation`)
+    //    must classify as Original, never Recomputed, on Host, Device GEMM (BF16), and folded Device dots.
+    {
+        let dot_f = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let mut m = Maker::new(208484);
+        let a = m.param(Element::Bf16, &[64, 128]);
+        let w = m.param(Element::Bf16, &[128, 128]);
+        let ta = m.param(Element::F32, &[4, 4]);
+        let tw = m.param(Element::F32, &[4, 4]);
+        let big = m.op(0, Op::Dot(dot_f.clone()), &[a, w], (Element::F32, &[64, 128]));
+        let tiny = m.op(0, Op::Dot(dot_f), &[ta, tw], (Element::F32, &[4, 4]));
+        let tiny_t = m.op(0, Op::Unary(Unary::Tanh), &[tiny], (Element::F32, &[4, 4]));
+        for v in [big, tiny] {
+            m.program.origins.insert(v, crate::program::Origin {
+                name: Some("jit(step)/non_rematted_computation/dot".into()),
+                ..Default::default()
+            });
+        }
+        let prog = m.returns(&[big, tiny_t]);
+        let want = 2.0 * (64.0 * 128.0 * 128.0 + 4.0 * 4.0 * 4.0);
+        for target in [Target::default(), b200.clone()] {
+            let compiled = compile(prog.clone(), &Options::default(), &target).expect("compile non_rematted scope");
+            if target.device.is_some() {
+                assert!(launch_names(&compiled).contains(&"rime.gemm"), "BF16 dot must hit GEMM path");
+            }
+            let cost = crate::plan::cost_analysis(&compiled);
+            assert_eq!(cost.hardware_flops, want);
+            assert_eq!(cost.model_flops, Some(want), "non_rematted_computation must not match rematted_computation");
+        }
+    }
+
+    // 10. Multi-product recognized `rime.attention` (QK + PV) resolves ALL replaced products:
+    //     named original QK + unnamed PV omits `model_flops` while preserving PV's `checkpoint_name`,
+    //     uniform remat QK + PV gives `Some(0.0)`, and explicit `rime.attention` + absorbed
+    //     `Convert(bf16)` preserves the producer composite's remat origin and checkpoint labels.
+    {
+        let dot_qk = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], accumulator: Some(Element::F32), tf32: false };
+        let dot_pv = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], accumulator: Some(Element::F32), tf32: false };
+        let build_attn = |qk_origin: Option<crate::program::Origin>, pv_origin: Option<crate::program::Origin>| {
+            let mut m = Maker::new(208485);
+            let q = m.param(Element::Bf16, &[2, 64, 64]);
+            let k = m.param(Element::Bf16, &[2, 64, 64]);
+            let v = m.param(Element::Bf16, &[2, 64, 64]);
+            let qk = m.op(0, Op::Dot(dot_qk.clone()), &[q, k], (Element::F32, &[2, 64, 64]));
+            let neg_inf_lit = Literal { bytes: f32::NEG_INFINITY.to_le_bytes().to_vec(), splat: true };
+            let neg_inf = m.op(0, Op::Constant(neg_inf_lit), &[], (Element::F32, &[]));
+            let max_body = m.body(&[neg_inf, neg_inf]);
+            let (ma, mb) = (m.program.bodies[max_body].args[0], m.program.bodies[max_body].args[1]);
+            let mmax = m.op(max_body, Op::Binary(Binary::Maximum), &[ma, mb], (Element::F32, &[]));
+            m.program.bodies[max_body].results = vec![mmax];
+            let row_max = m.op(0, Op::Reduce { dims: vec![2], body: max_body }, &[qk, neg_inf], (Element::F32, &[2, 64]));
+            let row_max_b = m.op(0, Op::Broadcast { dims: vec![0, 1] }, &[row_max], (Element::F32, &[2, 64, 64]));
+            let shifted = m.op(0, Op::Binary(Binary::Subtract), &[qk, row_max_b], (Element::F32, &[2, 64, 64]));
+            let exps = m.op(0, Op::Unary(Unary::Exp), &[shifted], (Element::F32, &[2, 64, 64]));
+            let zero_f = m.splat(0, Element::F32, &[], 0);
+            let sum_body = m.body(&[zero_f, zero_f]);
+            let (sa, sb) = (m.program.bodies[sum_body].args[0], m.program.bodies[sum_body].args[1]);
+            let ssum = m.op(sum_body, Op::Binary(Binary::Add), &[sa, sb], (Element::F32, &[]));
+            m.program.bodies[sum_body].results = vec![ssum];
+            let row_sum = m.op(0, Op::Reduce { dims: vec![2], body: sum_body }, &[exps, zero_f], (Element::F32, &[2, 64]));
+            let row_sum_b = m.op(0, Op::Broadcast { dims: vec![0, 1] }, &[row_sum], (Element::F32, &[2, 64, 64]));
+            let probs_f = m.op(0, Op::Binary(Binary::Divide), &[exps, row_sum_b], (Element::F32, &[2, 64, 64]));
+            let probs = m.op(0, Op::Convert, &[probs_f], (Element::Bf16, &[2, 64, 64]));
+            let pv = m.op(0, Op::Dot(dot_pv.clone()), &[probs, v], (Element::F32, &[2, 64, 64]));
+            if let Some(o) = qk_origin {
+                m.program.origins.insert(qk, o);
+            }
+            if let Some(o) = pv_origin {
+                m.program.origins.insert(pv, o);
+            }
+            (m.returns(&[pv]), pv)
+        };
+
+        // 10a. Named original QK + unnamed PV carrying checkpoint metadata -> model_flops omitted,
+        //      PV's `checkpoint_name` preserved.
+        let (prog_mixed, pv_val) = build_attn(
+            Some(crate::program::Origin { name: Some("jit(step)/attn/qk".into()), ..Default::default() }),
+            Some(crate::program::Origin { name: None, source: None, names: vec!["pv_ckpt".into()] }),
+        );
+        let c_mixed = compile(prog_mixed, &Options::default(), &b200).expect("compile mixed recognized attn");
+        assert!(launch_names(&c_mixed).contains(&"rime.attention"), "attention pattern must be recognized");
+        let cost_mixed = crate::plan::cost_analysis(&c_mixed);
+        assert!(cost_mixed.hardware_flops > 0.0);
+        assert_eq!(cost_mixed.model_flops, None, "named QK + unnamed PV must omit model_flops");
+        assert!(
+            c_mixed.program.origins.get(&pv_val).is_some_and(|o| o.names.iter().any(|n| n == "pv_ckpt")),
+            "PV's checkpoint_name metadata must be preserved across attention recognition"
+        );
+
+        // 10b. Uniform remat QK + PV -> model_flops == Some(0.0).
+        let remat_o = |tag: &str| crate::program::Origin {
+            name: Some(format!("jit(step)/rematted_computation/attn/{tag}")),
+            ..Default::default()
+        };
+        let (prog_remat, _) = build_attn(Some(remat_o("qk")), Some(remat_o("pv")));
+        let c_remat = compile(prog_remat, &Options::default(), &b200).expect("compile remat recognized attn");
+        assert!(launch_names(&c_remat).contains(&"rime.attention"));
+        let cost_remat = crate::plan::cost_analysis(&c_remat);
+        assert_eq!(cost_remat.hardware_flops, cost_mixed.hardware_flops);
+        assert_eq!(cost_remat.model_flops, Some(0.0));
+
+        // 10c. Explicit `rime.attention` (`rematted_computation`, `names: ["attn_out"]`) followed
+        //      by `Convert(bf16)` (`jit(step)/cast`) -> boundary fusion absorbs the cast while
+        //      preserving the attention composite's remat origin and checkpoint label.
+        let mut me = Maker::new(208486);
+        let q = me.param(Element::Bf16, &[2, 64, 64]);
+        let k = me.param(Element::Bf16, &[2, 64, 64]);
+        let v = me.param(Element::Bf16, &[2, 64, 64]);
+        let def_body = me.body(&[q, k, v]);
+        let def_o = me.splat(def_body, Element::F32, &[2, 64, 64], 0);
+        let def_lse = me.splat(def_body, Element::F32, &[2, 64], 0);
+        let def_max = me.splat(def_body, Element::F32, &[2, 64], 0);
+        me.program.bodies[def_body].results = vec![def_o, def_lse, def_max];
+        me.program.functions.push(Function {
+            name: "rime.attention".into(),
+            body: def_body,
+            params: vec![Param::default(); 3],
+            results: vec![None; 3],
+            spaces: vec![Space::Device; 3],
+        });
+        let fn_idx = me.program.functions.len() - 1;
+        let out_f32 = me.value(Element::F32, &[2, 64, 64]);
+        let out_lse = me.value(Element::F32, &[2, 64]);
+        let out_max = me.value(Element::F32, &[2, 64]);
+        me.node(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.attention".into(),
+                version: 1,
+                attrs: vec![
+                    ("direction".into(), crate::program::Setting::Text("forward".into())),
+                    ("mask".into(), crate::program::Setting::Text("full".into())),
+                    ("scale".into(), crate::program::Setting::Float(0.125)),
+                    ("layout".into(), crate::program::Setting::Text("bhsd".into())),
+                    ("heads".into(), crate::program::Setting::Integer(2)),
+                ],
+                function: fn_idx,
+            }),
+            &[q, k, v],
+            vec![out_f32, out_lse, out_max],
+        );
+        me.program.origins.insert(out_f32, crate::program::Origin {
+            name: Some("jit(step)/rematted_computation/explicit_attn".into()),
+            source: None,
+            names: vec!["attn_out".into()],
+        });
+        me.program.origins.insert(out_lse, crate::program::Origin {
+            name: Some("jit(step)/rematted_computation/explicit_attn".into()),
+            source: None,
+            names: vec!["lse_tag".into()],
+        });
+        let out_bf16 = me.op(0, Op::Convert, &[out_f32], (Element::Bf16, &[2, 64, 64]));
+        me.program.origins.insert(out_bf16, crate::program::Origin {
+            name: Some("jit(step)/cast".into()),
+            ..Default::default()
+        });
+        let c_exp = compile(me.returns(&[out_bf16, out_lse, out_max]), &Options::default(), &b200)
+            .expect("compile explicit remat attn + absorbed cast");
+        assert_eq!(launch_names(&c_exp), vec!["rime.attention"], "boundary fusion must absorb Convert(bf16)");
+        let cost_exp = crate::plan::cost_analysis(&c_exp);
+        assert!(cost_exp.hardware_flops > 0.0);
+        assert_eq!(cost_exp.model_flops, Some(0.0), "absorbed cast must not drop explicit attention remat origin");
+        let attn_step = c_exp
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.attention"))
+            .expect("compiled rime.attention launch");
+        assert_eq!(attn_step.writes.len(), 3);
+        let write_labels = |slot: usize| -> Vec<String> {
+            let src = attn_step
+                .definitions
+                .iter()
+                .find_map(|&(pos, v)| (pos == slot).then_some(v))
+                .expect("launch write definition");
+            c_exp.program.origins.get(&src).map(|o| o.names.clone()).unwrap_or_default()
+        };
+        assert_eq!(write_labels(0), vec!["attn_out".to_string()], "only O slot must inherit attn_out");
+        assert_eq!(write_labels(1), vec!["lse_tag".to_string()], "lse slot must keep lse_tag without attn_out");
+        assert!(write_labels(2).is_empty(), "max slot must not inherit attn_out, got {:?}", write_labels(2));
+    }
+}
+
+/// 1. Reshaping a `[2048, 4096]` tensor through `[1, 2048, 32, 128]` into `[65536, 128]` (splitting
+///    an outer dimension after `Index::joined`) must canonicalize to a zero-copy view with zero
+///    `rime_loops` copy launches.
+/// 2. An unbatched K-major `[2048, 16384]^T @ [2048, 2560]` dot (`dW_vocab` shape family, `splits=1`)
+///    followed by `+ 0.0`, scalar `* inv_tokens`, and `f32 -> bf16` convert must fuse into one
+///    single hooked `rime.grouped_tgmm` launch with zero standalone cast/scale loop and zero f32
+///    intermediate workspace.
+#[test]
+fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
+    let dot_k = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+    let dot_n = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+
+    // 1. Zero-copy multi-step reshape `[64, 256] -> [1, 64, 4, 64] -> [256, 64]` between two GEMMs
+    //    must emit zero `loops` copy launches and match Host bit-exact.
+    {
+        let mut maker = Maker::new(207370);
+        let a = maker.param(Element::Bf16, &[64, 128]);
+        let w1 = maker.param(Element::Bf16, &[128, 256]);
+        let w2 = maker.param(Element::Bf16, &[64, 64]);
+        let h = maker.op(0, Op::Dot(dot_n.clone()), &[a, w1], (Element::Bf16, &[64, 256]));
+        let h1 = maker.op(0, Op::Reshape, &[h], (Element::Bf16, &[1, 64, 256]));
+        let h2 = maker.op(0, Op::Reshape, &[h1], (Element::Bf16, &[1, 64, 4, 64]));
+        let h3 = maker.op(0, Op::Reshape, &[h2], (Element::Bf16, &[256, 64]));
+        let out = maker.op(0, Op::Dot(dot_n.clone()), &[h3, w2], (Element::Bf16, &[256, 64]));
+        let prog = maker.returns(&[out]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "canonical reshape view diverged");
+        let names = launch_names(&compiled);
+        assert!(
+            !names.contains(&"loops"),
+            "pure `[64,256]->[1,64,4,64]->[256,64]` reshape must be a zero-copy view, got launches: {names:?}"
+        );
+    }
+
+    // 2. Unbatched K-major `Op::Dot` (`splits == 1` on H100) + `add(0.0)` + `Broadcast -> Slice ->
+    //    Reshape` round-trip (leaving a dead Broadcast that `simplify` DCE sweeps) + `mul(scalar)` +
+    //    `bf16` cast fuses into one `rime.grouped_tgmm`, AND a companion `Op::Dot` + constant-seeded
+    //    full-tensor `DUS` + `mul(scalar)` + `bf16` fuses into one `rime.gemm` with zero `loops`
+    //    and zero workspace.
+    {
+        let mut maker = Maker::new(207371);
+        let dy = maker.param(Element::Bf16, &[256, 16384]);
+        let h = maker.param(Element::Bf16, &[256, 2560]);
+        let w = maker.param(Element::Bf16, &[16384, 2560]);
+        let inv = maker.param(Element::F32, &[]);
+        let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[16384, 2560]));
+        let zero = maker.splat(0, Element::F32, &[16384, 2560], 0);
+        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[16384, 2560]));
+        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 16384, 2560]));
+        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 16384, 2560]));
+        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[16384, 2560]));
+        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[16384, 2560]));
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[16384, 2560]));
+        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
+
+        let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[256, 2560]));
+        let zero_dh = maker.splat(0, Element::F32, &[256, 2560], 0);
+        let z0 = maker.splat(0, Element::S32, &[], 0);
+        let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[256, 2560]));
+        let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[256, 2560]));
+        let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[256, 2560]));
+        let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[256, 2560]));
+
+        let prog = maker.returns(&[narrow_dw, narrow_dh]);
+        let h100 = Target { device: Some(DeviceTarget { sm_major: 9, sm_count: 132, ..B200 }), devices: vec![0], ..Target::default() };
+        let compiled = compile(prog, &Options::default(), &h100).expect("compile vocab TGMM+GEMM scale+cast");
+        let mut names = launch_names(&compiled);
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec!["rime.gemm", "rime.grouped_tgmm"],
+            "expected hooked rime.grouped_tgmm + rime.gemm with zero loops, got {names:?}"
+        );
+        assert_eq!(compiled.workspace, 0, "fused TGMM+GEMM scale+cast must allocate zero f32 workspace");
+    }
+
+    // 3. `simplify` centralizes `checkpoint_name` label transfer across ALL `same`-forwarded paths
+    //    (constant full-tensor DUS + identity Convert + full Slice + CSE), while refusing to fold
+    //    a full-tensor DUS whose seed comes through a non-constant `Op::Barrier`.
+    {
+        let mut maker = Maker::new(207372);
+        let x = maker.param(Element::F32, &[4, 8]);
+        let y = maker.param(Element::F32, &[4, 8]);
+        let zero = maker.splat(0, Element::F32, &[4, 8], 0);
+        let z0 = maker.splat(0, Element::S32, &[], 0);
+        let sum1 = maker.op(0, Op::Binary(Binary::Add), &[x, y], (Element::F32, &[4, 8]));
+        let sum2 = maker.op(0, Op::Binary(Binary::Add), &[x, y], (Element::F32, &[4, 8]));
+        let dus = maker.op(0, Op::DynamicUpdateSlice, &[zero, sum2, z0, z0], (Element::F32, &[4, 8]));
+        let id_conv = maker.op(0, Op::Convert, &[dus], (Element::F32, &[4, 8]));
+        let full_slice = maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[id_conv], (Element::F32, &[4, 8]));
+        for (val, label) in [(sum2, "from_cse"), (dus, "from_dus"), (id_conv, "from_conv"), (full_slice, "from_slice")] {
+            maker.program.origins.insert(val, crate::program::Origin { names: vec![label.into()], ..Default::default() });
+        }
+        // Non-constant barrier-seeded full-tensor DUS must NOT be folded (preserves barrier edge).
+        let bx = maker.value(Element::F32, &[4, 8]);
+        let by = maker.value(Element::F32, &[4, 8]);
+        maker.node(0, Op::Barrier, &[x, y], vec![bx, by]);
+        let barrier_dus = maker.op(0, Op::DynamicUpdateSlice, &[bx, sum1, z0, z0], (Element::F32, &[4, 8]));
+        let mut prog = maker.returns(&[full_slice, barrier_dus, by]);
+        crate::simplify::simplify(&mut prog).expect("simplify origins + barrier DUS");
+        assert_eq!(prog.bodies[0].results[0], sum1, "CSE + DUS + Convert + Slice must collapse to sum1");
+        let kept_names = &prog.origins.get(&sum1).expect("origin on canonical root").names;
+        for label in ["from_cse", "from_dus", "from_conv", "from_slice"] {
+            assert!(
+                kept_names.iter().any(|n| n == label),
+                "missing checkpoint label `{label}` on canonical root: {kept_names:?}"
+            );
+        }
+        assert_eq!(prog.bodies[0].results[1], barrier_dus, "barrier-seeded full-tensor DUS must NOT fold");
+        assert!(
+            prog.bodies[0].nodes.iter().any(|n| n.results == [barrier_dus] && matches!(n.op, Op::DynamicUpdateSlice)),
+            "barrier-seeded DUS node must stay in body"
+        );
+    }
+
+    // 4. Bounded host-vs-device numerical witnesses for (a) row-factorized `[1, 64, 128]` residual
+    //    add onto `[64, 128]` `Op::Dot` and (b) hooked 1-group TGMM (`+ 0.0 -> * scalar -> bf16`).
+    {
+        let mut maker = Maker::new(207373);
+        let a = maker.param(Element::Bf16, &[64, 128]);
+        let b = maker.param(Element::Bf16, &[64, 128]);
+        let w = maker.param(Element::Bf16, &[128, 128]);
+        let res = maker.param(Element::Bf16, &[1, 64, 128]);
+        let inv = maker.param(Element::F32, &[]);
+        let dot_f = maker.op(0, Op::Dot(dot_n), &[a, w], (Element::F32, &[64, 128]));
+        let dot_bf = maker.op(0, Op::Convert, &[dot_f], (Element::Bf16, &[64, 128]));
+        let dot_3d = maker.op(0, Op::Reshape, &[dot_bf], (Element::Bf16, &[1, 64, 128]));
+        let sum_3d = maker.op(0, Op::Binary(Binary::Add), &[res, dot_3d], (Element::Bf16, &[1, 64, 128]));
+
+        let dw = maker.op(0, Op::Dot(dot_k), &[a, b], (Element::F32, &[128, 128]));
+        let zero = maker.splat(0, Element::F32, &[128, 128], 0);
+        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[128, 128]));
+        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 128, 128]));
+        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 128, 128]));
+        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[128, 128]));
+        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[128, 128]));
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[128, 128]));
+        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[128, 128]));
+
+        let prog = maker.returns(&[sum_3d, narrow_dw]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "hooked TGMM + row-factorized residual diverged from Host");
+        let mut names = launch_names(&compiled);
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec!["rime.gemm", "rime.grouped_tgmm"],
+            "both row-factorized residual and hooked TGMM must fuse with zero loops, got {names:?}"
+        );
+        assert_eq!(compiled.workspace, 0, "fused GEMM+TGMM numerical witness must use zero workspace");
+    }
+}
+
+/// Verifies bit-exact `Gather` pullback over pointwise ops, `Broadcast` (including collapsed
+/// singletons via shared `project_gather`), and splat constants — eliminating large materialized
+/// intermediates such as softmax `exp` in `lce` backward while never crossing `Op::Barrier` or
+/// dropping barrier-ordered `starts`.
+#[test]
+fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broadcast() {
+    let gather_row = Gather {
+        from: vec![
+            Along { start: None, at: Some(0), size: 1 },
+            Along { start: Some(0), at: None, size: 1 },
+        ],
+        starts: vec![Some(0), Some(1), None],
+    };
+
+    // 1. `lce` backward pattern: `logits[16,128 bf16] -> Convert -> Divide(_, 1.0) ->
+    //    Subtract(_, bcast(lse[16,1])) -> Exp`, consumed by BOTH `[16,128]` `Select` AND `[16,1]`
+    //    `Gather(exp, idx)`. Pullback eliminates the `[16,128]` f32 materialization (0 workspace)
+    //    and stays bit-exact against an unpulled Device baseline (barrier before Gather) and
+    //    within 2 ULP of Host (`ex2.approx.f32`).
+    {
+        let build = |barrier_before_gather: bool| {
+            let mut maker = Maker::new(207380);
+            let logits = maker.param(Element::Bf16, &[16, 128]);
+            let lse = maker.param(Element::F32, &[16, 1]);
+            let idx = maker.param(Element::S32, &[16, 1, 1]);
+            let mask = maker.param(Element::Pred, &[16, 128]);
+
+            let f_logits = maker.op(0, Op::Convert, &[logits], (Element::F32, &[16, 128]));
+            let one = maker.splat(0, Element::F32, &[16, 128], 1);
+            let div = maker.op(0, Op::Binary(Binary::Divide), &[f_logits, one], (Element::F32, &[16, 128]));
+            let lse_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[lse], (Element::F32, &[16, 128]));
+            let sub = maker.op(0, Op::Binary(Binary::Subtract), &[div, lse_b], (Element::F32, &[16, 128]));
+            let exp = maker.op(0, Op::Unary(Unary::Exp), &[sub], (Element::F32, &[16, 128]));
+            let exp_for_gather = if barrier_before_gather {
+                let b = maker.value(Element::F32, &[16, 128]);
+                maker.node(0, Op::Barrier, &[exp], vec![b]);
+                b
+            } else {
+                exp
+            };
+            let picked = maker.op(0, Op::Gather(gather_row.clone()), &[exp_for_gather, idx], (Element::F32, &[16, 1]));
+            let picked_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[picked], (Element::F32, &[16, 128]));
+            let out = maker.op(0, Op::Select, &[mask, picked_b, exp], (Element::F32, &[16, 128]));
+            (maker.returns(&[out]), maker.random)
+        };
+        let (prog_fast, mut rng) = build(false);
+        let (prog_base, _) = build(true);
+        let dev_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let fast = compile(prog_fast.clone(), &Options::default(), &dev_target).expect("compile pulled");
+        let base = compile(prog_base, &Options::default(), &dev_target).expect("compile unpulled");
+        let host = compile(prog_fast, &Options::default(), &Target::default()).expect("compile host");
+        let inputs: Held = vec![fast.inputs.iter().map(|t| rng.tensor(&fast.tensors[*t].shape)).collect()];
+        let fast_out = run(&fast, &inputs);
+        let base_out = run(&base, &inputs);
+        let host_out = run(&host, &inputs);
+        assert_eq!(fast_out, base_out, "Gather pullback must be bit-identical to unpulled Device execution");
+        let to_f32 = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>();
+        for (a, b) in to_f32(&fast_out[0][0]).into_iter().zip(to_f32(&host_out[0][0])) {
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "Device vs Host exp mismatch: {a} vs {b}");
+        }
+        assert!(base.workspace >= 16 * 128 * 4, "unpulled baseline must materialize the 8 KiB exp buffer");
+        assert!(
+            fast.workspace <= 256 && fast.workspace * 16 <= base.workspace,
+            "Gather pullback must eliminate the 8 KiB materialized exp workspace (leaving at most the 64 B aligned gathered [16,1] slice), got {} vs baseline {}",
+            fast.workspace,
+            base.workspace
+        );
+    }
+
+    // 2. Barrier boundaries through both `flat` and `simplify`:
+    //    (a) `Gather` after `Barrier` must not pull through `Exp` before `Barrier`;
+    //    (b) `Gather` of a `Broadcast` whose `starts` comes from `Barrier` must keep `starts`;
+    //    (c) chained shrinking `g1 = Gather(Convert(table), Barrier(i))` feeding `starts` of
+    //        `g2 = Gather(Broadcast(row), g1)` must propagate `order_dependent` to `g1`'s pulled
+    //        replacement so `g2` keeps `g1` and never dead-sweeps the barrier edge;
+    //    (d) direct whole-slice projection `Gather(row[16,1], Barrier(i))` in `flat` must also
+    //        retain `Barrier(i)` instead of dropping `starts`;
+    //    (e) nested `Case` capturing outer `Barrier(i)` must retain both direct projection and
+    //        broadcast pullback gathers inside the arm;
+    //    (f) partial-window `Gather(Broadcast(row[16]) -> [128,16], Barrier(ids[8]), slice=[1,4])`
+    //        must not pull through `Broadcast` onto `row[16]` where no dynamic `Along.start`
+    //        survives (which would let `fuse.rs` drop the `Barrier(ids)` edge).
+    {
+        let mut maker = Maker::new(207381);
+        let x = maker.param(Element::F32, &[16, 128]);
+        let table = maker.param(Element::S16, &[16, 128]);
+        let idx = maker.param(Element::S32, &[16, 1, 1]);
+        let scalar = maker.param(Element::F32, &[16, 1]);
+        let sel = maker.param(Element::S32, &[]);
+        let row16 = maker.param(Element::F32, &[16]);
+        let ids8 = maker.param(Element::S32, &[8]);
+        let exp = maker.op(0, Op::Unary(Unary::Exp), &[x], (Element::F32, &[16, 128]));
+        let exp_b = maker.value(Element::F32, &[16, 128]);
+        let idx_b = maker.value(Element::S32, &[16, 1, 1]);
+        let ids8_b = maker.value(Element::S32, &[8]);
+        maker.node(0, Op::Barrier, &[exp, idx, ids8], vec![exp_b, idx_b, ids8_b]);
+
+        let g_barrier_src = maker.op(0, Op::Gather(gather_row.clone()), &[exp_b, idx], (Element::F32, &[16, 1]));
+        let sc_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[scalar], (Element::F32, &[16, 128]));
+        let g_barrier_idx = maker.op(0, Op::Gather(gather_row.clone()), &[sc_b, idx_b], (Element::F32, &[16, 1]));
+
+        let table_i32 = maker.op(0, Op::Convert, &[table], (Element::S32, &[16, 128]));
+        let g_chain_idx = maker.op(0, Op::Gather(gather_row.clone()), &[table_i32, idx_b], (Element::S32, &[16, 1]));
+        let g_chain_idx_3d = maker.op(0, Op::Reshape, &[g_chain_idx], (Element::S32, &[16, 1, 1]));
+        let g_chain_use = maker.op(0, Op::Gather(gather_row.clone()), &[sc_b, g_chain_idx_3d], (Element::F32, &[16, 1]));
+
+        let g_direct_proj = maker.op(0, Op::Gather(gather_row.clone()), &[scalar, idx_b], (Element::F32, &[16, 1]));
+
+        // Partial-window Gather over Broadcast: projecting out the indexed axis leaves no `start`.
+        let row16_b = maker.op(0, Op::Broadcast { dims: vec![1] }, &[row16], (Element::F32, &[128, 16]));
+        let partial_gather = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 4 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let g_partial_win = maker.op(0, Op::Gather(partial_gather), &[row16_b, ids8_b], (Element::F32, &[8, 4]));
+
+        // Nested Case arm capturing outer `idx_b` from main's Barrier.
+        let arm0 = maker.body(&[]);
+        let arm_sc_b = maker.op(arm0, Op::Broadcast { dims: vec![0, 1] }, &[scalar], (Element::F32, &[16, 128]));
+        let arm_g_bcast = maker.op(arm0, Op::Gather(gather_row.clone()), &[arm_sc_b, idx_b], (Element::F32, &[16, 1]));
+        let arm_g_proj = maker.op(arm0, Op::Gather(gather_row), &[scalar, idx_b], (Element::F32, &[16, 1]));
+        let arm_sum = maker.op(arm0, Op::Binary(Binary::Add), &[arm_g_bcast, arm_g_proj], (Element::F32, &[16, 1]));
+        maker.program.bodies[arm0].results = vec![arm_sum];
+        let arm1 = maker.body(&[]);
+        maker.program.bodies[arm1].results = vec![scalar];
+        let case_out = maker.value(Element::F32, &[16, 1]);
+        maker.node(0, Op::Case { bodies: vec![arm0, arm1] }, &[sel], vec![case_out]);
+        maker.program.bodies[0].nodes.last_mut().unwrap().captures.extend([scalar, idx_b]);
+
+        let raw = maker.returns(&[g_barrier_src, g_barrier_idx, g_chain_use, g_direct_proj, case_out, g_partial_win]);
+        let mut prog = crate::flat::flat(&raw).expect("flat barrier gather");
+        crate::simplify::simplify(&mut prog).expect("simplify barrier gather");
+
+        let body = &prog.bodies[prog.main().body];
+        let barrier = body.nodes.iter().find(|n| matches!(n.op, Op::Barrier)).expect("barrier node");
+        let (flat_exp_b, flat_idx_b, flat_ids8_b) = (barrier.results[0], barrier.results[1], barrier.results[2]);
+        let gathers: Vec<&Node> = body.nodes.iter().filter(|n| matches!(n.op, Op::Gather(_))).collect();
+        // 6 top-level gathers: (a) g_barrier_src, (b) g_barrier_idx, (c) pulled g_chain_idx on S16
+        // table + g_chain_use reading its Reshape, (d) g_direct_proj kept by flat, and (f) g_partial_win.
+        assert_eq!(gathers.len(), 6, "all 6 top-level barrier-preserving gathers must survive flat + simplify: {gathers:?}");
+        assert!(
+            gathers.iter().any(|g| g.operands[0] == flat_exp_b),
+            "Gather must not cross Barrier onto pre-barrier Exp"
+        );
+        let idx_b_readers: Vec<&Node> = gathers.iter().copied().filter(|g| g.operands[1] == flat_idx_b).collect();
+        assert_eq!(
+            idx_b_readers.len(),
+            3,
+            "g_barrier_idx, pulled g_chain_idx (S16 table), and g_direct_proj must all still read flat_idx_b: {idx_b_readers:?}"
+        );
+        assert!(
+            idx_b_readers.iter().any(|g| prog.values[g.operands[0]].element == Element::S16),
+            "shrinking g_chain_idx should pull through Convert onto S16 table without being dead-swept"
+        );
+        assert!(
+            gathers.iter().any(|g| g.results == [body.results[2]]),
+            "g_chain_use must survive as Op::Gather preserving the pulled chain's ordering edge"
+        );
+        assert!(
+            gathers.iter().any(|g| g.results == [body.results[3]] && g.operands[1] == flat_idx_b),
+            "flat must not project away whole-slice Gather with barrier-ordered starts"
+        );
+        // Partial-window Gather must keep its dynamic `start` on the [128,16] broadcast so fuse.rs
+        // continues to read `flat_ids8_b`.
+        let partial_node = gathers
+            .iter()
+            .copied()
+            .find(|g| g.results == [body.results[5]])
+            .expect("partial-window gather must survive");
+        assert_eq!(partial_node.operands[1], flat_ids8_b);
+        assert_eq!(prog.values[partial_node.operands[0]].dims, vec![128, 16]);
+        let Op::Gather(pg) = &partial_node.op else { unreachable!() };
+        assert!(
+            pg.from.iter().zip(&prog.values[partial_node.operands[0]].dims).any(|(p, &e)| p.start.is_some() && p.size < e),
+            "partial-window gather must retain a dynamic start axis reading flat_ids8_b"
+        );
+        // Nested Case arm 0 must retain BOTH gathers capturing outer `flat_idx_b`.
+        let case_node = body.nodes.iter().find(|n| matches!(n.op, Op::Case { .. })).expect("case node");
+        let Op::Case { bodies } = &case_node.op else { unreachable!() };
+        let arm_gathers: Vec<&Node> = prog.bodies[bodies[0]]
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, Op::Gather(_)) && n.operands[1] == flat_idx_b)
+            .collect();
+        assert_eq!(
+            arm_gathers.len(),
+            2,
+            "nested Case capturing outer Barrier starts must retain both Gather nodes: {arm_gathers:?}"
+        );
+    }
+}
+
+/// Verifies exact compact `O(T*D + V)` rewriting of sparse `Add(x, Scatter_Add(0, idx, upd))`
+/// across colliding adversarial floats (`x=1, upd=[+2^25,-2^25]`), untouched/touched `-0.0`,
+/// negative & `>= V` out-of-bounds indices, `deterministic=false|true`, `Convert(bf16->f32)`
+/// tied-embedding input, integer `S32`, and pre-unique float scatters.
+#[test]
+fn compact_zero_scatter_add_is_bit_exact_and_cuts_workspace() {
+    let scatter_add = |unique: bool| {
+        Op::Scatter(Scatter {
+            unique,
+            to: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(2), size: 16 },
+            ],
+            starts: vec![Some(0), Some(1), None],
+            by: Some(Binary::Add),
+        })
+    };
+
+    // 1. Adversarial float witness (`[128, 16] f32` table = 8192 B, `8` updates = 512 B):
+    //    row 0: x=1.0, collisions [+2^25, -2^25] -> MUST give 1.0 (never 0.0 from reassociation);
+    //    row 1: x=-0.0 untouched -> MUST give +0.0 (0x0000_0000);
+    //    row 2: x=-0.0 touched by -0.0 -> MUST give +0.0 (0x0000_0000);
+    //    row 3: x=0.5 touched by [1.0, 2.0, 3.0] -> 6.5;
+    //    OOB indices -1 and 128 ignored.
+    for (deterministic, s_on_left) in [(false, false), (true, false), (false, true)] {
+        let mut maker = Maker::new(207382);
+        let x = maker.param(Element::F32, &[128, 16]);
+        let idx = maker.param(Element::S32, &[1, 8, 1]);
+        let upd = maker.param(Element::F32, &[1, 8, 16]);
+        let zero = maker.splat(0, Element::F32, &[128, 16], 0);
+        let s = maker.op(0, scatter_add(false), &[zero, idx, upd], (Element::F32, &[128, 16]));
+        let y = if s_on_left {
+            maker.op(0, Op::Binary(Binary::Add), &[s, x], (Element::F32, &[128, 16]))
+        } else {
+            maker.op(0, Op::Binary(Binary::Add), &[x, s], (Element::F32, &[128, 16]))
+        };
+        let prog = maker.returns(&[y]);
+        let mut x_vals = vec![0.25f32; 128 * 16];
+        for c in 0..16 {
+            x_vals[c] = 1.0;
+            x_vals[16 + c] = -0.0;
+            x_vals[32 + c] = -0.0;
+            x_vals[48 + c] = 0.5;
+        }
+        let idx_vals: Vec<i32> = vec![0, 0, 2, -1, 128, 3, 3, 3];
+        let mut upd_vals = vec![0.0f32; 8 * 16];
+        for c in 0..16 {
+            upd_vals[c] = 33_554_432.0; // +2^25
+            upd_vals[16 + c] = -33_554_432.0; // -2^25
+            upd_vals[32 + c] = -0.0;
+            upd_vals[48 + c] = 999.0; // OOB -1
+            upd_vals[64 + c] = 999.0; // OOB 128
+            upd_vals[80 + c] = 1.0;
+            upd_vals[96 + c] = 2.0;
+            upd_vals[112 + c] = 3.0;
+        }
+        let inputs = vec![vec![
+            x_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            upd_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ]];
+        let opts = Options { deterministic, ..Options::default() };
+        let host = compile(prog.clone(), &opts, &Target::default()).expect("host compile");
+        let dev = compile(prog, &opts, &Target { device: Some(B200), devices: vec![0], ..Target::default() })
+            .expect("device compile");
+        let want = run(&host, &inputs);
+        let found = run(&dev, &inputs);
+        assert_eq!(
+            found, want,
+            "deterministic={deterministic} s_on_left={s_on_left}: compact scatter-add must match Host bit-for-bit"
+        );
+        let out_bits: Vec<u32> = found[0][0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(f32::from_bits(out_bits[0]), 1.0, "colliding [+2^25,-2^25] must not erase x=1.0");
+        assert_eq!(out_bits[16], 0x0000_0000, "untouched -0.0 + +0.0 must preserve +0.0");
+        assert_eq!(out_bits[32], 0x0000_0000, "touched -0.0 + (+0.0 + -0.0) must preserve +0.0");
+        assert_eq!(f32::from_bits(out_bits[48]), 6.5, "3 colliding updates must sum accurately");
+        // Workspace must stay far below the full [128,16] f32 table (8192 B): only compact
+        // leader (512 B) + compact sums (512 B) + small indices are allocated.
+        assert!(
+            dev.workspace < 4096,
+            "deterministic={deterministic}: compact scatter-add must not allocate the 8 KiB full zero buffer, got {}",
+            dev.workspace
+        );
+    }
+
+    // 2. Tied-embedding `Convert(bf16 -> f32)` + `Add` and integer `S32` in-place unique
+    //    `Scatter(Add)`, with explicit colliding, in-bounds, and OOB indices.
+    {
+        let mut maker = Maker::new(207383);
+        let x_bf = maker.param(Element::Bf16, &[128, 16]);
+        let idx = maker.param(Element::S32, &[1, 8, 1]);
+        let upd_bf = maker.param(Element::Bf16, &[1, 8, 16]);
+        let x_f = maker.op(0, Op::Convert, &[x_bf], (Element::F32, &[128, 16]));
+        let upd_f = maker.op(0, Op::Convert, &[upd_bf], (Element::F32, &[1, 8, 16]));
+        let zero_f = maker.splat(0, Element::F32, &[128, 16], 0);
+        let s_f = maker.op(0, scatter_add(false), &[zero_f, idx, upd_f], (Element::F32, &[128, 16]));
+        let y_f = maker.op(0, Op::Binary(Binary::Add), &[x_f, s_f], (Element::F32, &[128, 16]));
+
+        let x_i = maker.param(Element::S32, &[128, 16]);
+        let upd_i = maker.param(Element::S32, &[1, 8, 16]);
+        let zero_i = maker.splat(0, Element::S32, &[128, 16], 0);
+        let s_i = maker.op(0, scatter_add(false), &[zero_i, idx, upd_i], (Element::S32, &[128, 16]));
+        let y_i = maker.op(0, Op::Binary(Binary::Add), &[x_i, s_i], (Element::S32, &[128, 16]));
+
+        let prog = maker.returns(&[y_f, y_i]);
+        let mut x_bf_bytes = Vec::with_capacity(128 * 16 * 2);
+        for i in 0..(128 * 16) {
+            let v = ((i % 17) as f32 - 8.0) * 0.25;
+            x_bf_bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let idx_vals: Vec<i32> = vec![5, 5, 19, -1, 128, 5, 42, 42];
+        let mut upd_bf_bytes = Vec::with_capacity(8 * 16 * 2);
+        for i in 0..(8 * 16) {
+            let v = ((i % 11) as f32 - 5.0) * 0.5;
+            upd_bf_bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let x_i_bytes: Vec<u8> = (0..128i32 * 16).flat_map(|v| (v * 3 - 500).to_le_bytes()).collect();
+        let upd_i_bytes: Vec<u8> = (0..8i32 * 16).flat_map(|v| (v * 7 - 200).to_le_bytes()).collect();
+        let inputs = vec![vec![
+            x_bf_bytes,
+            idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            upd_bf_bytes,
+            x_i_bytes,
+            upd_i_bytes,
+        ]];
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host tied+s32");
+        let compiled = compile(prog, &Options::default(), &Target { device: Some(B200), devices: vec![0], ..Target::default() })
+            .expect("dev tied+s32");
+        assert_eq!(
+            run(&compiled, &inputs),
+            run(&host, &inputs),
+            "tied-embedding bf16->f32 and S32 compact scatter-add must match Host bit-for-bit"
+        );
+        assert!(
+            compiled.workspace < 8192,
+            "neither float nor S32 compact scatter-add may materialize the 8 KiB zero table, got {}",
+            compiled.workspace
+        );
+    }
+
+    // 3. Pre-unique (`unique = true`) float `Add(x, Scatter_Add(0, idx, upd))` skips leader/compact.
+    {
+        let mut maker = Maker::new(207384);
+        let x = maker.param(Element::F32, &[128, 16]);
+        let idx = maker.param(Element::S32, &[1, 4, 1]);
+        let upd = maker.param(Element::F32, &[1, 4, 16]);
+        let zero = maker.splat(0, Element::F32, &[128, 16], 0);
+        let s = maker.op(0, scatter_add(true), &[zero, idx, upd], (Element::F32, &[128, 16]));
+        let y = maker.op(0, Op::Binary(Binary::Add), &[x, s], (Element::F32, &[128, 16]));
+        let prog = maker.returns(&[y]);
+        let mut x_vals = vec![1.5f32; 128 * 16];
+        x_vals[0] = -0.0;
+        let idx_vals: Vec<i32> = vec![1, 5, 9, -2];
+        let upd_vals = vec![2.0f32; 4 * 16];
+        let inputs = vec![vec![
+            x_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            upd_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ]];
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host unique");
+        let dev = compile(prog, &Options::default(), &Target { device: Some(B200), devices: vec![0], ..Target::default() })
+            .expect("dev unique");
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "unique float scatter-add must match Host bit-for-bit");
+        assert!(dev.workspace < 1024, "unique float scatter-add must use minimal workspace, got {}", dev.workspace);
+    }
 }
