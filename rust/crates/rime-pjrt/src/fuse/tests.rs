@@ -6603,7 +6603,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let prog = Program::read(module.as_bytes()).expect("read chlo.ragged_dot");
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host ragged_dot");
         let dev = compile(prog, &Options::default(), &b200).expect("dev ragged_dot");
-        let mut rng = Random::new(207392);
+        let mut rng = Random(207392);
         let sizes_bytes: Vec<u8> = [48i32, 32].into_iter().flat_map(i32::to_le_bytes).collect();
         let inputs: Held = vec![vec![
             rng.tensor(&dev.tensors[dev.inputs[0]].shape),

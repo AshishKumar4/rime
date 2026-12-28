@@ -346,6 +346,17 @@ pub enum Grouped {
     Weight,
 }
 
+impl Grouped {
+    /// Stage 4 composite name and optional `b_layout` attribute shared by kernel dispatch and fusion.
+    pub(crate) const fn composite(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Weight => (rime_xla::schema::COMPOSITE_GROUPED_TGMM, None),
+            Self::Forward => (rime_xla::schema::COMPOSITE_GROUPED_GMM, Some("kn")),
+            Self::Input => (rime_xla::schema::COMPOSITE_GROUPED_GMM, Some("nk")),
+        }
+    }
+}
+
 /// Slices of a tensor, which start where another tensor has it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Gather {
