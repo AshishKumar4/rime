@@ -159,6 +159,11 @@ impl WalkBody<'_> {
         }
         body.push(format!("mad.lo.u64 %rd_el, %rd_el, {stride}, %rd_c;"));
         body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 4, {};", part.register()));
+        if channels == 1 {
+            // A lone channel's components lie side by side, in the widest transfers their run takes.
+            emit_f32_run(body, store, &values.iter().map(|value| value.to_string()).collect::<Vec<_>>(), "%p_live");
+            return;
+        }
         for (n, value) in values.iter().enumerate() {
             let address = format!("[%rd_ptr+{}]", n as u64 * channels * 4);
             if store {
@@ -314,9 +319,9 @@ mod tests {
             span_tokens: 0,
         };
         let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
-        let state = f32_bytes(&[0.75, 1.5, 2.0]);
         let mut operands: Vec<_> = [1.0, -0.5, -1.0, 0.25].map(|v| f32_bytes(&[v])).into();
-        operands.extend([state, f32_bytes(&[0.0]), f32_bytes(&[0.0, 0.0, 1.0])]);
+        // The entering checkpoint: the state, its frame its key 2.0 at no age (`ENTERING`).
+        operands.extend([f32_bytes(&[0.75, 1.5, 2.0, 0.0]), f32_bytes(&[0.0]), f32_bytes(&[0.0, 0.0, 1.0])]);
         let (bars, _) = run_channel_walk(&spec, facts, true, operands, vec![4, 4, 4, 4, 12]);
         let found: Vec<_> = bars.iter().flat_map(|values| read_f32s(values)).collect();
         assert_eq!(found, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
