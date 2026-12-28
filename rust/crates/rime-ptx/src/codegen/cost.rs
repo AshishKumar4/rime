@@ -1912,7 +1912,7 @@ fn rank_dense_gemm_tiles_pass(
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             let can_cluster =
-                crate::codegen::gemm::plan::hopper_cluster_ctas(req, *facts, 256) > 1 && req.m > 128;
+                crate::codegen::gemm::plan::hopper_cluster_ctas(req, *facts, 256) > 1;
             let mut ms = if matches!(req.kind, GemmKernelKind::Dense)
                 && facts.supports_pingpong
                 && (req.persistent || req.uses_clc)
@@ -6694,20 +6694,22 @@ mod tests {
         let ct_st1 = gemm_chains(&tg_st1, &pt_st1, h100.family, GemmReads::NONE, DrainMode::default()).unwrap();
         // 4 K-steps: producer cleared barrier (4) + 1-stage arrival wait (4) + consumer wait_group 0 drain (4) >= 12.
         assert!(ct_st1[0].barriers >= 12.0, "1-stage producer merge must retain consumer drains: {:?}", ct_st1[0]);
-        // Unpinned Hopper TM=256 multicast remains reachable in the deferred fallback pass when `admit` requires `cluster_ctas == 2`.
-        let cl2_req = GemmPlanRequest {
-            persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
-            ..request(256, 4096, 4096)
-        };
-        let (_, cl2_plan, _) = cheapest_gemm_request_for_layout(
-            cl2_req,
-            &h100,
-            (true, 1),
-            GemmReads::NONE,
-            |plan, _| if plan.cluster_ctas == 2 { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
-        )
-        .expect("deferred Hopper 2x1 mcast must stay admissible when admit requires cluster_ctas == 2");
-        assert_eq!((cl2_plan.tile_m, cl2_plan.cluster_ctas), (256, 2));
+        // Unpinned Hopper TM=256 multicast remains reachable in the deferred fallback pass across M<=128 and M>128 when `admit` requires `cluster_ctas == 2`.
+        for m_cl2 in [128u32, 256] {
+            let cl2_req = GemmPlanRequest {
+                persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
+                ..request(m_cl2, 4096, 4096)
+            };
+            let (_, cl2_plan, _) = cheapest_gemm_request_for_layout(
+                cl2_req,
+                &h100,
+                (true, 1),
+                GemmReads::NONE,
+                |plan, _| if plan.cluster_ctas == 2 { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
+            )
+            .expect("deferred Hopper 2x1 mcast must stay admissible when admit requires cluster_ctas == 2");
+            assert_eq!((cl2_plan.tile_m, cl2_plan.cluster_ctas), (256, 2));
+        }
 
         // 5b. Ungathered GroupedGmm global TMA `[M, K]` map reads next group's rows on interior
         //     tails (`M=256, G=4, TM=128`: 128+128+128+64 = 448 A rows/N-tile), whereas gathered

@@ -2130,6 +2130,37 @@ fn emit_tcgen05_commit(
     }
 }
 
+/// Emits TMEM-full commit, optional per-step turn advance, ring stage advance (`L_MMA_K_NEXT`),
+/// K-loop branch, and `L_MMA_TILE_END` turn advance shared by dense/GMM and TGMM `tcgen05` rings.
+fn emit_mma_tfull_and_loop_tail(
+    body: &mut Vec<String>,
+    cta_group: u32,
+    has_step_scales: bool,
+    turns: u32,
+    stages: u32,
+    step_advance: &str,
+) {
+    body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
+    emit_tcgen05_commit(body, cta_group, "%r_tfull_bars", "%r_tmp");
+    if has_step_scales {
+        body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
+        emit_next_turn(body, turns);
+    }
+    body.push("L_MMA_K_NEXT:".into());
+    body.push("add.u32 %r_stage, %r_stage, 1;".into());
+    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+    body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+    body.push(step_advance.into());
+    body.push("bra L_MMA_K;".into());
+    body.push("L_MMA_TILE_END:".into());
+    if !has_step_scales {
+        body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
+        emit_next_turn(body, turns);
+    }
+    body.push("bra L_MMA_NEXT;".into());
+}
+
 /// Emits the Blackwell Ultra (`sm_103a`) K=96 NVFP4 triple-stage MMA loop (`L_MMA_K96`):
 /// consumes 3 standard 128 B SW128 TMA stages (`X, Y, Z` = `768` FP4 elements) as 8 K=96
 /// `tcgen05.mma.*.kind::mxf4nvf4.block_scale.block16` instructions in absolute LBO mode (`bit 52 = 1`),
@@ -3635,27 +3666,9 @@ fn build_ws_tcgen05_kernel(
         body.push("setp.eq.u32 %p_last_k, %r_tmp, %r_kend;".into());
         body.push("@!%p_last_k bra L_MMA_K_NEXT;".into());
     }
-    body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
-    emit_tcgen05_commit(&mut body, cta_group, "%r_tfull_bars", "%r_tmp");
-    if has_step_scales {
-        body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
-        emit_next_turn(&mut body, turns);
-    }
-
-    body.push("L_MMA_K_NEXT:".into());
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push("bra L_MMA_K;".into());
-
-    body.push("L_MMA_TILE_END:".into());
-    if !has_step_scales {
-        body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
-        emit_next_turn(&mut body, turns);
-    }
-    body.push("bra L_MMA_NEXT;".into());
+    emit_mma_tfull_and_loop_tail(
+        &mut body, cta_group, has_step_scales, turns, stages, "add.u32 %r_kidx, %r_kidx, 1;",
+    );
 
     if cta_group == 2 {
         emit_mma_peer_k_loop(
@@ -4906,27 +4919,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("setp.ge.u32 %p_last_k, %r_tmp, %r_send;".into());
         body.push("@!%p_last_k bra L_MMA_K_NEXT;".into());
     }
-    body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
-    emit_tcgen05_commit(&mut body, cta_group, "%r_tfull_bars", "%r_tmp");
-    if has_step_scales {
-        body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
-        emit_next_turn(&mut body, turns);
-    }
-
-    body.push("L_MMA_K_NEXT:".into());
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-    body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
-    body.push("bra L_MMA_K;".into());
-
-    body.push("L_MMA_TILE_END:".into());
-    if !has_step_scales {
-        body.push("add.u32 %r_tcnt, %r_tcnt, 1;".into());
-        emit_next_turn(&mut body, turns);
-    }
-    body.push("bra L_MMA_NEXT;".into());
+    emit_mma_tfull_and_loop_tail(
+        &mut body, cta_group, has_step_scales, turns, stages, &format!("add.u32 %r_t, %r_t, {tile_k};"),
+    );
 
     if cta_group == 2 {
         // The peer's copying lanes arrive as their copies land, through the generic proxy, which the leader's products
