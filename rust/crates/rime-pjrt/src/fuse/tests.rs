@@ -5100,6 +5100,34 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         assert_eq!(compiled.aliases[0], Some(0), "bank donation must still hold");
     }
 
+    // 2d. Workspace `Concatenate` where one piece is an updating `DynamicUpdateSlice` on a
+    // non-donated input bank (`p = DUS(bank, row, 0)`, `q = GEMM(...)`, `tmp = Concat(p, q)`
+    // feeding a downstream GEMM): `p` emits an implicit `Step::copy` into its output slot, so
+    // `direct_parts` must not redirect `p` into a view of `tmp` and delete `Concat` (which would
+    // leave `tmp` uninitialized for `Placement::make`).
+    {
+        let mut maker = Maker::new(207366);
+        let bank = maker.param(Element::Bf16, &[2, 64, 128]);
+        let row = maker.param(Element::Bf16, &[1, 64, 128]);
+        let a = maker.param(Element::Bf16, &[128, 128]);
+        let b = maker.param(Element::Bf16, &[128, 128]);
+        let w = maker.param(Element::Bf16, &[128, 64]);
+        let c0 = maker.splat(0, Element::S32, &[], 0);
+        let p = maker.op(0, Op::DynamicUpdateSlice, &[bank, row, c0, c0, c0], (Element::Bf16, &[2, 64, 128]));
+        let q_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[a, b], (Element::Bf16, &[128, 128]));
+        let q = maker.op(0, Op::Reshape, &[q_2d], (Element::Bf16, &[2, 64, 128]));
+        let cat = maker.op(0, Op::Concatenate { dim: 0 }, &[p, q], (Element::Bf16, &[4, 64, 128]));
+        let cat_2d = maker.op(0, Op::Reshape, &[cat], (Element::Bf16, &[256, 128]));
+        let out = maker.op(0, Op::Dot(gemm_dot.clone()), &[cat_2d, w], (Element::Bf16, &[256, 64]));
+        let prog = maker.returns(&[out]);
+        let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+        assert_eq!(found, want, "workspace concat with updating DUS producer diverged");
+        assert!(
+            compiled.steps.iter().any(|s| matches!(s.action, Action::Copy)),
+            "updating DUS producer must retain its implicit non-donated bank copy"
+        );
+    }
+
     // 3. 3-way outer-dim `Concatenate` of independent `rime.gemm` outputs into an output buffer
     // writes directly into `within(output, off)` with zero workspace and zero copy/loops steps.
     {

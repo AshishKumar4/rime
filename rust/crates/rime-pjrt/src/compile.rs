@@ -1088,7 +1088,12 @@ impl Placer<'_> {
                         .filter(|&&v| self.value_interval(v).is_some_and(|(r, _, _)| r == tmp))
                         .count()
                         == 1;
+                    let has_tmp_update = frame.work[writer].updates().into_iter().any(|(out, _)| {
+                        self.value_interval(frame.work[writer].writes[out])
+                            .is_some_and(|(r, _, _)| r == tmp)
+                    });
                     let eligible_writer = single_write_slot
+                        && !has_tmp_update
                         && match &frame.work[writer].doing {
                             Doing::Loops(_) | Doing::Phases(_) => true,
                             Doing::Zero => {
@@ -1100,8 +1105,9 @@ impl Placer<'_> {
                                         frame.work[writer]
                                             .writes
                                             .get(c)
-                                            .and_then(|v| self.of.get(&self.views.is(*v)))
-                                            == Some(&tmp)
+                                            .is_some_and(|&v| {
+                                                self.value_interval(v).is_some_and(|(r, _, _)| r == tmp)
+                                            })
                                     })
                             }
                             _ => false,
