@@ -687,10 +687,7 @@ fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
             }
             Action::Exchange(..) | Action::Peer(..) | Action::Land { .. } => "exchange",
             Action::Transfer { .. } => "transfer",
-            Action::Barrier => {
-                data_reads.clear();
-                "barrier"
-            }
+            Action::Barrier => "barrier",
             Action::Loop { steps, stacks, .. } => {
                 let start = flat.steps.len();
                 flat.steps.push(Said { kind: "loop_start", reads, ..Said::default() });
@@ -709,6 +706,9 @@ fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
                 continue;
             }
         };
+        if !step_reads_data(kind) {
+            data_reads.clear();
+        }
         let data = |&id: &usize| compiled.tensors[id].shape.bytes() != 0;
         data_reads.retain(data);
         fills.retain(data);

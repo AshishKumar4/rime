@@ -716,17 +716,8 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
                     }
                 };
                 out.push(rime_pjrt::plan::Held {
-                    storage,
-                    memory_space,
-                    in_workspace,
-                    bytes,
-                    shape,
-                    dtype,
-                    kind,
-                    number,
-                    used,
-                    origin,
-                    lifetimes,
+                    storage, memory_space, in_workspace, bytes, shape,
+                    dtype, kind, number, used, origin, lifetimes,
                 });
             }
             out
