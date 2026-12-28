@@ -1964,9 +1964,14 @@ mod tests {
                     params.push(("p_turns", ParamVal::Buf(13)));
                     buffers.push(f32_bytes(&frames.data));
                 }
+                let g1 = if matches!(k1.formal_abi.grid_rules[0], crate::codegen::abi::GridDimRule::Fixed(_)) {
+                    [(dv_c / vq_c) as u32, hv_n as u32]
+                } else {
+                    [hv_n as u32, (dv_c / vq_c) as u32]
+                };
                 let r1 = run_ptx_grid(
                     &k1.ptx_text,
-                    [hv_n as u32, (dv_c / vq_c) as u32],
+                    g1,
                     k1.threads_per_block,
                     k1.smem_bytes,
                     &params,
@@ -2730,7 +2735,13 @@ mod tests {
             let layout =
                 plan::resident_backward_tiles_mode(wy_tile(req, stripe, vq), facts, true, c, vq, striped).unwrap();
             let emitted = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
-            assert_eq!(emitted.smem_bytes, layout.total_bytes, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
+            let post_g = layout.dq_off.min(layout.ds_off);
+            let hopper_pad = if matches!(facts.family, crate::codegen::legalize::NvidiaIsaFamily::HopperWgmmaTma) {
+                crate::codegen::ir::align_up(post_g, 1024) - post_g
+            } else {
+                0
+            };
+            assert_eq!(emitted.smem_bytes, layout.total_bytes + hopper_pad, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
             // Striped, its state over its scores (the scores' tile after the state's), its inputs' own tiles,
             // and its copies ahead.
             (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off,

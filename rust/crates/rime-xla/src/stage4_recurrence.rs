@@ -2561,12 +2561,12 @@ mod tests {
         // The grid must cover every value column of each head exactly once,
         // including when the device has room for several CTAs per head.
         let tile = decoded.plan_kernel().unwrap().launch_plan.unwrap();
-        let [heads, blocks, depth] = dqdh_compiled.grid_dims;
-        assert_eq!([heads, blocks * tile.value_block, depth], [4, 128, 1]);
+        let [blocks, heads, depth] = dqdh_compiled.grid_dims;
+        assert_eq!([blocks * tile.value_block, heads, depth], [128, 4, 1]);
         assert!(dqdh_compiled.use_pdl);
 
-        // Explicit `requested_value_block = 64` splits Dv=128 into 2 CTAs along grid.y (`[4, 2, 1]`)
-        // and survives RXR4 encode/decode round-trip.
+        // Explicit `requested_value_block = 64` splits Dv=128 into 2 CTAs along grid.x (`[2, 4, 1]`)
+        // so adjacent value blocks of one head stay co-resident in L2, and survives RXR4 round-trip.
         let mut dqdh_vb64_req = dqdh_req.clone();
         dqdh_vb64_req
             .attrs
@@ -2578,7 +2578,7 @@ mod tests {
         assert_eq!(dec_vb64.requested_value_block, 64);
         assert_eq!(dec_vb64.encode().unwrap(), dqdh_vb64_plan.backend_config);
         let dqdh_vb64_compiled = compile_planned(&dqdh_vb64_req, &dqdh_vb64_plan);
-        assert_eq!(dqdh_vb64_compiled.grid_dims, [4, 2, 1]);
+        assert_eq!(dqdh_vb64_compiled.grid_dims, [2, 4, 1]);
 
         let wy_req = RegionPlanRequest {
             composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY.into(),
