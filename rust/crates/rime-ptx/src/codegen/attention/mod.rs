@@ -13756,7 +13756,7 @@ pub(crate) mod tests {
                 ("seq_kv", Argument::Word(16)),
             ];
             let out_int = numbers::run(
-                k_int.kernel.body.stmts().unwrap(),
+                k_int.module.kernels[0].body.stmts().unwrap(),
                 None,
                 shape,
                 &args_int,
@@ -13799,7 +13799,7 @@ pub(crate) mod tests {
                     ("key_words", Argument::Word(33)),
                 ];
                 let out_bits = numbers::run(
-                    k_bits.kernel.body.stmts().unwrap(),
+                    k_bits.module.kernels[0].body.stmts().unwrap(),
                     None,
                     shape,
                     &args_bits,

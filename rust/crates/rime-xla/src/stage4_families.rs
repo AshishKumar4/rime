@@ -4571,8 +4571,8 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 split_grads compile");
-            // P1-8 + precomputed row support: 1 prep launch + CM02-selected 1 or 2 backward passes.
-            assert_row_support_launches(&compiled, 1, 2, 4 * 6144);
+            // P1-8 + precomputed row support: 1 prep launch + CM02-selected 1 or 2 backward passes (`B=4, Sq=6144`).
+            assert_row_support_launches(&compiled, 1, 2, 4 * 4 * 6144);
             assert!(
                 compiled.launches.iter().all(|launch| {
                     launch
@@ -4658,7 +4658,7 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 det compile");
-            assert_row_support_launches(&det_compiled, 2, 2, 4 * 6144);
+            assert_row_support_launches(&det_compiled, 2, 2, 4 * 4 * 6144);
 
             // Per-head `[B, Hq, K]` and broadcast `[B, 1, K]` key_ids roundtrip through XLA plan/compile,
             // while mismatched head counts `[B, 3, K]` decline cleanly.
