@@ -606,6 +606,43 @@ private theorem rec_chunk_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (row
     obtain ⟨ho, hok, he, _⟩ := h
     exact ⟨by rw [ho], hok, by rw [he, rec_align_period]⟩
 
+private theorem rec_align_wy (n : Nat) : Rime.Cute.alignUpNat n 128 = alignUp128 n := by
+  unfold Rime.Cute.alignUpNat alignUp128
+  split <;> omega
+
+/-- A tile of the WY/key launch's 128-byte storage. -/
+private theorem rec_wy_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
+    (hs : PtxSmemStorageOk s 128) :
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok off => off.val = s.end.val ∧ PtxSmemStorageOk p.2 128 ∧
+          p.2.end.val = s.end.val + alignUp128 (rows.val * columns.val * elem.val) ⦄ := by
+  apply WP.spec_mono (ptx_smem_storage_tile_spec s rows columns elem hs)
+  rintro ⟨r, out⟩ h
+  cases r with
+  | Err _ => trivial
+  | Ok off =>
+    obtain ⟨ho, hok, he, _⟩ := h
+    exact ⟨by rw [ho], hok, by rw [he, rec_align_wy]⟩
+
+/-- Two lifetimes of the WY/key launch's 128-byte storage over one base. -/
+private theorem rec_wy_overlay (left right : rime_ptx.rime_cute.storage.SmemStorage)
+    (hl : PtxSmemStorageOk left 128) (hr : PtxSmemStorageOk right 128) :
+    rime_ptx.rime_cute.storage.SmemStorage.overlay left right ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok _ => p.2.end.val = max left.end.val right.end.val ∧ PtxSmemStorageOk p.2 128 ⦄ := by
+  apply WP.spec_mono (ptx_smem_storage_overlay_spec left right hl)
+  rintro ⟨r, out⟩ h
+  cases r with
+  | Err _ => trivial
+  | Ok _ =>
+    obtain ⟨hok, _, _, he⟩ := h
+    have aligned : Rime.Cute.alignUpNat right.end.val 128 = right.end.val := by
+      rw [rec_align_wy]; have := hr.2.2; unfold alignUp128; omega
+    exact ⟨by rw [he, aligned], hok⟩
+
 private theorem rec_word_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
     (hs : PtxSmemStorageOk s 1) :
     rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
