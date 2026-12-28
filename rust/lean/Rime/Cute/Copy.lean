@@ -231,16 +231,61 @@ private theorem intTupleListLeaves_cons (t : layout.IntTuple) (ts : List layout.
     intTupleListLeaves (t :: ts) = intTupleLeaves t ++ intTupleListLeaves ts := by
   conv_lhs => unfold intTupleListLeaves
 
-private theorem intTupleListLeaves_drop_step (l : List layout.IntTuple) (i : ℕ) (hi : i < l.length) :
-    intTupleListLeaves (l.drop i) = intTupleLeaves (l[i]!) ++ intTupleListLeaves (l.drop (i + 1)) := by
-  rw [List.drop_eq_getElem_cons hi, intTupleListLeaves_cons, getElem!_pos l i hi]
+private def listSlice {α : Type} (l : List α) (lo hi : ℕ) : List α :=
+  (l.drop lo).take (hi - lo)
 
-private theorem intTupleListCongruent_drop_step (a b : List layout.IntTuple) (i : ℕ)
-    (ha : i < a.length) (hb : i < b.length) :
-    intTupleListCongruent (a.drop i) (b.drop i) =
-      (intTupleCongruent (a[i]!) (b[i]!) && intTupleListCongruent (a.drop (i + 1)) (b.drop (i + 1))) := by
-  rw [List.drop_eq_getElem_cons ha, List.drop_eq_getElem_cons hb, intTupleListCongruent_cons,
-    getElem!_pos a i ha, getElem!_pos b i hb]
+private theorem listSlice_empty {α : Type} (l : List α) {lo hi : ℕ} (h : lo = hi) :
+    listSlice l lo hi = [] := by
+  simp [listSlice, h]
+
+private theorem listSlice_singleton {α : Type} [Inhabited α] (l : List α) {lo : ℕ}
+    (h : lo < l.length) : listSlice l lo (lo + 1) = [l[lo]!] := by
+  unfold listSlice
+  rw [List.drop_eq_getElem_cons h, show lo + 1 - lo = 1 by omega,
+    List.take_succ_cons, List.take_zero, getElem!_pos l lo h]
+
+private theorem listSlice_split {α : Type} (l : List α) {lo mid hi : ℕ}
+    (h1 : lo ≤ mid) (h2 : mid ≤ hi) :
+    listSlice l lo hi = listSlice l lo mid ++ listSlice l mid hi := by
+  unfold listSlice
+  have heq : hi - lo = (mid - lo) + (hi - mid) := by omega
+  rw [heq, List.take_add, List.drop_drop, show lo + (mid - lo) = mid by omega]
+
+private theorem listSlice_full {α : Type} (l : List α) : listSlice l 0 l.length = l := by
+  simp [listSlice]
+
+private theorem listSlice_length {α : Type} (l : List α) {lo hi : ℕ} (h : hi ≤ l.length) :
+    (listSlice l lo hi).length = hi - lo := by
+  simp [listSlice]; omega
+
+private theorem intTupleListLeaves_singleton (t : layout.IntTuple) :
+    intTupleListLeaves [t] = intTupleLeaves t := by
+  rw [intTupleListLeaves_cons, intTupleListLeaves_nil, List.append_nil]
+
+private theorem intTupleListLeaves_append (l₁ l₂ : List layout.IntTuple) :
+    intTupleListLeaves (l₁ ++ l₂) = intTupleListLeaves l₁ ++ intTupleListLeaves l₂ := by
+  induction l₁ with
+  | nil => simp [intTupleListLeaves_nil]
+  | cons x xs ih => simp [intTupleListLeaves_cons, ih, List.append_assoc]
+
+private theorem intTupleListCongruent_singleton (x y : layout.IntTuple) :
+    intTupleListCongruent [x] [y] = intTupleCongruent x y := by
+  rw [intTupleListCongruent_cons, intTupleListCongruent_nil, Bool.and_true]
+
+private theorem intTupleListCongruent_append (a₁ a₂ b₁ b₂ : List layout.IntTuple)
+    (hlen : a₁.length = b₁.length) :
+    intTupleListCongruent (a₁ ++ a₂) (b₁ ++ b₂) =
+      (intTupleListCongruent a₁ b₁ && intTupleListCongruent a₂ b₂) := by
+  induction a₁ generalizing b₁ with
+  | nil =>
+    cases b₁ with
+    | nil => simp [intTupleListCongruent_nil]
+    | cons _ _ => simp at hlen
+  | cons x xs ih =>
+    cases b₁ with
+    | nil => simp at hlen
+    | cons y ys =>
+      simp [intTupleListCongruent_cons, ih ys (by simpa using hlen), Bool.and_assoc]
 
 private theorem mem_sizeOf_lt_tuple (v : alloc.vec.Vec layout.IntTuple) (x : layout.IntTuple)
     (hx : x ∈ v.val) : sizeOf x < sizeOf (layout.IntTuple.Tuple v) := by
@@ -301,113 +346,120 @@ theorem intTupleCongruent_leaves_length (a b : layout.IntTuple)
           exact hlists va.val vb.val hmem hlen hlist
   exact aux (sizeOf a) a b le_rfl h
 
-private theorem int_tuple_size_slice_aux
+private theorem int_tuple_size_range_aux
     (items : Slice layout.IntTuple)
     (hsub : ∀ x ∈ items.val, layout.IntTuple.size x ⦃ r =>
       match r with
       | .Err e => e = .Overflow ∧
           ((∀ y ∈ intTupleLeaves x, 0 < y.val) → U64.max < u64ListProd (intTupleLeaves x))
       | .Ok s => s.val = u64ListProd (intTupleLeaves x) ⦄) :
-    ∀ (rem : ℕ) (idx : Usize) (acc : U64),
-      idx.val ≤ items.val.length →
-      items.val.length - idx.val = rem →
-      layout.IntTuple.size_slice items idx acc ⦃ r =>
+    ∀ (w : ℕ) (lo hi : Usize) (acc : U64),
+      lo.val ≤ hi.val →
+      hi.val ≤ items.val.length →
+      hi.val - lo.val = w →
+      layout.IntTuple.size_range items lo hi acc ⦃ r =>
         match r with
         | .Err e => e = .Overflow ∧
-            (0 < acc.val → (∀ y ∈ intTupleListLeaves (items.val.drop idx.val), 0 < y.val) →
-              U64.max < acc.val * u64ListProd (intTupleListLeaves (items.val.drop idx.val)))
-        | .Ok s => s.val = acc.val * u64ListProd (intTupleListLeaves (items.val.drop idx.val)) ⦄ := by
-  intro rem
-  induction rem with
-  | zero =>
-    intro idx acc hle hrem
-    rw [layout.IntTuple.size_slice]
-    have hge : items.len ≤ idx := by
-      change items.val.length ≤ idx.val; omega
-    simp only [hge, ↓reduceIte, WP.spec_ok]
-    have hdrop : items.val.drop idx.val = [] := List.drop_of_length_le (by omega)
-    rw [hdrop, intTupleListLeaves_nil, u64ListProd, Nat.mul_one]
-  | succ k ih =>
-    intro idx acc hle hrem
-    rw [layout.IntTuple.size_slice]
-    have hlt : idx.val < items.val.length := by omega
-    have hnge : ¬(items.len ≤ idx) := by
-      change ¬(items.val.length ≤ idx.val); omega
-    simp only [hnge, ↓reduceIte]
-    step with Slice.index_usize_spec as ⟨it, hit⟩
-    have hit_eq : it = items.val[idx.val]! := by rw [getElem!_pos items.val idx.val hlt, hit]
-    have hit_mem : it ∈ items.val := by rw [hit]; exact List.getElem_mem hlt
-    have hdrop_eq := intTupleListLeaves_drop_step items.val idx.val hlt
-    rw [← hit_eq] at hdrop_eq
-    apply WP.spec_bind (hsub it hit_mem)
-    intro r hr
-    cases r with
-    | Err e =>
-      simp [core.result.Result.Insts.CoreOpsTry.branch,
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-      refine ⟨hr.1, fun hacc hpos => ?_⟩
-      rw [hdrop_eq, u64ListProd_append]
-      have hpos_it : ∀ y ∈ intTupleLeaves it, 0 < y.val := fun y hy =>
-        hpos y (by rw [hdrop_eq]; exact List.mem_append_left _ hy)
-      have hpos_tl : ∀ y ∈ intTupleListLeaves (items.val.drop (idx.val + 1)), 0 < y.val := fun y hy =>
-        hpos y (by rw [hdrop_eq]; exact List.mem_append_right _ hy)
-      have htl_pos : 0 < u64ListProd (intTupleListLeaves (items.val.drop (idx.val + 1))) :=
-        u64ListProd_pos _ hpos_tl
-      have hov := hr.2 hpos_it
-      have hle1 : u64ListProd (intTupleLeaves it) ≤
-          acc.val * (u64ListProd (intTupleLeaves it) *
-            u64ListProd (intTupleListLeaves (items.val.drop (idx.val + 1)))) := by
-        have h1 : 1 * u64ListProd (intTupleLeaves it) ≤ acc.val * u64ListProd (intTupleLeaves it) :=
-          Nat.mul_le_mul_right _ hacc
-        have h2 : acc.val * u64ListProd (intTupleLeaves it) * 1 ≤
-            acc.val * u64ListProd (intTupleLeaves it) *
-              u64ListProd (intTupleListLeaves (items.val.drop (idx.val + 1))) :=
-          Nat.mul_le_mul_left _ htl_pos
-        rw [Nat.one_mul] at h1; rw [Nat.mul_one] at h2; rw [← Nat.mul_assoc]; omega
-      omega
-    | Ok sub =>
-      simp only [core.result.Result.Insts.CoreOpsTry.branch, lift, bind_ok]
-      cases hmul : U64.checked_mul acc sub with
-      | none =>
-        simp [core.option.Option.ok_or,
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-        intro _ hpos
-        rw [hdrop_eq, u64ListProd_append]
-        have hpos_tl : ∀ y ∈ intTupleListLeaves (items.val.drop (idx.val + 1)), 0 < y.val := fun y hy =>
-          hpos y (by rw [hdrop_eq]; exact List.mem_append_right _ hy)
-        have htl_pos : 0 < u64ListProd (intTupleListLeaves (items.val.drop (idx.val + 1))) :=
-          u64ListProd_pos _ hpos_tl
-        have hov := u64_checked_mul_none hmul
-        rw [hr] at hov
-        have h2 : acc.val * u64ListProd (intTupleLeaves it) * 1 ≤
-            acc.val * u64ListProd (intTupleLeaves it) *
-              u64ListProd (intTupleListLeaves (items.val.drop (idx.val + 1))) :=
-          Nat.mul_le_mul_left _ htl_pos
-        rw [Nat.mul_one] at h2; rw [← Nat.mul_assoc]; omega
-      | some next =>
-        have hnext := u64_checked_mul_some hmul
-        simp only [core.option.Option.ok_or, bind_ok]
-        have hidx_fit : idx.val + (1#usize).val ≤ Usize.max := by
-          have hlen_le : items.val.length ≤ Usize.max := items.property
-          change idx.val + 1 ≤ Usize.max; omega
-        step with Usize.add_spec hidx_fit as ⟨idx1, hidx1⟩
-        apply WP.spec_mono (ih idx1 next (by omega) (by omega))
-        intro r2 hr2
-        cases r2 with
+            (0 < acc.val → (∀ y ∈ intTupleListLeaves (listSlice items.val lo.val hi.val), 0 < y.val) →
+              U64.max < acc.val * u64ListProd (intTupleListLeaves (listSlice items.val lo.val hi.val)))
+        | .Ok s => s.val = acc.val * u64ListProd (intTupleListLeaves (listSlice items.val lo.val hi.val)) ⦄ := by
+  intro w
+  induction w using Nat.strong_induction_on with
+  | ind w ih =>
+    intro lo hi acc hlh hhi hw
+    rw [layout.IntTuple.size_range]
+    step as ⟨len, hlen⟩
+    by_cases h0 : len = 0#usize
+    · simp only [h0, ↓reduceIte, WP.spec_ok]
+      have heq : lo.val = hi.val := by have := congrArg UScalar.val h0; change len.val = 0 at this; omega
+      rw [listSlice_empty items.val heq, intTupleListLeaves_nil, u64ListProd, Nat.mul_one]
+    · simp only [h0, ↓reduceIte]
+      have hlen_ne0 : len.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq h)
+      by_cases h1 : len = 1#usize
+      · simp only [h1, ↓reduceIte]
+        have hlen1 : len.val = 1 := by have := congrArg UScalar.val h1; exact this
+        have hhi_eq : hi.val = lo.val + 1 := by omega
+        have hlt : lo.val < items.val.length := by omega
+        step with Slice.index_usize_spec as ⟨it, hit⟩
+        have hit_eq : it = items.val[lo.val]! := by rw [getElem!_pos items.val lo.val hlt, hit]
+        have hit_mem : it ∈ items.val := by rw [hit]; exact List.getElem_mem hlt
+        have hslice : intTupleListLeaves (listSlice items.val lo.val hi.val) = intTupleLeaves it := by
+          rw [hhi_eq, listSlice_singleton items.val hlt, ← hit_eq, intTupleListLeaves_singleton]
+        apply WP.spec_bind (hsub it hit_mem)
+        intro r hr
+        cases r with
         | Err e =>
-          refine ⟨hr2.1, fun hacc hpos => ?_⟩
-          have hpos_it : ∀ y ∈ intTupleLeaves it, 0 < y.val := fun y hy =>
-            hpos y (by rw [hdrop_eq]; exact List.mem_append_left _ hy)
-          have hpos_tl : ∀ y ∈ intTupleListLeaves (items.val.drop idx1.val), 0 < y.val := fun y hy =>
-            hpos y (by rw [hdrop_eq, ← hidx1]; exact List.mem_append_right _ hy)
-          have hsub_pos : 0 < sub.val := by rw [hr]; exact u64ListProd_pos _ hpos_it
-          have hnext_pos : 0 < next.val := by rw [hnext]; exact Nat.mul_pos hacc hsub_pos
-          have hov := hr2.2 hnext_pos hpos_tl
-          rw [hnext, hr, hidx1, Nat.mul_assoc] at hov
-          rwa [hdrop_eq, u64ListProd_append]
-        | Ok s =>
-          rw [hdrop_eq, u64ListProd_append, ← Nat.mul_assoc, ← hr, ← hnext, ← hidx1]
-          exact hr2
+          simp [core.result.Result.Insts.CoreOpsTry.branch,
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+          refine ⟨hr.1, fun hacc hpos => ?_⟩
+          rw [hslice] at hpos ⊢
+          have hov := hr.2 hpos
+          have hmul_le : 1 * u64ListProd (intTupleLeaves it) ≤ acc.val * u64ListProd (intTupleLeaves it) :=
+            Nat.mul_le_mul_right _ hacc
+          rw [Nat.one_mul] at hmul_le; omega
+        | Ok sub =>
+          simp only [core.result.Result.Insts.CoreOpsTry.branch, lift, bind_ok]
+          cases hmul : U64.checked_mul acc sub with
+          | none =>
+            simp [core.option.Option.ok_or, WP.spec_ok]
+            intro _ _
+            rw [hslice, ← hr]
+            exact u64_checked_mul_none hmul
+          | some prod =>
+            simp only [core.option.Option.ok_or, WP.spec_ok]
+            rw [u64_checked_mul_some hmul, hr, hslice]
+      · simp only [h1, ↓reduceIte]
+        have hlen_ne1 : len.val ≠ 1 := fun h => h1 (UScalar.eq_of_val_eq h)
+        have h2nz : (2#usize).val ≠ 0 := by show 2 ≠ 0; omega
+        apply WP.spec_bind (Usize.div_spec len h2nz); intro half hhalf
+        have hhalf_eq : half.val = len.val / 2 := by simpa using hhalf
+        have hmid_fit : lo.val + half.val ≤ Usize.max := by
+          have := items.property; omega
+        step with Usize.add_spec hmid_fit as ⟨mid, hmid⟩
+        have hmid_lo : lo.val < mid.val := by omega
+        have hmid_hi : mid.val < hi.val := by omega
+        have hsplit : intTupleListLeaves (listSlice items.val lo.val hi.val) =
+            intTupleListLeaves (listSlice items.val lo.val mid.val) ++
+            intTupleListLeaves (listSlice items.val mid.val hi.val) := by
+          rw [listSlice_split items.val (mid := mid.val) (by omega) (by omega), intTupleListLeaves_append]
+        apply WP.spec_bind (ih (mid.val - lo.val) (by omega) lo mid acc (by omega) (by omega) rfl)
+        intro r1 hr1
+        cases r1 with
+        | Err e =>
+          simp [core.result.Result.Insts.CoreOpsTry.branch,
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+          refine ⟨hr1.1, fun hacc hpos => ?_⟩
+          rw [hsplit, u64ListProd_append]
+          have hpos_l : ∀ y ∈ intTupleListLeaves (listSlice items.val lo.val mid.val), 0 < y.val :=
+            fun y hy => hpos y (by rw [hsplit]; exact List.mem_append_left _ hy)
+          have hpos_r : ∀ y ∈ intTupleListLeaves (listSlice items.val mid.val hi.val), 0 < y.val :=
+            fun y hy => hpos y (by rw [hsplit]; exact List.mem_append_right _ hy)
+          have hr_pos := u64ListProd_pos _ hpos_r
+          have hov := hr1.2 hacc hpos_l
+          have hmul_le : acc.val * u64ListProd (intTupleListLeaves (listSlice items.val lo.val mid.val)) * 1 ≤
+              acc.val * u64ListProd (intTupleListLeaves (listSlice items.val lo.val mid.val)) *
+                u64ListProd (intTupleListLeaves (listSlice items.val mid.val hi.val)) :=
+            Nat.mul_le_mul_left _ hr_pos
+          rw [Nat.mul_one] at hmul_le; rw [← Nat.mul_assoc]; omega
+        | Ok acc1 =>
+          simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+          apply WP.spec_mono (ih (hi.val - mid.val) (by omega) mid hi acc1 (by omega) hhi rfl)
+          intro r2 hr2
+          cases r2 with
+          | Err e =>
+            refine ⟨hr2.1, fun hacc hpos => ?_⟩
+            have hpos_l : ∀ y ∈ intTupleListLeaves (listSlice items.val lo.val mid.val), 0 < y.val :=
+              fun y hy => hpos y (by rw [hsplit]; exact List.mem_append_left _ hy)
+            have hpos_r : ∀ y ∈ intTupleListLeaves (listSlice items.val mid.val hi.val), 0 < y.val :=
+              fun y hy => hpos y (by rw [hsplit]; exact List.mem_append_right _ hy)
+            have hl_pos := u64ListProd_pos _ hpos_l
+            have hacc1_pos : 0 < acc1.val := by rw [hr1]; exact Nat.mul_pos hacc hl_pos
+            have hov := hr2.2 hacc1_pos hpos_r
+            rw [hr1, Nat.mul_assoc] at hov
+            rwa [hsplit, u64ListProd_append]
+          | Ok s =>
+            rw [hsplit, u64ListProd_append, ← Nat.mul_assoc, ← hr1]
+            exact hr2
 
 /-- `IntTuple::size` computes the exact mathematical product of all leaves, returning `Overflow`
 iff the product exceeds `u64::MAX` whenever all leaves are positive. -/
@@ -436,71 +488,88 @@ theorem int_tuple_size_spec (self : layout.IntTuple) :
       | Tuple v =>
         rw [intTupleLeaves_tuple]
         have hderef : (alloc.vec.Vec.deref v).val = v.val := by simp [alloc.vec.Vec.deref]
+        have hlen_v : (alloc.vec.Vec.len v).val = v.val.length := by simp [alloc.vec.Vec.len]
         have hsub : ∀ x ∈ (alloc.vec.Vec.deref v).val, layout.IntTuple.size x ⦃ r =>
             match r with
             | .Err e => e = .Overflow ∧
                 ((∀ y ∈ intTupleLeaves x, 0 < y.val) → U64.max < u64ListProd (intTupleLeaves x))
             | .Ok s => s.val = u64ListProd (intTupleLeaves x) ⦄ := fun x hx =>
           ih x (Nat.le_of_lt_succ (Nat.lt_of_lt_of_le (mem_sizeOf_lt_tuple v x (hderef ▸ hx)) hsz))
-        apply WP.spec_mono (int_tuple_size_slice_aux (alloc.vec.Vec.deref v) hsub
-          (alloc.vec.Vec.deref v).val.length 0#usize 1#u64 (Nat.zero_le _) (Nat.sub_zero _))
+        apply WP.spec_mono (int_tuple_size_range_aux (alloc.vec.Vec.deref v) hsub
+          v.val.length 0#usize (alloc.vec.Vec.len v) 1#u64 (Nat.zero_le _) (by rw [hderef, hlen_v])
+          (by rw [hlen_v]; exact Nat.sub_zero _))
         intro r hr
-        have hdrop0 : (alloc.vec.Vec.deref v).val.drop (0#usize).val = v.val := by
-          simp [hderef]
+        have hfull : listSlice (alloc.vec.Vec.deref v).val (0#usize).val (alloc.vec.Vec.len v).val = v.val := by
+          rw [hderef, hlen_v]; exact listSlice_full v.val
         have h1 : (1#u64).val = 1 := rfl
         cases r with
         | Err e =>
           refine ⟨hr.1, fun hpos => ?_⟩
-          have h := hr.2 (by omega) (by rw [hdrop0]; exact hpos)
-          rwa [h1, Nat.one_mul, hdrop0] at h
+          have h := hr.2 (by omega) (by rw [hfull]; exact hpos)
+          rwa [h1, Nat.one_mul, hfull] at h
         | Ok s =>
-          rwa [h1, Nat.one_mul, hdrop0] at hr
+          rwa [h1, Nat.one_mul, hfull] at hr
   exact aux (sizeOf self) self le_rfl
 
-private theorem int_tuple_is_congruent_slices_aux
-    (a b : Slice layout.IntTuple) (hlen : a.val.length = b.val.length)
+private theorem int_tuple_is_congruent_range_aux
+    (a b : Slice layout.IntTuple) (hlen_ab : a.val.length = b.val.length)
     (hsub : ∀ x ∈ a.val, ∀ y, layout.IntTuple.is_congruent x y ⦃ res => res = intTupleCongruent x y ⦄) :
-    ∀ (rem : ℕ) (idx : Usize),
-      idx.val ≤ a.val.length →
-      a.val.length - idx.val = rem →
-      layout.IntTuple.is_congruent_slices a b idx ⦃ res =>
-        res = intTupleListCongruent (a.val.drop idx.val) (b.val.drop idx.val) ⦄ := by
-  intro rem
-  induction rem with
-  | zero =>
-    intro idx hle hrem
-    rw [layout.IntTuple.is_congruent_slices]
-    have hge : a.len ≤ idx := by change a.val.length ≤ idx.val; omega
-    simp only [hge, ↓reduceIte, WP.spec_ok]
-    have hda : a.val.drop idx.val = [] := List.drop_of_length_le (by omega)
-    have hdb : b.val.drop idx.val = [] := List.drop_of_length_le (by omega)
-    rw [hda, hdb, intTupleListCongruent_nil]
-  | succ k ih =>
-    intro idx hle hrem
-    rw [layout.IntTuple.is_congruent_slices]
-    have hlt : idx.val < a.val.length := by omega
-    have hlt_b : idx.val < b.val.length := by omega
-    have hnge : ¬(a.len ≤ idx) := by change ¬(a.val.length ≤ idx.val); omega
-    simp only [hnge, ↓reduceIte]
-    step with Slice.index_usize_spec as ⟨it, hit⟩
-    step with Slice.index_usize_spec as ⟨it1, hit1⟩
-    have hit_eq : it = a.val[idx.val]! := by rw [getElem!_pos a.val idx.val hlt, hit]
-    have hit1_eq : it1 = b.val[idx.val]! := by rw [getElem!_pos b.val idx.val hlt_b, hit1]
-    have hit_mem : it ∈ a.val := by rw [hit]; exact List.getElem_mem hlt
-    apply WP.spec_bind (hsub it hit_mem it1)
-    intro b1 hb1
-    rw [intTupleListCongruent_drop_step a.val b.val idx.val hlt hlt_b, ← hit_eq, ← hit1_eq]
-    cases b1 with
-    | false =>
-      simp [hb1.symm, WP.spec_ok]
-    | true =>
-      simp only [↓reduceIte, hb1.symm, Bool.true_and]
-      have hidx_fit : idx.val + (1#usize).val ≤ Usize.max := by
-        have : a.val.length ≤ Usize.max := a.property
-        change idx.val + 1 ≤ Usize.max; omega
-      step with Usize.add_spec hidx_fit as ⟨idx1, hidx1⟩
-      apply WP.spec_mono (ih idx1 (by omega) (by omega))
-      intro res hres; rwa [hidx1] at hres
+    ∀ (w : ℕ) (lo hi : Usize),
+      lo.val ≤ hi.val →
+      hi.val ≤ a.val.length →
+      hi.val - lo.val = w →
+      layout.IntTuple.is_congruent_range a b lo hi ⦃ res =>
+        res = intTupleListCongruent (listSlice a.val lo.val hi.val) (listSlice b.val lo.val hi.val) ⦄ := by
+  intro w
+  induction w using Nat.strong_induction_on with
+  | ind w ih =>
+    intro lo hi hlh hhi hw
+    rw [layout.IntTuple.is_congruent_range]
+    step as ⟨len, hlen⟩
+    by_cases h0 : len = 0#usize
+    · simp only [h0, ↓reduceIte, WP.spec_ok]
+      have heq : lo.val = hi.val := by have := congrArg UScalar.val h0; change len.val = 0 at this; omega
+      rw [listSlice_empty a.val heq, listSlice_empty b.val heq, intTupleListCongruent_nil]
+    · simp only [h0, ↓reduceIte]
+      have hlen_ne0 : len.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq h)
+      by_cases h1 : len = 1#usize
+      · simp only [h1, ↓reduceIte]
+        have hlen1 : len.val = 1 := by have := congrArg UScalar.val h1; exact this
+        have hhi_eq : hi.val = lo.val + 1 := by omega
+        have hlt_a : lo.val < a.val.length := by omega
+        have hlt_b : lo.val < b.val.length := by omega
+        step with Slice.index_usize_spec as ⟨it, hit⟩
+        step with Slice.index_usize_spec as ⟨it1, hit1⟩
+        have hit_eq : it = a.val[lo.val]! := by rw [getElem!_pos a.val lo.val hlt_a, hit]
+        have hit1_eq : it1 = b.val[lo.val]! := by rw [getElem!_pos b.val lo.val hlt_b, hit1]
+        have hit_mem : it ∈ a.val := by rw [hit]; exact List.getElem_mem hlt_a
+        apply WP.spec_mono (hsub it hit_mem it1)
+        intro res hres
+        rw [hhi_eq, listSlice_singleton a.val hlt_a, listSlice_singleton b.val hlt_b,
+          ← hit_eq, ← hit1_eq, intTupleListCongruent_singleton]
+        exact hres
+      · simp only [h1, ↓reduceIte]
+        have hlen_ne1 : len.val ≠ 1 := fun h => h1 (UScalar.eq_of_val_eq h)
+        have h2nz : (2#usize).val ≠ 0 := by show 2 ≠ 0; omega
+        apply WP.spec_bind (Usize.div_spec len h2nz); intro half hhalf
+        have hhalf_eq : half.val = len.val / 2 := by simpa using hhalf
+        have hmid_fit : lo.val + half.val ≤ Usize.max := by
+          have := a.property; omega
+        step with Usize.add_spec hmid_fit as ⟨mid, hmid⟩
+        have hsplit : intTupleListCongruent (listSlice a.val lo.val hi.val) (listSlice b.val lo.val hi.val) =
+            (intTupleListCongruent (listSlice a.val lo.val mid.val) (listSlice b.val lo.val mid.val) &&
+             intTupleListCongruent (listSlice a.val mid.val hi.val) (listSlice b.val mid.val hi.val)) := by
+          rw [listSlice_split a.val (mid := mid.val) (by omega) (by omega),
+            listSlice_split b.val (mid := mid.val) (by omega) (by omega),
+            intTupleListCongruent_append _ _ _ _ (by rw [listSlice_length a.val (by omega), listSlice_length b.val (by omega)])]
+        apply WP.spec_bind (ih (mid.val - lo.val) (by omega) lo mid (by omega) (by omega) rfl)
+        intro b1 hb1
+        cases b1 with
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, hsplit, ← hb1, Bool.false_and]
+        | true =>
+          simp only [↓reduceIte, hsplit, ← hb1, Bool.true_and]
+          exact ih (hi.val - mid.val) (by omega) mid hi (by omega) hhi rfl
 
 /-- `IntTuple::is_congruent` decides exact tree-structure congruence for all `IntTuple` pairs. -/
 theorem int_tuple_is_congruent_spec (self other : layout.IntTuple) :
@@ -529,17 +598,23 @@ theorem int_tuple_is_congruent_spec (self other : layout.IntTuple) :
               simpa [alloc.vec.Vec.len] using h
             have hda : (alloc.vec.Vec.deref va).val = va.val := by simp [alloc.vec.Vec.deref]
             have hdb : (alloc.vec.Vec.deref vb).val = vb.val := by simp [alloc.vec.Vec.deref]
+            have hlen_va : (alloc.vec.Vec.len va).val = va.val.length := by simp [alloc.vec.Vec.len]
             have hsub : ∀ x ∈ (alloc.vec.Vec.deref va).val, ∀ y,
                 layout.IntTuple.is_congruent x y ⦃ res => res = intTupleCongruent x y ⦄ := fun x hx y =>
               ih x y (Nat.le_of_lt_succ (Nat.lt_of_lt_of_le (mem_sizeOf_lt_tuple va x (hda ▸ hx)) hsz))
-            apply WP.spec_mono (int_tuple_is_congruent_slices_aux
+            rw [← hlen]
+            exact WP.spec_mono (int_tuple_is_congruent_range_aux
               (alloc.vec.Vec.deref va) (alloc.vec.Vec.deref vb)
               (by rw [hda, hdb]; exact hlen_val) hsub
-              (alloc.vec.Vec.deref va).val.length 0#usize (Nat.zero_le _) (Nat.sub_zero _))
-            intro res hres
-            rw [intTupleCongruent_tuple_tuple]
-            simp only [hlen_val, beq_self_eq_true, Bool.true_and]
-            simpa [hda, hdb] using hres
+              va.val.length 0#usize (alloc.vec.Vec.len va) (Nat.zero_le _) (by rw [hda, hlen_va])
+              (by rw [hlen_va]; exact Nat.sub_zero _)) fun res hres => by
+              have hfa : listSlice (alloc.vec.Vec.deref va).val (0#usize).val (alloc.vec.Vec.len va).val = va.val := by
+                rw [hda, hlen_va]; exact listSlice_full va.val
+              have hfb : listSlice (alloc.vec.Vec.deref vb).val (0#usize).val (alloc.vec.Vec.len va).val = vb.val := by
+                rw [hdb, hlen_va, hlen_val]; exact listSlice_full vb.val
+              rw [intTupleCongruent_tuple_tuple]
+              simp only [hlen_val, beq_self_eq_true, Bool.true_and]
+              rwa [hfa, hfb] at hres
           · simp only [hlen, ↓reduceIte, WP.spec_ok]
             rw [intTupleCongruent_tuple_tuple]
             have hne : va.val.length ≠ vb.val.length := fun heq =>
@@ -547,51 +622,64 @@ theorem int_tuple_is_congruent_spec (self other : layout.IntTuple) :
             simp [hne]
   exact aux (sizeOf self) self other le_rfl
 
-private theorem int_tuple_flatten_slice_aux
+private theorem int_tuple_flatten_range_aux
     (items : Slice layout.IntTuple)
     (hsub : ∀ x ∈ items.val, ∀ (out : alloc.vec.Vec Std.U64),
       out.val.length + (intTupleLeaves x).length ≤ Usize.max →
       layout.IntTuple.flatten x out ⦃ out' => out'.val = out.val ++ intTupleLeaves x ⦄) :
-    ∀ (rem : ℕ) (idx : Usize) (out : alloc.vec.Vec Std.U64),
-      idx.val ≤ items.val.length →
-      items.val.length - idx.val = rem →
-      out.val.length + (intTupleListLeaves (items.val.drop idx.val)).length ≤ Usize.max →
-      layout.IntTuple.flatten_slice items idx out ⦃ out' =>
-        out'.val = out.val ++ intTupleListLeaves (items.val.drop idx.val) ⦄ := by
-  intro rem
-  induction rem with
-  | zero =>
-    intro idx out hle hrem _
-    rw [layout.IntTuple.flatten_slice]
-    have hge : items.len ≤ idx := by change items.val.length ≤ idx.val; omega
-    simp only [hge, ↓reduceIte, WP.spec_ok]
-    have hdrop : items.val.drop idx.val = [] := List.drop_of_length_le (by omega)
-    rw [hdrop, intTupleListLeaves_nil, List.append_nil]
-  | succ k ih =>
-    intro idx out hle hrem hfit
-    rw [layout.IntTuple.flatten_slice]
-    have hlt : idx.val < items.val.length := by omega
-    have hnge : ¬(items.len ≤ idx) := by change ¬(items.val.length ≤ idx.val); omega
-    simp only [hnge, ↓reduceIte]
-    step with Slice.index_usize_spec as ⟨it, hit⟩
-    have hit_eq : it = items.val[idx.val]! := by rw [getElem!_pos items.val idx.val hlt, hit]
-    have hit_mem : it ∈ items.val := by rw [hit]; exact List.getElem_mem hlt
-    have hdrop_eq := intTupleListLeaves_drop_step items.val idx.val hlt
-    rw [← hit_eq] at hdrop_eq
-    have hfit_it : out.val.length + (intTupleLeaves it).length ≤ Usize.max := by
-      rw [hdrop_eq, List.length_append] at hfit; omega
-    apply WP.spec_bind (hsub it hit_mem out hfit_it)
-    intro out1 hout1
-    have hidx_fit : idx.val + (1#usize).val ≤ Usize.max := by
-      have : items.val.length ≤ Usize.max := items.property
-      change idx.val + 1 ≤ Usize.max; omega
-    step with Usize.add_spec hidx_fit as ⟨idx1, hidx1⟩
-    have hfit_tl : out1.val.length + (intTupleListLeaves (items.val.drop idx1.val)).length ≤ Usize.max := by
-      rw [hout1, List.length_append, hidx1]
-      rw [hdrop_eq, List.length_append] at hfit; omega
-    apply WP.spec_mono (ih idx1 out1 (by omega) (by omega) hfit_tl)
-    intro out' hout'
-    rw [hout', hout1, hidx1, hdrop_eq, List.append_assoc]
+    ∀ (w : ℕ) (lo hi : Usize) (out : alloc.vec.Vec Std.U64),
+      lo.val ≤ hi.val →
+      hi.val ≤ items.val.length →
+      hi.val - lo.val = w →
+      out.val.length + (intTupleListLeaves (listSlice items.val lo.val hi.val)).length ≤ Usize.max →
+      layout.IntTuple.flatten_range items lo hi out ⦃ out' =>
+        out'.val = out.val ++ intTupleListLeaves (listSlice items.val lo.val hi.val) ⦄ := by
+  intro w
+  induction w using Nat.strong_induction_on with
+  | ind w ih =>
+    intro lo hi out hlh hhi hw hfit
+    rw [layout.IntTuple.flatten_range]
+    step as ⟨len, hlen⟩
+    by_cases h0 : len = 0#usize
+    · simp only [h0, ↓reduceIte, WP.spec_ok]
+      have heq : lo.val = hi.val := by have := congrArg UScalar.val h0; change len.val = 0 at this; omega
+      rw [listSlice_empty items.val heq, intTupleListLeaves_nil, List.append_nil]
+    · simp only [h0, ↓reduceIte]
+      have hlen_ne0 : len.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq h)
+      by_cases h1 : len = 1#usize
+      · simp only [h1, ↓reduceIte]
+        have hlen1 : len.val = 1 := by have := congrArg UScalar.val h1; exact this
+        have hhi_eq : hi.val = lo.val + 1 := by omega
+        have hlt : lo.val < items.val.length := by omega
+        step with Slice.index_usize_spec as ⟨it, hit⟩
+        have hit_eq : it = items.val[lo.val]! := by rw [getElem!_pos items.val lo.val hlt, hit]
+        have hit_mem : it ∈ items.val := by rw [hit]; exact List.getElem_mem hlt
+        have hslice : intTupleListLeaves (listSlice items.val lo.val hi.val) = intTupleLeaves it := by
+          rw [hhi_eq, listSlice_singleton items.val hlt, ← hit_eq, intTupleListLeaves_singleton]
+        rw [hslice] at hfit ⊢
+        exact hsub it hit_mem out hfit
+      · simp only [h1, ↓reduceIte]
+        have hlen_ne1 : len.val ≠ 1 := fun h => h1 (UScalar.eq_of_val_eq h)
+        have h2nz : (2#usize).val ≠ 0 := by show 2 ≠ 0; omega
+        apply WP.spec_bind (Usize.div_spec len h2nz); intro half hhalf
+        have hhalf_eq : half.val = len.val / 2 := by simpa using hhalf
+        have hmid_fit : lo.val + half.val ≤ Usize.max := by
+          have := items.property; omega
+        step with Usize.add_spec hmid_fit as ⟨mid, hmid⟩
+        have hsplit : intTupleListLeaves (listSlice items.val lo.val hi.val) =
+            intTupleListLeaves (listSlice items.val lo.val mid.val) ++
+            intTupleListLeaves (listSlice items.val mid.val hi.val) := by
+          rw [listSlice_split items.val (mid := mid.val) (by omega) (by omega), intTupleListLeaves_append]
+        have hfit_l : out.val.length + (intTupleListLeaves (listSlice items.val lo.val mid.val)).length ≤ Usize.max := by
+          rw [hsplit, List.length_append] at hfit; omega
+        apply WP.spec_bind (ih (mid.val - lo.val) (by omega) lo mid out (by omega) (by omega) rfl hfit_l)
+        intro out1 hout1
+        have hfit_r : out1.val.length + (intTupleListLeaves (listSlice items.val mid.val hi.val)).length ≤ Usize.max := by
+          rw [hout1, List.length_append]
+          rw [hsplit, List.length_append] at hfit; omega
+        apply WP.spec_mono (ih (hi.val - mid.val) (by omega) mid hi out1 (by omega) hhi rfl hfit_r)
+        intro out' hout'
+        rw [hout', hout1, hsplit, List.append_assoc]
 
 /-- `IntTuple::flatten` appends all leaves of `self` in exact left-to-right order. -/
 theorem int_tuple_flatten_spec (self : layout.IntTuple) (out : alloc.vec.Vec Std.U64)
@@ -617,16 +705,18 @@ theorem int_tuple_flatten_spec (self : layout.IntTuple) (out : alloc.vec.Vec Std
       | Tuple items =>
         rw [intTupleLeaves_tuple] at hfit ⊢
         have hderef : (alloc.vec.Vec.deref items).val = items.val := by simp [alloc.vec.Vec.deref]
+        have hlen_i : (alloc.vec.Vec.len items).val = items.val.length := by simp [alloc.vec.Vec.len]
         have hsub : ∀ x ∈ (alloc.vec.Vec.deref items).val, ∀ (o : alloc.vec.Vec Std.U64),
             o.val.length + (intTupleLeaves x).length ≤ Usize.max →
             layout.IntTuple.flatten x o ⦃ o' => o'.val = o.val ++ intTupleLeaves x ⦄ := fun x hx o ho =>
           ih x o (Nat.le_of_lt_succ (Nat.lt_of_lt_of_le (mem_sizeOf_lt_tuple items x (hderef ▸ hx)) hsz)) ho
-        have hdrop0 : (alloc.vec.Vec.deref items).val.drop (0#usize).val = items.val := by simp [hderef]
-        apply WP.spec_mono (int_tuple_flatten_slice_aux (alloc.vec.Vec.deref items) hsub
-          (alloc.vec.Vec.deref items).val.length 0#usize out (Nat.zero_le _) (Nat.sub_zero _)
-          (by rw [hdrop0]; exact hfit))
+        have hfull : listSlice (alloc.vec.Vec.deref items).val (0#usize).val (alloc.vec.Vec.len items).val = items.val := by
+          rw [hderef, hlen_i]; exact listSlice_full items.val
+        apply WP.spec_mono (int_tuple_flatten_range_aux (alloc.vec.Vec.deref items) hsub
+          items.val.length 0#usize (alloc.vec.Vec.len items) out (Nat.zero_le _) (by rw [hderef, hlen_i])
+          (by rw [hlen_i]; exact Nat.sub_zero _) (by rw [hfull]; exact hfit))
         intro out' hout'
-        rwa [hdrop0] at hout'
+        rwa [hfull] at hout'
   exact aux (sizeOf self) self out le_rfl hfit
 
 /-! ## Hierarchical `Layout` specifications -/
@@ -896,13 +986,23 @@ theorem layout_size_spec (self : layout.Layout) :
   unfold layout.Layout.size
   exact int_tuple_size_spec self.shape
 
-/-- `Layout::cosize` equals the exact cosize of its flattened `FlatLayout`. -/
+/-- `Layout::cosize` equals the exact cosize of its flattened `FlatLayout`, characterizing all errors
+so every valid layout whose cosize fits `u64` is guaranteed to return `Ok`. -/
 theorem layout_cosize_spec (self : layout.Layout)
     (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
     (hd_fit : (intTupleLeaves self.stride).length ≤ Usize.max) :
     layout.Layout.cosize self ⦃ r =>
       match r with
-      | .Err _ => True
+      | .Err .CongruenceMismatch =>
+          (intTupleLeaves self.shape).length ≠ (intTupleLeaves self.stride).length
+      | .Err .ZeroExtent =>
+          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
+          ∃ x ∈ intTupleLeaves self.shape, x.val = 0
+      | .Err .Overflow =>
+          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
+          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
+          U64.max < modeListCosize (layoutFlatModes self)
+      | .Err _ => False
       | .Ok c =>
           (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
           (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
@@ -911,28 +1011,41 @@ theorem layout_cosize_spec (self : layout.Layout)
   apply WP.spec_bind (layout_flatten_spec self hs_fit hd_fit)
   intro r hr
   cases r with
-  | Err _ =>
-    simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+  | Err e =>
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr ⊢
+    all_goals exact hr
   | Ok fl =>
-    obtain ⟨hlen, hpos, _, _, hmodes, _⟩ := hr
+    obtain ⟨hlen, hpos, hok, _, hmodes, _⟩ := hr
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_mono (flat_layout_cosize_spec fl)
     intro r2 hr2
     cases r2 with
-    | Err _ => trivial
+    | Err e =>
+      obtain ⟨rfl, hov⟩ := hr2
+      exact ⟨hlen, hpos, by rw [← hmodes]; exact hov hok⟩
     | Ok c =>
       refine ⟨hlen, hpos, ?_⟩
       rw [hr2.2, hmodes]
 
 /-- `Layout::crd2idx` evaluates the exact colexicographical offset of its flattened `FlatLayout`,
-strictly below `cosize` for every `idx < size`. -/
+strictly below `cosize` for every `idx < size`, and characterizes every error variant so every
+valid layout whose offset fits `u64` is guaranteed to return `Ok`. -/
 theorem layout_crd2idx_spec (self : layout.Layout) (idx : U64)
     (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
     (hd_fit : (intTupleLeaves self.stride).length ≤ Usize.max) :
     layout.Layout.crd2idx self idx ⦃ r =>
       match r with
-      | .Err e => e ≠ .OutOfBounds
+      | .Err .CongruenceMismatch =>
+          (intTupleLeaves self.shape).length ≠ (intTupleLeaves self.stride).length
+      | .Err .ZeroExtent =>
+          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
+          ∃ x ∈ intTupleLeaves self.shape, x.val = 0
+      | .Err .Overflow =>
+          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
+          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
+          U64.max < crd2idxPrefix (layoutFlatModes self) idx.val (layoutFlatModes self).length
+      | .Err _ => False
       | .Ok off =>
           (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
           (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
@@ -944,21 +1057,23 @@ theorem layout_crd2idx_spec (self : layout.Layout) (idx : U64)
   intro r hr
   cases r with
   | Err e =>
-    simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-    cases e <;> simp at hr ⊢
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr ⊢
+    all_goals exact hr
   | Ok fl =>
-    obtain ⟨hlen, hpos, _, _, hmodes, hsz⟩ := hr
+    obtain ⟨hlen, hpos, hok, _, hmodes, hsz⟩ := hr
+    have hlen_fl : fl.modes.length = (layoutFlatModes self).length := by
+      change fl.modes.val.length = _; rw [hmodes]
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_mono (flat_layout_crd2idx_spec fl idx)
     intro r2 hr2
     cases r2 with
     | Err e =>
-      rcases hr2 with he | he <;> simp [he]
+      rcases hr2 with ⟨rfl, hnotok⟩ | ⟨rfl, hov⟩
+      · exact False.elim (hnotok hok)
+      · exact ⟨hlen, hpos, by rwa [hmodes, hlen_fl] at hov⟩
     | Ok off =>
       obtain ⟨_, hoff, hlt⟩ := hr2
-      have hlen_fl : fl.modes.length = (layoutFlatModes self).length := by
-        change fl.modes.val.length = _; rw [hmodes]
       refine ⟨hlen, hpos, ?_, fun hidx => ?_⟩
       · rw [hoff, hmodes, hlen_fl]
       · have h := hlt (by rwa [hsz])
@@ -1071,7 +1186,8 @@ theorem tiled_copy_tile_elements_spec (self : copy.TiledCopy) :
         simp only [core.option.Option.ok_or, WP.spec_ok]
         rw [u64_checked_mul_some hmul, hr1, hr2]
 
-/-- `TiledCopy::tv_to_tile_offset` bounds-checks `(thr_idx, val_idx)` against `(num_threads, vals_per_thread)`
+/-- `TiledCopy::tv_to_tile_offset` bounds-checks `(thr_idx, val_idx)` against `(num_threads, vals_per_thread)`,
+characterizes every error variant so valid representable coordinates are guaranteed to succeed,
 and returns the exact sum `crd2idx(thr_layout, thr_idx) + crd2idx(val_layout, val_idx)`. -/
 theorem tiled_copy_tv_to_tile_offset_spec (self : copy.TiledCopy) (thr_idx val_idx : U64)
     (hts_fit : (intTupleLeaves self.thr_layout.shape).length ≤ Usize.max)
@@ -1083,7 +1199,21 @@ theorem tiled_copy_tv_to_tile_offset_spec (self : copy.TiledCopy) (thr_idx val_i
       | .Err .OutOfBounds =>
           u64ListProd (intTupleLeaves self.thr_layout.shape) ≤ thr_idx.val ∨
           u64ListProd (intTupleLeaves self.val_layout.shape) ≤ val_idx.val
-      | .Err _ => True
+      | .Err .CongruenceMismatch =>
+          (intTupleLeaves self.thr_layout.shape).length ≠ (intTupleLeaves self.thr_layout.stride).length ∨
+          (intTupleLeaves self.val_layout.shape).length ≠ (intTupleLeaves self.val_layout.stride).length
+      | .Err .ZeroExtent =>
+          (∃ x ∈ intTupleLeaves self.thr_layout.shape, x.val = 0) ∨
+          (∃ x ∈ intTupleLeaves self.val_layout.shape, x.val = 0)
+      | .Err .Overflow =>
+          ((∀ x ∈ intTupleLeaves self.thr_layout.shape, 0 < x.val) →
+            U64.max < u64ListProd (intTupleLeaves self.thr_layout.shape)) ∨
+          ((∀ x ∈ intTupleLeaves self.val_layout.shape, 0 < x.val) →
+            U64.max < u64ListProd (intTupleLeaves self.val_layout.shape)) ∨
+          U64.max <
+            crd2idxPrefix (layoutFlatModes self.thr_layout) thr_idx.val (layoutFlatModes self.thr_layout).length +
+            crd2idxPrefix (layoutFlatModes self.val_layout) val_idx.val (layoutFlatModes self.val_layout).length
+      | .Err _ => False
       | .Ok off =>
           thr_idx.val < u64ListProd (intTupleLeaves self.thr_layout.shape) ∧
           val_idx.val < u64ListProd (intTupleLeaves self.val_layout.shape) ∧
@@ -1095,9 +1225,10 @@ theorem tiled_copy_tv_to_tile_offset_spec (self : copy.TiledCopy) (thr_idx val_i
   intro r0 hr0
   cases r0 with
   | Err e =>
+    obtain ⟨rfl, hov⟩ := hr0
     simp [core.result.Result.Insts.CoreOpsTry.branch,
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-    rw [hr0.1]; trivial
+    exact Or.inl hov
   | Ok nt =>
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     by_cases ht_oob : nt ≤ thr_idx
@@ -1110,8 +1241,9 @@ theorem tiled_copy_tv_to_tile_offset_spec (self : copy.TiledCopy) (thr_idx val_i
       intro r1 hr1
       cases r1 with
       | Err e =>
+        obtain ⟨rfl, hov⟩ := hr1
         simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-        rw [hr1.1]; trivial
+        exact Or.inr (Or.inl hov)
       | Ok nv =>
         simp only [bind_ok]
         by_cases hv_oob : nv ≤ val_idx
@@ -1124,21 +1256,27 @@ theorem tiled_copy_tv_to_tile_offset_spec (self : copy.TiledCopy) (thr_idx val_i
           intro r2 hr2
           cases r2 with
           | Err e =>
-            cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-            dsimp only at hr2; exact absurd rfl hr2
+            cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr2 ⊢
+            · exact Or.inl hr2.2
+            · exact Or.inl hr2
+            · exact Or.inr (Or.inr (by omega))
           | Ok toff =>
             simp only [bind_ok]
             apply WP.spec_bind (layout_crd2idx_spec self.val_layout val_idx hvs_fit hvd_fit)
             intro r3 hr3
             cases r3 with
             | Err e =>
-              cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-              dsimp only at hr3; exact absurd rfl hr3
+              cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr3 ⊢
+              · exact Or.inr hr3.2
+              · exact Or.inr hr3
+              · exact Or.inr (Or.inr (by omega))
             | Ok voff =>
               simp only [lift, bind_ok]
               cases hadd : U64.checked_add toff voff with
               | none =>
                 simp [core.option.Option.ok_or, WP.spec_ok]
+                have hov := u64_checked_add_none hadd
+                exact Or.inr (Or.inr (by rw [← hr2.2.2.1, ← hr3.2.2.1]; exact hov))
               | some tot =>
                 simp only [core.option.Option.ok_or, WP.spec_ok]
                 have htot := u64_checked_add_some hadd
@@ -1214,8 +1352,8 @@ private theorem tv_injective_iff_append_injective
     rw [← hi_dec, ← hj_dec, ht_eq, hv_eq]
 
 /-- `TiledCopy::is_collision_free` is sound and complete for unbounded 2D thread-value collision freedom:
-when `Ok b`, both layouts flatten to valid `FlatLayoutOk` layouts and `b = true` iff distinct
-`(thr_idx, val_idx)` coordinates map to strictly distinct tile offsets. -/
+characterizes every error variant so valid representable layouts are guaranteed to succeed, and
+when `Ok b`, `b = true` iff distinct `(thr_idx, val_idx)` pairs map to strictly distinct tile offsets. -/
 theorem tiled_copy_is_collision_free_spec (self : copy.TiledCopy)
     (hts_fit : (intTupleLeaves self.thr_layout.shape).length ≤ Usize.max)
     (htd_fit : (intTupleLeaves self.thr_layout.stride).length ≤ Usize.max)
@@ -1224,7 +1362,15 @@ theorem tiled_copy_is_collision_free_spec (self : copy.TiledCopy)
     (hcomb_fit : (layoutFlatModes self.thr_layout).length + (layoutFlatModes self.val_layout).length ≤ Usize.max) :
     copy.TiledCopy.is_collision_free self ⦃ r =>
       match r with
-      | .Err _ => True
+      | .Err .CongruenceMismatch =>
+          (intTupleLeaves self.thr_layout.shape).length ≠ (intTupleLeaves self.thr_layout.stride).length ∨
+          (intTupleLeaves self.val_layout.shape).length ≠ (intTupleLeaves self.val_layout.stride).length
+      | .Err .ZeroExtent =>
+          (∃ x ∈ intTupleLeaves self.thr_layout.shape, x.val = 0) ∨
+          (∃ x ∈ intTupleLeaves self.val_layout.shape, x.val = 0)
+      | .Err .Overflow =>
+          U64.max < modeListSpanSum (layoutFlatModes self.thr_layout ++ layoutFlatModes self.val_layout)
+      | .Err _ => False
       | .Ok b =>
           (∀ x ∈ intTupleLeaves self.thr_layout.shape, 0 < x.val) ∧
           (∀ x ∈ intTupleLeaves self.val_layout.shape, 0 < x.val) ∧
@@ -1243,17 +1389,21 @@ theorem tiled_copy_is_collision_free_spec (self : copy.TiledCopy)
   apply WP.spec_bind (layout_flatten_spec self.thr_layout hts_fit htd_fit)
   intro r1 hr1
   cases r1 with
-  | Err _ =>
-    simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+  | Err e =>
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr1 ⊢
+    · exact Or.inl hr1.2
+    · exact Or.inl hr1
   | Ok tf =>
     obtain ⟨_, ht_pos, ht_ok, _, ht_modes, ht_sz⟩ := hr1
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_bind (layout_flatten_spec self.val_layout hvs_fit hvd_fit)
     intro r2 hr2
     cases r2 with
-    | Err _ =>
-      simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+    | Err e =>
+      cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr2 ⊢
+      · exact Or.inr hr2.2
+      · exact Or.inr hr2
     | Ok vf =>
       obtain ⟨_, hv_pos, hv_ok, _, hv_modes, hv_sz⟩ := hr2
       simp only [bind_ok]
@@ -1262,14 +1412,23 @@ theorem tiled_copy_is_collision_free_spec (self : copy.TiledCopy)
         rwa [ht_modes, hv_modes]
       apply WP.spec_bind (flat_layout_beside_spec tf vf hfit_b)
       intro fl hfl
+      have hfl_eq : fl.modes.val = layoutFlatModes self.thr_layout ++ layoutFlatModes self.val_layout := by
+        rw [hfl, ht_modes, hv_modes]
+      have hfl_ok : FlatLayoutOk fl := fun m hm => by
+        rw [hfl] at hm
+        rcases List.mem_append.mp hm with h | h
+        · exact ht_ok m h
+        · exact hv_ok m h
       apply WP.spec_mono (flat_layout_is_injective_spec fl)
       intro r3 hr3
       cases r3 with
-      | Err _ => trivial
+      | Err e =>
+        cases e with
+        | ZeroExtent => exact False.elim (hr3 hfl_ok)
+        | Overflow => rw [← hfl_eq]; exact hr3.2
+        | _ => exact False.elim hr3
       | Ok b =>
         obtain ⟨_, hbij⟩ := hr3
-        have hfl_eq : fl.modes.val = layoutFlatModes self.thr_layout ++ layoutFlatModes self.val_layout := by
-          rw [hfl, ht_modes, hv_modes]
         have hfl_len : fl.modes.length = (layoutFlatModes self.thr_layout ++ layoutFlatModes self.val_layout).length := by
           change fl.modes.val.length = _; rw [hfl_eq]
         have ht_ok_m : ∀ m ∈ layoutFlatModes self.thr_layout, ModeOk m := fun m hm => ht_ok m (by simpa [ht_modes] using hm)
@@ -1280,30 +1439,118 @@ theorem tiled_copy_is_collision_free_spec (self : copy.TiledCopy)
 
 /-! ## `PackedLayout` bit/byte addressing and in-bounds storage -/
 
-/-- `PackedLayout::byte_and_bit_offset` maps `idx` to exact `(byte, bit)` with `bit < 8`,
-`byte * 8 + bit = elem_off * elemBits`, and `byte < storage_bytes` for every `idx < size`. -/
+/-- `PackedLayout::storage_bytes` characterizes every error variant (guaranteeing `Ok` whenever the
+layout is valid and `cosize * elemBits ≤ u64::MAX`) and returns exact `⌈cosize * elemBits / 8⌉`. -/
+theorem packed_layout_storage_bytes_spec (self : subbyte.PackedLayout)
+    (hs_fit : (intTupleLeaves self.layout.shape).length ≤ Usize.max)
+    (hd_fit : (intTupleLeaves self.layout.stride).length ≤ Usize.max) :
+    subbyte.PackedLayout.storage_bytes self ⦃ r =>
+      match r with
+      | .Err .CongruenceMismatch =>
+          (intTupleLeaves self.layout.shape).length ≠ (intTupleLeaves self.layout.stride).length
+      | .Err .ZeroExtent =>
+          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
+          ∃ x ∈ intTupleLeaves self.layout.shape, x.val = 0
+      | .Err .Overflow =>
+          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
+          (∀ x ∈ intTupleLeaves self.layout.shape, 0 < x.val) ∧
+          U64.max < modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem
+      | .Err _ => False
+      | .Ok bytes =>
+          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
+          (∀ x ∈ intTupleLeaves self.layout.shape, 0 < x.val) ∧
+          bytes.val = (modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem + 7) / 8 ⦄ := by
+  have heb_ge1 : 1 ≤ elemBitsNat self.elem := by cases self.elem <;> simp [elemBitsNat]
+  unfold subbyte.PackedLayout.storage_bytes
+  apply WP.spec_bind (layout_cosize_spec self.layout hs_fit hd_fit)
+  intro r1 hr1
+  cases r1 with
+  | Err e =>
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr1 ⊢
+    · exact hr1
+    · exact hr1
+    · refine ⟨hr1.1, hr1.2.1, ?_⟩
+      have h1 : modeListCosize (layoutFlatModes self.layout) * 1 ≤
+          modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem :=
+        Nat.mul_le_mul_left _ heb_ge1
+      have h2 := hr1.2.2
+      omega
+  | Ok cos =>
+    obtain ⟨hlen, hpos, hcos⟩ := hr1
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    apply WP.spec_bind (element_bits_spec self.elem)
+    intro eb heb
+    simp only [lift, bind_ok]
+    have hfrom : (core.convert.num.FromU64U32.from eb).val = elemBitsNat self.elem := by
+      have h1 : (core.convert.num.FromU64U32.from eb).val = eb.val := by scalar_tac
+      rw [h1, heb]
+    cases hmul : U64.checked_mul cos (core.convert.num.FromU64U32.from eb) with
+    | none =>
+      simp [core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+      have hov := u64_checked_mul_none hmul
+      rw [hcos, hfrom] at hov
+      exact ⟨hlen, hpos, hov⟩
+    | some bits =>
+      have hbits := u64_checked_mul_some hmul
+      simp only [core.option.Option.ok_or, bind_ok]
+      step as ⟨bytes, hbytes⟩
+      refine ⟨hlen, hpos, ?_⟩
+      rw [hbytes, Nat.ceilDiv_eq_add_pred_div, hbits, hcos, hfrom]
+      rfl
+
+/-- `PackedLayout::byte_and_bit_offset` characterizes every error variant (guaranteeing `Ok` on
+every valid layout whose bit offset fits `u64`), maps `idx` to exact `(byte, bit)` with `bit < 8`
+and `byte * 8 + bit = crd2idx * elemBits`, and proves for every `idx < size` that `byte` stays
+strictly below both the closed-form byte footprint and the `Ok` result of `PackedLayout::storage_bytes`
+whenever `cosize * elemBits ≤ u64::MAX`. -/
 theorem packed_layout_byte_and_bit_offset_spec (self : subbyte.PackedLayout) (idx : U64)
     (hs_fit : (intTupleLeaves self.layout.shape).length ≤ Usize.max)
     (hd_fit : (intTupleLeaves self.layout.stride).length ≤ Usize.max) :
     subbyte.PackedLayout.byte_and_bit_offset self idx ⦃ r =>
       match r with
-      | .Err _ => True
+      | .Err .CongruenceMismatch =>
+          (intTupleLeaves self.layout.shape).length ≠ (intTupleLeaves self.layout.stride).length
+      | .Err .ZeroExtent =>
+          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
+          ∃ x ∈ intTupleLeaves self.layout.shape, x.val = 0
+      | .Err .Overflow =>
+          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
+          (∀ x ∈ intTupleLeaves self.layout.shape, 0 < x.val) ∧
+          U64.max < crd2idxPrefix (layoutFlatModes self.layout) idx.val (layoutFlatModes self.layout).length *
+            elemBitsNat self.elem
+      | .Err _ => False
       | .Ok p =>
+          (intTupleLeaves self.layout.shape).length = (intTupleLeaves self.layout.stride).length ∧
+          (∀ x ∈ intTupleLeaves self.layout.shape, 0 < x.val) ∧
           p.2.val < 8 ∧
           p.1.val * 8 + p.2.val =
             crd2idxPrefix (layoutFlatModes self.layout) idx.val (layoutFlatModes self.layout).length *
               elemBitsNat self.elem ∧
           (idx.val < u64ListProd (intTupleLeaves self.layout.shape) →
-            p.1.val < (modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem + 7) / 8) ⦄ := by
+            p.1.val < (modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem + 7) / 8 ∧
+            (modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem ≤ U64.max →
+              subbyte.PackedLayout.storage_bytes self ⦃ rsb => ∃ sb, rsb = .Ok sb ∧ p.1.val < sb.val ⦄)) ⦄ := by
+  have heb_ge1 : 1 ≤ elemBitsNat self.elem := by cases self.elem <;> simp [elemBitsNat]
   unfold subbyte.PackedLayout.byte_and_bit_offset
   apply WP.spec_bind (layout_crd2idx_spec self.layout idx hs_fit hd_fit)
   intro r1 hr1
   cases r1 with
-  | Err _ =>
-    simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+  | Err e =>
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr1 ⊢
+    · exact hr1
+    · exact hr1
+    · refine ⟨hr1.1, hr1.2.1, ?_⟩
+      have h1 : crd2idxPrefix (layoutFlatModes self.layout) idx.val (layoutFlatModes self.layout).length * 1 ≤
+          crd2idxPrefix (layoutFlatModes self.layout) idx.val (layoutFlatModes self.layout).length *
+            elemBitsNat self.elem :=
+        Nat.mul_le_mul_left _ heb_ge1
+      have h2 := hr1.2.2
+      omega
   | Ok elem_off =>
-    obtain ⟨_, _, hoff, hlt_cos⟩ := hr1
+    obtain ⟨hlen, hpos, hoff, hlt_cos⟩ := hr1
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_bind (element_bits_spec self.elem)
     intro eb heb
@@ -1315,6 +1562,9 @@ theorem packed_layout_byte_and_bit_offset_spec (self : subbyte.PackedLayout) (id
     | none =>
       simp [core.option.Option.ok_or,
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+      have hov := u64_checked_mul_none hmul
+      rw [hoff, hfrom] at hov
+      exact ⟨hlen, hpos, hov⟩
     | some bit_off =>
       have hbit := u64_checked_mul_some hmul
       simp only [core.option.Option.ok_or, bind_ok]
@@ -1331,8 +1581,7 @@ theorem packed_layout_byte_and_bit_offset_spec (self : subbyte.PackedLayout) (id
         have h := Nat.div_add_mod bit_off.val 8
         change bit_off.val / 8 * 8 + bit_off.val % 8 = bit_off.val
         omega
-      have heb_pos : 0 < elemBitsNat self.elem := by cases self.elem <;> simp [elemBitsNat]
-      refine ⟨by dsimp only; omega, by dsimp only; rw [hdivmod, hbit, hoff, hfrom], fun hidx => ?_⟩
+      refine ⟨hlen, hpos, by dsimp only; omega, by dsimp only; rw [hdivmod, hbit, hoff, hfrom], fun hidx => ?_⟩
       dsimp only
       have he_lt := hlt_cos hidx
       have hbit_lt : bit_off.val < modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem := by
@@ -1342,42 +1591,21 @@ theorem packed_layout_byte_and_bit_offset_spec (self : subbyte.PackedLayout) (id
           Nat.mul_le_mul_right _ (by omega)
         rw [Nat.add_mul, Nat.one_mul] at h1
         omega
-      omega
-
-/-- `PackedLayout::storage_bytes` returns exact `⌈cosize(layout) * elemBits / 8⌉`. -/
-theorem packed_layout_storage_bytes_spec (self : subbyte.PackedLayout)
-    (hs_fit : (intTupleLeaves self.layout.shape).length ≤ Usize.max)
-    (hd_fit : (intTupleLeaves self.layout.stride).length ≤ Usize.max) :
-    subbyte.PackedLayout.storage_bytes self ⦃ r =>
-      match r with
-      | .Err _ => True
-      | .Ok bytes =>
-          bytes.val = (modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem + 7) / 8 ⦄ := by
-  unfold subbyte.PackedLayout.storage_bytes
-  apply WP.spec_bind (layout_cosize_spec self.layout hs_fit hd_fit)
-  intro r1 hr1
-  cases r1 with
-  | Err _ =>
-    simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-  | Ok cos =>
-    obtain ⟨_, _, hcos⟩ := hr1
-    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
-    apply WP.spec_bind (element_bits_spec self.elem)
-    intro eb heb
-    simp only [lift, bind_ok]
-    have hfrom : (core.convert.num.FromU64U32.from eb).val = elemBitsNat self.elem := by
-      have h1 : (core.convert.num.FromU64U32.from eb).val = eb.val := by scalar_tac
-      rw [h1, heb]
-    cases hmul : U64.checked_mul cos (core.convert.num.FromU64U32.from eb) with
-    | none =>
-      simp [core.option.Option.ok_or,
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-    | some bits =>
-      have hbits := u64_checked_mul_some hmul
-      simp only [core.option.Option.ok_or, bind_ok]
-      step as ⟨bytes, hbytes⟩
-      rw [hbytes, Nat.ceilDiv_eq_add_pred_div, hbits, hcos, hfrom]
-      rfl
+      have hbyte_lt : byte.val < (modeListCosize (layoutFlatModes self.layout) * elemBitsNat self.elem + 7) / 8 := by
+        omega
+      refine ⟨hbyte_lt, fun hfit_sb => ?_⟩
+      apply WP.spec_mono (packed_layout_storage_bytes_spec self hs_fit hd_fit)
+      intro rsb hrsb
+      cases rsb with
+      | Err e =>
+        cases e with
+        | ZeroExtent =>
+          obtain ⟨_, x, hx, hx0⟩ := hrsb
+          have := hpos x hx; omega
+        | CongruenceMismatch => exact False.elim (hrsb hlen)
+        | Overflow => have := hrsb.2.2; omega
+        | _ => exact False.elim hrsb
+      | Ok sb =>
+        exact ⟨sb, rfl, by rw [hrsb.2.2]; exact hbyte_lt⟩
 
 end Rime.Cute

@@ -750,31 +750,38 @@ impl IntTuple {
         }
     }
 
-    fn size_slice(items: &[Self], idx: usize, acc: u64) -> Result<u64, LayoutError> {
-        if idx >= items.len() {
+    fn size_range(items: &[Self], lo: usize, hi: usize, acc: u64) -> Result<u64, LayoutError> {
+        let len = hi - lo;
+        if len == 0 {
             return Ok(acc);
         }
-        let sub = items[idx].size()?;
-        let next = acc.checked_mul(sub).ok_or(LayoutError::Overflow)?;
-        Self::size_slice(items, idx + 1, next)
+        if len == 1 {
+            let sub = items[lo].size()?;
+            return acc.checked_mul(sub).ok_or(LayoutError::Overflow);
+        }
+        let mid = lo + len / 2;
+        let acc = Self::size_range(items, lo, mid, acc)?;
+        Self::size_range(items, mid, hi, acc)
     }
 
     /// Product of all leaf values.
     pub fn size(&self) -> Result<u64, LayoutError> {
         match self {
             Self::Leaf(v) => Ok(*v),
-            Self::Tuple(v) => Self::size_slice(v, 0, 1),
+            Self::Tuple(v) => Self::size_range(v, 0, v.len(), 1),
         }
     }
 
-    fn is_congruent_slices(a: &[Self], b: &[Self], idx: usize) -> bool {
-        if idx >= a.len() {
+    fn is_congruent_range(a: &[Self], b: &[Self], lo: usize, hi: usize) -> bool {
+        let len = hi - lo;
+        if len == 0 {
             return true;
         }
-        if !a[idx].is_congruent(&b[idx]) {
-            return false;
+        if len == 1 {
+            return a[lo].is_congruent(&b[lo]);
         }
-        Self::is_congruent_slices(a, b, idx + 1)
+        let mid = lo + len / 2;
+        Self::is_congruent_range(a, b, lo, mid) && Self::is_congruent_range(a, b, mid, hi)
     }
 
     /// Whether two `IntTuple` trees have identical nesting structure.
@@ -782,25 +789,31 @@ impl IntTuple {
         match (self, other) {
             (Self::Leaf(_), Self::Leaf(_)) => true,
             (Self::Tuple(a), Self::Tuple(b)) => {
-                a.len() == b.len() && Self::is_congruent_slices(a, b, 0)
+                a.len() == b.len() && Self::is_congruent_range(a, b, 0, a.len())
             }
             _ => false,
         }
     }
 
-    fn flatten_slice(items: &[Self], idx: usize, out: &mut Vec<u64>) {
-        if idx >= items.len() {
+    fn flatten_range(items: &[Self], lo: usize, hi: usize, out: &mut Vec<u64>) {
+        let len = hi - lo;
+        if len == 0 {
             return;
         }
-        items[idx].flatten(out);
-        Self::flatten_slice(items, idx + 1, out);
+        if len == 1 {
+            items[lo].flatten(out);
+            return;
+        }
+        let mid = lo + len / 2;
+        Self::flatten_range(items, lo, mid, out);
+        Self::flatten_range(items, mid, hi, out);
     }
 
     /// Flattens leaves in colexicographical left-to-right order.
     pub fn flatten(&self, out: &mut Vec<u64>) {
         match self {
             Self::Leaf(v) => out.push(*v),
-            Self::Tuple(items) => Self::flatten_slice(items, 0, out),
+            Self::Tuple(items) => Self::flatten_range(items, 0, items.len(), out),
         }
     }
 }
@@ -1246,5 +1259,24 @@ mod tests {
         let strided = mesh.select(&[1]).unwrap();
         assert_eq!(strided.contiguous_stride().unwrap(), Some(3));
         assert!(!strided.is_contiguous().unwrap());
+    }
+
+    #[test]
+    fn wide_int_tuple_uses_logarithmic_depth_and_preserves_left_first_overflow() {
+        let wide_a = IntTuple::Tuple(vec![IntTuple::Leaf(1); 16_384]);
+        let wide_b = IntTuple::Tuple(vec![IntTuple::Leaf(1); 16_384]);
+        assert!(wide_a.is_congruent(&wide_b));
+        assert_eq!(wide_a.size().unwrap(), 1);
+        let mut flat = Vec::new();
+        wide_a.flatten(&mut flat);
+        assert_eq!(flat.len(), 16_384);
+        assert!(flat.iter().all(|&x| x == 1));
+        // Left-first checked accumulation overflows before encountering a trailing zero.
+        let left_ovf = IntTuple::Tuple(vec![
+            IntTuple::Leaf(u64::MAX),
+            IntTuple::Leaf(2),
+            IntTuple::Leaf(0),
+        ]);
+        assert_eq!(left_ovf.size(), Err(LayoutError::Overflow));
     }
 }

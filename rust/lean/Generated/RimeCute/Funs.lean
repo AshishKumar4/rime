@@ -127,34 +127,40 @@ def copy.CopyAtom.bytes_per_thread
 
 mutual
 
-/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::size_slice]:
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::size_range]:
     Source: 'crates/rime-cute/src/layout.rs' -/
-def layout.IntTuple.size_slice
-  (items : Slice layout.IntTuple) (idx : Std.Usize) (acc : Std.U64) :
+def layout.IntTuple.size_range
+  (items : Slice layout.IntTuple) (lo : Std.Usize) (hi : Std.Usize)
+  (acc : Std.U64) :
   Result (core.result.Result Std.U64 layout.LayoutError)
   := do
-  let i := Slice.len items
-  if idx >= i
+  let len ← hi - lo
+  if len = 0#usize
   then ok (core.result.Result.Ok acc)
   else
-    let it ← Slice.index_usize items idx
-    let r ← layout.IntTuple.size it
-    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let o ← lift (U64.checked_mul acc val)
-      let r1 ← core.option.Option.ok_or o layout.LayoutError.Overflow
-      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let i1 ← idx + 1#usize
-        layout.IntTuple.size_slice items i1 val1
+    if len = 1#usize
+    then
+      let it ← Slice.index_usize items lo
+      let r ← layout.IntTuple.size it
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let o ← lift (U64.checked_mul acc val)
+        core.option.Option.ok_or o layout.LayoutError.Overflow
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           Std.U64 (core.convert.FromSame layout.LayoutError) residual
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        Std.U64 (core.convert.FromSame layout.LayoutError) residual
+    else
+      let i ← len / 2#usize
+      let mid ← lo + i
+      let r ← layout.IntTuple.size_range items lo mid acc
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        layout.IntTuple.size_range items mid hi val
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Std.U64 (core.convert.FromSame layout.LayoutError) residual
 partial_fixpoint
 
 /-- [rime_cute::layout::{rime_cute::layout::IntTuple}::size]:
@@ -168,7 +174,8 @@ def layout.IntTuple.size
   | layout.IntTuple.Leaf v => ok (core.result.Result.Ok v)
   | layout.IntTuple.Tuple v =>
     let s := alloc.vec.Vec.deref v
-    layout.IntTuple.size_slice s 0#usize 1#u64
+    let i := alloc.vec.Vec.len v
+    layout.IntTuple.size_range s 0#usize i 1#u64
 partial_fixpoint
 
 end
@@ -250,21 +257,25 @@ def copy.TiledCopy.tile_elements
 
 mutual
 
-/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::flatten_slice]:
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::flatten_range]:
     Source: 'crates/rime-cute/src/layout.rs' -/
-def layout.IntTuple.flatten_slice
-  (items : Slice layout.IntTuple) (idx : Std.Usize)
+def layout.IntTuple.flatten_range
+  (items : Slice layout.IntTuple) (lo : Std.Usize) (hi : Std.Usize)
   (out : alloc.vec.Vec Std.U64) :
   Result (alloc.vec.Vec Std.U64)
   := do
-  let i := Slice.len items
-  if idx >= i
+  let len ← hi - lo
+  if len = 0#usize
   then ok out
   else
-    let it ← Slice.index_usize items idx
-    let out1 ← layout.IntTuple.flatten it out
-    let i1 ← idx + 1#usize
-    layout.IntTuple.flatten_slice items i1 out1
+    if len = 1#usize
+    then let it ← Slice.index_usize items lo
+         layout.IntTuple.flatten it out
+    else
+      let i ← len / 2#usize
+      let mid ← lo + i
+      let out1 ← layout.IntTuple.flatten_range items lo mid out
+      layout.IntTuple.flatten_range items mid hi out1
 partial_fixpoint
 
 /-- [rime_cute::layout::{rime_cute::layout::IntTuple}::flatten]:
@@ -278,7 +289,8 @@ def layout.IntTuple.flatten
   | layout.IntTuple.Leaf v => alloc.vec.Vec.push out v
   | layout.IntTuple.Tuple items =>
     let s := alloc.vec.Vec.deref items
-    layout.IntTuple.flatten_slice s 0#usize out
+    let i := alloc.vec.Vec.len items
+    layout.IntTuple.flatten_range s 0#usize i out
 partial_fixpoint
 
 end
@@ -3447,23 +3459,29 @@ def layout.AxisProjection.project
 
 mutual
 
-/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent_slices]:
+/-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent_range]:
     Source: 'crates/rime-cute/src/layout.rs' -/
-def layout.IntTuple.is_congruent_slices
-  (a : Slice layout.IntTuple) (b : Slice layout.IntTuple) (idx : Std.Usize) :
+def layout.IntTuple.is_congruent_range
+  (a : Slice layout.IntTuple) (b : Slice layout.IntTuple) (lo : Std.Usize)
+  (hi : Std.Usize) :
   Result Bool
   := do
-  let i := Slice.len a
-  if idx >= i
+  let len ← hi - lo
+  if len = 0#usize
   then ok true
   else
-    let it ← Slice.index_usize a idx
-    let it1 ← Slice.index_usize b idx
-    let b1 ← layout.IntTuple.is_congruent it it1
-    if b1
-    then let i1 ← idx + 1#usize
-         layout.IntTuple.is_congruent_slices a b i1
-    else ok false
+    if len = 1#usize
+    then
+      let it ← Slice.index_usize a lo
+      let it1 ← Slice.index_usize b lo
+      layout.IntTuple.is_congruent it it1
+    else
+      let i ← len / 2#usize
+      let mid ← lo + i
+      let b1 ← layout.IntTuple.is_congruent_range a b lo mid
+      if b1
+      then layout.IntTuple.is_congruent_range a b mid hi
+      else ok false
 partial_fixpoint
 
 /-- [rime_cute::layout::{rime_cute::layout::IntTuple}::is_congruent]:
@@ -3486,7 +3504,8 @@ def layout.IntTuple.is_congruent
       then
         let s := alloc.vec.Vec.deref a
         let s1 := alloc.vec.Vec.deref b
-        layout.IntTuple.is_congruent_slices s s1 0#usize
+        let i2 := alloc.vec.Vec.len a
+        layout.IntTuple.is_congruent_range s s1 0#usize i2
       else ok false
 partial_fixpoint
 

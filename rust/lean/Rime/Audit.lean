@@ -785,10 +785,10 @@ def guarantees : List Guarantee := [
     domain := "every hierarchical Layout: exact product of shape leaves with Overflow iff product > u64::MAX on positive shapes" },
   { entry := `rime_cute.layout.Layout.cosize,
     proof := `Rime.Cute.layout_cosize_spec
-    domain := "every hierarchical Layout with leaf counts <= Usize.max: exact flattened cosize on Ok" },
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts) with exact flattened cosize" },
   { entry := `rime_cute.layout.Layout.crd2idx,
     proof := `Rime.Cute.layout_crd2idx_spec
-    domain := "every hierarchical Layout with leaf counts <= Usize.max and flat index: exact flattened colexicographical offset strictly below cosize for all idx < size" },
+    domain := "every hierarchical Layout with leaf counts <= Usize.max and flat index: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts) and flattened offset strictly below cosize for all idx < size" },
   { entry := `rime_cute.copy.TiledCopy.new,
     proof := `Rime.Cute.tiled_copy_new_spec
     domain := "every CopyAtom, thr_layout, val_layout: accepts iff both sizes fit u64 (exact on positive shapes)" },
@@ -803,17 +803,18 @@ def guarantees : List Guarantee := [
     domain := "every TiledCopy: exact num_threads * vals_per_thread product or Overflow" },
   { entry := `rime_cute.copy.TiledCopy.tv_to_tile_offset,
     proof := `Rime.Cute.tiled_copy_tv_to_tile_offset_spec
-    domain := "every TiledCopy with leaf counts <= Usize.max and (thr_idx, val_idx): exact sum crd2idx(thr_layout, thr_idx) + crd2idx(val_layout, val_idx) inside [0, num_threads) x [0, vals_per_thread)" },
+    domain := "every TiledCopy with leaf counts <= Usize.max and (thr_idx, val_idx): exact OutOfBounds/CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable coordinates) and exact sum crd2idx(thr_layout, thr_idx) + crd2idx(val_layout, val_idx)" },
   { entry := `rime_cute.copy.TiledCopy.is_collision_free,
     proof := `Rime.Cute.tiled_copy_is_collision_free_spec
-    domain := "every TiledCopy with leaf and combined mode counts <= Usize.max: Ok b proves positive shapes and b = true iff distinct (thr_idx, val_idx) pairs in [0, num_threads) x [0, vals_per_thread) map to strictly distinct tile offsets"
+    domain := "every TiledCopy with leaf and combined mode counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts) and b = true iff distinct (thr_idx, val_idx) pairs map to strictly distinct tile offsets"
     trusts := [`core.num.U64.abs_diff] },
   { entry := `rime_cute.subbyte.PackedLayout.byte_and_bit_offset,
     proof := `Rime.Cute.packed_layout_byte_and_bit_offset_spec
-    domain := "every PackedLayout with leaf counts <= Usize.max and flat index: exact (byte, bit) with bit < 8, byte*8 + bit = crd2idx*elemBits, and byte < storage_bytes for every idx < size" },
+    domain := "every PackedLayout with leaf counts <= Usize.max and flat index: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts), exact (byte, bit) with bit < 8 and byte*8 + bit = crd2idx*elemBits, and for every idx < size when cosize*elemBits <= u64::MAX proves storage_bytes succeeds with byte < storage_bytes"
+    runs := [`rime_cute.subbyte.PackedLayout.storage_bytes] },
   { entry := `rime_cute.subbyte.PackedLayout.storage_bytes,
     proof := `Rime.Cute.packed_layout_storage_bytes_spec
-    domain := "every PackedLayout with leaf counts <= Usize.max: exact ceil(cosize * elemBits / 8) byte footprint" },
+    domain := "every PackedLayout with leaf counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid layouts with cosize*elemBits <= u64::MAX) and exact ceil(cosize * elemBits / 8) byte footprint" },
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
   { entry := `rime_cute.swizzle.Swizzle.apply_u64,
     proof := `Rime.Ptx.swizzle_addresses
