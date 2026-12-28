@@ -2042,7 +2042,7 @@ fn product_price<E>(
     if zero_a_bytes > 0 {
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
         if let Some(shared_rate) = target.core_rates().shared {
-            let launched_ctas = if plan.persistent {
+            let launched_ctas = if plan.persistent && !plan.uses_clc {
                 u64::from(plan.active_ctas)
             } else {
                 u64::try_from(geometry.0).unwrap_or(1)
@@ -8787,14 +8787,50 @@ mod tests {
         assert_eq!((p_kn64_24k.tile_m, p_kn64_24k.tile_n, p_kn64_24k.tile_k, p_kn64_24k.stages, p_kn64_24k.splits), (128, 224, 64, 4, 4));
         let p_kn128_6k = pair_b300(128, 4096, 6144, true);
         assert_eq!((p_kn128_6k.tile_m, p_kn128_6k.tile_n, p_kn128_6k.tile_k, p_kn128_6k.stages, p_kn128_6k.splits), (128, 128, 128, 3, 3));
-        let pinned_s2 = cheapest_gemm_request_for_layout(
+        let saw_deeper = std::cell::Cell::new(false);
+        let deferred_s2 = cheapest_gemm_request_for_layout(
             GemmPlanRequest {
                 persistent: true, uses_pdl: false, requested_tile_m: 128, requested_tile_n: 200,
-                requested_tile_k: 128, ..request(64, 4096, 12288).fp32_sums()
+                ..request(64, 4096, 12288).fp32_sums()
             },
-            &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+            &b300,
+            (false, 1),
+            GemmReads::NONE,
+            |plan, _| {
+                if plan.stages >= 3 {
+                    saw_deeper.set(true);
+                }
+                if plan.cluster_ctas == 1 && plan.tile_k == 128 && plan.stages == 2 {
+                    Ok(())
+                } else {
+                    Err(GemmPlanError::TileUnsupportedOnFamily)
+                }
+            },
         )
-        .expect("deferred single-CTA 2-stage ring must stay reachable when pinned tile only fits 2 stages");
-        assert_eq!(pinned_s2.1.stages, 2);
+        .expect("deferred single-CTA 2-stage ring must stay reachable when pass-1 deeper rings are rejected");
+        assert!(saw_deeper.get(), "pass 1 must evaluate and reject deeper >=3-stage candidates before pass 2");
+        assert_eq!((deferred_s2.1.tile_k, deferred_s2.1.stages, deferred_s2.1.cluster_ctas), (128, 2, 1));
+
+        // CLC dynamic launches run the full tile grid (`geometry.0`), not static `active_ctas`, so
+        // multi-wave CLC short-M prologue pricing scales with full grid waves rather than 1 wave.
+        let clc_req = GemmPlanRequest {
+            persistent: true, uses_clc: true, uses_pdl: false,
+            requested_tile_m: 128, requested_tile_n: 64, requested_tile_k: 64, requested_splits: 1,
+            ..request(64, 16384, 1024)
+        };
+        let stat_req = GemmPlanRequest { uses_clc: false, ..clc_req };
+        let clc_plan = crate::codegen::gemm::plan::derive_gemm_plan(clc_req, b300).unwrap();
+        let stat_plan = crate::codegen::gemm::plan::derive_gemm_plan(stat_req, b300).unwrap();
+        let zero_only = |req: &GemmPlanRequest, plan: &GemmLaunchPlan| {
+            product_price(req, plan, &b300, false, (GemmReads::NONE, Hooks::default()), (false, false), |_, _, _, _| Ok::<f64, ()>(0.0))
+                .unwrap()
+                .unwrap()
+        };
+        let clc_z = zero_only(&clc_req, &clc_plan);
+        let stat_z = zero_only(&stat_req, &stat_plan);
+        assert!(
+            clc_z > stat_z * 1.5,
+            "CLC full-grid (256 tiles = 2 waves/SM) must charge 2x static persistent (148 CTAs = 1 wave/SM): clc={clc_z:?} stat={stat_z:?}",
+        );
     }
 }
