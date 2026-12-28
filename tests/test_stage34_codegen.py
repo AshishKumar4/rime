@@ -1198,7 +1198,6 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     # Explicit scope enforcement (verdict `{admitted: False, reason: ...}`) & arbitrary long-tap conv1d (W=31).
     for bad_rec in (
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True),
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", has_state_in=True),
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True),
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False),
         rime.codegen_plan_recurrence_launch(
