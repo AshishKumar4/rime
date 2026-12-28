@@ -6680,20 +6680,30 @@ mod tests {
 
         // 1. Large K=8192 `mask_output=true` with `has_keep=true` must emit and pass full
         //    protocol audit across Hopper/Blackwell (no unreachable duplicate scalar ballot loop).
-        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
-            let _ = emit_top_k_mask_ptx(TopKMaskSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::F32,
-                top_k: 8192,
-                emit_indices: false,
-                emit_values: false,
-                has_keep: true,
-                mask_output: true,
-                uses_pdl: false,
-                threads_per_block: 0,
-            })
-            .expect("radix top_k_mask k=8192 mask_output must pass audit");
-        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a]
+                .into_iter()
+                .map(|sm| {
+                    scope.spawn(move || {
+                        let _ = emit_top_k_mask_ptx(TopKMaskSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::F32,
+                            top_k: 8192,
+                            emit_indices: false,
+                            emit_values: false,
+                            has_keep: true,
+                            mask_output: true,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                        })
+                        .expect("radix top_k_mask k=8192 mask_output must pass audit");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("radix top_k_mask k=8192 audit worker panicked");
+            }
+        });
 
         // 2. Behavioral PTX evaluation for 3-byte tail without `keep` (`cols=67, k=17`) and
         //    1-byte tail with `keep` (`cols=73, k=17`) under ties and `mask_output=true`.

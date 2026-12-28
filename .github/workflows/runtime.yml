@@ -134,8 +134,8 @@ jobs:
             echo "launch_cache_dirty=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Save rolling runtime Cargo target on main
-        if: github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true'
+      - name: Save rolling runtime Cargo target on main or initial seed
+        if: (github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true') || steps.runtime-target.outputs.cache-matched-key == ''
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target-runtime

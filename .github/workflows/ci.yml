@@ -172,8 +172,8 @@ jobs:
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
 
-      - name: Save rolling Rust clippy target on main
-        if: github.ref == 'refs/heads/main' && steps.clippy-target.outputs.cache-hit != 'true'
+      - name: Save rolling Rust clippy target on main or initial seed
+        if: (github.ref == 'refs/heads/main' && steps.clippy-target.outputs.cache-hit != 'true') || steps.clippy-target.outputs.cache-matched-key == ''
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target
@@ -234,11 +234,13 @@ jobs:
 
       - id: bundle
         name: Build and enumerate workspace test binaries once
+        env:
+          TARGET_MATCHED: ${{ steps.tests-target.outputs.cache-matched-key }}
         run: |
           name="rust-test-bundle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "name=$name" >> "$GITHUB_OUTPUT"
           prune_flag=""
-          if [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
+          if [ "${GITHUB_REF:-}" = "refs/heads/main" ] || [ -z "$TARGET_MATCHED" ]; then
             prune_flag="--prune-target"
           fi
           python3 tools/ci/test_bundle.py build \
@@ -256,8 +258,8 @@ jobs:
           compression-level: 0
           retention-days: 3
 
-      - name: Save rolling Rust test target on main
-        if: github.ref == 'refs/heads/main' && steps.tests-target.outputs.cache-hit != 'true'
+      - name: Save rolling Rust test target on main or initial seed
+        if: (github.ref == 'refs/heads/main' && steps.tests-target.outputs.cache-hit != 'true') || steps.tests-target.outputs.cache-matched-key == ''
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/rust/target

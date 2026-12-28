@@ -4202,6 +4202,29 @@ mod tests {
     /// of 48, each chunk's cumulative decays a head's, a key dimension's or none, read after each token's update,
     /// before it (`ChunkReadout::Before`: the scores before the diagonal, each query decayed to its token's before;
     /// with each token's own write weighed in the diagonal, `ChunkRecurrenceBwdSpec::own`, RWKV6's bonus) and apart
+    fn chunk_decays(
+        heads: usize,
+        t: usize,
+        c: usize,
+        per_token: usize,
+        draw: &mut impl FnMut() -> f64,
+    ) -> Vec<f32> {
+        let mut g = vec![0.0f32; heads * t * per_token];
+        for h in 0..heads {
+            for d in 0..per_token {
+                let mut sum = 0.0f32;
+                for i in 0..t {
+                    if i % c == 0 {
+                        sum = 0.0;
+                    }
+                    sum -= (0.02 + 0.1 * draw()) as f32;
+                    g[(h * t + i) * per_token + d] = sum;
+                }
+            }
+        }
+        g
+    }
+
     /// from each group of two tokens' writes; within the bf16 rounding its tensor cores read (the entering
     /// state, the decayed queries, the scores). Each over its tokens in turn, then packed documents starting within
     /// its chunks (`DOCUMENTS`): a query reading its document's writes alone and the entering state only in its
@@ -4228,22 +4251,7 @@ mod tests {
         let laid_own = f32_bytes(&own);
         let families: Vec<_> = [(DecayKind::None, 0), (DecayKind::PerHead, 1), (DecayKind::PerKeyDim, dk)]
             .into_iter()
-            .map(|(decay, per_token)| {
-                let mut g = vec![0.0f32; heads * t * per_token];
-                for h in 0..heads {
-                    for d in 0..per_token {
-                        let mut sum = 0.0f32;
-                        for i in 0..t {
-                            if i % c == 0 {
-                                sum = 0.0;
-                            }
-                            sum -= (0.02 + 0.1 * draw()) as f32;
-                            g[(h * t + i) * per_token + d] = sum;
-                        }
-                    }
-                }
-                (decay, per_token, g)
-            })
+            .map(|(decay, per_token)| (decay, per_token, chunk_decays(heads, t, c, per_token, &mut draw)))
             .collect();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -4458,19 +4466,7 @@ mod tests {
         let families: Vec<_> = [(DecayKind::PerHead, 1), (DecayKind::PerKeyDim, dk)]
             .into_iter()
             .map(|(decay, per_token)| {
-                let mut g = vec![0.0f32; heads * t * per_token];
-                for h in 0..heads {
-                    for d in 0..per_token {
-                        let mut sum = 0.0f32;
-                        for i in 0..t {
-                            if i % c == 0 {
-                                sum = 0.0;
-                            }
-                            sum -= (0.02 + 0.1 * draw()) as f32;
-                            g[(h * t + i) * per_token + d] = sum;
-                        }
-                    }
-                }
+                let g = chunk_decays(heads, t, c, per_token, &mut draw);
                 let laid_g = f32_bytes(&tokens(&g, HEADS, t, per_token));
                 (decay, per_token, g, laid_g)
             })

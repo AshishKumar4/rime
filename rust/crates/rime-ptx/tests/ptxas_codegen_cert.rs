@@ -135,6 +135,42 @@ impl Drop for PtxasPermit<'_> {
 }
 
 impl Report {
+    fn merge(&mut self, other: Report) {
+        self.failures.extend(other.failures);
+        self.pending.extend(other.pending);
+    }
+
+    fn par_each<T: Sync>(&mut self, items: &[T], body: impl Fn(&T, &mut Report) + Sync) {
+        if items.is_empty() {
+            return;
+        }
+        let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let workers = cores.min(items.len());
+        let next = AtomicUsize::new(0);
+        let parts: Vec<Report> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next = &next;
+                    let body = &body;
+                    scope.spawn(move || {
+                        let mut local = Report::default();
+                        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            body(item, &mut local);
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("certify worker thread panicked"))
+                .collect()
+        });
+        for part in parts {
+            self.merge(part);
+        }
+    }
+
     fn flush(&mut self, ptxas: &Path, scratch: &Path) {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
@@ -760,9 +796,11 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_fwd_1cta_sm103a", TargetSm::Sm103a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_sm120a", TargetSm::Sm120a, 64, 64, 64, 2, 1, false, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, stages, cluster, g2, swz) in fwd_cases {
+    report.par_each(&fwd_cases, |&(label, sm, bq, bkv, hd, stages, cluster, g2, swz), out| {
+        let mut report = Report::default();
+        (|| {
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -923,7 +961,7 @@ ptxas: &Path, version: Version) -> Report {
         // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
         // each its own scales of its query and keys, quantized.
         if g2 {
-            continue;
+            return;
         }
         let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
         for (form, surface, splits) in [
@@ -1145,7 +1183,9 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_decode: {e}"));
             check_clean_cubin(&format!("{label}_mla_decode"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
-    }
+        })();
+        out.merge(report);
+    });
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
         let fp8_bkv16 = AttentionCodegenSpec {
@@ -1190,9 +1230,11 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, swz) in bwd_cases {
+    report.par_each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz), out| {
+        let mut report = Report::default();
+        (|| {
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -1791,7 +1833,9 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(label, &generated, TargetSm::Sm120a, &spec.symbol, ptxas, &scratch, &mut report);
         }
-    }
+        })();
+        out.merge(report);
+    });
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
     // of a separable bias's columns, summed in the order of the warps.
     for (label, sm) in [("attn_bwd_square_sm100a", TargetSm::Sm100a), ("attn_bwd_square_sm103a", TargetSm::Sm103a)] {
@@ -2724,16 +2768,20 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         requested_stages: 0,
         requested_splits: 0,
     };
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.par_each(
+        &[
+            TargetSm::Sm80,
+            TargetSm::Sm89,
+            TargetSm::Sm90a,
+            TargetSm::Sm100a,
+            TargetSm::Sm103a,
+            TargetSm::Sm120a,
+        ],
+        |&sm, out| {
+        let mut report = Report::default();
+        (|| {
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return;
         }
         let pdl = matches!(
             sm,
@@ -4294,7 +4342,9 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
             }
         }
-    }
+        })();
+        out.merge(report);
+    });
     if ptxas_supports_target(version, TargetSm::Sm86) {
         // A10 (sm_86) wide vocabulary head planned through the cost search must emit a 0 B spill cubin.
         let vocab_head_sm86 = emit_stage4_gemm_ptx(Stage4GemmSpec {
@@ -4663,16 +4713,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
     let mut report = Report::default();
 
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.par_each(
+        &[
+            TargetSm::Sm80,
+            TargetSm::Sm89,
+            TargetSm::Sm90a,
+            TargetSm::Sm100a,
+            TargetSm::Sm103a,
+            TargetSm::Sm120a,
+        ],
+        |&sm, out| {
+        let mut report = Report::default();
+        (|| {
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return;
         }
         let pdl = matches!(
             sm,
@@ -5162,7 +5216,9 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-    }
+        })();
+        out.merge(report);
+    });
     report
 }
 
@@ -5341,16 +5397,20 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             scalars: Vec::new(),
         },
     ));
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.par_each(
+        &[
+            TargetSm::Sm80,
+            TargetSm::Sm89,
+            TargetSm::Sm90a,
+            TargetSm::Sm100a,
+            TargetSm::Sm103a,
+            TargetSm::Sm120a,
+        ],
+        |&sm, out| {
+        let mut report = Report::default();
+        (|| {
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return;
         }
         for (label, kernel) in &kernels {
             let kernel = loops::emit(kernel, sm).unwrap_or_else(|why| panic!("{label} ({sm}): {why}"));
@@ -5458,6 +5518,8 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             cert_indexer(&mut report, "indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
             cert_indexer(&mut report, "indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
         }
-    }
+        })();
+        out.merge(report);
+    });
     report
 }
