@@ -46,7 +46,10 @@ _C_ABI_SYMBOLS: tuple[str, ...] = _c_abi_symbols_from_header()
 
 
 def _live_extension_path(tmp_path: Path) -> Path:
-    for mod_name in ("_rime", "rime._rime"):
+    candidates = ["_rime"]
+    if importlib.util.find_spec("rime") is not None:
+        candidates.append("rime._rime")
+    for mod_name in candidates:
         if importlib.util.find_spec(mod_name) is not None:
             mod = importlib.import_module(mod_name)
             ext_file = getattr(mod, "__file__", None)
