@@ -2384,7 +2384,8 @@ mod tests {
             assert!(db_g1 > 0.0 && db_g64 > 0.0 && db_g64 <= db_g1 * 2.0,
                 "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
 
-            // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
+            // Split-K pair sums with hooked A and gathered B (`GatheredSteps`) keep hooked A off
+            // TMA (`uses_tma == false`) while unhooked gathered B uses hardware `TMA gather4` (`b_uses_tma == true`).
             let req_pair = GemmPlanRequest { groups: 1, ..make_req(128, GemmGatherMode::GatheredSteps) };
             let pair = plan_grouped_tgmm_pair(
                 make_spec(req_pair),
@@ -2393,7 +2394,7 @@ mod tests {
             )
             .unwrap()
             .expect("GatheredSteps M=4096 N=K=128 G=1 epilogue auto-splits into pair");
-            assert!(!pair.sums.launch_plan.unwrap().uses_tma && !pair.sums.launch_plan.unwrap().b_uses_tma);
+            assert!(!pair.sums.launch_plan.unwrap().uses_tma && pair.sums.launch_plan.unwrap().b_uses_tma);
 
             // Deterministic split pinning must pin BOTH bare and fused (no fictitious bare pair):
             // an omitted `requested_splits` under `deterministic=true` must produce the exact same

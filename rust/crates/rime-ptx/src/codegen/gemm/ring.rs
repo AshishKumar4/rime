@@ -1143,14 +1143,18 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
     };
     // Cap the drain chunk to the planned TMA epilogue atom width when a 2/3-stage tile's slack
     // fits a 32 B or 64 B TMA atom (`128×160×128` F32 with 10 KiB slack -> 64 B atom, 16-col chunk).
+    // Hooked/element-op epilogues never use `TmaStore` and must keep their full unsplit drain chunk
+    // so multi-output / row-sum stores never fire before TMEM release.
     let out_elem = req.output_dtype.element_bytes();
-    if super::plan::blackwell_dense_tma_epilogue_allowed(
-        req,
-        plan.exec_family(),
-        plan.uses_tma,
-        plan.b_uses_tma,
-        plan.splits,
-    ) && let Some(slack) = plan
+    if !has_elem_ops
+        && super::plan::blackwell_dense_tma_epilogue_allowed(
+            req,
+            plan.exec_family(),
+            plan.uses_tma,
+            plan.b_uses_tma,
+            plan.splits,
+        )
+        && let Some(slack) = plan
         .stage_stride_bytes
         .checked_mul(plan.stages)
         .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
@@ -2791,7 +2795,8 @@ fn build_ws_tcgen05_kernel(
     // Pure-TMA 2-CTA pairs (`cta_group::2`, no aux/staged operand) complete both CTAs' TMA loads
     // directly onto the leader CTA's `full_bars` via `.cta_group::2.shared::cluster.global` +
     // `mapa.shared::cluster.u32`, eliminating the per-K-step peer `pfull_bars` relay.
-    let direct_2cta_tma = cta_group == 2 && has_tma_producer && !has_aux_stager;
+    let direct_2cta_tma = super::plan::blackwell_direct_2cta_tma(req, plan);
+    debug_assert_eq!(direct_2cta_tma, cta_group == 2 && has_tma_producer && !has_aux_stager);
 
     let idesc = if is_block_scaled_tc {
         encode_tcgen05_idesc_scaled(req.dtype, plan.tile_m, plan.tile_n, false, false)
@@ -3462,6 +3467,7 @@ fn build_ws_tcgen05_kernel(
             emit_gather4_load_indices(
                 &mut body,
                 local_m,
+                0,
                 ("%r_arow", "%r_gend"),
                 ("%rd_gath", "%r_M_src"),
                 "%r_g4_buf",
@@ -3516,7 +3522,7 @@ fn build_ws_tcgen05_kernel(
                     req.dtype,
                     plan.swizzle,
                     plan.tile_k,
-                    local_m,
+                    (local_m, local_m, 0),
                     "%rd_tmap_a",
                     "%r_sbase",
                     "%r_kcoord",
@@ -4542,8 +4548,12 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let uses_tmad = uses_tma && !tma_direct_full;
     let has_aux_stager = !(tma_direct_full && copied.is_empty());
     let direct_2cta_tma = cta_group == 2 && tma_direct_full && copied.is_empty();
+    let g4_batch_cap: u32 = ((stage_stride * stages + gemm_stage_trailer_bytes(stages))
+        .saturating_sub(gather_buf_off)
+        / 4)
+        & !3;
     assert!(
-        !has_g4 || gather_buf_off + 4 * tile_k <= stage_stride * stages + gemm_stage_trailer_bytes(stages),
+        !has_g4 || g4_batch_cap >= 4,
         "TGMM gather4 buffer overflows trailer"
     );
     let full_arrivals = if tma_direct_full {
@@ -4788,31 +4798,40 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 (b, local_n, "%rd_tmap_b", "%r_bbase", "%r_my_kbase", "%rd_gath", "%r_M_src", "tgb"),
             ] {
                 if rows.gather4 {
-                    emit_gather4_load_indices(
-                        &mut body,
-                        tile_k,
-                        ("%r_t", "%r_send"),
-                        (gath_ptr, m_lim),
-                        "%r_g4_buf",
-                        tag,
-                    );
-                    body.push(format!("@!%p_l0 bra L_G4_ISS_{tag};"));
-                    emit_tma_gather4_atoms(
-                        &mut body,
-                        req.dtype,
-                        rows.swizzle,
-                        columns,
-                        tile_k,
-                        map,
-                        base,
-                        first,
-                        "%r_bar",
-                        "%r_g4_buf",
-                        tma_cluster,
-                        tag,
-                    );
-                    body.push(format!("L_G4_ISS_{tag}:"));
-                    body.push("bar.warp.sync 0xffffffff;".into());
+                    let mut r_off = 0u32;
+                    let mut batch_idx = 0u32;
+                    while r_off < tile_k {
+                        let chunk = (tile_k - r_off).min(g4_batch_cap);
+                        let btag = format!("{tag}_{batch_idx}");
+                        emit_gather4_load_indices(
+                            &mut body,
+                            chunk,
+                            r_off,
+                            ("%r_t", "%r_send"),
+                            (gath_ptr, m_lim),
+                            "%r_g4_buf",
+                            &btag,
+                        );
+                        body.push(format!("@!%p_l0 bra L_G4_ISS_{btag};"));
+                        emit_tma_gather4_atoms(
+                            &mut body,
+                            req.dtype,
+                            rows.swizzle,
+                            columns,
+                            (chunk, tile_k, r_off),
+                            map,
+                            base,
+                            first,
+                            "%r_bar",
+                            "%r_g4_buf",
+                            tma_cluster,
+                            &btag,
+                        );
+                        body.push(format!("L_G4_ISS_{btag}:"));
+                        body.push("bar.warp.sync 0xffffffff;".into());
+                        r_off += chunk;
+                        batch_idx += 1;
+                    }
                 } else if rows.tma {
                     if has_g4 {
                         body.push(format!("@!%p_l0 bra L_TMA2D_{tag};"));

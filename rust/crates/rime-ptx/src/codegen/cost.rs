@@ -33,7 +33,7 @@ use crate::codegen::gemm::hooked::{Hooked, Hooks, Read, Role};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
     RawOperand, gemm_stage_trailer_bytes, hopper_epilogue_tma_box, stages_rows,
-    gemv_registers, gemv_resident, weight_only_codes, weight_only_warps, weight_only_ctas_per_sm,
+    gemv_registers, gemv_resident, weight_only_codes, weight_only_warps, weight_only_cta_occupancy,
 };
 use crate::codegen::gemm::staging::SETTLE_THREADS;
 use crate::codegen::hooks::emit::Run;
@@ -494,12 +494,8 @@ fn gemm_chains(
                     ..Chain::default()
                 });
             }
-            let direct_2cta_tma = plan.uses_cta_group_2
-                && plan.uses_tma
-                && plan.b_uses_tma
-                && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
-                && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::None)
-                && !req.scale_mode.is_block_scaled();
+            let direct_2cta_tma =
+                crate::codegen::gemm::plan::blackwell_direct_2cta_tma(*req, *plan);
             let barriers = if plan.uses_cta_group_2
                 && matches!(req.kind, GemmKernelKind::GroupedGmm)
                 && !direct_2cta_tma
@@ -1904,7 +1900,7 @@ fn gemm_resident_ctas(
         .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
     let (by_regs, by_tmem) = match facts.family {
         _ if req.scale_mode.is_weight_only() => (
-            weight_only_ctas_per_sm(facts.max_smem_bytes, plan.smem_bytes, plan.threads_per_block),
+            weight_only_cta_occupancy(*facts, plan.smem_bytes, plan.threads_per_block),
             u32::MAX,
         ),
         NvidiaIsaFamily::HopperWgmmaTma => {

@@ -914,6 +914,7 @@ pub(crate) fn gather4_registers() -> [PtxRegDecl; 3] {
 pub(crate) fn emit_gather4_load_indices(
     body: &mut Vec<String>,
     rows: u32,
+    base_row_offset: u32,
     (base_row, row_lim): (&str, &str),
     (gather_ptr, m_src): (&str, &str),
     gbuf_reg: &str,
@@ -934,6 +935,9 @@ pub(crate) fn emit_gather4_load_indices(
         if partial {
             body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {rows};"));
             body.push(format!("@!%p_g4 bra L_G4I_SKIP_{tag}_{round};"));
+        }
+        if base_row_offset > 0 {
+            body.push(format!("add.u32 %r_g4_r, %r_g4_r, {base_row_offset};"));
         }
         body.push(format!("add.u32 %r_g4_r, {base_row}, %r_g4_r;"));
         body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {row_lim};"));
@@ -968,7 +972,7 @@ pub(crate) fn emit_tma_gather4_atoms(
     dtype: MmaDType,
     swizzle: SwizzleMode,
     inner_cols: u32,
-    rows: u32,
+    (chunk_rows, total_rows, row_offset): (u32, u32, u32),
     map_reg: &str,
     dst_base_reg: &str,
     col_reg: &str,
@@ -979,7 +983,13 @@ pub(crate) fn emit_tma_gather4_atoms(
 ) {
     let inner_bytes = dtype.checked_tile_bytes(inner_cols).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, inner_cols);
-    debug_assert!(atom_bytes >= 32 && rows > 0 && rows.is_multiple_of(4));
+    debug_assert!(
+        atom_bytes >= 32
+            && chunk_rows > 0
+            && chunk_rows.is_multiple_of(4)
+            && row_offset.is_multiple_of(4)
+            && row_offset + chunk_rows <= total_rows
+    );
     let num_atoms = inner_bytes.checked_div(atom_bytes).unwrap_or(1).max(1);
     let inner_tma_elems = if dtype.is_block_scaled_fp4() {
         inner_cols / 2
@@ -987,13 +997,18 @@ pub(crate) fn emit_tma_gather4_atoms(
         inner_cols
     };
     let atom_elems = inner_tma_elems / num_atoms;
-    let atom_plane_bytes = rows * atom_bytes;
+    let atom_plane_bytes = total_rows * atom_bytes;
     let quartet_bytes = 4 * atom_bytes;
-    let num_quartets = rows / 4;
+    let num_quartets = chunk_rows / 4;
     let scope = cluster.gather4_scope();
 
     body.push(format!("mov.u32 %r_g4_ptr, {gbuf_reg};"));
-    body.push(format!("mov.u32 %r_g4_dst, {dst_base_reg};"));
+    let row_off_bytes = row_offset * atom_bytes;
+    if row_off_bytes == 0 {
+        body.push(format!("mov.u32 %r_g4_dst, {dst_base_reg};"));
+    } else {
+        body.push(format!("add.u32 %r_g4_dst, {dst_base_reg}, {row_off_bytes};"));
+    }
     body.push("mov.u32 %r_g4_q, 0;".into());
     body.push(format!("L_G4_Q_{tag}:"));
     body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());

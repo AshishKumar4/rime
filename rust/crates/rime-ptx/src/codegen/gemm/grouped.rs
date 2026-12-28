@@ -3112,7 +3112,7 @@ fn build_gmm_weight_only(
     let n_atoms = warp_n / 8; // 1, 2, or 4
     let n_acc_regs = m_atoms * n_atoms * 4;
     let ctas_per_sm =
-        super::plan::weight_only_ctas_per_sm(facts.max_smem_bytes, plan.smem_bytes, threads_per_block);
+        super::plan::weight_only_cta_occupancy(facts, plan.smem_bytes, threads_per_block);
     let k_subtiles = tile_k / 16; // 2 or 4
     // The weights' codes and the depths a scale covers (`weight_only_codes`), as the plan budgets their stages.
     let (code_bits, block) = weight_only_codes(req.scale_mode);

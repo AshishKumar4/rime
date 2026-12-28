@@ -885,10 +885,8 @@ pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered
             return false;
         }
         return tgmm_mn_rows(req)
-            && matches!(
-                gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128),
-                Some(SwizzleMode::B32 | SwizzleMode::B64 | SwizzleMode::B128)
-            );
+            && gemm_row_stride_tma_aligned(req.dtype, columns)
+            && mn_major_reads_dtype(family, req.dtype);
     }
     tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
 }
@@ -906,6 +904,24 @@ pub fn blackwell_gmm_a_gather4(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bo
         && plan.b_uses_tma
         && local_m.is_multiple_of(4)
         && crate::codegen::tma::tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k) >= 32
+}
+
+/// Whether a 2-CTA Blackwell `tcgen05` Dense or `GroupedGmm` ring uses direct
+/// `.cta_group::2.shared::cluster.global` TMA arrival onto the leader's `full_bars`
+/// (eliminating the per-K-step peer `pfull_bars` relay; shared by `ring.rs` and `cost.rs`).
+pub fn blackwell_direct_2cta_tma(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
+    let is_gmm = matches!(req.kind, GemmKernelKind::GroupedGmm);
+    let is_bs = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4);
+    let a_copied = is_gmm
+        && matches!(req.gather_mode, GemmGatherMode::GatheredRows)
+        && !blackwell_gmm_a_gather4(req, plan);
+    plan.uses_cta_group_2
+        && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && !is_bs
+        && !a_copied
 }
 
 /// Whether a kernel gradient's rows lie MN-major in its stages on Blackwell (`tgmm_mn_rows`, of a type `tcgen05` reads so,
@@ -2612,7 +2628,6 @@ const fn tgmm_gather4_ok(exec_family: NvidiaIsaFamily, swz: SwizzleMode, tile_k:
     matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && !matches!(swz, SwizzleMode::None)
         && tile_k.is_multiple_of(4)
-        && tile_k <= 128
 }
 
 /// The operands of `rows` that TMA loads into a tile with `swizzle`. A TMA box is a row wide: where no swizzle fits
@@ -3915,7 +3930,6 @@ const fn weight_only_tcgen05_stages(
     stage_stride: u32,
     groups: u32,
     facts: NvidiaTargetFacts,
-    threads_per_block: u32,
     requested_stages: u32,
 ) -> Result<(u32, u32), GemmPlanError> {
     if requested_stages > 0 {
@@ -3930,14 +3944,6 @@ const fn weight_only_tcgen05_stages(
             return Err(GemmPlanError::SmemBudgetExceeded);
         };
         return Ok((requested_stages, smem_bytes));
-    }
-    if threads_per_block < 320 {
-        let cap3 = weight_only_cta_smem_cap(facts, 3);
-        if cap3 > 0 {
-            if let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, groups, cap3, 2) {
-                return Ok(pair);
-            }
-        }
     }
     let cap2 = weight_only_cta_smem_cap(facts, 2);
     if cap2 > 0 {
@@ -3971,7 +3977,6 @@ fn plan_weight_only_gmm(
             stage_stride,
             req.groups,
             facts,
-            threads_per_block,
             req.requested_stages,
         )?;
         let tmem_cols = next_tmem_pow2(tile_m * WEIGHT_ONLY_TMEM_TURNS)?;
