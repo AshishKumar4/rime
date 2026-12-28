@@ -154,12 +154,22 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             }
             // Cancel byte-preserving shape round trips (`reshape` / unit-dim `broadcast`, e.g.
             // `slice -> reshape -> broadcast([1, ..])`) when the target shape matches an earlier
-            // value with identical element order.
+            // value with identical element order, preserving any `checkpoint_name` labels on `orig`.
             if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
                 && is_same_bytes(&node.op, &program.values[src], &program.values[dst])
             {
                 let orig = same_bytes.get(&src).copied().unwrap_or(src);
                 if program.values[orig] == program.values[dst] {
+                    if let Some(dst_origin) = program.origins.get(&dst).cloned()
+                        && !dst_origin.names.is_empty()
+                    {
+                        let entry = program.origins.entry(orig).or_default();
+                        for name in dst_origin.names {
+                            if !entry.names.contains(&name) {
+                                entry.names.push(name);
+                            }
+                        }
+                    }
                     same.insert(dst, orig);
                     continue;
                 }

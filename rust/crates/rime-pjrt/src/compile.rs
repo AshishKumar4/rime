@@ -587,6 +587,8 @@ pub(crate) fn finish(
     if let Some(device) = &target.device {
         crate::apart::write_out(&mut local, &viewable)?;
         narrow_exact_dots(&mut local.program);
+        crate::simplify::simplify(&mut local.program)?;
+        crate::composed::promote_tgmm_dots(&mut local.program, device, deterministic)?;
         crate::fusion::recognize(&mut local.program, device, deterministic)?;
         for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
