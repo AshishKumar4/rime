@@ -270,7 +270,7 @@ EOF
   of_llbc=$aeneas_rev-llbc-$reached
   if ! taken "$of_llbc" "$from"; then
     mkdir "$from"
-    if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
+    if ! said=$(flock "$staged/.aeneas" "$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
         -warnings-as-errors -no-progress-bar -dest "$from" "$staged/$1.llbc" 2>&1); then
       echo "$said" >&2
       return 1
@@ -293,8 +293,9 @@ made_of() {
   (cd "$root" && python3 tools/rust_inputs.py crate-digest "$2" "rust/lean/Generated/$1/charon-args" \
     rust/lean/aeneas-ieee754.patch tools/aeneas_lean.sh)
 }
-# Charon builds one crate after another, in the one Cargo target; Aeneas, nearly all of the time, extracts them side by
-# side.
+# Charon builds one crate after another, in the one Cargo target, and beside it Aeneas extracts one after another. Aeneas
+# takes every core for one crate: of eight at once on four cores, each one's collector waited for threads that had none,
+# and they took 13 minutes where one after another takes three.
 extracting=
 for chain in "$lean"/Generated/*/charon-args; do
   [ -f "$chain" ] || continue
