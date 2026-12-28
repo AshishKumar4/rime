@@ -451,10 +451,11 @@ fn build_gmm_abi_and_params(
     // A bank's matrices from `first` on hold the call's groups' (`GroupedCall::first`): its offsets are the
     // call's `req.groups + 1`, its matrices at least the groups, so the bank's room past them is never negative.
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
+    let fixed_groups = is_tcgen05_wo || super::plan::blackwell_gmm_uses_prefix(req, plan);
     let (bank, offsets_len) = if first {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
         (DimConstraint::AtLeast(req.groups), DimConstraint::Fixed(offsets_len.into()))
-    } else if is_tcgen05_wo {
+    } else if fixed_groups {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
         (DimConstraint::Fixed(req.groups.into()), DimConstraint::Fixed(offsets_len.into()))
     } else {
@@ -732,7 +733,7 @@ fn build_gmm_abi_and_params(
     };
     scalar_rules.extend([
         ScalarParamRule::Any,
-        if is_tcgen05_wo {
+        if fixed_groups {
             ScalarParamRule::Fixed(req.groups)
         } else if first {
             ScalarParamRule::SubArgDim { arg: offsets_arg, dim: 0, sub: 1 }

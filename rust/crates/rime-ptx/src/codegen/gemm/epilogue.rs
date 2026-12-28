@@ -689,6 +689,17 @@ pub fn derive_gemm_plan_for_layout(
     (b_kn, b_parts): (bool, u8),
     reads: GemmReads,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    derive_gemm_plan_for_layout_with_dest(req, facts, (b_kn, b_parts), reads, false)
+}
+
+/// As [`derive_gemm_plan_for_layout`], with `scratch = true` for `Launch::Sums` scratch outputs.
+pub(crate) fn derive_gemm_plan_for_layout_with_dest(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    (b_kn, b_parts): (bool, u8),
+    reads: GemmReads,
+    scratch: bool,
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
         && (req.dtype.is_block_scaled_fp4()
             || matches!(
@@ -713,7 +724,7 @@ pub fn derive_gemm_plan_for_layout(
     } else {
         reads
     };
-    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
+    let plan = super::plan::derive_gemm_plan_for_b_with_dest(req, facts, b_kn, reads, scratch)?;
     let b_kn_swz = if b_kn { gemm_kn_b_swizzle(req, plan) } else { None };
     let (tma_box_m, tma_box_n) = super::plan::derive_gemm_tma_box_mn(plan, req.epilogue);
     if plan.uses_tma {

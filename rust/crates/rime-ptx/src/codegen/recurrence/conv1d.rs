@@ -245,10 +245,18 @@ pub fn derive_conv1d_layout(
     };
     let filling = (128 / (32 * spec.io_dtype.element_bytes())).max(1);
     let widest_head = spec.pieces.iter().map(|piece| piece.head.div_ceil(32)).max().unwrap_or(1);
-    let preferred = filling.max(widest_head.next_power_of_two()).min(4);
-    let mut candidates = vec![preferred];
-    candidates.extend([4u32, 2, 1].into_iter().filter(|&vec| vec > preferred));
-    candidates.extend([4u32, 2, 1].into_iter().filter(|&vec| vec < preferred));
+    let can_vec8 = !backward
+        && spec.io_dtype.element_bytes() == 2
+        && spec.pieces.iter().all(|piece| piece.out_dtype.element_bytes() == 2);
+    let max_vec = if can_vec8 { 8u32 } else { 4u32 };
+    let preferred = filling.max(widest_head.next_power_of_two()).min(max_vec);
+    let pool: &[u32] = if can_vec8 { &[8, 4, 2, 1] } else { &[4, 2, 1] };
+    let mut candidates = if can_vec8 { vec![8] } else { vec![preferred] };
+    for &vec in pool {
+        if !candidates.contains(&vec) {
+            candidates.push(vec);
+        }
+    }
     let holds = |vec: u32| {
         spec.pieces.iter().all(|piece| piece.width.is_multiple_of(vec) && piece.head.is_multiple_of(vec))
     };
@@ -266,7 +274,8 @@ pub fn derive_conv1d_layout(
     let fitting = |limit| candidates.iter().copied().filter(move |&vec| {
         holds(vec) && thread_registers(per_channel, vec, scalars) <= u64::from(limit)
     });
-    let vec = fitting(warp_budget).find(|&vec| warp_local(vec))
+    let vec = fitting(warp_budget).find(|&vec| can_vec8 && vec == 8 && warp_local(vec))
+        .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
         .or_else(|| fitting(budget).next())
         .unwrap_or(1);
     let sums: Vec<Option<HeadSum>> = spec
