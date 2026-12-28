@@ -504,6 +504,53 @@ pub(super) fn emit_pack_f32_to_16(body: &mut Vec<String>, src_f32: &str, dtype: 
     }
 }
 
+/// A thread's two fragment rows' scales of their keys' writes into the chunk's leaving state, `%f_rs0` and
+/// `%f_rs1`: the head's decay from the row's token to the chunk's end, the linear rule's write gate (`gate`, a token's
+/// scalar in shared memory) and zero before the chunk's last document. Each is its row's, so it scales a product's
+/// rows (`emit_scale_rows`) in place of the keys.
+pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, gate: Option<&str>, ex2: &str) {
+    let decays = spec.req.decay != DecayKind::None;
+    if decays {
+        body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (CHUNK - 1) * 4));
+    }
+    for (i, row) in ["%r_row0", "%r_row1"].into_iter().enumerate() {
+        let scale = format!("%f_rs{i}");
+        if decays {
+            body.push(format!("mad.lo.u32 %r_saddr, {row}, 4, %r_g_addr;"));
+            body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+            body.push(format!("sub.f32 {scale}, %f_gend, %f_gi;"));
+            body.push(format!("{ex2} {scale}, {scale};"));
+        } else {
+            body.push(format!("mov.f32 {scale}, 0f3F800000;"));
+        }
+        if let Some(gate) = gate {
+            body.push(format!("mad.lo.u32 %r_saddr, {row}, 4, {gate};"));
+            body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+            body.push(format!("mul.f32 {scale}, {scale}, %f_gi;"));
+        }
+        if documents_within(spec) {
+            emit_last_document(body, "%p_doc", row);
+            body.push(format!("selp.f32 {scale}, {scale}, 0f00000000, %p_doc;"));
+        }
+    }
+}
+
+/// The rows of a 64-row product's first `n` columns in `%f_c` scaled by `emit_write_scales`, ready for a product to
+/// accumulate onto (a warpgroup's after a fence: its accumulators changed outside it).
+pub(super) fn emit_scale_rows(body: &mut Vec<String>, family: NvidiaIsaFamily, n: u32) {
+    for g in 0..n / 8 {
+        for (r, scale) in ["%f_rs0", "%f_rs1"].into_iter().enumerate() {
+            let f = g * 4 + 2 * r as u32;
+            for value in [f, f + 1] {
+                body.push(format!("mul.f32 %f_c{value}, %f_c{value}, {scale};"));
+            }
+        }
+    }
+    if family == NvidiaIsaFamily::HopperWgmmaTma {
+        body.push("wgmma.fence.sync.aligned;".into());
+    }
+}
+
 /// Decay one four-column fragment of the query or key in place.
 /// Only the first document reads the entering state. Only the last
 /// contributes writes to the state that leaves the chunk.
@@ -1709,8 +1756,8 @@ pub fn emit_scaled_query_adjoint(
             body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
             body.push("shl.b32 %r_idx, %r_tid, 2;".into());
             body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
-            body.push("ld.global.u32 %r_g_word, [%rd_load_src];".into());
-            body.push("st.shared.u32 [%r_saddr], %r_g_word;".into());
+            // Into the stage's copy group, as its rows are (`emit_copy_rows`).
+            body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
             body.push(format!("L_GPH_{suffix}:"));
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
@@ -1825,11 +1872,20 @@ pub fn emit_scaled_query_adjoint(
         body.push("bar.sync 0;".into());
 
         // The tape already consumed the terminal decay. The readout
-        // used Q and K unscaled, so only now can they change in place.
-        if scaled {
+        // used Q and K unscaled, so only now can they change in place. A head's decay of a key's write is its row's,
+        // which scales the rows of `K dH` (step 6) in place of the keys; the scales are read while the exponents
+        // are (a one-stage walk's `dO` takes their bytes next).
+        let keys_scaled = scaled && by_threads;
+        let queries_scaled = scaled && !split_query;
+        if scaled && !by_threads {
+            emit_write_scales(body, spec, None, ex2);
+        }
+        if keys_scaled || queries_scaled {
             emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
-                decay_columns(body, spec, core_matrix, false);
-                if !split_query {
+                if keys_scaled {
+                    decay_columns(body, spec, core_matrix, false);
+                }
+                if queries_scaled {
                     decay_columns(body, spec, core_matrix, true);
                 }
             });
@@ -1898,10 +1954,17 @@ pub fn emit_scaled_query_adjoint(
             let nt = (bv - bv_off).min(64);
             let do_sl = slice_byte_offset(bv_off, bv * 2, true, core_matrix);
             let dh_sl = slice_byte_offset(bv_off, bv * 2, true, core_matrix);
-            // First contraction: `S^T [64, 64] @ dO_c [64, nt]` (both MN-major -> zero transpose).
-            emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, c, gram, 0, c * 2, true, "%r_do_addr", do_sl, bv * 2, true, false, true);
-            // Accumulate `K_dec @ dH_{c+1}` directly onto FP32 TMEM / `%f_c` accumulators.
-            emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, dk_pad, "%r_k_addr", 0, dk_pad * 2, false, "%r_dh16_addr", dh_sl, bv * 2, true, true, false);
+            if scaled && !by_threads {
+                // `K dH_{c+1}`, its rows scaled by their keys' writes (`emit_write_scales`), then `S^T dO_c` onto it.
+                emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, dk_pad, "%r_k_addr", 0, dk_pad * 2, false, "%r_dh16_addr", dh_sl, bv * 2, true, false, false);
+                emit_scale_rows(body, family, nt);
+                emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, c, gram, 0, c * 2, true, "%r_do_addr", do_sl, bv * 2, true, true, false);
+            } else {
+                // First contraction: `S^T [64, 64] @ dO_c [64, nt]` (both MN-major -> zero transpose).
+                emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, c, gram, 0, c * 2, true, "%r_do_addr", do_sl, bv * 2, true, false, true);
+                // Accumulate `K_dec @ dH_{c+1}` (a key's decay scaled its columns) onto the `%f_c` accumulators.
+                emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, dk_pad, "%r_k_addr", 0, dk_pad * 2, false, "%r_dh16_addr", dh_sl, bv * 2, true, true, false);
+            }
             if req.delta_rule {
                 // Every warp has read this slice of `dO_c` before it is replaced.
                 body.push("bar.sync 0;".into());
@@ -2048,6 +2111,8 @@ pub fn emit_scaled_query_adjoint(
         "%f_dg".into(),
         "%f_dgs0".into(),
         "%f_dgs1".into(),
+        "%f_rs0".into(),
+        "%f_rs1".into(),
     ];
     f32_names.extend(f_acc_names);
     f32_names.extend(carry.names());
@@ -2086,8 +2151,7 @@ pub fn emit_scaled_query_adjoint(
             PtxType::U32,
             &[
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
-                "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_g_word",
-                "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
+                "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
                 "%r_dha", "%r_carry_addr", "%r_dh16_addr",
                 "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
                 "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow",
