@@ -1947,7 +1947,15 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
+        // On B300's 1-warp (32-thread) MN-major copier, replacing TMA on `[512, 1024]` (1 MiB) costs
+        // more than standalone norm + TMA TGMM, so verify structural prologue_b emission with
+        // default cost-gate decline (`use_cost_gate: false`).
+        let tb_plan = assert_all_plan_and_compile_declined(
+            "tgmm_prologue_b",
+            &tbg,
+            &["rime.row_norm_fwd", "rime.grouped_tgmm"],
+            &[],
+        );
         assert_eq!(tb_plan.replacements.len(), 2);
         let _ = rep_by_anchor(&tb_plan, tb_norm_id, "rime.row_norm_fwd");
         assert!(rep_by_anchor(&tb_plan, tb_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_b"));
@@ -2393,14 +2401,14 @@ mod tests {
                 "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
 
             // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
-            let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
+            let req_pair = GemmPlanRequest { groups: 1, ..make_req(128, GemmGatherMode::GatheredSteps) };
             let pair = plan_grouped_tgmm_pair(
                 make_spec(req_pair),
                 facts,
                 Hooks { epilogue: Some(&ep), a: Some(read_a), b: None },
             )
             .unwrap()
-            .expect("GatheredSteps M=4096 N=K=128 G=4 epilogue auto-splits into pair");
+            .expect("GatheredSteps M=4096 N=K=128 G=1 epilogue auto-splits into pair");
             assert!(!pair.sums.launch_plan.unwrap().uses_tma && !pair.sums.launch_plan.unwrap().b_uses_tma);
 
             // Deterministic split pinning must pin BOTH bare and fused (no fictitious bare pair):
