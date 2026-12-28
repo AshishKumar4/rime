@@ -4471,4 +4471,62 @@ fn reverse_scan_through_barrier_writes_out_and_elides_full_dus_seeds() {
         p_compiled.steps.iter().all(|s| s.assembling.is_empty()),
         "partial DUS chain must not elide its zero seed"
     );
+
+    // A copied non-zero seed behind `Op::Barrier` (`barrier(x, y) -> (x', y')` followed by
+    // full-coverage DUS on `x'`) must preserve the barrier ordering edge from `y`'s producer to
+    // the DUS launch in `compiled.schedule` (`Placement.local.waits`).
+    let mut bmaker = Maker::new(207342);
+    let x = bmaker.param(Element::F32, &[2, 16]);
+    let a = bmaker.param(Element::F32, &[16]);
+    let row0 = bmaker.param(Element::F32, &[1, 16]);
+    let row1 = bmaker.param(Element::F32, &[1, 16]);
+    let y = bmaker.op(0, Op::Unary(Unary::Exp), &[a], (Element::F32, &[16]));
+    let x_b = bmaker.value(Element::F32, &[2, 16]);
+    let y_b = bmaker.value(Element::F32, &[16]);
+    bmaker.node(0, Op::Barrier, &[x, y], vec![x_b, y_b]);
+    let i0 = bmaker.splat(0, Element::S32, &[], 0);
+    let i1 = bmaker.splat(0, Element::S32, &[], 1);
+    let d0 = bmaker.op(0, Op::DynamicUpdateSlice, &[x_b, row0, i0, i0], (Element::F32, &[2, 16]));
+    let d1 = bmaker.op(0, Op::DynamicUpdateSlice, &[d0, row1, i1, i0], (Element::F32, &[2, 16]));
+    let b_prog = bmaker.returns(&[d1, y_b]);
+    let (b_compiled, b_found, b_want) = both_on(&b_prog, &mut bmaker.random, B200);
+    assert_eq!(b_found, b_want, "barriered DUS chain diverged from reference");
+    let root_plan = &b_compiled.schedule.for_rank(0).expect("rank 0 placement").last().expect("outer frame").local;
+    let y_tensor = b_compiled.outputs[1];
+    let bank_tensor = b_compiled.outputs[0];
+    let mut op_idx = 0usize;
+    let mut y_op = None;
+    let mut dus_ops = Vec::new();
+    for step in &b_compiled.steps {
+        let count = match &step.action {
+            Action::Launch(k) => k.launches.len(),
+            Action::Copy | Action::Zero | Action::Barrier => 1,
+            _ => 0,
+        };
+        if matches!(step.action, Action::Launch(_)) {
+            if step.writes.contains(&y_tensor) {
+                y_op = Some(op_idx);
+            }
+            if step.writes.contains(&bank_tensor) {
+                dus_ops.push(op_idx);
+            }
+        }
+        op_idx += count;
+    }
+    let y_op = y_op.expect("y producer launch");
+    let first_dus_op = *dus_ops.first().expect("DUS launch");
+    let mut seen = HashSet::new();
+    let mut stack = vec![first_dus_op];
+    while let Some(cur) = stack.pop() {
+        for &prev in &root_plan.waits[cur] {
+            if seen.insert(prev) {
+                stack.push(prev);
+            }
+        }
+    }
+    assert!(
+        seen.contains(&y_op),
+        "DUS launch (op {first_dus_op}) must transitively wait on barriered y producer (op {y_op}); waits={:?}",
+        root_plan.waits
+    );
 }

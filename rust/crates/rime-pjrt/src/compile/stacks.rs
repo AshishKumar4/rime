@@ -289,13 +289,12 @@ impl Assembly {
             let touches = |s: &Step| {
                 s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
             };
+            // Only elide a pure `Action::Zero` fill (`reads.is_empty()`): deleting an `Action::Copy`
+            // from an external/barriered seed would drop the barrier ordering edge on its source.
             let seed = steps[..start].iter().rposition(touches).filter(|&i| {
-                steps[i].writes == [tensor]
-                    && match steps[i].action {
-                        Action::Zero => true,
-                        Action::Copy => steps[i].reads.first().is_some_and(|&r| Tensor::root(tensors, r) != tensor),
-                        _ => false,
-                    }
+                matches!(steps[i].action, Action::Zero)
+                    && steps[i].reads.is_empty()
+                    && steps[i].writes == [tensor]
             });
             match &steps[start].action {
                 Action::Loop { .. } => {
