@@ -360,8 +360,9 @@ pub enum BlockQuantFormat {
 /// (`32 × 33 × 4 = 4,224` B padded f32 tile for bank-conflict-free transpose, 128B-aligned = `4,352` B).
 pub const BLOCK_QUANT_DUAL_SMEM_BYTES: u32 = 4352;
 /// SMEM workspace for `O(V)` 3-pass 11/11/10-bit SMEM radix-select Top-K
-/// (`2048 × 4` histogram + `128` warp prefix + `32` broadcast state = `8,352` B, 128B-aligned = `8,448` B).
-pub const TOPK_RADIX_WORKSPACE_BYTES: u32 = 8448;
+/// (`2048 × 4` histogram + `128` warp prefix + `32` broadcast state + `2048 × 4` SMEM Pass-2
+/// candidate keys = `16,544` B, 128B-aligned = `16,640` B).
+pub const TOPK_RADIX_WORKSPACE_BYTES: u32 = 16640;
 /// Minimum per-thread register budget for the 3-pass SMEM radix-select Top-K kernel (`scan.rs`).
 pub const TOPK_RADIX_REGISTERS: u32 = 80;
 
@@ -1623,7 +1624,7 @@ const fn validate_topk_radix_plan(
 }
 
 /// Certifies `TopKMaskSpec` against `facts` and derives its launch & SMEM workspace plan (Aeneas-clean).
-/// Uses `O(V)` 3-pass SMEM radix workspace (`TOPK_RADIX_WORKSPACE_BYTES = 8448` B) when neither
+/// Uses `O(V)` 3-pass SMEM radix workspace (`TOPK_RADIX_WORKSPACE_BYTES = 16640` B) when neither
 /// sorted indices nor values are requested, and the shared frontier workspace otherwise.
 pub const fn validate_top_k_mask_spec(
     spec: TopKMaskSpec,

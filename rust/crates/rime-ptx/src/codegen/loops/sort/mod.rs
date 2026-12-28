@@ -195,13 +195,13 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     if !inside && (to != 2 * from || from < largest) {
         return malformed(format!("runs of {from} cannot be merged to ones of {to} in tiles of {largest}"));
     }
-    let bitonic = bitonic::plan_bitonic(sort, inside, runs, bytes, facts.max_smem_bytes);
+    let bitonic = bitonic::plan_bitonic(sort, inside, runs, bytes, facts);
     // Where all there is fits in a smaller tile, it is that.
-    let (tile, smem_bytes) = match bitonic {
-        Some((_, btile, bsmem)) => (btile, bsmem),
+    let (tile, threads, smem_bytes) = match bitonic {
+        Some(plan) => (plan.tile, plan.threads, plan.smem_bytes),
         None => {
             let tile = if inside { largest.min((runs * to).next_power_of_two().max(32 * OWN)) } else { largest };
-            (tile, shared_bytes(tile, bytes))
+            (tile, tile / OWN, shared_bytes(tile, bytes))
         }
     };
     let tensors = sort.of.len();
@@ -219,14 +219,18 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
         body,
         sort,
         tile,
-        threads: tile / OWN,
+        threads,
         block: String::new(),
         thread: String::new(),
     };
     sorter.block = sorter.v("mov.u32", &["%ctaid.x"]);
     sorter.thread = sorter.v("mov.u32", &["%tid.x"]);
-    let blocks = if let Some((rk, _, _)) = bitonic {
-        sorter.bitonic_sorted(runs, rk)
+    let blocks = if let Some(plan) = bitonic {
+        if plan.keep_one {
+            sorter.bitonic_keep_one(runs, plan.rk)
+        } else {
+            sorter.bitonic_sorted(runs, plan.rk)
+        }
     } else if inside {
         sorter.sorted(runs)?
     } else {

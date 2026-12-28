@@ -8,9 +8,11 @@
 //! `j >= 32 * steps`, and gathers original payload tensors once at coalesced global writeout.
 
 use super::super::math::Bank;
-use super::super::write::{moved_as, place};
+use super::super::write::{moved_as, moved_in, place};
 use super::super::{Binary, Compare, Node, Ty};
 use super::{Moved, OWN, Pass, SHARED, Sort, Sorter};
+use crate::codegen::abi::CUDA_MAX_GRID_X;
+use crate::codegen::legalize::NvidiaTargetFacts;
 
 /// Order-preserving radix key extracted from a standard single-tensor comparator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +31,14 @@ pub(super) struct RadixKey {
     descending: bool,
 }
 
+struct PackedLayout {
+    wide: bool,
+    bytes: u64,
+    as_ty: &'static str,
+    bank: Bank,
+    sentinel: &'static str,
+}
+
 impl RadixKey {
     pub(super) const fn packed_bytes(self) -> u64 {
         if self.ty.bytes() <= 2 { 4 } else { 8 }
@@ -36,6 +46,26 @@ impl RadixKey {
 
     const fn is_packed_64(self) -> bool {
         self.ty.bytes() > 2
+    }
+
+    const fn packed_layout(self) -> PackedLayout {
+        if self.is_packed_64() {
+            PackedLayout {
+                wide: true,
+                bytes: 8,
+                as_ty: "b64",
+                bank: Bank::B64,
+                sentinel: "0xffffffffffffffff",
+            }
+        } else {
+            PackedLayout {
+                wide: false,
+                bytes: 4,
+                as_ty: "b32",
+                bank: Bank::B32,
+                sentinel: "0xffffffff",
+            }
+        }
     }
 }
 
@@ -119,6 +149,16 @@ pub(super) fn match_radix_key(sort: &Sort) -> Option<RadixKey> {
     Some(RadixKey { tensor: t0, ty: sort.of[t0], kind: k0, descending })
 }
 
+/// Execution plan for [`Sorter::bitonic_sorted`] or [`Sorter::bitonic_keep_one`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BitonicPlan {
+    pub(super) rk: RadixKey,
+    pub(super) tile: u64,
+    pub(super) threads: u64,
+    pub(super) smem_bytes: u64,
+    pub(super) keep_one: bool,
+}
+
 /// Shared memory bytes required for single-run CTA bitonic sort (`tile * bytes` original tensors
 /// plus `n * packed_bytes` packed `(key, orig_idx)` scratch for cross-warp merges & coalesced writeout).
 pub(super) const fn bitonic_shared_bytes(tile: u64, bytes: u64, n: u64, packed_bytes: u64) -> u64 {
@@ -126,25 +166,61 @@ pub(super) const fn bitonic_shared_bytes(tile: u64, bytes: u64, n: u64, packed_b
     (second + n * packed_bytes).next_multiple_of(128)
 }
 
-/// Plans single-run bitonic tile size and shared memory when applicable for `sort`.
+/// Plans single-run bitonic sort or `keep == 1` argmin/argmax reduction when applicable for `sort`.
 pub(super) fn plan_bitonic(
     sort: &Sort,
     inside: bool,
     runs: u64,
     bytes: u64,
-    max_smem_bytes: u32,
-) -> Option<(RadixKey, u64, u64)> {
-    let Pass { from, to, .. } = sort.pass;
-    (inside && from == 1 && (to >= 32 * OWN || runs == 1))
-        .then(|| match_radix_key(sort))
-        .flatten()
-        .and_then(|rk| {
-            let btile = to.max(32 * OWN);
-            let bthreads = btile / OWN;
-            let n = to.max(bthreads);
-            let bsmem = bitonic_shared_bytes(btile, bytes, n, rk.packed_bytes());
-            (n < u16::MAX as u64 && bsmem <= u64::from(max_smem_bytes)).then_some((rk, btile, bsmem))
-        })
+    facts: &NvidiaTargetFacts,
+) -> Option<BitonicPlan> {
+    let Pass { from, to, keep } = sort.pass;
+    if !inside || from != 1 {
+        return None;
+    }
+    let rk = match_radix_key(sort)?;
+    let max_grid = u64::from(CUDA_MAX_GRID_X);
+    let max_smem = u64::from(facts.max_smem_bytes);
+    let max_block_threads = u64::from(facts.max_threads_per_block);
+    let max_warps = max_block_threads.min(256) / 32;
+    if max_warps == 0 {
+        return None;
+    }
+    let max_keep_one_threads = max_warps * 32;
+    if keep == 1 && to < u16::MAX as u64 {
+        if to < 32 {
+            // Pack `32 / to` short runs per warp (up to `max_warps` warps/CTA) so oversized line
+            // counts (e.g. `[2^31, 2]`) stay well below `CUDA_MAX_GRID_X` and honor `max_threads_per_block`.
+            let per_warp = 32 / to;
+            let warps = runs.div_ceil(per_warp).clamp(1, max_warps);
+            let threads = warps * 32;
+            let per_block = threads / to;
+            if runs.div_ceil(per_block) <= max_grid {
+                return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, keep_one: true });
+            }
+        } else if runs <= max_grid {
+            let threads = (to / OWN).clamp(32, max_keep_one_threads);
+            let warps = threads / 32;
+            let smem_bytes = if warps <= 1 { 0 } else { (warps * rk.packed_bytes()).next_multiple_of(128) };
+            if smem_bytes <= max_smem {
+                return Some(BitonicPlan { rk, tile: to.max(threads), threads, smem_bytes, keep_one: true });
+            }
+        }
+    }
+    if !(to >= 32 * OWN || runs == 1) || runs > max_grid {
+        return None;
+    }
+    let btile = to.max(32 * OWN);
+    let bthreads = btile / OWN;
+    let n = to.max(bthreads);
+    let bsmem = bitonic_shared_bytes(btile, bytes, n, rk.packed_bytes());
+    (n < u16::MAX as u64 && bthreads <= max_block_threads && bsmem <= max_smem).then_some(BitonicPlan {
+        rk,
+        tile: btile,
+        threads: bthreads,
+        smem_bytes: bsmem,
+        keep_one: false,
+    })
 }
 
 impl Sorter<'_> {
@@ -194,6 +270,14 @@ impl Sorter<'_> {
         }
     }
 
+    fn min_packed(&mut self, wide: bool, a: &str, b: &str) -> String {
+        if !wide {
+            self.v("min.u32", &[a, b])
+        } else {
+            self.body.out.op(Bank::B64, "min.u64", &[a, b])
+        }
+    }
+
     fn min_max_packed(&mut self, wide: bool, a: &str, b: &str) -> (String, String) {
         if !wide {
             (self.v("min.u32", &[a, b]), self.v("max.u32", &[a, b]))
@@ -213,13 +297,150 @@ impl Sorter<'_> {
         }
     }
 
+    fn pack_key_idx(&mut self, wide: bool, key: &str, idx: &str, valid: &str, sentinel: &str) -> String {
+        if !wide {
+            let hi = self.v("shl.b32", &[key, "16"]);
+            let val = self.v("or.b32", &[&hi, idx]);
+            self.select(&val, sentinel, valid)
+        } else {
+            let k64 = self.body.out.op(Bank::B64, "cvt.u64.u32", &[key]);
+            let hi = self.body.out.op(Bank::B64, "shl.b64", &[&k64, "16"]);
+            let i64 = self.body.out.op(Bank::B64, "cvt.u64.u32", &[idx]);
+            let val = self.body.out.op(Bank::B64, "or.b64", &[&hi, &i64]);
+            self.select_packed(true, &val, sentinel, valid)
+        }
+    }
+
+    fn load_packed_key(
+        &mut self,
+        rk: RadixKey,
+        wide: bool,
+        sentinel: &str,
+        key_base: &str,
+        run: &super::Run,
+        idx: &str,
+    ) -> String {
+        let valid = self.p("setp.lt.u32", &[idx, &run.count]);
+        let buf = self.somewhere(&run.first, idx);
+        let from = self.body.element_address(key_base, &buf, rk.ty.bytes());
+        let from = place(&from, 0);
+        let raw = self.body.out.op(moved_in(rk.ty), &format!("ld.global.{}", moved_as(rk.ty)), &[&from]);
+        let key = self.radix_key(rk, &raw);
+        self.pack_key_idx(wide, &key, idx, &valid, sentinel)
+    }
+
+    /// O(N) stable argmin/argmax reduction for `keep == 1`: packs short runs (`to < 32`) into
+    /// warp subgroups (0 SMEM, 0 barriers, exact `to` key loads per run), and for `to >= 32` scans
+    /// only `rk.tensor` coalesced in registers with warp shuffles + at most one 128-byte SMEM
+    /// barrier, loading/writing only the single winning element across all payload tensors.
+    pub(super) fn bitonic_keep_one(&mut self, runs: u64, rk: RadixKey) -> u64 {
+        let Pass { to, .. } = self.sort.pass;
+        let PackedLayout { wide, bytes: packed_bytes, as_ty: packed_as, bank: packed_bank, sentinel } = rk.packed_layout();
+        let block = self.index(&self.block.clone());
+        let thread = self.thread.clone();
+        let key_base = self.body.inputs[rk.tensor].clone();
+
+        let (blocks, run, best, not_leader) = if to < 32 {
+            let per_block = self.threads / to;
+            let run_in_block = self.v("shr.u32", &[&thread, &to.trailing_zeros().to_string()]);
+            let idx = self.v("and.b32", &[&thread, &(to - 1).to_string()]);
+            let run_in_block_idx = self.index(&run_in_block);
+            let run_num = self.body.index_op("mad.lo", &[&block, &per_block.to_string(), &run_in_block_idx]);
+            let run = self.run(&run_num);
+            let mut best = self.load_packed_key(rk, wide, sentinel, &key_base, &run, &idx);
+            let mut delta = to / 2;
+            while delta >= 1 {
+                let peer = self.body.shuffled(packed_bank, &best, delta as u32);
+                best = self.min_packed(wide, &best, &peer);
+                delta /= 2;
+            }
+            let not_leader = self.p("setp.ne.u32", &[&idx, "0"]);
+            (runs.div_ceil(per_block), run, best, not_leader)
+        } else {
+            let run = self.run(&block);
+            let steps = to.div_ceil(self.threads);
+            let mut best = String::new();
+            for nth in 0..steps {
+                let after = nth * self.threads;
+                let idx = if after == 0 {
+                    thread.clone()
+                } else {
+                    self.v("add.u32", &[&thread, &after.to_string()])
+                };
+                let packed = self.load_packed_key(rk, wide, sentinel, &key_base, &run, &idx);
+                best = if nth == 0 { packed } else { self.min_packed(wide, &best, &packed) };
+            }
+            // Intra-warp butterfly min reduction (0 SMEM, 0 barriers).
+            let mut delta = 16u64;
+            while delta >= 1 {
+                let peer = self.body.shuffled(packed_bank, &best, delta as u32);
+                best = self.min_packed(wide, &best, &peer);
+                delta /= 2;
+            }
+            // Cross-warp reduction via at most 1 barrier and 128 B SMEM.
+            let warps = self.threads / 32;
+            if warps > 1 {
+                let lane = self.v("and.b32", &[&thread, "31"]);
+                let warp = self.v("shr.u32", &[&thread, "5"]);
+                let is_lane0 = self.p("setp.eq.u32", &[&lane, "0"]);
+                let smem = self.v("mov.u32", &[SHARED]);
+                let warp_off = self.v("mad.lo.u32", &[&warp, &packed_bytes.to_string(), &smem]);
+                let warp_to = place(&warp_off, 0);
+                self.put(format!("@{is_lane0} st.shared.{packed_as} {warp_to}, {best};"));
+                self.barrier();
+                let in_warps = self.p("setp.lt.u32", &[&lane, &warps.to_string()]);
+                let safe_warp = self.v("min.u32", &[&lane, &(warps - 1).to_string()]);
+                let read_off = self.v("mad.lo.u32", &[&safe_warp, &packed_bytes.to_string(), &smem]);
+                let read_from = place(&read_off, 0);
+                let loaded = self.body.out.op(packed_bank, &format!("ld.shared.{packed_as}"), &[&read_from]);
+                best = self.select_packed(wide, &loaded, sentinel, &in_warps);
+                let mut wdelta = warps / 2;
+                while wdelta >= 1 {
+                    let peer = self.body.shuffled(packed_bank, &best, wdelta as u32);
+                    best = self.min_packed(wide, &best, &peer);
+                    wdelta /= 2;
+                }
+            }
+            let not_leader = self.p("setp.ne.u32", &[&thread, "0"]);
+            (runs, run, best, not_leader)
+        };
+
+        // Run leader gathers only the single winning element across all payload tensors.
+        let done = self.body.out.label();
+        let empty = self.p("setp.eq.u32", &[&run.count, "0"]);
+        let skip = self.p("or.pred", &[&not_leader, &empty]);
+        self.put(format!("@{skip} bra {done};"));
+        let last = self.v("sub.u32", &[&run.count, "1"]);
+        let last = self.v("min.u32", &[&last, &(to - 1).to_string()]);
+        let orig = if !wide {
+            self.v("and.b32", &[&best, "0xffff"])
+        } else {
+            let lo = self.v("cvt.u32.u64", &[&best]);
+            self.v("and.b32", &[&lo, "0xffff"])
+        };
+        let orig_safe = self.v("min.u32", &[&orig, &last]);
+        let src_idx = self.somewhere(&run.first, &orig_safe);
+        for tensor in 0..self.sort.of.len() {
+            let (ty, in_base, out_base) = (
+                self.sort.of[tensor],
+                self.body.inputs[tensor].clone(),
+                self.body.outputs[tensor].clone(),
+            );
+            let from = self.body.element_address(&in_base, &src_idx, ty.bytes());
+            let from = place(&from, 0);
+            let elem = self.body.out.op(moved_in(ty), &format!("ld.global.{}", moved_as(ty)), &[&from]);
+            let to_addr = self.body.element_address(&out_base, &run.to, ty.bytes());
+            let to_addr = place(&to_addr, 0);
+            self.put(format!("st.global.{} {to_addr}, {elem};", moved_as(ty)));
+        }
+        self.put(format!("{done}:"));
+        blocks
+    }
+
     /// Stable, 100% data-oblivious CTA bitonic sort for one run per block.
     pub(super) fn bitonic_sorted(&mut self, runs: u64, rk: RadixKey) -> u64 {
         let Pass { to, keep, .. } = self.sort.pass;
-        let wide = rk.is_packed_64();
-        let packed_bytes = rk.packed_bytes();
-        let packed_as = if wide { "b64" } else { "b32" };
-        let packed_bank = if wide { Bank::B64 } else { Bank::B32 };
+        let PackedLayout { wide, bytes: packed_bytes, as_ty: packed_as, bank: packed_bank, sentinel } = rk.packed_layout();
         let n = to.max(self.threads);
         let steps = n / self.threads;
         let second_off = (self.tile * self.sort.bytes()).next_multiple_of(8);
@@ -252,7 +473,6 @@ impl Sorter<'_> {
 
         // Pack `(radix_key << 16) | orig_idx` into `steps` private registers; OOB slots get `!0`
         // (strictly greater than every valid entry since `orig_idx < count <= n < 0xffff`).
-        let sentinel = if wide { "0xffffffffffffffff" } else { "0xffffffff" };
         let mut regs: Vec<String> = Vec::with_capacity(steps as usize);
         for i in 0..steps {
             let idx = if i == 0 { own_base.clone() } else { self.v("add.u32", &[&own_base, &i.to_string()]) };
@@ -261,17 +481,7 @@ impl Sorter<'_> {
             let from = self.shared(&first_half, &safe, rk.tensor, 0);
             let raw = self.load(&from, rk.tensor);
             let key = self.radix_key(rk, &raw);
-            let packed = if !wide {
-                let hi = self.v("shl.b32", &[&key, "16"]);
-                let val = self.v("or.b32", &[&hi, &idx]);
-                self.select(&val, sentinel, &valid)
-            } else {
-                let k64 = self.body.out.op(Bank::B64, "cvt.u64.u32", &[&key]);
-                let hi = self.body.out.op(Bank::B64, "shl.b64", &[&k64, "16"]);
-                let i64 = self.body.out.op(Bank::B64, "cvt.u64.u32", &[&idx]);
-                let val = self.body.out.op(Bank::B64, "or.b64", &[&hi, &i64]);
-                self.select_packed(true, &val, sentinel, &valid)
-            };
+            let packed = self.pack_key_idx(wide, &key, &idx, &valid, sentinel);
             regs.push(packed);
         }
 
