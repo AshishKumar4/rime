@@ -176,8 +176,9 @@ mod tests {
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
 
-        // ROW_SHARE = 40: 1 warp <= 128, 2 warps <= 2560, 8 warps > 2560; 4 warps gated.
+        // ROW_SHARE = 40: 1 warp <= 128 (ungated & gated), 2 warps <= 2560, 8 warps > 2560; 4 warps gated > 128.
         assert_eq!(derive_row_warps(128, false, 0, h100).unwrap(), 1);
+        assert_eq!(derive_row_warps(128, true, 0, h100).unwrap(), 1);
         assert_eq!(derive_row_warps(2560, false, 0, h100).unwrap(), 2);
         assert_eq!(derive_row_warps(4096, false, 0, h100).unwrap(), 8);
         assert_eq!(derive_row_warps(2560, true, 0, h100).unwrap(), 4);
@@ -194,6 +195,11 @@ mod tests {
 
         let ctas_p1 = derive_persistent_ctas(12_288, 2, 1, h100).unwrap();
         assert!((1..=12_288).contains(&ctas_p1));
+        assert_eq!(
+            derive_persistent_ctas(12_288, 1, 1, h100).unwrap(),
+            h100.multiprocessors * 32,
+            "1-warp rows target 32 warps/SM persistent occupancy"
+        );
         let ctas_p4 = derive_persistent_ctas(12_288, 4, 4, h100).unwrap();
         assert_eq!(ctas_p4 % 4, 0);
 
@@ -4322,10 +4328,80 @@ mod tests {
                     vec![0u8; out_bytes],
                 ],
             );
-            assert_eq!(
-                fused_res.buffers[4], plain_res.buffers[2],
-                "gated_read streams_prologue must match materialized row_norm_fwd->gated_read bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
-            );
+        assert_eq!(
+            fused_res.buffers[4], plain_res.buffers[2],
+            "gated_read streams_prologue must match materialized row_norm_fwd->gated_read bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
+        );
+        // Single-register multi-warp forward RMSNorm (`cols <= threads * vlen`) omits row staging
+        // SMEM and must match the general multi-pass path bit-for-bit on injected periodic BF16 rows.
+        let single_reg_spec = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Injected,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_period: 4,
+            inject_group_size: 4,
+            weight_offset: true,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 256,
+        };
+        let sr_fast = emit_row_norm_fwd_ptx(single_reg_spec).unwrap();
+        assert!(
+            sr_fast.smem_bytes <= 128,
+            "single-register forward RMSNorm should omit row staging SMEM (got {} B)",
+            sr_fast.smem_bytes
+        );
+        let sr_ref = emit_row_norm_fwd_ptx(RowNormSpec { row_width_hint: 1024, ..single_reg_spec }).unwrap();
+        let (sr_rows, sr_cols) = (8usize, 256usize);
+        let sr_x: Vec<f32> = (0..sr_rows * sr_cols).map(|i| ((i as f32) * 0.11 - 0.3).sin()).collect();
+        let sr_br: Vec<f32> = (0..(sr_rows / 4) * sr_cols).map(|i| ((i as f32) * 0.07 + 0.2).cos() * 0.5).collect();
+        let sr_inj: Vec<f32> = (0..sr_rows).map(|r| 0.25 + 0.1 * (r as f32)).collect();
+        let sr_w: Vec<f32> = (0..4 * sr_cols).map(|i| ((i as f32) * 0.05).sin() * 0.2).collect();
+        let run_sr = |k: &crate::codegen::ir::GeneratedKernel| {
+            run_ptx_grid(
+                &k.ptx_text,
+                [sr_rows as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_branch", ParamVal::Buf(2)),
+                    ("p_inject", ParamVal::Buf(3)),
+                    ("p_y", ParamVal::Buf(4)),
+                    ("p_stream", ParamVal::Buf(5)),
+                    ("p_stat0", ParamVal::Buf(6)),
+                    ("p_rows", ParamVal::U32(sr_rows as u32)),
+                    ("p_cols", ParamVal::U32(sr_cols as u32)),
+                    ("p_eps", ParamVal::F32(1e-6)),
+                ],
+                vec![
+                    bf16_bytes(&sr_x),
+                    bf16_bytes(&sr_w),
+                    bf16_bytes(&sr_br),
+                    f32_bytes(&sr_inj),
+                    vec![0u8; sr_rows * sr_cols * 2],
+                    vec![0u8; sr_rows * sr_cols * 2],
+                    vec![0u8; sr_rows * 4],
+                ],
+            )
+        };
+        let fast_out = run_sr(&sr_fast);
+        let ref_out = run_sr(&sr_ref);
+        assert_eq!(fast_out.buffers[4], ref_out.buffers[4], "single-reg rmsnorm_fwd y mismatch");
+        assert_eq!(fast_out.buffers[5], ref_out.buffers[5], "single-reg rmsnorm_fwd stream mismatch");
+        assert_eq!(fast_out.buffers[6], ref_out.buffers[6], "single-reg rmsnorm_fwd stat0 mismatch");
             // Backward `gated_read` with `streams_prologue` + `has_other` must match materialized
             // `row_norm_fwd -> gated_read(backward=true)` bit-for-bit for both `d_up` and `d_streams`.
             let bwd_spec = GatedReadSpec { backward: true, has_other: true, ..gr_spec };
