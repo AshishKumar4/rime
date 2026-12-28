@@ -32,7 +32,7 @@ use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
-    Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
+    Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
     COPY_U32, COPY_PRED, STAGE_U32, STAGE_PRED, STAGE_B32, SmemAccumMode, Staged, Tail, decay_tag,
     ChunkReadout, emit_copy_rows, emit_query_exponent, emit_stage_tile,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
@@ -539,7 +539,7 @@ fn stage_tokens(
     body: &mut Vec<String>, core: bool, src: &str, dst: &str, (cols, pitch): (u32, u32), stride: u64, tag: &str,
 ) {
     chunk_start(body, src, stride * 2);
-    emit_copy_rows(body, "%rd_src", dst, CHUNK, cols * 2, pitch * 2, stride * 2, CopyOrder::Matrix { core },
+    emit_copy_rows(body, "%rd_src", dst, CHUNK, cols * 2, pitch * 2, stride * 2, core,
                    Tail::Zeros("%r_valid"), THREADS, tag);
 }
 
@@ -557,7 +557,7 @@ fn stage_exponents(body: &mut Vec<String>, dk: u32, hv: u32) {
     let bytes = token_stride(hv, dk) * 4;
     chunk_start(body, "%rd_g", bytes);
     emit_copy_rows(body, "%rd_src", "%r_g_addr", CHUNK, dk * 4, dk * 4, bytes,
-                   CopyOrder::Matrix { core: false }, Tail::Last("%r_last"), THREADS, "GK");
+                   false, Tail::Last("%r_last"), THREADS, "GK");
 }
 
 /// The entire first stage is one group, including the key exponents.
@@ -1499,27 +1499,26 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a
         // head's of every head, `[B, T, H, D]`, in 64 bits).
-        let matrix = CopyOrder::Matrix { core: core_matrix };
-        let mut copy = |src: &str, off: u32, row: (u32, u32, u64), order: CopyOrder, tail: Tail, tag: &str| {
+        let mut copy = |src: &str, off: u32, row: (u32, u32, u64), core: bool, tail: Tail, tag: &str| {
             let (row_bytes, smem_row_bytes, stride_bytes) = row;
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {off};"));
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
-                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes, order, tail, THREADS,
+                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes, core, tail, THREADS,
                 &format!("{tag}_{suffix}"),
             );
         };
         let heads = |of: u32, bytes: u32| u64::from(of) * u64::from(bytes);
         if matches!(req.decay, DecayKind::PerKeyDim) {
             copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)),
-                 CopyOrder::Matrix { core: false }, Tail::Last("%r_last_ld"), "G");
+                 false, Tail::Last("%r_last_ld"), "G");
         }
-        copy("%rd_k", layout.k_off, (dk * 2, dk_pad * 2, heads(hk, dk * 2)), matrix, Tail::Zeros("%r_valid_ld"), "K");
+        copy("%rd_k", layout.k_off, (dk * 2, dk_pad * 2, heads(hk, dk * 2)), core_matrix, Tail::Zeros("%r_valid_ld"), "K");
         if delta {
-            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, heads(hv, dk * 2)), matrix, Tail::Zeros("%r_valid_ld"), "W");
+            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, heads(hv, dk * 2)), core_matrix, Tail::Zeros("%r_valid_ld"), "W");
         }
-        copy("%rd_u_v", layout.u_off, (bv * 2, bv * 2, heads(hv, dv * 2)), matrix, Tail::Zeros("%r_valid_ld"), "U");
+        copy("%rd_u_v", layout.u_off, (bv * 2, bv * 2, heads(hv, dv * 2)), core_matrix, Tail::Zeros("%r_valid_ld"), "U");
     };
     let step = |body: &mut Vec<String>| {
         for (slot, off) in slots {

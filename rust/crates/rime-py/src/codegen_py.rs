@@ -65,11 +65,11 @@ use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
-    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec,
+    RecurrenceKernelKind, RecurrencePlanRequest,
     RecurrenceStepSpec, select_recurrence_tile, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
-    emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx, emit_recurrence_step_pool_ptx,
+    emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_step_pool_ptx,
     emit_recurrence_step_ptx,
 };
 use rime_ptx::codegen::reduction::{
@@ -575,62 +575,6 @@ fn codegen_emit_attention_ptx<'py>(
         packed_heads,
     };
     let generated = emit_attention_ptx(&spec).map_err(|err| emit_err("attention", err))?;
-    kernel_to_py(py, &generated)
-}
-
-#[pyfunction]
-#[pyo3(signature = (
-    symbol,
-    target_sm,
-    stage="inter_chunk_state",
-    decay="per_head",
-    delta_rule=true,
-    dtype="bf16",
-    chunk_size=64,
-    key_dim=64,
-    value_block=64,
-    stages=2,
-    uses_pdl=false,
-    swizzle="b128",
-))]
-#[allow(clippy::too_many_arguments)]
-fn codegen_emit_recurrence_ptx<'py>(
-    py: Python<'py>,
-    symbol: String,
-    target_sm: &str,
-    stage: &str,
-    decay: &str,
-    delta_rule: bool,
-    dtype: &str,
-    chunk_size: u32,
-    key_dim: u32,
-    value_block: u32,
-    stages: u32,
-    uses_pdl: bool,
-    swizzle: &str,
-) -> PyResult<Bound<'py, PyDict>> {
-    let st = match stage {
-        "intra_chunk_solve" => RecurrenceStage::IntraChunkSolve,
-        "inter_chunk_state" => RecurrenceStage::InterChunkState,
-        "chunk_output" => RecurrenceStage::ChunkOutput,
-        other => return Err(val_err(format!("unknown RecurrenceStage {other:?}"))),
-    };
-    let dec = parse_decay_kind_str(decay)?;
-    let spec = RecurrenceCodegenSpec {
-        symbol,
-        target_sm: parse_target_sm(target_sm)?,
-        stage: st,
-        decay: dec,
-        delta_rule,
-        dtype: parse_mma_dtype(dtype)?,
-        chunk_size,
-        key_dim,
-        value_block,
-        stages,
-        uses_pdl,
-        swizzle: parse_swizzle(swizzle)?,
-    };
-    let generated = emit_recurrence_ptx(&spec).map_err(|err| emit_err("recurrence", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -5356,7 +5300,6 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_attention_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_flash_decode_ptx, m)?)?;
-    m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_recurrence_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_recurrence_step_staged, m)?)?;
