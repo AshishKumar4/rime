@@ -1889,7 +1889,7 @@ pub struct ChunkFwdOLayout {
     pub vn_off: u32,
     pub h_off: u32,
     pub s_off: u32,
-    pub store_off: u32,
+    pub store_off: Option<u32>,
     pub total_bytes: u32,
 }
 
@@ -1898,6 +1898,20 @@ pub fn derive_chunk_fwd_o_layout(
     decay: DecayKind,
     key_dim: u32,
     value_block: u32,
+) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
+    derive_chunk_fwd_o_layout_for(decay, key_dim, value_block, false, 0, 0)
+}
+
+/// Derives `ChunkFwdOLayout`, reserving a dedicated 8 KiB store-staging scratch tile when
+/// `!wide && value_block > CHUNK` and it fits within `max_smem_bytes` (otherwise falling back to
+/// direct stores without rejecting any valid value block).
+fn derive_chunk_fwd_o_layout_for(
+    decay: DecayKind,
+    key_dim: u32,
+    value_block: u32,
+    wide: bool,
+    max_smem_bytes: u32,
+    two_cta_cap: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
     let (mut tiles, dk) = chunk_storage(key_dim)?;
     let q_off = tiles.tile(CHUNK, dk, 2)?;
@@ -1910,13 +1924,27 @@ pub fn derive_chunk_fwd_o_layout(
     let vn_off = output.tile(CHUNK, value_block, 2)?;
     let h_off = output.tile(dk, value_block, 2)?;
     tiles.overlay(output)?;
-    // When `value_block <= CHUNK`, the single output slice retires `q_off` (`>= 8 KiB`) for
-    // coalesced 128-bit store staging; when `value_block > CHUNK`, reserve a dedicated 8 KiB
-    // scratch tile so every slice writes coalesced without losing 2-CTA occupancy on B300.
-    let store_off = if value_block > CHUNK {
-        tiles.tile(CHUNK, CHUNK, 2)?
+    let base_bytes = tiles.bytes();
+    let store_cap = if two_cta_cap > 0 && base_bytes <= two_cta_cap {
+        two_cta_cap.min(max_smem_bytes)
     } else {
-        q_off
+        max_smem_bytes
+    };
+    let store_off = if wide {
+        None
+    } else if value_block <= CHUNK {
+        Some(q_off)
+    } else if store_cap > 0 {
+        let mut with_store = tiles;
+        match with_store.tile(CHUNK, CHUNK, 2) {
+            Ok(off) if with_store.bytes() <= store_cap => {
+                tiles = with_store;
+                Some(off)
+            }
+            _ => None,
+        }
+    } else {
+        None
     };
     let total_bytes = tiles.bytes();
     Ok(ChunkFwdOLayout { g_off, q_off, k_off, vn_off, h_off, s_off, store_off, total_bytes })
@@ -1931,9 +1959,13 @@ fn plan_chunk_fwd_o_internal(
     let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::O)?;
     let req = spec.req;
+    let two_cta_cap = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     let (bv, layout) = value_blocks(req)
         .find_map(|bv| {
-            let layout = derive_chunk_fwd_o_layout(req.decay, req.key_dim, bv).ok()?;
+            let layout = derive_chunk_fwd_o_layout_for(
+                req.decay, req.key_dim, bv, spec.wide, facts.max_smem_bytes, two_cta_cap,
+            )
+            .ok()?;
             (layout.total_bytes <= facts.max_smem_bytes).then_some((bv, layout))
         })
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
@@ -2085,7 +2117,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         ("%r_vn_addr", layout.vn_off),
         ("%r_h16_addr", layout.h_off),
         ("%r_s_addr", layout.s_off),
-        ("%r_st_addr", layout.store_off),
+        ("%r_st_addr", layout.store_off.unwrap_or(layout.q_off)),
     ] {
         body.push(format!("add.u32 {reg}, %r_smem_base, {off};"));
     }
@@ -2245,14 +2277,14 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         let values = slice_byte_offset(off, bv * 2, true, core_matrix);
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, dk_pad, "%r_q_addr", 0, dk_pad * 2, false, "%r_h16_addr", values, bv * 2, true, false, true);
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_s_addr", 0, c * 2, false, "%r_vn_addr", values, bv * 2, true, true, false);
-        if layout.store_off == layout.q_off && !spec.wide {
+        if layout.store_off == Some(layout.q_off) {
             body.push("bar.sync 0;".into());
         }
         let tag = format!("OUT_V4_{off}");
         emit_store_product_staged(
             &mut body, core_matrix, dtype, n, off, dv, token_stride(hv, dv),
             if spec.wide { ProductOutput::Wide } else { ProductOutput::Narrow },
-            (!spec.wide).then_some(("%r_st_addr", THREADS, &tag)),
+            layout.store_off.map(|_| ("%r_st_addr", THREADS, tag.as_str())),
         );
         body.push("bar.sync 0;".into());
         off += n;

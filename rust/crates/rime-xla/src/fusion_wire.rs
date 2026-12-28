@@ -4044,5 +4044,79 @@ mod tests {
         let bwd_prog = Program::parse(bwd_hook).unwrap();
         assert_eq!(bwd_prog.outputs().len(), 2);
         compile_check(rep_bwd);
+
+        // Regression witness: `scatter=true` trailing operand must not shift epilogue side pruning.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 256])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 256, 256])]);
+            let (_, offs) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+            let (_, s0) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [512, 256])]);
+            let (_, s1) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [512, 256])]);
+            let (_, scat) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::S32, [512])]);
+            let (_, outs) = g.push_node(
+                Op::Composite {
+                    name: "rime.grouped_gmm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("kn".into())),
+                        ("scatter".into(), AttrVal::Bool(true)),
+                        ("output_dtype".into(), AttrVal::Str("f32".into())),
+                        (
+                            "hook".into(),
+                            AttrVal::Str(
+                                "h1 l1;s f32 * *;s f32 * *;lane 0;side 0;add 0 1;side 1;add 0 3;o 2 f32;o 4 f32"
+                                    .into(),
+                            ),
+                        ),
+                    ],
+                },
+                vec![x[0], w[0], offs[0], s0[0], s1[0], scat[0]],
+                vec![
+                    Shape::new(FusionDtype::F32, [512, 256]),
+                    Shape::new(FusionDtype::F32, [512, 256]),
+                ],
+            );
+            g.outputs = vec![outs[1]];
+            let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(
+                rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                vec![Some(x[0]), Some(w[0]), Some(offs[0]), Some(s1[0]), Some(scat[0])],
+                "scatter must stay trailing and dead side s0 must be dropped while s1 is kept"
+            );
+        }
+
+        // Regression witness: dropping output 0 must be declined when `accumulate=true`.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, acc) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [256, 256])]);
+            let (_, outs) = g.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("accumulate".into(), AttrVal::Bool(true)),
+                        ("output_dtype".into(), AttrVal::Str("f32".into())),
+                        ("hook".into(), AttrVal::Str("h1 l1;lane 0;neg 0;o 0 f32;o 1 f32".into())),
+                    ],
+                },
+                vec![a[0], b[0], acc[0]],
+                vec![
+                    Shape::new(FusionDtype::F32, [256, 256]),
+                    Shape::new(FusionDtype::F32, [256, 256]),
+                ],
+            );
+            g.outputs = vec![outs[1]];
+            let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+            assert!(
+                plan.replacements.is_empty(),
+                "must not drop primary output 0 when accumulate=true: {plan:?}"
+            );
+        }
     }
 }

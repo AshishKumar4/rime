@@ -1521,6 +1521,15 @@ fn prune_dead_hook_outputs(
     if live_count == 0 || live_count == node.results.len() {
         return None;
     }
+    // `acc_in` accumulates strictly into primary output 0 (`gemm/hooked.rs`); never drop
+    // output 0 while `accumulate` or `inplace` is active.
+    if !keep[0]
+        && attrs.iter().any(|(k, v)| {
+            matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))
+        })
+    {
+        return None;
+    }
     let text = attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
         ("hook", AttrVal::Str(t)) => Some(t),
         _ => None,
@@ -1530,11 +1539,11 @@ fn prune_dead_hook_outputs(
         return None;
     }
     let (pruned, kept_sides) = program.prune_outputs(&keep).ok()?;
-    // Compute epilogue side operand slice (immediately before trailing `first` + prologue sides).
+    // Compute epilogue side operand slice (immediately before trailing `first`, `scatter`, and prologue sides).
     let mut trailing = 0usize;
     for (k, v) in attrs {
         match (k.as_str(), v) {
-            ("first", AttrVal::Bool(true)) => trailing += 1,
+            ("first" | "scatter", AttrVal::Bool(true)) => trailing += 1,
             ("prologue_a" | "prologue_b", AttrVal::Str(t)) => {
                 trailing += HookProgram::parse(t).ok()?.sides().len();
             }
