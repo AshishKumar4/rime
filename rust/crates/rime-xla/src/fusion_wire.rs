@@ -4248,40 +4248,39 @@ mod tests {
             }
 
             // 13. P0 product-boundary & RMSNorm-split CM02 cost gate (`use_cost_gate=true`):
-            //     A deep-K small-M/N `Dot(Bf16 -> F32)` (`M=64, N=128, K=32768`) -> `rime.swiglu`
-            //     loses parallel Split-K when fused into a single-CTA `epilogue="swiglu"` launch.
-            //     `use_cost_gate=false` fuses it, whereas `use_cost_gate=true` rejects the slower
-            //     fused schedule both standalone and behind an upstream `rime.row_norm_fwd`, while
-            //     admitting profitable `[1024, 1024]`.
+            //     A deep-K small-M/N split-weight (`b_parts=2`) `Dot(Bf16 -> F32)` pair
+            //     (`M=64, n_half=64, K=32768`) -> `silu(gate) * up` loses parallel Split-K when
+            //     fused into a single-CTA `b_parts=2` `epilogue="swiglu"` launch (`split_sums`
+            //     requires `b_parts == 1`). `use_cost_gate=false` fuses it, whereas
+            //     `use_cost_gate=true` rejects the slower fused schedule both standalone and
+            //     behind an upstream `rime.row_norm_fwd`, while admitting profitable `[1024, 1024]`.
             {
                 let build_swiglu = |m: u64, n_half: u64, k: u64, with_norm: bool| {
                     let mut g = Graph::default();
                     let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [m, k])]);
-                    let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [2 * n_half, k])]);
+                    let (_, wg) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, k])]);
+                    let (_, wu) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, k])]);
                     let (dot_in, extra_out) = if with_norm {
-                        let (_, nw) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [k])]);
+                        let (_, nw) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [k])]);
                         let norm = add_norm_shaped(&mut g, a[0], nw[0], m, k, false);
                         (norm[0], Some(norm[1]))
                     } else {
                         (a[0], None)
                     };
-                    let (_, dot) = g.push_node(
+                    let (_, dg) = g.push_node(
                         Op::Dot(dot_nk.clone()),
-                        vec![dot_in, b[0]],
-                        vec![Shape::new(FusionDtype::F32, [m, 2 * n_half])],
-                    );
-                    let (_, sw) = g.push_node(
-                        Op::Composite {
-                            name: "rime.swiglu".into(),
-                            version: 1,
-                            attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
-                        },
-                        vec![dot[0]],
+                        vec![dot_in, wg[0]],
                         vec![Shape::new(FusionDtype::F32, [m, n_half])],
                     );
+                    let (_, du) = g.push_node(
+                        Op::Dot(dot_nk.clone()),
+                        vec![dot_in, wu[0]],
+                        vec![Shape::new(FusionDtype::F32, [m, n_half])],
+                    );
+                    let sw = add_raw_sw(&mut g, dg[0], du[0], m, n_half);
                     g.outputs = match extra_out {
-                        Some(msq) => vec![sw[0], msq],
-                        None => vec![sw[0]],
+                        Some(msq) => vec![sw, msq],
+                        None => vec![sw],
                     };
                     g
                 };
