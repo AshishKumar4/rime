@@ -482,6 +482,15 @@ fn emit_zeroed_a_rows(body: &mut Vec<String>, plan: &GemmLaunchPlan, atom_bytes:
     body.push(format!("bar.sync 1, {threads};"));
 }
 
+/// Cluster TMA multicast mode for `emit_tma_2d_atoms_stage4`: none, Hopper 2×1 B-multicast,
+/// or Blackwell `tcgen05` A-multicast across adjacent N-tile peers.
+#[derive(Clone, Copy)]
+pub(crate) enum TmaMcast<'a> {
+    None,
+    B(&'a str),
+    A { pred: &'a str, mask: &'a str },
+}
+
 /// Emits contiguous swizzle-atom 2D TMA loads for A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
 ///
 /// `swiglu_b_segments`:
@@ -510,7 +519,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     a_bytes: u32,
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
-    b_mcast_mask: Option<&str>,
+    mcast: TmaMcast<'_>,
 ) {
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
@@ -523,20 +532,22 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     let dst_at = |base: &str, off: u32| {
         if off == 0 { format!("[{base}]") } else { format!("[{base} + {off}]") }
     };
-    let emit_a_atom = |body: &mut Vec<String>, atom: u32| {
+    let scope_tail = |mc: Option<&str>| match mc {
+        Some(mask) => (
+            "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
+            format!(", {mask}"),
+        ),
+        None => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
+    };
+    let emit_a_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, mc: Option<&str>| {
+        let (scope, tail) = scope_tail(mc);
         let a_dst = dst_at(a_base_reg, atom * a_atom_bytes);
         body.push(format!(
-            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
+            "cp.async.bulk.tensor.2d.{scope} {a_dst}, [%rd_tmap_a, {{{k_cur}, {m_reg}}}], [{bar_reg}]{tail};"
         ));
     };
-    let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, mcast: Option<&str>| {
-        let (scope, tail) = match mcast {
-            Some(mask) => (
-                "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
-                format!(", {mask}"),
-            ),
-            None => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
-        };
+    let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, mc: Option<&str>| {
+        let (scope, tail) = scope_tail(mc);
         let b_off = atom * b_atom_bytes;
         let segs: &[(u32, &str, &str)] = match swiglu_b_segments {
             2 => &[(0, n_reg, "%rd_tmap_b"), ((rows_b / 2) * atom_bytes, "%r_bcol_u", up_map)],
@@ -555,11 +566,11 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             ));
         }
     };
-    let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, mcast: Option<&str>| {
+    let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, mc: Option<&str>| {
         if let Some(b_swz) = b_kn_swz {
             emit_tma_kn_b_atoms(
                 body, dtype, b_swz, tile_k, rows_b, "%rd_tmap_b", b_base_reg, n_reg, k_cur,
-                None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, mcast,
+                None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, mc,
             );
         } else if swiglu_b_segments == 2 {
             body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
@@ -570,7 +581,9 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
         }
     };
-    if let Some(mask) = b_mcast_mask.filter(|_| load_b) {
+    if let TmaMcast::B(mask) = mcast
+        && load_b
+    {
         let b_k_reg = if load_a && num_atoms > 1 {
             body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
             "%r_kcoord_b"
@@ -582,7 +595,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                 if atom > 0 {
                     body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
                 }
-                emit_a_atom(body, atom);
+                emit_a_atom(body, k_reg, atom, None);
             }
         }
         body.push("@!%p_leader bra L_MCAST_B_DONE;".into());
@@ -598,6 +611,36 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         body.push("L_MCAST_B_DONE:".into());
         return;
     }
+    if let TmaMcast::A { pred, mask } = mcast
+        && load_a
+    {
+        let a_k_reg = if load_b && b_kn_swz.is_none() && num_atoms > 1 {
+            body.push(format!("mov.u32 %r_kcoord_a, {k_reg};"));
+            "%r_kcoord_a"
+        } else {
+            k_reg
+        };
+        if load_b {
+            emit_b_setup(body, k_reg, None);
+            if b_kn_swz.is_none() {
+                for atom in 0..num_atoms {
+                    if atom > 0 {
+                        body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
+                    }
+                    emit_b_atom(body, k_reg, atom, None);
+                }
+            }
+        }
+        body.push(format!("@!{pred} bra L_MCAST_A_DONE;"));
+        for atom in 0..num_atoms {
+            if atom > 0 {
+                body.push(format!("add.u32 {a_k_reg}, {a_k_reg}, {atom_elems};"));
+            }
+            emit_a_atom(body, a_k_reg, atom, Some(mask));
+        }
+        body.push("L_MCAST_A_DONE:".into());
+        return;
+    }
     if load_b {
         emit_b_setup(body, k_reg, None);
     }
@@ -606,7 +649,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         }
         if load_a {
-            emit_a_atom(body, atom);
+            emit_a_atom(body, k_reg, atom, None);
         }
         if load_b && b_kn_swz.is_none() {
             emit_b_atom(body, k_reg, atom, None);
@@ -1170,9 +1213,9 @@ fn build_stage4_hopper_wgmma(
 ) -> PtxKernel {
     let hooked = hooks.epilogue();
     let req = spec.req;
-    let mcast = plan.cluster_ctas > 1;
-    let local_m = plan.tile_m / plan.cluster_ctas;
-    let work_stride = plan.active_ctas / plan.cluster_ctas;
+    let mcast = super::plan::hopper_mcast_2x1(&plan);
+    let local_m = if mcast { plan.tile_m / plan.cluster_ctas } else { plan.tile_m };
+    let work_stride = if mcast { plan.active_ctas / plan.cluster_ctas } else { plan.active_ctas };
     let a_bytes = req.dtype.checked_tile_bytes(local_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let (a_uses_tma, b_uses_tma) = (plan.uses_tma, plan.b_uses_tma);
@@ -1245,7 +1288,7 @@ fn build_stage4_hopper_wgmma(
         hopper_tma_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma, Launch::Whole)
     };
     let local_empty_count = if plan.pingpong { 1 } else { consumer_wgs };
-    let leader_empty_count = plan.cluster_ctas * local_empty_count;
+    let leader_empty_count = if mcast { plan.cluster_ctas * local_empty_count } else { local_empty_count };
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
     let b_kn_atom_bytes = b_kn_swz.map(|b_swz| {
         let b_seg_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
@@ -1502,7 +1545,7 @@ fn build_stage4_hopper_wgmma(
             a_bytes,
             if is_swiglu { 2 } else { 0 },
             b_kn_swz,
-            mcast.then_some("%rh_mcast"),
+            if mcast { TmaMcast::B("%rh_mcast") } else { TmaMcast::None },
         );
     };
     if staged {
@@ -3084,7 +3127,7 @@ fn build_stage4_mma_sync(
                 a_region,
                 if is_swiglu { 4 } else { 0 },
                 None,
-                None,
+                TmaMcast::None,
             );
         };
         rings.push(ws_ring.produce(&mut body, ("P", "L_P_K", "L_P_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
@@ -3308,8 +3351,9 @@ fn plan_dense(
         String::new()
     };
     let hook_tag = hooks.tag();
+    let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -3319,13 +3363,14 @@ fn plan_dense(
             "clc"
         } else if plan.pingpong {
             "pp"
-        } else if plan.cluster_ctas > 1 && !plan.uses_cta_group_2 {
+        } else if super::plan::hopper_mcast_2x1(&plan) {
             "mcast"
         } else if plan.persistent {
             "persist"
         } else {
             "grid"
         },
+        cl_tag,
         if spec.b_kn { "_kn" } else { "" },
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.input_tiled_scales { "_its" } else { "" },
@@ -3599,7 +3644,8 @@ fn plan_pair<'a>(
     };
     if let Some(whole) = direct {
         // The sums and the direct result can use different tile shapes.
-        // Compare their actual launches, including materialization.
+        // Compare their actual launches plus materialization, instead of
+        // a per-tile count that assumes both use the sums' tile.
         let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
