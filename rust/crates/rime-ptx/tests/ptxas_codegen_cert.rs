@@ -1905,6 +1905,49 @@ ptxas: &Path, version: Version) -> Report {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
+    // Blackwell `cta_group::2` single-pass 128x128 backward (`D=256 st=1`, `D=128 st=2`) and Hopper
+    // `64x128 st=2` `split_grads=true` (dedicated `dQ` SMEM buffer) compile spill-free under ptxas.
+    for (sm, bq, hd, st, cg2, split_grads) in [
+        (TargetSm::Sm100a, 128u32, 256u32, 1u32, true, false),
+        (TargetSm::Sm103a, 128, 256, 1, true, false),
+        (TargetSm::Sm103a, 128, 128, 2, true, false),
+        (TargetSm::Sm90a, 64, 128, 2, false, true),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let tag = if cg2 { "pair" } else { "split_grads" };
+        let label = format!("attn_bwd_{tag}_d{hd}_st{st}_{}", sm.ptx_arch_name().unwrap_or("sm"));
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: bq,
+            block_kv: 128,
+            head_dim: hd,
+            value_dim: hd,
+            stages: st,
+            cluster_ctas: if cg2 { 2 } else { 1 },
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: cg2,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 8,
+                split_grads,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+    }
     // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
     // in parts, four on `mma.sync`'s 32 rows, two on Hopper's 64, which walk the queries twice, `dV` and then `dK` with
     // `dQ`; heads 256 wide, and 192 over values of 128 (on Hopper in parts of 128 and 64 columns, whole atoms). Each also

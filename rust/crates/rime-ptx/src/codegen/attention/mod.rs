@@ -449,6 +449,7 @@ impl AttentionCodegenSpec {
             && (self.stages == 1 || self.stages == 2)
             && self.makes_key_grads()
             && !self.surface.delta
+            && !self.surface.separate_dq
             && !self.surface.split_grads
             && !self.surface.bias_grads
             && self.surface.bias.is_none()
@@ -845,6 +846,35 @@ pub struct PlannedAttentionKernel {
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
+}
+
+impl PlannedAttentionKernel {
+    /// Converts this legalized attention kernel plan into the cost-model's [`AttentionLaunchPlan`]
+    /// using the exact normalized tile extents, SMEM/TMEM budgets, and cluster geometry.
+    pub fn to_launch_plan(&self) -> AttentionLaunchPlan {
+        let norm = &self.normalized_spec;
+        let packed = norm.packed_heads.max(1);
+        AttentionLaunchPlan {
+            family: self.isa_plan.family,
+            block_q: norm.block_q,
+            block_kv: norm.block_kv,
+            head_dim: norm.head_cols(),
+            value_dim: norm.value_cols(),
+            gqa_ratio: norm.gqa_ratio,
+            gqa_packed_q: packed > 1,
+            gqa_group_tile: packed,
+            uses_tensor_core: true,
+            stages: norm.stages,
+            cluster_ctas: norm.cluster_ctas,
+            uses_cta_group_2: norm.uses_cta_group_2,
+            threads_per_block: self.threads_per_block,
+            smem_bytes: self.smem_bytes,
+            tmem_columns: self.tmem_columns,
+            kv_splits: norm.kv_splits,
+            page_size: norm.surface.cache.and_then(|c| c.pages).map_or(0, |p| p.size),
+            swizzle: norm.swizzle,
+        }
+    }
 }
 
 /// Tensor memory when there is no live accumulator coming from an

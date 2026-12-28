@@ -2935,6 +2935,8 @@ fn backward_attention_work_with_grid(
     }
     let p_stage_bytes = if dq_tmem_ds {
         0.0
+    } else if blackwell_pair {
+        (if makes.adds_query_grads { 3.0 } else { 2.0 }) * block_q * block_kv * element
     } else if walks_keys || split_bf16_128 {
         block_q * block_kv * element
     } else if crate::codegen::attention::plan::makes_gradients(makes) {
@@ -2950,7 +2952,7 @@ fn backward_attention_work_with_grid(
         ),
         _ => 1,
     });
-    work.shared_bytes = split_ctas * walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
+    work.shared_bytes = split_ctas * walked * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
         + held_bytes * gqa_split_f;
     work.kernels = 1.0;
     let mmas_per_step = 2.0
@@ -7675,5 +7677,199 @@ mod tests {
             tail_work.l2_bytes,
             (5.0 * 256.0 * 1024.0 + 2176.0 * 1024.0 + 256.0 * 2176.0) * 2.0,
         );
+    }
+
+    #[test]
+    fn blackwell_pair_and_hopper_split_grads_bwd_geometry_and_pricing() {
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionSurface, plan_attention_with_facts,
+        };
+        use crate::codegen::attention::plan::{BackwardMakes, GRADIENTS_MADE};
+
+        // 1. Blackwell `cta_group::2` 128x128 single-pass backward (`D=128 st=2` and `D=256 st=1`)
+        //    prices pair TMA traffic, SMEM writes (including `dS_q`), cluster programs, and overlapped
+        //    ring stages, beating 1-CTA split and two-pass schedules at training shapes.
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let grid_z = (32u32, 8u32);
+        let stationary_dq = BackwardMakes {
+            key_grads: false,
+            query_grads: true,
+            bias_grads: false,
+            delta_of_output: false,
+            adds_query_grads: false,
+            ordered_band: false,
+        };
+        let two_pass_dkv = BackwardMakes {
+            key_grads: true,
+            query_grads: false,
+            bias_grads: false,
+            delta_of_output: false,
+            adds_query_grads: false,
+            ordered_band: false,
+        };
+        for (hd, st, want_mult) in [(128u32, 2u32, 2.0f64), (256u32, 1u32, 1.5f64)] {
+            let pair_spec = AttentionCodegenSpec {
+                symbol: format!("pair_bwd_d{hd}"),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv: 128,
+                head_dim: hd,
+                value_dim: hd,
+                stages: st,
+                cluster_ctas: 2,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: true,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 32,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let planned = plan_attention_with_facts(&pair_spec, sm103).expect("pair bwd must plan");
+            let pair_plan = planned.to_launch_plan();
+            assert_eq!((pair_plan.cluster_ctas, pair_plan.uses_cta_group_2, pair_plan.stages), (2, true, st));
+            let base_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillBackward,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 2048,
+                seq_kv: 2048,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim: hd,
+                value_dim: hd,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+                split_grads: false,
+            };
+            let pair_req = AttentionPlanRequest {
+                requested_block_q: 128,
+                requested_block_kv: 128,
+                requested_stages: st,
+                ..base_req
+            };
+            let surface = AttentionCostSurface::default();
+            let launches = attention_launch_geometry_with_grid(&pair_req, &pair_plan, grid_z, surface, &sm103)
+                .expect("pair bwd geometry");
+            assert_eq!(launches.len(), 1);
+            let (work, (programs, _, threads, smem), _) = &launches[0];
+            assert_eq!(*programs, i64::from(2048u32 / 128) * 2 * 2 * 8);
+            assert_eq!((*threads, *smem), (128, planned.smem_bytes));
+            let stage_bytes = 128.0 * f64::from(2 * hd) * 2.0;
+            let chain = &work.chains[0];
+            assert_eq!(chain.stages.get(), 2, "pair bwd overlaps TMA behind compute at st={st}");
+            assert!((chain.copy_bytes / chain.copies - 0.5 * want_mult * stage_bytes).abs() < 1.0);
+            let t_pair = attention_plan_seconds_with_surface(&pair_req, &pair_plan, grid_z, surface, &sm103)
+                .unwrap()
+                .unwrap();
+            let (req_one, plan_one) = cheapest_attention_request_with_surface_admit(
+                base_req,
+                grid_z,
+                surface,
+                &sm103,
+                |_| Ok(()),
+            )
+            .unwrap();
+            let t_one = attention_plan_seconds_with_surface(&req_one, &plan_one, grid_z, surface, &sm103)
+                .unwrap()
+                .unwrap();
+            let (req_dq, plan_dq) = cheapest_attention_request_with_surface_admit(
+                AttentionPlanRequest { makes: stationary_dq, ..base_req },
+                grid_z,
+                surface,
+                &sm103,
+                |_| Ok(()),
+            )
+            .unwrap();
+            let (req_dkv, plan_dkv) = cheapest_attention_request_with_surface_admit(
+                AttentionPlanRequest { makes: two_pass_dkv, ..base_req },
+                grid_z,
+                surface,
+                &sm103,
+                |_| Ok(()),
+            )
+            .unwrap();
+            let t_two = attention_plan_seconds_with_surface(&req_dq, &plan_dq, grid_z, surface, &sm103)
+                .unwrap()
+                .unwrap()
+                + attention_plan_seconds_with_surface(&req_dkv, &plan_dkv, grid_z, surface, &sm103)
+                    .unwrap()
+                    .unwrap();
+            if hd == 256 {
+                assert!(
+                    t_pair < t_one && t_pair < t_two,
+                    "sm103a D=256 pair ({:.1} us) must beat 1-CTA split 1-pass ({:.1} us) and 2-pass ({:.1} us)",
+                    t_pair * 1e6,
+                    t_one * 1e6,
+                    t_two * 1e6,
+                );
+            } else {
+                // At D=128, unsplit 1-CTA 128x128 fits 384/512 TMEM with 1x Q/dO L2 traffic,
+                // beating 2-CTA pair (2x Q/dO L2), while pair still beats 2-pass.
+                assert!(
+                    t_one < t_pair && t_pair < t_two,
+                    "sm103a D=128 expected 1-CTA unsplit ({:.1} us) < pair ({:.1} us) < 2-pass ({:.1} us)",
+                    t_one * 1e6,
+                    t_pair * 1e6,
+                    t_two * 1e6,
+                );
+            }
+        }
+
+        // 2. Hopper `sm_90a` BF16 `D=128` `split_grads=true` `64x128 st=2` fits within 228 KiB opt-in SMEM
+        //    with its dedicated `dQ` staging buffer (`225 KiB <= 227 KiB`).
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let hopper_sg = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 2048,
+            seq_kv: 2048,
+            num_q_heads: 16,
+            num_kv_heads: 4,
+            head_dim: 128,
+            value_dim: 128,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 64,
+            requested_block_kv: 128,
+            requested_stages: 2,
+            requested_splits: 1,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: true,
+        };
+        let h_plan = derive_attention_plan(hopper_sg, sm90).expect("Hopper 64x128 st=2 split_grads must fit");
+        assert_eq!((h_plan.block_q, h_plan.block_kv, h_plan.stages, h_plan.threads_per_block), (64, 128, 2, 384));
+        assert!(h_plan.smem_bytes <= sm90.max_smem_bytes);
     }
 }
