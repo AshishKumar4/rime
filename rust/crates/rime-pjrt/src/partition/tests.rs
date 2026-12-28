@@ -2661,7 +2661,7 @@ fn composite_while_copy_in_preserves_origins_and_decode_heads_contract() {
         );
         let mut prog = m.returns(&[out]);
         prog.partitions = 2;
-        let dp_sh = over2(vec![along(&[dp.clone()]), along(&[])]);
+        let dp_sh = over2(vec![along(&[dp]), along(&[])]);
         let rep_sh = over2(vec![along(&[]), along(&[])]);
         prog.functions[0].params[0].sharding = Some(dp_sh.clone());
         prog.functions[0].params[1].sharding = Some(rep_sh);
