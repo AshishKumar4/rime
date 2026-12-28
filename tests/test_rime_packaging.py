@@ -46,13 +46,14 @@ _C_ABI_SYMBOLS: tuple[str, ...] = _c_abi_symbols_from_header()
 
 
 def _live_extension_path(tmp_path: Path) -> Path:
-    if importlib.util.find_spec("_rime") is not None:
-        mod = importlib.import_module("_rime")
-        ext_file = getattr(mod, "__file__", None)
-        if isinstance(ext_file, str):
-            ext_path = Path(ext_file)
-            if ext_path.is_file() and ext_path.stat().st_size > 0:
-                return ext_path
+    for mod_name in ("_rime", "rime._rime"):
+        if importlib.util.find_spec(mod_name) is not None:
+            mod = importlib.import_module(mod_name)
+            ext_file = getattr(mod, "__file__", None)
+            if isinstance(ext_file, str):
+                ext_path = Path(ext_file)
+                if ext_path.is_file() and ext_path.stat().st_size > 0:
+                    return ext_path
     # Clean standalone tree with no top-level `_rime`: build the standalone wheel once and unpack
     # its package-private extension for wheel-packager probes.
     _, built, _ = _run_release(
@@ -646,7 +647,32 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
         before = digest()
         written(name, "second")
         assert (digest() != before) == moves, name
-    assert digest(RUSTFLAGS="-Copt-level=1") != digest() == digest(CARGO_TERM_COLOR="never")
+    assert len({digest(), digest(RUSTFLAGS="-Copt-level=1"), digest(MIRIFLAGS="-Zmiri-tree-borrows")}) == 3
+    assert digest() == digest(CARGO_TERM_COLOR="never")
+
+
+def test_the_auditors_digest_moves_with_an_audit_and_not_with_an_emitter(tmp_path: Path) -> None:
+    """The digest a run's audits are kept by (`tools/rust_inputs.py auditor-digest`) moves with each module that
+    `cfg(rime_auditor)` builds and each crate it depends on, not with a module that cfg leaves out."""
+    codegen = "rust/crates/rime-ptx/src/codegen"
+    moved = {f"{codegen}/protocol.rs": True, f"{codegen}/machine/mod.rs": True, "rust/crates/facts/src/lib.rs": True,
+             f"{codegen}/rows/norm.rs": False, f"{codegen}/certify.rs": False}
+    written = {**dict.fromkeys(moved, "first"), "rust/Cargo.lock": "", "rust/crates/facts/Cargo.toml": '[package]\nname = "facts"\n',
+               "rust/crates/rime-ptx/Cargo.toml": '[package]\nname = "rime-ptx"\n[dependencies]\nfacts = { path = "../facts" }\n',
+               f"{codegen}/mod.rs": "mod machine;\npub mod protocol;\n#[cfg(not(rime_auditor))]\npub mod rows;\n"
+                                    "#[cfg(not(any(miri, rime_auditor)))]\nmod certify;\n"}
+    for name, text in written.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+
+    def digest() -> str:
+        return subprocess.run([sys.executable, str(ROOT / "tools/rust_inputs.py"), "auditor-digest"], cwd=tmp_path, check=True,
+                              stdout=subprocess.PIPE, text=True).stdout
+
+    for name, moves in moved.items():
+        before = digest()
+        (tmp_path / name).write_text("second")
+        assert (digest() != before) == moves, name
 
 
 def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) -> None:

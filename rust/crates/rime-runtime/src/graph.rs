@@ -1856,6 +1856,7 @@ impl Builder<'_> {
         if !empty {
             let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
             assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
+            assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
             // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` fits inside its parameter
             // union, and its layout (`{ CUgraph, u32 }`) matches CUDA 12.8 (`CUgraph` at offset 0
             // with zeroed tail) and CUDA 12.9+ (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
