@@ -27,6 +27,7 @@ use crate::codegen::attention::plan::{
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;
+#[cfg(test)]
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
 use crate::codegen::gemm::grouped::{TgmmLoads, tgmm_mn_copy_vectorizes};
 use crate::codegen::gemm::hooked::{Hooked, Hooks, Read, Role};
@@ -230,6 +231,7 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
+#[cfg(test)]
 fn gemm_chains(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -1031,6 +1033,7 @@ fn product_groups(req: &GemmPlanRequest) -> u32 {
 }
 
 /// A partial tile costs a whole one, and every tile stages its own copy of its rows and columns.
+#[cfg(test)]
 fn gemm_work(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -1408,6 +1411,7 @@ fn gemm_work_for(
     })
 }
 
+#[cfg(test)]
 fn gemm_launch_geometry_with_hooks(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
