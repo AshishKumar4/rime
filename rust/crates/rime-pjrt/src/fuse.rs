@@ -318,10 +318,12 @@ const fn is_free(op: &Op) -> bool {
 /// names the others, and on a GPU `GpuInstructionFusion::IsExpensive` takes out a divide, a root, a reciprocal root and
 /// an exponential of floats of 32 or 16 bits, which its special function units compute).
 const fn is_cheap(op: &Op, element: Element) -> bool {
-    let fast = matches!(element, Element::F32 | Element::F16);
+    let fast = matches!(element, Element::F32 | Element::F16 | Element::Bf16);
     match op {
         Op::Binary(Binary::Divide) => fast,
-        Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp) => fast,
+        Op::Unary(
+            Unary::Sqrt | Unary::Rsqrt | Unary::Exp | Unary::Exp2 | Unary::Logistic | Unary::Tanh,
+        ) => fast,
         Op::Binary(op) => !matches!(op, Binary::Remainder | Binary::Power | Binary::Atan2),
         Op::Unary(op) => matches!(
             op,
@@ -1828,7 +1830,10 @@ impl Pass<'_, '_> {
         let open = &parts[*part];
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
         let few = asks.len() + more + results.len() <= MOST_BUFFERS;
-        let whole = open.fold.is_none() && open.dims == of.dims && *at == counters(of.dims.len());
+        let linear = Index::ravel(&counters(open.dims.len()), &open.dims).over(&open.dims);
+        let whole = open.fold.is_none()
+            && open.steps() == of.count() as u64
+            && Index::ravel(at, &of.dims).over(&open.dims) == linear;
         let large = of.count() as u64 > BLOCK;
         large && few && whole && updates.is_none() && !self.read_elsewhere.contains(result) && stored(of.element).is_some()
     }

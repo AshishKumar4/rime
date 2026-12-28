@@ -7040,3 +7040,124 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         }
     }
 }
+
+/// Verifies Stage 6 loop fusion cuts HBM round-trips and launches on real multi-output elementwise
+/// kernels:
+/// 1. SwiGLU backward (`sig = Logistic(gate)` shared by `d_gate` and `d_up`) fuses into ONE launch
+///    with ONE `Part` (`Part::together` sharing `d_out`/`gate`/`Logistic(gate)` once) and zero
+///    intermediate workspace, matching Host numerically.
+/// 2. A returned intermediate crossing a bijective `[2, 64, 128] -> [128, 128]` reshape fuses via
+///    `stores_where_asked` into ONE launch with zero workspace, matching Host bit-for-bit.
+/// 3. Unrelated same-grid updates sharing only a 1-element scalar (`lr`) remain separate parts,
+///    and a transposed store stays separate from a contiguous linear-store part.
+#[test]
+fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+
+    // 1. SwiGLU backward (`d_gate`, `d_up` sharing `d_out`, `gate`, and `sig = Logistic(gate)`).
+    {
+        let mut m = Maker::new(207410);
+        let d_out = m.param(Element::F32, &[128, 256]);
+        let gate = m.param(Element::F32, &[128, 256]);
+        let up = m.param(Element::F32, &[128, 256]);
+        let one = m.op(0, Op::Constant(Literal { bytes: 1.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[128, 256]));
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[gate], (Element::F32, &[128, 256]));
+        let silu = m.op(0, Op::Binary(Binary::Multiply), &[gate, sig], (Element::F32, &[128, 256]));
+        let one_m_sig = m.op(0, Op::Binary(Binary::Subtract), &[one, sig], (Element::F32, &[128, 256]));
+        let g_oms = m.op(0, Op::Binary(Binary::Multiply), &[gate, one_m_sig], (Element::F32, &[128, 256]));
+        let d_silu_f = m.op(0, Op::Binary(Binary::Add), &[one, g_oms], (Element::F32, &[128, 256]));
+        let d_silu = m.op(0, Op::Binary(Binary::Multiply), &[sig, d_silu_f], (Element::F32, &[128, 256]));
+        let d_out_up = m.op(0, Op::Binary(Binary::Multiply), &[d_out, up], (Element::F32, &[128, 256]));
+        let d_gate = m.op(0, Op::Binary(Binary::Multiply), &[d_out_up, d_silu], (Element::F32, &[128, 256]));
+        let d_up = m.op(0, Op::Binary(Binary::Multiply), &[d_out, silu], (Element::F32, &[128, 256]));
+
+        let prog = m.returns(&[d_gate, d_up]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host swiglu bwd");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev swiglu bwd");
+        assert_eq!(launch_names(&dev).len(), 1, "SwiGLU bwd must fuse into 1 loop launch, got {:?}", launch_names(&dev));
+        assert_eq!(dev.workspace, 0, "SwiGLU bwd must not materialize sigmoid(gate) in workspace, got {}", dev.workspace);
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+
+        // Verify `Loops::beside` directly merges shared-load same-grid parts into 1 part with 1 Logistic node,
+        // while keeping scalar-only-shared and transposed-store parts separate.
+        let dims = vec![128, 256];
+        let at = rime_xla::loops::Index::ravel(&[rime_xla::loops::Index::dim(0), rime_xla::loops::Index::dim(1)], &dims);
+        let make_part = |store_at: rime_xla::loops::Index, in_idx: usize, extra_in: usize| rime_xla::loops::Part {
+            dims: dims.clone(),
+            nodes: vec![
+                rime_xla::loops::Node::Load { input: in_idx, at: at.clone() },
+                rime_xla::loops::Node::Unary(rime_xla::loops::Unary::Logistic, 0),
+                rime_xla::loops::Node::Load { input: extra_in, at: rime_xla::loops::Index::default() },
+                rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Multiply, 1, 2),
+            ],
+            fold: None,
+            stores: vec![rime_xla::loops::Store { output: 0, at: store_at, of: 3, when: None, by: None, unique: true }],
+        };
+        let buf_tensor = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 128 * 256 };
+        let buf_scalar = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 1 };
+        let la = rime_xla::loops::Loops {
+            inputs: vec![buf_tensor, buf_scalar],
+            outputs: vec![buf_tensor],
+            parts: vec![make_part(at.clone(), 0, 1)],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        // Shared tensor input 0 -> collapses to 1 part, 1 Logistic node, 2 stores.
+        let merged = la.clone().beside(la.clone(), &[0, 1]);
+        assert_eq!(merged.parts.len(), 1, "shared tensor load must merge into 1 part");
+        assert_eq!(merged.parts[0].stores.len(), 2);
+        let sig_count = merged.parts[0]
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, rime_xla::loops::Node::Unary(rime_xla::loops::Unary::Logistic, _)))
+            .count();
+        assert_eq!(sig_count, 1, "Part::together must CSE shared Logistic(gate) to 1 op");
+
+        // Shared ONLY scalar input 1 (disjoint tensor input 2) -> stays 2 parts (no register bloat).
+        let scalar_only = la.clone().beside(la.clone(), &[2, 1]);
+        assert_eq!(scalar_only.parts.len(), 2, "scalar-only sharing must keep separate parts");
+
+        // Transposed store (`d1 * 128 + d0`) -> stays 2 parts (preserves 16B vectorization of linear part).
+        let transposed_at = rime_xla::loops::Index::ravel(
+            &[rime_xla::loops::Index::dim(1), rime_xla::loops::Index::dim(0)],
+            &[256, 128],
+        );
+        let lb_tr = rime_xla::loops::Loops {
+            inputs: vec![buf_tensor, buf_scalar],
+            outputs: vec![buf_tensor],
+            parts: vec![make_part(transposed_at, 0, 1)],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let keep_tr = la.beside(lb_tr, &[0, 1]);
+        assert_eq!(keep_tr.parts.len(), 2, "transposed store must not merge into linear vectorized part");
+    }
+
+    // 2. Reshaped needed intermediate (`[2, 64, 128]` -> `[128, 128]`) fuses via `stores_where_asked`.
+    {
+        let mut m = Maker::new(207411);
+        let a = m.param(Element::F32, &[2, 64, 128]);
+        let b = m.param(Element::F32, &[2, 64, 128]);
+        let s = m.param(Element::F32, &[128, 128]);
+        let h = m.op(0, Op::Binary(Binary::Add), &[a, b], (Element::F32, &[2, 64, 128]));
+        let h2 = m.op(0, Op::Reshape, &[h], (Element::F32, &[128, 128]));
+        let y = m.op(0, Op::Binary(Binary::Multiply), &[h2, s], (Element::F32, &[128, 128]));
+
+        let prog = m.returns(&[h, y]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host reshaped store");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev reshaped store");
+        assert_eq!(launch_names(&dev).len(), 1, "reshaped needed intermediate must fuse into 1 launch, got {:?}", launch_names(&dev));
+        assert_eq!(dev.workspace, 0, "reshaped needed intermediate must allocate zero workspace");
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+        ]];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "reshaped stores_where_asked must match Host bit-for-bit");
+    }
+}

@@ -667,7 +667,106 @@ impl Loops {
         self.outputs.extend(other.outputs);
         self.in_place.extend(other.in_place.into_iter().map(|(output, input)| (output + first, inputs[input])));
         self.scalars.extend(other.scalars);
+        self.share_same_grid_parts();
         self
+    }
+
+    fn part_shareable(&self, part: &Part) -> bool {
+        if part.fold.is_some() || part.stores.is_empty() {
+            return false;
+        }
+        // Keep pure single-store same-type copy parts intact so `assembled`/`omit_assembled`
+        // can elide whole-slice bank copies without touching sibling compute parts.
+        if let [store] = part.stores.as_slice()
+            && let Node::Load { input, .. } = part.nodes[store.of]
+            && self.inputs[input].ty == self.outputs[store.output].ty
+        {
+            return false;
+        }
+        let counters: Vec<Index> = (0..part.dims.len()).map(Index::dim).collect();
+        let linear = Index::ravel(&counters, &part.dims).over(&part.dims);
+        part.stores.iter().all(|s| {
+            s.by.is_none() && s.unique && s.when.is_none() && s.at.over(&part.dims) == linear
+        })
+    }
+
+    fn parts_share_tensor_load(&self, a: &Part, b: &Part) -> bool {
+        let tensor_loads = |part: &Part| {
+            part.nodes.iter().filter_map(move |node| {
+                let Node::Load { input, at } = node else { return None };
+                let ok = self.inputs[*input].count > 1
+                    && !at.depends(|atom| matches!(atom, index::Atom::Start(..)));
+                ok.then(|| (*input, at.over(&part.dims)))
+            })
+        };
+        let a_loads: std::collections::HashSet<(usize, Index)> = tensor_loads(a).collect();
+        !a_loads.is_empty() && tensor_loads(b).any(|load| a_loads.contains(&load))
+    }
+
+    fn keeps_vector_width(&self, a: &Part, b: &Part) -> bool {
+        let Some(&extent) = a.dims.last() else { return true };
+        let axis = a.dims.len() - 1;
+        let max_lanes = |part: &Part| -> u64 {
+            let load_lanes = part.nodes.iter().filter_map(|node| match node {
+                Node::Load { input, at }
+                    if !at.depends(|atom| matches!(atom, index::Atom::Start(..)))
+                        && at.factor(axis) == Some(1) =>
+                {
+                    Some(write::VECTOR / self.inputs[*input].ty.bytes())
+                }
+                _ => None,
+            });
+            let store_lanes = part.stores.iter().filter_map(|store| {
+                (store.at.factor(axis) == Some(1))
+                    .then(|| write::VECTOR / self.outputs[store.output].ty.bytes())
+            });
+            load_lanes.chain(store_lanes).max().unwrap_or(1)
+        };
+        let (la, lb) = (max_lanes(a), max_lanes(b));
+        !(la <= extent || lb <= extent) || la.max(lb) <= extent
+    }
+
+    /// Merges same-grid non-folding dense-linear parts that share at least one non-scalar tensor
+    /// load via [`Part::together`], eliminating duplicate HBM reads and shared subexpressions
+    /// (such as `sigmoid(gate)` across SwiGLU backward `d_gate` and `d_up`).
+    fn share_same_grid_parts(&mut self) {
+        let mut i = 0;
+        while i < self.parts.len() {
+            if !self.part_shareable(&self.parts[i]) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < self.parts.len() {
+                if self.parts[j].dims == self.parts[i].dims
+                    && self.part_shareable(&self.parts[j])
+                    && self.parts_share_tensor_load(&self.parts[i], &self.parts[j])
+                    && self.keeps_vector_width(&self.parts[i], &self.parts[j])
+                {
+                    let combined = Part::together(&[&self.parts[i], &self.parts[j]]);
+                    let alias_ok = if self.in_place.is_empty() {
+                        true
+                    } else {
+                        let cand: Vec<Part> = self
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, _)| k != j)
+                            .map(|(k, p)| if k == i { combined.clone() } else { p.clone() })
+                            .collect();
+                        self.in_place.iter().all(|&(o, inp)| self.can_update_in(o, inp, &cand))
+                    };
+                    if alias_ok {
+                        self.parts[i] = combined;
+                        self.parts.remove(j);
+                        j = i + 1;
+                        continue;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
     }
 
     /// Try to give one more result its input's storage. If several parts read the same
