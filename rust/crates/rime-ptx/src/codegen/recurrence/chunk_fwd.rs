@@ -3171,6 +3171,49 @@ mod tests {
         assert_eq!((plan.value_block, plan.stages, layout.total_bytes), (128, 1, 99 * 1024));
     }
 
+    /// The linear rule's gate scales the keys it writes before they round (`ChunkRecurrenceBwdSpec::gated`), never
+    /// its values: two writes to one key and value, `(k, v, beta)` of `(0.75, 256, 0.1)` and `(-0.5, 77, 0.5)`,
+    /// cancel as `round(k beta) v` (19.25 - 19.25), where `k round(v beta)` leaves -0.03125.
+    #[test]
+    fn a_linear_rules_gate_rounds_with_the_keys_it_scales() {
+        let (t, dk, dv) = (2usize, 16usize, 16usize);
+        let mut spec = h_spec(TargetSm::Sm103a, DecayKind::None, t as u32, dk as u32, dv as u32);
+        spec.req.delta_rule = false;
+        spec.gated = true;
+        let kernel = emit_recurrence_chunk_fwd_h_ptx(spec).unwrap();
+        let mut keys = vec![0.0f32; BATCH * KEY_HEADS * t * dk];
+        for row in keys.chunks_mut(t * dk) {
+            (row[0], row[dk]) = (0.75, -0.5);
+        }
+        let mut values = vec![0.0f32; ROWS * t * dv];
+        for row in values.chunks_mut(t * dv) {
+            (row[0], row[dv]) = (256.0, 77.0);
+        }
+        let beta: Vec<f32> = (0..ROWS).flat_map(|_| [0.1, 0.5]).collect();
+        let params = [
+            ("p_k", ParamVal::Buf(0)),
+            ("p_u", ParamVal::Buf(1)),
+            ("p_beta", ParamVal::Buf(2)),
+            ("p_h0", ParamVal::Buf(3)),
+            ("p_h_chunks", ParamVal::Buf(4)),
+            ("p_h_final", ParamVal::Buf(5)),
+            ("p_batch", ParamVal::U32(BATCH as u32)),
+            ("p_seq", ParamVal::U32(t as u32)),
+        ];
+        let buffers = vec![
+            bf16_bytes(&tokens(&keys, KEY_HEADS, t, dk)),
+            bf16_bytes(&tokens(&values, HEADS, t, dv)),
+            f32_bytes(&tokens(&beta, HEADS, t, 1)),
+            f32_bytes(&vec![0.0; ROWS * dk * dv]),
+            vec![0u8; ROWS * dk * dv * 4],
+            vec![0u8; ROWS * dk * dv * 4],
+        ];
+        let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else { panic!("a head's value blocks") };
+        let ran = run_ptx_grid(&kernel.ptx_text, [ROWS as u32, blocks], kernel.threads_per_block, kernel.smem_bytes,
+                               &params, buffers);
+        assert!(read_f32s(&ran.buffers[5]).iter().all(|&state| state == 0.0), "{:?}", &read_f32s(&ran.buffers[5])[..4]);
+    }
+
     #[test]
     fn the_state_grid_overlaps_heads_or_prefetches_the_next_chunk() {
         let mut spec = h_spec(TargetSm::Sm90a, DecayKind::PerHead, 256, 128, 128);
