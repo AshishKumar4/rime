@@ -12,6 +12,7 @@ use super::super::write::{moved_as, moved_in, place};
 use super::super::{Binary, Compare, Node, Ty};
 use super::{Moved, OWN, Pass, SHARED, Sort, Sorter};
 use crate::codegen::abi::CUDA_MAX_GRID_X;
+use crate::codegen::legalize::NvidiaTargetFacts;
 
 /// Order-preserving radix key extracted from a standard single-tensor comparator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +144,7 @@ pub(super) fn plan_bitonic(
     inside: bool,
     runs: u64,
     bytes: u64,
-    max_smem_bytes: u32,
+    facts: &NvidiaTargetFacts,
 ) -> Option<BitonicPlan> {
     let Pass { from, to, keep } = sort.pass;
     if !inside || from != 1 {
@@ -151,22 +152,29 @@ pub(super) fn plan_bitonic(
     }
     let rk = match_radix_key(sort)?;
     let max_grid = u64::from(CUDA_MAX_GRID_X);
+    let max_smem = u64::from(facts.max_smem_bytes);
+    let max_block_threads = u64::from(facts.max_threads_per_block);
+    let max_warps = (max_block_threads.min(256) / 32).min(8);
+    if max_warps == 0 {
+        return None;
+    }
+    let max_keep_one_threads = max_warps * 32;
     if keep == 1 && to < u16::MAX as u64 {
         if to < 32 {
-            // Pack `32 / to` short runs per warp (up to 8 warps/CTA) so oversized line counts
-            // (e.g. `[2^31, 2]`) stay well below `CUDA_MAX_GRID_X` and each run reads only `to` keys.
+            // Pack `32 / to` short runs per warp (up to `max_warps` warps/CTA) so oversized line
+            // counts (e.g. `[2^31, 2]`) stay well below `CUDA_MAX_GRID_X` and honor `max_threads_per_block`.
             let per_warp = 32 / to;
-            let warps = runs.div_ceil(per_warp).clamp(1, 8);
+            let warps = runs.div_ceil(per_warp).clamp(1, max_warps);
             let threads = warps * 32;
             let per_block = threads / to;
             if runs.div_ceil(per_block) <= max_grid {
                 return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, keep_one: true });
             }
         } else if runs <= max_grid {
-            let threads = (to / OWN).clamp(32, 256);
+            let threads = (to / OWN).clamp(32, max_keep_one_threads);
             let warps = threads / 32;
             let smem_bytes = if warps <= 1 { 0 } else { (warps * rk.packed_bytes()).next_multiple_of(128) };
-            if smem_bytes <= u64::from(max_smem_bytes) {
+            if smem_bytes <= max_smem {
                 return Some(BitonicPlan { rk, tile: to.max(threads), threads, smem_bytes, keep_one: true });
             }
         }
@@ -178,7 +186,7 @@ pub(super) fn plan_bitonic(
     let bthreads = btile / OWN;
     let n = to.max(bthreads);
     let bsmem = bitonic_shared_bytes(btile, bytes, n, rk.packed_bytes());
-    (n < u16::MAX as u64 && bsmem <= u64::from(max_smem_bytes)).then_some(BitonicPlan {
+    (n < u16::MAX as u64 && bthreads <= max_block_threads && bsmem <= max_smem).then_some(BitonicPlan {
         rk,
         tile: btile,
         threads: bthreads,

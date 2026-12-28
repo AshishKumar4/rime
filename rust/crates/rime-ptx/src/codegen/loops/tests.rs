@@ -1851,7 +1851,8 @@ fn radix_sort_keys_descending_and_stability() {
         assert_eq!(out[1], want_v, "keep=1 multi-line f32 totalOrder tie-breaking index");
 
         // Narrow `U16` payload winner on subgroup-packed short runs (`37 x 8`, non-multiple of
-        // warp packing, ascending with ties in tail slots).
+        // warp packing, ascending with ties in tail slots), including under a tighter
+        // `max_threads_per_block = 128` CTA budget.
         let of_narrow = [Ty::U8, Ty::U16];
         let (n_lines, n_len) = (37u64, 8u64);
         let mut nk = Vec::new();
@@ -1871,9 +1872,12 @@ fn radix_sort_keys_descending_and_stability() {
             want_nk.push((line % 5) as u8);
             want_nv.extend_from_slice(&((line * 100 + first) as u16).to_le_bytes());
         }
-        let narrow_out = sorted_by(&of_narrow, (n_lines, n_len, 1), lesser(&of_narrow), vec![nk, nv], &sm90a);
-        assert_eq!(narrow_out[0], want_nk, "keep=1 packed short-run u8 key");
-        assert_eq!(narrow_out[1], want_nv, "keep=1 packed short-run narrow u16 payload");
+        let tight_facts = NvidiaTargetFacts { max_threads_per_block: 128, ..sm90a };
+        for facts in [&sm90a, &tight_facts] {
+            let narrow_out = sorted_by(&of_narrow, (n_lines, n_len, 1), lesser(&of_narrow), vec![nk.clone(), nv.clone()], facts);
+            assert_eq!(narrow_out[0], want_nk, "keep=1 packed short-run u8 key");
+            assert_eq!(narrow_out[1], want_nv, "keep=1 packed short-run narrow u16 payload");
+        }
     }
 
     // 5. Verify bitonic and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).

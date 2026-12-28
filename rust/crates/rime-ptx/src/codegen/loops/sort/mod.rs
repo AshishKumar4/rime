@@ -195,7 +195,7 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     if !inside && (to != 2 * from || from < largest) {
         return malformed(format!("runs of {from} cannot be merged to ones of {to} in tiles of {largest}"));
     }
-    let bitonic = bitonic::plan_bitonic(sort, inside, runs, bytes, facts.max_smem_bytes);
+    let bitonic = bitonic::plan_bitonic(sort, inside, runs, bytes, facts);
     // Where all there is fits in a smaller tile, it is that.
     let (tile, threads, smem_bytes) = match bitonic {
         Some(plan) => (plan.tile, plan.threads, plan.smem_bytes),
