@@ -90,38 +90,21 @@ enum BqUpstream {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RecurrenceCastTarget {
-    StagedStep,
-    ChunkO,
+enum SwigluMatchLayout {
+    Packed,
+    Apart,
 }
 
-/// Runs GEMM/Dot boundary fusions that should claim `Op::Dot` / `rime.gemm` / `rime.grouped_gmm`
-/// before generic elementwise `product_fusion`:
-/// - `Op::Dot` / `rime.gemm` / `rime.grouped_gmm` + packed `rime.swiglu` (+ optional `rime.block_quantize`),
-/// - `Op::Dot` / `rime.gemm` / `rime.grouped_gmm` + `rime.block_quantize` (`mxfp8` / `nvfp4`).
-pub fn fuse_product_boundaries(
-    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
-    admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
-) -> Vec<Replacement> {
-    let mut out = Vec::new();
-    for node in &graph.nodes {
-        if !claimed.contains(&node.id)
-            && let Some(mm) = match_plain_product(graph, node.id)
-        {
-            let rep = try_fuse_gemm_swiglu_and_quant(graph, index, target, options, claimed, node.id, &mm);
-            record_admitted(rep, admit, claimed, &mut out);
-        }
-    }
-    out
-}
-
-/// Runs post-product cross-template boundary fusions on remaining unclaimed composites:
-/// 1. `rime.attention` BSHD layout transpose + output gate absorption,
+/// Runs producer-side cross-template boundary fusions BEFORE `product_fusion` so narrowed
+/// attention/recurrence/conv outputs reach downstream output projections (`W_o`) cleanly and
+/// preserve full hardware TMA:
+/// 1. `rime.attention` (forward BSHD + query_norm + gate + narrow `output_dtype`, backward BSHD
+///    including gated backward, delta narrow-`O` widening cast strip + BSHD),
 /// 2. `rime.attention_decode_merge` output gate absorption,
-/// 3. `rime.gemm` / `rime.grouped_gmm` weight `Op::Transpose` flip (`b_layout`),
-/// 4. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
-/// 5. Private elementwise prologue -> `rime.block_quantize(prologue=...)`.
-pub fn fuse_composite_boundaries(
+/// 3. `rime.recurrence_step_staged` chained gated RMSNorm + trailing narrow cast,
+/// 4. `rime.recurrence_chunk_o` trailing narrow cast (`wide=true` -> `wide=false`),
+/// 5. `rime.depthwise_conv1d_fwd` chained bias + SiLU + trailing narrow cast.
+pub fn fuse_producer_boundaries(
     graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
     admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
@@ -137,12 +120,68 @@ pub fn fuse_composite_boundaries(
                 try_fuse_decode_merge_gate(graph, index, target, claimed, node.id, attrs)
             }
             "rime.recurrence_step_staged" => {
-                try_fuse_recurrence_step_staged_gated_norm(graph, index, target, claimed, node.id, attrs)
-                    .or_else(|| try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, RecurrenceCastTarget::StagedStep))
+                try_fuse_recurrence_step_staged(graph, index, target, claimed, node.id, attrs)
             }
             "rime.recurrence_chunk_o" => {
-                try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, RecurrenceCastTarget::ChunkO)
+                try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs)
             }
+            "rime.depthwise_conv1d_fwd" => {
+                try_fuse_depthwise_conv1d_fwd(graph, index, target, claimed, node.id, attrs)
+            }
+            _ => None,
+        };
+        record_admitted(rep, admit, claimed, &mut out);
+    }
+    out
+}
+
+/// Runs GEMM/Dot boundary fusions that should claim `Op::Dot` / `rime.gemm` / `rime.grouped_gmm`
+/// before generic elementwise `product_fusion`:
+/// - `Op::Dot` / `rime.gemm` / `rime.grouped_gmm` + packed `rime.swiglu` (+ optional `rime.block_quantize`),
+/// - Split `A @ W_gate` + `A @ W_up` -> `rime.swiglu(layout="apart")` (+ optional `rime.block_quantize`)
+///   into one `b_parts=2, epilogue="swiglu"` `rime.gemm` / `rime.grouped_gmm`,
+/// - `Op::Dot` / `rime.gemm` / `rime.grouped_gmm` + `rime.block_quantize` (`mxfp8` / `nvfp4`).
+pub fn fuse_product_boundaries(
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
+) -> Vec<Replacement> {
+    let mut out = Vec::new();
+    for node in &graph.nodes {
+        if claimed.contains(&node.id) {
+            continue;
+        }
+        if let Op::Composite { name, version: 1, attrs } = &node.op
+            && name == "rime.swiglu"
+        {
+            let rep = try_fuse_apart_gemm_swiglu_and_quant(
+                graph, index, target, options, claimed, node.id, attrs,
+            );
+            record_admitted(rep, admit, claimed, &mut out);
+            continue;
+        }
+        if let Some(mm) = match_plain_product(graph, node.id) {
+            let rep = try_fuse_gemm_swiglu_and_quant(graph, index, target, options, claimed, node.id, &mm);
+            record_admitted(rep, admit, claimed, &mut out);
+        }
+    }
+    out
+}
+
+/// Runs post-product cross-template boundary fusions on remaining unclaimed composites:
+/// 1. `rime.gemm` / `rime.grouped_gmm` weight `Op::Transpose` flip (`b_layout`),
+/// 2. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
+/// 3. Private elementwise prologue (with optional `prologue_sides`) -> `rime.block_quantize(prologue=...)`.
+pub fn fuse_post_boundaries(
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
+    admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
+) -> Vec<Replacement> {
+    let mut out = Vec::new();
+    for node in &graph.nodes {
+        if claimed.contains(&node.id) {
+            continue;
+        }
+        let Op::Composite { name, version: 1, attrs } = &node.op else { continue };
+        let rep = match name.as_str() {
             "rime.gemm" | "rime.grouped_gmm" => {
                 try_fuse_gemm_weight_transpose(graph, index, target, claimed, node.id, name.as_str(), attrs)
             }
@@ -202,19 +241,23 @@ fn is_empty_slices(v: &AttrVal) -> bool {
     matches!(v, AttrVal::I64List(xs) if xs.is_empty() || xs.as_slice() == [0])
 }
 
-/// Typed attribute parser for packed forward `rime.swiglu` (strict allow-list against `SWIGLU_ATTRS`).
-fn parse_packed_fwd_swiglu_attrs(attrs: &[(String, AttrVal)]) -> Option<bool> {
-    let mut layout_packed = false;
+/// Typed attribute parser for forward `rime.swiglu` (`packed` or `apart`, strict allow-list against `SWIGLU_ATTRS`).
+fn parse_fwd_swiglu_attrs(attrs: &[(String, AttrVal)], expected: SwigluMatchLayout) -> Option<bool> {
+    let mut layout_ok = false;
     let mut backward = false;
     let mut accurate = false;
+    let want = match expected {
+        SwigluMatchLayout::Packed => "packed",
+        SwigluMatchLayout::Apart => "apart",
+    };
     for (k, v) in attrs {
         match k.as_str() {
             "layout" => {
                 let AttrVal::Str(s) = v else { return None };
-                if s != "packed" {
+                if s != want {
                     return None;
                 }
-                layout_packed = true;
+                layout_ok = true;
             }
             "backward" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -227,7 +270,7 @@ fn parse_packed_fwd_swiglu_attrs(attrs: &[(String, AttrVal)]) -> Option<bool> {
             }
         }
     }
-    if !layout_packed || backward {
+    if !layout_ok || backward {
         return None;
     }
     Some(accurate)
@@ -568,8 +611,13 @@ fn attention_attrs_allow_bshd_rewrite(
                     return false;
                 }
             }
-            "output_dtype" if allow_gate => {
+            "output_dtype" if allow_gate && matches!(attr_str(attrs, "direction"), None | Some("forward" | "fwd")) => {
                 if !matches!(v, AttrVal::Str(s) if matches!(s.as_str(), "f32" | "bf16" | "f16")) {
+                    return false;
+                }
+            }
+            "delta_form" if attr_str(attrs, "direction") == Some("delta") => {
+                if !matches!(v, AttrVal::Str(s) if s == "output") {
                     return false;
                 }
             }
@@ -749,6 +797,122 @@ fn match_post_gemm_block_quantize(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn finalize_gemm_swiglu_and_quant(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    anchor_id: NodeId,
+    mm_adj: &DenseMatmul,
+    b_parts: &[ValueId],
+    b_kn: bool,
+    swiglu_fused: bool,
+    swiglu_accurate: bool,
+    post_val: ValueId,
+    post_cols: u64,
+    mut replaced_nodes: Vec<NodeId>,
+    mut saved_bytes: u64,
+    mut saved_launches: u32,
+    quant_match: Option<(MatchedBlockQuant, Vec<NodeId>)>,
+    b_transposes: &[Option<(NodeId, u64)>],
+) -> Option<Replacement> {
+    let mut operands = vec![
+        SlotShape::bound(mm_adj.a_val, graph.value_shape(mm_adj.a_val).dtype, vec![mm_adj.m, mm_adj.k]),
+    ];
+    let b_dims = gemm_b_dims(mm_adj.grouped.map(|(_, g)| g), b_kn, mm_adj.k, mm_adj.n);
+    for &bv in b_parts {
+        operands.push(SlotShape::bound(bv, graph.value_shape(bv).dtype, b_dims.clone()));
+    }
+    if let Some((offsets_val, g)) = mm_adj.grouped {
+        operands.push(SlotShape::bound(
+            offsets_val,
+            graph.value_shape(offsets_val).dtype,
+            vec![u64::from(g) + 1],
+        ));
+    }
+
+    let mut quant_accurate = false;
+    let (results, output_dtype_str, extra_quant_attrs): (Vec<SlotShape>, Option<&'static str>, Vec<(String, AttrVal)>) =
+        if let Some((bq, bq_views)) = quant_match {
+            replaced_nodes.extend(&bq_views);
+            replaced_nodes.push(bq.node_id);
+            let inter_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
+            saved_bytes = saved_bytes.saturating_add(inter_bytes.saturating_mul(2));
+            saved_launches += 1;
+            quant_accurate = bq.accurate;
+            let mut q_attrs = Vec::new();
+            if bq.tiled_scales {
+                q_attrs.push(("tiled_scales".to_owned(), AttrVal::Bool(true)));
+            }
+            if let Some(sc_val) = bq.scale_operand {
+                let sc_sh = graph.value_shape(sc_val);
+                operands.push(SlotShape::bound(sc_val, sc_sh.dtype, sc_sh.dims.clone()));
+                q_attrs.push(("has_out_tensor_scale_buf".to_owned(), AttrVal::Bool(true)));
+            } else if let Some(ts) = bq.tensor_scale {
+                q_attrs.push(("out_tensor_scale".to_owned(), AttrVal::F64(ts)));
+            }
+            (bq.results, Some(bq.format), q_attrs)
+        } else {
+            let sh = graph.value_shape(post_val);
+            (vec![SlotShape::bound(post_val, sh.dtype, vec![mm_adj.m, post_cols])], None, Vec::new())
+        };
+
+    // Include each unwrapped B transpose only when it has no surviving external user.
+    for &(tid, tbytes) in b_transposes.iter().flatten() {
+        let mut cand_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+        cand_set.insert(tid);
+        let tv = graph.node(tid).results[0];
+        if !index.escapes(tv, &cand_set) && !replaced_nodes.contains(&tid) {
+            replaced_nodes.push(tid);
+            saved_bytes = saved_bytes.saturating_add(tbytes.saturating_mul(2));
+            saved_launches += 1;
+        }
+    }
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    replaced_nodes.dedup();
+
+    let mut attrs = vec![
+        ("b_layout".to_owned(), AttrVal::Str(if b_kn { "kn" } else { "nk" }.to_owned())),
+        (
+            "accurate".to_owned(),
+            AttrVal::Bool(options.accurate || mm_adj.controls.accurate || swiglu_accurate || quant_accurate),
+        ),
+    ];
+    if b_parts.len() == 2 {
+        attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
+    }
+    mm_adj.controls.push_attrs(&mut attrs, mm_adj.grouped.is_some());
+    if swiglu_fused {
+        attrs.push(("epilogue".to_owned(), AttrVal::Str("swiglu".to_owned())));
+        // `stage4_gemm.rs:427`: `round_pre_act` applies only to f32/bf16/f16 outputs (not block-quant
+        // `mxfp8`/`nvfp4` outputs, which quantize directly from the epilogue's f32 registers).
+        if output_dtype_str.is_none()
+            && matches!(graph.value_shape(mm_adj.out_val).dtype, Dtype::Bf16 | Dtype::F16)
+        {
+            attrs.push(("round_pre_act".to_owned(), AttrVal::Bool(true)));
+        }
+    }
+    if let Some(out_dt) = output_dtype_str {
+        attrs.push(("output_dtype".to_owned(), AttrVal::Str(out_dt.to_owned())));
+    }
+    attrs.extend(extra_quant_attrs);
+
+    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
+    let composite_name = if mm_adj.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned();
+    Some(Replacement {
+        anchor: anchor_id,
+        replaced_nodes,
+        composite_name,
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds: saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_fuse_gemm_swiglu_and_quant(
     graph: &Graph,
     index: &GraphIndex,
@@ -788,7 +952,7 @@ fn try_fuse_gemm_swiglu_and_quant(
         && name == "rime.swiglu"
         && graph.node(next_id).operands.as_slice() == [after_dot]
         && graph.node(next_id).results.len() == 1
-        && let Some(sw_acc) = parse_packed_fwd_swiglu_attrs(attrs)
+        && let Some(sw_acc) = parse_fwd_swiglu_attrs(attrs, SwigluMatchLayout::Packed)
         && mm_adj.n.is_multiple_of(2)
         // Preserve exact gate/up pairing along the trailing dimension (a reshape changing the last
         // axis would re-pair `(j, j + last/2)` across different columns than `(j, j + n/2)`).
@@ -834,96 +998,148 @@ fn try_fuse_gemm_swiglu_and_quant(
     // Also absorb a private/shared weight transpose on B (`[K, N] <-> [N, K]` or `[G, K, N] <-> [G, N, K]`).
     let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
         unwrap_gemm_b_transpose(graph, index, claimed, mm_adj.b_val, mm_adj.b_kn, mm_adj.grouped.is_some());
-
-    let mut operands = vec![
-        SlotShape::bound(mm_adj.a_val, graph.value_shape(mm_adj.a_val).dtype, vec![mm_adj.m, mm_adj.k]),
-        SlotShape::bound(
-            b_val,
-            graph.value_shape(b_val).dtype,
-            gemm_b_dims(mm_adj.grouped.map(|(_, g)| g), b_kn, mm_adj.k, mm_adj.n),
-        ),
-    ];
-    if let Some((offsets_val, g)) = mm_adj.grouped {
-        operands.push(SlotShape::bound(
-            offsets_val,
-            graph.value_shape(offsets_val).dtype,
-            vec![u64::from(g) + 1],
-        ));
-    }
-
-    let mut quant_accurate = false;
-    let (results, output_dtype_str, extra_quant_attrs): (Vec<SlotShape>, Option<&'static str>, Vec<(String, AttrVal)>) =
-        if let Some((bq, bq_views)) = quant_match {
-            replaced_nodes.extend(&bq_views);
-            replaced_nodes.push(bq.node_id);
-            let inter_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
-            saved_bytes = saved_bytes.saturating_add(inter_bytes.saturating_mul(2));
-            saved_launches += 1;
-            quant_accurate = bq.accurate;
-            let mut q_attrs = Vec::new();
-            if bq.tiled_scales {
-                q_attrs.push(("tiled_scales".to_owned(), AttrVal::Bool(true)));
-            }
-            if let Some(sc_val) = bq.scale_operand {
-                let sc_sh = graph.value_shape(sc_val);
-                operands.push(SlotShape::bound(sc_val, sc_sh.dtype, sc_sh.dims.clone()));
-                q_attrs.push(("has_out_tensor_scale_buf".to_owned(), AttrVal::Bool(true)));
-            } else if let Some(ts) = bq.tensor_scale {
-                q_attrs.push(("out_tensor_scale".to_owned(), AttrVal::F64(ts)));
-            }
-            (bq.results, Some(bq.format), q_attrs)
-        } else {
-            let sh = graph.value_shape(post_val);
-            (vec![SlotShape::bound(post_val, sh.dtype, vec![mm_adj.m, post_cols])], None, Vec::new())
-        };
-
-    // Include `b_transpose_node` in `replaced_nodes` only when it has no surviving external user.
-    if let Some(tid) = b_transpose_node {
-        let rep_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
-        let tv = graph.node(tid).results[0];
-        if !index.escapes(tv, &rep_set) {
-            replaced_nodes.push(tid);
-            saved_bytes = saved_bytes.saturating_add(b_transpose_bytes.saturating_mul(2));
-            saved_launches += 1;
-        }
-    }
-
-    let mut attrs = vec![
-        ("b_layout".to_owned(), AttrVal::Str(if b_kn { "kn" } else { "nk" }.to_owned())),
-        (
-            "accurate".to_owned(),
-            AttrVal::Bool(options.accurate || mm_adj.controls.accurate || swiglu_accurate || quant_accurate),
-        ),
-    ];
-    mm_adj.controls.push_attrs(&mut attrs, mm_adj.grouped.is_some());
-    if swiglu_id.is_some() {
-        attrs.push(("epilogue".to_owned(), AttrVal::Str("swiglu".to_owned())));
-        // `stage4_gemm.rs:427`: `round_pre_act` applies only to f32/bf16/f16 outputs (not block-quant
-        // `mxfp8`/`nvfp4` outputs, which quantize directly from the epilogue's f32 registers).
-        if output_dtype_str.is_none()
-            && matches!(graph.value_shape(mm_adj.out_val).dtype, Dtype::Bf16 | Dtype::F16)
-        {
-            attrs.push(("round_pre_act".to_owned(), AttrVal::Bool(true)));
-        }
-    }
-    if let Some(out_dt) = output_dtype_str {
-        attrs.push(("output_dtype".to_owned(), AttrVal::Str(out_dt.to_owned())));
-    }
-    attrs.extend(extra_quant_attrs);
-
-    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    let composite_name = if mm_adj.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned();
-    Some(Replacement {
-        anchor: anchor_id,
+    finalize_gemm_swiglu_and_quant(
+        graph,
+        index,
+        target,
+        options,
+        anchor_id,
+        &mm_adj,
+        &[b_val],
+        b_kn,
+        swiglu_id.is_some(),
+        swiglu_accurate,
+        post_val,
+        post_cols,
         replaced_nodes,
-        composite_name,
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+        saved_bytes,
+        saved_launches,
+        quant_match,
+        &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))],
+    )
+}
+
+/// Fuses two split gate/up matmuls (`A @ W_gate` and `A @ W_up`) feeding `rime.swiglu(layout="apart")`
+/// (plus optional dense FP32 `rime.block_quantize`) into one `b_parts=2, epilogue="swiglu"`
+/// `rime.gemm` or `rime.grouped_gmm` launch, reading `A` once instead of twice.
+#[allow(clippy::too_many_arguments)]
+fn try_fuse_apart_gemm_swiglu_and_quant(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    claimed: &HashSet<NodeId>,
+    swiglu_id: NodeId,
+    sw_attrs: &[(String, AttrVal)],
+) -> Option<Replacement> {
+    let sw_acc = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Apart)?;
+    let sw_node = graph.node(swiglu_id);
+    if sw_node.operands.len() != 2 || sw_node.results.len() != 1 {
+        return None;
+    }
+    let (gate_dot_out, gate_views) = walk_view_chain(graph, index, claimed, sw_node.operands[0], WalkDir::Backward);
+    let (up_dot_out, up_views) = walk_view_chain(graph, index, claimed, sw_node.operands[1], WalkDir::Backward);
+    let (dot_gate, _) = index.producer_of(gate_dot_out)?;
+    let (dot_up, _) = index.producer_of(up_dot_out)?;
+    if dot_gate == dot_up || claimed.contains(&dot_gate) || claimed.contains(&dot_up) {
+        return None;
+    }
+    if index.reaches_any(graph, &[dot_gate], &HashSet::from([dot_up]))
+        || index.reaches_any(graph, &[dot_up], &HashSet::from([dot_gate]))
+    {
+        return None;
+    }
+    let mut mm_gate = match_plain_product(graph, dot_gate)?;
+    let mm_up = match_plain_product(graph, dot_up)?;
+    if mm_gate.a_val != mm_up.a_val
+        || mm_gate.grouped != mm_up.grouped
+        || mm_gate.m != mm_up.m
+        || mm_gate.n != mm_up.n
+        || mm_gate.k != mm_up.k
+        || mm_gate.mma_dtype != mm_up.mma_dtype
+        || mm_gate.controls != mm_up.controls
+    {
+        return None;
+    }
+    if options.deterministic && mm_gate.grouped.is_none() {
+        mm_gate.controls.requested_splits = deterministic_splits(mm_gate.controls.requested_splits)?;
+    }
+    let dot_out_dt = graph.value_shape(mm_gate.out_val).dtype;
+    if graph.value_shape(mm_up.out_val).dtype != dot_out_dt {
+        return None;
+    }
+    let sw_res = sw_node.results[0];
+    let sw_sh = graph.value_shape(sw_res);
+    if sw_sh.dtype != dot_out_dt
+        || sw_sh.dims.last() != Some(&mm_gate.n)
+        || sw_sh.num_elements() != mm_gate.m.checked_mul(mm_gate.n)
+    {
+        return None;
+    }
+
+    let mut replaced_nodes = vec![dot_gate, dot_up, swiglu_id];
+    replaced_nodes.extend(&gate_views);
+    replaced_nodes.extend(&up_views);
+    let rep_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+    if index.escapes(mm_gate.out_val, &rep_set)
+        || index.escapes(mm_up.out_val, &rep_set)
+        || gate_views.iter().chain(&up_views).any(|&vn| index.escapes(graph.node(vn).results[0], &rep_set))
+    {
+        return None;
+    }
+
+    let grouped = mm_gate.grouped.is_some();
+    let (bg_u, bg_kn_u, bg_tr, bg_bytes) =
+        unwrap_gemm_b_transpose(graph, index, claimed, mm_gate.b_val, mm_gate.b_kn, grouped);
+    let (bu_u, bu_kn_u, bu_tr, bu_bytes) =
+        unwrap_gemm_b_transpose(graph, index, claimed, mm_up.b_val, mm_up.b_kn, grouped);
+    let (b_gate, b_up, b_kn, tr_g, tr_u) = if bg_kn_u == bu_kn_u {
+        (bg_u, bu_u, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), bu_tr.map(|t| (t, bu_bytes)))
+    } else if mm_gate.b_kn == bu_kn_u {
+        (mm_gate.b_val, bu_u, bu_kn_u, None, bu_tr.map(|t| (t, bu_bytes)))
+    } else if bg_kn_u == mm_up.b_kn {
+        (bg_u, mm_up.b_val, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), None)
+    } else if mm_gate.b_kn == mm_up.b_kn {
+        (mm_gate.b_val, mm_up.b_val, mm_gate.b_kn, None, None)
+    } else {
+        return None;
+    };
+    let bg_sh = graph.value_shape(b_gate);
+    let bu_sh = graph.value_shape(b_up);
+    if bg_sh.dtype != bu_sh.dtype || bg_sh.dims != bu_sh.dims {
+        return None;
+    }
+
+    let quant_match = if dot_out_dt == Dtype::F32 {
+        match_post_gemm_block_quantize(graph, index, claimed, sw_res, mm_gate.m, mm_gate.n, grouped)
+    } else {
+        None
+    };
+
+    // Merging 2 matmuls + SwiGLU eliminates reading A a second time, writing+reading both pre-act
+    // matrices, and 2 kernel launches.
+    let a_bytes = graph.value_shape(mm_gate.a_val).byte_size().unwrap_or(0);
+    let pre_bytes = graph.value_shape(mm_gate.out_val).byte_size().unwrap_or(0);
+    let saved_bytes = a_bytes.saturating_add(pre_bytes.saturating_mul(4));
+    finalize_gemm_swiglu_and_quant(
+        graph,
+        index,
+        target,
+        options,
+        swiglu_id,
+        &mm_gate,
+        &[b_gate, b_up],
+        b_kn,
+        true,
+        sw_acc,
+        sw_res,
+        mm_gate.n,
+        replaced_nodes,
+        saved_bytes,
+        2,
+        quant_match,
+        &[tr_g, tr_u],
+    )
 }
 
 fn gemm_b_dims(grouped: Option<u32>, b_kn: bool, k: u64, n: u64) -> Vec<u64> {
@@ -1433,6 +1649,11 @@ fn try_fuse_attention_boundary(
             graph, index, target, claimed, anchor_id, orig_attrs,
         );
     }
+    if direction == "delta" {
+        return try_fuse_attention_delta(
+            graph, index, target, claimed, anchor_id, orig_attrs,
+        );
+    }
     if !matches!(direction, "forward" | "fwd") {
         return None;
     }
@@ -1639,6 +1860,189 @@ fn try_fuse_attention_boundary(
     })
 }
 
+/// Unwraps a lossless widening `Convert(target_dt -> F32)` producer on `val` when `target_dt` is
+/// `Bf16` or `F16` and dims match.
+fn unwrap_lossless_widen(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+    target_dt: Dtype,
+) -> Option<(NodeId, ValueId)> {
+    if !matches!(target_dt, Dtype::Bf16 | Dtype::F16) || graph.value_shape(val).dtype != Dtype::F32 {
+        return None;
+    }
+    let (cid, _) = index.producer_of(val)?;
+    if claimed.contains(&cid) || !matches!(graph.node(cid).op, Op::Convert) {
+        return None;
+    }
+    let src = *graph.node(cid).operands.first()?;
+    if graph.value_shape(src).dtype != target_dt
+        || graph.value_shape(src).dims != graph.value_shape(val).dims
+    {
+        return None;
+    }
+    Some((cid, src))
+}
+
+/// Absorbs output-form `rime.attention(direction="delta")` BSHD transposes and/or lossless
+/// widening `Convert(Q.dtype -> F32)` on the `O` operand so `stage4_families.rs` activates
+/// `narrow_output=true` directly over BF16/F16 `O`.
+#[allow(clippy::too_many_arguments)]
+fn try_fuse_attention_delta(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+) -> Option<Replacement> {
+    let delta_products = match attr_str(orig_attrs, "delta_form") {
+        Some("products") => true,
+        Some("output") => false,
+        None => find_attr(orig_attrs, "dropout").is_some(),
+        Some(_) => return None,
+    };
+    if delta_products {
+        return None;
+    }
+    let values_in_key = attr_str(orig_attrs, "values") == Some("key");
+    let has_gate = attr_str(orig_attrs, "gate").is_some();
+    let deterministic = attr_bool(orig_attrs, "deterministic").unwrap_or(false);
+    let is_bhsd = matches!(attr_str(orig_attrs, "layout"), None | Some("bhsd"));
+    let qkv_count = 2 + usize::from(!values_in_key);
+    let grads_at = qkv_count + usize::from(has_gate);
+    let delta_o_at = grads_at + 3;
+
+    let node = graph.node(anchor_id);
+    if node.operands.len() <= delta_o_at || node.results.is_empty() {
+        return None;
+    }
+
+    let mut operands = bound_slots(graph, &node.operands);
+    let mut results = bound_slots(graph, &node.results);
+    let mut attrs = orig_attrs.to_vec();
+    let mut replaced_nodes = vec![anchor_id];
+    let mut saved_bytes = 0u64;
+    let mut saved_launches = 0u32;
+    let mut changed = false;
+
+    // Step A: Unwrap BSHD -> BHSD on plain ungated non-deterministic output-form `delta`.
+    if is_bhsd
+        && !has_gate
+        && !deterministic
+        && node.operands.len() == delta_o_at + 2
+        && node.results.len() == 1
+        && let (Some(q_ch), Some(k_ch), Some(do_ch)) = (
+            unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[0]),
+            unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[1]),
+            unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[grads_at]),
+        )
+    {
+        let v_ch = if values_in_key {
+            None
+        } else {
+            unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[2])
+        };
+        let q_dt = graph.value_shape(q_ch.bshd_val).dtype;
+        // `O` may carry a widening `Convert(Q.dtype -> F32)` either after or before `Transpose -> Reshape`.
+        let o_raw = node.operands[delta_o_at];
+        let (o_after_cast, o_pre_bshd) = match unwrap_lossless_widen(graph, index, claimed, o_raw, q_dt) {
+            Some((cid, src)) => (Some(cid), src),
+            None => (None, o_raw),
+        };
+        let o_tr = unwrap_bshd_to_bhsd(graph, index, claimed, o_pre_bshd).map(|mut ch| {
+            if let Some(cid) = o_after_cast {
+                ch.nodes.push(cid);
+            } else if let Some((cid, narrow_bshd)) = unwrap_lossless_widen(graph, index, claimed, ch.bshd_val, q_dt) {
+                ch.bshd_val = narrow_bshd;
+                ch.nodes.insert(0, cid);
+            }
+            ch
+        });
+        let [b, sq, hq, _dq] = q_ch.dims;
+        let [bk, sk, hkv, _dk] = k_ch.dims;
+        let dv = v_ch.as_ref().map_or(do_ch.dims[3], |v| v.dims[3]);
+        let stats_ok = operands[grads_at + 1].composite_dims.as_slice() == [b * hq, sq]
+            && operands[grads_at + 2].composite_dims.as_slice() == [b * hq, sq]
+            && operands[delta_o_at + 1].composite_dims.as_slice() == [b * hq, sq]
+            && results[0].composite_dims.as_slice() == [b * hq, sq];
+        if (values_in_key || v_ch.is_some())
+            && b == bk
+            && hkv > 0
+            && hq.is_multiple_of(hkv)
+            && stats_ok
+            && attention_attrs_allow_bshd_rewrite(orig_attrs, hq, false)
+            && v_ch.as_ref().is_none_or(|v| v.dims[0] == b && v.dims[1] == sk && v.dims[2] == hkv)
+            && do_ch.dims == [b, sq, hq, dv]
+            && let Some(ref o_ch) = o_tr
+            && o_ch.dims == [b, sq, hq, dv]
+        {
+            operands[0] = SlotShape::bound(q_ch.bshd_val, graph.value_shape(q_ch.bshd_val).dtype, q_ch.dims.to_vec());
+            operands[1] = SlotShape::bound(k_ch.bshd_val, graph.value_shape(k_ch.bshd_val).dtype, k_ch.dims.to_vec());
+            if let Some(ref v) = v_ch {
+                operands[2] = SlotShape::bound(v.bshd_val, graph.value_shape(v.bshd_val).dtype, v.dims.to_vec());
+            }
+            operands[grads_at] = SlotShape::bound(do_ch.bshd_val, graph.value_shape(do_ch.bshd_val).dtype, do_ch.dims.to_vec());
+            operands[grads_at + 1].composite_dims = vec![b, hq, sq];
+            operands[grads_at + 2].composite_dims = vec![b, hq, sq];
+            operands[delta_o_at] = SlotShape::bound(o_ch.bshd_val, graph.value_shape(o_ch.bshd_val).dtype, o_ch.dims.to_vec());
+            operands[delta_o_at + 1].composite_dims = vec![b, hq, sq];
+            results[0].composite_dims = vec![b, hq, sq];
+            absorb_private_bshd_chains(
+                graph,
+                index,
+                &mut replaced_nodes,
+                &mut saved_bytes,
+                &mut saved_launches,
+                [Some(&q_ch), Some(&k_ch), v_ch.as_ref(), Some(&do_ch), Some(o_ch)],
+            );
+            set_attr(&mut attrs, "layout", AttrVal::Str("bshd".to_owned()));
+            set_attr(&mut attrs, "heads", AttrVal::I64(hq as i64));
+            changed = true;
+        }
+    }
+
+    // Step B: Strip lossless widening `Convert(Q.dtype -> F32)` on `O` for any output-form delta
+    // (already BSHD, gated, deterministic, spans/bias, etc.).
+    let q_dt = operands[0].dtype;
+    if let Some(o_val) = operands[delta_o_at].value
+        && let Some((cast_id, narrow_o)) = unwrap_lossless_widen(graph, index, claimed, o_val, q_dt)
+    {
+        operands[delta_o_at] = SlotShape::bound(narrow_o, q_dt, operands[delta_o_at].composite_dims.clone());
+        let mut cand_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+        cand_set.insert(cast_id);
+        let o_bytes = graph.value_shape(o_val).byte_size().unwrap_or(0);
+        if !index.escapes(o_val, &cand_set) {
+            replaced_nodes.push(cast_id);
+            saved_bytes = saved_bytes.saturating_add(o_bytes.saturating_mul(2));
+            saved_launches += 1;
+        } else {
+            // Even when the widened F32 `O` escapes elsewhere, reading narrow BF16/F16 `O` saves half its bandwidth.
+            saved_bytes = saved_bytes.saturating_add(o_bytes / 2);
+        }
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    replaced_nodes.dedup();
+    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
+    Some(Replacement {
+        anchor: anchor_id,
+        replaced_nodes,
+        composite_name: "rime.attention".to_owned(),
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds: saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    })
+}
+
 /// Absorbs BSHD<->BHSD input/output transpose chains on `rime.attention(direction="backward")`
 /// (`Q`, `K`, `[V]`, `[gate]`, `dO` inputs and `dQ`, `[dK, dV]` outputs), updating `LSE`/`lse_tail`/`D`
 /// and optional zero-initialized `dQ_zeros` slot dims to the `[B, Hq, Sq]` / `[B, Sq, Hq, D]` BSHD ABI.
@@ -1651,17 +2055,16 @@ fn try_fuse_attention_backward_bshd(
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
-    if !matches!(attr_str(orig_attrs, "layout"), None | Some("bhsd"))
-        || attr_str(orig_attrs, "gate").is_some()
-    {
+    if !matches!(attr_str(orig_attrs, "layout"), None | Some("bhsd")) {
         return None;
     }
     let values_in_key = attr_str(orig_attrs, "values") == Some("key");
+    let has_gate = attr_str(orig_attrs, "gate").is_some();
     let dq_only = attr_str(orig_attrs, "grads") == Some("dq");
     let node = graph.node(anchor_id);
     let qkv_count = 2 + usize::from(!values_in_key);
-    let d_out_idx = qkv_count;
-    // Backward handles exact Q, K, [V], dO, LSE, lse_tail, D, [dQ_zeros] operands and dQ[, dK, dV] results.
+    let d_out_idx = qkv_count + usize::from(has_gate);
+    // Backward handles exact Q, K, [V], [gate], dO, LSE, lse_tail, D, [dQ_zeros] operands and dQ[, dK, dV] results.
     let expected_results = if dq_only { 1 } else { 3 };
     if !(node.operands.len() == d_out_idx + 4 || node.operands.len() == d_out_idx + 5)
         || node.results.len() != expected_results
@@ -1676,6 +2079,11 @@ fn try_fuse_attention_backward_bshd(
     } else {
         Some(unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[2])?)
     };
+    let gate_ch = if has_gate {
+        Some(unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[qkv_count])?)
+    } else {
+        None
+    };
     let do_ch = unwrap_bshd_to_bhsd(graph, index, claimed, node.operands[d_out_idx])?;
     let [b, sq, hq, dq] = q_ch.dims;
     let [bk, sk, hkv, _dk] = k_ch.dims;
@@ -1683,8 +2091,11 @@ fn try_fuse_attention_backward_bshd(
     if b != bk
         || hkv == 0
         || !hq.is_multiple_of(hkv)
-        || !attention_attrs_allow_bshd_rewrite(orig_attrs, hq, false)
+        || !attention_attrs_allow_bshd_rewrite(orig_attrs, hq, true)
         || v_ch.as_ref().is_some_and(|v| v.dims[0] != b || v.dims[1] != sk || v.dims[2] != hkv)
+        || gate_ch
+            .as_ref()
+            .is_some_and(|g| g.dims[0] != b || g.dims[1] != sq || g.dims[2] != hq || (g.dims[3] != dv && g.dims[3] != 1))
         || do_ch.dims != [b, sq, hq, dv]
     {
         return None;
@@ -1707,6 +2118,10 @@ fn try_fuse_attention_backward_bshd(
     operands[1] = SlotShape::bound(k_ch.bshd_val, graph.value_shape(k_ch.bshd_val).dtype, k_ch.dims.to_vec());
     if let Some(ref v) = v_ch {
         operands[2] = SlotShape::bound(v.bshd_val, graph.value_shape(v.bshd_val).dtype, v.dims.to_vec());
+    }
+    if let Some(ref g) = gate_ch {
+        operands[qkv_count] =
+            SlotShape::bound(g.bshd_val, graph.value_shape(g.bshd_val).dtype, g.dims.to_vec());
     }
     operands[d_out_idx] =
         SlotShape::bound(do_ch.bshd_val, graph.value_shape(do_ch.bshd_val).dtype, do_ch.dims.to_vec());
@@ -1764,6 +2179,7 @@ fn try_fuse_attention_backward_bshd(
             Some(&q_ch),
             Some(&k_ch),
             v_ch.as_ref(),
+            gate_ch.as_ref(),
             Some(&do_ch),
             extra_dq_init_ch.as_ref(),
         ],
@@ -1883,12 +2299,10 @@ fn match_attention_query_norm(
     })
 }
 
-/// Absorbs a trailing gated RMSNorm (`rime.row_norm_fwd(kind="rmsnorm",
-/// gate_form="gate_first"|"gate_first_rounded"|"gate_after"|"gate_after_rounded")`)
-/// into `rime.recurrence_step_staged(has_gated_rmsnorm=true, ...)`, appending `z` and `out_weight`
-/// to the staged step operands.
+/// Chains trailing gated RMSNorm (`rime.row_norm_fwd(kind="rmsnorm", gate_form=...)`) and/or
+/// trailing narrowing `Convert(f32 -> bf16|f16)` into `rime.recurrence_step_staged`.
 #[allow(clippy::too_many_arguments)]
-fn try_fuse_recurrence_step_staged_gated_norm(
+fn try_fuse_recurrence_step_staged(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
@@ -1896,87 +2310,369 @@ fn try_fuse_recurrence_step_staged_gated_norm(
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
-    if !attr_bool(orig_attrs, "has_output").unwrap_or(true)
-        || attr_bool(orig_attrs, "has_gated_rmsnorm").unwrap_or(false)
-    {
+    if !attr_bool(orig_attrs, "has_output").unwrap_or(true) {
         return None;
     }
     let node = graph.node(anchor_id);
     if node.results.is_empty() {
         return None;
     }
-    let out_val = node.results[0];
-    let out_sh = graph.value_shape(out_val);
-    if out_sh.rank() != 4 {
-        return None;
-    }
-    let dv = out_sh.dims[3];
-    let (fed, views) = walk_view_chain(graph, index, claimed, out_val, WalkDir::Forward);
-    let (norm_id, norm_attrs) = single_unclaimed_composite(graph, index, claimed, fed, "rime.row_norm_fwd")?;
-    let norm = graph.node(norm_id);
-    if norm.operands.len() != 3 || norm.operands[0] != fed || norm.results.is_empty() {
-        return None;
-    }
-    let parsed_norm = parse_rmsnorm_fwd_attrs(norm_attrs, true)?;
-    if parsed_norm.accurate != attr_bool(orig_attrs, "accurate").unwrap_or(false) {
-        return None;
-    }
-    let weight_val = norm.operands[1];
-    let gate_val = norm.operands[2];
-    let w_sh = graph.value_shape(weight_val);
-    let z_sh = graph.value_shape(gate_val);
-    let norm_y = norm.results[0];
-    let y_sh = graph.value_shape(norm_y);
-    if w_sh.dims.as_slice() != [dv]
-        || z_sh.num_elements() != out_sh.num_elements()
-        || y_sh.num_elements() != out_sh.num_elements()
-    {
-        return None;
-    }
-    if !matches!(y_sh.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
-        return None;
-    }
-    let mut replaced_nodes = vec![anchor_id];
-    replaced_nodes.extend(&views);
-    replaced_nodes.push(norm_id);
-    let rep_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
-    if norm.results.iter().skip(1).any(|&r| index.escapes(r, &rep_set)) {
-        return None;
-    }
-
     let mut operands = bound_slots(graph, &node.operands);
-    operands.push(SlotShape::bound(gate_val, z_sh.dtype, out_sh.dims.clone()));
-    operands.push(SlotShape::bound(weight_val, w_sh.dtype, w_sh.dims.clone()));
-
     let mut results = bound_slots(graph, &node.results);
-    results[0] = SlotShape::bound(norm_y, y_sh.dtype, out_sh.dims.clone());
-
     let mut attrs = orig_attrs.to_vec();
-    set_attr(&mut attrs, "has_gated_rmsnorm", AttrVal::Bool(true));
-    if out_sh.dtype != Dtype::F32 {
-        set_attr(&mut attrs, "norm_round_in", AttrVal::Bool(true));
-    }
-    if parsed_norm.gate_first {
-        set_attr(&mut attrs, "gate_first", AttrVal::Bool(true));
-    }
-    if parsed_norm.norm_rounded {
-        set_attr(&mut attrs, "norm_rounded", AttrVal::Bool(true));
-    }
-    if parsed_norm.gate_activation != "silu" {
-        set_attr(
-            &mut attrs,
-            "gate_activation",
-            AttrVal::Str(parsed_norm.gate_activation.to_owned()),
-        );
-    }
-    set_attr(&mut attrs, "norm_eps", AttrVal::F64(parsed_norm.eps));
+    let mut replaced_nodes = vec![anchor_id];
+    let mut saved_bytes = 0u64;
+    let mut saved_launches = 0u32;
+    let mut active_out = node.results[0];
+    let mut changed = false;
 
-    let saved_bytes = out_sh.byte_size().unwrap_or(0).saturating_mul(2);
-    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
+    // Step A: Optional trailing gated RMSNorm.
+    if !attr_bool(&attrs, "has_gated_rmsnorm").unwrap_or(false) {
+        let out_sh = graph.value_shape(active_out);
+        if out_sh.rank() == 4 {
+            let dv = out_sh.dims[3];
+            let (fed, views) = walk_view_chain(graph, index, claimed, active_out, WalkDir::Forward);
+            if let Some((norm_id, norm_attrs)) =
+                single_unclaimed_composite(graph, index, claimed, fed, "rime.row_norm_fwd")
+            {
+                let norm = graph.node(norm_id);
+                if norm.operands.len() == 3
+                    && norm.operands[0] == fed
+                    && !norm.results.is_empty()
+                    && let Some(parsed_norm) = parse_rmsnorm_fwd_attrs(norm_attrs, true)
+                    && parsed_norm.accurate == attr_bool(&attrs, "accurate").unwrap_or(false)
+                {
+                    let weight_val = norm.operands[1];
+                    let gate_val = norm.operands[2];
+                    let w_sh = graph.value_shape(weight_val);
+                    let z_sh = graph.value_shape(gate_val);
+                    let norm_y = norm.results[0];
+                    let y_sh = graph.value_shape(norm_y);
+                    let mut cand_nodes = replaced_nodes.clone();
+                    cand_nodes.extend(&views);
+                    cand_nodes.push(norm_id);
+                    let rep_set: HashSet<NodeId> = cand_nodes.iter().copied().collect();
+                    if w_sh.dims.as_slice() == [dv]
+                        && z_sh.num_elements() == out_sh.num_elements()
+                        && y_sh.num_elements() == out_sh.num_elements()
+                        && matches!(y_sh.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
+                        && !norm.results.iter().skip(1).any(|&r| index.escapes(r, &rep_set))
+                    {
+                        replaced_nodes = cand_nodes;
+                        operands.push(SlotShape::bound(gate_val, z_sh.dtype, out_sh.dims.clone()));
+                        operands.push(SlotShape::bound(weight_val, w_sh.dtype, w_sh.dims.clone()));
+                        results[0] = SlotShape::bound(norm_y, y_sh.dtype, out_sh.dims.clone());
+                        set_attr(&mut attrs, "has_gated_rmsnorm", AttrVal::Bool(true));
+                        if out_sh.dtype != Dtype::F32 {
+                            set_attr(&mut attrs, "norm_round_in", AttrVal::Bool(true));
+                        }
+                        if parsed_norm.gate_first {
+                            set_attr(&mut attrs, "gate_first", AttrVal::Bool(true));
+                        }
+                        if parsed_norm.norm_rounded {
+                            set_attr(&mut attrs, "norm_rounded", AttrVal::Bool(true));
+                        }
+                        if parsed_norm.gate_activation != "silu" {
+                            set_attr(
+                                &mut attrs,
+                                "gate_activation",
+                                AttrVal::Str(parsed_norm.gate_activation.to_owned()),
+                            );
+                        }
+                        set_attr(&mut attrs, "norm_eps", AttrVal::F64(parsed_norm.eps));
+                        saved_bytes = saved_bytes.saturating_add(out_sh.byte_size().unwrap_or(0).saturating_mul(2));
+                        saved_launches += 1;
+                        active_out = norm_y;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step B: Optional trailing narrowing `Convert(f32 -> bf16|f16)` on the active output.
+    if let Some((cast_id, cast_out, cast_dt, out_bytes)) =
+        match_trailing_narrow_cast(graph, index, claimed, active_out, None)
+    {
+        results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
+        replaced_nodes.push(cast_id);
+        saved_bytes = saved_bytes.saturating_add(out_bytes.saturating_mul(2));
+        saved_launches += 1;
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
     Some(Replacement {
         anchor: anchor_id,
         replaced_nodes,
         composite_name: "rime.recurrence_step_staged".to_owned(),
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds: saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    })
+}
+
+/// Strict allow-list parser for single-piece unnormalized `rime.depthwise_conv1d_fwd` eligible to
+/// absorb bias, SiLU, and/or trailing narrow cast (`conv1d.rs`: `fma -> + bias -> silu -> cast`).
+struct Conv1dFwdAttrs {
+    has_bias: bool,
+    has_silu: bool,
+    has_state_out: bool,
+}
+
+fn parse_depthwise_conv1d_fwd_attrs(attrs: &[(String, AttrVal)]) -> Option<Conv1dFwdAttrs> {
+    let mut has_bias = false;
+    let mut has_silu = false;
+    let mut has_state_out = false;
+    for (k, v) in attrs {
+        match k.as_str() {
+            "has_bias" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_bias = *b;
+            }
+            "has_silu" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_silu = *b;
+            }
+            "has_state_out" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_state_out = *b;
+            }
+            "has_state_in" | "has_valid" | "has_documents" | "accurate" | "uses_pdl" => {
+                if !matches!(v, AttrVal::Bool(_)) {
+                    return None;
+                }
+            }
+            "norm_eps" => {
+                if !matches!(v, AttrVal::F64(_)) {
+                    return None;
+                }
+            }
+            "piece_heads" => {
+                // Only unnormalized single-piece outputs (`[]` or `[0]`): per-head L2 norm runs
+                // AFTER `has_silu` in `conv1d.rs:854`, so post-norm ops cannot fold before it.
+                if !is_empty_slices(v) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(Conv1dFwdAttrs { has_bias, has_silu, has_state_out })
+}
+
+/// Unwraps a broadcast/reshape + optional lossless widening `Convert(bf16/f16 -> f32)` yielding a
+/// `[C]` channel-bias operand for `rime.depthwise_conv1d_fwd` (`conv1d.rs` widens `bias_dtype` to F32).
+fn match_conv1d_channel_bias(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+    channels: u64,
+) -> Option<(ValueId, Vec<NodeId>)> {
+    let mut cur = val;
+    let mut nodes = Vec::new();
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(cur) {
+        let cur_sh = graph.value_shape(cur);
+        let Some((pid, _)) = index.producer_of(cur) else { break };
+        if claimed.contains(&pid) {
+            break;
+        }
+        let pn = graph.node(pid);
+        match &pn.op {
+            Op::Broadcast { dims } if pn.operands.len() == 1 => {
+                let src = pn.operands[0];
+                let src_sh = graph.value_shape(src);
+                // Only accept channel-axis broadcast (`[C]` -> `[B, T, C]` along dim 2, or `[1, 1, C]` -> `[B, T, C]`).
+                let ok = (src_sh.dims.as_slice() == [channels] && dims.as_slice() == [2])
+                    || (src_sh.dims.as_slice() == [1, 1, channels] && dims.as_slice() == [0, 1, 2]);
+                if !ok {
+                    break;
+                }
+                nodes.push(pid);
+                cur = src;
+            }
+            Op::Reshape if pn.operands.len() == 1 => {
+                let src = pn.operands[0];
+                if graph.value_shape(src).dims.as_slice() == [channels]
+                    && cur_sh.dims.as_slice() == [1, 1, channels]
+                {
+                    nodes.push(pid);
+                    cur = src;
+                } else {
+                    break;
+                }
+            }
+            Op::Convert if pn.operands.len() == 1 && cur_sh.dtype == Dtype::F32 => {
+                let src = pn.operands[0];
+                if matches!(graph.value_shape(src).dtype, Dtype::Bf16 | Dtype::F16) {
+                    nodes.push(pid);
+                    cur = src;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let sh = graph.value_shape(cur);
+    if sh.dims.as_slice() == [channels] && matches!(sh.dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16) {
+        nodes.reverse();
+        Some((cur, nodes))
+    } else {
+        None
+    }
+}
+
+/// Absorbs trailing channel bias (`Add`), `SiLU`, and/or narrowing `Convert(f32 -> bf16|f16)` into
+/// single-piece unnormalized FP32 `rime.depthwise_conv1d_fwd`, preserving exact FP32 pre-activation
+/// rounding order (`conv_f32 -> + bias -> silu -> cast`).
+#[allow(clippy::too_many_arguments)]
+fn try_fuse_depthwise_conv1d_fwd(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+) -> Option<Replacement> {
+    let parsed = parse_depthwise_conv1d_fwd_attrs(orig_attrs)?;
+    let node = graph.node(anchor_id);
+    if node.operands.len() < 2 || node.results.len() != 1 + usize::from(parsed.has_state_out) {
+        return None;
+    }
+    let out0 = node.results[0];
+    let out0_sh = graph.value_shape(out0);
+    // Require FP32 conv output so bias/SiLU/cast never skip an intermediate BF16/F16 rounding step.
+    if out0_sh.rank() != 3 || out0_sh.dtype != Dtype::F32 {
+        return None;
+    }
+    let channels = out0_sh.dims[2];
+
+    let mut operands = bound_slots(graph, &node.operands);
+    let mut results = bound_slots(graph, &node.results);
+    let mut attrs = orig_attrs.to_vec();
+    let mut replaced_nodes = vec![anchor_id];
+    let mut saved_bytes = 0u64;
+    let mut saved_launches = 0u32;
+    let mut active_val = out0;
+    let mut changed = false;
+
+    // Step A: Optional channel bias `y + b[C]` (only when `has_bias=false` and `has_silu=false`,
+    // because `conv1d.rs` adds bias BEFORE SiLU).
+    if !parsed.has_bias
+        && !parsed.has_silu
+        && !index.is_graph_output(active_val)
+        && let &[add_id] = index.users_of(active_val)
+        && !claimed.contains(&add_id)
+        && matches!(graph.node(add_id).op, Op::Binary(BinaryOp::Add))
+        && graph.node(add_id).operands.len() == 2
+        && graph.node(add_id).results.len() == 1
+    {
+        let add_node = graph.node(add_id);
+        let other = if add_node.operands[0] == active_val {
+            add_node.operands[1]
+        } else {
+            add_node.operands[0]
+        };
+        let add_out = add_node.results[0];
+        if graph.value_shape(add_out) == out0_sh
+            && let Some((bias_val, b_nodes)) =
+                match_conv1d_channel_bias(graph, index, claimed, other, channels)
+            && index.producer_of(bias_val).is_none_or(|(pid, _)| {
+                !index.reaches_any(graph, &replaced_nodes, &HashSet::from([pid]))
+            })
+        {
+            // Insert `bias` at operand index 2 (right after `x, weight`, before `state_in`/`valid`/`documents`).
+            operands.insert(2, bound_slot(graph, bias_val));
+            set_attr(&mut attrs, "has_bias", AttrVal::Bool(true));
+            replaced_nodes.push(add_id);
+            let mut region: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+            for &bn in b_nodes.iter().rev() {
+                region.insert(bn);
+                if !index.escapes(graph.node(bn).results[0], &region) {
+                    replaced_nodes.push(bn);
+                } else {
+                    region.remove(&bn);
+                }
+            }
+            saved_bytes = saved_bytes.saturating_add(out0_sh.byte_size().unwrap_or(0).saturating_mul(2));
+            saved_launches += 1;
+            active_val = add_out;
+            results[0] = bound_slot(graph, active_val);
+            changed = true;
+        }
+    }
+
+    // Step B: Optional FP32 `SiLU(y)` (reusing `match_gate_act_core`, matching `Silu(y)`,
+    // `y * Sigmoid(y)`, and `y * (1 / (1 + exp(-y)))`).
+    if !parsed.has_silu && !index.is_graph_output(active_val) {
+        let users = index.users_of(active_val);
+        let silu_candidate = users.iter().copied().find_map(|u| {
+            if claimed.contains(&u) {
+                return None;
+            }
+            let un = graph.node(u);
+            if un.results.len() != 1 {
+                return None;
+            }
+            let out_v = un.results[0];
+            let (act, src, act_nodes) = match_gate_act_core(graph, index, claimed, out_v)?;
+            if act != "silu" || src != active_val || graph.value_shape(out_v) != out0_sh {
+                return None;
+            }
+            let mut region: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+            region.extend(&act_nodes);
+            if users.iter().any(|&other_u| !region.contains(&other_u)) {
+                return None;
+            }
+            if act_nodes.iter().any(|&nid| {
+                let rv = graph.node(nid).results[0];
+                rv != out_v && index.escapes(rv, &region)
+            }) {
+                return None;
+            }
+            Some((out_v, act_nodes))
+        });
+        if let Some((silu_out, act_nodes)) = silu_candidate {
+            set_attr(&mut attrs, "has_silu", AttrVal::Bool(true));
+            replaced_nodes.extend(&act_nodes);
+            saved_bytes = saved_bytes.saturating_add(out0_sh.byte_size().unwrap_or(0).saturating_mul(2));
+            saved_launches += 1;
+            active_val = silu_out;
+            results[0] = bound_slot(graph, active_val);
+            changed = true;
+        }
+    }
+
+    // Step C: Optional trailing narrowing `Convert(f32 -> bf16|f16)` on the active output.
+    if let Some((cast_id, cast_out, cast_dt, out_bytes)) =
+        match_trailing_narrow_cast(graph, index, claimed, active_val, None)
+    {
+        results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
+        replaced_nodes.push(cast_id);
+        saved_bytes = saved_bytes.saturating_add(out_bytes.saturating_mul(2));
+        saved_launches += 1;
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    replaced_nodes.dedup();
+    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
+    Some(Replacement {
+        anchor: anchor_id,
+        replaced_nodes,
+        composite_name: "rime.depthwise_conv1d_fwd".to_owned(),
         attrs,
         operands,
         results,
@@ -2016,9 +2712,8 @@ fn match_trailing_narrow_cast(
     Some((cast_id, cast_out, cast_sh.dtype, out_sh.byte_size().unwrap_or(0)))
 }
 
-/// Absorbs a trailing narrowing `Convert(f32 -> bf16/f16)` on `rime.recurrence_step_staged`
-/// (deriving `out_dtype` from `results[0].dtype`) or `rime.recurrence_chunk_o` (flipping
-/// `wide=false` when matching `io_dtype`).
+/// Absorbs a trailing narrowing `Convert(f32 -> bf16/f16)` on `rime.recurrence_chunk_o`
+/// (flipping `wide=false` when matching `io_dtype`).
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_recurrence_trailing_cast(
     graph: &Graph,
@@ -2027,49 +2722,31 @@ fn try_fuse_recurrence_trailing_cast(
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
-    cast_target: RecurrenceCastTarget,
 ) -> Option<Replacement> {
     let node = graph.node(anchor_id);
-    if node.results.is_empty() {
+    if node.results.is_empty()
+        || !attr_bool(orig_attrs, "wide").unwrap_or(false)
+        || node.operands.is_empty()
+    {
         return None;
     }
-    let expected_narrow = match cast_target {
-        RecurrenceCastTarget::StagedStep => {
-            if !attr_bool(orig_attrs, "has_output").unwrap_or(true) {
-                return None;
-            }
-            None
-        }
-        RecurrenceCastTarget::ChunkO => {
-            if !attr_bool(orig_attrs, "wide").unwrap_or(false) || node.operands.is_empty() {
-                return None;
-            }
-            let io_dt = graph.value_shape(node.operands[0]).dtype;
-            if !matches!(io_dt, Dtype::Bf16 | Dtype::F16) {
-                return None;
-            }
-            Some(io_dt)
-        }
-    };
+    let io_dt = graph.value_shape(node.operands[0]).dtype;
+    if !matches!(io_dt, Dtype::Bf16 | Dtype::F16) {
+        return None;
+    }
     let (cast_id, cast_out, cast_dt, out_bytes) =
-        match_trailing_narrow_cast(graph, index, claimed, node.results[0], expected_narrow)?;
+        match_trailing_narrow_cast(graph, index, claimed, node.results[0], Some(io_dt))?;
     let operands = bound_slots(graph, &node.operands);
     let mut results = bound_slots(graph, &node.results);
     results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
     let mut attrs = orig_attrs.to_vec();
-    let composite_name = match cast_target {
-        RecurrenceCastTarget::StagedStep => "rime.recurrence_step_staged",
-        RecurrenceCastTarget::ChunkO => {
-            set_attr(&mut attrs, "wide", AttrVal::Bool(false));
-            "rime.recurrence_chunk_o"
-        }
-    };
+    set_attr(&mut attrs, "wide", AttrVal::Bool(false));
     let saved_bytes = out_bytes.saturating_mul(2);
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
     Some(Replacement {
         anchor: anchor_id,
         replaced_nodes: vec![anchor_id, cast_id],
-        composite_name: composite_name.to_owned(),
+        composite_name: "rime.recurrence_chunk_o".to_owned(),
         attrs,
         operands,
         results,
@@ -2176,7 +2853,7 @@ fn try_fuse_swiglu_into_block_quantize(
     if name != "rime.swiglu" || sw_node.operands.len() != 1 || sw_node.results.len() != 1 {
         return None;
     }
-    let sw_accurate = parse_packed_fwd_swiglu_attrs(sw_attrs)?;
+    let sw_accurate = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Packed)?;
     if sw_accurate != bq_accurate {
         return None;
     }
@@ -2309,10 +2986,10 @@ fn try_fuse_block_quantize_prologue(
     }
     visited.reverse();
     let compiled = compile_hook_subgraph(graph, index, &grid, &[root_val], &visited, &[x_val], false)?;
-    // `rime.block_quantize` prologue takes 1 lane and zero extra side buffers in the simple wire ABI;
-    // require coordinate-free / side-free unary/scalar-scaled chain unless sides are wired.
-    if !compiled.sides.is_empty()
-        || compiled.program.outputs().len() != 1
+    // `quantize.rs:178-186`: prologue takes 1 lane, emits 1 F32-kind value, and supports `prologue_sides`
+    // appended after `[x, [live], [tscale_buf]]` when `batched=false` (enforced by `parse_bq_upstream_attrs`).
+    if compiled.program.outputs().len() != 1
+        || compiled.program.outputs()[0].dtype.kind() != rime_ptx::codegen::hooks::Kind::F32
         || validate_row_program(&compiled.program, 1, target).is_err()
     {
         return None;
@@ -2321,14 +2998,23 @@ fn try_fuse_block_quantize_prologue(
     if root_sh.dtype.to_row_io_dtype().is_none() || root_sh.dims != x_sh.dims {
         return None;
     }
+    let mut replaced_nodes = visited;
+    replaced_nodes.push(bq_id);
+    let side_producers: HashSet<NodeId> = compiled
+        .sides
+        .iter()
+        .filter_map(|s| s.value.and_then(|v| index.producer_of(v)).map(|(pid, _)| pid))
+        .collect();
+    if !side_producers.is_empty() && index.reaches_any(graph, &replaced_nodes, &side_producers) {
+        return None;
+    }
     let mut operands = bound_slots(graph, &bq_node.operands);
     operands[0] = bound_slot(graph, root_val);
+    operands.extend(compiled.sides);
     let results = bound_slots(graph, &bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "prologue", AttrVal::Str(compiled.program.canonical()));
 
-    let mut replaced_nodes = visited;
-    replaced_nodes.push(bq_id);
     let inter_bytes = x_sh.byte_size().unwrap_or(0);
     let saved_seconds = saved_kernel_dram_seconds(target, inter_bytes.saturating_mul(2), 1);
     Some(Replacement {
@@ -3074,6 +3760,64 @@ mod tests {
             assert_eq!(attr_bool(&rep.attrs, "keeps_ungated"), Some(true));
             assert_eq!(attr_str(&rep.attrs, "output_dtype"), None);
             assert_eq!(rep.results[0].dtype, Dtype::F32);
+        }
+        // 6. Chained `rime.recurrence_step_staged` (gated RMSNorm F32 -> trailing BF16 cast) and
+        //    negative guards on `depthwise_conv1d_fwd` (BF16 pre-act / normalized `piece_heads`).
+        {
+            let mut g = Graph::default();
+            let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+            let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+            let v = g.add_param(2, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+            let z = g.add_param(3, Shape::new(Dtype::Bf16, [2, 1, 4, 64]));
+            let w = g.add_param(4, Shape::new(Dtype::F32, [64]));
+            let step = g.add_node(
+                Op::Composite {
+                    name: "rime.recurrence_step_staged".into(),
+                    version: 1,
+                    attrs: vec![("has_output".into(), AttrVal::Bool(true))],
+                },
+                vec![q, k, v],
+                vec![Shape::new(Dtype::F32, [2, 1, 4, 64])],
+            );
+            let norm = g.add_node(
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("gate_form".into(), AttrVal::Str("gate_first".into())),
+                        ("eps".into(), AttrVal::F64(1e-6)),
+                    ],
+                },
+                vec![step[0], w, z],
+                vec![Shape::new(Dtype::F32, [2, 1, 4, 64])],
+            );
+            let cast = g.add_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [2, 1, 4, 64])]);
+            g.outputs = cast;
+            let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.recurrence_step_staged");
+            assert_eq!(attr_bool(&rep.attrs, "has_gated_rmsnorm"), Some(true));
+            assert_eq!(rep.results[0].dtype, Dtype::Bf16);
+            assert_eq!(rep.replaced_nodes.len(), 3);
+
+            // Normalized conv (`piece_heads=[64]`) declines post-conv SiLU fusion (L2 norm runs after SiLU).
+            let mut gc = Graph::default();
+            let x = gc.add_param(0, Shape::new(Dtype::Bf16, [2, 64, 128]));
+            let wt = gc.add_param(1, Shape::new(Dtype::F32, [128, 4]));
+            let cv = gc.add_node(
+                Op::Composite {
+                    name: "rime.depthwise_conv1d_fwd".into(),
+                    version: 1,
+                    attrs: vec![("piece_heads".into(), AttrVal::I64List(vec![64]))],
+                },
+                vec![x, wt],
+                vec![Shape::new(Dtype::F32, [2, 64, 128])],
+            );
+            let silu = gc.add_node(Op::Unary(UnaryOp::Silu), vec![cv[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            gc.outputs = silu;
+            assert!(rewrite_graph(&gc, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
         }
     }
 }
