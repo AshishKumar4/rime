@@ -2302,7 +2302,7 @@ impl Maker<'_> {
         let iota_t = self.iota(key_el, &[t], 0);
         let one_axis = vec![Along { start: Some(0), at: None, size: 1 }];
         let leader = self.like(
-            Op::Scatter(Scatter { unique: false, to: one_axis.clone(), starts: vec![Some(0)], by: Some(Binary::Max) }),
+            Op::Scatter(Scatter { unique: false, to: one_axis.clone(), starts: vec![Some(0)], by: Some(Binary::Maximum) }),
             &[zero_leader, idx_flat, iota_t],
         );
 
