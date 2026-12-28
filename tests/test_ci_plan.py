@@ -100,6 +100,8 @@ class MergeCreditTests(TestCase):
             ("tools/unknown.sh", self.CELLS),
             ("docs/index.md", set()),
             ("rust/lean/Rime.lean", {"lean"}),
+            ("rust/verus/rime_fs_abi.rs", {"verus", "packages-x86_64", "packages-aarch64"}),
+            ("tools/kani.shared.py", self.CELLS),
             (".github/workflows/runtime.yml", {"runtime"}),
             ("tests/test_calibrator.py", {"packages-x86_64", "packages-aarch64"}),
         ):

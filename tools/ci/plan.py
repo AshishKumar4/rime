@@ -35,15 +35,16 @@ KANI = frozenset(cell for cell, _ in KANI_CELLS)
 PACKAGES = frozenset({"packages-x86_64", "packages-aarch64"})
 READERS: tuple[tuple[str, frozenset[str]], ...] = (
     ("docs/", frozenset()),
-    ("rust/docs/", frozenset()),
-    ("rust/spock/", frozenset()),
+    # A wheel is named by a digest of all of rust/ but its proofs in Lean (tools/rust_inputs.py's EXTENSION_BUILD).
+    ("rust/docs/", PACKAGES),
+    ("rust/spock/", PACKAGES),
     ("site/", frozenset()),
     (".github/workflows/release.yml", frozenset()),
     (".github/workflows/scratch.yml", frozenset()),
     (".github/workflows/runtime.yml", frozenset({"runtime"})),
     ("rust/lean/", frozenset({"lean"})),
     ("tools/aeneas_lean.sh", frozenset({"lean"})),
-    ("rust/verus/", frozenset({"verus"})),
+    ("rust/verus/", PACKAGES | {"verus"}),
     ("tools/verus.sh", frozenset({"verus"})),
     ("tools/miri.sh", frozenset({"miri"})),
     ("tools/miri_checks.sh", frozenset({"miri"})),
@@ -52,7 +53,7 @@ READERS: tuple[tuple[str, frozenset[str]], ...] = (
     ("tests/", PACKAGES),
     ("tools/ci/wheel_deps.sh", PACKAGES),
 )
-"""The cells that read what is under a path. Every cell reads any other."""
+"""The cells that read a file, or what is under a directory. Every cell reads any other."""
 
 JOB_NAME_TO_CELL: dict[str, str] = {
     "Build, test & package (linux-x86_64, clippy)": "rust-clippy",
@@ -103,7 +104,8 @@ def merged_branch(repo: Path, head_sha: str, before_sha: str) -> str | None:
 
 def unread(changed: Iterable[str], cells: Iterable[str]) -> set[str]:
     """Those of `cells` that read none of the `changed` paths."""
-    readers = [next((read_by for prefix, read_by in READERS if path.startswith(prefix)), None) for path in changed]
+    readers = [next((read_by for held, read_by in READERS if path == held or held.endswith("/") and path.startswith(held)), None)
+               for path in changed]
     return {cell for cell in cells if all(read_by is not None and cell not in read_by for read_by in readers)}
 
 
