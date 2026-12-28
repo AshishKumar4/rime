@@ -298,7 +298,8 @@ pub struct Stage4RecurrencePlan {
     pub readout: ChunkReadout,
     /// The output launch's output in fp32 (`wide`, `ChunkRecurrenceBwdSpec::wide`); false elsewhere.
     pub wide: bool,
-    /// H returns the operand for O in the token dtype. Adjoint tapes stay fp32.
+    /// The tape of states and adjoints in the tokens' dtype (`ChunkRecurrenceBwdSpec::token_tape`): H's result
+    /// and O's operand, the adjoint walk's result and the WY-key backward's operands, as their types say.
     pub token_tape: bool,
     /// The output's extra score result or the reverse state's matching operand.
     pub score_tape: bool,
@@ -1245,6 +1246,19 @@ fn slots_of(attrs: &mut AttrMap) -> Result<ChunkSlots, XlaError> {
     })
 }
 
+/// Whether a chunked launch's tape is in the tokens' dtype, as its type says: the states H returns and O and the
+/// WY-key backward read, the adjoints the reverse walk returns and the WY-key backward reads beside them (its formal
+/// operands hold the two alike). A query for shapes alone asks for the fp32 tape.
+fn token_tape(kind: Stage4RecurrenceKind, req: &RegionPlanRequest) -> bool {
+    let tape = match kind {
+        Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkBwdDqDh => req.results.first(),
+        Stage4RecurrenceKind::ChunkFwdO => req.operands.get(3),
+        Stage4RecurrenceKind::ChunkBwdWyKey => req.operands.get(4),
+        _ => None,
+    };
+    tape.is_some_and(|t| t.dtype == req.operands[0].dtype)
+}
+
 /// `req`'s plan and whether its caller lets it write a state over its own input (`inplace`, a caller's
 /// that donates the state: its kernel's allowed aliases then taken, as an in-place accumulator's are).
 fn build_recurrence_plan(
@@ -1648,6 +1662,7 @@ fn build_recurrence_plan(
                 chunks,
                 slots,
                 readout,
+                token_tape: token_tape(kind, req),
                 score_tape,
                 query_scale_bits,
                 ..Stage4RecurrencePlan::base(
@@ -1696,14 +1711,7 @@ fn build_recurrence_plan(
             let slots = slots_of(&mut attrs)?;
             // The linear rule's states launch's write gate, its operand after `U`.
             let gated = attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
-            // Only the typed connection between H and O changes. A query for
-            // shapes alone asks H for its ordinary fp32 state history.
-            let tape = match kind {
-                Stage4RecurrenceKind::ChunkFwdH => req.results.first(),
-                Stage4RecurrenceKind::ChunkFwdO => req.operands.get(3),
-                _ => None,
-            };
-            let token_tape = tape.is_some_and(|t| t.dtype == req.operands[0].dtype);
+            let token_tape = token_tape(kind, req);
             let score_tape = attrs.declares("score_tape") && attrs.take_bool("score_tape", false)?;
             // The output launch's output in fp32, its caller reading it wider than the tokens, and its weight of
             // each token's own write, its operand after the decays.
@@ -3031,20 +3039,32 @@ mod tests {
         // The edge type alone selects compact storage. It must survive
         // serialization, compilation and an independent read of the plan.
         let compact = || tensor(Dtype::Bf16, &[b, hv, nc, d, d]);
+        // The adjoints' tape is the reverse walk's result and, beside the states', the WY-key backward's operand.
+        let backward = |name, operands, results| {
+            let mut req = request(name, operands, results, false);
+            req.attrs.push(("delta_rule".into(), AttrValue::Bool(true)));
+            req
+        };
         for mut req in [
             request(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
                     vec![compact(), tokens(d), state()], true),
             request(COMPOSITE_RECURRENCE_CHUNK_O, vec![keys(), keys(), tokens(d), compact(), gates()],
                     vec![tokens(d)], false),
+            backward(COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH, vec![keys(), keys(), tokens(d), tokens(d), gates()],
+                     vec![compact(), state(), tokens(d)]),
+            backward(COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+                     vec![keys(), keys(), tokens(d), tokens(d), compact(), compact(), tokens(d), gates()],
+                     vec![tokens(d), tokens(d), tokens(d), gates()]),
         ] {
             let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else { panic!("compact state edge") };
             let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
             assert!(decoded.token_tape);
             compile_planned(&req, &plan);
-            if decoded.kind == Stage4RecurrenceKind::ChunkFwdH {
-                req.results[0].dtype = Dtype::F16;
-            } else {
-                req.operands[3].dtype = Dtype::F16;
+            match decoded.kind {
+                Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkBwdDqDh => req.results[0].dtype = Dtype::F16,
+                Stage4RecurrenceKind::ChunkFwdO => req.operands[3].dtype = Dtype::F16,
+                // The adjoints' tape alone apart from the states' is no tape the launch reads.
+                _ => req.operands[5].dtype = Dtype::F32,
             }
             assert!(!matches!(plan_region(&req), Ok(PlanOutcome::Accepted(_))));
         }

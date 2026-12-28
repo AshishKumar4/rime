@@ -7,9 +7,14 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+use std::sync::Arc;
+#[cfg(not(miri))]
+use std::sync::LazyLock;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
+#[cfg(not(miri))]
+use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::floor::{Choice, Evidence, Serial, certify_serial};
 use rime_ptx::codegen::gemm::GemmKernelKind;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
@@ -64,7 +69,7 @@ pub struct EmittedKernel {
 
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
-    compile_kernel_with_abi(req).map(|compiled| compiled.response)
+    compile_kernel_cached(req).map(|compiled| compiled.response.clone())
 }
 
 /// Certifies the chosen multi-launch compiled pipeline among semantically equivalent
@@ -495,8 +500,28 @@ pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
     describe_plan_b64(plan_b64_val?)
 }
 
+#[cfg(not(miri))]
+static COMPILE_CACHE: LazyLock<Cache<[u8; 32], Arc<CompiledKernel>, ()>> =
+    LazyLock::new(|| Cache::with_capacity(256));
+
+fn compile_kernel_cached(req: &CompileKernelRequest) -> Result<Arc<CompiledKernel>, XlaError> {
+    #[cfg(not(miri))]
+    {
+        let digest = rime_canon::framing::blake3_domain(b"rime.xla.compile_req.v1", &req.encode()?);
+        COMPILE_CACHE.get_or_try_build(digest, || {
+            compile_kernel_with_abi_uncached(req).map(Arc::new)
+        })
+    }
+    #[cfg(miri)]
+    compile_kernel_with_abi_uncached(req).map(Arc::new)
+}
+
 /// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
 pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
+    compile_kernel_cached(req).map(Arc::unwrap_or_clone)
+}
+
+fn compile_kernel_with_abi_uncached(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     let (inner, expected_scratch) = plan_config(&req.backend_config)?;
     let compiled = if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         compile_rows_kernel(req)?

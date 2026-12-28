@@ -291,6 +291,45 @@ fn graphs_that_share_a_workspace_compute_as_by_themselves() {
     stream.replay(&mut small).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(small_to.to_host::<u32>(&mut stream).unwrap(), small_words);
+
+    // Idle executables keep no pinned physical workspace once trimmed, and re-map cleanly at
+    // the same fixed VMM address on subsequent replay.
+    let (mut big, big_to, big_words) = through(&mut stream, 3 << 20, 42);
+    assert!(gpu.trim_workspace().unwrap());
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+    stream.replay(&mut big).unwrap();
+    stream.synchronize().unwrap();
+    assert!(gpu.workspace_bytes().unwrap() >= (3 << 20) * 4);
+    assert_eq!(big_to.to_host::<u32>(&mut stream).unwrap(), big_words);
+    assert!(gpu.trim_workspace().unwrap());
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+    stream.replay(&mut big).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(big_to.to_host::<u32>(&mut stream).unwrap(), big_words);
+
+    // Argumented graphs built via `Graph::ready` after a trim must lease the shared workspace
+    // during graph construction without pinning physical memory while idle at compile time.
+    assert!(gpu.trim_workspace().unwrap());
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+    let count: u32 = 3 << 20;
+    let words: Vec<u32> = (99..99 + count).collect();
+    let src = gpu.from_host(&mut stream, BufferDType::U32, &[u64::from(count)], &words).unwrap();
+    let dst = gpu.zeros(&mut stream, BufferDType::U32, &[u64::from(count)]).unwrap();
+    let mut step = Step::new();
+    let a = step.argument(BufferDType::U32, &[u64::from(count)]).unwrap();
+    let b = step.argument(BufferDType::U32, &[u64::from(count)]).unwrap();
+    let tmp = step.workspace(BufferDType::U32, &[u64::from(count)]).unwrap();
+    step.copy(a, tmp).unwrap();
+    step.copy(tmp, b).unwrap();
+    let mut ready_graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(gpu.workspace_bytes(), Some(0), "argumented compile must not map workspace while idle");
+    ready_graph.ready(&[&src, &dst]).unwrap();
+    assert!(gpu.workspace_bytes().unwrap() >= u64::from(count) * 4);
+    assert!(gpu.trim_workspace().unwrap());
+    assert_eq!(gpu.workspace_bytes(), Some(0));
+    stream.replay_with(&mut ready_graph, &[&src, &dst], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(dst.to_host::<u32>(&mut stream).unwrap(), words);
 }
 
 /// Where a graph of one rank left the shared workspace mapped in a piece too small for the buffer of a later collective,

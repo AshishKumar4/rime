@@ -7222,7 +7222,7 @@ mod tests {
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             assert!(k_bw.uses_tma, "Blackwell KN BF16 must use MN-major TMA");
-            assert!(k_bw.module.kernels[0].name.starts_with("rime_gemm_bf16_"));
+            assert_eq!(k_bw.formal_abi.arg_specs[1].dims[0], crate::codegen::abi::DimConstraint::EqArgDim { arg: 0, dim: 1 });
             let a_exp = k_bw.formal_abi.tma_expectations[0];
             let b_exp = k_bw.formal_abi.tma_expectations[1];
             let out_n = if is_sw { 32usize } else { 64usize };
@@ -10668,7 +10668,6 @@ mod tests {
             round_pre_act: true,
         })
         .unwrap();
-        assert!(k_rpa.module.kernels[0].name.starts_with("rime_gemm_bf16_"));
         let k_raw = emit_stage4_gemm_ptx(Stage4GemmSpec {
             target_sm: TargetSm::Sm80,
             req: dense_req,
@@ -10720,7 +10719,7 @@ mod tests {
             round_pre_act: true,
         })
         .unwrap();
-        assert!(gmm_rpa.module.kernels[0].name.starts_with("rime_gmm_bf16_"));
+        assert_ne!(gmm_rpa.module.kernels[0].name, k_rpa.module.kernels[0].name);
         let to_u32_bytes = |vals: &[u32]| -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         };
@@ -11665,6 +11664,36 @@ mod tests {
         }
     }
 
+    fn mcast_stage4_spec(
+        target_sm: TargetSm,
+        (m, n, k): (u32, u32, u32),
+        (tm, tn, splits): (u32, u32, u32),
+        (out_dt, ep, b_kn): (GemmOutputDType, GemmEpilogue, bool),
+    ) -> Stage4GemmSpec {
+        Stage4GemmSpec {
+            target_sm,
+            req: GemmPlanRequest {
+                output_dtype: out_dt,
+                epilogue: ep,
+                m,
+                n,
+                k,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: 64,
+                requested_splits: splits,
+                ..base_stage4_req()
+            },
+            b_kn,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        }
+    }
+
     fn eval_dense_cluster_mcast_case(
         label: &str,
         spec: Stage4GemmSpec,
@@ -11800,28 +11829,7 @@ mod tests {
             ("swiglu_256", 256, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::SwigluPacked, false, 1),
             ("splitk_f32", 256, 128, 256, GemmOutputDType::F32, GemmEpilogue::Plain, false, 2),
         ] {
-            let spec = Stage4GemmSpec {
-                target_sm: TargetSm::Sm90a,
-                req: GemmPlanRequest {
-                    output_dtype: out_dt,
-                    epilogue: ep,
-                    m,
-                    n,
-                    k,
-                    persistent: true,
-                    uses_pdl: false,
-                    requested_tile_m: 256,
-                    requested_tile_n: 128,
-                    requested_tile_k: 64,
-                    requested_splits: splits,
-                    ..base_stage4_req()
-                },
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
+            let spec = mcast_stage4_spec(TargetSm::Sm90a, (m, n, k), (256, 128, splits), (out_dt, ep, b_kn));
             let out_n = if ep.is_gated_packed() { (n / 2) as usize } else { n as usize };
             eval_dense_cluster_mcast_case(
                 label, spec, facts, (2, false),
@@ -12007,27 +12015,7 @@ mod tests {
         ] {
             let mut sm_facts = b300_full;
             sm_facts.multiprocessors = sms;
-            let spec = Stage4GemmSpec {
-                target_sm: TargetSm::Sm103a,
-                req: GemmPlanRequest {
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: ep,
-                    m,
-                    n,
-                    k,
-                    persistent: true,
-                    uses_pdl: false,
-                    requested_tile_m: tm,
-                    requested_tile_n: tn,
-                    requested_tile_k: 64,
-                    ..base_stage4_req()
-                },
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
+            let spec = mcast_stage4_spec(TargetSm::Sm103a, (m, n, k), (tm, tn, 0), (GemmOutputDType::Bf16, ep, b_kn));
             let out_n = if ep.is_gated_packed() { (n / 2) as usize } else { n as usize };
             eval_dense_cluster_mcast_case(
                 tag,

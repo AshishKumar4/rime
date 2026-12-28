@@ -13,8 +13,7 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::{Extent, Program};
@@ -33,7 +32,8 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::primitives::{
     PlannedRowKernel, emit_gate_act_f32, emit_round_to_io_f32, emit_scalar_load_to_f32,
-    emit_scalar_store_from_f32, finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel,
+    emit_scalar_store_from_f32, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
+    plan_row_kernel, row_legalize_dtype,
 };
 
 /// Specification for Stage 4 fused `gated_read` (forward or backward).
@@ -62,14 +62,7 @@ pub struct GatedReadSpec {
 
 impl GatedReadSpec {
     fn legalize_dtype(self) -> ReductionIoDType {
-        if matches!(self.io_dtype, ReductionIoDType::Bf16)
-            || matches!(self.up_dtype, ReductionIoDType::Bf16)
-            || matches!(self.out_dtype, ReductionIoDType::Bf16)
-        {
-            ReductionIoDType::Bf16
-        } else {
-            self.io_dtype
-        }
+        row_legalize_dtype(self.io_dtype, &[self.up_dtype, self.out_dtype])
     }
 }
 
@@ -300,27 +293,19 @@ fn plan_gated_read_inner(
         ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: ways },
     ]);
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+        plan.threads_per_block,
+        [
             GridDimRule::EqArgDim { arg: 0, dim: 0 },
             GridDimRule::Fixed(1),
             GridDimRule::Fixed(1),
         ],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        0,
+    );
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.legalize_dtype(),

@@ -225,7 +225,7 @@ fn arg_dim(arg: u8, dim: u8) -> DimRef {
     DimRef { side: Side::Arg, buffer: arg.into(), dim: dim.into() }
 }
 
-fn dtype_of(abi: &FormalKernelAbi, spec: &FormalBufferSpec) -> Option<BufferDType> {
+pub(crate) fn dtype_of(abi: &FormalKernelAbi, spec: &FormalBufferSpec) -> Option<BufferDType> {
     let spec = match spec.same_dtype_as_arg {
         Some(arg) => &abi.arg_specs[usize::from(arg)],
         None => spec,
@@ -589,7 +589,7 @@ struct Planned {
     about: String,
 }
 
-fn storage_slot(abi: &FormalKernelAbi, ret: usize) -> usize {
+pub(crate) fn storage_slot(abi: &FormalKernelAbi, ret: usize) -> usize {
     abi.allowed_aliases
         .iter()
         .find(|rule| rule.required && usize::from(rule.ret_index) == ret)
@@ -1541,6 +1541,8 @@ impl Audit<'_> {
             _ => 1,
         };
         let ctas: u64 = self.abi.grid_rules.iter().map(fixed).product();
+        let cluster_ctas: u64 = self.abi.required_cluster.iter().map(|&c| u64::from(c.max(1))).product();
+        let clusters = ctas.div_ceil(cluster_ctas);
         // Phases completed at the previous length, until that stops growing or parities repeated.
         let mut growing = Vec::new();
         let mut tile_dims = Vec::new();
@@ -1553,11 +1555,11 @@ impl Audit<'_> {
             let waits_more = more.phases > few.phases || more.meetings > few.meetings;
             let free = self.free[i];
             let tiles = free.size(Extent::Tiles(SHORT_RUNS[1])).div_ceil(free.stated_tile().unwrap_or(1));
-            if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < tiles) {
+            if ctas > 1 && more.trip <= few.trip && (!waits_more || clusters < tiles) {
                 tile_dims.push(i);
                 // A tile only a multiple states may be many of it, as a guessed one may be many elements.
                 let scale = if free.tile.is_some() || self.steers(free.at) { 1 } else { 64 };
-                self.run_long(i, TILES_PER_CTA * ctas * scale)?;
+                self.run_long(i, TILES_PER_CTA * clusters * scale)?;
             } else if more.trip > few.trip {
                 step_dims.push(i);
             }
@@ -1569,20 +1571,61 @@ impl Audit<'_> {
         }
         // A fixed-grid persistent kernel whose TMA box is narrower than its tile (e.g. single-row A or an N-minor
         // swizzle atom) or whose split-K skips empty splits at 1 K-tile may not assign two non-empty tiles to any CTA
-        // in the single-axis sweeps above. Give each tile axis enough boxes for `TILES_PER_CTA` full tiles per CTA
+        // in the single-axis sweeps above. Give each tile axis enough boxes for `TILES_PER_CTA` full tiles per cluster
         // with non-trivial depth along the step axes whenever tensor memory has not yet turned over.
+        // Order output-sizing non-offset axes first (smallest buffer footprint first) so growing a cheap result
+        // dimension turns over TMEM immediately instead of allocating gigabytes on non-tiling or offset axes.
         if ctas > 1 && self.coverage.pipelines.idle_tmem() {
-            for &i in &tile_dims {
+            let mut ordered = tile_dims.clone();
+            ordered.sort_by_key(|&i| {
+                let at = self.free[i].at;
+                let is_offset_group = self.abi.arg_specs.iter().any(|spec| {
+                    dtype_of(self.abi, spec).is_some_and(is_integer)
+                        && spec.dims[..rank_of(spec)].iter().any(|rule| {
+                            matches!(rule, DimConstraint::AddArgDim { arg, dim, .. } if arg_dim(*arg, *dim) == at)
+                        })
+                });
+                let sizes_result = self.abi.ret_specs.iter().enumerate().any(|(ret, spec)| {
+                    (0..rank_of(spec)).any(|dim| {
+                        root_of(self.abi, DimRef { side: Side::Ret, buffer: ret, dim })
+                            .is_some_and(|(root, _)| root == at)
+                    })
+                });
+                let base_unit_bytes: u64 = self
+                    .abi
+                    .arg_specs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(arg, spec)| {
+                        (0..rank_of(spec)).any(|dim| {
+                            root_of(self.abi, arg_dim(arg as u8, dim as u8)).is_some_and(|(r, _)| r == at)
+                        })
+                    })
+                    .map(|(_, spec)| {
+                        let elem = dtype_of(self.abi, spec).map_or(4, BufferDType::element_bytes);
+                        let fixed_other: u64 = spec.dims[..rank_of(spec)]
+                            .iter()
+                            .filter_map(|r| match *r {
+                                DimConstraint::Fixed(v) | DimConstraint::LogicalFixed(v) => Some(v),
+                                _ => None,
+                            })
+                            .product();
+                        elem.saturating_mul(fixed_other.max(1))
+                    })
+                    .sum();
+                (is_offset_group, !sizes_result, base_unit_bytes)
+            });
+            for i in ordered {
                 if !self.coverage.pipelines.idle_tmem() {
                     break;
                 }
-                let box_elems = self.free[i].stated_tile().unwrap_or(1).max(1);
+                let box_elems = self.free[i].stated_tile().unwrap_or(UNKNOWN_TILE).max(1);
                 let atom_mult = 256u64.div_ceil(box_elems);
                 let mut shape = vec![Extent::Whole(1); self.free.len()];
                 for &k in &step_dims {
                     shape[k] = Extent::Whole(LONG_RUNS[0]);
                 }
-                shape[i] = Extent::Tiles(TILES_PER_CTA * ctas * atom_mult);
+                shape[i] = Extent::Tiles(TILES_PER_CTA * clusters * atom_mult);
                 self.run_shapes(&[(shape, Values::Ordinary)])?;
             }
         }

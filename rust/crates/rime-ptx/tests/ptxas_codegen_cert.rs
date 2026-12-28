@@ -4010,7 +4010,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         }
 
         // Hopper `2×1` B-multicast & Blackwell `tcgen05` cluster A-multicast: certify 0 B spills.
-        let mut cert_mcast = |tag: &str, m: u32, tm: u32, tn: u32, ep: GemmEpilogue, b_kn: bool, want_cl: u32| {
+        let cert_mcast = |tag: &str, m: u32, tm: u32, tn: u32, ep: GemmEpilogue, b_kn: bool, want_cl: u32, rep: &mut Report| {
             let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
                 target_sm: sm,
                 req: GemmPlanRequest {
@@ -4034,7 +4034,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             })
             .unwrap();
             assert_eq!(k.formal_abi.required_cluster, [want_cl, 1, 1], "{tag}");
-            check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+            check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, rep);
         };
         if matches!(sm, TargetSm::Sm90a) {
             use rime_ptx::codegen::hooks as hk;
@@ -4045,7 +4045,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ("hopper_mcast_256x256_bkn", 256, GemmEpilogue::Plain, true),
                 ("hopper_mcast_256x128_swiglu", 128, GemmEpilogue::SwigluPacked, false),
             ] {
-                cert_mcast(tag, 512, 256, tn, ep, b_kn, 2);
+                cert_mcast(tag, 512, 256, tn, ep, b_kn, 2, &mut report);
             }
             let mut rms_b = hk::Builder::new(1);
             let (lx, s_inv, s_w, c1) = (
@@ -4106,7 +4106,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ("bw_amcast_g2_cl8_bkn", 256, 64, GemmEpilogue::Plain, true, 8),
                 ("bw_amcast_g2_cl8_swiglu", 256, 128, GemmEpilogue::SwigluPacked, true, 8),
             ] {
-                cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl);
+                cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
             }
         }
     }
@@ -4807,6 +4807,13 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // The state the queries read (`ChunkReadout`): before each token's update, or apart from each group of two
         // tokens' writes.
         let reading_out = |readout: ChunkReadout, kind| ChunkRecurrenceBwdSpec { readout, ..tabled(kind, false) };
+        // The states' and adjoints' tape in the tokens' dtype: the reverse walk's stores and the WY-key backward's
+        // reads, a head's decay and a key dimension's (its stripes of keys).
+        let taped = |kind, decay| {
+            let mut spec = ChunkRecurrenceBwdSpec { token_tape: true, ..tabled(kind, false) };
+            spec.req.decay = decay;
+            spec
+        };
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
         let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
@@ -4827,6 +4834,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_bwd_dq_dh_apart", emit_recurrence_chunk_bwd_dq_dh_ptx(reading_out(apart, ChunkBwdDqDh))),
             ("rec_s4_chunk_bwd_wy_key_before",
              emit_recurrence_chunk_bwd_wy_key_ptx(reading_out(before, ChunkBwdWyKey))),
+            ("rec_s4_chunk_bwd_dq_dh_taped",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(taped(ChunkBwdDqDh, DecayKind::PerHead))),
+            ("rec_s4_chunk_bwd_wy_key_taped",
+             emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
+            ("rec_s4_chunk_bwd_wy_key_taped_pkd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
