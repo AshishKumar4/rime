@@ -7172,13 +7172,17 @@ fn row_candidate_warps(
         }
         RowPriceSpec::RowMap { opts, .. } => {
             let (max_vlen, _) = row_map_vec_width_and_regs(opts, 32, *facts);
+            let max_runs_vec =
+                max_vlen > 1 && (cols.is_multiple_of(max_vlen) || !opts.has_parted_gt1);
             [1u32, 2, 4, 8, 16, 32]
                 .into_iter()
                 .filter(|&w| {
                     let (vlen, _) = row_map_vec_width_and_regs(opts, w * 32, *facts);
-                    let active = if vlen > 1 { (cols / vlen).max(cols % vlen) } else { cols };
+                    let all_vec_rows = vlen > 1
+                        && (cols.is_multiple_of(vlen) || (rows <= 1 && !opts.has_parted_gt1));
+                    let active = if all_vec_rows { (cols / vlen).max(cols % vlen) } else { cols };
                     w <= max_warps
-                        && (w == 1 || vlen == max_vlen)
+                        && (w == 1 || !max_runs_vec || vlen == max_vlen)
                         && w <= active.div_ceil(32).max(1)
                 })
                 .collect()
@@ -8598,7 +8602,16 @@ mod tests {
             b.output(y, HookDtype::Bf16).unwrap();
             let prog = b.finish().unwrap();
             let vec_opts = row_map_price_opts(&prog, &[RowMapOut::Row(HookDtype::Bf16)]);
-            let rs_opts = row_map_price_opts(&prog, &[RowMapOut::RowSums { count: 1, dtype: HookDtype::F32 }]);
+            let rs_opts = row_map_price_opts(&prog, &[RowMapOut::RowSums { count: 1, dtype: HookDtype::Bf16 }]);
+            let mut bp = Builder::new(0);
+            let ps0 = bp.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let ps1 = bp.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let pa = bp.binary(Binary::Add, ps0, ps1).unwrap();
+            let pb = bp.binary(Binary::Sub, ps0, ps1).unwrap();
+            bp.output(pa, HookDtype::Bf16).unwrap();
+            bp.output(pb, HookDtype::Bf16).unwrap();
+            let pprog = bp.finish().unwrap();
+            let parted_opts = row_map_price_opts(&pprog, &[RowMapOut::Parted { parts: 2, dtype: HookDtype::Bf16 }]);
             let make_rm = |cols, opts| RowPriceSpec::RowMap {
                 spec: RowMapSpec {
                     target_sm: TargetSm::Sm103a,
@@ -8611,12 +8624,18 @@ mod tests {
             };
             assert_eq!(row_candidate_warps(make_rm(256, vec_opts), 1024, 256, &sm103), vec![1]);
             assert_eq!(cheapest_row_spec(make_rm(256, vec_opts), 1024, 256, &sm103).unwrap().requested_threads(), 32);
-            assert_eq!(row_candidate_warps(make_rm(260, vec_opts), 1024, 260, &sm103), vec![1]);
+            // Odd rows at 260 cols have 520-byte stride (8 mod 16) and fall back to scalar; row 0 alone vectorizes.
+            assert_eq!(row_candidate_warps(make_rm(260, vec_opts), 1024, 260, &sm103), vec![1, 2, 4, 8]);
+            assert_eq!(row_candidate_warps(make_rm(260, vec_opts), 1, 260, &sm103), vec![1]);
+            // Multi-part `Parted` requires `cols % vlen == 0` even on a single row.
+            assert_eq!(row_candidate_warps(make_rm(256, parted_opts), 1024, 256, &sm103), vec![1]);
+            assert_eq!(row_candidate_warps(make_rm(260, parted_opts), 1, 260, &sm103), vec![1, 2, 4, 8]);
             assert_eq!(row_candidate_warps(make_rm(264, vec_opts), 1024, 264, &sm103), vec![1, 2]);
             assert_eq!(row_candidate_warps(make_rm(5, vec_opts), 1024, 5, &sm103), vec![1]);
             assert_eq!(row_candidate_warps(make_rm(256, rs_opts), 1024, 256, &sm103), vec![1, 2, 4, 8]);
             assert_eq!(row_candidate_warps(make_rm(2048, vec_opts), 1024, 2048, &sm103), vec![1, 2, 4, 8]);
-            assert_eq!(row_candidate_warps(make_rm(8192, vec_opts), 1024, 8192, &sm103), vec![1, 2, 4, 8, 16]);
+            // At 512t `target_thread_reg_budget` is 64 < 93 regs required for `v = 8`, capping vectorized warps at 8.
+            assert_eq!(row_candidate_warps(make_rm(8192, vec_opts), 1024, 8192, &sm103), vec![1, 2, 4, 8]);
             let (_, _, _, _, vec_regs) =
                 row_launch_work(make_rm(256, vec_opts).with_threads(32), 1024, 256, &sm103).unwrap();
             let (_, _, _, _, rs_regs) =

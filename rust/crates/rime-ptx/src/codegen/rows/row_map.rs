@@ -461,6 +461,8 @@ pub struct RowMapPriceOpts {
     pub out_bytes_per_col: u32,
     /// Total narrow (`< 4 B`) output slots across all outputs.
     pub out_narrow_slots: u32,
+    /// Any output is multi-part `Parted { parts > 1 }` (forces scalar fallback when `cols % vlen != 0`).
+    pub has_parted_gt1: bool,
     /// Count of `col_vector_sides(program, 8)` operands.
     pub vec_sides_8: u32,
     /// Count of `col_vector_sides(program, 4)` operands.
@@ -498,12 +500,16 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
     let mut max_out_bytes = 0u32;
     let mut out_bytes_per_col = 0u32;
     let mut out_narrow_slots = 0u32;
+    let mut has_parted_gt1 = false;
     if vectorizable {
         for &out in outputs {
             let Some(io) = hook_out_io_dtype(out.dtype()) else {
                 vectorizable = false;
                 break;
             };
+            if matches!(out, RowMapOut::Parted { parts, .. } if parts > 1) {
+                has_parted_gt1 = true;
+            }
             let eb = io.element_bytes();
             let slots = out.program_outputs() as u32;
             max_out_bytes = max_out_bytes.max(eb);
@@ -531,6 +537,7 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
         max_out_bytes,
         out_bytes_per_col,
         out_narrow_slots,
+        has_parted_gt1,
         vec_sides_8,
         vec_sides_4,
         any_f32_col_side,
@@ -1106,7 +1113,7 @@ mod tests {
             threads_per_block: 32,
             row_width_hint: cols as u32,
         };
-        assert_eq!(row_map_vec_elems(&prog, &outs, 0, 32, facts).0, 8);
+        assert_eq!(row_map_vec_elems(&prog, &outs, 32, facts).0, 8);
         let k = emit_row_map_ptx_with_facts(spec, &prog, &outs, facts).unwrap();
         let g_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.17 - 0.3).sin()).collect();
         let u_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.23 + 0.1).cos()).collect();
@@ -1171,7 +1178,7 @@ mod tests {
             b.finish().unwrap()
         };
         let p_outs = [RowMapOut::Parted { parts: 2, dtype: Dtype::F32 }];
-        assert_eq!(row_map_vec_elems(&p_parted, &p_outs, 0, 32, facts).0, 4);
+        assert_eq!(row_map_vec_elems(&p_parted, &p_outs, 32, facts).0, 4);
         let kp = emit_row_map_ptx_with_facts(spec, &p_parted, &p_outs, facts).unwrap();
         for p_cols in [16usize, 10usize] {
             let inp: Vec<f32> = (0..2 * 2 * p_cols).map(|i| ((i as f32) * 0.25) - 3.0).collect();
