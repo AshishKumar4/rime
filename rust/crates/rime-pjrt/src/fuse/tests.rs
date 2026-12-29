@@ -9011,6 +9011,18 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         );
     }
 
+    let push_gemm_fn = |m: &mut Maker, body: usize| -> usize {
+        let id = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.gemm".into(),
+            body,
+            params: vec![Param::default(); 2],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        id
+    };
+
     // 8. `Program::untried_loop` and `flat::Copier` skip `rime.*` composite portable fallback
     //    bodies: an outer counted `While(3)` slicing a parameter into `rime.gemm` unrolls cleanly
     //    without unrolling a 128-turn `While` inside `rime.gemm`'s fallback function or cloning
@@ -9045,14 +9057,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let fwacc = m.value(Element::F32, &[128, 128]);
         m.node(fbody, Op::While { condition: fcond, body: fturn }, &[fz, facc], vec![fwi, fwacc]);
         m.program.bodies[fbody].results = vec![fwacc];
-        let gemm_fn = m.program.functions.len();
-        m.program.functions.push(Function {
-            name: "rime.gemm".into(),
-            body: fbody,
-            params: vec![Param::default(), Param::default()],
-            results: vec![None],
-            spaces: vec![Space::Device],
-        });
+        let gemm_fn = push_gemm_fn(&mut m, fbody);
 
         // Outer counted `While(3)` slices `xs` at `ti` and calls `rime.gemm`.
         let z0 = m.splat(0, Element::S32, &[], 0);
@@ -9118,14 +9123,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let fdot = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
         let fout = m.op(fbody, Op::Dot(fdot), &[bx, bw], (Element::Bf16, &[64, 64]));
         m.program.bodies[fbody].results = vec![fout];
-        let gemm_fn = m.program.functions.len();
-        m.program.functions.push(Function {
-            name: "rime.gemm".into(),
-            body: fbody,
-            params: vec![Param::default(), Param::default()],
-            results: vec![None],
-            spaces: vec![Space::Device],
-        });
+        let gemm_fn = push_gemm_fn(&mut m, fbody);
 
         let z0 = m.splat(0, Element::S32, &[], 0);
         let init0 = m.splat(0, Element::Bf16, &[64, 64], 0);
