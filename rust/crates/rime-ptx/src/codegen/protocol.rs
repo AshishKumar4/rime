@@ -3959,7 +3959,6 @@ mod tests {
                     maxntid: None,
                     minnctapersm: Some(1),
                     reqnctapercluster: None,
-                    mma_throughput: false,
                 },
                 extern_shared_sym: None,
                 reg_decls: vec![
@@ -4037,7 +4036,6 @@ mod tests {
                 maxntid: None,
                 minnctapersm: Some(1),
                 reqnctapercluster: None,
-                mma_throughput: false,
             },
             extern_shared_sym: None,
             reg_decls: vec![

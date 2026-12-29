@@ -211,6 +211,7 @@ pub fn certify_kernel_turning<P>(
         ptx_version: plan.ptx_version,
         target_sm: facts.target_sm,
         kernels: vec![kernel],
+        mma_throughput: false,
     };
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);

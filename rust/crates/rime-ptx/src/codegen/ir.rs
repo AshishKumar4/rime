@@ -160,15 +160,13 @@ impl PtxRegDecl {
 /// Minimum PTX ISA version required by NVIDIA PTX ISA §12.5 for `.pragma "mma_throughput";`.
 pub const PTX_MMA_THROUGHPUT_MIN_VERSION: (u32, u32) = (9, 3);
 
-/// Optional kernel launch-bounds, cluster, and entry-scope pragma directives emitted on `.visible .entry`.
+/// Optional kernel launch-bounds and cluster directives emitted right on `.visible .entry`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KernelDirectives {
     pub reqntid: Option<[u32; 3]>,
     pub maxntid: Option<[u32; 3]>,
     pub minnctapersm: Option<u32>,
     pub reqnctapercluster: Option<[u32; 3]>,
-    /// Emits bare `.pragma "mma_throughput";` inside the entry body (requires `.version >= 9.3`).
-    pub mma_throughput: bool,
 }
 
 /// Tensor-core MMA operand data type supported across NVIDIA generations.
@@ -333,6 +331,8 @@ pub struct PtxModule {
     pub ptx_version: (u32, u32),
     pub target_sm: TargetSm,
     pub kernels: Vec<PtxKernel>,
+    /// Emits bare `.pragma "mma_throughput";` inside each `.visible .entry` body (requires `.version >= 9.3`).
+    pub mma_throughput: bool,
 }
 
 impl PtxModule {
@@ -399,7 +399,7 @@ impl PtxModule {
                 let _ = write!(out, "\n.reqnctapercluster {cx}, {cy}, {cz}");
             }
             out.push_str("\n{\n");
-            if kernel.directives.mma_throughput {
+            if self.mma_throughput {
                 if self.ptx_version < PTX_MMA_THROUGHPUT_MIN_VERSION {
                     return Err(format!(
                         "kernel `{}` requests .pragma \"mma_throughput\" which requires PTX ISA >= {}.{} (module has {}.{})",
@@ -701,8 +701,8 @@ pub struct GeneratedKernel {
     pub known_defects: Vec<Defect>,
     /// The most turns a thread takes around loops that walk none of its launch's memory (`certify_kernel_turning`).
     pub turns: u64,
-    /// True when off-GPU cycle validation confirmed `.pragma "mma_throughput";` wins on this
-    /// kernel/target so downstream CUDA >= 13.4 (PTX ISA >= 9.3) callers can opt in cleanly.
+    /// True when cycle validation confirmed `.pragma "mma_throughput";` wins on this
+    /// kernel/target so downstream CUDA >= 13.3 (PTX ISA >= 9.3) callers can opt in cleanly.
     pub prefers_mma_throughput: bool,
 }
 
@@ -712,10 +712,8 @@ impl GeneratedKernel {
     pub fn with_mma_throughput(mut self) -> Result<Self, String> {
         let target_ver = self.module.ptx_version.max(PTX_MMA_THROUGHPUT_MIN_VERSION);
         self.module.ptx_version = target_ver;
+        self.module.mma_throughput = true;
         self.plan.ptx_version = target_ver;
-        for kernel in &mut self.module.kernels {
-            kernel.directives.mma_throughput = true;
-        }
         let ptx_text = self.module.emit_text()?;
         self.formal_abi.ptx_blake3 = crate::codegen::abi::compute_ptx_blake3(&ptx_text);
         crate::codegen::abi::verify_ptx_header_matches_abi(
@@ -1187,12 +1185,12 @@ mod kernel_symbol_tests {
         let mk_mod = |ptx_version, mma_throughput| PtxModule {
             ptx_version,
             target_sm: TargetSm::Sm103a,
+            mma_throughput,
             kernels: vec![PtxKernel {
                 name: "rime_test_k".into(),
                 params: vec![PtxParam { name: "p0".into(), kind: PtxParamKind::Scalar(PtxType::U64) }],
                 directives: KernelDirectives {
                     reqntid: Some([32, 1, 1]),
-                    mma_throughput,
                     ..KernelDirectives::default()
                 },
                 extern_shared_sym: None,

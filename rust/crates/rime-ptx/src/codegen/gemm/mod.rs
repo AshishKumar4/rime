@@ -4646,7 +4646,6 @@ mod tests {
                     maxntid: None,
                     minnctapersm: None,
                     reqnctapercluster: None,
-                    mma_throughput: false,
                 },
                 extern_shared_sym: None,
                 reg_decls: vec![
@@ -4666,6 +4665,7 @@ mod tests {
                 ptx_version: (8, 7),
                 target_sm: TargetSm::Sm100a,
                 kernels: vec![k],
+                mma_throughput: false,
             }
             .emit_text()
             .unwrap();
@@ -4782,57 +4782,53 @@ mod tests {
             "%r_ld",
         );
         tbody.push("L_DONE: ret;".into());
-        let tk = PtxModule {
-            ptx_version: (8, 7),
-            target_sm: TargetSm::Sm100a,
-            kernels: vec![PtxKernel {
-                name: "w_gemm_thread_nvfp4".into(),
-                params: vec![
-                    PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
-                ],
-                directives: KernelDirectives {
-                    reqntid: Some([32, 1, 1]),
-                    maxntid: None,
-                    minnctapersm: None,
-                    reqnctapercluster: None,
-                    mma_throughput: false,
-                },
-                extern_shared_sym: None,
-                reg_decls: vec![
-                    PtxRegDecl::named(PtxType::Pred, &["%p_skip", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
-                    PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-                    PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-                    PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
-                    PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair", "%r_pk0", "%r_pk1"]),
-                    PtxRegDecl::named(
-                        PtxType::U32,
-                        &[
-                            "%r_tid", "%r_row", "%r_col0", "%r_ld", "%r_c1", "%r_cvt", "%r_qpeak",
-                            "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks",
-                        ],
-                    ),
-                    PtxRegDecl::named(
-                        PtxType::U64,
-                        &["%rd_in", "%rd_bias", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"],
-                    ),
-                    PtxRegDecl::bank(PtxType::F32, "%f", 16),
-                    PtxRegDecl::named(
-                        PtxType::F32,
-                        &[
-                            "%f_ts", "%f_ep_tmp", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc",
-                            "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd",
-                        ],
-                    ),
-                ],
-                body: tbody.into(),
-            }],
-        }
-        .emit_text()
-        .unwrap();
+        let emit_quant_test = |sm: TargetSm, name: &str, extra_bias: bool, mut reg_decls: Vec<PtxRegDecl>, body: Vec<String>| {
+            let mut params = vec![PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
+            if extra_bias {
+                params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
+            params.extend([
+                PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
+            ]);
+            reg_decls.extend([
+                PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+                PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+                PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
+                PtxRegDecl::named(PtxType::F32, &["%f_ts", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"]),
+            ]);
+            PtxModule {
+                ptx_version: (8, 7),
+                target_sm: sm,
+                mma_throughput: false,
+                kernels: vec![PtxKernel {
+                    name: name.into(),
+                    params,
+                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
+                    extern_shared_sym: None,
+                    reg_decls,
+                    body: body.into(),
+                }],
+            }
+            .emit_text()
+            .unwrap()
+        };
+        let tk = emit_quant_test(
+            TargetSm::Sm100a,
+            "w_gemm_thread_nvfp4",
+            true,
+            vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p_skip", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair", "%r_pk0", "%r_pk1"]),
+                PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_row", "%r_col0", "%r_ld", "%r_c1", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd_bias"]),
+                PtxRegDecl::bank(PtxType::F32, "%f", 16),
+                PtxRegDecl::named(PtxType::F32, &["%f_ep_tmp"]),
+            ],
+            tbody,
+        );
         let tres_zero = run_ptx_grid(
             &tk,
             [1, 1],
@@ -4883,50 +4879,18 @@ mod tests {
             "qw",
         );
         qbody.push("ret;".into());
-        let qk = PtxModule {
-            ptx_version: (8, 7),
-            target_sm: TargetSm::Sm120a,
-            kernels: vec![PtxKernel {
-                name: "w_gemm_quad_nvfp4".into(),
-                params: vec![
-                    PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
-                ],
-                directives: KernelDirectives {
-                    reqntid: Some([32, 1, 1]),
-                    maxntid: None,
-                    minnctapersm: None,
-                    reqnctapercluster: None,
-                    mma_throughput: false,
-                },
-                extern_shared_sym: None,
-                reg_decls: vec![
-                    PtxRegDecl::named(PtxType::Pred, &["%p_rok", "%p_col_ok", "%p_store", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
-                    PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-                    PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-                    PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
-                    PtxRegDecl::named(PtxType::B32, &["%b_qsi", "%b_qso", "%b_qf16x2", "%b_qpair"]),
-                    PtxRegDecl::named(
-                        PtxType::U32,
-                        &[
-                            "%r_tid", "%r_quad", "%r_pr", "%r_row", "%r_col0", "%r_ld", "%r_cvt",
-                            "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks",
-                        ],
-                    ),
-                    PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
-                    PtxRegDecl::bank(PtxType::F32, "%f", 4),
-                    PtxRegDecl::named(
-                        PtxType::F32,
-                        &["%f_ts", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"],
-                    ),
-                ],
-                body: qbody.into(),
-            }],
-        }
-        .emit_text()
-        .unwrap();
+        let qk = emit_quant_test(
+            TargetSm::Sm120a,
+            "w_gemm_quad_nvfp4",
+            false,
+            vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p_rok", "%p_col_ok", "%p_store", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                PtxRegDecl::named(PtxType::B32, &["%b_qsi", "%b_qso", "%b_qf16x2", "%b_qpair"]),
+                PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_quad", "%r_pr", "%r_row", "%r_col0", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                PtxRegDecl::bank(PtxType::F32, "%f", 4),
+            ],
+            qbody,
+        );
         let qres_zero = run_ptx_grid(
             &qk,
             [1, 1],
@@ -4965,33 +4929,18 @@ mod tests {
                 "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%r_col0", "%r_ld",
             );
             b.push("L_DONE: ret;".into());
-            let k = PtxModule {
-                ptx_version: (8, 7),
-                target_sm: TargetSm::Sm100a,
-                kernels: vec![PtxKernel {
-                    name: if accurate { "w_t_acc" } else { "w_t_fast" }.into(),
-                    params: vec![
-                        PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
-                    ],
-                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
-                    extern_shared_sym: None,
-                    reg_decls: vec![
-                        PtxRegDecl::named(PtxType::Pred, &["%p_skip", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
-                        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-                        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-                        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
-                        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair", "%r_pk0", "%r_pk1"]),
-                        PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_row", "%r_col0", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
-                        PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
-                        PtxRegDecl::bank(PtxType::F32, "%f", 16),
-                        PtxRegDecl::named(PtxType::F32, &["%f_ts", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"]),
-                    ],
-                    body: b.into(),
-                }],
-            }.emit_text().unwrap();
+            let k = emit_quant_test(
+                TargetSm::Sm100a,
+                if accurate { "w_t_acc" } else { "w_t_fast" },
+                false,
+                vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p_skip", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                    PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair", "%r_pk0", "%r_pk1"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_row", "%r_col0", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                    PtxRegDecl::bank(PtxType::F32, "%f", 16),
+                ],
+                b,
+            );
             let r = run_ptx_grid(
                 &k, [1, 1], 32, 0,
                 &[("p_in", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)), ("p_os", ParamVal::Buf(2)), ("p_ts", ParamVal::F32(1.0))],
@@ -5015,33 +4964,18 @@ mod tests {
                 "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%p_rok", "%r_col0", "%r_pr", "%r_ld", "qa",
             );
             b.push("ret;".into());
-            let k = PtxModule {
-                ptx_version: (8, 7),
-                target_sm: TargetSm::Sm120a,
-                kernels: vec![PtxKernel {
-                    name: if accurate { "w_q_acc" } else { "w_q_fast" }.into(),
-                    params: vec![
-                        PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
-                    ],
-                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
-                    extern_shared_sym: None,
-                    reg_decls: vec![
-                        PtxRegDecl::named(PtxType::Pred, &["%p_rok", "%p_col_ok", "%p_store", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
-                        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-                        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-                        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
-                        PtxRegDecl::named(PtxType::B32, &["%b_qsi", "%b_qso", "%b_qf16x2", "%b_qpair"]),
-                        PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_quad", "%r_pr", "%r_row", "%r_col0", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
-                        PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
-                        PtxRegDecl::bank(PtxType::F32, "%f", 4),
-                        PtxRegDecl::named(PtxType::F32, &["%f_ts", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"]),
-                    ],
-                    body: b.into(),
-                }],
-            }.emit_text().unwrap();
+            let k = emit_quant_test(
+                TargetSm::Sm120a,
+                if accurate { "w_q_acc" } else { "w_q_fast" },
+                false,
+                vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p_rok", "%p_col_ok", "%p_store", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                    PtxRegDecl::named(PtxType::B32, &["%b_qsi", "%b_qso", "%b_qf16x2", "%b_qpair"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_quad", "%r_pr", "%r_row", "%r_col0", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                    PtxRegDecl::bank(PtxType::F32, "%f", 4),
+                ],
+                b,
+            );
             let r = run_ptx_grid(
                 &k, [1, 1], 32, 0,
                 &[("p_in", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)), ("p_os", ParamVal::Buf(2)), ("p_ts", ParamVal::F32(1.0))],
@@ -5063,32 +4997,18 @@ mod tests {
                 ("%rd_out", "%rd_os"), Some("%f_ts"), ("%r_row", "%r_col", "%r_ld"), "%p_in",
             );
             b.push("ret;".into());
-            let k = PtxModule {
-                ptx_version: (8, 7),
-                target_sm: TargetSm::Sm100a,
-                kernels: vec![PtxKernel {
-                    name: if accurate { "w_w_acc" } else { "w_w_fast" }.into(),
-                    params: vec![
-                        PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                        PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
-                    ],
-                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
-                    extern_shared_sym: None,
-                    reg_decls: vec![
-                        PtxRegDecl::named(PtxType::Pred, &["%p_in", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
-                        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-                        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-                        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
-                        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair"]),
-                        PtxRegDecl::named(PtxType::U32, &["%r_row", "%r_col", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
-                        PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
-                        PtxRegDecl::named(PtxType::F32, &["%f_ts", "%f_qv", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"]),
-                    ],
-                    body: b.into(),
-                }],
-            }.emit_text().unwrap();
+            let k = emit_quant_test(
+                TargetSm::Sm100a,
+                if accurate { "w_w_acc" } else { "w_w_fast" },
+                false,
+                vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p_in", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                    PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r_row", "%r_col", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                    PtxRegDecl::named(PtxType::F32, &["%f_qv"]),
+                ],
+                b,
+            );
             let r = run_ptx_grid(
                 &k, [1, 1], 32, 0,
                 &[("p_in", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)), ("p_os", ParamVal::Buf(2)), ("p_ts", ParamVal::F32(1.0))],
@@ -15490,6 +15410,7 @@ mod tests {
         let wrap_ptx = crate::codegen::ir::PtxModule {
             ptx_version: (8, 5),
             target_sm: TargetSm::Sm103a,
+            mma_throughput: false,
             kernels: vec![crate::codegen::ir::PtxKernel {
                 name: "wrap_check".into(),
                 params: vec![

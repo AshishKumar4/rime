@@ -2632,7 +2632,6 @@ pub fn emit_attention_row_support_ptx(
             maxntid: None,
             minnctapersm: None,
             reqnctapercluster: None,
-            mma_throughput: false,
         },
         extern_shared_sym: None,
         reg_decls: vec![
@@ -7601,7 +7600,6 @@ fn build_blackwell_tcgen05_attn_kernel(
             maxntid: None,
             minnctapersm: Some(if two_cta_resident { 2 } else { 1 }),
             reqnctapercluster,
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls,
@@ -8682,7 +8680,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, vec![
@@ -9654,7 +9651,6 @@ fn build_mma_sync_attn_kernel(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: with_ring_registers([surface::surface_registers(spec, &["0", "1"]), value_part_registers(spec), packed_q_tail_registers(spec), key_load_registers(spec, &[

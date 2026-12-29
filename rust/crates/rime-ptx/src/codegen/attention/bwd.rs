@@ -4312,7 +4312,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: with_query_ring([surface::surface_registers(spec, &["0"]), halves_registers(spec, threads_per_block), f16_ds_registers(spec), vec![
@@ -5290,7 +5289,6 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: Some([2, 1, 1]),
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: [
@@ -6105,7 +6103,6 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: with_query_ring([surface::surface_registers(spec, &["0"]), halves_registers(spec, threads), key_walk_registers(spec), f16_ds_registers(spec), vec![
@@ -9484,7 +9481,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: with_query_ring([
@@ -10799,7 +10795,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), tf32_registers(spec), halves_registers(spec, threads_per_block), f16_ds_registers(spec), vec![
@@ -11253,7 +11248,6 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
-            mma_throughput: false,
         },
         extern_shared_sym: None,
         reg_decls: [
@@ -11546,7 +11540,7 @@ pub(super) fn build_attention_delta_kernel(
     PtxKernel {
         name: spec.symbol.clone(),
         params,
-        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), minnctapersm: Some(1), ..KernelDirectives::default() },
+        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: [surface::surface_registers(spec, &["0"]), tf32_registers(spec), halves_registers(spec, threads), vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),

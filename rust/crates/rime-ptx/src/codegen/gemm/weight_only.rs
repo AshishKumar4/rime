@@ -1368,7 +1368,6 @@ pub(crate) fn build_tcgen05_weight_only(
             maxntid: None,
             minnctapersm: Some(ctas_per_sm),
             reqnctapercluster: None,
-            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,

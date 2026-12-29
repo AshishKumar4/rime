@@ -548,7 +548,7 @@ pub fn emit_packed_bits_ptx_with_facts(
     let kernel = PtxKernel {
         name: planned.kernel_name.clone(),
         params: planned.params.clone(),
-        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), ..KernelDirectives::default() },
+        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
         extern_shared_sym: Some("smem_bits".into()),
         reg_decls,
         body: body.into(),
@@ -717,7 +717,7 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
     let kernel = PtxKernel {
         name: planned.kernel_name.clone(),
         params: planned.params.clone(),
-        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), ..KernelDirectives::default() },
+        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
         extern_shared_sym: None,
         reg_decls,
         body: body.into(),

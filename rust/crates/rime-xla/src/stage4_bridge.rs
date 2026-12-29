@@ -3157,13 +3157,7 @@ mod tests {
         let scratch = vec![ScratchBufferSpec { size_bytes: 512, align_bytes: 16 }];
         let env = encode_scratch_envelope(&scratch, b"MMA_TPUT_GATE").unwrap();
 
-        for (driver_ptx, expect_enabled) in [
-            ((0u16, 0u16), false),
-            ((8, 8), false),
-            ((9, 2), false),
-            ((9, 3), true),
-            ((9, 4), true),
-        ] {
+        let compile_one = |driver_ptx: (u16, u16), ptxas_path: Option<String>, scratch_dir: Option<String>| {
             let req = CompileKernelRequest {
                 backend_config: env.clone(),
                 target: DeviceTarget {
@@ -3174,10 +3168,10 @@ mod tests {
                 operands: vec![row_of_floats(true)],
                 results: vec![row_of_floats(true)],
                 output_aliases: Vec::new(),
-                ptxas_path: None,
-                scratch_dir: None,
+                ptxas_path,
+                scratch_dir,
             };
-            let compiled = finalize_stage4_compile_launches(
+            finalize_stage4_compile_launches(
                 &req,
                 TargetSm::Sm103a,
                 scratch.clone(),
@@ -3192,7 +3186,17 @@ mod tests {
                 }],
                 "rime.test_mma_tput_gate",
             )
-            .expect("compile succeeds at driver PTX ceiling");
+        };
+
+        for (driver_ptx, expect_enabled) in [
+            ((0u16, 0u16), false),
+            ((8, 8), false),
+            ((9, 2), false),
+            ((9, 3), true),
+            ((9, 4), true),
+        ] {
+            let compiled = compile_one(driver_ptx, None, None)
+                .expect("compile succeeds at driver PTX ceiling");
             let crate::wire::CompiledKernelPayload::Ptx(ref ptx) = compiled.response.launches[0].payload else {
                 panic!("expected PTX payload");
             };
@@ -3229,33 +3233,10 @@ mod tests {
                 std::fs::write(&fake_ptxas, script).unwrap();
                 std::fs::set_permissions(&fake_ptxas, std::fs::Permissions::from_mode(0o755))
                     .unwrap();
-                let req = CompileKernelRequest {
-                    backend_config: env.clone(),
-                    target: DeviceTarget {
-                        driver_ptx_major: driver_ptx.0,
-                        driver_ptx_minor: driver_ptx.1,
-                        ..b300_target()
-                    },
-                    operands: vec![row_of_floats(true)],
-                    results: vec![row_of_floats(true)],
-                    output_aliases: Vec::new(),
-                    ptxas_path: Some(fake_ptxas.display().to_string()),
-                    scratch_dir: Some(tmp.path().display().to_string()),
-                };
-                let res = finalize_stage4_compile_launches(
-                    &req,
-                    TargetSm::Sm103a,
-                    scratch.clone(),
-                    vec![Stage4LaunchInput {
-                        emitted: preferred.clone(),
-                        operand_indices: vec![0],
-                        result_indices: vec![0],
-                        scratch_bindings: vec![(0, 0)],
-                        free_scalars: Vec::new(),
-                        zeroed_scratch_regions: Vec::new(),
-                        use_pdl: false,
-                    }],
-                    "rime.test_mma_tput_mixed_ceiling",
+                let res = compile_one(
+                    driver_ptx,
+                    Some(fake_ptxas.display().to_string()),
+                    Some(tmp.path().display().to_string()),
                 );
                 (res, capture)
             };

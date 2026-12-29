@@ -2691,7 +2691,7 @@ mod tests {
             driver_ptx_minor: 4,
             ..target(10, 3, true, 232_448, 148, 8)
         };
-        let mut neg_cases: Vec<(&str, Vec<TensorDesc>, Vec<TensorDesc>, Vec<(String, AttrValue)>)> = vec![
+        let neg_cases = [
             (
                 "unhooked_swiglu",
                 vec![
@@ -2745,7 +2745,7 @@ mod tests {
                 ],
             ),
         ];
-        for (name, ops, res, attrs) in neg_cases.drain(..) {
+        for (name, ops, res, attrs) in neg_cases {
             let (_, compiled) = plan_and_compile_emitted(
                 COMPOSITE_GROUPED_GMM,
                 b300_94,
