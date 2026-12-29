@@ -8158,7 +8158,8 @@ mod tests {
     fn a_kernel_gradients_element_program_stores_each_groups_sums_narrow_behavioral_ptx_eval() {
         use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid, s32_bytes,
+            ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16,
+            read_bf16s, run_ptx_grid, s32_bytes,
         };
 
         // Each group's `dW[g] = dYᵀ X` over its rows, times its group's scale plus its group's bias of each
@@ -16351,41 +16352,30 @@ mod tests {
         );
     }
 
+    fn tma_2d_param(
+        kern: &GeneratedKernel,
+        idx: usize,
+        buf: usize,
+        rows: u32,
+        cols: u32,
+        elem_bytes: u32,
+    ) -> crate::codegen::machine::launch::ParamVal {
+        use crate::codegen::machine::launch::ParamVal;
+        let exp = kern.formal_abi.tma_expectations.iter().find(|t| usize::from(t.param_index) == idx).unwrap();
+        ParamVal::Swizzled(
+            Box::new(ParamVal::Tma2d {
+                buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes,
+            }),
+            exp.swizzle,
+        )
+    }
+
     #[test]
     fn blackwell_layout_b_and_inplace_red_add_and_tgmm_acc_behavioral() {
-        use crate::codegen::machine::launch::{ParamVal, run_ptx_grid};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid};
         let mut sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         sm103.multiprocessors = 4;
-        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
-        };
-        let read_bf16s = |buf: &[u8]| -> Vec<f32> {
-            buf.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
-                .collect()
-        };
-        let read_f32s = |buf: &[u8]| -> Vec<f32> {
-            buf.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
-        };
-        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
-        let tma_param = |kern: &GeneratedKernel, idx: usize, buf: usize, rows: u32, cols: u32, elem_bytes: u32| {
-            let exp = kern.formal_abi.tma_expectations.iter().find(|t| usize::from(t.param_index) == idx).unwrap();
-            ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d {
-                    buf,
-                    rows,
-                    cols,
-                    box_rows: exp.box_dim[1],
-                    box_cols: exp.box_dim[0],
-                    elem_bytes,
-                }),
-                exp.swizzle,
-            )
-        };
+        let tma_param = tma_2d_param;
 
         // 1. Blackwell M=128 cta_group::2 Layout B plain BF16 with 2D TmaStore (128x128x64):
         //    proves half-width TMEM (64 cols/turn -> 128 total for 2 turns), protocol certification,
@@ -16890,7 +16880,11 @@ mod tests {
     fn skinny_lora_tiles_and_bf16_f16_coalesced_accumulate_behavioral() {
         use crate::codegen::cost::{cheapest_gemm_launch, OperandReadHooks};
         use crate::codegen::gemm::plan::{derive_gemm_plan_for_b, GemmReads};
-        use crate::codegen::machine::launch::{ParamVal, run_ptx_grid};
+        use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16,
+            read_bf16s, run_ptx_grid, s32_bytes,
+        };
 
         let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
@@ -17025,57 +17019,13 @@ mod tests {
             64
         );
 
-        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
-        };
-        let read_bf16s = |buf: &[u8]| -> Vec<f32> {
-            buf.chunks_exact(2)
-                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
-                .collect()
-        };
-        let f16_bits = |v: f32| -> u16 {
-            let b = v.to_bits();
-            let sign = ((b >> 16) & 0x8000) as u16;
-            let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
-            let frac = (b & 0x007F_FFFF) >> 13;
-            if exp <= 0 {
-                sign
-            } else {
-                sign | ((exp as u16) << 10) | (frac as u16)
-            }
-        };
-        let f16_to_f32 = |h: u16| -> f32 {
-            let sign = u32::from(h & 0x8000) << 16;
-            let exp = u32::from((h >> 10) & 0x1F);
-            let frac = u32::from(h & 0x03FF);
-            if exp == 0 {
-                f32::from_bits(sign)
-            } else {
-                f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
-            }
-        };
         let f16_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|&v| f16_bits(v).to_le_bytes()).collect()
+            vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect()
         };
         let read_f16s = |buf: &[u8]| -> Vec<f32> {
-            buf.chunks_exact(2)
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect()
+            buf.as_chunks::<2>().0.iter().map(|c| f16_to_f32(u16::from_le_bytes(*c))).collect()
         };
-        let tma_param = |kern: &GeneratedKernel, idx: usize, buf: usize, rows: u32, cols: u32, elem_bytes: u32| {
-            let exp = kern.formal_abi.tma_expectations.iter().find(|t| usize::from(t.param_index) == idx).unwrap();
-            ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d {
-                    buf,
-                    rows,
-                    cols,
-                    box_rows: exp.box_dim[1],
-                    box_cols: exp.box_dim[0],
-                    elem_bytes,
-                }),
-                exp.swizzle,
-            )
-        };
+        let tma_param = tma_2d_param;
         let sm103_4 = NvidiaTargetFacts { multiprocessors: 4, ..sm103 };
         let sm90_4 = NvidiaTargetFacts { multiprocessors: 4, ..sm90 };
         let sm80_4 = NvidiaTargetFacts { multiprocessors: 4, ..sm80 };
@@ -17249,9 +17199,6 @@ mod tests {
         }
 
         // 4. GroupedGmm BF16 accumulate=true (K=16, b_kn=true, aliased & disjoint) on sm103 & sm90.
-        let s32_bytes = |vals: &[i32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
         for (label, target, facts, m_grp) in [
             ("sm103_gmm_bf16_k16", TargetSm::Sm103a, sm103_4, 64usize),
             ("sm90_gmm_bf16_k16", TargetSm::Sm90a, sm90_4, 64usize),
@@ -17415,6 +17362,82 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+
+        // 6. Hooked `Side_f32 -> bf16` (`Combined(wide=True)` `down` `B`: `K=16, b_kn=true`,
+        //    `Round(Bf16, Add(Lane(0), Side_f32(0)))`, `output_dtype=Bf16`) on sm103 & sm90.
+        let mut hb = Builder::new(1);
+        let h_acc = hb.lane(0).unwrap();
+        let h_prior = hb.side(Dtype::F32, Index::ELEMENT).unwrap();
+        let h_sum = hb.binary(Binary::Add, h_acc, h_prior).unwrap();
+        hb.output(h_sum, Dtype::Bf16).unwrap();
+        let wide_add_hook = hb.finish().unwrap();
+        for (label, target, facts, m) in [
+            ("sm103_hook_f32_side_k16", TargetSm::Sm103a, sm103_4, 128usize),
+            ("sm90_hook_f32_side_k16", TargetSm::Sm90a, sm90_4, 64usize),
+        ] {
+            let (n, k) = (64usize, 16usize);
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 3) % 9) as f32 - 4.0) * 0.25).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| (((i * 11 + 1) % 9) as f32 - 4.0) * 0.25).collect();
+            let prior: Vec<f32> = (0..m * n).map(|i| (((i * 7 + 2) % 13) as f32 - 6.0) * 0.125).collect();
+            let hreq = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                persistent: true,
+                uses_pdl: true,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            };
+            let hspec = Stage4GemmSpec {
+                target_sm: target,
+                req: hreq,
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let hooks = Hooks { epilogue: Some(&wide_add_hook), ..Hooks::default() };
+            let planned = super::persistent::plan_stage4_gemm_hooked(hspec, facts, hooks)
+                .unwrap_or_else(|e| panic!("{label} plan failed: {e:?}"));
+            let plan = planned.launch_plan.unwrap();
+            assert_eq!(plan.tile_k, 16, "{label} must keep skinny tile_k=16");
+            let kern = super::persistent::emit_stage4_gemm_ptx_hooked(hspec, facts, hooks)
+                .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [plan.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("tmap_a", tma_param(&kern, 0, 0, m as u32, k as u32, 2)),
+                    ("tmap_b", tma_param(&kern, 1, 1, k as u32, n as u32, 2)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                    ("p_hook_s0", ParamVal::Buf(3)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2], f32_bytes(&prior)],
+            );
+            let got = read_bf16s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let dot: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
+                    let want = bf16_to_f32(f32_to_bf16(dot + prior[r * n + c]));
+                    assert_eq!(
+                        got[r * n + c], want,
+                        "{label} mismatch at ({r},{c})"
+                    );
                 }
             }
         }
