@@ -18579,13 +18579,15 @@ mod tests {
         // Cover: (1) Sm100a 1-CTA K=64 untiled, (2) Sm100a 2-CTA K=64 tiled,
         // (3) Sm103a 1-CTA K=96 triple + K=64 tail (K=1024) tiled,
         // (4) Sm103a 2-CTA pure K=96 triple (256x256x768) tiled,
-        // (5) Sm103a 4-CTA multicast-A K=96 triple + K=64 tail (256x512x1024, 2 stages) tiled.
-        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster) in [
-            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32),
-            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2),
-            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1),
-            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 256, 768, 256, 256, true, 2),
-            ("sm103_4cta_k96_plus_tail", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4),
+        // (5) Sm103a 4-CTA multicast-A K=96 triple + K=64 tail (256x512x1024, persistent, 2 stages),
+        // (6) Sm103a 4-CTA nonpersistent odd N-tile count (256x768x768 -> grid.x = 8 = 2 clusters).
+        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster, persistent) in [
+            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32, true),
+            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2, true),
+            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1, true),
+            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 256, 768, 256, 256, true, 2, true),
+            ("sm103_4cta_k96_plus_tail", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4, true),
+            ("sm103_4cta_nonpersist_odd_n", TargetSm::Sm103a, 256, 768, 768, 256, 256, true, 4, false),
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let a_vals: Vec<f32> = (0..m * k)
@@ -18624,7 +18626,8 @@ mod tests {
                     input_tiled_scales: tiled, round_pre_act: false,
                 }
             };
-            let spec = make_res2_spec(sm, (m as u32, n as u32, k as u32), (tile_m, tile_n, 256), GemmOutputDType::F32, tiled);
+            let mut spec = make_res2_spec(sm, (m as u32, n as u32, k as u32), (tile_m, tile_n, 256), GemmOutputDType::F32, tiled);
+            spec.req.persistent = persistent;
             let (lp, kern) = if want_cluster == 4 {
                 super::persistent::emit_stage4_gemm_residual2_with_cluster_for_test(spec, facts, 4)
                     .unwrap()
@@ -18634,7 +18637,7 @@ mod tests {
                 let kern = emit_stage4_gemm_residual2_with_facts(spec, facts, Hooks::default()).unwrap();
                 (lp, kern)
             };
-            assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.cluster_ctas), (tile_m, tile_n, 256, want_cluster), "{label}");
+            assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.cluster_ctas, lp.persistent), (tile_m, tile_n, 256, want_cluster, persistent), "{label}");
             if want_cluster == 4 {
                 assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
             }
@@ -18670,6 +18673,9 @@ mod tests {
             ];
             let ret = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
             let grid = kern.formal_abi.eval_launch(sm, &args, &ret, &[], None).unwrap().grid();
+            if want_cluster == 4 && !persistent {
+                assert_eq!(grid, [8, 1, 1], "{label}: odd 3-tile N must round up to 2 full 4-CTA clusters");
+            }
             let buffers = vec![a_codes.clone(), b_codes.clone(), a_scales, b_scales, vec![0u8; m * n * 4]];
             let params: Vec<(&str, ParamVal)> = kern.module.kernels[0]
                 .params

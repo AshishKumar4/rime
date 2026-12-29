@@ -10,7 +10,8 @@
 //! - Every 2-term input combination (`a11 - x2`, `x2 + a00`, `a01 - x2`, `y2 - B00`, `y2 - B01`,
 //!   `B11 - y2`) fuses into `gemm::hooked` operand prologues (`Lane(0) ± Side(0)`).
 //! - All 4 output quadrants (`C00, C10, C11, C01`) fuse directly into `M2, M4, M5, M3` epilogue
-//!   hooks with only two FP32 quarter-matrix scratch buffers (`t = M1 + M6` and `m7 = M7`).
+//!   hooks with three FP32 quarter-matrix scratch buffers (`t = M1 + M6`, `m7 = M7`, and
+//!   `tm5 = t + M5`, keeping `C01 = M3 + tm5` free of narrowed `C11` rounding).
 //! - [`plan_bilinear_gemm`] prices both the direct GEMM and the full 9-kernel bilinear schedule
 //!   through CM02 (`cost::gemm_product_seconds_for` + `rime_facts::work::launch_seconds`) so
 //!   callers adopt bilinear multiplication only past the hardware crossover.

@@ -1396,13 +1396,16 @@ fn build_stage4_gemm_abi_and_params(
             GridDimRule::Fixed(1),
         ]
     } else {
+        let bw_a_peers = plan.blackwell_a_mcast_peers();
         [
             GridDimRule::CeilDivArgDim {
                 arg: 1,
                 dim: b_n_dim,
-                // A tile's B rows: `tile_n` of one B, half of them of each part.
-                div: if parted { plan.tile_n / 2 } else { plan.tile_n * u32::from(slice_div) },
-                mul: cta_div,
+                // A tile's B rows: `tile_n` of one B (or half of each part), multiplied by `bw_a_peers`
+                // so 4-CTA multicast-A clusters always launch whole cluster pairs along N.
+                div: (if parted { plan.tile_n / 2 } else { plan.tile_n * u32::from(slice_div) })
+                    * bw_a_peers,
+                mul: cta_div * bw_a_peers,
             },
             GridDimRule::CeilDivArgDim {
                 arg: 0,
