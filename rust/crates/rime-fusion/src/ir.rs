@@ -188,6 +188,52 @@ pub(crate) fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrV
     }
 }
 
+/// Launch and accuracy control attributes shared across Stage 4 `rows` composites.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowLaunchAttrs {
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+impl RowLaunchAttrs {
+    /// Consumes a recognized row-launch attribute (`accurate`, `uses_pdl`, `threads_per_block`,
+    /// `row_width_hint`). Returns `Some(true)` if consumed, `Some(false)` if unrecognized, or
+    /// `None` on wrong value type or out-of-range integer.
+    pub(crate) fn parse_attr(
+        &mut self,
+        key: &str,
+        val: &AttrVal,
+        allow_accurate: bool,
+        allow_row_width_hint: bool,
+    ) -> Option<bool> {
+        match key {
+            "accurate" if allow_accurate => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.accurate = *b;
+                Some(true)
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.uses_pdl = *b;
+                Some(true)
+            }
+            "threads_per_block" => {
+                let AttrVal::I64(x) = val else { return None };
+                self.threads_per_block = u32::try_from(*x).ok()?;
+                Some(true)
+            }
+            "row_width_hint" if allow_row_width_hint => {
+                let AttrVal::I64(x) = val else { return None };
+                self.row_width_hint = u32::try_from(*x).ok()?;
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
+}
+
 /// Scalar or splat constant payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScalarConst {

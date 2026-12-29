@@ -2348,7 +2348,11 @@ fn rows_gated_read_gather_row_and_channel_scan_e2e() {
         let [rep2] = &plan2.replacements[..] else { panic!("expected 1 replacement: {plan2:?}") };
         assert_eq!(
             rep2.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
-            vec![Some(up2), Some(st2), Some(dr2), Some(cot_s), Some(pro_s)]
+            vec![
+                Some(up2), Some(st2), Some(dr2),
+                Some(cot_s), Some(cot_s), Some(cot_s), Some(cot_s),
+                Some(pro_s),
+            ]
         );
         compile_admitted_replacement(target, rep2);
 

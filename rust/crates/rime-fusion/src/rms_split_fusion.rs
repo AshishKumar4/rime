@@ -41,7 +41,7 @@ use crate::boundary_fusion::{
 };
 use crate::hook_build::CompiledHook;
 use crate::ir::{
-    AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
+    AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, RowLaunchAttrs, SlotShape, ValueId,
 };
 use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
@@ -220,10 +220,7 @@ fn match_splittable_row_norm(
     let mut has_total = false;
     let mut emit_msq = false;
     let mut eps = 1e-6_f64;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut row_width_hint = 0u32;
+    let mut launch = RowLaunchAttrs::default();
 
     for (k, v) in attrs {
         match k.as_str() {
@@ -296,23 +293,11 @@ fn match_splittable_row_norm(
                 let AttrVal::F64(f) = v else { return None };
                 eps = *f;
             }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
+            other => {
+                if !launch.parse_attr(other, v, true, true)? {
+                    return None;
+                }
             }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "row_width_hint" => {
-                let AttrVal::I64(x) = v else { return None };
-                row_width_hint = u32::try_from(*x).ok()?;
-            }
-            _ => return None,
         }
     }
 
@@ -412,10 +397,10 @@ fn match_splittable_row_norm(
         weight_period,
         inject_group_size,
         eps,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        row_width_hint,
+        accurate: launch.accurate,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+        row_width_hint: launch.row_width_hint,
     })
 }
 

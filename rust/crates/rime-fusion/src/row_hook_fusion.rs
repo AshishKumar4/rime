@@ -31,7 +31,7 @@ use crate::hook_build::{
 };
 use crate::ir::{
     AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
-    Shape, SlotShape, ValueId, has_duplicate_attrs, set_attr,
+    RowLaunchAttrs, Shape, SlotShape, ValueId, has_duplicate_attrs, set_attr,
 };
 
 #[derive(Clone, Copy)]
@@ -496,10 +496,7 @@ pub(crate) fn parse_gated_read_attrs(
     let mut streams_prologue: Option<HookProgram> = None;
     let mut hook_text: Option<&str> = None;
     let mut hook_outs_text: Option<&str> = None;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut row_width_hint = 0u32;
+    let mut launch = RowLaunchAttrs::default();
     for (k, v) in attrs {
         match k.as_str() {
             "ways" => {
@@ -518,22 +515,6 @@ pub(crate) fn parse_gated_read_attrs(
                 let AttrVal::Bool(b) = v else { return None };
                 has_other = *b;
             }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
-            }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "row_width_hint" => {
-                let AttrVal::I64(x) = v else { return None };
-                row_width_hint = u32::try_from(*x).ok()?;
-            }
             "hook" => {
                 let AttrVal::Str(s) = v else { return None };
                 hook_text = Some(s.as_str());
@@ -549,7 +530,11 @@ pub(crate) fn parse_gated_read_attrs(
                 let AttrVal::Str(s) = v else { return None };
                 streams_prologue = Some(HookProgram::parse(s).ok()?);
             }
-            _ => return None,
+            other => {
+                if !launch.parse_attr(other, v, true, true)? {
+                    return None;
+                }
+            }
         }
     }
     let backward = backward?;
@@ -572,10 +557,10 @@ pub(crate) fn parse_gated_read_attrs(
         has_other,
         streams_prologue,
         cotangent,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        row_width_hint,
+        accurate: launch.accurate,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+        row_width_hint: launch.row_width_hint,
     })
 }
 
@@ -994,9 +979,7 @@ fn try_fuse_gather_row(
     let mut explicit_out: Option<ReductionIoDType> = None;
     let mut has_weights = true;
     let mut has_initial = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut row_width_hint = 0u32;
+    let mut launch = RowLaunchAttrs::default();
     for (k, v) in orig_attrs {
         match k.as_str() {
             "kind" => {
@@ -1023,19 +1006,11 @@ fn try_fuse_gather_row(
                 let AttrVal::Bool(b) = v else { return None };
                 has_initial = *b;
             }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
+            other => {
+                if !launch.parse_attr(other, v, false, true)? {
+                    return None;
+                }
             }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "row_width_hint" => {
-                let AttrVal::I64(x) = v else { return None };
-                row_width_hint = u32::try_from(*x).ok()?;
-            }
-            _ => return None,
         }
     }
     if kind != Some(GatherRowKind::GatherSum) || routes == 0 || has_initial {
@@ -1065,9 +1040,9 @@ fn try_fuse_gather_row(
         routes,
         has_weights,
         has_initial: false,
-        uses_pdl,
-        threads_per_block,
-        row_width_hint: if row_width_hint > 0 { row_width_hint } else { cols },
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+        row_width_hint: if launch.row_width_hint > 0 { launch.row_width_hint } else { cols },
     };
     let bare_plan = plan_gather_row_with_facts(bare_spec, target).ok()?;
     let orig_ops = graph.bound_slots(&node.operands);
@@ -1350,8 +1325,7 @@ fn try_fuse_chunked_prefix_scan(
     let mut input_scale = 1.0f32;
     let mut has_addend = false;
     let mut has_zero_mask = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
+    let mut launch = RowLaunchAttrs::default();
     for (k, v) in orig_attrs {
         match k.as_str() {
             "op" => {
@@ -1396,15 +1370,11 @@ fn try_fuse_chunked_prefix_scan(
                 let AttrVal::Bool(b) = v else { return None };
                 has_zero_mask = *b;
             }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
+            other => {
+                if !launch.parse_attr(other, v, false, false)? {
+                    return None;
+                }
             }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            _ => return None,
         }
     }
     let op = op?;
@@ -1423,8 +1393,8 @@ fn try_fuse_chunked_prefix_scan(
         reverse,
         emit_chunk_totals,
         has_carry_in,
-        uses_pdl,
-        threads_per_block,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
     };
     let bare_terms = ScanTerms::new(input_scale, has_addend, has_zero_mask)
         .ok()?

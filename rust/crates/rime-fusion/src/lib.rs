@@ -2852,7 +2852,16 @@ mod tests {
                 expect_has_other
             );
             assert_eq!(rep.attrs.iter().any(|(k, _)| k == "hook"), !expect_has_other);
-            assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(up[0]), Some(streams[0]), Some(d_read[0]), Some(d_res[0])]);
+            let expected_ops = if expect_has_other {
+                vec![Some(up[0]), Some(streams[0]), Some(d_read[0]), Some(d_res[0])]
+            } else {
+                // Parted `hook=` emits one `Axis::Part` side per way (`ways = 4`).
+                vec![
+                    Some(up[0]), Some(streams[0]), Some(d_read[0]),
+                    Some(d_res[0]), Some(d_res[0]), Some(d_res[0]), Some(d_res[0]),
+                ]
+            };
+            assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), expected_ops);
             assert_eq!(rep.results[1].value, Some(final_ds));
         }
 
@@ -2901,7 +2910,11 @@ mod tests {
             assert!(rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)));
             assert_eq!(
                 rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
-                vec![Some(up[0]), Some(streams[0]), Some(d_read[0]), Some(cot_side[0]), Some(pro_side[0])]
+                vec![
+                    Some(up[0]), Some(streams[0]), Some(d_read[0]),
+                    Some(cot_side[0]), Some(cot_side[0]), Some(cot_side[0]), Some(cot_side[0]),
+                    Some(pro_side[0]),
+                ]
             );
         }
 
