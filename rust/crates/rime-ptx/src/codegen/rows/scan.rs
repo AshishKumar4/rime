@@ -1195,11 +1195,13 @@ pub struct ScanTerms {
 
 impl ScanTerms {
     /// Preserve the f32 bits across the plan and the emitted instruction.
+    /// Defaults to scalar (`vec_lanes = 1`) so shape-agnostic callers accept any channel count;
+    /// use [`Self::for_channels`] or [`Self::with_vec_lanes`] when channels are known aligned.
     pub fn new(scale: f32, addend: bool, masked: bool) -> Result<Self, &'static str> {
         if !scale.is_finite() {
             return Err("a scan scale must be finite");
         }
-        Ok(Self { scale_bits: scale.to_bits(), addend, masked, vec_lanes: 4 })
+        Ok(Self { scale_bits: scale.to_bits(), addend, masked, vec_lanes: 1 })
     }
 
     pub const fn with_vec_lanes(self, vec_lanes: u8) -> Result<Self, &'static str> {
@@ -1228,7 +1230,7 @@ impl ScanTerms {
 
 impl Default for ScanTerms {
     fn default() -> Self {
-        Self { scale_bits: 1.0f32.to_bits(), addend: false, masked: false, vec_lanes: 4 }
+        Self { scale_bits: 1.0f32.to_bits(), addend: false, masked: false, vec_lanes: 1 }
     }
 }
 
@@ -2232,6 +2234,26 @@ mod tests {
                 }
             }
         }
+
+        // Shape-agnostic public entry (`plan_channel_prefix_scan` / `emit_channel_prefix_scan`)
+        // defaults to scalar `vec_lanes = 1` so odd channel widths such as 511 stay admitted with
+        // full per-channel x-CTA parallelism.
+        let agnostic_spec = ChunkedPrefixScanSpec {
+            target_sm: sm,
+            op: PrefixScanOp::Add,
+            exclusive: false,
+            reverse: false,
+            emit_chunk_totals: false,
+            has_carry_in: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        let agnostic_plan = plan_channel_prefix_scan(agnostic_spec, facts).unwrap();
+        let agnostic_kernel = emit_channel_prefix_scan(agnostic_spec, facts).unwrap();
+        assert_eq!(agnostic_plan.formal_abi.grid_rules[0], GridDimRule::CeilDivArgDim { arg: 0, dim: 2, div: 128, mul: 1 });
+        assert_eq!(agnostic_plan.formal_abi.arg_specs[0].dims[2], DimConstraint::AnyPos);
+        assert_eq!(agnostic_plan.formal_abi.grid_rules, agnostic_kernel.formal_abi.grid_rules);
+        assert_eq!(agnostic_plan.formal_abi.arg_specs, agnostic_kernel.formal_abi.arg_specs);
 
         // Near-`u32::MAX` channel counts across all three derived lane widths (`v4`, `v2`, `v1`,
         // including non-power-of-two 96 threads crossing `u32::MAX` mid-warp on `gx - 2`) drive

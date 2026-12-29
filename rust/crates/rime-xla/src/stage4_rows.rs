@@ -1427,9 +1427,11 @@ impl Stage4RowsPlan {
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
                 if let Some(terms) = channels {
-                    out.push(terms.vec_lanes());
                     if terms.scale_bits() != 1.0f32.to_bits() {
                         write_wire(&mut out, &terms.scale_bits())?;
+                    }
+                    if terms.vec_lanes() > 1 {
+                        out.push(terms.vec_lanes());
                     }
                 }
             }
@@ -2017,15 +2019,42 @@ impl Stage4RowsPlan {
                 let flags = cur.read_u8()?;
                 let threads_per_block = cur.read_u32()?;
                 let channels = if flags & (1 << 5) != 0 {
-                    let vec_lanes = cur.read_u8()?;
-                    let scale = if cur.remaining() == 0 {
-                        1.0
-                    } else {
-                        let scale = f32::from_bits(cur.read_u32()?);
-                        if scale == 1.0 {
-                            return Err(XlaError::Wire("non-canonical unit channel scan scale".into()));
+                    // Canonical trailer layout after `threads_per_block`:
+                    // - 0 bytes: unit scale, scalar (`vec_lanes = 1`, legacy RXS4 v6)
+                    // - 1 byte:  unit scale, specialized `vec_lanes` in `{2, 4}`
+                    // - 4 bytes: non-unit f32 scale, scalar (`vec_lanes = 1`, legacy RXS4 v6)
+                    // - 5 bytes: non-unit f32 scale + specialized `vec_lanes` in `{2, 4}`
+                    let read_wide_lanes = |cur: &mut PlanCursor<'_>| -> Result<u8, XlaError> {
+                        let lanes = cur.read_u8()?;
+                        if !matches!(lanes, 2 | 4) {
+                            return Err(XlaError::Wire(format!(
+                                "non-canonical channel scan vector width {lanes}"
+                            )));
                         }
-                        scale
+                        Ok(lanes)
+                    };
+                    let (scale, vec_lanes) = match cur.remaining() {
+                        0 => (1.0f32, 1u8),
+                        1 => (1.0f32, read_wide_lanes(&mut cur)?),
+                        4 | 5 => {
+                            let scale = f32::from_bits(cur.read_u32()?);
+                            if scale == 1.0 {
+                                return Err(XlaError::Wire(
+                                    "non-canonical unit channel scan scale".into(),
+                                ));
+                            }
+                            let lanes = if cur.remaining() == 1 {
+                                read_wide_lanes(&mut cur)?
+                            } else {
+                                1u8
+                            };
+                            (scale, lanes)
+                        }
+                        n => {
+                            return Err(XlaError::Wire(format!(
+                                "unexpected channel scan trailer length {n}"
+                            )));
+                        }
                     };
                     Some(
                         ScanTerms::new(scale, flags & (1 << 6) != 0, flags & (1 << 7) != 0)
@@ -4507,10 +4536,48 @@ mod tests {
             operands: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
             results: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
             output_aliases: Vec::new(),
-            backend_config: v4_plan.backend_config,
+            backend_config: v4_plan.backend_config.clone(),
             ptxas_path: None,
             scratch_dir: None,
         }).is_err());
+
+        // Legacy RXS4 v6 tag-11 channel scan bytes (0-byte unit scale and 4-byte non-unit scale,
+        // no lane trailer) decode to general scalar `vec_lanes = 1`, compile cleanly on odd 511
+        // channels, and reject non-canonical `vec_lanes = 1` / invalid `vec_lanes = 3` trailers.
+        let mut legacy_unit = v4_plan.backend_config;
+        assert_eq!(legacy_unit.pop(), Some(4));
+        let mut legacy_scaled = legacy_unit.clone();
+        legacy_scaled.extend_from_slice(&0.5f32.to_bits().to_le_bytes());
+        for (kind, cfg, want_scale) in [
+            ("0-byte unit", &legacy_unit, 1.0f32),
+            ("4-byte scaled", &legacy_scaled, 0.5f32),
+        ] {
+            let (dec, _, _) = Stage4RowsPlan::decode(cfg).expect("decode legacy RXS4 v6 channel scan");
+            assert!(
+                matches!(
+                    dec,
+                    Stage4RowsPlan::ChunkedPrefixScan { channels: Some(t), .. }
+                        if t.vec_lanes() == 1 && t.scale_bits() == want_scale.to_bits()
+                ),
+                "{kind}",
+            );
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target: b300,
+                operands: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
+                results: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
+                output_aliases: Vec::new(),
+                backend_config: cfg.clone(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("legacy channel scan compiles on 511 channels");
+            assert_eq!(compiled.launches[0].grid_dims, [4, 1, 4], "{kind}");
+            for bad_lane in [1u8, 3u8] {
+                let mut bad = cfg.clone();
+                bad.push(bad_lane);
+                assert!(Stage4RowsPlan::decode(&bad).is_err(), "{kind} trailer {bad_lane}");
+            }
+        }
 
         // 3. Composable row chain: residual add + tee aux out -> RMSNorm -> SiLU + scale + clamp.
         let chain_req = RegionPlanRequest {
@@ -5444,7 +5511,7 @@ mod tests {
                 },
             },
             Stage4RowsPlan::ChunkedPrefixScan {
-                channels: Some(ScanTerms::new(0.5, true, true).unwrap()),
+                channels: Some(ScanTerms::new(0.5, true, true).unwrap().for_channels(512)),
                 spec: ChunkedPrefixScanSpec {
                     target_sm: TargetSm::Sm103a,
                     op: PrefixScanOp::Affine,
