@@ -5881,7 +5881,8 @@ mod tests {
         }
 
         // End-to-end executed float64 numerical verification across normal (`Dk=48, Dv=32`),
-        // Hopper `sm_90a`, Blackwell `sm_103a`, and 99 KiB SMEM key-streamed `Dk=256, Dv=64` on `sm_89`.
+        // Hopper `sm_90a`, Blackwell `sm_103a`, 99 KiB SMEM key-streamed `Dk=256, Dv=64` on `sm_89`,
+        // and Hopper `sm_90a` striped shared-memory carry (`Dk=256, Dv=64, bv=64`).
         let mut seed = 0x51a7_9b23u32;
         let mut draw = || {
             seed ^= seed << 13;
@@ -5891,11 +5892,12 @@ mod tests {
         };
         let c = CHUNK as usize;
         let ln2 = std::f64::consts::LN_2;
-        for &(sm, dk, dv, t, packed, gated) in &[
-            (TargetSm::Sm80, 48usize, 32usize, 100usize, false, true),
-            (TargetSm::Sm90a, 32, 48, 100, true, false),
-            (TargetSm::Sm103a, 64, 64, 80, false, true),
-            (TargetSm::Sm89, 256, 64, 72, false, false),
+        for &(sm, dk, dv, t, packed, gated, bwd_vb) in &[
+            (TargetSm::Sm80, 48usize, 32usize, 100usize, false, true, 0u32),
+            (TargetSm::Sm90a, 32, 48, 100, true, false, 0),
+            (TargetSm::Sm103a, 64, 64, 80, false, true, 0),
+            (TargetSm::Sm89, 256, 64, 72, false, false, 0),
+            (TargetSm::Sm90a, 256, 64, 72, false, false, 64),
         ] {
             let (heads, key_heads) = (ROWS, BATCH * KEY_HEADS);
             let (table, masks) = layout_table(t, packed);
@@ -5952,7 +5954,7 @@ mod tests {
                     accurate: false,
                     uses_pdl: false,
                     requested_chunk_size: 0,
-                    requested_value_block: 0,
+                    requested_value_block: if matches!(kind, RecurrenceKernelKind::ChunkBwdDqDh) { bwd_vb } else { 0 },
                 },
             };
             let tabled = |names: &[&'static str], mut buffers: Vec<Vec<u8>>| {
@@ -6061,8 +6063,44 @@ mod tests {
             let got_o = head_rows(&read_f32s(&o_ran[o_idx]), HEADS, t, dv);
 
             // 3. ChunkBwdDqDh + ChunkBwdWyKey (over `v_eff`)
-            let dqdh_kern = emit_recurrence_chunk_bwd_dq_dh_ptx(mk_spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
+            let dqdh_spec = mk_spec(RecurrenceKernelKind::ChunkBwdDqDh);
+            let dqdh_kern = emit_recurrence_chunk_bwd_dq_dh_ptx(dqdh_spec).unwrap();
             let (_, [bgx, bgy]) = state_blocks_and_grid(&dqdh_kern, heads as u32);
+            if bwd_vb == 64 && dk == 256 {
+                let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+                assert_eq!(
+                    super::plan::plan_chunk_bwd_dq_dh(dqdh_spec.req, facts, false).unwrap_err(),
+                    RecurrencePlanError::SmemBudgetExceeded,
+                    "expected Sm90a Dk=256 bv=64 to force striped key mode"
+                );
+                let lay = super::plan::resident_backward_tiles_mode(
+                    dqdh_spec.req, facts, false, CHUNK, bwd_vb, true,
+                ).unwrap();
+                assert!(lay.dh_f32_off < lay.dh_16_off, "expected shared-memory carry at Dk=256 bv=64");
+                // Pinned shared-carry witness: Q=dO=0, K=dH_final=1, g=0 => dV = Dk (256.0)
+                // across all 4 stripes without Carry::update clobbering K·dH.
+                let pin_bufs = vec![
+                    vec![0u8; key_heads * t * dk * 4],
+                    f32_bytes(&vec![1.0f32; key_heads * t * dk]),
+                    vec![0u8; heads * t * dv * 4],
+                    vec![0u8; heads * t * 4],
+                    f32_bytes(&vec![1.0f32; heads * dk * dv]),
+                    vec![0u8; heads * chunks * dk * dv * 4],
+                    vec![0u8; heads * dk * dv * 4],
+                    vec![0u8; heads * t * dv * 4],
+                ];
+                let pin_ran = launch(
+                    &dqdh_kern, [bgx, bgy, 1],
+                    &["p_q", "p_k", "p_do", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"],
+                    pin_bufs, t,
+                );
+                for (idx, val) in read_f32s(&pin_ran[7]).into_iter().enumerate() {
+                    assert!(
+                        (val - dk as f32).abs() <= 1e-3,
+                        "shared-carry striped K·dH witness dV[{idx}] = {val}, expected {dk}"
+                    );
+                }
+            }
             let (mut d_names, mut d_bufs) = tabled(
                 &["p_q", "p_k", "p_do", "p_g", "p_dh_final"],
                 vec![laid_q.clone(), laid_k.clone(), laid_do.clone(), laid_g.clone(), f32_bytes(&dfinal)],

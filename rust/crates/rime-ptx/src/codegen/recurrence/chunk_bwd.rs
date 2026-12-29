@@ -1166,6 +1166,7 @@ pub(super) fn emit_copy_rows(
 pub(super) enum Accumulators {
     Slice,
     Gram,
+    Scratch,
     Carry(u32),
 }
 
@@ -1174,6 +1175,7 @@ impl Accumulators {
         match self {
             Self::Slice => "%f_c",
             Self::Gram => "%f_s",
+            Self::Scratch => "%f_kdh",
             Self::Carry(_) => "%f_carry",
         }
     }
@@ -2800,6 +2802,7 @@ pub fn emit_scaled_query_adjoint(
             if scaled {
                 emit_write_scales(body, spec, ex2);
             }
+            let kdh_target = if carry.direct() { SLICE } else { Accumulators::Scratch };
             for d0 in (0..dk_pad).step_by(c as usize) {
                 let cols = (dk - d0).min(c);
                 delayed(body, "%rd_q", "p_q", "%r_q_addr", hk, dk, (cols, c), d0, None, &format!("QS_{d0}"));
@@ -2813,7 +2816,7 @@ pub fn emit_scaled_query_adjoint(
                     );
                 }
                 emit_rec_bwd_tc_mma_ss(
-                    body, family, SLICE, req.dtype, bv, c,
+                    body, family, kdh_target, req.dtype, bv, c,
                     "%r_k_addr", 0, c, c * eb, false,
                     "%r_dh16_addr", d0 * bv * eb, dk_pad, bv * eb, true,
                     d0 > 0, false,
@@ -2825,6 +2828,11 @@ pub fn emit_scaled_query_adjoint(
                 }
                 carry.update(body, spec, &[(d0, ("%r_q_addr", 0, c * eb), "%r_do_addr")], Contribution::Query);
                 body.push("bar.sync 0;".into());
+            }
+            if !carry.direct() {
+                for i in 0..(bv / 2) {
+                    body.push(format!("mov.f32 %f_c{i}, %f_kdh{i};"));
+                }
             }
             if spec.score_tape {
                 delayed(body, "%rd_scores", "p_scores", "%r_q_addr", hv, c, (c, c), 0, None, "SCORES");
@@ -3130,6 +3138,9 @@ pub fn emit_scaled_query_adjoint(
     ];
     f32_names.extend(f_acc_names);
     f32_names.extend(carry.names());
+    if striped_dk && !carry.direct() {
+        f32_names.extend((0..(bv / 2)).map(|i| format!("{}{i}", Accumulators::Scratch.registers())));
+    }
     f32_names.extend((0..32).map(|i| format!("{}{i}", GRAM.registers())));
 
     let mut reg_decls = with_ring_registers(vec![

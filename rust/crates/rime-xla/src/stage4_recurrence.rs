@@ -3411,11 +3411,12 @@ mod tests {
                 ),
             ];
             for req in f32_cases {
-                let plan = match plan_region(&req).unwrap() {
-                    PlanOutcome::Accepted(plan) => plan,
-                    PlanOutcome::Declined(why) => {
-                        panic!("FP32 {} sm_{}{} dk={dk} declined: {why}", req.composite_name, target.sm_major, target.sm_minor);
-                    }
+                let outcome = plan_region(&req).unwrap();
+                let PlanOutcome::Accepted(plan) = outcome else {
+                    panic!(
+                        "FP32 {} sm_{}{} dk={dk} was not accepted: {outcome:?}",
+                        req.composite_name, target.sm_major, target.sm_minor
+                    );
                 };
                 let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
                 assert_eq!(decoded.encode().unwrap(), plan.backend_config);
