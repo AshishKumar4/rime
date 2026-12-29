@@ -36,11 +36,11 @@ pub(crate) struct ForwardElementwiseRegion {
     pub outputs: Vec<ValueId>,
 }
 
-fn is_pure_view_node(graph: &Graph, nid: NodeId) -> bool {
+pub(crate) fn is_pure_view_node(graph: &Graph, nid: NodeId) -> bool {
     let node = graph.node(nid);
     match node.op {
         Op::Reshape => true,
-        Op::Bitcast => node.operands.first().is_some_and(|&src| {
+        Op::Bitcast | Op::Convert => node.operands.first().is_some_and(|&src| {
             graph.value_shape(src).dtype == graph.value_shape(node.results[0]).dtype
         }),
         _ => false,

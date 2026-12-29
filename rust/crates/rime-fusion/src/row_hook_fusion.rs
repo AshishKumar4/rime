@@ -14,7 +14,8 @@ use rime_ptx::codegen::rows::hooked::validate_row_program;
 use crate::RewriteOptions;
 use crate::hook_build::{
     TileGrid, collect_forward_elementwise_region, collect_forward_elementwise_region_matching,
-    compile_hook_subgraph, compile_parted_hook_subgraph, severed_side_materialization_cost,
+    compile_hook_subgraph, compile_parted_hook_subgraph, is_pure_view_node,
+    severed_side_materialization_cost,
 };
 use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement, SlotShape,
@@ -209,11 +210,7 @@ fn try_hook_gated_read_bwd(
         |op| op.is_elementwise() || matches!(op, Op::Reshape),
         true,
     )?;
-    if !region
-        .nodes
-        .iter()
-        .any(|&nid| graph.node(nid).op.is_elementwise())
-    {
+    if !region.nodes.iter().any(|&nid| !is_pure_view_node(graph, nid)) {
         return None;
     }
 
@@ -365,7 +362,7 @@ fn collect_row_hook_region(
     region
         .nodes
         .iter()
-        .any(|&nid| graph.node(nid).op.is_elementwise())
+        .any(|&nid| !is_pure_view_node(graph, nid))
         .then_some(region)
 }
 
@@ -687,11 +684,7 @@ fn try_hook_mhc_collapsed_bwd(
     )?;
 
     // Do not rewrite if the only captured nodes are pure reshapes (no arithmetic absorbed).
-    if !region
-        .nodes
-        .iter()
-        .any(|&nid| graph.node(nid).op.is_elementwise())
-    {
+    if !region.nodes.iter().any(|&nid| !is_pure_view_node(graph, nid)) {
         return None;
     }
 
