@@ -327,7 +327,8 @@ impl EpiloguePriceInfo {
 struct DrainMode {
     elem_ops: bool,
     scratch: bool,
-    coalesced_res: Option<GemmOutputDType>,
+    coalesced_res: bool,
+    residual_side: Option<GemmOutputDType>,
 }
 
 /// Whether a Hopper `wgmma` schedule emits `WsRing::consume_wgmma_read` (`wgmma.wait_group 0` per
@@ -375,11 +376,11 @@ fn blackwell_drain_kind(
         family,
         drain.elem_ops,
         drain.scratch,
-        drain.coalesced_res.is_some(),
+        drain.coalesced_res,
     ) {
         return Some(BlackwellDrainKind::TmaStore(ep));
     }
-    if drain.coalesced_res.is_some() {
+    if drain.coalesced_res {
         let local_m = plan.tile_m / cta_div;
         let layout_b = crate::codegen::gemm::plan::blackwell_is_layout_b(family, plan.tile_m, cta_div);
         let ep_rows = if layout_b { 128 } else { local_m };
@@ -2080,7 +2081,7 @@ fn gemm_work(
             BlackwellDrainKind::SmemCoalesced(_) => {
                 // Phase-B coalesced residual add stages exact FP32 accumulators in SMEM (4 B/elem),
                 // regardless of whether the final global output is BF16/F16 or F32.
-                let staged_bytes = if drain.coalesced_res.is_some() { ep_elems * 4.0 } else { ep_bytes };
+                let staged_bytes = if drain.coalesced_res { ep_elems * 4.0 } else { ep_bytes };
                 extra_l1_bytes += 2.0 * staged_bytes;
                 let vecs = ep_bytes / 16.0;
                 tensor.integer_operations += 6.0 * vecs;
@@ -2101,62 +2102,95 @@ fn gemm_work(
         .ok()
         .is_some_and(|t| t.spec().store_latency().is_some());
     let mut chains = gemm_chains(req, plan, family, reads, drain, store_priced)?;
-    // Phase-B coalesced residual adds issue blocking `ld.global.v4` batches per SMEM drain chunk
-    // (`n_chunks * ceil(passes / batch)` round-trips per tile); account for their DRAM/L2/SMEM
-    // round-trip latency on the consumer chain so occupancy (`2 CTAs/SM`) and wider drain tiles
-    // beat 1-CTA/SM low-MLP schedules on HBM-bound residual projections.
-    if let (Some(side_dt), Some(BlackwellDrainKind::SmemCoalesced(sub_bytes))) =
-        (drain.coalesced_res, bw_drain_kind)
+    // On Blackwell `tcgen05`:
+    // 1. Both coalesced Phase-B and noncoalesced fallback residual adds issue blocking global
+    //    `ld.global` batches per tile (`ring::blackwell_residual_load_batches`); charge their
+    //    DRAM/L2/SMEM round-trip latency on the consumer chain so occupancy (`2 CTAs/SM`) and
+    //    coalesced draining beat low-MLP and noncoalesced schedules.
+    // 2. `cta_group::2` tiles execute cross-SM cluster mbarrier handoffs (`full_bars` + `tfull_bars`)
+    //    costing `2 * (sync_cluster_mbarrier_latency - sync_mbarrier_latency)` cycles per tile,
+    //    which vanishes on deep K (`1 / k_steps`) and prices cluster overhead on single-step K.
+    if !reduced
+        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && let Ok(t) = priced_target(facts)
         && let Some(pf) = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
-        && let (Some(l2_cyc), Some(clock_hz)) =
-            (pf.l2_near_hit_latency, t.spec().loaded_clock_hz().filter(|&c| c > 0.0))
+        && let Some(clock_hz) = t.spec().loaded_clock_hz().filter(|&c| c > 0.0)
     {
-        let layout_b = crate::codegen::gemm::plan::blackwell_is_layout_b(family, plan.tile_m, cta_div);
-        let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
-        let local_m = plan.tile_m / cta_div;
-        let rows_per_warp = if layout_b { 32 } else { (local_m / 4).max(1) };
-        let sub_elems = (sub_bytes / req.output_dtype.element_bytes().max(1)).max(1);
-        let n_chunks = ep_tile_n.div_ceil(sub_elems).max(1);
-        let is_mixed_res = !matches!(req.output_dtype, GemmOutputDType::F32)
-            || !matches!(side_dt, GemmOutputDType::F32);
-        let vecs = if is_mixed_res {
-            (sub_elems / 8).max(1)
-        } else {
-            (sub_elems * 4 / 16).max(1)
-        };
-        let rows_per_pass = (32 / vecs).max(1);
-        let passes = rows_per_warp.div_ceil(rows_per_pass).max(1);
-        let side_is_f32 = matches!(side_dt, GemmOutputDType::F32);
-        let batch = if passes >= 4 && passes.is_multiple_of(4) && (!side_is_f32 || sub_elems >= 32) {
-            4
-        } else if passes >= 2 && passes.is_multiple_of(2) && (!side_is_f32 || sub_elems >= 16) {
-            2
-        } else {
-            1
-        };
-        let batches = n_chunks.saturating_mul(passes.div_ceil(batch));
-        let out_cols = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
-        let res_footprint = f64::from(req.m)
-            * f64::from(out_cols)
-            * f64::from(side_dt.element_bytes() + req.output_dtype.element_bytes());
-        let dram_cyc = f64::from(pf.dram_latency.unwrap_or(l2_cyc));
-        let smem_cyc = f64::from(pf.smem_latency.unwrap_or(30));
-        let miss_frac = match t.spec().l2_bytes.filter(|&b| b > 0) {
-            Some(l2_b) if res_footprint > l2_b as f64 => 1.0 - (l2_b as f64) / res_footprint,
-            _ => 0.0,
-        };
-        let batch_cyc = miss_frac * dram_cyc + (1.0 - miss_frac) * f64::from(l2_cyc) + 2.0 * smem_cyc;
-        let exposed = f64::from(batches) * batch_cyc / clock_hz;
-        let mut added = false;
-        for chain in &mut chains {
-            if chain.products > 0.0 || chain.stores > 0.0 {
-                chain.exposed += exposed;
-                added = true;
-            }
+        let mut extra_exposed = 0.0;
+        if let Some(side_dt) = drain.residual_side
+            && let Some(l2_cyc) = pf.l2_near_hit_latency
+        {
+            let coalesced_rb = if drain.coalesced_res {
+                let local_m = plan.tile_m / cta_div;
+                let layout_b =
+                    crate::codegen::gemm::plan::blackwell_is_layout_b(family, plan.tile_m, cta_div);
+                let ep_rows = if layout_b { 128 } else { local_m };
+                let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+                let base_off = plan
+                    .stage_stride_bytes
+                    .saturating_mul(plan.stages)
+                    .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+                let ep_slack = plan.smem_bytes.saturating_sub(base_off);
+                let avail = if matches!(req.kind, GemmKernelKind::GroupedGmm)
+                    && crate::codegen::gemm::plan::blackwell_gmm_uses_prefix(*req, *plan)
+                {
+                    crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                        *req, family, plan.tile_m, plan.tile_n, cta_div, plan.splits, ep_slack,
+                        false,
+                    )
+                    .2
+                } else {
+                    ep_slack
+                };
+                crate::codegen::gemm::ring::blackwell_coalesced_residual_row_bytes(
+                    avail, ep_rows, ep_tile_n,
+                )
+            } else {
+                0
+            };
+            let batches = crate::codegen::gemm::ring::blackwell_residual_load_batches(
+                *plan,
+                family,
+                req.output_dtype,
+                side_dt,
+                coalesced_rb,
+            );
+            let out_cols = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+            let res_footprint = f64::from(req.m)
+                * f64::from(out_cols)
+                * f64::from(side_dt.element_bytes() + req.output_dtype.element_bytes());
+            let dram_cyc = f64::from(pf.dram_latency.unwrap_or(l2_cyc));
+            let smem_cyc = if coalesced_rb >= 64 {
+                f64::from(pf.smem_latency.unwrap_or(30))
+            } else {
+                0.0
+            };
+            let miss_frac = match t.spec().l2_bytes.filter(|&b| b > 0) {
+                Some(l2_b) if res_footprint > l2_b as f64 => 1.0 - (l2_b as f64) / res_footprint,
+                _ => 0.0,
+            };
+            let batch_cyc =
+                miss_frac * dram_cyc + (1.0 - miss_frac) * f64::from(l2_cyc) + 2.0 * smem_cyc;
+            extra_exposed += f64::from(batches) * batch_cyc / clock_hz;
         }
-        if !added {
-            chains.push(Chain { exposed, ..Chain::default() });
+        if plan.uses_cta_group_2
+            && let (Some(cl_cyc), Some(cta_cyc)) =
+                (pf.sync_cluster_mbarrier_latency, pf.sync_mbarrier_latency)
+            && cl_cyc > cta_cyc
+        {
+            extra_exposed += 2.0 * f64::from(cl_cyc - cta_cyc) / clock_hz;
+        }
+        if extra_exposed > 0.0 {
+            let mut added = false;
+            for chain in &mut chains {
+                if chain.products > 0.0 || chain.stores > 0.0 {
+                    chain.exposed += extra_exposed;
+                    added = true;
+                }
+            }
+            if !added {
+                chains.push(Chain { exposed: extra_exposed, ..Chain::default() });
+            }
         }
     }
     if !plan.uses_tma
@@ -2646,7 +2680,7 @@ fn product_price<E>(
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let product = if pair { req.fp32_sums() } else { *req };
-    let coalesced_res = if !pair
+    let coalesced_res = !pair
         && crate::codegen::gemm::ring::blackwell_uses_coalesced_residual_for_side(
             product,
             *plan,
@@ -2655,16 +2689,12 @@ fn product_price<E>(
             ep_info.has_b_col_scales,
             plan.splits > 1 && product.kind.is_dense(),
             ep_info.is_scattered,
-        )
-    {
-        ep_info.pure_residual_side
-    } else {
-        None
-    };
+        );
     let drain = DrainMode {
         elem_ops: !pair && (ep_info.has_elem_ops() || hooks.epilogue.is_some()),
         scratch: pair,
         coalesced_res,
+        residual_side: (!pair).then_some(ep_info.pure_residual_side).flatten(),
     };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
         &product,
@@ -10313,7 +10343,7 @@ mod tests {
             ..request(512, 260, 8192)
         };
         let rem260_plan = crate::codegen::gemm::plan::derive_gemm_plan(rem260_req.fp32_sums(), b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, coalesced_res: None }), Some(BlackwellDrainKind::SmemCoalesced(128))));
+        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, coalesced_res: false, residual_side: None }), Some(BlackwellDrainKind::SmemCoalesced(128))));
         let rem260_w = priced_work(&rem260_req, &rem260_plan, &b300, true);
         let rem260_u = 512.0 * 260.0 * 4.0 * 4.0;
         assert!((rem260_w.global_reductions - (rem260_u * (4.0 / 260.0)) / 128.0).abs() < 1e-6);

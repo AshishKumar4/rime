@@ -1343,6 +1343,111 @@ pub(crate) fn blackwell_uses_coalesced_residual(
     )
 }
 
+/// Single owner for the Blackwell `tcgen05` Phase-B coalesced residual drain chunk width
+/// (shared by `emit_ws_tcgen05_epilogue` and `blackwell_residual_load_batches`).
+pub(crate) const fn blackwell_coalesced_residual_chunk(ep_tile_n: u32, row_bytes: u32) -> u32 {
+    let max_res_cols = if row_bytes >= 128 { 32 } else { 16 };
+    derive_drain_chunk_cols_capped(ep_tile_n, max_res_cols)
+}
+
+/// Single owner for the Blackwell Phase-B mixed/narrow coalesced residual batch count (`4`/`2`/`1`,
+/// shared by `emit_blackwell_smem_coalesced_stores` and `blackwell_residual_load_batches`).
+const fn blackwell_mixed_res_batch(n_subs: u32, passes: u32, side_is_f32: bool, n: u32) -> u32 {
+    if n_subs == 1 && passes >= 4 && passes.is_multiple_of(4) && (!side_is_f32 || n >= 32) {
+        4
+    } else if n_subs == 1 && passes >= 2 && passes.is_multiple_of(2) && (!side_is_f32 || n >= 16) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Exact number of blocking global residual-load batches per tile executed by a Blackwell
+/// `tcgen05` epilogue warp across both Phase-B coalesced (`coalesced_row_bytes >= 64`) and
+/// noncoalesced fallback (`coalesced_row_bytes == 0`) paths. Shared by emission and `cost.rs`.
+pub(crate) fn blackwell_residual_load_batches(
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    out_dtype: GemmOutputDType,
+    side_dtype: GemmOutputDType,
+    coalesced_row_bytes: u32,
+) -> u32 {
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let local_m = plan.tile_m / cta_group;
+    let layout_b = super::plan::blackwell_is_layout_b(exec_family, plan.tile_m, cta_group);
+    let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+    let rows_per_warp = if layout_b { 32 } else { (local_m / 4).max(1) };
+    if coalesced_row_bytes >= 64 {
+        let chunk = blackwell_coalesced_residual_chunk(ep_tile_n, coalesced_row_bytes);
+        let elem_bytes = out_dtype.element_bytes();
+        let is_mixed_res = !matches!(out_dtype, GemmOutputDType::F32)
+            || !matches!(side_dtype, GemmOutputDType::F32);
+        let total_bytes = chunk.saturating_mul(if is_mixed_res { 4 } else { elem_bytes });
+        let sub_bytes = if is_mixed_res {
+            if coalesced_row_bytes >= 128 && total_bytes.is_multiple_of(128) {
+                128
+            } else if coalesced_row_bytes >= 64 && total_bytes.is_multiple_of(64) {
+                64
+            } else {
+                0
+            }
+        } else {
+            blackwell_smem_coalesced_sub_bytes(
+                coalesced_row_bytes,
+                total_bytes,
+                elem_bytes,
+                local_m,
+                out_dtype,
+                false,
+                true,
+                true,
+                false,
+            )
+        };
+        if sub_bytes > 0 {
+            let sub_elems = sub_bytes / if is_mixed_res { 4 } else { elem_bytes.max(1) };
+            let n_subs = (chunk / sub_elems.max(1)).max(1);
+            let n_chunks = (ep_tile_n / chunk.max(1)).max(1);
+            let vecs = if is_mixed_res {
+                (sub_elems / 8).max(1)
+            } else {
+                (sub_elems * elem_bytes / 16).max(1)
+            };
+            let rows_per_pass = (32 / vecs).max(1);
+            let passes = rows_per_warp.div_ceil(rows_per_pass).max(1);
+            let batch = if is_mixed_res {
+                blackwell_mixed_res_batch(
+                    n_subs,
+                    passes,
+                    matches!(side_dtype, GemmOutputDType::F32),
+                    chunk,
+                )
+            } else if n_subs == 1 && chunk >= 32 && passes >= 4 && passes.is_multiple_of(4) {
+                4
+            } else if passes >= 2 && passes.is_multiple_of(2) {
+                2
+            } else {
+                1
+            };
+            return n_chunks
+                .saturating_mul(n_subs)
+                .saturating_mul(passes.div_ceil(batch));
+        }
+    }
+    // Noncoalesced fallback (`hooked.load_col_vector_sides` / `emit_accumulated`):
+    // `chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16)`, `vlen = 8 / 4 / 1`.
+    let chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16);
+    let vlen = if chunk.is_multiple_of(8) {
+        8
+    } else if chunk.is_multiple_of(4) {
+        4
+    } else {
+        1
+    };
+    let n_chunks = (ep_tile_n / chunk.max(1)).max(1);
+    n_chunks.saturating_mul(chunk.div_ceil(vlen))
+}
+
 /// Derives the warp-local SMEM row width (`128` or `64` B/row of F32) for `CoalescedAdd::Residual`
 /// from available epilogue SMEM bytes `avail` and per-CTA column width `ep_tile_n`.
 pub(crate) const fn blackwell_coalesced_residual_row_bytes(
@@ -1886,21 +1991,7 @@ fn emit_blackwell_smem_coalesced_stores(
             // Issue up to 4 passes of global residual loads back-to-back into dead `%f0..%f31`
             // (F32 side) or `%r_pk0..%r_pk15` (BF16/F16 side) before consuming from SMEM via
             // `scratch8`, maximizing HBM memory-level parallelism with zero extra registers.
-            let batch: u32 = if n_subs == 1
-                && passes >= 4
-                && passes.is_multiple_of(4)
-                && (!side_is_f32 || n >= 32)
-            {
-                4
-            } else if n_subs == 1
-                && passes >= 2
-                && passes.is_multiple_of(2)
-                && (!side_is_f32 || n >= 16)
-            {
-                2
-            } else {
-                1
-            };
+            let batch = blackwell_mixed_res_batch(n_subs, passes, side_is_f32, n);
             if layout_b {
                 body.push("and.b32 %r_tmp, %r_warp, 1;".into());
                 body.push(format!("mad.lo.u32 %r_ep_rb, %r_tmp, 32, {arow_base_reg};"));
@@ -2620,8 +2711,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             None
         };
         let (chunk, coalesced_acc) = if coalesced_res.is_some() {
-            let max_res_cols = if smem_ep.is_some_and(|ep| ep.row_bytes >= 128) { 32 } else { 16 };
-            (derive_drain_chunk_cols_capped(ep_tile_n, max_res_cols), false)
+            let rb = smem_ep.map_or(0, |ep| ep.row_bytes);
+            (blackwell_coalesced_residual_chunk(ep_tile_n, rb), false)
         } else {
             blackwell_tcgen05_lsu_drain_chunk(
                 req,
