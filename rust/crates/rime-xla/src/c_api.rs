@@ -338,13 +338,9 @@ mod tests {
         CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap()
     }
 
-    #[test]
-    fn c_api_end_to_end_plan_layout_folding_and_compile_roundtrip() {
-        assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
-
-        // 1. Plan & compile `rime.swiglu` over C ABI (exercises all unsafe FFI framing, buffer
-        //    allocation/freeing, and digest deduplication cleanly under Miri).
-        let plan_resp = call_plan(&RegionPlanRequest {
+    /// `rime.swiglu` over a B300, as `c_api_end_to_end_plan_layout_folding_and_compile_roundtrip` plans it.
+    fn swiglu_plan_request() -> RegionPlanRequest {
+        RegionPlanRequest {
             composite_name: COMPOSITE_SWIGLU.into(),
             composite_version: 1,
             target: b300_target(),
@@ -356,22 +352,45 @@ mod tests {
                 ("threads_per_block".into(), AttrValue::I64(128)),
             ],
             has_inplace_accumulator: false,
-        });
-        assert_eq!(plan_resp.custom_call_target, RIME_XLA_CUSTOM_CALL_TARGET);
-        assert_eq!(plan_resp.operand_layouts, vec![vec![1, 0]]);
-        assert_eq!(plan_resp.result_layouts, vec![vec![1, 0]]);
-        assert!(plan_resp.output_aliases.is_empty());
+        }
+    }
 
-        let compile_req = CompileKernelRequest {
-            backend_config: plan_resp.backend_config.clone(),
+    /// The kernel `plan` asks for, its operands laid out.
+    fn swiglu_compile_request(plan: &RegionPlanResponse) -> CompileKernelRequest {
+        CompileKernelRequest {
+            backend_config: plan.backend_config.clone(),
             target: b300_target(),
             operands: vec![tensor(Dtype::Bf16, &[64, 256], true)],
             results: vec![tensor(Dtype::Bf16, &[64, 128], true)],
             output_aliases: Vec::new(),
             ptxas_path: None,
             scratch_dir: None,
+        }
+    }
+
+    #[test]
+    fn c_api_end_to_end_plan_layout_folding_and_compile_roundtrip() {
+        assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
+
+        // Plan & compile `rime.swiglu` over C ABI (exercises all unsafe FFI framing and buffer allocation and
+        // freeing under Miri), and plan it again for a caller that takes no error buffer.
+        let plan_req = swiglu_plan_request();
+        let plan_resp = call_plan(&plan_req);
+        assert_eq!(plan_resp.custom_call_target, RIME_XLA_CUSTOM_CALL_TARGET);
+        assert_eq!(plan_resp.operand_layouts, vec![vec![1, 0]]);
+        assert_eq!(plan_resp.result_layouts, vec![vec![1, 0]]);
+        assert!(plan_resp.output_aliases.is_empty());
+
+        let req_bytes = plan_req.encode().unwrap();
+        let mut out_plan = RimeXlaBuf::empty();
+        // SAFETY: Valid input slice and writable output buffer; no error buffer.
+        let status = unsafe {
+            rime_xla_plan_region(req_bytes.as_ptr(), req_bytes.len(), &mut out_plan, ptr::null_mut())
         };
-        let kresp = call_compile(&compile_req);
+        assert_eq!(status, RimeXlaStatus::Ok as i32);
+        assert_eq!(RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap(), plan_resp);
+
+        let kresp = call_compile(&swiglu_compile_request(&plan_resp));
         assert_eq!(kresp.launches.len(), 1);
         let launch = &kresp.launches[0];
         assert!(launch.entry_symbol.starts_with("rime_rows_swiglu_"));
@@ -380,25 +399,19 @@ mod tests {
             panic!("expected PTX payload when ptxas_path is None");
         };
         assert!(ptx.contains(".entry "));
+    }
 
-        // 2. Recompiling an algebraically identical call yields identical entry_symbol & digest
-        //    (proving GpuExecutableProto::thunk_payloads deduplicates identical sites to 1 copy).
-        let creq_bytes = compile_req.encode().unwrap();
-        let mut out_kernel2 = RimeXlaBuf::empty();
-        // SAFETY: Valid input slice and writable output buffer.
-        let cstatus2 = unsafe {
-            rime_xla_compile_kernel(
-                creq_bytes.as_ptr(),
-                creq_bytes.len(),
-                &mut out_kernel2,
-                ptr::null_mut(),
-            )
-        };
-        assert_eq!(cstatus2, RimeXlaStatus::Ok as i32);
-        let kresp2 = CompileKernelResponse::decode(&take_buf_bytes(out_kernel2)).unwrap();
-        assert_eq!(kresp2.kernel_digest, kresp.kernel_digest);
-        assert_eq!(kresp2.launches.len(), 1);
-        assert_eq!(kresp2.launches[0].entry_symbol, launch.entry_symbol);
+    // Recompiling an algebraically identical call yields identical entry_symbol & digest (proving
+    // GpuExecutableProto::thunk_payloads deduplicates identical sites to 1 copy): safe code, whose second
+    // compile through Miri's interpreter added two minutes and no unsafe path.
+    #[cfg(not(miri))]
+    #[test]
+    fn c_api_recompiling_an_identical_call_keeps_its_symbol_and_digest() {
+        let compile_req = swiglu_compile_request(&call_plan(&swiglu_plan_request()));
+        let (first, again) = (call_compile(&compile_req), call_compile(&compile_req));
+        assert_eq!(again.kernel_digest, first.kernel_digest);
+        assert_eq!(again.launches.len(), 1);
+        assert_eq!(again.launches[0].entry_symbol, first.launches[0].entry_symbol);
     }
 
     #[cfg(not(miri))]

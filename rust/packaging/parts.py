@@ -18,11 +18,14 @@ import ast
 import hashlib
 import json
 import re
+import sys
 import tomllib
 from functools import cache
 from pathlib import Path
 
-_READS_VERSION = "CARGO_PKG_VERSION"
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools"))
+
+from rust_inputs import READS_VERSION, versionless, workspace  # noqa: E402
 
 
 def _base_name(base: ast.expr) -> str | None:
@@ -65,8 +68,7 @@ class _Sources:
     def __init__(self, repo: Path):
         self.repo = repo
         rust = repo / "rust"
-        manifest = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
-        self.version = manifest["workspace"]["package"]["version"]
+        self.version, self.members = workspace(repo)
         self.crates: dict[str, Path] = {}
         self.manifests: dict[str, dict] = {}
         for path in sorted((rust / "crates").glob("*/Cargo.toml")):
@@ -76,17 +78,9 @@ class _Sources:
                 self.manifests[crate["package"]["name"]] = crate
         py_dir = self.crates["rime-py"] / "src"
         self.files = {path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8") for path in sorted(py_dir.rglob("*.rs"))}
-        self.members = set(self.crates)
         self.root = next(path for path in self.files if path.endswith("src/lib.rs"))
         self.modules = {Path(path).parent.name if Path(path).name == "mod.rs" else Path(path).stem: path for path in self.files}
         self.lock = self._lock((rust / "Cargo.lock").read_text(encoding="utf-8"))
-        cuda_lock = rust / "crates" / "rime-pjrt-cuda" / "Cargo.lock"
-        if cuda_lock.is_file():
-            for pkg_name, entries in self._lock(cuda_lock.read_text(encoding="utf-8")).items():
-                existing = self.lock.setdefault(pkg_name, [])
-                for entry in entries:
-                    if entry not in existing:
-                        existing.append(entry)
         self.shared = self._text(rust / "Cargo.toml") + self._text(repo / "rust-toolchain.toml")
         build = self.crates["rime-py"] / "build.rs"
         self.built = set(re.findall(r"cargo:rustc-env=(\w+)=", build.read_text(encoding="utf-8"))) if build.exists() else set()
@@ -94,20 +88,14 @@ class _Sources:
     def _text(self, path: Path) -> bytes:
         """A file's bytes, but where a release's bump writes the workspace's version, in a manifest's or a lock's
         workspace crates' version field, a placeholder."""
-        data = path.read_bytes()
-        quoted = re.escape(self.version)
-        if path.name == "Cargo.toml":
-            data = re.sub(rf'(\bversion\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data)
-        elif path.name == "Cargo.lock":
-            members = "|".join(re.escape(member) for member in sorted(self.members))
-            data = re.sub(rf'(name = "(?:{members})"\r?\nversion = )"{quoted}"'.encode(), rb'\1"@version@"', data)
+        data = versionless(path.name, path.read_bytes(), self.version, self.members)
         return f"{path.relative_to(self.repo).as_posix()}\0".encode() + data + b"\0"
 
     @staticmethod
     def _lock(text: str) -> dict[str, list[tuple[str, list[str]]]]:
         packages: dict[str, list[tuple[str, list[str]]]] = {}
         for package in tomllib.loads(text).get("package", []):
-            entry = json.dumps({k: v for k, v in package.items() if k != "dependencies"}, sort_keys=True)
+            entry = json.dumps(package, sort_keys=True)
             deps = [dep.split(" ")[0] for dep in package.get("dependencies", [])]
             packages.setdefault(package["name"], []).append((entry, deps))
         return packages
@@ -124,7 +112,7 @@ class _Sources:
         directory = self.crates[crate]
         files = sorted(path for path in directory.rglob("*") if path.is_file() and "target" not in path.relative_to(directory).parts)
         data = b"".join(self._text(path) for path in files)
-        if any(_READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
+        if any(READS_VERSION in path.read_text(encoding="utf-8", errors="replace") for path in files if path.suffix == ".rs"):
             data += f"{crate} reads its version {self.version}\0".encode()
         return data
 
@@ -149,11 +137,17 @@ class _Sources:
                 left.append(self.root)
         return frozenset(seen)
 
+    @cache
+    def taken_from(self, path: str) -> frozenset[str]:
+        """The workspace crates that a `rime-py` file names something of."""
+        return frozenset(crate for crate in self.crates if crate != "rime-py"
+                         and re.search(rf"\b{crate.replace('-', '_')}::", self.files[path]))
+
     def digest(self, reached: frozenset[str], own: str | None, roots: frozenset[str]) -> str:
         """The digest of `reached` `rime-py` files (none for the library), the workspace crates they and `roots` use,
         with those crates' workspace dependencies, and the external crates behind them."""
         others = set(self.crates) - {"rime-py"}
-        used = set(roots) | {crate for crate in others for path in reached if re.search(rf"\b{crate.replace('-', '_')}::", self.files[path])}
+        used = set(roots).union(*map(self.taken_from, reached))
         left = list(used)
         while left:
             for dep in self._depends(left.pop()) - used:
@@ -169,7 +163,7 @@ class _Sources:
                 digest.update(self._text(py / "build.rs"))
             for path in sorted(reached):
                 digest.update(f"{path}\0{self.files[path]}\0".encode())
-            if own and _READS_VERSION in self.files[own]:
+            if own and READS_VERSION in self.files[own]:
                 digest.update(f"rime-py reads its version {self.version}\0".encode())
         # External crates, as far as they reach, but not through workspace crates the name does not use.
         apart, seen, left, entries = others - used, set(), list(used | ({"rime-py"} if reached else set())), []

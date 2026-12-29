@@ -2594,7 +2594,7 @@ private theorem validate_topk_radix_plan_spec
       | .Ok p =>
         (uses_pdl = true → facts.supports_pdl = true) ∧
         1 ≤ top_k.val ∧
-        p.stage_smem_bytes.val = 8448 ∧
+        p.stage_smem_bytes.val = 16640 ∧
         RowPlanOk p facts ⦄ := by
   unfold codegen.rows.plan.validate_topk_radix_plan
   by_cases hfail : uses_pdl = true ∧ facts.supports_pdl = false
@@ -2615,7 +2615,7 @@ private theorem validate_topk_radix_plan_spec
     | Err _ => simp only [WP.spec_ok]
     | Ok p =>
       obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, _, _, _, _, _⟩ := hrp
-      have hex_val : codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES.val = 8448 := by
+      have hex_val : codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES.val = 16640 := by
         unfold codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES; decide
       step as ⟨r_per_t, _⟩
       by_cases hreg : r_per_t < codegen.rows.plan.TOPK_RADIX_REGISTERS

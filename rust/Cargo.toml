@@ -17,6 +17,27 @@ members = [
     "crates/rime-pjrt-host",
     "crates/rime-pjrt-client",
     "crates/rime-py",
+    "crates/rime-runtime",
+    "crates/rime-pjrt-cuda",
+]
+# What Cargo builds where no crate is named: all but rime-runtime and rime-pjrt-cuda, which need CUDA 13 headers.
+default-members = [
+    "crates/rime-cute",
+    "crates/rime-facts",
+    "crates/rime-canon",
+    "crates/rime-fs",
+    "crates/rime-algebra",
+    "crates/rime-highs",
+    "crates/rime-schedule",
+    "crates/rime-graph",
+    "crates/rime-ptx",
+    "crates/rime-ffi",
+    "crates/rime-fusion",
+    "crates/rime-xla",
+    "crates/rime-pjrt",
+    "crates/rime-pjrt-host",
+    "crates/rime-pjrt-client",
+    "crates/rime-py",
 ]
 
 [workspace.package]

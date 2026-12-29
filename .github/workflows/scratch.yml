@@ -19,6 +19,11 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    # What ci.yml builds that target with: under other settings Cargo builds all of it again.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,6 +32,12 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
+
+      - id: lock
+        name: Name the crates it downloads
+        run: |
+          digest=$(python3 tools/rust_inputs.py lock-digest rust/Cargo.lock)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       # As ci.yml keeps them: GitHub finds an entry only by the very paths it was saved with.
       - name: Restore main's Rust toolchain, registry, and HiGHS
@@ -38,17 +49,18 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ steps.lock.outputs.digest }}
           restore-keys: rime-rust-base-
 
       - name: Restore main's Rust test target
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target
-          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
-            rime-x86_64-tests-target-
+          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
+
+      - name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
 
       - name: Restore Charon, Aeneas, Lean 4 and Mathlib
         if: ${{ hashFiles('.scratch/lean') != '' }}
@@ -62,7 +74,9 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          key: rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh') }}-${{ steps.lock.outputs.digest }}
+          restore-keys: |
+            rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-
 
       - name: Restore main's extractions and the proofs it built
         if: ${{ hashFiles('.scratch/lean') != '' }}
@@ -75,14 +89,13 @@ jobs:
           restore-keys: |
             rime-lean-built-
 
-      # A lane's own last build, which only its branch can read, over main's: the Rust it built, the crates Charon
-      # extracted and the proofs Lake built, so a run rebuilds what the lane changed since its last. No toolchain, which
-      # the scripts install in half a minute: every lane's entries share the repository's 10 GB with main's.
+      # A lane's own last extractions and proofs, which only its branch can read, over main's, so a run makes again what the
+      # lane changed since its last. No Rust, of which main's target leaves a lane its edits to build, and no toolchain,
+      # which the scripts install in half a minute: every lane's entries share the repository's 10 GB with main's.
       - name: Restore the lane's builds
         uses: actions/cache/restore@v4
         with:
           path: &kept |
-            ~/.cache/dew/rust/target
             ~/.cache/dew/verify/extracted
             ~/.cache/dew/verify/charon-target
             rust/lean/.lake/build

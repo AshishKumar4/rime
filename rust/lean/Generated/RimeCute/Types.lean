@@ -317,6 +317,17 @@ structure subbyte.PackedLayout where
   elem : subbyte.ElementBits
   layout : layout.Layout
 
+/-- [rime_cute::subbyte::BlackwellScaleTile128x4]
+    Source: 'crates/rime-cute/src/subbyte.rs' -/
+structure subbyte.BlackwellScaleTile128x4 where
+  lane_extent : Std.U64
+  rep_extent : Std.U64
+  k_in_extent : Std.U64
+  lane_stride : Std.U64
+  rep_stride : Std.U64
+  k_in_stride : Std.U64
+  k_tile_stride : Std.U64
+
 /-- [rime_cute::swizzle::Swizzle]
     Source: 'crates/rime-cute/src/swizzle.rs'
     Visibility: public -/
