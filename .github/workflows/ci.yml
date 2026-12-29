@@ -70,7 +70,8 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         run: |
           python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py tests/test_rime_fs_trace.py
-          uvx --python 3.12 --with packaging pytest -q tests/test_highs_archive.py tests/test_kept_ptxas.py tests/test_rime_packaging.py
+          uvx --python 3.12 --with packaging --with pyyaml pytest -q tests/test_highs_archive.py tests/test_kept_ptxas.py \
+            tests/test_rime_packaging.py tests/test_workflows.py
           python3 tools/duplicates.py --base "$BASE"
 
   # Which cells must run: those asked for that passed in no recent run whose tree has the same of all they read, a branch's
