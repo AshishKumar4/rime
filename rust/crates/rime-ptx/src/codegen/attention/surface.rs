@@ -1205,6 +1205,30 @@ fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     }
 }
 
+/// `(q, r) = (src / by, src % by)` for a constant `by > 0` (`q` and `r` must be distinct; either may alias `src`).
+pub(super) fn emit_div_rem_const(body: &mut Vec<String>, (q, r): (&str, &str), src: &str, by: u32) {
+    debug_assert_ne!(q, r, "quotient and remainder must be distinct registers");
+    debug_assert!(by > 0, "divisor must be positive");
+    if by == 1 {
+        if q != src {
+            body.push(format!("mov.u32 {q}, {src};"));
+        }
+        body.push(format!("mov.u32 {r}, 0;"));
+    } else if by.is_power_of_two() {
+        let shift = by.trailing_zeros();
+        let mask = by - 1;
+        if q == src {
+            body.extend([format!("and.b32 {r}, {src}, {mask};"), format!("shr.u32 {q}, {src}, {shift};")]);
+        } else {
+            body.extend([format!("shr.u32 {q}, {src}, {shift};"), format!("and.b32 {r}, {src}, {mask};")]);
+        }
+    } else if q == src {
+        body.extend([format!("rem.u32 {r}, {src}, {by};"), format!("div.u32 {q}, {src}, {by};")]);
+    } else {
+        body.extend([format!("div.u32 {q}, {src}, {by};"), format!("rem.u32 {r}, {src}, {by};")]);
+    }
+}
+
 /// Where the rows of a tile from token `row` on lie in a tensor map: head `bh` (flattened) of `[BH, S, D]`, or head
 /// `head` of batch row `%r_batch` of `[B, S, H, D]`.
 pub(super) fn tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str, bh: &'a str, head: &'a str) -> TileRows<'a> {

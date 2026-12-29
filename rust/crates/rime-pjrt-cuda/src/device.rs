@@ -547,8 +547,11 @@ impl Memory for CudaMemory {
             return Ok(());
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
-        let staging = self.device.gpu.transfer_staging(into.len()).map_err(failed)?;
         let mut stream = lock(&self.device.reads);
+        if tensor.copy_pinned_to_host(&mut stream, at, into).map_err(failed)? {
+            return Ok(());
+        }
+        let staging = self.device.gpu.transfer_staging(into.len()).map_err(failed)?;
         staging.copy_from(&mut stream, tensor, at, into.len()).map_err(failed)?;
         stream.synchronize().map_err(failed)?;
         #[allow(unsafe_code)]
@@ -565,8 +568,28 @@ impl Memory for CudaMemory {
             return Ok(self.device.ends.delivery(after, |then| then(&[])));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
-        let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
-        let mut work = lock(&self.device.work);
+        let (staging, mut work) = if tensor.is_pinned_host() && after.is_ok() {
+            let mut work = lock(&self.device.work);
+            work.release_finished().map_err(failed)?;
+            let direct = {
+                let mut reads = lock(&self.device.reads);
+                tensor.read_pinned_to_host(&mut reads, at, len)
+            };
+            match direct {
+                Ok(Some(bytes)) => {
+                    drop(work);
+                    return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
+                }
+                Ok(None)
+                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {
+                    (self.device.gpu.transfer_staging(len).map_err(failed)?, work)
+                }
+                Err(err) => return Err(failed(err)),
+            }
+        } else {
+            let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
+            (staging, lock(&self.device.work))
+        };
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
         let marker = work.mark().map_err(failed)?;
         drop(work);
@@ -2372,6 +2395,28 @@ mod tests {
             changed.wait().unwrap();
             let (pinned, offload) = cuda.duplicate(&other, (0, Space::PinnedHost), &ready).unwrap();
             let (restored, on_device) = cuda.duplicate(&pinned, (device, Space::Device), &offload).unwrap();
+            offload.wait().unwrap();
+            // Direct zero-DMA read and ready `start_read` snapshot on `Space::PinnedHost`,
+            // ensuring a later overwrite does not mutate the already-snapshotted `start_read` bytes.
+            let mut pin_got = [0; 6];
+            pinned.read(1, &mut pin_got).unwrap();
+            assert_eq!(pin_got, [device as u8; 6]);
+            // Oversized length on a tiny pinned tensor must fail range validation before allocating.
+            assert!(pinned.start_read(0, usize::MAX, &Event::over(Ok(()))).is_err());
+            let (pin_tell, pin_told) = channel();
+            let pin_delivery = pinned.start_read(2, 4, &offload).unwrap();
+            let pin_overwrite = pinned.write(&[0x55; 8]).unwrap();
+            // Even a safe `Memory` caller passing an already-ready event while `pin_overwrite` is
+            // still queued on `work` orders cleanly without racing via lease check + fallback.
+            let (after_tell, after_told) = channel();
+            let after_delivery = pinned.start_read(0, 4, &Event::over(Ok(()))).unwrap();
+            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
+            let after_done = after_delivery(Box::new(move |bytes| after_tell.send(bytes.to_vec()).unwrap()));
+            pin_done.wait().unwrap();
+            pin_overwrite.wait().unwrap();
+            after_done.wait().unwrap();
+            assert_eq!(pin_told.recv(), Ok(vec![device as u8; 4]));
+            assert_eq!(after_told.recv(), Ok(vec![0x55; 4]));
             drop((other, pinned));
             on_device.wait().unwrap();
             let mut got = [0; 6];

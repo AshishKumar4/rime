@@ -763,6 +763,7 @@ CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUs
     return submit(stream, [=] {
         touch("download", from);
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);
+        note("download ", from, " ", bytes, " ", id(stream));
     });
 }
 CUresult CUDAAPI cuMemcpyPeerAsync(CUdeviceptr to, CUcontext target, CUdeviceptr from, CUcontext source,

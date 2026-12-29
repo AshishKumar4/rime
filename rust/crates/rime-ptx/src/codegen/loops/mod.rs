@@ -31,7 +31,7 @@ use rime_facts::TargetSm;
 
 pub use index::Index;
 pub use param::{parameterize_loops, parameterize_phases};
-pub use sort::{Pass, Sort, passes};
+pub use sort::{Pass, Sort, passes, passes_for};
 
 use crate::codegen::abi::{
     AliasRule, CUDA_MAX_GRID_X, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,

@@ -1255,9 +1255,8 @@ fn sorted_by(
     mut tensors: Vec<Vec<u8>>,
     facts: &NvidiaTargetFacts,
 ) -> Vec<Vec<u8>> {
-    let bytes = of.iter().map(|ty| ty.bytes()).sum();
     let mut left = length;
-    for pass in passes(length, wanted, bytes, facts).expect("passes") {
+    for pass in passes_for(length, wanted, of, &before, facts).expect("passes") {
         let sort = Sort { of: of.to_vec(), lines, length: left, pass, before: before.clone() };
         let kernel = emit_sort(&sort, facts).expect("a kernel");
         let names = ["in", "out"].iter().flat_map(|kind| (0..of.len()).map(move |nth| format!("{kind}{nth}")));
@@ -1943,13 +1942,241 @@ fn radix_sort_keys_descending_and_stability() {
         }
     }
 
-    // 5. Verify bitonic and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).
+    // 5. Multi-run subgroup/warp register bitonic sort (`2 <= to <= 256`, `keep >= 2`):
+    //    0 B SMEM, 0 `bar.sync`, packed up to 8 warps/CTA in coalesced striped layout for
+    //    256-expert MoE `top_k(k=8)`, multi-iteration `keep` (`64`, `256`), partial last runs
+    //    (both `< to` and `< keep`), and subgroup-packed short runs (`to = 2, 8, 16`).
+    {
+        let verify_warp_bitonic = |label: &str,
+                                   sort: Sort,
+                                   facts: &NvidiaTargetFacts,
+                                   inputs: (Vec<u8>, Vec<u8>),
+                                   expected: (&[u8], &[u8]),
+                                   expect_block: Option<u32>| {
+            let kernel = emit_sort(&sort, facts).unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
+            assert_eq!(kernel.formal_abi.smem_bytes, 0, "{label} must use 0 B SMEM");
+            assert!(!kernel.ptx_text.contains("bar.sync"), "{label} must use 0 barriers");
+            assert!(kernel.ptx_text.contains("shfl.sync"), "{label} must use warp shuffles");
+            if let Some(block) = expect_block {
+                assert_eq!(kernel.formal_abi.required_block[0], block, "{label} block width");
+            }
+            let out_elems = sort.lines * sort.pass.left(sort.length);
+            let mut memory = vec![
+                inputs.0,
+                inputs.1,
+                vec![0xa5; (out_elems * sort.of[0].bytes()) as usize],
+                vec![0xa5; (out_elems * sort.of[1].bytes()) as usize],
+            ];
+            let places: HashMap<String, usize> =
+                [("in0", 0), ("in1", 1), ("out0", 2), ("out1", 3)].map(|(k, v)| (k.to_owned(), v)).into();
+            launch(&kernel, &places, &mut memory, 0);
+            assert_eq!(memory[2], expected.0, "{label} keys");
+            assert_eq!(memory[3], expected.1, "{label} stable indices");
+        };
+
+        let of_f32 = [Ty::F32, Ty::U32];
+        let before_desc = total_order_before(&of_f32, Compare::Gt, false);
+        let f32_ord = |bits: u32| -> i32 {
+            let s = bits as i32;
+            s ^ ((s >> 31) & i32::MAX)
+        };
+        let tight_facts = NvidiaTargetFacts { max_threads_per_block: 128, ..sm90a };
+        let specials = [
+            f32::NAN.to_bits(),
+            f32::INFINITY.to_bits(),
+            3.5f32.to_bits(),
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            (-2.0f32).to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            (-f32::NAN).to_bits(),
+        ];
+        for &(lines, length, to, keep, use_tight, expect_block) in &[
+            (13u64, 256u64, 256u64, 8u64, false, Some(256u32)),
+            (13, 256, 256, 8, true, Some(128)),
+            (5, 256, 256, 64, false, None),
+            (3, 256, 256, 256, false, None),
+            (5, 200, 256, 8, false, None),
+            (5, 260, 256, 8, false, None),
+            (7, 64, 64, 8, false, None),
+            (1, 128, 128, 128, false, Some(32)),
+        ] {
+            let mut k_in = Vec::with_capacity((lines * length * 4) as usize);
+            let mut v_in = Vec::with_capacity((lines * length * 4) as usize);
+            let mut want_k = Vec::new();
+            let mut want_v = Vec::new();
+            for line in 0..lines as usize {
+                let mut row_keys = Vec::with_capacity(length as usize);
+                for i in 0..length as usize {
+                    let bits = if i % 29 == 0 {
+                        specials[(line + i / 29) % specials.len()]
+                    } else if i % 17 == 3 {
+                        (1.25f32 + (line % 4) as f32).to_bits()
+                    } else {
+                        ((((i * 37 + line * 13) % 97) as f32) * 0.25 - 12.0).to_bits()
+                    };
+                    let idx = (line * 1000 + i) as u32;
+                    row_keys.push((bits, idx));
+                    k_in.extend_from_slice(&bits.to_le_bytes());
+                    v_in.extend_from_slice(&idx.to_le_bytes());
+                }
+                for chunk in row_keys.chunks(to as usize) {
+                    let mut sorted = chunk.to_vec();
+                    sorted.sort_by_key(|a| std::cmp::Reverse(f32_ord(a.0)));
+                    for &(bits, idx) in sorted.iter().take(keep as usize) {
+                        want_k.extend_from_slice(&bits.to_le_bytes());
+                        want_v.extend_from_slice(&idx.to_le_bytes());
+                    }
+                }
+            }
+            let sort = Sort {
+                of: of_f32.to_vec(),
+                lines,
+                length,
+                pass: Pass { from: 1, to, keep },
+                before: before_desc.clone(),
+            };
+            let facts = if use_tight { &tight_facts } else { &sm90a };
+            let label = format!("warp bitonic f32 ({lines},{length},to={to},keep={keep})");
+            verify_warp_bitonic(&label, sort, facts, (k_in, v_in), (&want_k, &want_v), expect_block);
+        }
+
+        // Subgroup-packed short runs (`to = 2, 8, 16`) with Bf16 `totalOrder` descending + `U16` payload.
+        let of_bf16 = [Ty::Bf16, Ty::U16];
+        let before_bf16 = total_order_before(&of_bf16, Compare::Gt, false);
+        let bf16_ord = |bits: u16| {
+            let s = bits as i16;
+            s ^ ((s >> 15) & i16::MAX)
+        };
+        for &(len, to, keep) in &[(2u64, 2u64, 2u64), (8, 8, 4), (16, 16, 16), (6, 8, 4)] {
+            let lines = 19u64;
+            let mut k_in = Vec::new();
+            let mut v_in = Vec::new();
+            let mut want_k = Vec::new();
+            let mut want_v = Vec::new();
+            for line in 0..lines as usize {
+                let mut row = Vec::new();
+                for i in 0..len as usize {
+                    let bits = if i % 3 == 0 {
+                        f32_to_bf16(0.5)
+                    } else {
+                        f32_to_bf16(((i * 11 + line * 5) % 23) as f32 - 11.0)
+                    };
+                    let idx = (line * 32 + i) as u16;
+                    row.push((bits, idx));
+                    k_in.extend_from_slice(&bits.to_le_bytes());
+                    v_in.extend_from_slice(&idx.to_le_bytes());
+                }
+                row.sort_by_key(|a| std::cmp::Reverse(bf16_ord(a.0)));
+                for &(bits, idx) in row.iter().take(keep as usize) {
+                    want_k.extend_from_slice(&bits.to_le_bytes());
+                    want_v.extend_from_slice(&idx.to_le_bytes());
+                }
+            }
+            for facts in [&sm90a, &tight_facts] {
+                let sort = Sort {
+                    of: of_bf16.to_vec(),
+                    lines,
+                    length: len,
+                    pass: Pass { from: 1, to, keep },
+                    before: before_bf16.clone(),
+                };
+                let label = format!("subgroup bitonic bf16 ({len},to={to},keep={keep})");
+                verify_warp_bitonic(&label, sort, facts, (k_in.clone(), v_in.clone()), (&want_k, &want_v), None);
+            }
+        }
+
+        // Oversized multi-run grid exceeding `BLOCK/32 * CUDA_MAX_GRID_X` grows warps up to the
+        // hardware `max_threads_per_block` ceiling (e.g. `10` warps = `320` threads on 1024-thread SM),
+        // keeping each buffer under the PTX auditor's `1 << 40` slot (`10 * 2^31 * 33 B = 660 GiB`)
+        // while still exercising 64-bit addressing (`> i32::MAX`) and multi-step (`to = 64`) warp sort.
+        let huge_runs = 10 * u64::from(crate::codegen::abi::CUDA_MAX_GRID_X);
+        let of_wide_u8 = [Ty::U8, Ty::U8];
+        let k_wide_grid = emit_sort(
+            &Sort {
+                of: of_wide_u8.to_vec(),
+                lines: huge_runs,
+                length: 33,
+                pass: Pass { from: 1, to: 64, keep: 8 },
+                before: lesser(&of_wide_u8),
+            },
+            &sm90a,
+        )
+        .expect("oversized warp-bitonic grid should grow past BLOCK up to max_threads_per_block");
+        assert_eq!(k_wide_grid.formal_abi.smem_bytes, 0);
+        assert_eq!(k_wide_grid.formal_abi.required_block[0], 320);
+
+        // Heavy-payload SM86 sort (`1 U32 key + 12 U64 payloads = 100 B/elem`, 26 ABI buffers):
+        // legacy 512-element double buffer exceeds SM86's 99 KiB SMEM (`passes` rejects), while
+        // `passes_for` + `emit_sort` plan and execute both single-pass (`256 -> 8`) and multi-pass
+        // (`1024 -> 8`, with Stage 2 `from = 8 > 1`) zero-SMEM warp bitonic cleanly; non-radix
+        // `U64` key of the same width still rejects cleanly.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).expect("sm86 facts");
+        let mut of_heavy = vec![Ty::U32];
+        of_heavy.extend([Ty::U64; 12]);
+        let before_heavy = lesser(&of_heavy);
+        assert!(matches!(passes(256, 8, 100, &sm86), Err(LoopsError::TooLarge)));
+        let non_radix_heavy = [Ty::U64; 13];
+        assert!(matches!(
+            passes_for(256, 8, &non_radix_heavy, &lesser(&non_radix_heavy), &sm86),
+            Err(LoopsError::TooLarge)
+        ));
+        let single_heavy = passes_for(256, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 256->8");
+        assert_eq!(single_heavy, vec![Pass { from: 1, to: 256, keep: 8 }]);
+        let multi_heavy = passes_for(1024, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->8");
+        assert_eq!(multi_heavy, vec![Pass { from: 1, to: 256, keep: 8 }, Pass { from: 8, to: 32, keep: 8 }]);
+        let mut cur_len = 1024u64;
+        for &pass in &multi_heavy {
+            let k = emit_sort(
+                &Sort { of: of_heavy.clone(), lines: 3, length: cur_len, pass, before: before_heavy.clone() },
+                &sm86,
+            )
+            .expect("emit sm86 100B zero-smem warp bitonic");
+            assert_eq!(k.formal_abi.smem_bytes, 0);
+            assert!(!k.ptx_text.contains("bar.sync"));
+            cur_len = pass.left(cur_len);
+        }
+        let (h_lines, h_len, h_keep) = (3u64, 1024u64, 8u64);
+        let mut h_tensors = vec![Vec::new(); of_heavy.len()];
+        let mut want_k = Vec::new();
+        let mut want_p11 = Vec::new();
+        for line in 0..h_lines as usize {
+            let mut row = Vec::with_capacity(h_len as usize);
+            for i in 0..h_len as usize {
+                let key = ((i * 73 + line * 19) % 131) as u32;
+                let tag = (line as u64) * 10_000 + i as u64;
+                row.push((key, tag));
+                h_tensors[0].extend_from_slice(&key.to_le_bytes());
+                for (p, buf) in h_tensors.iter_mut().enumerate().skip(1) {
+                    buf.extend_from_slice(&(tag + p as u64).to_le_bytes());
+                }
+            }
+            row.sort_by_key(|&(k, _)| k);
+            for &(key, tag) in row.iter().take(h_keep as usize) {
+                want_k.extend_from_slice(&key.to_le_bytes());
+                want_p11.extend_from_slice(&(tag + 12).to_le_bytes());
+            }
+        }
+        let h_out = sorted_by(&of_heavy, (h_lines, h_len, h_keep), before_heavy, h_tensors, &sm86);
+        assert_eq!(h_out[0], want_k, "sm86 100B multi-pass warp bitonic keys");
+        assert_eq!(h_out[12], want_p11, "sm86 100B multi-pass warp bitonic last payload");
+    }
+
+    // 6. Verify bitonic, warp-bitonic, and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).
     for target in TARGETS {
         let facts = NvidiaTargetFacts::for_sm(target).expect("facts");
         let of = [Ty::U16, Ty::U32];
-        for (length, to, keep) in [(2048u64, 2048u64, 2048u64), (2048, 2048, 1), (8, 8, 1)] {
+        for (length, to, keep) in [
+            (2048u64, 2048u64, 2048u64),
+            (2048, 2048, 1),
+            (256, 256, 8),
+            (128, 128, 128),
+            (16, 16, 4),
+            (2, 2, 2),
+            (8, 8, 1),
+        ] {
             let sort = Sort { of: of.to_vec(), lines: 1, length, pass: Pass { from: 1, to, keep }, before: lesser(&of) };
-            emit_sort(&sort, &facts).unwrap_or_else(|why| panic!("{target:?} keep={keep}: {why:?}"));
+            emit_sort(&sort, &facts).unwrap_or_else(|why| panic!("{target:?} to={to} keep={keep}: {why:?}"));
         }
     }
 }
