@@ -106,6 +106,7 @@ impl Work {
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
+            Doing::Exchange(what) if what.kind == Kind::RaggedAllToAll => vec![(0, 1)],
             Doing::Node(_)
             | Doing::Sort(_)
             | Doing::Exchange(_)
