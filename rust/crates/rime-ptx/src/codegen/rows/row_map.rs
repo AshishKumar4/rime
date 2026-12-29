@@ -14,22 +14,25 @@ use crate::codegen::abi::{
     dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::hooks::{Axis, Dtype, Extent, Kind, Program};
+use crate::codegen::hooks::emit::{Run, col_vector_sides, held_over};
+use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Kind, Program};
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    RowHookRole, check_param_budget, emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at,
-    emit_store_parted_output, emit_store_row_output, emit_store_rowsum_lane,
-    emit_store_rowsum_output, validate_row_program,
+    OUTPUT_REG, RowHookRole, check_param_budget, emit_load_output_ptrs,
+    emit_load_row_col_vector_sides, emit_load_side_ptrs, emit_pack_hook_out_elem,
+    emit_program_where_preloaded, emit_store_parted_output, emit_store_row_output,
+    emit_store_rowsum_lane, emit_store_rowsum_output, emit_vec_store_b32, hook_out_io_dtype,
+    target_thread_reg_budget, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     ROW_CONTROL_REGISTERS, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_warp_prefix_reduce_f32, emit_warp_reduce_f32,
-    finalize_planned_row_kernel, plain_row_abi, plan_row_kernel,
+    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_or_aligned_ptr, emit_warp_prefix_reduce_f32,
+    emit_warp_reduce_f32, finalize_planned_row_kernel, plain_row_abi, plan_row_kernel,
 };
 
 /// One logical output buffer of [`RowMapSpec`].
@@ -443,6 +446,150 @@ pub fn plan_row_map_with_facts(
     plan_row_map_inner(spec, program, outputs, facts).map(|(_, _, planned)| planned)
 }
 
+/// Copyable pricing & vectorization summary for a `rime.row_map` program + outputs, shared
+/// between PTX emission (`row_map_vec_elems`) and Stage 4 cost ranking (`codegen::cost`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RowMapPriceOpts {
+    pub io_bytes: u32,
+    pub row_sums: u32,
+    pub ops: u32,
+    /// All outputs are vectorizable (`Bf16`/`F16`/`F32`) and `row_sums == 0`.
+    pub vectorizable: bool,
+    /// Maximum output element byte width (`2` or `4`) when `vectorizable`.
+    pub max_out_bytes: u32,
+    /// Total packed output bytes per column across all outputs.
+    pub out_bytes_per_col: u32,
+    /// Total narrow (`< 4 B`) output slots across all outputs.
+    pub out_narrow_slots: u32,
+    /// Any output is multi-part `Parted { parts > 1 }` (forces scalar fallback when `cols % vlen != 0`).
+    pub has_parted_gt1: bool,
+    /// Count of `col_vector_sides(program, 8)` operands.
+    pub vec_sides_8: u32,
+    /// Count of `col_vector_sides(program, 4)` operands.
+    pub vec_sides_4: u32,
+    /// Whether any `col_vector_sides(program, 8)` operand has `Dtype::F32`.
+    pub any_f32_col_side: bool,
+}
+
+/// Summarizes a `rime.row_map` program and outputs for Stage 4 cost ranking and shared
+/// vectorization/register budgeting.
+pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPriceOpts {
+    let io_bytes: u32 = program
+        .sides()
+        .iter()
+        .filter(|s| !matches!(s.index.row, Axis::Broadcast) && !matches!(s.index.col, Axis::Broadcast))
+        .map(|s| s.dtype.bytes())
+        .sum::<u32>()
+        + outputs
+            .iter()
+            .map(|o| match *o {
+                RowMapOut::Row(d) => d.bytes(),
+                RowMapOut::Parted { parts, dtype } => u32::from(parts) * dtype.bytes(),
+                RowMapOut::RowSums { .. } => 0,
+            })
+            .sum::<u32>();
+    let row_sums: u32 = outputs
+        .iter()
+        .map(|o| match *o {
+            RowMapOut::RowSums { count, .. } => u32::from(count),
+            _ => 0,
+        })
+        .sum();
+    let ops = (program.nodes().len() as u32).max(1);
+    let mut vectorizable = row_sums == 0 && !outputs.is_empty();
+    let mut max_out_bytes = 0u32;
+    let mut out_bytes_per_col = 0u32;
+    let mut out_narrow_slots = 0u32;
+    let mut has_parted_gt1 = false;
+    if vectorizable {
+        for &out in outputs {
+            let Some(io) = hook_out_io_dtype(out.dtype()) else {
+                vectorizable = false;
+                break;
+            };
+            if matches!(out, RowMapOut::Parted { parts, .. } if parts > 1) {
+                has_parted_gt1 = true;
+            }
+            let eb = io.element_bytes();
+            let slots = out.program_outputs() as u32;
+            max_out_bytes = max_out_bytes.max(eb);
+            out_bytes_per_col = out_bytes_per_col.saturating_add(slots.saturating_mul(eb));
+            if eb < 4 {
+                out_narrow_slots = out_narrow_slots.saturating_add(slots);
+            }
+        }
+    }
+    let (vec_sides_8, vec_sides_4, any_f32_col_side) = if vectorizable {
+        let s8 = col_vector_sides(program, 8);
+        let s4 = col_vector_sides(program, 4);
+        let any_f32 = s8
+            .iter()
+            .any(|&(s, _)| matches!(program.sides()[usize::from(s)].dtype, Dtype::F32));
+        (s8.len() as u32, s4.len() as u32, any_f32)
+    } else {
+        (0, 0, false)
+    };
+    RowMapPriceOpts {
+        io_bytes,
+        row_sums,
+        ops,
+        vectorizable,
+        max_out_bytes,
+        out_bytes_per_col,
+        out_narrow_slots,
+        has_parted_gt1,
+        vec_sides_8,
+        vec_sides_4,
+        any_f32_col_side,
+    }
+}
+
+/// Shared hardware-register-bounded column vector width (`8`, `4`, or `1`) and estimated live
+/// register footprint for `rime.row_map` at `threads` threads/CTA.
+pub(crate) fn row_map_vec_width_and_regs(
+    opts: RowMapPriceOpts,
+    threads: u32,
+    facts: NvidiaTargetFacts,
+) -> (u32, u32) {
+    let scalar_regs = 40u32.saturating_add(opts.row_sums).min(facts.thread_registers);
+    if !opts.vectorizable || opts.row_sums > 0 {
+        return (1, scalar_regs);
+    }
+    let per_thread = target_thread_reg_budget(threads, facts);
+    // `col_vector_sides` allocates 4 slots per F32 side (`4 * 4 = 16 B` at `v = 4`), so cap to
+    // `v = 4` whenever any F32 vector side or F32 output is present.
+    let start_v = if opts.max_out_bytes == 4 || opts.any_f32_col_side { 4 } else { 8 };
+    let mut v = start_v;
+    while v >= 4 {
+        let side_count = if v == 8 { opts.vec_sides_8 } else { opts.vec_sides_4 };
+        let side_regs = side_count.saturating_mul(4);
+        let out_packed_regs = opts.out_bytes_per_col.saturating_mul(v) / 4;
+        let est_regs = ROW_CONTROL_REGISTERS
+            .saturating_add(32)
+            .saturating_add(side_regs)
+            .saturating_add(out_packed_regs)
+            .saturating_add(opts.out_narrow_slots);
+        if est_regs <= per_thread {
+            return (v, est_regs);
+        }
+        v /= 2;
+    }
+    (1, scalar_regs)
+}
+
+/// Selects hardware-register-bounded column vector width (`8`, `4`, or `1`) and `col_vector_sides`
+/// for pointwise `rime.row_map`, sharing [`row_map_vec_width_and_regs`] with `codegen::cost`.
+fn row_map_vec_elems(
+    program: &Program,
+    outputs: &[RowMapOut],
+    threads: u32,
+    facts: NvidiaTargetFacts,
+) -> (u32, Vec<(u8, u32)>) {
+    let (vlen, _) = row_map_vec_width_and_regs(row_map_price_opts(program, outputs), threads, facts);
+    let vec_sides = if vlen > 1 { col_vector_sides(program, vlen) } else { Vec::new() };
+    (vlen, vec_sides)
+}
+
 /// Emits a certified Stage 4 `rime.row_map` kernel for `program` and `outputs`.
 pub fn emit_row_map_ptx_with_facts(
     spec: RowMapSpec,
@@ -469,6 +616,11 @@ pub fn emit_row_map_ptx_with_facts(
     );
     let kernel_name = crate::codegen::ir::kernel_symbol("rime_rows_map", &spec_key);
 
+    let (vlen, vec_sides) = row_map_vec_elems(program, outputs, stride, facts);
+    let can_vec = vlen > 1;
+    let held = held_over(program, Run { along: Coordinate::Col, length: 0 });
+    let has_held = held.iter().any(|&h| h);
+
     let mut body = Vec::with_capacity(256);
     body.push("// Stage 4 general row-wise element program (rime.row_map)".into());
     if spec.uses_pdl {
@@ -480,6 +632,24 @@ pub fn emit_row_map_ptx_with_facts(
     body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("cvt.u64.u32 %rd_cols, %r_cols; cvt.u64.u32 %rd_tid, %r_tid;".into());
+    if has_held {
+        // Hoist column-invariant nodes (row-indexed masks/scales, constants) once per row.
+        emit_program_where_preloaded(
+            &mut body,
+            program,
+            RowHookRole::Cotangent,
+            &[],
+            "%r_row",
+            "0",
+            "%r_rows",
+            "%r_cols",
+            spec.accurate,
+            |i| held[i],
+            &[],
+            0,
+        );
+    }
     let uses_smem = total_rowsums > 0 && plan.warps_per_block > 1;
     if total_rowsums > 0 {
         if uses_smem {
@@ -491,9 +661,122 @@ pub fn emit_row_map_ptx_with_facts(
         }
     }
 
-    body.push("mov.u32 %r_col, %r_tid;".into());
-    body.push("L_rm_col: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_rm_end;".into());
-    let out_regs = emit_program_at(
+    let mut slot_dts: Vec<ReductionIoDType> = Vec::new();
+    if can_vec {
+        let mut has_parted_gt1 = false;
+        body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
+        body.push("mov.u64 %rd_al, 0;".into());
+        for (out_idx, &out) in outputs.iter().enumerate() {
+            let dt = hook_out_io_dtype(out.dtype()).expect("vectorized row_map output");
+            let eb = dt.element_bytes();
+            let row_mult = match out {
+                RowMapOut::Row(_) => {
+                    slot_dts.push(dt);
+                    eb
+                }
+                RowMapOut::Parted { parts, .. } => {
+                    if parts > 1 {
+                        has_parted_gt1 = true;
+                    }
+                    for _ in 0..parts {
+                        slot_dts.push(dt);
+                    }
+                    u32::from(parts) * eb
+                }
+                RowMapOut::RowSums { .. } => unreachable!("total_rowsums == 0"),
+            };
+            body.push(format!(
+                "mul.lo.u64 %rd_tmp, %rd_row_el, {row_mult}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+            ));
+            emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), vlen * eb);
+        }
+        body.push("cvt.u32.u64 %r_vtmp, %rd_al; and.b32 %r_vtmp, %r_vtmp, 15;".into());
+        if has_parted_gt1 {
+            body.push(format!("and.b32 %r_vchk, %r_cols, {}; or.b32 %r_vtmp, %r_vtmp, %r_vchk;", vlen - 1));
+        }
+        body.push("setp.eq.u32 %p_vec, %r_vtmp, 0;".into());
+        body.push(format!("and.b32 %r_vlim, %r_cols, {:#x};", !(vlen - 1)));
+        body.push("selp.u32 %r_vlim, %r_vlim, 0, %p_vec;".into());
+        body.push("cvt.u64.u32 %rd_vlim, %r_vlim;".into());
+        body.push(format!("mul.wide.u32 %rd_col, %r_tid, {vlen};"));
+        body.push("L_rm_vec: setp.ge.u64 %p_done, %rd_col, %rd_vlim; @%p_done bra L_rm_vec_end;".into());
+        body.push("cvt.u32.u64 %r_col, %rd_col;".into());
+        if !vec_sides.is_empty() {
+            emit_load_row_col_vector_sides(
+                &mut body,
+                program,
+                RowHookRole::Cotangent,
+                "%r_row",
+                "%r_col",
+                "%r_rows",
+                "%r_cols",
+                spec.accurate,
+                &vec_sides,
+                vlen,
+                "RM",
+            );
+        }
+        for e in 0..vlen {
+            if e == 0 {
+                body.push("mov.u32 %r_ce, %r_col;".into());
+            } else {
+                body.push(format!("add.u32 %r_ce, %r_col, {e};"));
+            }
+            let out_regs = emit_program_where_preloaded(
+                &mut body,
+                program,
+                RowHookRole::Cotangent,
+                &[],
+                "%r_row",
+                "%r_ce",
+                "%r_rows",
+                "%r_cols",
+                spec.accurate,
+                |i| !held[i],
+                &vec_sides,
+                e,
+            );
+            for (slot_idx, (&dt, hreg)) in slot_dts.iter().zip(&out_regs).enumerate() {
+                emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);
+            }
+        }
+        let mut cursor = 0usize;
+        for (out_idx, &out) in outputs.iter().enumerate() {
+            match out {
+                RowMapOut::Row(d) => {
+                    let dt = hook_out_io_dtype(d).expect("vectorized row_map output");
+                    let eb = dt.element_bytes();
+                    body.push(format!("mul.lo.u64 %rd_tmp, %rd_col, {eb}; add.u64 %rd_ptr, %rd_hkor{out_idx}, %rd_tmp;"));
+                    emit_vec_store_b32(&mut body, "%rd_ptr", &format!("%r_ho{cursor}_"), vlen, dt);
+                    cursor += 1;
+                }
+                RowMapOut::Parted { parts, dtype } => {
+                    let dt = hook_out_io_dtype(dtype).expect("vectorized row_map output");
+                    let eb = dt.element_bytes();
+                    body.push(format!("mul.lo.u64 %rd_tmp, %rd_col, {eb}; add.u64 %rd_ptr, %rd_hkor{out_idx}, %rd_tmp;"));
+                    if parts > 1 {
+                        body.push(format!("mul.lo.u64 %rd_pstep, %rd_cols, {eb};"));
+                    }
+                    for p in 0..usize::from(parts) {
+                        if p > 0 {
+                            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
+                        }
+                        emit_vec_store_b32(&mut body, "%rd_ptr", &format!("%r_ho{}_", cursor + p), vlen, dt);
+                    }
+                    cursor += usize::from(parts);
+                }
+                RowMapOut::RowSums { .. } => unreachable!("total_rowsums == 0"),
+            }
+        }
+        body.push(format!("add.u64 %rd_col, %rd_col, {}; bra L_rm_vec; L_rm_vec_end:", u64::from(stride) * u64::from(vlen)));
+        body.push("add.u64 %rd_col, %rd_vlim, %rd_tid;".into());
+    } else {
+        body.push("mov.u64 %rd_col, %rd_tid;".into());
+    }
+
+    body.push("L_rm_col: setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra L_rm_end;".into());
+    body.push("cvt.u32.u64 %r_col, %rd_col;".into());
+    let out_regs = emit_program_where_preloaded(
         &mut body,
         program,
         RowHookRole::Cotangent,
@@ -503,6 +786,9 @@ pub fn emit_row_map_ptx_with_facts(
         "%r_rows",
         "%r_cols",
         spec.accurate,
+        |i| !held[i],
+        &[],
+        0,
     );
     let mut k = 0usize;
     let mut rs_slot = 0usize;
@@ -548,7 +834,7 @@ pub fn emit_row_map_ptx_with_facts(
             }
         }
     }
-    body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_rm_col; L_rm_end:"));
+    body.push(format!("add.u64 %rd_col, %rd_col, {stride}; bra L_rm_col; L_rm_end:"));
 
     if total_rowsums > 0 {
         // Batched single-barrier CTA reduction across all `RowSums` slots: warp-reduce every slot,
@@ -647,8 +933,46 @@ pub fn emit_row_map_ptx_with_facts(
 
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_cols", "%rd_tid", "%rd_col"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done"]),
     ];
+    if can_vec {
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_vtmp", "%r_vchk", "%r_vlim", "%r_ce"],
+        ));
+        let mut u64_vec: Vec<String> = vec![
+            "%rd_row_el", "%rd_al", "%rd_vlim", "%rd_tmp", "%rd_ptr", "%rd_pstep",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        for out_idx in 0..outputs.len() {
+            u64_vec.push(format!("%rd_hkor{out_idx}"));
+        }
+        let u64_refs: Vec<&str> = u64_vec.iter().map(String::as_str).collect();
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &u64_refs));
+        let mut f32_ev: Vec<String> = Vec::new();
+        let mut b32_ho: Vec<String> = Vec::new();
+        for (slot_idx, &dt) in slot_dts.iter().enumerate() {
+            if !matches!(dt, ReductionIoDType::F32) {
+                f32_ev.push(format!("%f_ho_ev{slot_idx}"));
+            }
+            let words = (vlen * dt.element_bytes()) / 4;
+            for w in 0..words {
+                b32_ho.push(format!("%r_ho{slot_idx}_{w}"));
+            }
+        }
+        if !f32_ev.is_empty() {
+            let refs: Vec<&str> = f32_ev.iter().map(String::as_str).collect();
+            reg_decls.push(PtxRegDecl::named(PtxType::F32, &refs));
+        }
+        if !b32_ho.is_empty() {
+            let refs: Vec<&str> = b32_ho.iter().map(String::as_str).collect();
+            reg_decls.push(PtxRegDecl::named(PtxType::B32, &refs));
+        }
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_vec"]));
+    }
     if total_rowsums > 0 {
         if uses_smem {
             reg_decls.push(PtxRegDecl::named(
@@ -748,6 +1072,147 @@ mod tests {
             let got = read_f32s(&res.buffers[1]);
             for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
                 assert!((f64::from(g) - w).abs() < 1e-4, "threads={threads} idx={i}: got={g} want={w}");
+            }
+        }
+    }
+
+    #[test]
+    fn row_map_vectorized_pointwise_and_parted_match_scalar_across_alignment_and_tails() {
+        use crate::codegen::hooks::{Binary, Compare};
+        use crate::codegen::machine::launch::{bf16_bytes, read_bf16s};
+
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        // 1. Two-output BF16 `Row` map with 3 column-contiguous BF16 sides + 1 hoisted `U8`
+        //    row mask (`Index::ROW`) over non-multiple-of-8 width (`cols = 19`, 2 vector chunks +
+        //    3-element tail): exercises `held_over`, 128-bit `col_vector_sides`, 128-bit `v4.b32`
+        //    stores, misaligned input fallback (`p_hook_s0`), and misaligned output fallback (`p_hook_o1`).
+        let prog = {
+            let mut b = Builder::new(0);
+            let g = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let u = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let dy = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let act = b.side(Dtype::U8, Index::ROW).unwrap();
+            let zero_u = b.integer(0).unwrap();
+            let live = b.compare(Compare::Ne, act, zero_u).unwrap();
+            let zero_f = b.constant(0.0).unwrap();
+            let gu = b.binary(Binary::Mul, g, u).unwrap();
+            let dg = b.binary(Binary::Add, gu, dy).unwrap();
+            let du = b.binary(Binary::Sub, u, dy).unwrap();
+            let dg_m = b.select(live, dg, zero_f).unwrap();
+            let du_m = b.select(live, du, zero_f).unwrap();
+            b.output(dg_m, Dtype::Bf16).unwrap();
+            b.output(du_m, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let outs = [RowMapOut::Row(Dtype::Bf16), RowMapOut::Row(Dtype::Bf16)];
+        let (rows, cols) = (3usize, 19usize);
+        let spec = RowMapSpec {
+            target_sm: TargetSm::Sm103a,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        };
+        assert_eq!(row_map_vec_elems(&prog, &outs, 32, facts).0, 8);
+        let k = emit_row_map_ptx_with_facts(spec, &prog, &outs, facts).unwrap();
+        let g_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.17 - 0.3).sin()).collect();
+        let u_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.23 + 0.1).cos()).collect();
+        let dy_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.11 - 0.5).sin() * 0.7).collect();
+        let act_b = vec![1u8, 0u8, 1u8];
+        let prepend = |n: usize, data: &[u8]| {
+            let mut v = vec![0u8; n];
+            v.extend_from_slice(data);
+            v
+        };
+        let run = |shift_s0: usize, shift_o1: usize| {
+            let g_b = prepend(shift_s0, &bf16_bytes(&g_v));
+            let u_b = bf16_bytes(&u_v);
+            let dy_b = bf16_bytes(&dy_v);
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_hook_s0", if shift_s0 > 0 { ParamVal::BufFrom(0, shift_s0) } else { ParamVal::Buf(0) }),
+                    ("p_hook_s1", ParamVal::Buf(1)),
+                    ("p_hook_s2", ParamVal::Buf(2)),
+                    ("p_hook_s3", ParamVal::Buf(3)),
+                    ("p_hook_o0", ParamVal::Buf(4)),
+                    ("p_hook_o1", if shift_o1 > 0 { ParamVal::BufFrom(5, shift_o1) } else { ParamVal::Buf(5) }),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    g_b,
+                    u_b,
+                    dy_b,
+                    act_b.clone(),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; shift_o1 + rows * cols * 2],
+                ],
+            );
+            (res.buffers[4].clone(), res.buffers[5][shift_o1..].to_vec())
+        };
+        let aligned = run(0, 0);
+        assert_eq!(aligned, run(2, 0), "misaligned input side must match aligned vector path");
+        assert_eq!(aligned, run(0, 2), "misaligned output must match aligned vector path");
+        // Row 1 is masked off (`act[1] == 0`), rows 0 & 2 non-zero.
+        let o0 = read_bf16s(&aligned.0);
+        assert!(o0[cols..2 * cols].iter().all(|&v| v == 0.0), "masked row 1 must be zero");
+        assert!(o0[..cols].iter().any(|&v| v != 0.0), "active row 0 must be non-zero");
+
+        // 2. In-place `Parted { parts: 2, dtype: F32 }` (`vlen = 4`) aliasing input side 0 on
+        //    both `cols = 16` (vector path) and `cols = 10` (`parts > 1` non-divisible scalar fallback).
+        let p_parted = {
+            let mut b = Builder::new(0);
+            let s = b
+                .declare(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Parts(2) })
+                .unwrap();
+            let p0 = b.entry(s, 0).unwrap();
+            let p1 = b.entry(s, 1).unwrap();
+            let sum = b.binary(Binary::Add, p0, p1).unwrap();
+            let diff = b.binary(Binary::Sub, p0, p1).unwrap();
+            b.output(sum, Dtype::F32).unwrap();
+            b.output(diff, Dtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let p_outs = [RowMapOut::Parted { parts: 2, dtype: Dtype::F32 }];
+        assert_eq!(row_map_vec_elems(&p_parted, &p_outs, 32, facts).0, 4);
+        let kp = emit_row_map_ptx_with_facts(spec, &p_parted, &p_outs, facts).unwrap();
+        for p_cols in [16usize, 10usize] {
+            let inp: Vec<f32> = (0..2 * 2 * p_cols).map(|i| ((i as f32) * 0.25) - 3.0).collect();
+            let run_p = |inplace: bool| {
+                let bufs = if inplace {
+                    vec![f32_bytes(&inp)]
+                } else {
+                    vec![f32_bytes(&inp), vec![0u8; inp.len() * 4]]
+                };
+                let out_buf = if inplace { 0 } else { 1 };
+                let res = run_ptx_grid(
+                    &kp.ptx_text,
+                    [2, 1],
+                    kp.threads_per_block,
+                    kp.smem_bytes,
+                    &[
+                        ("p_hook_s0", ParamVal::Buf(0)),
+                        ("p_hook_o0", ParamVal::Buf(out_buf)),
+                        ("p_rows", ParamVal::U32(2)),
+                        ("p_cols", ParamVal::U32(p_cols as u32)),
+                    ],
+                    bufs,
+                );
+                read_f32s(&res.buffers[out_buf])
+            };
+            let got = run_p(true);
+            assert_eq!(got, run_p(false), "in-place Parted row_map cols={p_cols} must match out-of-place");
+            for r in 0..2 {
+                for c in 0..p_cols {
+                    let a = inp[(r * 2) * p_cols + c];
+                    let b = inp[(r * 2 + 1) * p_cols + c];
+                    assert_eq!(got[(r * 2) * p_cols + c], a + b);
+                    assert_eq!(got[(r * 2 + 1) * p_cols + c], a - b);
+                }
             }
         }
     }

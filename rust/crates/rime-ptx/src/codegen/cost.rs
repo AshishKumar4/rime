@@ -48,7 +48,8 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
-    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan, gated_read_vec_elems,
+    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan,
+    gated_read_runtime_vec_elems,
 };
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
@@ -75,7 +76,9 @@ use crate::codegen::rows::quantize::{
     RouterGroupScore, RouterOptions, RouterScore, block_quantize_uses_tiled_transpose_params,
     router_warp_grouped, validate_router_plan_with_options,
 };
-use crate::codegen::rows::row_map::{RowMapSpec, row_map_smem_bytes};
+use crate::codegen::rows::row_map::{
+    RowMapPriceOpts, RowMapSpec, row_map_smem_bytes, row_map_vec_width_and_regs,
+};
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count,
 /// cached per `(target_sm, multiprocessors)` so tile ranking never rebuilds `PricedTarget` per candidate.
@@ -867,12 +870,8 @@ pub fn gated_read_price_opts(
     rows: u32,
     cols: u32,
 ) -> GatedReadPriceOpts {
-    let mut opts = GatedReadPriceOpts {
-        has_hooks: hooks.has_any(),
-        ..GatedReadPriceOpts::default()
-    };
+    let mut opts = hooks.layout_price_opts(ways);
     if let Some((prog, outs)) = hooks.cotangent {
-        let mut out_bytes = 0u32;
         let mut narrow_convs = 0u32;
         for &out in outs {
             let (lanes, dt) = match out {
@@ -880,13 +879,11 @@ pub fn gated_read_price_opts(
                 CollapsedHookOut::Parted(d) => (ways, d),
                 CollapsedHookOut::RowSums(d) => (0u32, d),
             };
-            out_bytes = out_bytes.saturating_add(lanes.saturating_mul(dt.bytes()));
             if dt.bytes() < 4 {
                 narrow_convs = narrow_convs.saturating_add(lanes);
             }
         }
         let (side_bytes, narrow_sides) = side_footprint_and_narrow_loads(prog, [rows, cols], 1);
-        opts.cotangent_out_bytes_per_elem = Some(out_bytes);
         opts.cotangent_side_bytes = side_bytes;
         opts.cotangent_narrow_convs_per_elem = narrow_convs.saturating_add(narrow_sides);
     }
@@ -5864,9 +5861,7 @@ pub enum RowPriceSpec {
     RowChain(RowChainSpec),
     RowMap {
         spec: RowMapSpec,
-        io_bytes: u32,
-        row_sums: u32,
-        ops: u32,
+        opts: RowMapPriceOpts,
     },
     TopKMask(TopKMaskSpec),
     ChunkedPrefixScan(ChunkedPrefixScanSpec),
@@ -5941,11 +5936,9 @@ impl RowPriceSpec {
             }
             Self::GatherRow(spec) => Self::GatherRow(GatherRowSpec { threads_per_block: threads, ..spec }),
             Self::RowChain(spec) => Self::RowChain(RowChainSpec { threads_per_block: threads, ..spec }),
-            Self::RowMap { spec, io_bytes, row_sums, ops } => Self::RowMap {
+            Self::RowMap { spec, opts } => Self::RowMap {
                 spec: RowMapSpec { threads_per_block: threads, ..spec },
-                io_bytes,
-                row_sums,
-                ops,
+                opts,
             },
             Self::TopKMask(spec) => Self::TopKMask(TopKMaskSpec { threads_per_block: threads, ..spec }),
             Self::ChunkedPrefixScan(spec) => {
@@ -6586,7 +6579,7 @@ fn row_launch_work(
             ))
         }
         RowPriceSpec::GatedRead(spec, opts) => {
-            let plan = gated_read_launch_plan(spec, opts.has_hooks, *facts)?;
+            let plan = gated_read_launch_plan(spec, opts, *facts)?;
             let w = f64::from(spec.ways);
             let io_e = f64::from(spec.io_dtype.element_bytes());
             let up_e = f64::from(spec.up_dtype.element_bytes());
@@ -6632,7 +6625,21 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, 0, (spec.ways * 4 + 32).min(128)))
+            let runtime_v =
+                gated_read_runtime_vec_elems(spec, opts, plan.threads_per_block, cols, *facts);
+            let cot_packed = if runtime_v > 1
+                && let Some(cot_bpe) = opts.cotangent_out_bytes_per_elem
+            {
+                (spec.ways * spec.io_dtype.element_bytes() + cot_bpe) * runtime_v / 4
+            } else {
+                0
+            };
+            let live_regs = if cot_packed > 0 {
+                (48 + opts.cotangent_narrow_out_slots + cot_packed).min(facts.thread_registers)
+            } else {
+                (spec.ways * 4 + 32).min(128)
+            };
+            Ok((work, i64::from(rows), plan.threads_per_block, 0, live_regs))
         }
         RowPriceSpec::BlockQuantize {
             spec,
@@ -6883,7 +6890,7 @@ fn row_launch_work(
             };
             Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 48))
         }
-        RowPriceSpec::RowMap { spec, io_bytes, row_sums, ops } => {
+        RowPriceSpec::RowMap { spec, opts } => {
             let plan = derive_row_launch_plan(
                 ReductionIoDType::Bf16,
                 spec.row_width_hint,
@@ -6892,21 +6899,22 @@ fn row_launch_work(
                 spec.threads_per_block,
                 *facts,
             )?;
-            let rs = f64::from(row_sums);
-            let device_bytes = elems * f64::from(io_bytes.max(4)) + r * rs * 4.0;
-            let smem = row_map_smem_bytes(row_sums as usize, plan.warps_per_block, facts.max_smem_bytes)?;
-            let multi_warp_red = row_sums > 0 && plan.warps_per_block > 1;
+            let (_, live_regs) = row_map_vec_width_and_regs(opts, plan.threads_per_block, *facts);
+            let rs = f64::from(opts.row_sums);
+            let device_bytes = elems * f64::from(opts.io_bytes.max(4)) + r * rs * 4.0;
+            let smem = row_map_smem_bytes(opts.row_sums as usize, plan.warps_per_block, facts.max_smem_bytes)?;
+            let multi_warp_red = opts.row_sums > 0 && plan.warps_per_block > 1;
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes: if multi_warp_red { warp_reduce_smem(r, plan.warps_per_block, rs) } else { 0.0 },
-                operations: elems * f64::from(ops.max(1)),
-                shuffles: if row_sums > 0 { warp_reduce_shuffles(r, plan.threads_per_block, rs) } else { 0.0 },
+                operations: elems * f64::from(opts.ops.max(1)),
+                shuffles: if opts.row_sums > 0 { warp_reduce_shuffles(r, plan.threads_per_block, rs) } else { 0.0 },
                 whole_reductions: if multi_warp_red { r } else { 0.0 },
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, smem, 40))
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, live_regs))
         }
         RowPriceSpec::TopKMask(spec) => {
             let plan = validate_top_k_mask_spec(spec, *facts)?;
@@ -7104,9 +7112,22 @@ fn row_candidate_warps(
         RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
             if row_norm_fwd_warp_per_row(rn, opts) =>
         {
-            [1u32, 2, 4, 8]
+            // Below `min_occ_warps` per CTA, `resident_blocks` caps SM thread occupancy below 100%
+            // (1-warp CTAs cap at 50% on sm80/90/100/103 and 33% on sm86/89/120). Order
+            // largest-first so equal-price WPR ties minimize CTA count (0 SMEM, 0 barriers).
+            let min_occ_warps = (facts.resident_threads / 32)
+                .div_ceil(facts.resident_blocks.max(1))
+                .min(16)
+                .min(max_warps);
+            let full_gpu = u64::from(rows)
+                >= u64::from(facts.multiprocessors).saturating_mul(u64::from(min_occ_warps));
+            [16u32, 8, 4, 2, 1]
                 .into_iter()
-                .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
+                .filter(|&w| {
+                    w <= max_warps
+                        && (w == 1 || rows >= w)
+                        && (!full_gpu || w >= min_occ_warps)
+                })
                 .collect()
         }
         RowPriceSpec::RowNorm { spec: rn, backward: true, fixed_ctas, opts }
@@ -7152,19 +7173,37 @@ fn row_candidate_warps(
         RowPriceSpec::MhcStreamMix(sm, _) => {
             pow2(cols.div_ceil(mhc_stream_mix_vec_elems(sm) * 32))
         }
-        RowPriceSpec::GatedRead(gr, opts) => {
-            let vlen = gated_read_vec_elems(gr, opts.has_hooks);
-            let width = if cols.is_multiple_of(vlen) { vlen } else { 1 };
-            pow2(cols.div_ceil(width * 32))
-        }
+        RowPriceSpec::GatedRead(gr, opts) => [1u32, 2, 4, 8, 16, 32]
+            .into_iter()
+            .filter(|&w| {
+                let width = gated_read_runtime_vec_elems(gr, opts, w * 32, cols, *facts);
+                w <= max_warps && w <= cols.div_ceil(width * 32).max(1)
+            })
+            .collect(),
         RowPriceSpec::BlockQuantize { spec: bq, .. } => {
             pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
+        }
+        RowPriceSpec::RowMap { opts, .. } => {
+            let (max_vlen, _) = row_map_vec_width_and_regs(opts, 32, *facts);
+            let max_runs_vec =
+                max_vlen > 1 && (cols.is_multiple_of(max_vlen) || !opts.has_parted_gt1);
+            [1u32, 2, 4, 8, 16, 32]
+                .into_iter()
+                .filter(|&w| {
+                    let (vlen, _) = row_map_vec_width_and_regs(opts, w * 32, *facts);
+                    let all_vec_rows = vlen > 1
+                        && (cols.is_multiple_of(vlen) || (rows <= 1 && !opts.has_parted_gt1));
+                    let active = if all_vec_rows { (cols / vlen).max(cols % vlen) } else { cols };
+                    w <= max_warps
+                        && (w == 1 || !max_runs_vec || vlen == max_vlen)
+                        && w <= active.div_ceil(32).max(1)
+                })
+                .collect()
         }
         RowPriceSpec::MixedSources(..)
         | RowPriceSpec::Router(..)
         | RowPriceSpec::GatherRow(_)
         | RowPriceSpec::RowChain(_)
-        | RowPriceSpec::RowMap { .. }
         | RowPriceSpec::TopKMask(_) => pow2(cols.div_ceil(32)),
     }
 }
@@ -7183,26 +7222,56 @@ pub fn cheapest_row_spec(
         return Ok(spec);
     }
     let candidates = row_candidate_warps(spec, rows, cols, facts);
-    let own = row_launch_work(spec, rows, cols, facts).and_then(|(work, programs, threads, shared, live_regs)| {
-        let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
-        let key = score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, rank_key)
-            .map_err(RowSpecError::Legalize)?;
-        Ok((threads, key))
-    });
-    let (mut least, mut best) = match own {
-        Ok((threads, key)) if candidates.is_empty() || candidates.contains(&(threads / 32)) => {
-            (key, Ok(spec.with_threads(threads)))
+    let prefer_candidate_order = matches!(
+        spec,
+        RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
+            if row_norm_fwd_warp_per_row(rn, opts)
+    ) && !candidates.is_empty();
+    let (mut least, mut best) = if prefer_candidate_order {
+        (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock))
+    } else {
+        let own = row_launch_work(spec, rows, cols, facts).and_then(
+            |(work, programs, threads, shared, live_regs)| {
+                let resident =
+                    rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
+                let key = score_launch(
+                    facts,
+                    "rows",
+                    work,
+                    (programs, resident, threads, shared),
+                    live_regs,
+                    rank_key,
+                )
+                .map_err(RowSpecError::Legalize)?;
+                Ok((threads, key))
+            },
+        );
+        match own {
+            Ok((threads, key)) if candidates.is_empty() || candidates.contains(&(threads / 32)) => {
+                (key, Ok(spec.with_threads(threads)))
+            }
+            Ok(_) => (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock)),
+            Err(err) => (f64::INFINITY, Err(err)),
         }
-        Ok(_) => (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock)),
-        Err(err) => (f64::INFINITY, Err(err)),
     };
+    let mut first_err = None;
     for warps in candidates {
         let threads = warps * 32;
         let candidate = spec.with_threads(threads);
-        let Ok(key) = row_plan_rank_key(candidate, rows, cols, facts) else { continue };
-        if key < least {
-            (least, best) = (key, Ok(candidate));
+        match row_plan_rank_key(candidate, rows, cols, facts) {
+            Ok(key) if key < least => (least, best) = (key, Ok(candidate)),
+            Ok(_) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
+    }
+    if best.is_err() && prefer_candidate_order
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
     best
 }
@@ -8524,17 +8593,69 @@ mod tests {
                 threads_per_block: tpb,
                 row_width_hint: 2560,
             },
-            io_bytes: 8,
-            row_sums,
-            ops: 6,
+            opts: RowMapPriceOpts { io_bytes: 8, row_sums, ops: 6, ..Default::default() },
         };
         let rm_best = cheapest_row_spec(rm_spec(0, 1), 1024, 2560, &sm103).unwrap();
         assert!(rm_best.requested_threads() >= 32);
-        let (rm_w32, _, _, rm_sm32, _) = row_launch_work(rm_spec(32, 4), 16, 2560, &sm103).unwrap();
+        let (rm_w32, _, _, rm_sm32, rm_regs32) = row_launch_work(rm_spec(32, 4), 16, 2560, &sm103).unwrap();
         let (rm_w512, _, _, rm_sm512, _) = row_launch_work(rm_spec(512, 4), 16, 2560, &sm103).unwrap();
-        assert_eq!((rm_sm32, rm_w32.shared_bytes, rm_w32.whole_reductions), (0, 0.0, 0.0));
+        assert_eq!((rm_sm32, rm_w32.shared_bytes, rm_w32.whole_reductions, rm_regs32), (0, 0.0, 0.0, 44));
         assert_eq!((rm_sm512, rm_w512.whole_reductions), (256, 16.0));
         assert!(rm_w512.shared_bytes > 0.0);
+        // Pointwise BF16 `row_map` shares `row_map_vec_width_and_regs` with pricing: a 256-col
+        // 8-wide map has 32 active vector lanes (1 warp max, never 8), while scalar tails and
+        // `RowSums` keep full column-level warp candidates and honest register estimates.
+        {
+            use crate::codegen::hooks::{Builder, Index};
+            use crate::codegen::rows::row_map::{RowMapOut, row_map_price_opts};
+            let mut b = Builder::new(0);
+            let s0 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let s1 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let y = b.binary(Binary::Mul, s0, s1).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            let prog = b.finish().unwrap();
+            let vec_opts = row_map_price_opts(&prog, &[RowMapOut::Row(HookDtype::Bf16)]);
+            let rs_opts = row_map_price_opts(&prog, &[RowMapOut::RowSums { count: 1, dtype: HookDtype::Bf16 }]);
+            let mut bp = Builder::new(0);
+            let ps0 = bp.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let ps1 = bp.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let pa = bp.binary(Binary::Add, ps0, ps1).unwrap();
+            let pb = bp.binary(Binary::Sub, ps0, ps1).unwrap();
+            bp.output(pa, HookDtype::Bf16).unwrap();
+            bp.output(pb, HookDtype::Bf16).unwrap();
+            let pprog = bp.finish().unwrap();
+            let parted_opts = row_map_price_opts(&pprog, &[RowMapOut::Parted { parts: 2, dtype: HookDtype::Bf16 }]);
+            let make_rm = |cols, opts| RowPriceSpec::RowMap {
+                spec: RowMapSpec {
+                    target_sm: TargetSm::Sm103a,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: cols,
+                },
+                opts,
+            };
+            assert_eq!(row_candidate_warps(make_rm(256, vec_opts), 1024, 256, &sm103), vec![1]);
+            assert_eq!(cheapest_row_spec(make_rm(256, vec_opts), 1024, 256, &sm103).unwrap().requested_threads(), 32);
+            // Odd rows at 260 cols have 520-byte stride (8 mod 16) and fall back to scalar; row 0 alone vectorizes.
+            assert_eq!(row_candidate_warps(make_rm(260, vec_opts), 1024, 260, &sm103), vec![1, 2, 4, 8]);
+            assert_eq!(row_candidate_warps(make_rm(260, vec_opts), 1, 260, &sm103), vec![1]);
+            // Multi-part `Parted` requires `cols % vlen == 0` even on a single row.
+            assert_eq!(row_candidate_warps(make_rm(256, parted_opts), 1024, 256, &sm103), vec![1]);
+            assert_eq!(row_candidate_warps(make_rm(260, parted_opts), 1, 260, &sm103), vec![1, 2, 4, 8]);
+            assert_eq!(row_candidate_warps(make_rm(264, vec_opts), 1024, 264, &sm103), vec![1, 2]);
+            assert_eq!(row_candidate_warps(make_rm(5, vec_opts), 1024, 5, &sm103), vec![1]);
+            assert_eq!(row_candidate_warps(make_rm(256, rs_opts), 1024, 256, &sm103), vec![1, 2, 4, 8]);
+            assert_eq!(row_candidate_warps(make_rm(2048, vec_opts), 1024, 2048, &sm103), vec![1, 2, 4, 8]);
+            // At 512t `target_thread_reg_budget` is 64 < 93 regs required for `v = 8`, capping vectorized warps at 8.
+            assert_eq!(row_candidate_warps(make_rm(8192, vec_opts), 1024, 8192, &sm103), vec![1, 2, 4, 8]);
+            let (_, _, _, _, vec_regs) =
+                row_launch_work(make_rm(256, vec_opts).with_threads(32), 1024, 256, &sm103).unwrap();
+            let (_, _, _, _, rs_regs) =
+                row_launch_work(make_rm(256, rs_opts).with_threads(32), 1024, 256, &sm103).unwrap();
+            assert_eq!(vec_regs, row_map_vec_width_and_regs(vec_opts, 32, sm103).1);
+            assert!(vec_regs > 40 && rs_regs == 41);
+        }
         assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
         assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
         assert!(w_anch.device_bytes > w_plain.device_bytes, "anchored+shifted must include bias and state bytes");
@@ -8982,21 +9103,26 @@ mod tests {
         assert!(bias_fwd.single_reg_at_cols(132));
         assert!(!bias_fwd.single_reg_at_cols(130));
         let gr_spec = GatedReadSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::Bf16,
-            up_dtype: ReductionIoDType::Bf16,
-            out_dtype: ReductionIoDType::Bf16,
-            ways: 4,
-            run_cols: 0,
-            backward: false,
-            has_other: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 0,
-            row_width_hint: 0,
+            target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16, out_dtype: ReductionIoDType::Bf16,
+            ways: 4, run_cols: 0, backward: false, has_other: false,
+            accurate: false, uses_pdl: false, threads_per_block: 0, row_width_hint: 0,
         };
+        let gr_bwd_spec = GatedReadSpec { backward: true, ..gr_spec };
         let gr_bare_opts = GatedReadPriceOpts::default();
         let gr_hook_opts = GatedReadPriceOpts { has_hooks: true, ..GatedReadPriceOpts::default() };
+        let gr_f32_cot_opts = GatedReadPriceOpts {
+            has_hooks: true,
+            cotangent_out_bytes_per_elem: Some(4),
+            cotangent_vec_max_bytes: 4,
+            ..GatedReadPriceOpts::default()
+        };
+        let gr_unvec_opts = GatedReadPriceOpts {
+            has_hooks: true,
+            cotangent_out_bytes_per_elem: Some(1),
+            cotangent_unvectorizable: true,
+            ..GatedReadPriceOpts::default()
+        };
         assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_bare_opts), 64, 256, &sm103), vec![1]);
         assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_bare_opts), 64, 255, &sm103).contains(&8));
         let (gr_bare_chosen, gr_bare_s) =
@@ -9007,19 +9133,30 @@ mod tests {
             gr_bare_s,
             "unpinned row_plan_seconds must match emitted 1-warp GatedRead geometry"
         );
-        let (gr_hook_chosen, gr_hook_s) =
-            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103).unwrap();
-        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103).contains(&8));
+        // Hooked BF16 `streams_prologue` keeps 8-wide vectorization (`vec![1]`), F32 cotangent uses
+        // 4-wide (`vec![1, 2]`), and non-float (`unvectorizable`) falls back to scalar (`contains(&8)`).
+        assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103), vec![1]);
+        assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_bwd_spec, gr_f32_cot_opts), 512, 256, &sm103), vec![1, 2]);
+        let (gr_unvec_chosen, gr_unvec_s) =
+            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_bwd_spec, gr_unvec_opts), 512, 256, &sm103).unwrap();
+        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_bwd_spec, gr_unvec_opts), 512, 256, &sm103).contains(&8));
         assert_eq!(
-            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103).unwrap(),
-            gr_hook_s,
-            "unpinned hooked GatedRead quote must match its resolved geometry ({gr_hook_chosen:?})"
+            row_plan_seconds(RowPriceSpec::GatedRead(gr_bwd_spec, gr_unvec_opts), 512, 256, &sm103).unwrap(),
+            gr_unvec_s,
+            "unpinned scalar hooked GatedRead quote must match its resolved geometry ({gr_unvec_chosen:?})"
         );
+        // Non-divisible `cols = 255` takes scalar fallback (`runtime_vec = 1`) and must NOT charge
+        // packed cotangent registers, whereas divisible `cols = 256` charges packed registers.
+        let (_, _, _, _, regs_256) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, gr_f32_cot_opts), 512, 256, &sm103).unwrap();
+        let (_, _, _, _, regs_255) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, gr_f32_cot_opts), 512, 255, &sm103).unwrap();
+        assert!(regs_256 > regs_255, "divisible cols must bill packed cotangent regs while scalar fallback does not ({regs_256} vs {regs_255})");
+        assert_eq!(regs_255, 48);
         // Independent byte-traffic witness: backward BF16 `[512, 256]` (4 streams) replacing the
         // `[512, 1024]` `d_streams` store with a `[512, 256]` BF16 `Row` cotangent output saves
         // exactly `512 * 256 * (4 - 1) * 2 = 786,432 B`, while adding a `[512, 4, 256]` `Parted`
         // residual side + `Parted` BF16 output charges the exact side read (`+1,048,576 B`).
-        let gr_bwd_spec = GatedReadSpec { backward: true, ..gr_spec };
         let (bare_bwd_work, _, _, _, _) =
             row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, gr_bare_opts), 512, 256, &sm103).unwrap();
         let elems = 512.0 * 256.0;
@@ -9214,9 +9351,9 @@ mod tests {
             row_launch_work(RowPriceSpec::Sinkhorn(sink_h4_spec), 1024, 16, &b200_opt64).unwrap();
         assert_eq!(rows_resident(&b200_opt64, opt64_threads, opt64_smem, opt64_regs).unwrap(), 3);
 
-        // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use zero-SMEM multi-row
-        // warp-per-row (<= 256 threads, NEVER 1024 threads with 1008 idle lanes), and narrow
-        // backward must cap to 1 active warp (32 threads).
+        // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use multi-warp zero-SMEM
+        // warp-per-row (2..16 warps/CTA, never 1-warp 50%-occ CTAs or 1024t), and narrow backward
+        // must pick multi-warp WPR (2..8 warps/CTA).
         let narrow_gated = RowNormSpec {
             gate_form: crate::codegen::rows::plan::GateForm::GateAfter,
             row_width_hint: 128,
@@ -9236,14 +9373,51 @@ mod tests {
         .unwrap();
         let fwd_threads = fwd_narrow.requested_threads();
         assert!(
-            (32..=256).contains(&fwd_threads),
-            "narrow 128-col gated RMSNorm must stay within 1..8 warps/CTA, got {fwd_threads}"
+            (64..=512).contains(&fwd_threads),
+            "narrow 128-col gated RMSNorm must pick multi-warp WPR (2..16 warps/CTA), got {fwd_threads}"
         );
         let (_, fwd_progs, _, fwd_smem, fwd_regs) =
             row_launch_work(fwd_narrow, 133_120, 128, &h100).unwrap();
         assert_eq!(fwd_smem, 0);
         assert!(fwd_regs > 0);
         assert_eq!(fwd_progs, i64::from(133_120u32.div_ceil(fwd_threads / 32)));
+
+        // High-row QK-norm (`q [270336, 128]`, `k [67584, 128]` BF16) must pack 16 warps/CTA
+        // (512t, 100% occupancy) on B300/H100/A10 instead of launching 50%-occ 32-thread CTAs,
+        // while tiny decode grids (`[32, 128]`) keep 1 warp/CTA to spread across SMs.
+        for sm in [TargetSm::Sm103a, TargetSm::Sm90a, TargetSm::Sm86] {
+            let sm_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let qk_spec = RowPriceSpec::RowNorm {
+                spec: rms_norm_spec(sm, 128),
+                backward: false,
+                fixed_ctas: None,
+                opts: RowNormPriceOpts::default(),
+            };
+            for rows in [270_336u32, 67_584] {
+                let chosen = cheapest_row_spec(qk_spec, rows, 128, &sm_facts).unwrap();
+                let tpb = chosen.requested_threads();
+                assert_eq!(tpb, 512, "{sm:?} rows={rows} QK-norm must pack 16 warps/CTA, got {tpb}");
+                let (_, progs, _, smem, regs) = row_launch_work(chosen, rows, 128, &sm_facts).unwrap();
+                let occ = rows_resident(&sm_facts, tpb, smem, regs).unwrap() * i64::from(tpb);
+                assert_eq!(occ, i64::from(sm_facts.resident_threads), "{sm:?} rows={rows} must hit 100% occ");
+                assert_eq!(progs, i64::from(rows.div_ceil(16)));
+            }
+            let decode = cheapest_row_spec(qk_spec, 32, 128, &sm_facts).unwrap();
+            assert_eq!(decode.requested_threads(), 32, "{sm:?} 32-row decode must keep 1 warp/CTA");
+            // Even when the planner default (`64t` for `cols=256`) is eligible, largest-first tie
+            // breaking packs 16 warps/CTA to minimize CTA dispatch count.
+            let qk256 = RowPriceSpec::RowNorm {
+                spec: rms_norm_spec(sm, 256),
+                backward: false,
+                fixed_ctas: None,
+                opts: RowNormPriceOpts::default(),
+            };
+            assert_eq!(
+                cheapest_row_spec(qk256, 32_768, 256, &sm_facts).unwrap().requested_threads(),
+                512,
+                "{sm:?} 256-col WPR must break ties toward 512t even when default 64t is eligible"
+            );
+        }
 
         let bwd_narrow = cheapest_row_spec(
             RowPriceSpec::RowNorm {
