@@ -734,7 +734,7 @@ fn norm_kernel_name(
         &format!("rime_rows_{}_{}_{}", spec.kind.tag(), dir, spec.io_dtype.tag()),
         &spec_key,
         spec.target_sm,
-        true,
+        !backward,
     )
 }
 

@@ -2447,7 +2447,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             ],
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("relu_sq".into()))],
-            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
@@ -2462,7 +2462,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             ],
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("bias_residual_add".into()))],
-            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
@@ -3616,7 +3616,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
                 ("tiled_scales".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
