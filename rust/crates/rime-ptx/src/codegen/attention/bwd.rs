@@ -2743,6 +2743,31 @@ fn emit_bwd_cached_kids_pair(body: &mut Vec<String>, off: u32, base_col: u32) {
     ));
 }
 
+/// Computes `%r_kv_tok = %r_kv_w + %r_kv_col + col_off` and (when `cut`) supplies key doc ID in `%r_sf_kid`
+/// from the already-loaded cached `v2.b32` pair (`%r_sf_kid`/`%r_sf_b`) or `surface::emit_key_id`.
+fn emit_bwd_col_tok_and_key_id(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    col_off: u32,
+    cut: bool,
+    cached_key_ids: Option<CachedKeyIds>,
+    col_delta: u32,
+) {
+    body.push("add.u32 %r_kv_tok, %r_kv_w, %r_kv_col;".into());
+    if col_off > 0 {
+        body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
+    }
+    if cut {
+        if cached_key_ids.is_some() {
+            if col_delta == 1 {
+                body.push("mov.u32 %r_sf_kid, %r_sf_b;".into());
+            }
+        } else {
+            surface::emit_key_id(body, spec, "0", "%r_kv_tok");
+        }
+    }
+}
+
 /// Whether a Blackwell backward kernel uses the unified 64-bit tile visibility mask `(%r_vm0, %r_vm1)`
 /// (eliminating per-element causal/bounds/span/doc checks and global `key_ids` loads inside softmax).
 fn bwd_uses_fast_vis(spec: &AttentionCodegenSpec) -> bool {
@@ -7279,19 +7304,7 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
             for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
                 let col_off = base_col + col_delta;
                 if cut || spec.surface.bias.is_some() || spec.surface.dropout.is_some() || columns {
-                    body.push("add.u32 %r_kv_tok, %r_kv_w, %r_kv_col;".into());
-                    if col_off > 0 {
-                        body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
-                    }
-                    if cut {
-                        if cached_key_ids.is_some() {
-                            if col_delta == 1 {
-                                body.push("mov.u32 %r_sf_kid, %r_sf_b;".into());
-                            }
-                        } else {
-                            surface::emit_key_id(body, spec, "0", "%r_kv_tok");
-                        }
-                    }
+                    emit_bwd_col_tok_and_key_id(body, spec, col_off, cut, cached_key_ids, col_delta);
                 }
                 for (q_reg, slot, idx, lse_reg, neg_lse_reg, drow_reg) in [
                     ("%r_q_tok", "0", top_r, "%f_lse0", "%f_neg_lse0", "%f_drow0"),
@@ -8848,9 +8861,12 @@ fn emit_hopper_bwd_phase1_p(
         for g in 0..s_groups {
             let base_col = g * 8;
             let r0 = g * 4;
-            if !cut && fuse_lse && !spec.keeps_tail() {
+            if !cut && fuse_lse {
                 for (idx, lse_reg) in [(r0, "%f_lse0"), (r0 + 1, "%f_lse0"), (r0 + 2, "%f_lse1"), (r0 + 3, "%f_lse1")] {
                     body.push(format!("fma.rn.f32 %f_s{idx}, %f_s{idx}, %f_scale, {lse_reg};"));
+                }
+                for (idx, slot) in [(r0, "0"), (r0 + 1, "0"), (r0 + 2, "1"), (r0 + 3, "1")] {
+                    surface::emit_lse_tail(body, spec, slot, &format!("%f_s{idx}"));
                 }
                 for idx in r0..r0 + 4 {
                     body.push(format!("{ex2} %f_s{idx}, %f_s{idx};"));
@@ -8863,19 +8879,7 @@ fn emit_hopper_bwd_phase1_p(
             for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
                 let col_off = base_col + col_delta;
                 if cut || !fuse_lse {
-                    body.push("add.u32 %r_kv_tok, %r_kv_w, %r_kv_col;".into());
-                    if col_off > 0 {
-                        body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
-                    }
-                    if cut {
-                        if cached_key_ids.is_some() {
-                            if col_delta == 1 {
-                                body.push("mov.u32 %r_sf_kid, %r_sf_b;".into());
-                            }
-                        } else {
-                            surface::emit_key_id(body, spec, "0", "%r_kv_tok");
-                        }
-                    }
+                    emit_bwd_col_tok_and_key_id(body, spec, col_off, cut, cached_key_ids, col_delta);
                 }
                 for (q_reg, slot, idx, lse_reg) in [
                     ("%r_q_tok", "0", top_r, "%f_lse0"),
@@ -8883,13 +8887,9 @@ fn emit_hopper_bwd_phase1_p(
                 ] {
                     if !cut {
                         let dst = format!("%f_s{idx}");
-                        if fuse_lse {
-                            body.push(format!("fma.rn.f32 {dst}, {dst}, %f_scale, {lse_reg};"));
-                        } else {
-                            body.push(format!("mul.rn.f32 {dst}, {dst}, %f_scale;"));
-                            surface::emit_bias(body, spec, slot, "%r_kv_tok", &dst);
-                            body.push(format!("sub.f32 {dst}, {dst}, {lse_reg};"));
-                        }
+                        body.push(format!("mul.rn.f32 {dst}, {dst}, %f_scale;"));
+                        surface::emit_bias(body, spec, slot, "%r_kv_tok", &dst);
+                        body.push(format!("sub.f32 {dst}, {dst}, {lse_reg};"));
                         surface::emit_lse_tail(body, spec, slot, &dst);
                         body.push(format!("{ex2} {dst}, {dst};"));
                         continue;

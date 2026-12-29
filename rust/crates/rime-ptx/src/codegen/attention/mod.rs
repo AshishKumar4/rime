@@ -13437,38 +13437,97 @@ pub(crate) mod tests {
             box_cols: d as u32,
             elem_bytes: 2,
         };
-        let mut fwd5_lse = Vec::new();
-        let mut fwd5_tail = Vec::new();
-        let mut got_o5 = Vec::new();
-        for (sm, tag) in [(TargetSm::Sm90a, "Hopper cached kids"), (TargetSm::Sm103a, "Sm103a doc_ids")] {
-            let fwd5_spec = make_spec(format!("rime_attn_doc_ids_fwd_{sm:?}"), sm, AttentionDirection::Forward, 64, 1, doc_ids_surf);
-            let k_fwd5 = emit_attention_ptx(&fwd5_spec).unwrap();
-            let res = run_ptx_grid_3d(
-                &k_fwd5.ptx_text,
-                [2, 1, 1],
-                k_fwd5.threads_per_block,
-                k_fwd5.smem_bytes,
-                &[
-                    ("tmap_q", tma5(0, sq5)), ("tmap_k", tma5(1, skv5)), ("tmap_v", tma5(2, skv5)),
-                    ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
-                    ("ptr_span_start", ParamVal::Buf(6)), ("ptr_span_end", ParamVal::Buf(7)),
-                    ("ptr_query_ids", ParamVal::Buf(8)), ("ptr_key_ids", ParamVal::Buf(9)),
-                    ("seq_q", ParamVal::U32(sq5 as u32)), ("seq_kv", ParamVal::U32(skv5 as u32)), ("scale_log2e", ParamVal::F32(scale_log2e)),
-                ],
-                vec![
-                    bf16_bytes(&q5), bf16_bytes(&k5), bf16_bytes(&v5),
-                    nan_bytes(sq5 * d), nan_bytes(sq5), nan_bytes(sq5),
-                    s32_bytes(&s0_5), s32_bytes(&s1_5), s32_bytes(&qids5), s32_bytes(&kids5),
-                ],
-            );
-            let o = read_f32s(&res.buffers[3]);
-            check_blocks(&format!("{tag} O"), &o, &ref_o5, &active_blocks, 2e-2);
-            if sm == TargetSm::Sm90a {
-                got_o5 = o;
-                fwd5_lse = res.buffers[4].clone();
-                fwd5_tail = res.buffers[5].clone();
+        let fwd5_spec = make_spec("rime_attn_doc_ids_cached_fwd_sm90a".into(), TargetSm::Sm90a, AttentionDirection::Forward, 64, 1, doc_ids_surf);
+        let k_fwd5 = emit_attention_ptx(&fwd5_spec).unwrap();
+        let fwd5_res = run_ptx_grid_3d(
+            &k_fwd5.ptx_text,
+            [2, 1, 1],
+            k_fwd5.threads_per_block,
+            k_fwd5.smem_bytes,
+            &[
+                ("tmap_q", tma5(0, sq5)), ("tmap_k", tma5(1, skv5)), ("tmap_v", tma5(2, skv5)),
+                ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                ("ptr_span_start", ParamVal::Buf(6)), ("ptr_span_end", ParamVal::Buf(7)),
+                ("ptr_query_ids", ParamVal::Buf(8)), ("ptr_key_ids", ParamVal::Buf(9)),
+                ("seq_q", ParamVal::U32(sq5 as u32)), ("seq_kv", ParamVal::U32(skv5 as u32)), ("scale_log2e", ParamVal::F32(scale_log2e)),
+            ],
+            vec![
+                bf16_bytes(&q5), bf16_bytes(&k5), bf16_bytes(&v5),
+                nan_bytes(sq5 * d), nan_bytes(sq5), nan_bytes(sq5),
+                s32_bytes(&s0_5), s32_bytes(&s1_5), s32_bytes(&qids5), s32_bytes(&kids5),
+            ],
+        );
+        let got_o5 = read_f32s(&fwd5_res.buffers[3]);
+        check_blocks("Hopper cached kids O", &got_o5, &ref_o5, &active_blocks, 2e-2);
+        let (fwd5_lse, fwd5_tail) = (fwd5_res.buffers[4].clone(), fwd5_res.buffers[5].clone());
+
+        // Blackwell `fwd_sparse_meta` (`block_q=128`, `bits+ids`) witness exercising `L_SM_MIXED_DOC`,
+        // zero-half skips (`L_SM_MIXED_SKIP_{0,1}`) with matching doc IDs inside the zeroed halves,
+        // predicated `or.b32` filtering of swapped doc IDs in the active halves, and batched `emit_p_chunk`.
+        let kw5 = skv5 / 32;
+        let mut kids5_meta = kids5.clone();
+        kids5_meta[4] = 1;
+        kids5_meta[36] = 0;
+        let mut kbits5_meta = vec![0i32; kw5 * sq5];
+        let mut ref_o5_meta = vec![0.0f64; sq5 * d];
+        for qi in 0..sq5 {
+            let mut peak = f64::NEG_INFINITY;
+            let mut scores = vec![f64::NEG_INFINITY; skv5];
+            for ki in 0..skv5 {
+                let bit_on = if qi < 32 {
+                    ki < 32
+                } else if qi < 64 {
+                    (32..64).contains(&ki)
+                } else {
+                    ki < 128
+                };
+                if bit_on {
+                    kbits5_meta[(ki / 32) * sq5 + qi] |= 1i32 << (ki % 32);
+                }
+                if bit_on && qids5[qi] == kids5_meta[ki] {
+                    let dot: f64 = (0..d).map(|j| f64::from(q5[qi * d + j]) * f64::from(k5[ki * d + j])).sum();
+                    scores[ki] = dot * scale;
+                    peak = peak.max(scores[ki]);
+                }
+            }
+            let probs: Vec<f64> = scores.iter().map(|&s| if s.is_finite() { (s - peak).exp() } else { 0.0 }).collect();
+            let denom: f64 = probs.iter().sum();
+            for ki in 0..skv5 {
+                let p = probs[ki] / denom;
+                if p != 0.0 {
+                    for j in 0..d {
+                        ref_o5_meta[qi * d + j] += p * f64::from(v5[ki * d + j]);
+                    }
+                }
             }
         }
+        let meta_surf = AttentionSurface {
+            spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+            ..doc_ids_surf
+        };
+        let fwd5_bw_spec = make_spec("rime_attn_doc_ids_meta_fwd_sm103a".into(), TargetSm::Sm103a, AttentionDirection::Forward, 128, 1, meta_surf);
+        let k_fwd5_bw = emit_attention_ptx(&fwd5_bw_spec).unwrap();
+        let tma5_q128 = ParamVal::Tma3d { buf: 0, batches: 1, rows: sq5 as u32, cols: d as u32, box_rows: 128, box_cols: d as u32, elem_bytes: 2 };
+        let fwd5_bw_res = run_ptx_grid_3d(
+            &k_fwd5_bw.ptx_text,
+            [1, 1, 1],
+            k_fwd5_bw.threads_per_block,
+            k_fwd5_bw.smem_bytes,
+            &[
+                ("tmap_q", tma5_q128), ("tmap_k", tma5(1, skv5)), ("tmap_v", tma5(2, skv5)),
+                ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                ("ptr_span_start", ParamVal::Buf(6)), ("ptr_span_end", ParamVal::Buf(7)),
+                ("ptr_key_bits", ParamVal::Buf(8)), ("ptr_query_ids", ParamVal::Buf(9)), ("ptr_key_ids", ParamVal::Buf(10)),
+                ("seq_q", ParamVal::U32(sq5 as u32)), ("seq_kv", ParamVal::U32(skv5 as u32)),
+                ("scale_log2e", ParamVal::F32(scale_log2e)), ("key_words", ParamVal::U32(kw5 as u32)),
+            ],
+            vec![
+                bf16_bytes(&q5), bf16_bytes(&k5), bf16_bytes(&v5),
+                nan_bytes(sq5 * d), nan_bytes(sq5), nan_bytes(sq5),
+                s32_bytes(&s0_5), s32_bytes(&s1_5), s32_bytes(&kbits5_meta), s32_bytes(&qids5), s32_bytes(&kids5_meta),
+            ],
+        );
+        check_blocks("Sm103a fwd_sparse_meta O", &read_f32s(&fwd5_bw_res.buffers[3]), &ref_o5_meta, &active_blocks, 2e-2);
         let d_row5: Vec<f32> = (0..sq5).map(|qi| (0..d).map(|j| got_o5[qi * d + j] * do5[qi * d + j]).sum()).collect();
         let bwd5_hp_spec = make_spec("rime_attn_doc_ids_cached_bwd_sm90a".into(), TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 64, 1, doc_ids_surf);
         let k_bwd5_hp = emit_attention_ptx(&bwd5_hp_spec).unwrap();
