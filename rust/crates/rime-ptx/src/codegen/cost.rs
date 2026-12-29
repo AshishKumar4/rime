@@ -6778,10 +6778,11 @@ fn row_launch_work(
             } else {
                 5.0 * work_copies
             };
-            let pr_shuffles = if pr_reg {
-                r * f64::from(threads / 32) * 5.0
-            } else if per_row_46 {
-                total_elems * 14.0
+            let pr_shuffles = if per_row_46 {
+                let warps = (threads / 32).max(1);
+                let w0_steps = if warps > 1 { warps.next_power_of_two().trailing_zeros() } else { 0 };
+                let row_red = warp_reduce_shuffles(r, threads, 1.0) + r * 32.0 * f64::from(w0_steps);
+                if pr_reg { row_red } else { row_red + total_elems * 14.0 }
             } else {
                 total_elems * 4.0 * work_copies
             };
@@ -6806,10 +6807,10 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.dual_orientation || tiled_tr || pr_reg {
+            // Every `per_row_46_mae` PTX kernel compiles both `L_FAST` and `L_P1`/`L_P2` in one
+            // `.entry`, so both runtime branches share one static register allocation (`64`).
+            let live_regs = if spec.dual_orientation || tiled_tr || per_row_46 {
                 64
-            } else if per_row_46 {
-                52
             } else {
                 40
             };
@@ -8591,17 +8592,19 @@ mod tests {
         let pr46_uncached = mk_pr46(pr46_base, 0);
         let (pr_wc, pr_pc, _, pr_smc, pr_rc) = row_launch_work(pr46_cached, 32, 2304, &sm103).unwrap();
         let (pr_wu, pr_pu, _, pr_smu, _) = row_launch_work(pr46_uncached, 32, 2304, &sm103).unwrap();
-        assert_eq!((pr_pc, pr_pu, pr_rc), (32, 32, 52));
+        assert_eq!((pr_pc, pr_pu, pr_rc), (32, 32, 64));
         assert_eq!(pr_smc, 16 + 2304 * 4);
         assert_eq!(pr_smu, 16);
         assert_eq!(pr_wc.l2_bytes, pr_wc.device_bytes);
         assert!(pr_wu.l2_bytes > pr_wc.l2_bytes, "uncached per_row_46_mae must charge Pass-2 reread");
-        // Register-resident (`cols <= threads * 16`, `cols % 16 == 0`): 0 SMEM cache, 64 regs, minimal shuffles.
+        // Register-resident (`cols <= threads * 16`, `cols % 16 == 0`): 0 SMEM cache, lane-accurate row shuffles.
         let (pr_wr, pr_pr, _, pr_smr, pr_rr) =
             row_launch_work(mk_pr46(pr46_base, 1152), 32, 1152, &sm103).unwrap();
+        let row_red_128t = 32.0 * (128.0 * 5.0 + 32.0 * 2.0);
         assert_eq!((pr_pr, pr_smr, pr_rr), (32, 16, 64));
         assert_eq!(pr_wr.l2_bytes, pr_wr.device_bytes);
-        assert!(pr_wr.shuffles < pr_wc.shuffles / 10.0);
+        assert_eq!(pr_wr.shuffles, row_red_128t);
+        assert_eq!(pr_wc.shuffles, row_red_128t + 32.0 * 2304.0 * 14.0);
         // Wide-hint kernel invoked at narrower `cols` retains the kernel's allocated SMEM bytes.
         let (_, _, _, pr_smw, pr_rw) = row_launch_work(pr46_cached, 32, 1152, &sm103).unwrap();
         assert_eq!((pr_smw, pr_rw), (16 + 2304 * 4, 64));

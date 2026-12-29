@@ -5114,7 +5114,7 @@ mod tests {
 
     #[test]
     fn extended_rows_mhc_row_map_block_quant_and_table_mixed_sources_emulator_witnesses() {
-        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Program, Unary};
 
         let sm = TargetSm::Sm100a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
@@ -5739,19 +5739,7 @@ mod tests {
                     }
                     (codes, scales, rscales)
                 };
-                let (pr_rows, pr_cols) = (3usize, 64usize);
-                let mut pr_x = vec![0f32; pr_rows * pr_cols];
-                for c in 0..pr_cols {
-                    pr_x[c] = bf16_to_f32(f32_to_bf16(if c < 16 {
-                        ((c as f32) - 7.5) * 0.45
-                    } else if c < 32 {
-                        if c == 16 { 4.0 } else { ((c % 5) as f32 - 2.0) * 0.35 }
-                    } else {
-                        (((c * 13 + 7) % 29) as f32 - 14.0) * 0.19
-                    }));
-                    pr_x[2 * pr_cols + c] = bf16_to_f32(f32_to_bf16((((c * 17 + 3) % 23) as f32 - 11.0) * 0.25));
-                }
-                let (want_c, want_s, want_r) = pr46_ref(&pr_x, pr_rows, pr_cols);
+                let pr_rows = 3usize;
                 let pr_spec = BlockQuantizeSpec {
                     format: BlockQuantFormat::NvFp4,
                     io_dtype: ReductionIoDType::Bf16,
@@ -5759,7 +5747,26 @@ mod tests {
                     threads_per_block: 64,
                     ..base_bq
                 };
-                for hint in [pr_cols as u32, 0u32] {
+                // Cover all 3 runtime paths at 64t: register-resident `L_FAST` (`D=64 <= 1024`),
+                // SMEM-cached slow path (`D=1056 > 1024`, `hint=1056`), and uncached two-pass
+                // slow path (`D=1056 > 1024`, `hint=0`), including NaN propagation on each.
+                for (c_width, hint, expect_smem) in [
+                    (64usize, 64u32, 16u32),
+                    (1056usize, 1056u32, 16 + 1056 * 4),
+                    (1056usize, 0u32, 16u32),
+                ] {
+                    let mut pr_x = vec![0f32; pr_rows * c_width];
+                    for c in 0..c_width {
+                        pr_x[c] = bf16_to_f32(f32_to_bf16(if c < 16 {
+                            ((c as f32) - 7.5) * 0.45
+                        } else if c < 32 {
+                            if c == 16 { 4.0 } else { ((c % 5) as f32 - 2.0) * 0.35 }
+                        } else {
+                            (((c * 13 + 7) % 29) as f32 - 14.0) * 0.19
+                        }));
+                        pr_x[2 * c_width + c] = bf16_to_f32(f32_to_bf16((((c * 17 + 3) % 23) as f32 - 11.0) * 0.25));
+                    }
+                    let (want_c, want_s, want_r) = pr46_ref(&pr_x, pr_rows, c_width);
                     let k_pr = emit_block_quantize_ptx_with_options(
                         pr_spec,
                         BlockQuantizeOptions { per_row_46_mae: true, row_width_hint: hint, ..Default::default() },
@@ -5767,6 +5774,7 @@ mod tests {
                     )
                     .unwrap();
                     audit_kernel_ir(&k_pr.module.kernels[0]).unwrap();
+                    assert_eq!(k_pr.smem_bytes, expect_smem, "per_row_46_mae D={c_width} hint={hint} smem mismatch");
                     let run_pr = |data: &[f32]| {
                         run_ptx_grid(
                             &k_pr.ptx_text,
@@ -5779,27 +5787,27 @@ mod tests {
                                 ("p_scales", ParamVal::Buf(2)),
                                 ("p_row_scales", ParamVal::Buf(3)),
                                 ("p_rows", ParamVal::U32(pr_rows as u32)),
-                                ("p_cols", ParamVal::U32(pr_cols as u32)),
+                                ("p_cols", ParamVal::U32(c_width as u32)),
                             ],
                             vec![
                                 bf16_bytes(data),
-                                vec![0u8; pr_rows * (pr_cols / 2)],
-                                vec![0u8; pr_rows * (pr_cols / 16)],
+                                vec![0u8; pr_rows * (c_width / 2)],
+                                vec![0u8; pr_rows * (c_width / 16)],
                                 vec![0u8; pr_rows * 4],
                             ],
                         )
                     };
                     let pr_res = run_pr(&pr_x);
-                    assert_eq!(read_f32s(&pr_res.buffers[3]), want_r, "per_row_46_mae hint={hint} row_scales mismatch");
-                    assert_eq!(pr_res.buffers[2], want_s, "per_row_46_mae hint={hint} scales mismatch");
-                    assert_eq!(pr_res.buffers[1], want_c, "per_row_46_mae hint={hint} codes mismatch");
-                    // Pass-1 bit-max propagates NaN into `row_scales` instead of silently dropping it.
+                    assert_eq!(read_f32s(&pr_res.buffers[3]), want_r, "per_row_46_mae D={c_width} hint={hint} row_scales mismatch");
+                    assert_eq!(pr_res.buffers[2], want_s, "per_row_46_mae D={c_width} hint={hint} scales mismatch");
+                    assert_eq!(pr_res.buffers[1], want_c, "per_row_46_mae D={c_width} hint={hint} codes mismatch");
                     let mut nan_x = pr_x.clone();
-                    nan_x[pr_cols + 5] = f32::NAN;
+                    nan_x[c_width + 5] = f32::NAN;
                     let nan_res = run_pr(&nan_x);
-                    assert!(read_f32s(&nan_res.buffers[3])[1].is_nan(), "per_row_46_mae hint={hint} must propagate NaN");
-                    assert_eq!(nan_res.buffers[2][pr_cols / 16], 0x7f, "per_row_46_mae hint={hint} NaN block scale must be E4M3 NaN");
+                    assert!(read_f32s(&nan_res.buffers[3])[1].is_nan(), "per_row_46_mae D={c_width} hint={hint} must propagate NaN");
+                    assert_eq!(nan_res.buffers[2][c_width / 16], 0x7f, "per_row_46_mae D={c_width} hint={hint} NaN block scale must be E4M3 NaN");
                 }
+                let pr_cols = 64usize;
                 // 2-part prologue (`(gate * up) * gamma[row] -> bf16`) fused with per_row_46_mae.
                 let mul_gamma_pro = {
                     let mut b = Builder::new(2);
