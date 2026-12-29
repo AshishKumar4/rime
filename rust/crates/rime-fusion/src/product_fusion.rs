@@ -816,9 +816,12 @@ fn try_fuse_batched_matmul(
                     check_set.insert(tid);
                 }
                 // Only unwrap a batched transpose when every unwrapped transpose in this layout
-                // variant is actually eliminated (neither read by `extra_ops` nor escaping).
+                // variant is actually eliminated (neither read by `a_val`/`b_val`/`extra_ops` nor escaping).
                 let all_dead = layout.trs.iter().all(|&(_, tv, _)| {
-                    !extra_ops.iter().any(|s| s.value == Some(tv)) && !index.escapes(tv, &check_set)
+                    tv != a_val
+                        && tv != b_val
+                        && !extra_ops.iter().any(|s| s.value == Some(tv))
+                        && !index.escapes(tv, &check_set)
                 });
                 if !all_dead {
                     continue;
@@ -1108,6 +1111,95 @@ pub(crate) const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str 
     }
 }
 
+/// Validates weight-only `W` (`b_shape`) and scale operand(s) (`sfb0`, plus `sfb1` when
+/// `b_parts == 2`) using `plan::weight_only_codes`, enforcing `K % 32 == 0` (`plan.rs:812-822`).
+/// Returns `(per_part_n, sfb0_val, next_idx)`.
+#[allow(clippy::too_many_arguments)]
+fn parse_weight_only_b_and_scales(
+    graph: &Graph,
+    scale_mode: GemmScaleMode,
+    mma_dtype: MmaDType,
+    b_shape: &crate::ir::Shape,
+    k: u64,
+    operands: &[ValueId],
+    idx: usize,
+    b_parts: u8,
+) -> Option<(u64, ValueId, usize)> {
+    if !matches!(mma_dtype, MmaDType::Bf16 | MmaDType::F16) || k == 0 || !k.is_multiple_of(32) {
+        return None;
+    }
+    let (code_bits, scale_block) = weight_only_codes(scale_mode);
+    let packed_k_div = u64::from(8 / code_bits);
+    let scale_blk = u64::from(scale_block);
+    let sv0 = *operands.get(idx)?;
+    let s0_sh = graph.value_shape(sv0);
+    let (w_dt_ok, sfb_dt_ok) = match scale_mode {
+        GemmScaleMode::WeightOnlyMxFp8 => (
+            matches!(b_shape.dtype, Dtype::F8E4M3Fn | Dtype::U8),
+            matches!(s0_sh.dtype, Dtype::F8E8M0Fnu | Dtype::U8),
+        ),
+        GemmScaleMode::WeightOnlyNvFp4 => (
+            b_shape.dtype == Dtype::U8,
+            matches!(s0_sh.dtype, Dtype::F8E4M3Fn | Dtype::U8),
+        ),
+        _ => return None,
+    };
+    let n = b_shape.dims[1];
+    if !w_dt_ok
+        || !sfb_dt_ok
+        || b_shape.dims[2].checked_mul(packed_k_div) != Some(k)
+        || s0_sh.dims.as_slice() != [b_shape.dims[0], n, k / scale_blk]
+    {
+        return None;
+    }
+    if b_parts == 2 {
+        let sv1 = *operands.get(idx + 1)?;
+        if graph.value_shape(sv1) != s0_sh {
+            return None;
+        }
+    }
+    Some((n, sv0, idx + usize::from(b_parts)))
+}
+
+/// Validates an optional `gather_mode="gathered_rows"` `S32` rank-1 operand at `operands[idx]`.
+fn parse_grouped_gather(
+    graph: &Graph,
+    operands: &[ValueId],
+    idx: usize,
+    gather_mode: GemmGatherMode,
+    a_rows: u64,
+) -> Option<(Option<ValueId>, u64, usize)> {
+    if gather_mode == GemmGatherMode::GatheredRows {
+        let gv = *operands.get(idx)?;
+        let g_sh = graph.value_shape(gv);
+        if g_sh.rank() != 1 || g_sh.dtype != Dtype::S32 {
+            return None;
+        }
+        Some((Some(gv), g_sh.dims[0], idx + 1))
+    } else {
+        Some((None, a_rows, idx))
+    }
+}
+
+/// Validates an optional `first=true` `S32[1]` bank-offset operand at `operands[idx]`.
+fn parse_grouped_first(
+    graph: &Graph,
+    operands: &[ValueId],
+    idx: usize,
+    first: bool,
+) -> Option<(Option<ValueId>, usize)> {
+    if first {
+        let fv = *operands.get(idx)?;
+        let f_sh = graph.value_shape(fv);
+        if f_sh.dims.as_slice() != [1] || f_sh.dtype != Dtype::S32 {
+            return None;
+        }
+        Some((Some(fv), idx + 1))
+    } else {
+        Some((None, idx))
+    }
+}
+
 /// Extracts dense or grouped matmul geometry from an unhooked, plain `rime.gemm` or
 /// `rime.grouped_gmm` composite so surrounding prologues/epilogues fuse through one pipeline.
 pub(crate) fn match_plain_gemm_composite(
@@ -1165,40 +1257,11 @@ fn match_gemm_composite_inner(
         let groups_u64 = validated_group_count(graph, offsets_val, Some((b_shape.dims[0], first)))?;
         let groups = u32::try_from(groups_u64).ok()?;
         let k = a_shape.dims[1];
-        let (n, sfb_val, mut idx) = if scale_mode.is_weight_only() {
-            // `plan.rs:812-822` requires BF16/F16 A and K % 32 == 0 for both weight-only modes;
-            // `weight_only_codes` owns code width and per-scale block depth (`16` vs `32`).
-            if !matches!(mma_dtype, MmaDType::Bf16 | MmaDType::F16)
-                || k == 0
-                || !k.is_multiple_of(32)
-            {
-                return None;
-            }
-            let (code_bits, scale_block) = weight_only_codes(scale_mode);
-            let packed_k_div = u64::from(8 / code_bits);
-            let scale_blk = u64::from(scale_block);
-            let sv = *node.operands.get(3)?;
-            let s_sh = graph.value_shape(sv);
-            let (w_dt_ok, sfb_dt_ok) = match scale_mode {
-                GemmScaleMode::WeightOnlyMxFp8 => (
-                    matches!(b_shape.dtype, Dtype::F8E4M3Fn | Dtype::U8),
-                    matches!(s_sh.dtype, Dtype::F8E8M0Fnu | Dtype::U8),
-                ),
-                GemmScaleMode::WeightOnlyNvFp4 => (
-                    b_shape.dtype == Dtype::U8,
-                    matches!(s_sh.dtype, Dtype::F8E4M3Fn | Dtype::U8),
-                ),
-                _ => return None,
-            };
-            let n = b_shape.dims[1];
-            if !w_dt_ok
-                || !sfb_dt_ok
-                || b_shape.dims[2].checked_mul(packed_k_div) != Some(k)
-                || s_sh.dims.as_slice() != [b_shape.dims[0], n, k / scale_blk]
-            {
-                return None;
-            }
-            (n, Some(sv), 4usize)
+        let (n, sfb_val, idx) = if scale_mode.is_weight_only() {
+            let (n, sv, next_idx) = parse_weight_only_b_and_scales(
+                graph, scale_mode, mma_dtype, b_shape, k, &node.operands, 3, 1,
+            )?;
+            (n, Some(sv), next_idx)
         } else {
             if a_shape.dtype != b_shape.dtype {
                 return None;
@@ -1213,28 +1276,9 @@ fn match_gemm_composite_inner(
             }
             (n, None, 3usize)
         };
-        let (gather_val, m) = if gather_mode == GemmGatherMode::GatheredRows {
-            let gv = *node.operands.get(idx)?;
-            idx += 1;
-            let g_sh = graph.value_shape(gv);
-            if g_sh.rank() != 1 || g_sh.dtype != Dtype::S32 {
-                return None;
-            }
-            (Some(gv), g_sh.dims[0])
-        } else {
-            (None, a_shape.dims[0])
-        };
-        let first_val = if first {
-            let fv = *node.operands.get(idx)?;
-            idx += 1;
-            let f_sh = graph.value_shape(fv);
-            if f_sh.dims.as_slice() != [1] || f_sh.dtype != Dtype::S32 {
-                return None;
-            }
-            Some(fv)
-        } else {
-            None
-        };
+        let (gather_val, m, idx) =
+            parse_grouped_gather(graph, &node.operands, idx, gather_mode, a_shape.dims[0])?;
+        let (first_val, idx) = parse_grouped_first(graph, &node.operands, idx, first)?;
         if idx != node.operands.len()
             || a_shape.dims[0] == 0
             || m == 0
@@ -1385,6 +1429,42 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
     )
 }
 
+const HOOK_SUBSETS: [(bool, bool, bool); 8] = [
+    (true, true, true),
+    (true, false, true),
+    (false, true, true),
+    (false, false, true),
+    (true, true, false),
+    (true, false, false),
+    (false, true, false),
+    (false, false, false),
+];
+
+/// Builds B's tile grid (dense 2D or grouped 3D bank) and captures a fusible `prologue_b` hook,
+/// restricting `b_kn` and grouped weights to coordinate-free elementwise programs.
+#[allow(clippy::too_many_arguments)]
+fn capture_b_prologue(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    anchor: NodeId,
+    b_val: ValueId,
+    bank: Option<u64>,
+    n: u64,
+    k: u64,
+    b_kn: bool,
+    mma_dtype: MmaDType,
+) -> Option<PrologueCapture> {
+    let b_grid = match bank {
+        Some(b) if b_kn => TileGrid { groups: None, rows: b.checked_mul(k)?, cols: n, row_dims: vec![b, k] },
+        Some(b) => TileGrid { groups: None, rows: b.checked_mul(n)?, cols: k, row_dims: vec![b, n] },
+        None if b_kn => TileGrid::from_2d(k, n),
+        None => TileGrid::from_2d(n, k),
+    };
+    capture_prologue(graph, index, claimed, anchor, b_val, &b_grid, mma_dtype)
+        .filter(|p| (!b_kn && bank.is_none()) || is_coordinate_free_elementwise(&p.hook.program))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_matmul_inner(
     graph: &Graph,
@@ -1399,52 +1479,22 @@ fn try_fuse_matmul_inner(
     synthetic_a: Option<PrologueCapture>,
 ) -> Option<SyntheticGemmCandidate> {
     let a_grid = TileGrid { groups: None, rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() };
-    let b_grid = match mm.grouped {
-        Some((_, groups)) => {
-            let g = u64::from(groups);
-            if mm.b_kn {
-                TileGrid { groups: None, rows: g.checked_mul(mm.k)?, cols: mm.n, row_dims: vec![g, mm.k] }
-            } else {
-                TileGrid { groups: None, rows: g.checked_mul(mm.n)?, cols: mm.k, row_dims: vec![g, mm.n] }
-            }
-        }
-        None => {
-            if mm.b_kn {
-                TileGrid::from_2d(mm.k, mm.n)
-            } else {
-                TileGrid::from_2d(mm.n, mm.k)
-            }
-        }
-    };
     let out_grid = TileGrid { groups: None, rows: mm.m, cols: mm.n, row_dims: mm.row_dims.clone() };
 
     let has_synthetic_a = synthetic_a.is_some();
     let pro_a = synthetic_a
         .or_else(|| capture_prologue(graph, index, claimed, dot_id, mm.a_val, &a_grid, mm.mma_dtype));
-    // Allow elementwise coordinate-free B prologues (such as f32-master -> bf16 casts) on `b_kn`
-    // and grouped weights too; `hooks.lies(mm.b_kn)` + the target planner enforce exact legality.
-    let pro_b = capture_prologue(graph, index, claimed, dot_id, mm.b_val, &b_grid, mm.mma_dtype)
-        .filter(|p| {
-            (!mm.b_kn && mm.grouped.is_none()) || is_coordinate_free_elementwise(&p.hook.program)
-        });
+    let pro_b = capture_b_prologue(
+        graph, index, claimed, dot_id, mm.b_val,
+        mm.grouped.map(|(_, g)| u64::from(g)), mm.n, mm.k, mm.b_kn, mm.mma_dtype,
+    );
     let epi = capture_epilogue(graph, index, claimed, dot_id, mm.out_val, &out_grid);
 
     // Collect all feasible `(use_a, use_b, use_e)` hook subsets WITHOUT committing to the
     // contracted DAG yet, rank them globally by CM02 whole-region savings (`estimated_saved_seconds`,
     // breaking ties by most absorbed nodes), and commit the highest-scoring admissible candidate.
-    let variants: [(bool, bool, bool); 8] = [
-        (true, true, true),
-        (true, false, true),
-        (false, true, true),
-        (false, false, true),
-        (true, true, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, false),
-    ];
-
     let mut candidates: Vec<(f64, usize, u8, usize, f64, Replacement)> = Vec::new();
-    for (variant_ord, (use_a, use_b, use_e)) in variants.into_iter().enumerate() {
+    for (variant_ord, (use_a, use_b, use_e)) in HOOK_SUBSETS.into_iter().enumerate() {
         if has_synthetic_a && !use_a {
             continue;
         }
@@ -1483,7 +1533,8 @@ fn try_fuse_matmul_inner(
             match_inplace_accumulate(
                 graph,
                 index,
-                mm,
+                mm.out_val,
+                [mm.m, mm.n],
                 e,
                 &acc_region,
                 &acc_blocked,
@@ -1893,10 +1944,12 @@ fn capture_epilogue(
 
 /// Returns the `[M, N]` accumulator operand when `ce` is a pure dead-buffer residual add
 /// `out = dot(A, B) + acc_in` eligible for native in-place `accumulate: true` + `output_aliases`.
+#[allow(clippy::too_many_arguments)]
 fn match_inplace_accumulate(
     graph: &Graph,
     index: &GraphIndex,
-    mm: &DenseMatmul,
+    base_out_val: ValueId,
+    out_dims: [u64; 2],
     ce: &EpilogueCapture,
     region_set: &HashSet<NodeId>,
     blocked_inputs: &[Option<ValueId>],
@@ -1908,11 +1961,11 @@ fn match_inplace_accumulate(
     let primary_out_val = ce.hook.outputs[0].value?;
     let acc_slot = &ce.hook.sides[0];
     let acc_val = acc_slot.value?;
-    if acc_slot.composite_dims.as_slice() != [mm.m, mm.n] {
+    if acc_slot.composite_dims.as_slice() != out_dims {
         return None;
     }
     let out_dtype = graph.value_shape(primary_out_val).dtype;
-    if graph.value_shape(mm.out_val).dtype != out_dtype || graph.value_shape(acc_val).dtype != out_dtype {
+    if graph.value_shape(base_out_val).dtype != out_dtype || graph.value_shape(acc_val).dtype != out_dtype {
         return None;
     }
     if blocked_inputs.iter().flatten().any(|&v| v == acc_val)
@@ -2046,7 +2099,7 @@ fn reuse_add_operand(
 ) -> Option<Replacement> {
     let Op::Composite { name, version: 1, attrs } = &node.op else { return None };
     let [result] = node.results[..] else { return None };
-    if !matches!(name.as_str(), "rime.gemm" | "rime.grouped_gmm") {
+    if !matches!(name.as_str(), "rime.gemm" | "rime.grouped_gmm") || has_duplicate_attrs(attrs) {
         return None;
     }
     let shape = graph.value_shape(result);
@@ -2575,43 +2628,128 @@ fn try_fuse_existing_product(
     } else {
         *a_sh.dims.get(1)?
     };
-    let (m_raw, n_raw, k_raw, g_raw) = if grouped {
-        if a_sh.rank() != 2 || b_sh.rank() != 3 || a_sh.dims[0] == 0 || b_sh.dims[0] == 0 {
-            return None;
-        }
+    if a_sh.rank() != 2 || a_sh.dims[0] == 0 {
+        return None;
+    }
+    if grouped && (b_sh.rank() != 3 || b_sh.dims[0] == 0)
+        || !grouped && b_sh.rank() != 2
+    {
+        return None;
+    }
+    // Walk operand spans sequentially in exact ABI order so no operand slot can overlap or be
+    // skipped (`[A, B0, (B1?), (offsets?), (input_scales?), (gather?), (epilogue_scales?),
+    //  (prologue_a_sides?), (prologue_b_sides?), (first?), (scatter?)]`).
+    let mut idx = 2 + past;
+    let g_raw = if grouped {
         let g_val = validated_group_count(
             graph,
-            node.operands[2 + past],
+            *node.operands.get(idx)?,
             Some((b_sh.dims[0], launch_opts.first)),
         )?;
-        let gather_op_idx = past
-            + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
-                5usize
-            } else if scale_mode.is_weight_only() {
-                4usize + past
-            } else {
-                3usize
-            };
-        let m_val = if matches!(gather_mode, GemmGatherMode::GatheredRows) {
-            let g_sh = graph.value_shape(*node.operands.get(gather_op_idx)?);
-            if g_sh.rank() != 1 {
-                return None;
-            }
-            g_sh.dims[0]
-        } else {
-            a_sh.dims[0]
-        };
-        let w_n = b_sh.dims[1 + usize::from(launch_opts.b_kn)]
-            .checked_mul(u64::from(launch_opts.b_parts))?;
-        (m_val, w_n, raw_k, g_val)
+        idx += 1;
+        g_val
     } else {
-        if a_sh.rank() != 2 || b_sh.rank() != 2 {
+        1u64
+    };
+    let n_per_part = if scale_mode.is_weight_only() {
+        if !grouped || launch_opts.b_kn {
             return None;
         }
-        let b_n = b_sh.dims[usize::from(launch_opts.b_kn)]
-            .checked_mul(u64::from(launch_opts.b_parts))?;
-        (a_sh.dims[0], b_n, raw_k, 1u64)
+        let (w_n, _, next_idx) = parse_weight_only_b_and_scales(
+            graph, scale_mode, mma_dtype, b_sh, raw_k, &node.operands, idx, launch_opts.b_parts,
+        )?;
+        idx = next_idx;
+        w_n
+    } else {
+        b_sh.dims[usize::from(grouped) + usize::from(launch_opts.b_kn)]
     };
+    let n_raw = n_per_part.checked_mul(u64::from(launch_opts.b_parts))?;
+    if matches!(scale_mode, GemmScaleMode::StepScales1x128) {
+        let sfa_sh = graph.value_shape(*node.operands.get(idx)?);
+        let sfb_sh = graph.value_shape(*node.operands.get(idx + 1)?);
+        idx += 2;
+        if sfa_sh.dtype != Dtype::F32
+            || sfb_sh.dtype != Dtype::F32
+            || sfa_sh.rank() != 2
+            || sfb_sh.rank() != 2 + usize::from(grouped)
+        {
+            return None;
+        }
+        launch_opts.input_tiled_scales = sfb_sh
+            .dims
+            .last()
+            .copied()
+            .is_some_and(|cols| cols != n_raw && cols == n_raw.div_ceil(128));
+    } else if is_bs_in {
+        let sfa_sh = graph.value_shape(*node.operands.get(idx)?);
+        let sfb_sh = graph.value_shape(*node.operands.get(idx + 1)?);
+        idx += 2;
+        let sf_ok = |dt: Dtype| match scale_mode {
+            GemmScaleMode::BlockScaledNvFp4 => matches!(dt, Dtype::F8E4M3Fn | Dtype::U8),
+            GemmScaleMode::BlockScaledMxFp8 => matches!(dt, Dtype::F8E8M0Fnu | Dtype::U8),
+            _ => false,
+        };
+        if !sf_ok(sfa_sh.dtype) || !sf_ok(sfb_sh.dtype) {
+            return None;
+        }
+        launch_opts.input_tiled_scales = sfa_sh.rank() == 4;
+        let expected_sfa_rank = if launch_opts.input_tiled_scales { 4 } else { 2 };
+        let expected_sfb_rank = expected_sfa_rank + usize::from(grouped);
+        if sfa_sh.rank() != expected_sfa_rank || sfb_sh.rank() != expected_sfb_rank {
+            return None;
+        }
+    }
+    if tiled_scales_attr && !(launch_opts.input_tiled_scales && is_bs_in) {
+        return None;
+    }
+    let (_, m_raw, next_idx) =
+        parse_grouped_gather(graph, &node.operands, idx, gather_mode, a_sh.dims[0])?;
+    idx = next_idx;
+    if launch_opts.epilogue_scales.has_a_tensor_scale {
+        let sc_sh = graph.value_shape(*node.operands.get(idx)?);
+        if sc_sh.dtype != Dtype::F32 || sc_sh.dims.as_slice() != [1] {
+            return None;
+        }
+        idx += 1;
+    }
+    if launch_opts.epilogue_scales.has_b_tensor_scale {
+        let sc_sh = graph.value_shape(*node.operands.get(idx)?);
+        if sc_sh.dtype != Dtype::F32 || sc_sh.dims.as_slice() != [1] {
+            return None;
+        }
+        idx += 1;
+    }
+    if launch_opts.epilogue_scales.has_b_column_scales {
+        let sc_sh = graph.value_shape(*node.operands.get(idx)?);
+        let dims_ok = if grouped {
+            sc_sh.dims.as_slice() == [b_sh.dims[0], n_raw]
+        } else {
+            sc_sh.dims.as_slice() == [n_raw]
+        };
+        if sc_sh.dtype != Dtype::F32 || !dims_ok {
+            return None;
+        }
+        idx += 1;
+    }
+    let epilogue_insert_at = idx;
+    idx += read_a_owned.as_ref().map_or(0, |(_, p)| p.sides().len());
+    let pro_a_insert_at = idx;
+    idx += read_b_owned.as_ref().map_or(0, |(_, p)| p.sides().len());
+    let pro_b_insert_at = idx;
+    let (_, next_idx) = parse_grouped_first(graph, &node.operands, idx, launch_opts.first)?;
+    idx = next_idx;
+    if launch_opts.scatter {
+        let s_sh = graph.value_shape(*node.operands.get(idx)?);
+        if s_sh.dtype != Dtype::S32 || s_sh.dims.as_slice() != [m_raw] {
+            return None;
+        }
+        idx += 1;
+    }
+    if idx != node.operands.len() {
+        return None;
+    }
+
+    let k_raw = raw_k;
     let m = u32::try_from(m_raw).ok().filter(|&v| v > 0)?;
     let n = u32::try_from(n_raw).ok().filter(|&v| v > 0)?;
     let k = u32::try_from(k_raw).ok().filter(|&v| v > 0)?;
@@ -2623,46 +2761,6 @@ fn try_fuse_existing_product(
     if out_sh.num_elements() != m_raw.checked_mul(out_n) {
         return None;
     }
-    if launch_opts.scatter {
-        let s_sh = graph.value_shape(*node.operands.last()?);
-        if s_sh.dtype != Dtype::S32 || s_sh.dims.as_slice() != [m_raw] {
-            return None;
-        }
-    }
-    if launch_opts.first {
-        let f_idx = node.operands.len().checked_sub(1 + usize::from(launch_opts.scatter))?;
-        let f_sh = graph.value_shape(node.operands[f_idx]);
-        if f_sh.dtype != Dtype::S32 || f_sh.dims.as_slice() != [1] {
-            return None;
-        }
-    }
-
-    let scale_op_idx = min_ops;
-    let tiled_steps = matches!(scale_mode, GemmScaleMode::StepScales1x128)
-        && node
-            .operands
-            .get(scale_op_idx + 1)
-            .and_then(|&v| graph.value_shape(v).dims.last().copied())
-            .is_some_and(|cols| cols != n_raw && cols == n_raw.div_ceil(128));
-    launch_opts.input_tiled_scales = tiled_steps
-        || (is_bs_in
-            && node
-                .operands
-                .get(scale_op_idx)
-                .is_some_and(|&v| graph.value_shape(v).dims.len() == 4));
-    if tiled_scales_attr && !(launch_opts.input_tiled_scales && is_bs_in) {
-        return None;
-    }
-
-    let tail_flags = usize::from(launch_opts.first) + usize::from(launch_opts.scatter);
-    let existing_pro_b_sides = read_b_owned.as_ref().map_or(0, |(_, p)| p.sides().len());
-    let existing_pro_a_sides = read_a_owned.as_ref().map_or(0, |(_, p)| p.sides().len());
-    let pro_b_insert_at = node.operands.len().checked_sub(tail_flags)?;
-    let pro_a_insert_at = pro_b_insert_at.checked_sub(existing_pro_b_sides)?;
-    let epilogue_insert_at = pro_a_insert_at.checked_sub(existing_pro_a_sides)?;
-    if epilogue_insert_at < min_ops {
-        return None;
-    }
 
     let unscaled = scale_mode == GemmScaleMode::None;
     let pro_a = if unscaled && read_a_owned.is_none() {
@@ -2672,20 +2770,10 @@ fn try_fuse_existing_product(
         None
     };
     let pro_b = if unscaled && read_b_owned.is_none() && launch_opts.b_parts == 1 {
-        let b_grid = if grouped {
-            let bank = b_sh.dims[0];
-            if launch_opts.b_kn {
-                TileGrid { groups: None, rows: bank.checked_mul(k_raw)?, cols: n_raw, row_dims: vec![bank, k_raw] }
-            } else {
-                TileGrid { groups: None, rows: bank.checked_mul(n_raw)?, cols: k_raw, row_dims: vec![bank, n_raw] }
-            }
-        } else if launch_opts.b_kn {
-            TileGrid::from_2d(k_raw, n_raw)
-        } else {
-            TileGrid::from_2d(n_raw, k_raw)
-        };
-        capture_prologue(graph, index, claimed, node_id, node.operands[1], &b_grid, mma_dtype)
-            .filter(|p| (!launch_opts.b_kn && !grouped) || is_coordinate_free_elementwise(&p.hook.program))
+        capture_b_prologue(
+            graph, index, claimed, node_id, node.operands[1],
+            grouped.then_some(b_sh.dims[0]), n_raw, k_raw, launch_opts.b_kn, mma_dtype,
+        )
     } else {
         None
     };
@@ -2721,17 +2809,8 @@ fn try_fuse_existing_product(
         if grouped { 0 } else { controls.requested_splits },
     );
 
-    let variants: [(bool, bool, bool); 7] = [
-        (true, true, true),
-        (true, false, true),
-        (false, true, true),
-        (false, false, true),
-        (true, true, false),
-        (true, false, false),
-        (false, true, false),
-    ];
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
-    for (variant_ord, (use_a, use_b, use_e)) in variants.into_iter().enumerate() {
+    for (variant_ord, (use_a, use_b, use_e)) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
         let ca = use_a.then_some(pro_a.as_ref()).flatten();
         let cb = use_b.then_some(pro_b.as_ref()).flatten();
         let ce = use_e.then_some(epi.as_ref()).flatten();
@@ -2795,23 +2874,18 @@ fn try_fuse_existing_product(
             continue;
         };
 
+        let blocked_vals: Vec<Option<ValueId>> = base_operands.iter().map(|s| s.value).collect();
         let inplace_acc_slot = ce.and_then(|e| {
-            if e.hook.outputs.len() == 1
-                && e.hook.sides.len() == 1
-                && graph.value_shape(primary_out_val).dtype == out_sh.dtype
-                && element_add(&e.hook.program, out_sh.dtype, HookIndex::ELEMENT)
-            {
-                let acc_slot = &e.hook.sides[0];
-                let acc_val = acc_slot.value?;
-                if acc_slot.composite_dims.as_slice() == [m_raw, n_raw]
-                    && graph.value_shape(acc_val).dtype == out_sh.dtype
-                    && !base_operands.iter().any(|s| s.value == Some(acc_val))
-                    && !index.escapes(acc_val, &replaced_set)
-                {
-                    return Some(acc_slot.clone());
-                }
-            }
-            None
+            match_inplace_accumulate(
+                graph,
+                index,
+                out_val,
+                [m_raw, n_raw],
+                e,
+                &replaced_set,
+                &blocked_vals,
+                [ca, cb],
+            )
         });
 
         let base_req = GemmPlanRequest { output_dtype: primary_out_dtype, ..bare_req };
