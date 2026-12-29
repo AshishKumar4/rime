@@ -2938,6 +2938,7 @@ mod tests {
             // Odd-chunk `MmaSync` with live-skipped row (exercises scalar zero-out and scalar Table-139 epilogue).
             ("dense_bf16_odd_chunk", TargetSm::Sm80, MmaDType::Bf16, 2, 16, 2, 16, 20, 15, None, true, &[0, 18]),
         ];
+        let mut shifted_backends = (false, false, false, false);
         for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offsets) in &cases {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let paged = page_cfg.map(|(per, size)| {
@@ -3028,6 +3029,13 @@ mod tests {
             let out_idx = buffers.len();
             let out_bytes = (rows * queries * chunk * 4) as usize;
             let firsts: &[usize] = if has_live && chunk.is_multiple_of(4) && width <= 128 {
+                let lay = spec.layout(facts).unwrap();
+                match (lay.backend, lay.pack_heads) {
+                    (IndexerBackend::BlackwellTcgen05, _) => shifted_backends.0 = true,
+                    (IndexerBackend::HopperWgmma, _) => shifted_backends.1 = true,
+                    (IndexerBackend::MmaSync, false) => shifted_backends.2 = true,
+                    (IndexerBackend::MmaSync, true) => shifted_backends.3 = true,
+                }
                 &[0, 4, 8]
             } else {
                 &[0]
@@ -3098,6 +3106,12 @@ mod tests {
                 }
             }
         }
+
+        assert_eq!(
+            shifted_backends,
+            (true, true, true, true),
+            "shifted p_out alignment tests must cover BlackwellTcgen05, HopperWgmma, MmaSync general, and MmaSync pack_heads"
+        );
 
         // Native backend selection: saturated QSA `S=32768, H=8, K=8192, D=128` selects `BlackwellTcgen05Tmem`
         // (`128x128`) on `Sm100a`/`Sm103a` and `HopperWgmmaTma` (`128x128`) on `Sm90a`.

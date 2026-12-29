@@ -3786,22 +3786,40 @@ fn emit_two_row_o_epilogue_regs(
         "cvta.to.global.u64 %rd_out, %rd_out;".into(),
         "shl.b32 %r_col_base, %r_col_lane, 1;".into(),
     ]);
+    let hoist_col =
+        spec.surface.gate.is_none() && !spec.value_parts_overlap() && spec.value_dim == spec.value_cols();
+    let out_elem = if !spec.writes_partials() && spec.narrow_output() {
+        spec.dtype.checked_tile_bytes(1).unwrap_or(2)
+    } else {
+        4
+    };
     for ((row, first, inv_l), slot) in [(row0, 0u32, "%f_inv_l0"), (row1, 2u32, "%f_inv_l1")].into_iter().zip(0..) {
         let lbl = format!("{lbl_prefix}_O_{slot}");
         body.extend([format!("setp.lt.u32 %p_in_q, {}, %r_seq_q;", row.tok), format!("@!%p_in_q bra {lbl};")]);
         emit_output_row_address(body, spec, row, "%rd_bh_off", "%rd_out");
+        if hoist_col {
+            body.extend([
+                format!("mul.wide.u32 %rd_o_at, %r_col_base, {out_elem};"),
+                "add.u64 %rd_bh_off, %rd_bh_off, %rd_o_at;".into(),
+            ]);
+        }
         for g in 0..o_groups {
             let (r_even, r_odd) = (g * 4 + first, g * 4 + first + 1);
             body.extend([
-                format!("add.u32 %r_col_cur, %r_col_base, {};", g * 8),
                 format!("mul.f32 {o_prefix}{r_even}, {o_prefix}{r_even}, {inv_l};"),
                 format!("mul.f32 {o_prefix}{r_odd}, {o_prefix}{r_odd}, {inv_l};"),
             ]);
+            let col_spec = if hoist_col {
+                (None, g * 8)
+            } else {
+                body.push(format!("add.u32 %r_col_cur, %r_col_base, {};", g * 8));
+                (Some("%r_col_cur"), 0)
+            };
             emit_output_values(
                 body,
                 spec,
                 "%rd_bh_off",
-                (Some("%r_col_cur"), 0),
+                col_spec,
                 &[format!("{o_prefix}{r_even}"), format!("{o_prefix}{r_odd}")],
                 "",
             );
@@ -3838,16 +3856,22 @@ fn emit_two_row_initial(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_g
     for (row, first, slot) in [(&rows[0], 0u32, "0"), (&rows[1], 2, "1")] {
         body.push(format!("setp.lt.u32 %p_in_q, {}, %r_seq_q;", row.tok));
         surface::emit_initial_values_row(body, spec, "%rd_bh_off", row);
+        body.extend([
+            "mul.wide.u32 %rd_off, %r_col_base, 4;".into(),
+            "add.u64 %rd_bh_off, %rd_bh_off, %rd_off;".into(),
+        ]);
         let alpha = surface::carried_alpha(spec, slot);
         for g in 0..o_groups {
             let (even, odd) = (g * 4 + first, g * 4 + first + 1);
-            body.extend([
-                format!("add.u32 %r_col_cur, %r_col_base, {};", g * 8),
-                "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
-                "add.u64 %rd_ptr, %rd_bh_off, %rd_off;".into(),
-            ]);
-            let guard = emit_value_columns_bound(body, spec, (Some("%r_col_cur"), 0), "@%p_in_q ");
-            body.push(format!("{guard}ld.global.v2.f32 {{%f_o{even}, %f_o{odd}}}, [%rd_ptr];"));
+            let guard = if spec.value_dim != spec.value_cols() {
+                body.push(format!("add.u32 %r_col_cur, %r_col_base, {};", g * 8));
+                emit_value_columns_bound(body, spec, (Some("%r_col_cur"), 0), "@%p_in_q ")
+            } else {
+                "@%p_in_q ".into()
+            };
+            let byte_off = g * 32;
+            let addr = if byte_off == 0 { "[%rd_bh_off]".to_string() } else { format!("[%rd_bh_off + {byte_off}]") };
+            body.push(format!("{guard}ld.global.v2.f32 {{%f_o{even}, %f_o{odd}}}, {addr};"));
             if let Some(alpha) = &alpha {
                 body.extend([format!("mul.f32 %f_o{even}, %f_o{even}, {alpha};"), format!("mul.f32 %f_o{odd}, %f_o{odd}, {alpha};")]);
             }

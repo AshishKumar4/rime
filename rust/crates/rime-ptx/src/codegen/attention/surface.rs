@@ -3425,8 +3425,15 @@ pub(super) fn emit_rope_row_byte_offset(
         let batch = match spec.surface.layout {
             AttentionLayout::Bshd => "%r_batch",
             AttentionLayout::Bhsd => {
-                body.push(format!("div.u32 {tmp_u32}, {bh}, {heads};"));
-                tmp_u32
+                if heads == 1 {
+                    bh
+                } else if heads.is_power_of_two() {
+                    body.push(format!("shr.u32 {tmp_u32}, {bh}, {};", heads.trailing_zeros()));
+                    tmp_u32
+                } else {
+                    body.push(format!("div.u32 {tmp_u32}, {bh}, {heads};"));
+                    tmp_u32
+                }
             }
         };
         body.extend([
