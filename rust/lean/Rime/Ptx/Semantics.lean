@@ -1442,6 +1442,7 @@ private theorem or_byte_shift_toNat (acc p : UInt64) (k : Nat)
   have hshift : (p <<< k.toUInt64).toNat = p.toNat * 2 ^ k := by
     rw [UInt64.toNat_shiftLeft, htk, Nat.mod_eq_of_lt (by omega : k < 64), Nat.shiftLeft_eq]
     have hpow : (2 : Nat) ^ k ≤ 2 ^ 24 := Nat.pow_le_pow_right (by decide) hk
+    have hprod : p.toNat * 2 ^ k ≤ 255 * 2 ^ 24 := Nat.mul_le_mul (by omega) hpow
     exact Nat.mod_eq_of_lt (by omega)
   rw [UInt64.toNat_or, hshift, Nat.or_comm, ← Nat.shiftLeft_eq,
     ← Nat.shiftLeft_add_eq_or_of_lt hacc, Nat.shiftLeft_eq, Nat.add_comm]
