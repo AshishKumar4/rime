@@ -195,13 +195,25 @@ impl Default for GemmControls {
 
 /// Optional grouped-GEMM call operands beyond `(A, B, offsets)`: weight-only block scales (`sfb`),
 /// gathered-row index table (`gather`), and matrix-bank start offset (`first`).
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GroupedMatmulExtras {
     pub(crate) scale_mode: GemmScaleMode,
     pub(crate) sfb_val: Option<ValueId>,
     pub(crate) gather_mode: GemmGatherMode,
     pub(crate) gather_val: Option<ValueId>,
     pub(crate) first_val: Option<ValueId>,
+}
+
+impl Default for GroupedMatmulExtras {
+    fn default() -> Self {
+        Self {
+            scale_mode: GemmScaleMode::None,
+            sfb_val: None,
+            gather_mode: GemmGatherMode::None,
+            gather_val: None,
+            first_val: None,
+        }
+    }
 }
 
 /// Parsed 2D dense or ragged grouped matrix multiplication geometry extracted from `Op::Dot`,
@@ -224,6 +236,25 @@ pub(crate) struct DenseMatmul {
 }
 
 impl DenseMatmul {
+    #[allow(clippy::too_many_arguments)]
+    fn dense(
+        a_val: ValueId,
+        b_val: ValueId,
+        out_val: ValueId,
+        m: u64,
+        n: u64,
+        k: u64,
+        row_dims: Vec<u64>,
+        b_kn: bool,
+        mma_dtype: MmaDType,
+        controls: GemmControls,
+    ) -> Self {
+        Self {
+            a_val, b_val, out_val, grouped: None, grouped_extras: GroupedMatmulExtras::default(),
+            m, n, k, row_dims, b_kn, mma_dtype, controls,
+        }
+    }
+
     pub(crate) fn plan_request(
         &self,
         output_dtype: GemmOutputDType,
@@ -909,7 +940,7 @@ fn match_gemm_composite_inner(
         }
         let groups_u64 = num_offsets - 1;
         let groups = u32::try_from(groups_u64).ok()?;
-        if !first && b_shape.dims[0] != groups_u64 {
+        if b_shape.dims[0] == 0 || (!first && b_shape.dims[0] != groups_u64) {
             return None;
         }
         let k = a_shape.dims[1];
@@ -980,14 +1011,20 @@ fn match_gemm_composite_inner(
             let fv = *node.operands.get(idx)?;
             idx += 1;
             let f_sh = graph.value_shape(fv);
-            if f_sh.rank() != 1 || f_sh.dtype != Dtype::S32 {
+            if f_sh.dims.as_slice() != [1] || f_sh.dtype != Dtype::S32 {
                 return None;
             }
             Some(fv)
         } else {
             None
         };
-        if idx != node.operands.len() || m == 0 || k == 0 || n == 0 || out_shape.dims.as_slice() != [m, n] {
+        if idx != node.operands.len()
+            || a_shape.dims[0] == 0
+            || m == 0
+            || k == 0
+            || n == 0
+            || out_shape.dims.as_slice() != [m, n]
+        {
             return None;
         }
         return Some(DenseMatmul {
@@ -1024,20 +1061,7 @@ fn match_gemm_composite_inner(
     if m == 0 || out_shape.num_elements() != m.checked_mul(n) {
         return None;
     }
-    Some(DenseMatmul {
-        a_val,
-        b_val,
-        out_val,
-        grouped: None,
-        grouped_extras: GroupedMatmulExtras::default(),
-        m,
-        n,
-        k,
-        row_dims,
-        b_kn,
-        mma_dtype,
-        controls,
-    })
+    Some(DenseMatmul::dense(a_val, b_val, out_val, m, n, k, row_dims, b_kn, mma_dtype, controls))
 }
 
 pub(crate) fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<DenseMatmul> {
@@ -1085,20 +1109,9 @@ pub(crate) fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) 
     if out_shape.num_elements() != Some(expected_out_elems) {
         return None;
     }
-    Some(DenseMatmul {
-        a_val,
-        b_val,
-        out_val,
-        grouped: None,
-        grouped_extras: GroupedMatmulExtras::default(),
-        m,
-        n,
-        k,
-        row_dims,
-        b_kn,
-        mma_dtype,
-        controls: GemmControls::default(),
-    })
+    Some(DenseMatmul::dense(
+        a_val, b_val, out_val, m, n, k, row_dims, b_kn, mma_dtype, GemmControls::default(),
+    ))
 }
 
 pub(crate) struct PrologueCapture {

@@ -1427,11 +1427,7 @@ fn try_fuse_gemm_swiglu_and_quant(
 
     // Also absorb a private/shared weight transpose on unscaled B (`[K, N] <-> [N, K]` or `[G, K, N] <-> [G, N, K]`).
     let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
-        if mm_adj.grouped_extras.scale_mode == GemmScaleMode::None {
-            unwrap_gemm_b_transpose(graph, index, claimed, mm_adj.b_val, mm_adj.b_kn, mm_adj.grouped.is_some())
-        } else {
-            (mm_adj.b_val, mm_adj.b_kn, None, 0)
-        };
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_adj);
     let sfb_parts: Vec<ValueId> = mm_adj.grouped_extras.sfb_val.into_iter().collect();
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, anchor_id, &mm_adj, vec![anchor_id],
@@ -1777,18 +1773,7 @@ fn try_fuse_packed_raw_swiglu_gemm(
     };
     let inter_bytes = graph.value_shape(mm_adj.out_val).byte_size().unwrap_or(0);
     let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
-        if mm_adj.grouped_extras.scale_mode == GemmScaleMode::None {
-            unwrap_gemm_b_transpose(
-                graph,
-                index,
-                claimed,
-                mm_adj.b_val,
-                mm_adj.b_kn,
-                mm_adj.grouped.is_some(),
-            )
-        } else {
-            (mm_adj.b_val, mm_adj.b_kn, None, 0)
-        };
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_adj);
     let sfb_parts: Vec<ValueId> = mm_adj.grouped_extras.sfb_val.into_iter().collect();
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, raw.anchor, &mm_adj, vec![dot_id],
@@ -1934,7 +1919,7 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     let a_bytes = mm_gate
         .m
         .saturating_mul(mm_gate.k)
-        .saturating_mul(u64::from(graph.value_shape(mm_gate.a_val).dtype.byte_width()));
+        .saturating_mul(graph.value_shape(mm_gate.a_val).dtype.byte_width() as u64);
     let pre_bytes = graph.value_shape(mm_gate.out_val).byte_size().unwrap_or(0);
     let saved_bytes = a_bytes.saturating_add(pre_bytes.saturating_mul(4));
     finalize_gemm_swiglu_and_quant(
@@ -1943,6 +1928,19 @@ fn try_fuse_apart_gemm_swiglu_candidate(
         sw_res, mm_gate.n, replaced_nodes, saved_bytes, 2,
         quant_match, &[tr_g, tr_u], prologue_a,
     )
+}
+
+fn unwrap_unscaled_gemm_b_transpose(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    mm: &DenseMatmul,
+) -> (ValueId, bool, Option<NodeId>, u64) {
+    if mm.grouped_extras.scale_mode == GemmScaleMode::None {
+        unwrap_gemm_b_transpose(graph, index, claimed, mm.b_val, mm.b_kn, mm.grouped.is_some())
+    } else {
+        (mm.b_val, mm.b_kn, None, 0)
+    }
 }
 
 /// Checks if `b_val` is produced by a pure 2D `[1, 0]` or grouped 3D `[0, 2, 1]` `Op::Transpose`,
