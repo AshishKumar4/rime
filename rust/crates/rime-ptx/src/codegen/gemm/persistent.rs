@@ -3958,6 +3958,7 @@ fn plan_dense(
             Some((_, _, true)) => crate::codegen::cost::PairMode::Ordered,
         },
         inline_stores: finish.is_none() && hooks.epilogue_has_inline_stores(),
+        ..crate::codegen::cost::DrainMode::default()
     };
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
