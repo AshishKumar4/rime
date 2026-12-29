@@ -3099,15 +3099,25 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let sc1 = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
         let sc0_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc0], (Element::S32, &[]));
         let sc1_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc1], (Element::S32, &[]));
-        // Epoch 1 consumes `big0` and collapses it to a 4-byte scalar, then fences via `Op::Barrier`.
-        let red0 = m.reduce(0, big0, &[0, 1], Binary::Add, 0);
+        // Epoch 1 consumes `big0` along BOTH axes (forcing `big0` to materialize as a 1 MiB
+        // `Doing::Loops` output rather than inlining into one reduction), then fences via `Op::Barrier`.
+        let r0a = m.reduce(0, big0, &[0], Binary::Add, 0);
+        let r0b = m.reduce(0, big0, &[1], Binary::Add, 0);
+        let r0sum = m.op(0, Op::Binary(Binary::Add), &[r0a, r0b], (Element::S32, &[512]));
+        let red0 = m.reduce(0, r0sum, &[0], Binary::Add, 0);
         let y0 = m.op(0, Op::Binary(Binary::Add), &[red0, sc0_r], (Element::S32, &[]));
         let y0_bar = m.value(Element::S32, &[]);
         m.node(0, Op::Barrier, &[y0], vec![y0_bar]);
-        // Epoch 2 consumes `big1` only AFTER the `y0_bar` fence.
+        // Epoch 2 consumes `big1` along BOTH axes through `y0_bar`-gated expressions (forcing
+        // `big1` itself to materialize as a 1 MiB `Doing::Loops` with consumer epoch 2 so it must
+        // not merge with epoch-0 scalars and reuses `big0`'s 1 MiB buffer after the fence).
         let b_y0 = m.op(0, Op::Broadcast { dims: Vec::new() }, &[y0_bar], (Element::S32, &[512, 512]));
-        let mix1 = m.op(0, Op::Binary(Binary::Add), &[big1, b_y0], (Element::S32, &[512, 512]));
-        let red1 = m.reduce(0, mix1, &[0, 1], Binary::Add, 0);
+        let mix1a = m.op(0, Op::Binary(Binary::Add), &[big1, b_y0], (Element::S32, &[512, 512]));
+        let mix1b = m.op(0, Op::Binary(Binary::Subtract), &[big1, b_y0], (Element::S32, &[512, 512]));
+        let r1a = m.reduce(0, mix1a, &[0], Binary::Add, 0);
+        let r1b = m.reduce(0, mix1b, &[1], Binary::Add, 0);
+        let r1sum = m.op(0, Op::Binary(Binary::Add), &[r1a, r1b], (Element::S32, &[512]));
+        let red1 = m.reduce(0, r1sum, &[0], Binary::Add, 0);
         let y1 = m.op(0, Op::Binary(Binary::Add), &[red1, sc1_r], (Element::S32, &[]));
 
         let mut prog = m.returns(&[y0_bar, y1]);
