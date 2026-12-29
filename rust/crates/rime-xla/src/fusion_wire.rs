@@ -3115,7 +3115,7 @@ mod tests {
             ],
             results: vec![TensorDesc { dtype: WireDtype::Bf16, dims: vec![128, 128], minor_to_major: vec![1, 0] }],
             attrs: vec![
-                ("hook".into(), AttrValue::Str(scatter_hook)),
+                ("hook".into(), AttrValue::Str(scatter_hook.clone())),
                 ("scatter".into(), AttrValue::Bool(true)),
                 ("inplace_side".into(), AttrValue::I64(0)),
             ],
@@ -3213,7 +3213,7 @@ mod tests {
 
         // 7. `rms_split_fusion` on existing hooked GEMM carrying `inplace_side=0`: preserves
         //    `inplace_side=0` when side != norm_input, and strips it when side == norm_input.
-        let a100 = DeviceTarget { sm_major: 8, sm_minor: 0, arch_suffix: ArchSuffix::None, sm_count: 108, smem_per_block_optin: 163 * 1024, ..target };
+        let a100 = DeviceTarget { sm_major: 8, sm_minor: 0, arch_suffix: ArchSuffix::Base, sm_count: 108, smem_per_block_optin: 163 * 1024, ..target };
         for self_residual in [false, true] {
             let mut g_rms = Graph::default();
             let (_, rx) = g_rms.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);

@@ -2976,7 +2976,6 @@ pub fn hopper_epilogue_tma_box(
     persistent: bool,
 ) -> (u32, u32, u32) {
     if !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
-        || req.accumulate
         || req.output_dtype.is_block_quant()
         || warpgroups == 0
         || warpgroups > 2
@@ -2989,7 +2988,7 @@ pub fn hopper_epilogue_tma_box(
     if !is_dense && !is_gmm && !is_tgmm {
         return (0, 0, 0);
     }
-    if is_dense && !uses_tma {
+    if is_dense && (!uses_tma || req.accumulate) {
         return (0, 0, 0);
     }
     if (is_gmm || is_tgmm) && matches!(req.output_dtype, GemmOutputDType::F8E4M3) {

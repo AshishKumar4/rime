@@ -1627,13 +1627,13 @@ pub(crate) fn retain_unique_inplace_side(
     allows_raw_alias: bool,
 ) {
     let Some(side) = attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        ("inplace_side", AttrVal::I64(s)) => usize::try_from(*s).ok(),
+        ("inplace_side", AttrVal::I64(s)) => usize::try_from(*s).ok().filter(|&i| i < epilogue_sides),
         _ => None,
     }) else {
+        // Leave missing or out-of-range `inplace_side` untouched for normal contract validation.
         return;
     };
     let valid = allows_raw_alias
-        && side < epilogue_sides
         && operands
             .len()
             .checked_sub(epilogue_sides + trailing_operands)
