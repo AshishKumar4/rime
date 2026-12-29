@@ -781,14 +781,14 @@ jobs:
 
       # A crate whose harnesses passed is kept by what they check: the crate's own build (tools/rust_inputs.py's
       # `crate-digest`), its features and Kani's version (tools/kani.sh). A run checks again only the crates that moved.
+      # Its own part's alone: GitHub tries every key among a branch's entries before main's, so one for any part found
+      # what another job of the run had just kept, and a new branch checked again all that main had passed.
       - name: Restore the crates whose harnesses passed
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/kani-passed
           key: rime-kani-passed-${{ matrix.part }}-${{ github.run_id }}
-          restore-keys: |
-            rime-kani-passed-${{ matrix.part }}-
-            rime-kani-passed-
+          restore-keys: rime-kani-passed-${{ matrix.part }}-
 
       - name: Run every harness of every crate that moved
         # Four at a time, one a core, those of every crate together: the four dearest of rime-algebra's take 8 of the
