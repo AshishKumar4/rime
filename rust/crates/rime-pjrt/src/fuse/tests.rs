@@ -11549,20 +11549,21 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     assert!(ptx_dyn[0].contains("shfl.sync"));
     near(&f_dyn, &w_dyn, &c_dyn);
 
-    // 5d. Multi-stage split reduction (`count = 16384 > limit = 4096` -> 64 pieces of 256 on 1-SM
-    //     B200 so both Stage 1 and Stage 2 are warp-shared) with non-neutral Add(3) standalone and
-    //     Add(5) fused into a consumer, plus multi-output tuple (Add(3), Max(-100)).
+    // 5d. Multi-stage split reduction (`count = 66000 > limit = 4096` -> 62 pieces of 1056 +
+    //     1 remainder of 528 on 1-SM B200, exceeding `FOLD = 1024` so Stage 1 stays a separate
+    //     warp-shared launch and Stage 2 folds 63 pieces warp-shared) with non-neutral Add(3)
+    //     standalone and Add(5) fused into a consumer, plus multi-output tuple (Add(3), Max(-100)).
     let mut m_split = Maker::new(42);
-    let x_sp = m_split.param(Element::S32, &[1, 16_384]);
+    let x_sp = m_split.param(Element::S32, &[1, 66_000]);
     let r_sp = m_split.reduce(0, x_sp, &[1], Binary::Add, 3);
-    let x_sp2 = m_split.param(Element::S32, &[1, 16_384]);
+    let x_sp2 = m_split.param(Element::S32, &[1, 66_000]);
     let bias = m_split.param(Element::S32, &[1]);
     let r_sp2 = m_split.reduce(0, x_sp2, &[1], Binary::Add, 5);
     let y_sp2 = m_split.op(0, Op::Binary(Binary::Add), &[r_sp2, bias], (Element::S32, &[1]));
     let p_split = m_split.returns(&[r_sp, y_sp2]);
     let (c_split, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
     let ptx_split = launch_ptxs(&c_split);
-    assert!(ptx_split.len() >= 2, "[1, 16384] on 1-SM B200 must execute multi-stage split");
+    assert!(ptx_split.len() >= 2, "[1, 66000] on 1-SM B200 must execute multi-stage split");
     assert!(ptx_split.iter().all(|p| p.contains("shfl.sync")), "both split stages must be warp-shared");
     assert_eq!(f_split, w_split, "split-stage Add(3) standalone & Add(5) fused must apply init once");
 
