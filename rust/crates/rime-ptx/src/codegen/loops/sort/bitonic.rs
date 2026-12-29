@@ -10,7 +10,7 @@
 
 use super::super::math::Bank;
 use super::super::write::{moved_as, moved_in, place};
-use super::super::{BLOCK, Binary, Compare, Node, Ty};
+use super::super::{BLOCK, Binary, Compare, Loops, Node, Ty};
 use super::{Moved, OWN, Pass, SHARED, Sort, Sorter};
 use crate::codegen::abi::CUDA_MAX_GRID_X;
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -71,16 +71,17 @@ impl RadixKey {
 }
 
 /// Recognizes a standard single-tensor `<= 32`-bit strict total-order comparator (`Compare::Lt|Gt`
-/// on an integer/predicate tensor or IEEE `totalOrder` float key transform) so initial single-run
-/// CTA tiles can run data-oblivious register/warp-shuffle bitonic sort.
-pub(super) fn match_radix_key(sort: &Sort) -> Option<RadixKey> {
-    let part = &sort.before.parts[0];
+/// on an integer/predicate tensor or IEEE `totalOrder` float key transform) so sort passes can
+/// run data-oblivious register/warp-shuffle bitonic sort or `keep == 1` reduction.
+pub(super) fn match_radix_key(of: &[Ty], before: &Loops) -> Option<RadixKey> {
+    let part = before.parts.first()?;
     let nodes = &part.nodes;
-    let Node::Compare(op @ (Compare::Lt | Compare::Gt), lhs, rhs) = nodes[part.stores[0].of] else {
+    let store_of = part.stores.first()?.of;
+    let Node::Compare(op @ (Compare::Lt | Compare::Gt), lhs, rhs) = *nodes.get(store_of)? else {
         return None;
     };
     let zero_load = |idx: usize| -> Option<usize> {
-        match &nodes[idx] {
+        match nodes.get(idx)? {
             Node::Load { input, at } if at.terms.is_empty() && at.constant == 0 => Some(*input),
             _ => None,
         }
@@ -88,7 +89,7 @@ pub(super) fn match_radix_key(sort: &Sort) -> Option<RadixKey> {
     let match_key_expr = |idx: usize| -> Option<(usize, usize, KeyKind)> {
         if let Some(input) = zero_load(idx) {
             let tensor = input / 2;
-            let ty = sort.of[tensor];
+            let ty = *of.get(tensor)?;
             if !ty.is_float() && ty != Ty::E2m1 && ty.bytes() <= 4 {
                 return Some((tensor, input % 2, KeyKind::DirectInt));
             }
@@ -96,18 +97,18 @@ pub(super) fn match_radix_key(sort: &Sort) -> Option<RadixKey> {
         }
         // Match `composed.rs::key()` IEEE totalOrder: `xor(bits, and(ashr(bits, last), most))`
         // where `bits = Bitcast(signed_int, Load(input))`.
-        let Node::Binary(Binary::Xor, xa, xb) = nodes[idx] else {
+        let Node::Binary(Binary::Xor, xa, xb) = *nodes.get(idx)? else {
             return None;
         };
         for (bits_idx, turned_idx) in [(xa, xb), (xb, xa)] {
-            let Node::Bitcast(int_ty, load_idx) = nodes[bits_idx] else {
+            let Node::Bitcast(int_ty, load_idx) = *nodes.get(bits_idx)? else {
                 continue;
             };
             let Some(input) = zero_load(load_idx) else {
                 continue;
             };
             let tensor = input / 2;
-            let ty = sort.of[tensor];
+            let ty = *of.get(tensor)?;
             let expected_int = match ty {
                 Ty::F16 | Ty::Bf16 => Ty::S16,
                 Ty::F32 => Ty::S32,
@@ -118,20 +119,20 @@ pub(super) fn match_radix_key(sort: &Sort) -> Option<RadixKey> {
             }
             let last = ty.bytes() * 8 - 1;
             let most = (1u64 << last) - 1;
-            let Node::Binary(Binary::And, aa, ab) = nodes[turned_idx] else {
+            let Node::Binary(Binary::And, aa, ab) = *nodes.get(turned_idx)? else {
                 continue;
             };
             let is_bits_of_input = |n: usize| {
                 n == bits_idx
-                    || matches!(nodes[n], Node::Bitcast(it, li) if it == int_ty && zero_load(li) == Some(input))
+                    || matches!(nodes.get(n), Some(Node::Bitcast(it, li)) if *it == int_ty && zero_load(*li) == Some(input))
             };
             let matched = [(aa, ab), (ab, aa)].into_iter().any(|(shr_idx, mask_idx)| {
-                matches!(nodes[mask_idx], Node::Const(ct, v) if ct == int_ty && v == most)
+                matches!(nodes.get(mask_idx), Some(Node::Const(ct, v)) if *ct == int_ty && *v == most)
                     && matches!(
-                        nodes[shr_idx],
-                        Node::Binary(Binary::ShiftRightArithmetic, src, sh)
-                            if is_bits_of_input(src)
-                                && matches!(nodes[sh], Node::Const(ct, v) if ct == int_ty && v == last)
+                        nodes.get(shr_idx),
+                        Some(Node::Binary(Binary::ShiftRightArithmetic, src, sh))
+                            if is_bits_of_input(*src)
+                                && matches!(nodes.get(*sh), Some(Node::Const(ct, v)) if *ct == int_ty && *v == last)
                     )
             });
             if matched {
@@ -147,7 +148,7 @@ pub(super) fn match_radix_key(sort: &Sort) -> Option<RadixKey> {
     }
     let swapped = s0 == 1;
     let descending = matches!(op, Compare::Gt) ^ swapped;
-    Some(RadixKey { tensor: t0, ty: sort.of[t0], kind: k0, descending })
+    Some(RadixKey { tensor: t0, ty: *of.get(t0)?, kind: k0, descending })
 }
 
 /// Dispatch mode for [`BitonicPlan`].
@@ -200,20 +201,35 @@ fn pack_subgroup_threads(runs: u64, group_lanes: u64, max_block_threads: u64, ma
     (runs.div_ceil(runs_per_block) <= max_grid).then_some(threads)
 }
 
-/// Plans single-run bitonic sort, subgroup/warp register bitonic sort, or `keep == 1` argmin/argmax
-/// reduction when applicable for `sort`.
+/// Maximum `to` run width handled by zero-SMEM subgroup/warp register bitonic sort.
+pub(super) const WARP_MAX_TO: u64 = (32 * OWN) / 2;
+
+/// Maximum `to` run width handled by `BitonicMode::KeepOne` without requiring a legacy SMEM tile.
+pub(super) fn keep_one_max_to(facts: &NvidiaTargetFacts) -> Option<u64> {
+    let preferred_warps = (u64::from(facts.max_threads_per_block).min(BLOCK)) / 32;
+    if preferred_warps == 0 {
+        return None;
+    }
+    let max_warps = if u64::from(facts.max_smem_bytes) >= 128 {
+        1u64 << preferred_warps.ilog2()
+    } else {
+        1
+    };
+    Some((max_warps * 32 * OWN).min((u16::MAX as u64 + 1) / 2))
+}
+
+/// Plans zero-SMEM `keep == 1`, zero-SMEM subgroup/warp register bitonic (`2 <= to < 32 * OWN`),
+/// or single-run SMEM CTA bitonic sort when applicable for `sort`. Zero-SMEM modes do not require
+/// `largest` (`tile(bytes, facts)`) to fit legacy double-buffered shared memory.
 pub(super) fn plan_bitonic(
     sort: &Sort,
-    inside: bool,
+    largest: Option<u64>,
     runs: u64,
     bytes: u64,
     facts: &NvidiaTargetFacts,
 ) -> Option<BitonicPlan> {
     let Pass { from, to, keep } = sort.pass;
-    if !inside || from != 1 {
-        return None;
-    }
-    let rk = match_radix_key(sort)?;
+    let rk = match_radix_key(&sort.of, &sort.before)?;
     let max_grid = u64::from(CUDA_MAX_GRID_X);
     let max_smem = u64::from(facts.max_smem_bytes);
     let max_block_threads = u64::from(facts.max_threads_per_block);
@@ -242,16 +258,16 @@ pub(super) fn plan_bitonic(
             }
         }
     }
-    // Zero-SMEM, zero-barrier subgroup/warp register bitonic sort for `2 <= to < 32 * OWN` (e.g.
-    // 8..256-expert MoE `top_k` routing and Stage 2 vocab `top_k` merges): packs multiple runs per
-    // CTA up to `BLOCK / 32` warps (or hardware `max_threads_per_block` when needed to fit grid).
+    // Zero-SMEM, zero-barrier subgroup/warp register bitonic sort for `2 <= to < 32 * OWN` (any
+    // `from < to`, including initial 8..256-expert MoE `top_k` routing and Stage 2 `top_k` merges,
+    // without requiring legacy SMEM `tile(bytes, facts)`).
     if to >= 2
         && to < 32 * OWN
         && let Some(threads) = pack_subgroup_threads(runs, to.min(32), max_block_threads, max_grid)
     {
         return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, mode: BitonicMode::Warp });
     }
-    if !(to >= 32 * OWN || runs == 1) || runs > max_grid {
+    if from != 1 || !largest.is_some_and(|l| to <= l) || !(to >= 32 * OWN || runs == 1) || runs > max_grid {
         return None;
     }
     let btile = to.max(32 * OWN);

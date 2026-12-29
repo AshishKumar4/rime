@@ -1216,9 +1216,8 @@ fn sorted_by(
     mut tensors: Vec<Vec<u8>>,
     facts: &NvidiaTargetFacts,
 ) -> Vec<Vec<u8>> {
-    let bytes = of.iter().map(|ty| ty.bytes()).sum();
     let mut left = length;
-    for pass in passes(length, wanted, bytes, facts).expect("passes") {
+    for pass in passes_for(length, wanted, of, &before, facts).expect("passes") {
         let sort = Sort { of: of.to_vec(), lines, length: left, pass, before: before.clone() };
         let kernel = emit_sort(&sort, facts).expect("a kernel");
         let names = ["in", "out"].iter().flat_map(|kind| (0..of.len()).map(move |nth| format!("{kind}{nth}")));
@@ -2064,6 +2063,61 @@ fn radix_sort_keys_descending_and_stability() {
         .expect("oversized warp-bitonic grid should grow past BLOCK up to max_threads_per_block");
         assert_eq!(k_wide_grid.formal_abi.smem_bytes, 0);
         assert_eq!(k_wide_grid.formal_abi.required_block[0], 320);
+
+        // Heavy-payload SM86 sort (`1 U32 key + 12 U64 payloads = 100 B/elem`, 26 ABI buffers):
+        // legacy 512-element double buffer exceeds SM86's 99 KiB SMEM (`passes` rejects), while
+        // `passes_for` + `emit_sort` plan and execute both single-pass (`256 -> 8`) and multi-pass
+        // (`1024 -> 8`, with Stage 2 `from = 8 > 1`) zero-SMEM warp bitonic cleanly; non-radix
+        // `U64` key of the same width still rejects cleanly.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).expect("sm86 facts");
+        let mut of_heavy = vec![Ty::U32];
+        of_heavy.extend([Ty::U64; 12]);
+        let before_heavy = lesser(&of_heavy);
+        assert!(matches!(passes(256, 8, 100, &sm86), Err(LoopsError::TooLarge)));
+        let non_radix_heavy = [Ty::U64; 13];
+        assert!(matches!(
+            passes_for(256, 8, &non_radix_heavy, &lesser(&non_radix_heavy), &sm86),
+            Err(LoopsError::TooLarge)
+        ));
+        let single_heavy = passes_for(256, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 256->8");
+        assert_eq!(single_heavy, vec![Pass { from: 1, to: 256, keep: 8 }]);
+        let multi_heavy = passes_for(1024, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->8");
+        assert_eq!(multi_heavy, vec![Pass { from: 1, to: 256, keep: 8 }, Pass { from: 8, to: 32, keep: 8 }]);
+        let mut cur_len = 1024u64;
+        for &pass in &multi_heavy {
+            let k = emit_sort(
+                &Sort { of: of_heavy.clone(), lines: 3, length: cur_len, pass, before: before_heavy.clone() },
+                &sm86,
+            )
+            .expect("emit sm86 100B zero-smem warp bitonic");
+            assert_eq!(k.formal_abi.smem_bytes, 0);
+            assert!(!k.ptx_text.contains("bar.sync"));
+            cur_len = pass.left(cur_len);
+        }
+        let (h_lines, h_len, h_keep) = (3u64, 1024u64, 8u64);
+        let mut h_tensors = vec![Vec::new(); of_heavy.len()];
+        let mut want_k = Vec::new();
+        let mut want_p11 = Vec::new();
+        for line in 0..h_lines as usize {
+            let mut row = Vec::with_capacity(h_len as usize);
+            for i in 0..h_len as usize {
+                let key = ((i * 73 + line * 19) % 131) as u32;
+                let tag = (line as u64) * 10_000 + i as u64;
+                row.push((key, tag));
+                h_tensors[0].extend_from_slice(&key.to_le_bytes());
+                for p in 1..of_heavy.len() {
+                    h_tensors[p].extend_from_slice(&(tag + p as u64).to_le_bytes());
+                }
+            }
+            row.sort_by_key(|&(k, _)| k);
+            for &(key, tag) in row.iter().take(h_keep as usize) {
+                want_k.extend_from_slice(&key.to_le_bytes());
+                want_p11.extend_from_slice(&(tag + 12).to_le_bytes());
+            }
+        }
+        let h_out = sorted_by(&of_heavy, (h_lines, h_len, h_keep), before_heavy, h_tensors, &sm86);
+        assert_eq!(h_out[0], want_k, "sm86 100B multi-pass warp bitonic keys");
+        assert_eq!(h_out[12], want_p11, "sm86 100B multi-pass warp bitonic last payload");
     }
 
     // 6. Verify bitonic, warp-bitonic, and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).
