@@ -7409,6 +7409,39 @@ fn emit_two_row_matrix_write(
     );
 }
 
+/// Emits one Table-139 2-column FP32 store or atomic add at hoisted row+lane pointer `%rd_out`
+/// plus `base_col * 4`, guarding lanes past `width` when `base_col + 8 > width`.
+fn emit_two_row_pair_store(
+    body: &mut Vec<String>,
+    base_col: u32,
+    width: u32,
+    (r0, r1): (&str, &str),
+    is_atomic: bool,
+    vec_atomic: bool,
+) {
+    let guard = if base_col + 8 > width {
+        body.extend([
+            format!("add.u32 %r_col_cur, %r_col_base, {base_col};"),
+            format!("setp.lt.u32 %p_mask, %r_col_cur, {width};"),
+        ]);
+        "@%p_mask "
+    } else {
+        ""
+    };
+    let byte_off = base_col * 4;
+    let addr = if byte_off == 0 { "[%rd_out]".to_string() } else { format!("[%rd_out + {byte_off}]") };
+    if !is_atomic {
+        body.push(format!("{guard}st.global.v2.f32 {addr}, {{{r0}, {r1}}};"));
+    } else if vec_atomic {
+        body.push(format!("{guard}red.global.add.v2.f32 {addr}, {{{r0}, {r1}}};"));
+    } else {
+        body.extend([
+            format!("{guard}red.global.add.f32 {addr}, {r0};"),
+            format!("{guard}red.global.add.f32 [%rd_out + {}], {r1};", byte_off + 4),
+        ]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_two_row_matrix_write_regs(
     body: &mut Vec<String>,
@@ -7422,15 +7455,9 @@ fn emit_two_row_matrix_write_regs(
     is_atomic: bool,
     lbl_prefix: &str,
 ) {
-    let op = if is_atomic {
-        "red.global.add.f32"
-    } else {
-        "st.global.f32"
-    };
     // A thread's two columns side by side go as one vector of fp32 where the target takes it (`target_reduces_vectors`
     // for an atomic add, every target for a store): an even column of a row of even width, 8-byte aligned.
-    let pair = !is_atomic || target_reduces_vectors(spec.target_sm);
-    let pair_op = if is_atomic { "red.global.add.v2.f32" } else { "st.global.v2.f32" };
+    let vec_atomic = is_atomic && target_reduces_vectors(spec.target_sm);
     body.push("shl.b32 %r_col_base, %r_col_lane, 1;".into());
     for (dr, first) in [(0u32, 0u32), (8, 2)] {
         let lbl = format!("{lbl_prefix}_{dr}");
@@ -7440,25 +7467,13 @@ fn emit_two_row_matrix_write_regs(
             format!("@!%p_in_row bra {lbl};"),
         ]);
         surface::emit_row_address(body, spec, side, "%rd_out", base_ptr_reg, ("%r_row_cur", seq_reg), heads, 4 * width);
+        body.extend([
+            "mul.wide.u32 %rd_off, %r_col_base, 4;".into(),
+            "add.u64 %rd_out, %rd_out, %rd_off;".into(),
+        ]);
         for g in (0..d_groups).take_while(|g| col0 + g * 8 < width) {
-            body.extend([
-                format!("add.u32 %r_col_cur, %r_col_base, {};", col0 + g * 8),
-                "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
-                "add.u64 %rd_ptr, %rd_out, %rd_off;".into(),
-            ]);
-            // Guard lanes whose columns lie past a width not divisible by 8 (e.g. `value_dim = 4` or `12`).
-            let guard = if col0 + g * 8 + 8 > width {
-                body.push(format!("setp.lt.u32 %p_mask, %r_col_cur, {width};"));
-                "@%p_mask "
-            } else {
-                ""
-            };
             let (even, odd) = (reg_at(g * 4 + first), reg_at(g * 4 + first + 1));
-            if pair {
-                body.push(format!("{guard}{pair_op} [%rd_ptr], {{{even}, {odd}}};"));
-            } else {
-                body.extend([format!("{guard}{op} [%rd_ptr], {even};"), format!("{guard}{op} [%rd_ptr + 4], {odd};")]);
-            }
+            emit_two_row_pair_store(body, col0 + g * 8, width, (&even, &odd), is_atomic, vec_atomic);
         }
         body.push(format!("{lbl}:"));
     }
@@ -8123,30 +8138,9 @@ fn emit_two_row_fused_rope_write(
     let vec_atomic = is_atomic && target_reduces_vectors(spec.target_sm);
     body.push("shl.b32 %r_col_base, %r_col_lane, 1;".into());
     let emit_store_group = |body: &mut Vec<String>, g: u32, row_off: u32| {
-        let col0 = first + g * 8;
-        body.extend([
-            format!("add.u32 %r_col_cur, %r_col_base, {col0};"),
-            "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
-            "add.u64 %rd_ptr, %rd_out, %rd_off;".into(),
-        ]);
-        let guard = if col0 + 8 > width {
-            body.push(format!("setp.lt.u32 %p_mask, %r_col_cur, {width};"));
-            "@%p_mask "
-        } else {
-            ""
-        };
         let r0 = reg_at(g * 4 + row_off);
         let r1 = reg_at(g * 4 + row_off + 1);
-        if !is_atomic {
-            body.push(format!("{guard}st.global.v2.f32 [%rd_ptr], {{{r0}, {r1}}};"));
-        } else if vec_atomic {
-            body.push(format!("{guard}red.global.add.v2.f32 [%rd_ptr], {{{r0}, {r1}}};"));
-        } else {
-            body.extend([
-                format!("{guard}red.global.add.f32 [%rd_ptr], {r0};"),
-                format!("{guard}red.global.add.f32 [%rd_ptr + 4], {r1};"),
-            ]);
-        }
+        emit_two_row_pair_store(body, first + g * 8, width, (&r0, &r1), is_atomic, vec_atomic);
     };
     for (dr, row_off) in [(0u32, 0u32), (8, 2)] {
         let lbl = format!("{tag}_{dr}");
@@ -8189,6 +8183,10 @@ fn emit_two_row_fused_rope_write(
             (bh_reg, head_reg),
             4 * width,
         );
+        body.extend([
+            "mul.wide.u32 %rd_off, %r_col_base, 4;".into(),
+            "add.u64 %rd_out, %rd_out, %rd_off;".into(),
+        ]);
         // 1. Store every non-rotary group first so its registers are freed before loading cos/sin.
         for g in (0..d_groups).take_while(|g| first + g * 8 < width) {
             let col0 = first + g * 8;
@@ -8196,27 +8194,40 @@ fn emit_two_row_fused_rope_write(
                 emit_store_group(body, g, row_off);
             }
         }
-        // 2. Rotate and immediately write each rotary group/pair using a single 64-bit row byte offset `%rd_rt_cs`.
+        // 2. Hoist row + lane cos/sin pointers ONCE per row, then rotate and write each rotary group/pair.
         if overlaps {
-            surface::emit_rope_row_byte_offset(body, spec, rope, side, ("%r_row_cur", bh_reg), ("%rd_rt_cs", "%rd_rt_ptr", "%r_rt_b"));
+            surface::emit_rope_row_byte_offset(body, spec, rope, side, ("%r_row_cur", bh_reg), ("%rd_rt_row", "%rd_rt_ptr", "%r_rt_b"));
             if rope.interleaved {
                 body.push("shl.b32 %r_rt_a, %r_col_lane, 2;".into());
+            } else if half4_g.is_some() {
+                body.extend([
+                    "and.b32 %r_rt_a, %r_col_lane, 1;".into(),
+                    "shl.b32 %r_rt_a, %r_rt_a, 3;".into(),
+                ]);
+            } else {
+                body.push("shl.b32 %r_rt_a, %r_col_lane, 3;".into());
+            }
+            body.extend([
+                "cvt.u64.u32 %rd_rt_ptr, %r_rt_a;".into(),
+                "add.u64 %rd_rt_row, %rd_rt_row, %rd_rt_ptr;".into(),
+                format!("ld.param.u64 %rd_rt_cos, [{cos_param}];"),
+                "cvta.to.global.u64 %rd_rt_cos, %rd_rt_cos;".into(),
+                "add.u64 %rd_rt_cos, %rd_rt_cos, %rd_rt_row;".into(),
+                format!("ld.param.u64 %rd_rt_cs, [{sin_param}];"),
+                "cvta.to.global.u64 %rd_rt_cs, %rd_rt_cs;".into(),
+                "add.u64 %rd_rt_cs, %rd_rt_cs, %rd_rt_row;".into(),
+            ]);
+            let rt_addr = |base: &str, p_byte: u32| {
+                if p_byte == 0 { format!("[{base}]") } else { format!("[{base} + {p_byte}]") }
+            };
+            if rope.interleaved {
                 for g in (0..d_groups).take_while(|g| first + g * 8 < width) {
                     let col0 = first + g * 8;
                     if col0 >= start && col0 < end {
                         let p_byte = 4 * ((col0 - start) / 2);
                         body.extend([
-                            format!("add.u32 %r_rt_p, %r_rt_a, {p_byte};"),
-                            "cvt.u64.u32 %rd_rt_ptr, %r_rt_p;".into(),
-                            "add.u64 %rd_rt_ptr, %rd_rt_cs, %rd_rt_ptr;".into(),
-                            format!("ld.param.u64 %rd_rt_a, [{cos_param}];"),
-                            "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
-                            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
-                            "ld.global.f32 %f_rt_c0, [%rd_rt_a];".into(),
-                            format!("ld.param.u64 %rd_rt_a, [{sin_param}];"),
-                            "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
-                            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
-                            "ld.global.f32 %f_rt_s0, [%rd_rt_a];".into(),
+                            format!("ld.global.f32 %f_rt_c0, {};", rt_addr("%rd_rt_cos", p_byte)),
+                            format!("ld.global.f32 %f_rt_s0, {};", rt_addr("%rd_rt_cs", p_byte)),
                         ]);
                         let r0 = reg_at(4 * g + row_off);
                         let r1 = reg_at(4 * g + row_off + 1);
@@ -8230,18 +8241,8 @@ fn emit_two_row_fused_rope_write(
                 let r0 = reg_at(4 * g + row_off);
                 let r1 = reg_at(4 * g + row_off + 1);
                 body.extend([
-                    "and.b32 %r_rt_p, %r_col_lane, 1;".into(),
-                    "shl.b32 %r_rt_p, %r_rt_p, 3;".into(),
-                    "cvt.u64.u32 %rd_rt_ptr, %r_rt_p;".into(),
-                    "add.u64 %rd_rt_ptr, %rd_rt_cs, %rd_rt_ptr;".into(),
-                    format!("ld.param.u64 %rd_rt_a, [{cos_param}];"),
-                    "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
-                    "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
-                    "ld.global.v2.f32 {%f_rt_c0, %f_rt_c1}, [%rd_rt_a];".into(),
-                    format!("ld.param.u64 %rd_rt_a, [{sin_param}];"),
-                    "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
-                    "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
-                    "ld.global.v2.f32 {%f_rt_s0, %f_rt_s1}, [%rd_rt_a];".into(),
+                    "ld.global.v2.f32 {%f_rt_c0, %f_rt_c1}, [%rd_rt_cos];".into(),
+                    "ld.global.v2.f32 {%f_rt_s0, %f_rt_s1}, [%rd_rt_cs];".into(),
                     "setp.lt.u32 %p_rt, %r_col_lane, 2;".into(),
                     "@!%p_rt neg.f32 %f_rt_s0, %f_rt_s0;".into(),
                     "@!%p_rt neg.f32 %f_rt_s1, %f_rt_s1;".into(),
@@ -8252,7 +8253,6 @@ fn emit_two_row_fused_rope_write(
                 ]);
                 emit_store_group(body, g, row_off);
             } else {
-                body.push("shl.b32 %r_rt_a, %r_col_lane, 3;".into());
                 let gp_delta = half / 8;
                 for g in (0..d_groups).take_while(|g| first + g * 8 < width) {
                     let col0 = first + g * 8;
@@ -8260,17 +8260,8 @@ fn emit_two_row_fused_rope_write(
                         let gp = g + gp_delta;
                         let p_byte = 4 * (col0 - start);
                         body.extend([
-                            format!("add.u32 %r_rt_p, %r_rt_a, {p_byte};"),
-                            "cvt.u64.u32 %rd_rt_ptr, %r_rt_p;".into(),
-                            "add.u64 %rd_rt_ptr, %rd_rt_cs, %rd_rt_ptr;".into(),
-                            format!("ld.param.u64 %rd_rt_a, [{cos_param}];"),
-                            "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
-                            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
-                            "ld.global.v2.f32 {%f_rt_c0, %f_rt_c1}, [%rd_rt_a];".into(),
-                            format!("ld.param.u64 %rd_rt_a, [{sin_param}];"),
-                            "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
-                            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
-                            "ld.global.v2.f32 {%f_rt_s0, %f_rt_s1}, [%rd_rt_a];".into(),
+                            format!("ld.global.v2.f32 {{%f_rt_c0, %f_rt_c1}}, {};", rt_addr("%rd_rt_cos", p_byte)),
+                            format!("ld.global.v2.f32 {{%f_rt_s0, %f_rt_s1}}, {};", rt_addr("%rd_rt_cs", p_byte)),
                         ]);
                         for lane_el in 0..2u32 {
                             let ra = reg_at(4 * g + row_off + lane_el);
@@ -8345,9 +8336,21 @@ fn emit_smem_swizzled_dq_rope_in_place(
         format!("L_DQ_RT_LOOP_{tag}:"),
         format!("setp.ge.u32 %p_rt, %r_rt_p, {total};"),
         format!("@%p_rt bra L_DQ_RT_DONE_{tag};"),
-        format!("div.u32 %r_rt_r, %r_rt_p, {per_row};"),
-        format!("mul.lo.u32 %r_rt_j, %r_rt_r, {per_row};"),
-        "sub.u32 %r_rt_j, %r_rt_p, %r_rt_j;".into(),
+    ]);
+    if per_row.is_power_of_two() {
+        let shift = per_row.trailing_zeros();
+        body.extend([
+            format!("shr.u32 %r_rt_r, %r_rt_p, {shift};"),
+            format!("and.b32 %r_rt_j, %r_rt_p, {};", per_row - 1),
+        ]);
+    } else {
+        body.extend([
+            format!("div.u32 %r_rt_r, %r_rt_p, {per_row};"),
+            format!("mul.lo.u32 %r_rt_j, %r_rt_r, {per_row};"),
+            "sub.u32 %r_rt_j, %r_rt_p, %r_rt_j;".into(),
+        ]);
+    }
+    body.extend([
         "add.u32 %r_rt_tok, %r_q, %r_rt_r;".into(),
         "setp.ge.u32 %p_rt, %r_rt_tok, %r_seq_q;".into(),
         format!("@%p_rt bra L_DQ_RT_NEXT_{tag};"),
