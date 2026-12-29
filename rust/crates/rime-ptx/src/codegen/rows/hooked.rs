@@ -9,10 +9,13 @@
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
-use crate::codegen::hooks::emit::{Site, defect, emit, emit_store, emit_stored_address};
+use crate::codegen::hooks::emit::{
+    Site, defect, emit_load_col_side_vec, emit_store, emit_stored_address, emit_where_preloaded,
+};
 use crate::codegen::hooks::{Axis, Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{ROW_CHAIN_MAX_ABI_PARAMS, RowSpecError};
 
 /// Which element program role a `rows` kernel runs, naming its side pointer params and registers
@@ -38,7 +41,7 @@ impl RowHookRole {
 }
 
 const OUTPUT_PARAM: &str = "p_hook_o";
-const OUTPUT_REG: &str = "%hko";
+pub(crate) const OUTPUT_REG: &str = "%hko";
 
 /// How one logical output of a `collapsed_bwd` cotangent `Program` is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -410,10 +413,87 @@ pub(crate) fn emit_load_output_ptrs(body: &mut Vec<String>, output_count: usize)
     }
 }
 
+/// Maps a floating-point `hooks::Dtype` eligible for 64/128-bit vector load/store packing to its
+/// [`ReductionIoDType`], returning `None` for 8-bit/predicate/integer dtypes.
+pub(crate) const fn hook_out_io_dtype(dt: Dtype) -> Option<ReductionIoDType> {
+    match dt {
+        Dtype::Bf16 => Some(ReductionIoDType::Bf16),
+        Dtype::F16 => Some(ReductionIoDType::F16),
+        Dtype::F32 => Some(ReductionIoDType::F32),
+        _ => None,
+    }
+}
+
+/// Hardware-derived per-thread register budget targeting 2 CTAs/SM when `threads <= 512`.
+pub(crate) const fn target_thread_reg_budget(threads: u32, facts: NvidiaTargetFacts) -> u32 {
+    let target_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
+    match facts.block_registers.checked_div(threads.saturating_mul(target_cta)) {
+        Some(by_block) if by_block < facts.thread_registers => by_block,
+        _ => facts.thread_registers,
+    }
+}
+
+/// Packs one hook output element `hreg` at lane index `e` (`0..vec_elems`) into `%r_ho{slot_idx}_*`
+/// (moving F32 directly, or staging even BF16/F16 elements in `%f_ho_ev{slot_idx}` and packing
+/// pairs on odd `e` via `cvt.rn.{bf16,f16}x2.f32`).
+pub(crate) fn emit_pack_hook_out_elem(
+    body: &mut Vec<String>,
+    slot_idx: usize,
+    dt: ReductionIoDType,
+    e: u32,
+    hreg: &str,
+) {
+    match dt {
+        ReductionIoDType::F32 => {
+            body.push(format!("mov.b32 %r_ho{slot_idx}_{e}, {hreg};"));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            if e.is_multiple_of(2) {
+                body.push(format!("mov.f32 %f_ho_ev{slot_idx}, {hreg};"));
+            } else {
+                let pack = if matches!(dt, ReductionIoDType::Bf16) {
+                    "cvt.rn.bf16x2.f32"
+                } else {
+                    "cvt.rn.f16x2.f32"
+                };
+                body.push(format!("{pack} %r_ho{slot_idx}_{}, {hreg}, %f_ho_ev{slot_idx};", e / 2));
+            }
+        }
+    }
+}
+
+/// Emits one 64-bit (`v2.b32`) or 128-bit (`v4.b32`) global store from packed registers
+/// `{pfx}0..` for `vec_elems` elements of `dt`.
+pub(crate) fn emit_vec_store_b32(
+    body: &mut Vec<String>,
+    ptr: &str,
+    pfx: &str,
+    vec_elems: u32,
+    dt: ReductionIoDType,
+) {
+    match (vec_elems * dt.element_bytes()) / 4 {
+        4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
+        2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
+        other => unreachable!("unsupported row vector store word count: {other}"),
+    }
+}
+
 /// Runs `program` at `(row, col)` over `[rows, cols]` with `lanes`, returning each output's FP32
 /// (or predicate) register name.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_program_at(
+    body: &mut Vec<String>, program: &Program, role: RowHookRole, lanes: &[&str],
+    row: &str, col: &str, rows: &str, cols: &str, accurate: bool,
+) -> Vec<String> {
+    emit_program_where_preloaded(
+        body, program, role, lanes, row, col, rows, cols, accurate, |_| true, &[], 0,
+    )
+}
+
+/// Runs the subset of `program` nodes selected by `wanted` at `(row, col)` over `[rows, cols]`,
+/// reading any sides in `preloaded` from `%hkv*`/`%hkvp*` at `elem_idx`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_program_where_preloaded(
     body: &mut Vec<String>,
     program: &Program,
     role: RowHookRole,
@@ -423,6 +503,9 @@ pub(crate) fn emit_program_at(
     rows: &str,
     cols: &str,
     accurate: bool,
+    wanted: impl Fn(usize) -> bool,
+    preloaded: &[(u8, u32)],
+    elem_idx: u32,
 ) -> Vec<String> {
     let (_, reg_prefix) = role.prefixes();
     let side_regs: Vec<String> = (0..program.sides().len())
@@ -439,12 +522,48 @@ pub(crate) fn emit_program_at(
         sides: &side_refs,
         accurate,
     };
-    match emit(body, program, &site) {
+    match emit_where_preloaded(body, program, &site, wanted, preloaded, elem_idx) {
         Ok(outputs) => outputs,
         Err(err) => {
             defect(body, &err.to_string());
             Vec::new()
         }
+    }
+}
+
+/// Emits 128-bit vector loads for all `preloaded` column-contiguous sides of `program` at
+/// `(row, col)` over `[rows, cols]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_load_row_col_vector_sides(
+    body: &mut Vec<String>,
+    program: &Program,
+    role: RowHookRole,
+    row: &str,
+    col: &str,
+    rows: &str,
+    cols: &str,
+    accurate: bool,
+    preloaded: &[(u8, u32)],
+    length: u32,
+    tag: &str,
+) {
+    let (_, reg_prefix) = role.prefixes();
+    let side_regs: Vec<String> = (0..program.sides().len())
+        .map(|i| format!("{reg_prefix}{i}"))
+        .collect();
+    let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
+    let site = Site {
+        lanes: &[],
+        row,
+        col,
+        group: None,
+        rows,
+        cols,
+        sides: &side_refs,
+        accurate,
+    };
+    for &(side, base_slot) in preloaded {
+        emit_load_col_side_vec(body, program, &site, side, length, base_slot, tag);
     }
 }
 

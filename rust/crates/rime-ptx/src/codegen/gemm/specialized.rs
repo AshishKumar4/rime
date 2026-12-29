@@ -691,18 +691,13 @@ fn build_spec_hopper(
         body.push(format!("mul.lo.u32 %r_kcoord, {step}, {tile_k};"));
         emit_spec_tma_load(body, cfg, a_bytes, b_bytes, sbase, bar);
     }));
-    body.push("L_PROD_EXIT:".into());
-    body.push("ret;".into());
-
-    body.push("L_CONSUMER:".into());
-    body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc};"));
-    body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride};"));
-    body.push("shr.u32 %r_w4, %r_twg, 5;".into());
-    body.push("and.b32 %r_ln, %r_twg, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    let a_cwg_reg = crate::codegen::ir::emit_hopper_consumer_entry(
+        &mut body,
+        cons_inc,
+        consumer_wgs,
+        cwg_a_stride,
+        true,
+    );
     for fi in 0..total_acc {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
@@ -722,7 +717,7 @@ fn build_spec_hopper(
             k_sub_stride_bytes, (a_mn_atom_bytes, b_mn_atom_bytes),
         );
         crate::codegen::ir::emit_smem_desc_steps(
-            body, "%r_sbase", Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, idx, da, db| {
+            body, "%r_sbase", a_cwg_reg, (desc_a, desc_b), &offsets, |body, idx, da, db| {
                 let p = (idx as usize) % p_cnt;
                 body.push(format_hopper_wgmma_ss_inst_major(
                     cfg.dtype,
