@@ -13362,9 +13362,8 @@ pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
 /// Coalesced warp-per-row FP32 vector dot-product + fused gate pullback kernel for default (`!accurate`)
 /// `rime.attention_delta`: zero SMEM, zero TMEM, 512 threads (16 warps × 1 row/warp strided by 16 over `block_q`),
 /// 100%-coalesced 16-byte FP32 vectorized loads/stores across all 32 lanes, hoisted `D_init` load overlapping with
-/// vector loads and warp reduction, and exact rounded 16-bit `dO_eff` matching `ptr_do_eff` when gated.
+/// vector loads and subwarp butterfly reduction, and exact rounded 16-bit `dO_eff` matching `ptr_do_eff` when gated.
 fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<PtxParam>, threads: u32) -> PtxKernel {
-    let warps = threads / 32;
     let (bq, dv) = (spec.block_q, spec.value_dim);
     let grad = grad_tile(spec).0;
     let do_wide = grad == MmaDType::Tf32;
@@ -13372,17 +13371,20 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let do_elem = if do_wide { 4 } else { elem };
     let o_elem = if o_wide { 4 } else { elem };
-    // Cap at 4 elements (16-byte FP32 `v4.f32` vector) so all 32 warp lanes access contiguous
-    // 512-byte (16-sector) chunks with zero stride gaps on FP32 `O`, `dO`, and `dO_eff`.
-    let vec_w = if dv.is_multiple_of(4) && dv >= 128 {
-        4u32
-    } else if dv.is_multiple_of(2) && dv >= 64 {
-        2
-    } else {
-        1
-    };
-    let iters = dv.div_ceil(32 * vec_w);
-    let need_col_check = !dv.is_multiple_of(32 * vec_w);
+    // Maximize 16-byte `LDG.E.128` vector width (8 elements for 16-bit, 4 for FP32) and pack
+    // multiple rows per warp via `row_lanes ∈ {4, 8, 16, 32}` while keeping every warp converged.
+    let max_vec = 16 / do_elem.max(o_elem);
+    let vec_w = [8u32, 4, 2, 1]
+        .into_iter()
+        .find(|&w| w <= max_vec && dv.is_multiple_of(w))
+        .unwrap_or(1);
+    let mut row_lanes = (dv / vec_w).clamp(1, 32).next_power_of_two().max(4);
+    while row_lanes < 32 && !bq.is_multiple_of(32 / row_lanes) {
+        row_lanes *= 2;
+    }
+    let subwarps = threads / row_lanes;
+    let iters = dv.div_ceil(row_lanes * vec_w);
+    let need_col_check = !dv.is_multiple_of(row_lanes * vec_w);
     let gate = spec.surface.gate;
 
     let emit_unpack_16 = |body: &mut Vec<String>, dtype: MmaDType, words: u32, src_prefix: &str, dst_prefix: &str| {
@@ -13420,7 +13422,13 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             _ => body.push(format!("@{pred} ld.global.f32 {dst}0, [{ptr} + 0];")),
         }
     };
-    let emit_load_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| match n {
+    let emit_load_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, scalar_h: &str, n: u32| match n {
+        8 => {
+            body.extend((0..4).map(|i| format!("mov.b32 {words_prefix}{i}, 0;")));
+            body.push(format!(
+                "@{pred} ld.global.v4.b32 {{{words_prefix}0, {words_prefix}1, {words_prefix}2, {words_prefix}3}}, [{ptr} + 0];"
+            ));
+        }
         4 => {
             body.extend((0..2).map(|i| format!("mov.b32 {words_prefix}{i}, 0;")));
             body.push(format!("@{pred} ld.global.v2.b32 {{{words_prefix}0, {words_prefix}1}}, [{ptr} + 0];"));
@@ -13430,14 +13438,17 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             body.push(format!("@{pred} ld.global.b32 {words_prefix}0, [{ptr} + 0];"));
         }
         _ => {
-            body.push("mov.b16 %h_lo, 0;".into());
-            body.push(format!("@{pred} ld.global.b16 %h_lo, [{ptr} + 0];"));
+            body.push(format!("mov.b16 {scalar_h}, 0;"));
+            body.push(format!("@{pred} ld.global.b16 {scalar_h}, [{ptr} + 0];"));
         }
     };
-    let emit_store_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| match n {
+    let emit_store_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, scalar_h: &str, n: u32| match n {
+        8 => body.push(format!(
+            "@{pred} st.global.v4.b32 [{ptr} + 0], {{{words_prefix}0, {words_prefix}1, {words_prefix}2, {words_prefix}3}};"
+        )),
         4 => body.push(format!("@{pred} st.global.v2.b32 [{ptr} + 0], {{{words_prefix}0, {words_prefix}1}};")),
         2 => body.push(format!("@{pred} st.global.b32 [{ptr} + 0], {words_prefix}0;")),
-        _ => body.push(format!("@{pred} st.global.b16 [{ptr} + 0], %h_lo;")),
+        _ => body.push(format!("@{pred} st.global.b16 [{ptr} + 0], {scalar_h};")),
     };
     let emit_store_f32_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, src: &str, n: u32| match n {
         4 => body.push(format!("@{pred} st.global.v4.f32 [{ptr} + 0], {{{src}0, {src}1, {src}2, {src}3}};")),
@@ -13451,9 +13462,9 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     }
     body.extend([
         "mov.u32 %r_tid, %tid.x;".into(),
-        "and.b32 %r_lane, %r_tid, 31;".into(),
-        "shr.u32 %r_warp, %r_tid, 5;".into(),
-        "setp.eq.u32 %p_w0, %r_lane, 0;".into(),
+        format!("and.b32 %r_slane, %r_tid, {};", row_lanes - 1),
+        format!("shr.u32 %r_sub, %r_tid, {};", row_lanes.trailing_zeros()),
+        "setp.eq.u32 %p_w0, %r_slane, 0;".into(),
         "mov.u32 %r_bid_q, %ctaid.x;".into(),
         format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {bq};"),
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
@@ -13476,7 +13487,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     }
     surface::emit_forward_heads(&mut body, spec);
     body.extend([
-        "mov.u32 %r_row, %r_warp;".into(),
+        "mov.u32 %r_row, %r_sub;".into(),
         "L_DV_ROW:".into(),
         format!("setp.ge.u32 %p_done, %r_row, {bq};"),
         "@%p_done bra L_DV_EXIT;".into(),
@@ -13484,7 +13495,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         "setp.lt.u32 %p_in_q, %r_tok, %r_seq_q;".into(),
         "and.pred %p_w0_q, %p_in_q, %p_w0;".into(),
     ]);
-    // Hoist lane 0's `D_init` load before the row's `dO`/`O`/`gate` vector loads and warp butterfly reduction.
+    // Hoist subwarp leader's `D_init` load before the row's `dO`/`O`/`gate` vector loads and butterfly reduction.
     surface::emit_stats_row_offset(&mut body, ("%r_bid_bh", "%r_tok"), "%rd_dq_ptr");
     body.extend([
         "add.u64 %rd_dq_ptr, %rd_dq_base, %rd_off;".into(),
@@ -13514,11 +13525,11 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let cvt2 = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
     let cvt1 = if spec.dtype == MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
     for step in 0..iters {
-        let base_c = step * 32 * vec_w;
+        let base_c = step * row_lanes * vec_w;
         body.push(if vec_w == 1 {
-            "mov.u32 %r_col, %r_lane;".into()
+            "mov.u32 %r_col, %r_slane;".into()
         } else {
-            format!("shl.b32 %r_col, %r_lane, {};", vec_w.trailing_zeros())
+            format!("shl.b32 %r_col, %r_slane, {};", vec_w.trailing_zeros())
         });
         if base_c > 0 {
             body.push(format!("add.u32 %r_col, %r_col, {base_c};"));
@@ -13532,6 +13543,8 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         } else {
             "%p_in_q"
         };
+        // Issue `dO`, `O`, and optional elementwise `gate` loads back-to-back into disjoint registers
+        // before any unpack instruction so all HBM reads overlap in flight.
         body.extend([
             format!("mul.wide.u32 %rd_off, %r_col, {do_elem};"),
             "add.u64 %rd_ptr, %rd_do_row, %rd_off;".into(),
@@ -13539,12 +13552,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         if do_wide {
             emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_p", vec_w);
         } else {
-            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
-            if vec_w == 1 {
-                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_p0");
-            } else {
-                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_p");
-            }
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_dv", "%h_dlo", vec_w);
         }
         body.extend([
             format!("mul.wide.u32 %rd_off, %r_col, {o_elem};"),
@@ -13553,30 +13561,34 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         if o_wide {
             emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_x", vec_w);
         } else {
-            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_ov", "%h_olo", vec_w);
+        }
+        if gate.is_some_and(|g| !g.per_head) {
+            body.extend([
+                format!("mul.wide.u32 %rd_off, %r_col, {elem};"),
+                "add.u64 %rd_ptr, %rd_gate_row, %rd_off;".into(),
+            ]);
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_gw", "%h_glo", vec_w);
+        }
+        if !do_wide {
             if vec_w == 1 {
-                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_x0");
+                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_dlo", "%f_p0");
             } else {
-                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_x");
+                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_dv", "%f_p");
+            }
+        }
+        if !o_wide {
+            if vec_w == 1 {
+                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_olo", "%f_x0");
+            } else {
+                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_ov", "%f_x");
             }
         }
 
         if let Some(gate) = gate {
             let scale = format!("0f{:08X}", gate.scale);
-            if !gate.per_head {
-                body.extend([
-                    format!("mul.wide.u32 %rd_off, %r_col, {elem};"),
-                    "add.u64 %rd_ptr, %rd_gate_row, %rd_off;".into(),
-                ]);
-                if vec_w == 1 {
-                    body.extend([
-                        "mov.b16 %h_glo, 0;".into(),
-                        format!("@{pred} ld.global.b16 %h_glo, [%rd_ptr];"),
-                        "mov.b32 %r_gw0, {%h_glo, %h_glo};".into(),
-                    ]);
-                } else {
-                    emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_gw", vec_w);
-                }
+            if !gate.per_head && vec_w == 1 {
+                body.push("mov.b32 %r_gw0, {%h_glo, %h_glo};".into());
             }
             for i in 0..vec_w {
                 if !gate.per_head {
@@ -13605,7 +13617,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                         body.push(format!("{cvt2} %r_dg{pair}, %f_dg{}, %f_dg{};", 2 * pair + 1, 2 * pair));
                     }
                 }
-                emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_dg", vec_w);
+                emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_dg", "%h_lo", vec_w);
             }
             body.extend([
                 format!("mul.wide.u32 %rd_off, %r_col, {do_elem};"),
@@ -13618,15 +13630,15 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                     body.push(format!("{cvt1} %h_lo, %f_p0;"));
                 } else {
                     for pair in 0..vec_w / 2 {
-                        body.push(format!("{cvt2} %r_v{pair}, %f_p{}, %f_p{};", 2 * pair + 1, 2 * pair));
+                        body.push(format!("{cvt2} %r_dv{pair}, %f_p{}, %f_p{};", 2 * pair + 1, 2 * pair));
                     }
                 }
-                emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
+                emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_dv", "%h_lo", vec_w);
                 // Match `D` to the exact rounded 16-bit `dO_eff` just written to `ptr_do_eff`.
                 if vec_w == 1 {
                     emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_p0");
                 } else {
-                    emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_p");
+                    emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_dv", "%f_p");
                 }
             }
         }
@@ -13636,8 +13648,9 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         }
     }
 
-    // Warp-wide butterfly reduction for `%f_dsum` (and `%f_gsum` for per-head gates).
-    for delta in [16u32, 8, 4, 2, 1] {
+    // Subwarp butterfly reduction across `row_lanes` lanes (`delta = row_lanes/2 .. 1`).
+    let mut delta = row_lanes / 2;
+    while delta >= 1 {
         body.extend([
             "mov.b32 %r_shfl, %f_dsum;".into(),
             format!("shfl.sync.bfly.b32 %r_shfl, %r_shfl, {delta}, 31, 0xffffffff;"),
@@ -13652,6 +13665,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                 "add.f32 %f_gsum, %f_gsum, %f_tmp;".into(),
             ]);
         }
+        delta /= 2;
     }
     body.extend([
         "@%p_w0_q add.f32 %f_dsum, %f_dsum, %f_dinit;".into(),
@@ -13664,7 +13678,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         ]);
     }
     body.extend([
-        format!("add.u32 %r_row, %r_row, {warps};"),
+        format!("add.u32 %r_row, %r_row, {subwarps};"),
         "bra L_DV_ROW;".into(),
         "L_DV_EXIT:".into(),
     ]);
@@ -13699,8 +13713,8 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                     PtxType::U32,
                     &[
                         "%r_tid",
-                        "%r_lane",
-                        "%r_warp",
+                        "%r_slane",
+                        "%r_sub",
                         "%r_bid_q",
                         "%r_bid_bh",
                         "%r_bid_kv",
@@ -13712,8 +13726,11 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                         "%r_cvt",
                     ],
                 ),
-                PtxRegDecl::named(PtxType::B32, &["%r_v0", "%r_v1", "%r_v2", "%r_v3", "%r_shfl"]),
-                PtxRegDecl::named(PtxType::B16, &["%h_lo", "%h_hi"]),
+                PtxRegDecl::named(
+                    PtxType::B32,
+                    &["%r_dv0", "%r_dv1", "%r_dv2", "%r_dv3", "%r_ov0", "%r_ov1", "%r_ov2", "%r_ov3", "%r_shfl"],
+                ),
+                PtxRegDecl::named(PtxType::B16, &["%h_lo", "%h_hi", "%h_dlo", "%h_olo"]),
                 PtxRegDecl::named(PtxType::U64, &u64_regs),
                 PtxRegDecl::bank(PtxType::F32, "%f_p", vec_w),
                 PtxRegDecl::bank(PtxType::F32, "%f_x", vec_w),
