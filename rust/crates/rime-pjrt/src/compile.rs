@@ -703,6 +703,7 @@ pub(crate) fn finish(
             return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
         }
         views = fuser.views;
+        crate::simplify::propagate_same_origins(&mut local.program, &views.same);
     }
     place(local, main, views, (hosted, stacks), (target, loops.as_ref()), fingerprint)
 }

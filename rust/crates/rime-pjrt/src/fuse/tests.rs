@@ -9862,10 +9862,14 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let aux_b2 = m.value(Element::F32, &[16]);
         m.node(0, Op::Barrier, &[aux_b1], vec![aux_b2]);
         let s2 = m.op(0, Op::DynamicSlice, &[cat, c2, z0, z0], (Element::F32, &[1, 16, 16]));
-        // Second concat bank directly fenced by `Op::Barrier` with checkpoint label.
+        // Second concat bank directly fenced by `Op::Barrier`, including a nested pre-barrier
+        // alias (`p0 -> p0_bar -> fcat -> fcat_bar -> f0`) so label propagation must follow
+        // `views.same` all the way to the canonical producer root in `plan::of`.
         let p0 = m.op(0, Op::Unary(Unary::Negate), &[a0], (Element::F32, &[1, 16, 16]));
+        let p0_bar = m.value(Element::F32, &[1, 16, 16]);
+        m.node(0, Op::Barrier, &[p0], vec![p0_bar]);
         let p1 = m.op(0, Op::Unary(Unary::Negate), &[a1], (Element::F32, &[1, 16, 16]));
-        let fcat = m.op(0, Op::Concatenate { dim: 0 }, &[p0, p1], (Element::F32, &[2, 16, 16]));
+        let fcat = m.op(0, Op::Concatenate { dim: 0 }, &[p0_bar, p1], (Element::F32, &[2, 16, 16]));
         m.program.origins.insert(
             fcat,
             crate::program::Origin { names: vec!["concat_own".into()], ..Default::default() },

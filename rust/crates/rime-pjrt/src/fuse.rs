@@ -2304,9 +2304,9 @@ impl Pass<'_, '_> {
         }
         // A bijective gather over light/stored unmutated operands (e.g. MoE backward row-gather of
         // a padded `bf16 -> f32` activation feeding both a scaling cast and a row reduction) visits
-        // every element once per consumer. Fuse across consumers whenever the extra indirect read
-        // bytes `(k - 1) * gather_read_bytes` stay within the `2 * out_bytes` materialization
-        // write+read budget, deriving fanout directly from HBM traffic instead of a fixed cap.
+        // every element once per consumer. Fuse across `k` consumers whenever total inlined reads
+        // (`k * read_bytes`) stay strictly below materialized traffic (`read_bytes + (k + 1) *
+        // out_bytes`, i.e. 1 write + `k` reads avoided), deriving fanout from HBM traffic alone.
         if matches!(node.op, Op::Gather(_))
             && few
             && once_each
@@ -2315,8 +2315,13 @@ impl Pass<'_, '_> {
                     && Self::is_bijective_grid(&self.groups[*group].parts[*part], at, of)
             })
             && let Some(read_bytes) = self.gather_read_bytes(node, of)
-            && (asked.len() as u128 - 1).saturating_mul(read_bytes)
-                <= (of.bytes() as u128).saturating_mul(2)
+            && {
+                let k = asked.len() as u128;
+                let inlined = k.saturating_mul(read_bytes);
+                let materialized =
+                    read_bytes.saturating_add(k.saturating_add(1).saturating_mul(of.bytes() as u128));
+                inlined < materialized
+            }
         {
             return true;
         }

@@ -701,6 +701,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 seen.clear();
                 transposes.clear();
                 converts.clear();
+                same_bytes.clear();
                 slices.clear();
                 gather_defs.clear();
                 gather_memo.clear();
@@ -755,21 +756,13 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 let shape = program.values[upd].clone();
                                 program.values.push(shape);
                                 let v = program.values.len() - 1;
-                                if !bank_labels.is_empty() {
-                                    // Merge bank + barrier labels onto the canonical piece root
-                                    // (including any same-bytes reshape root) so `fuse`'s
-                                    // `views.same` barrier aliasing preserves them into `plan::of`.
-                                    let canon_piece = same_bytes.get(&upd).copied().unwrap_or(upd);
-                                    for target in [canon_piece, upd] {
-                                        let entry = program.origins.entry(target).or_default();
-                                        for label in &bank_labels {
-                                            if !entry.names.contains(label) {
-                                                entry.names.push(label.clone());
-                                            }
-                                        }
+                                let mut origin = program.origins.get(&upd).cloned().unwrap_or_default();
+                                for label in &bank_labels {
+                                    if !origin.names.contains(label) {
+                                        origin.names.push(label.clone());
                                     }
                                 }
-                                if let Some(origin) = program.origins.get(&upd).cloned() {
+                                if !origin.names.is_empty() || origin.name.is_some() || origin.source.is_some() {
                                     program.origins.insert(v, origin);
                                 }
                                 new_operands.push(upd);
@@ -785,7 +778,6 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     new_operands.push(op);
                     new_results.push(res);
                 }
-                same_bytes.clear();
                 if changed {
                     node.operands = new_operands;
                     node.results = new_results;
@@ -1288,9 +1280,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
 }
 
 /// Transfers `checkpoint_name` origin labels from every `same`-eliminated value to its canonical
-/// root before `rename`, covering identity converts, full slices, CSE, shape round trips, and
-/// constant full-tensor `DynamicUpdateSlice` folding uniformly.
-fn propagate_same_origins(program: &mut Program, same: &HashMap<Value, Value>) {
+/// root before `rename` or placement, covering identity converts, full slices, CSE, shape round
+/// trips, constant full-tensor `DynamicUpdateSlice` folding, and `fuse`'s `views.same` aliases.
+pub(crate) fn propagate_same_origins(program: &mut Program, same: &HashMap<Value, Value>) {
     let mut pairs: Vec<(Value, Value)> = same.iter().map(|(&from, &to)| (from, to)).collect();
     pairs.sort_unstable_by_key(|&(from, _)| from);
     for (from, mut root) in pairs {
