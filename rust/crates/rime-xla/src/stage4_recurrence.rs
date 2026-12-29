@@ -296,7 +296,7 @@ pub struct Stage4RecurrencePlan {
     /// The state a chunked plan's queries read (`readout`, `ranks`; `ChunkRecurrenceBwdSpec::readout`): the
     /// output's launch's and its two backward launches'; after the update elsewhere.
     pub readout: ChunkReadout,
-    /// The output launch's output in fp32 (`wide`, `ChunkRecurrenceBwdSpec::wide`); false elsewhere.
+    /// Output (`ChunkFwdO` `p_out`, `ChunkBwdDqDh` `p_dv_new`) in fp32 (`ChunkRecurrenceBwdSpec::wide`); false elsewhere.
     pub wide: bool,
     /// The tape of states and adjoints in the tokens' dtype (`ChunkRecurrenceBwdSpec::token_tape`): H's result
     /// and O's operand, the adjoint walk's result and the WY-key backward's operands, as their types say.
@@ -1627,6 +1627,7 @@ fn build_recurrence_plan(
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
             };
+            let wide = !is_wy_key && attrs.declares("wide") && attrs.take_bool("wide", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1658,6 +1659,7 @@ fn build_recurrence_plan(
                 chunks,
                 slots,
                 readout,
+                wide,
                 token_tape: token_tape(kind, req),
                 score_tape,
                 prescaled: PrescaledTapes { key: key_tape, query: query_tape },
@@ -3288,8 +3290,38 @@ mod tests {
         assert!(!matches!(plan_region(&narrow), Ok(PlanOutcome::Accepted(_))), "a wide output is fp32");
         let mut states = request(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
                                  vec![chunks(), tokens(d), state()], true);
-        states.attrs.push(wide);
+        states.attrs.push(wide.clone());
         assert!(!matches!(plan_region(&states), Ok(PlanOutcome::Accepted(_))), "the states' launch writes no output");
+        // Wide `dV_new` in fp32 on `ChunkBwdDqDh` (unrounded for fp32 skip-connection adjoints):
+        // planned, wire-round-tripped, distinct symbol, and declines narrow `dV_new` when `wide=true`.
+        let mut bwd_narrow = request(
+            COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+            vec![keys(), keys(), tokens(d), gates()],
+            vec![chunks(), state(), tokens(d)],
+            false,
+        );
+        bwd_narrow.attrs.push(("delta_rule".into(), AttrValue::Bool(false)));
+        let PlanOutcome::Accepted(bwd_nplan) = plan_region(&bwd_narrow).unwrap() else {
+            panic!("narrow bwd_dq_dh must be accepted");
+        };
+        let bwd_nsym = compile_planned(&bwd_narrow, &bwd_nplan).entry_symbol;
+        let mut bwd_wide = RegionPlanRequest {
+            results: vec![chunks(), state(), tensor(Dtype::F32, &[b, t, hv, d])],
+            ..bwd_narrow.clone()
+        };
+        bwd_wide.attrs.push(wide.clone());
+        let PlanOutcome::Accepted(bwd_wplan) = plan_region(&bwd_wide).unwrap() else {
+            panic!("wide bwd_dq_dh must be accepted");
+        };
+        let bwd_decoded = Stage4RecurrencePlan::decode(&bwd_wplan.backend_config).unwrap();
+        assert_eq!(bwd_decoded.encode().unwrap(), bwd_wplan.backend_config);
+        assert!(bwd_decoded.wide);
+        let bwd_wsym = compile_planned(&bwd_wide, &bwd_wplan).entry_symbol;
+        assert!(bwd_wsym.starts_with("rime_rec_cbwd_dqdh_bf16_"), "{bwd_wsym}");
+        assert_ne!(bwd_wsym, bwd_nsym);
+        let mut bwd_bad = bwd_narrow;
+        bwd_bad.attrs.push(wide);
+        assert!(!matches!(plan_region(&bwd_bad), Ok(PlanOutcome::Accepted(_))), "wide bwd_dq_dh requires fp32 dV_new");
         // The output launch weighing each token's own write before its update (`has_own`, `F32 [Hv, Dk]` after the
         // decays; RWKV6's bonus): planned, round-tripped and compiled to its own kernel; after the update, whose
         // scores' diagonal is the token's write itself, it declines the weight.

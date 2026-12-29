@@ -5317,6 +5317,14 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
+            ("rec_s4_chunk_bwd_dq_dh_wide_lin", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                wide: true,
+                ..linear(tabled(ChunkBwdDqDh, false))
+            })),
+            ("rec_s4_chunk_bwd_dq_dh_wide_delta", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                wide: true,
+                ..tabled(ChunkBwdDqDh, false)
+            })),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
             ("rec_s4_chunk_fwd_wu_table", emit_recurrence_chunk_fwd_wu_ptx(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),

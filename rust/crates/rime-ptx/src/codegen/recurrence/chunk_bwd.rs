@@ -37,8 +37,8 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use super::RecurrenceLaunchPlan;
 use crate::codegen::tma::{
-    TileRows, TmaCopy, TmaDataType, emit_elected_tma_issue, emit_tma_tile_atoms_offset,
-    tma_atom_subtile_offset,
+    TileRows, TmaCopy, TmaDataType, emit_elected_tma_issue,
+    emit_tma_tile_atoms_offset, tma_atom_subtile_offset,
 };
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram,
@@ -51,7 +51,7 @@ use crate::codegen::recurrence::heads::{
     emit_heads, emit_entry_block, emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk,
     emit_one_document_throughout, emit_row_address, emit_slot_block, emit_slot_element, emit_wide_index_bytes, head_state,
     leading_operand, pointer, push_chunk_table,
-    scalar, slot_states, state_head_bytes, table_tag, token_operand, token_stride, value_head_rows,
+    scalar, slot_states, state_head_bytes, table_tag, token_operand, token_output, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrencePlanError,
@@ -88,9 +88,10 @@ pub struct ChunkRecurrenceBwdSpec {
     /// The state each token's query reads (`ChunkReadout`): the output's launch and the two that pull it back,
     /// which read the queries; every other launch the state's own, after each update.
     pub readout: ChunkReadout,
-    /// Whether the output's launch writes its output in fp32 (`F32 [B, T, Hv, Dv]`), unrounded for a caller that
-    /// reads it wider than the tokens (an epilogue's sum, the earlier shards' states a sequence split adds) and
-    /// rounds it once; false, in the tokens' dtype. Every other launch reads the tokens alone.
+    /// Whether `ChunkOutput` writes `p_out` or `ChunkBwdDqDh` writes `p_dv_new` in fp32
+    /// (`F32 [B, T, Hv, Dv]`), unrounded for a caller that combines it in fp32 (an epilogue sum,
+    /// skip-connection adjoint, or sequence-split merge) and rounds once; false writes the tokens'
+    /// dtype. Other stages reject `wide`.
     pub wide: bool,
     /// The tape of states and of their adjoints in the tokens' dtype (`tape_dtype`), as the tensor cores read
     /// them: the states' launch's result and the output's and WY-key backward's operand, the adjoint walk's
@@ -356,7 +357,8 @@ impl ChunkRecurrenceBwdSpec {
     pub const fn options_taken(&self) -> bool {
         self.reads_taken() && self.gated_taken() && self.slots_taken() && self.readout_taken()
             && self.own_taken()
-            && (!self.wide || matches!(self.req.kind, RecurrenceKernelKind::ChunkOutput))
+            && (!self.wide || matches!(self.req.kind,
+                RecurrenceKernelKind::ChunkOutput | RecurrenceKernelKind::ChunkBwdDqDh))
             && (!self.score_tape || matches!(self.req.kind,
                 RecurrenceKernelKind::ChunkOutput | RecurrenceKernelKind::ChunkBwdDqDh))
             && (!self.key_tape || (matches!(self.req.decay, DecayKind::PerKeyDim)
@@ -2272,7 +2274,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     let DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped } = extra;
 
     let spec_key = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -2284,6 +2286,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         table_tag(spec),
         spec.readout.tag(),
         spec.tape_tag(),
+        if spec.wide { "_wide" } else { "" },
         if spec.score_tape { "_scores" } else { "" },
         if spec.key_tape { "_kg" } else { "" },
         if spec.query_tape { "_qg" } else { "" },
@@ -2354,7 +2357,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     // A forked call's given memories' gradient in the entering state's (`ChunkSlots`), its held ones' after.
     let ChunkSlots { given, held, entries, .. } = spec.slots;
     let entering = if spec.slots.forked() { slot_states(hv, dk, dv, given) } else { head_state(hv, dk, dv) };
-    let mut ret_specs = vec![chunk_states(spec, dv), entering, token_operand(io_mask, hv, dv)];
+    let mut ret_specs = vec![chunk_states(spec, dv), entering, token_output(io_mask, hv, dv, spec.wide)];
     params.extend([pointer("p_dh_chunks"), pointer("p_dh0"), pointer("p_dv_new")]);
     if held > 0 {
         params.push(pointer("p_dheld"));
@@ -2563,7 +2566,9 @@ pub fn emit_scaled_query_adjoint(
         DecayKind::PerKeyDim if !uses_tma || terminal_g => columns.push(("%rd_g", "%r_h", u64::from(dk) * 4)),
         DecayKind::PerKeyDim => {}
     }
-    columns.push(("%rd_dvn", "%r_h", dv_b));
+    let wide_dvn = spec.wide || eb == 4;
+    let dvn_eb: u32 = if wide_dvn { 4 } else { 2 };
+    columns.push(("%rd_dvn", "%r_h", u64::from(dv) * u64::from(dvn_eb)));
     emit_heads(&mut body, spec, &columns);
 
     body.push("mov.u64 %rd_smem, smem_cbwd;".into());
@@ -2809,9 +2814,9 @@ pub fn emit_scaled_query_adjoint(
             body.push("L_PRESENT:".into());
             emit_chunk_starts(body, spec, "%r_cidx");
         }
-        body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * u64::from(eb)));
+        body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * u64::from(dvn_eb)));
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {eb};"));
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {dvn_eb};"));
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
         if forked {
             // The chunk's forks entry, read once: the slot its document entered (`%r_fload`, its gradient added at
@@ -2880,8 +2885,7 @@ pub fn emit_scaled_query_adjoint(
         };
         let store_dvn_slice = |body: &mut Vec<String>, nt: u32, bv_off: u32| {
             let acc = slice_acc_prefix(family, req.dtype, nt);
-            let coalesced_dvn = eb == 2 && bv.is_multiple_of(8);
-            if req.delta_rule || coalesced_dvn {
+            if req.delta_rule || !wide_dvn {
                 // Every warp has read this slice of `dO_c` before it is replaced.
                 body.push("bar.sync 0;".into());
             }
@@ -2890,10 +2894,12 @@ pub fn emit_scaled_query_adjoint(
                 for (ri, row_r) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
                     let f = r0 + ri * 2;
                     body.push(format!("add.u32 %r_dc, %r_c2, {};", bv_off + g * 8));
-                    if eb == 4 {
+                    if wide_dvn {
                         emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 4, "%r_dc", 4);
                         body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
                         body.push(format!("@%p_rowok st.global.v2.f32 [%rd_ptr], {{{acc}{f}, {acc}{}}};", f + 1));
+                    }
+                    if eb == 4 {
                         if req.delta_rule {
                             body.push("shl.b32 %r_lcb, %r_dc, 2;".into());
                             emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", c, bv * 4);
@@ -2903,21 +2909,14 @@ pub fn emit_scaled_query_adjoint(
                             }
                             body.push(format!("st.shared.v2.f32 [%r_saddr], {{{acc}{f}, {acc}{}}};", f + 1));
                         }
-                    } else {
+                    } else if !wide_dvn || req.delta_rule {
                         body.push(format!("{pack_op} %r_pk0, {acc}{}, {acc}{f};", f + 1));
-                        if !coalesced_dvn {
-                            emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, "%r_dc", 2);
-                            body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
-                            body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
+                        body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                        emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", c, bv * 2);
+                        if req.delta_rule && carry.direct() {
+                            body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
                         }
-                        if req.delta_rule || coalesced_dvn {
-                            body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                            emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", c, bv * 2);
-                            if req.delta_rule && carry.direct() {
-                                body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
-                            }
-                            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-                        }
+                        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                     }
                 }
             }
@@ -3194,7 +3193,7 @@ pub fn emit_scaled_query_adjoint(
                 store_dvn_slice(body, nt, bv_off);
                 bv_off += nt;
             }
-            if eb == 2 && bv.is_multiple_of(8) {
+            if !wide_dvn {
                 // Coalesced 16B `st.global.v4.b32` writeback of `dV_new[C, bv]` from `%r_do_addr` (100% L2 sectors).
                 let stride = token_stride(hv, dv) * 2;
                 emit_each_element(body, c, bv / 8, threads, "DVN_V4", |body| {
