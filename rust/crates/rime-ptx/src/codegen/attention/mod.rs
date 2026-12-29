@@ -14537,11 +14537,11 @@ pub(crate) mod tests {
             }
         }
 
-        // DecodeMerge with an empty split (`partial_lse = -inf`) whose `partial_o` holds NaN must not pollute output.
-        let mut nan_po = vec![0.0f32; batch * hq * sq * splits * dv];
+        // DecodeMerge with an empty split (`partial_lse = -inf`) whose `partial_o` holds NaN must not pollute output,
+        // and a row whose splits are all `-inf` with NaN partials must output zero and `-inf` LSE.
+        let mut nan_po = vec![f32::NAN; batch * hq * sq * splits * dv];
         for d in 0..dv {
             nan_po[d] = 2.5 + (d as f32);
-            nan_po[dv + d] = f32::NAN; // split 1 empty
         }
         let mut nan_plse = vec![f32::NEG_INFINITY; batch * hq * sq * splits];
         nan_plse[0] = 1.0;
@@ -14571,8 +14571,16 @@ pub(crate) mod tests {
             ],
         );
         let nan_out = read_f32s(&nan_mrg.buffers[2]);
+        let nan_lse = read_f32s(&nan_mrg.buffers[3]);
         for (d, &val) in nan_out.iter().enumerate().take(dv) {
             assert!((val - (2.5 + d as f32)).abs() < 1e-5, "NaN leaked from empty split: {val}");
+        }
+        assert!((nan_lse[0] - 1.0).abs() < 1e-5, "active row LSE mismatch: {}", nan_lse[0]);
+        for row in 1..(batch * hq * sq) {
+            assert!(nan_lse[row].is_infinite() && nan_lse[row].is_sign_negative(), "empty row {row} LSE must be -inf, got {}", nan_lse[row]);
+            for d in 0..dv {
+                assert_eq!(nan_out[row * dv + d], 0.0, "empty row {row} col {d} must be 0.0, got {}", nan_out[row * dv + d]);
+            }
         }
     }
 

@@ -35,7 +35,7 @@ use crate::codegen::legalize::{IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts, 
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{
     ReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    io_to_buffer_dtype,
+    emit_warp_reduce_f32, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -1711,16 +1711,6 @@ pub fn emit_decode_merge_ptx_with_facts(
     body.push("mov.u64 %rd_stat, %rd_row;".into());
     emit_row_address(&mut body, "%rd_lse_base", "%rd_plse", u64::from(splits) * 4);
 
-    let warp_reduce = |body: &mut Vec<String>, reg: &str, op: &str| {
-        for delta in [16u32, 8, 4, 2, 1] {
-            body.extend([
-                format!("mov.b32 %b_shfl_in, {reg};"),
-                format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"),
-                "mov.b32 %f_shfl, %b_shfl_out;".into(),
-                format!("{op} {reg}, {reg}, %f_shfl;"),
-            ]);
-        }
-    };
     let warp_bcast0 = |body: &mut Vec<String>, reg: &str| {
         body.extend([
             format!("mov.b32 %b_shfl_in, {reg};"),
@@ -1770,7 +1760,7 @@ pub fn emit_decode_merge_ptx_with_facts(
             "L_MAX_DONE:".into(),
         ]);
     }
-    warp_reduce(&mut body, "%f_m", "max.f32");
+    emit_warp_reduce_f32(&mut body, "%f_m", "%f_m", ReduceOp::Max);
     body.push("@!%p_t0 bra L_BCAST_M;".into());
     match spec.sinks {
         Some(Sinks::Head) => body.push("mul.wide.u32 %rd_off, %r_h, 4;".into()),
@@ -1837,7 +1827,7 @@ pub fn emit_decode_merge_ptx_with_facts(
             "L_EXP_DONE:".into(),
         ]);
     }
-    warp_reduce(&mut body, "%f_sum", "add.f32");
+    emit_warp_reduce_f32(&mut body, "%f_sum", "%f_sum", ReduceOp::Sum);
     body.push("@!%p_t0 bra L_BCAST_INV;".into());
     if spec.sinks.is_some() {
         body.extend(["sub.f32 %f_tmp, %f_sink, %f_m;".into(), "ex2.approx.f32 %f_tmp, %f_tmp;".into(), "add.f32 %f_sum, %f_sum, %f_tmp;".into()]);
