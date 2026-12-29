@@ -202,6 +202,7 @@ jobs:
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
+          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_processes.py "$target/release/librime_pjrt_host.so"
 
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
@@ -892,3 +893,25 @@ jobs:
       group: runtime-lane-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     uses: ./.github/workflows/runtime.yml
+
+  # Main keeps the newest entry of each cache it rolls forward, a key a commit or a run (tools/ci/kept_newest.sh).
+  kept:
+    name: Main's newest rolled caches kept
+    needs: [clippy, rust-test-build, lean, runtime]
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+
+      - name: Let main's older rolled caches go
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          bash tools/ci/kept_newest.sh rime-x86_64-clippy-target- rime-x86_64-tests-target- runtime-target-
+          runtime-nvgpu-launches- rime-lean-built-

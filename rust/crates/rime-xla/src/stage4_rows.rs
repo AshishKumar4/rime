@@ -3696,7 +3696,7 @@ mod tests {
         };
         let plan = match plan_region(&req).expect("plan_region ok") {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(why) => panic!("expected {name} to be accepted, declined: {why}"),
+            other => panic!("expected {name} to be accepted, declined: {other:?}"),
         };
         let fin_ops = operands
             .into_iter()

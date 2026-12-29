@@ -4664,7 +4664,8 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 certify_case(case, &ptxas, &scratch, &mut failures);
             }
             if ON_HOPPER_TOO.contains(&case.label) {
-                let hopper = CertCase { target: h100, ..case.clone() };
+                let expect_tma = if case.label == "rec_chunk_bwd_dq_dh_b300" { 4 } else { case.expect_tma };
+                let hopper = CertCase { target: h100, expect_tma, ..case.clone() };
                 let h_sm = hopper.target.to_target_sm().expect("valid TargetSm");
                 if !ptxas_supports_target(fp.version, h_sm) {
                     failures.push(format!(

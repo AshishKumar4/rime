@@ -966,7 +966,7 @@ pub fn derive_chunk_bwd_smem_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, false)
+    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true, false)
 }
 
 /// Count the registers still available beside the largest live row and product
@@ -1010,8 +1010,9 @@ pub(super) fn resident_backward_tiles_mode(
     let single = is_wy_key && vb == req.value_dim;
     let overlay_h_ds = single && !striped;
     let uses_tmem = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let align_1024 = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma);
     let full = backward_tiles(
-        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem,
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem, align_1024,
     )?;
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
@@ -1023,12 +1024,12 @@ pub(super) fn resident_backward_tiles_mode(
         && two_cta_cap > 0
         && full.total_bytes > two_cta_cap
         && backward_tiles(
-            is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers, overlay_h_ds, single, uses_tmem,
+            is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers, overlay_h_ds, single, uses_tmem, align_1024,
         )
         .is_ok_and(|c| c.total_bytes <= two_cta_cap);
     let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && (!ahead || compact_unlocks_2cta));
     backward_tiles(
-        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem,
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem, align_1024,
     )
 }
 
@@ -1049,16 +1050,18 @@ fn backward_tiles(
     overlay_h_ds: bool,
     single: bool,
     uses_tmem: bool,
+    align_1024: bool,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
     let dk_pad = match checked_align_up(key_dim, 64) {
         Some(v) => v,
         None => return Err(RecurrencePlanError::SmemBudgetExceeded),
     };
-    let mut tiles = SmemStorage::new(if uses_tmem { 1024 } else { 128 })?;
-    // `mma.sync` chunked backward kernels (`ChunkBwdWyKey` and `ChunkBwdDqDh` via `chunk_facts`)
-    // use no TMEM/mbarrier header below `g_off`; omitting the unused 1,024 B header + alignment
-    // fits both `C=64, Dk=Dv=128` backward kernels within B300's 115,712 B 2-CTA/SM budget.
-    if uses_tmem {
+    let need_header = uses_tmem || align_1024;
+    let mut tiles = SmemStorage::new(if need_header { 1024 } else { 128 })?;
+    // `mma.sync` chunked backward kernels (`ChunkBwdWyKey` and `ChunkBwdDqDh` off Hopper 4D TMA /
+    // tcgen05) use no TMEM/mbarrier header below `g_off`; omitting the unused 1,024 B header +
+    // alignment fits both `C=64, Dk=Dv=128` backward kernels within B300's 115,712 B 2-CTA/SM budget.
+    if need_header {
         tiles.tile(1, 1024, 1)?;
     }
     let g_off = tiles.tile(chunk_size, gate_columns(decay, key_dim, 1), 4)?;
@@ -1301,8 +1304,15 @@ fn plan_chunk_bwd_mode(
     }
     let (stages, value_block, smem_bytes, tmem_columns) =
         pick_chunk_bwd_stages(req, facts, is_wy_key, chunk_size, striped)?;
-    if !is_wy_key && (req.value_dim / value_block) > CUDA_MAX_GRID_YZ {
-        return Err(RecurrencePlanError::InvalidDimensions);
+    if !is_wy_key {
+        let v_limit = if bh <= (CUDA_MAX_GRID_YZ as u64) {
+            CUDA_MAX_GRID_X
+        } else {
+            CUDA_MAX_GRID_YZ
+        };
+        if (req.value_dim / value_block) > v_limit {
+            return Err(RecurrencePlanError::InvalidDimensions);
+        }
     }
     Ok(RecurrenceLaunchPlan {
         family: facts.family,

@@ -31103,7 +31103,7 @@ def codegen.recurrence.plan.backward_tiles
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
   (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32)
   (reuse : Bool) (register_bytes : Std.U32) (overlay_h_ds : Bool)
-  (single : Bool) (uses_tmem : Bool) :
+  (single : Bool) (uses_tmem : Bool) (align_1024 : Bool) :
   Result (core.result.Result codegen.recurrence.plan.ChunkBwdSmemLayout
     codegen.recurrence.plan.RecurrencePlanError)
   := do
@@ -31113,9 +31113,12 @@ def codegen.recurrence.plan.backward_tiles
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
   | some v =>
-    let i ← if is_wy_key
-              then ok 128#u32
-              else ok 1024#u32
+    let i ←
+      if is_wy_key
+      then if align_1024
+           then ok 1024#u32
+           else ok 128#u32
+      else ok 1024#u32
     let r ← rime_cute.storage.SmemStorage.new i
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
@@ -34643,7 +34646,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   codegen.recurrence.plan.backward_tiles is_wy_key decay delta_rule chunk_size
-    key_dim value_block false 0#u32 false false true
+    key_dim value_block false 0#u32 false false true false
 
 /-- [rime_ptx::codegen::recurrence::plan::carry_register_bytes]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
@@ -34729,9 +34732,16 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
       ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
       ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
+  let align_1024 ←
+    match nif with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
   let r ←
     codegen.recurrence.plan.backward_tiles is_wy_key req1.decay req1.delta_rule
       chunk req1.key_dim vb false 0#u32 overlay_h_ds single uses_tmem
+      align_1024
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -34750,6 +34760,7 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
            else ok false
     codegen.recurrence.plan.backward_tiles is_wy_key req1.decay req1.delta_rule
       chunk req1.key_dim vb reuse registers overlay_h_ds single uses_tmem
+      align_1024
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       codegen.recurrence.plan.ChunkBwdSmemLayout (core.convert.FromSame
@@ -35127,9 +35138,19 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                                               })
                                           else
                                             let i3 ←
+                                              lift (UScalar.cast .U64
+                                                codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                                            let v_limit ←
+                                              if bh <= i3
+                                              then
+                                                ok
+                                                  codegen.recurrence.plan.CUDA_MAX_GRID_X
+                                              else
+                                                ok
+                                                  codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                            let i4 ←
                                               req.value_dim / value_block
-                                            if i3 >
-                                              codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                            if i4 > v_limit
                                             then
                                               ok (core.result.Result.Err
                                                 codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
@@ -35210,9 +35231,19 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                                             })
                                         else
                                           let i3 ←
+                                            lift (UScalar.cast .U64
+                                              codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                                          let v_limit ←
+                                            if bh <= i3
+                                            then
+                                              ok
+                                                codegen.recurrence.plan.CUDA_MAX_GRID_X
+                                            else
+                                              ok
+                                                codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                          let i4 ←
                                             req.value_dim / value_block
-                                          if i3 >
-                                            codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                          if i4 > v_limit
                                           then
                                             ok (core.result.Result.Err
                                               codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
@@ -35331,9 +35362,19 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                                             })
                                         else
                                           let i3 ←
+                                            lift (UScalar.cast .U64
+                                              codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                                          let v_limit ←
+                                            if bh <= i3
+                                            then
+                                              ok
+                                                codegen.recurrence.plan.CUDA_MAX_GRID_X
+                                            else
+                                              ok
+                                                codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                          let i4 ←
                                             req.value_dim / value_block
-                                          if i3 >
-                                            codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                          if i4 > v_limit
                                           then
                                             ok (core.result.Result.Err
                                               codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
@@ -35412,9 +35453,19 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                                             v_outer_box := 1#u32
                                           })
                                       else
-                                        let i3 ← req.value_dim / value_block
-                                        if i3 >
-                                          codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                        let i3 ←
+                                          lift (UScalar.cast .U64
+                                            codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                                        let v_limit ←
+                                          if bh <= i3
+                                          then
+                                            ok
+                                              codegen.recurrence.plan.CUDA_MAX_GRID_X
+                                          else
+                                            ok
+                                              codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                        let i4 ← req.value_dim / value_block
+                                        if i4 > v_limit
                                         then
                                           ok (core.result.Result.Err
                                             codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)

@@ -38,6 +38,37 @@ pub unsafe extern "C" fn rime_xla_plan_region(
     out_err: *mut RimeXlaBuf,
 ) -> i32 {
     // SAFETY: Caller meets the C ABI safety contract documented above.
+    unsafe { dispatch_plan(DispatchOutcome::Declined, req_ptr, req_len, out_plan, out_err) }
+}
+
+/// [`rime_xla_plan_region`], but a region Rime launches and leaves to XLA's own kernel returns
+/// [`RimeXlaStatus::Reference`], apart from one it cannot launch ([`PlanOutcome::Reference`]).
+///
+/// # Safety
+/// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rime_xla_plan_region_or_reference(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_plan: *mut RimeXlaBuf,
+    out_err: *mut RimeXlaBuf,
+) -> i32 {
+    // SAFETY: Caller meets the C ABI safety contract documented above.
+    unsafe { dispatch_plan(DispatchOutcome::Reference, req_ptr, req_len, out_plan, out_err) }
+}
+
+/// Plans one encoded [`RegionPlanRequest`], a region left to XLA's own kernel answered as `reference` says.
+///
+/// # Safety
+/// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
+unsafe fn dispatch_plan(
+    reference: fn(String) -> DispatchOutcome,
+    req_ptr: *const u8,
+    req_len: usize,
+    out_plan: *mut RimeXlaBuf,
+    out_err: *mut RimeXlaBuf,
+) -> i32 {
+    // SAFETY: The caller meets this function's contract, `dispatch_c_api`'s own.
     unsafe {
         dispatch_c_api(
             req_ptr,
@@ -66,6 +97,7 @@ pub unsafe extern "C" fn rime_xla_plan_region(
                         ),
                     },
                     Ok(PlanOutcome::Declined(reason)) => DispatchOutcome::Declined(reason),
+                    Ok(PlanOutcome::Reference(reason)) => reference(reason),
                     Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
                 }
             },
@@ -248,8 +280,9 @@ pub unsafe extern "C" fn rime_xla_rewrite_computation(
     }
 }
 
-/// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_compile_kernel`],
-/// [`rime_xla_cubin_cache_get`], [`rime_xla_cubin_cache_put`], or [`rime_xla_rewrite_computation`].
+/// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_plan_region_or_reference`],
+/// [`rime_xla_compile_kernel`], [`rime_xla_cubin_cache_get`], [`rime_xla_cubin_cache_put`], or
+/// [`rime_xla_rewrite_computation`].
 ///
 /// # Safety
 /// `buf` must either be empty (`ptr == null` or `cap == 0`) or be the exact untouched
@@ -325,6 +358,44 @@ mod tests {
         RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap()
     }
 
+    /// `plan`'s status for one plain bf16 product on `target`, which it launches nothing for and says why.
+    fn plain_product_status(
+        plan: unsafe extern "C" fn(*const u8, usize, *mut RimeXlaBuf, *mut RimeXlaBuf) -> i32,
+        target: DeviceTarget,
+    ) -> i32 {
+        let request = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target,
+            operands: vec![tensor(Dtype::Bf16, &[128, 128], false); 2],
+            results: vec![tensor(Dtype::Bf16, &[128, 128], false)],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        }
+        .encode()
+        .unwrap();
+        let (mut out_plan, mut out_err) = (RimeXlaBuf::empty(), RimeXlaBuf::empty());
+        // SAFETY: Valid input slice and writable output buffers.
+        let status = unsafe { plan(request.as_ptr(), request.len(), &mut out_plan, &mut out_err) };
+        assert!(take_buf_bytes(out_plan).is_empty() && !take_buf_bytes(out_err).is_empty());
+        status
+    }
+
+    #[test]
+    fn a_product_left_to_xla_has_a_status_apart_from_one_rime_cannot_launch() {
+        let old_driver = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 5, ..b300_target() };
+        let no_tile_fits = DeviceTarget { smem_per_block_optin: 1024, ..b300_target() };
+        for (target, status) in [
+            (b300_target(), RimeXlaStatus::Reference),
+            (old_driver, RimeXlaStatus::Declined),
+            (no_tile_fits, RimeXlaStatus::Declined),
+        ] {
+            assert_eq!(plain_product_status(rime_xla_plan_region_or_reference, target), status as i32);
+            // The entry without the status declines both.
+            assert_eq!(plain_product_status(rime_xla_plan_region, target), RimeXlaStatus::Declined as i32);
+        }
+    }
+
     fn call_compile(req: &CompileKernelRequest) -> CompileKernelResponse {
         let creq_bytes = req.encode().unwrap();
         let mut out_kernel = RimeXlaBuf::empty();
@@ -338,13 +409,9 @@ mod tests {
         CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap()
     }
 
-    #[test]
-    fn c_api_end_to_end_plan_layout_folding_and_compile_roundtrip() {
-        assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
-
-        // 1. Plan & compile `rime.swiglu` over C ABI (exercises all unsafe FFI framing, buffer
-        //    allocation/freeing, and digest deduplication cleanly under Miri).
-        let plan_resp = call_plan(&RegionPlanRequest {
+    /// `rime.swiglu` over a B300, as `c_api_end_to_end_plan_layout_folding_and_compile_roundtrip` plans it.
+    fn swiglu_plan_request() -> RegionPlanRequest {
+        RegionPlanRequest {
             composite_name: COMPOSITE_SWIGLU.into(),
             composite_version: 1,
             target: b300_target(),
@@ -356,22 +423,45 @@ mod tests {
                 ("threads_per_block".into(), AttrValue::I64(128)),
             ],
             has_inplace_accumulator: false,
-        });
-        assert_eq!(plan_resp.custom_call_target, RIME_XLA_CUSTOM_CALL_TARGET);
-        assert_eq!(plan_resp.operand_layouts, vec![vec![1, 0]]);
-        assert_eq!(plan_resp.result_layouts, vec![vec![1, 0]]);
-        assert!(plan_resp.output_aliases.is_empty());
+        }
+    }
 
-        let compile_req = CompileKernelRequest {
-            backend_config: plan_resp.backend_config.clone(),
+    /// The kernel `plan` asks for, its operands laid out.
+    fn swiglu_compile_request(plan: &RegionPlanResponse) -> CompileKernelRequest {
+        CompileKernelRequest {
+            backend_config: plan.backend_config.clone(),
             target: b300_target(),
             operands: vec![tensor(Dtype::Bf16, &[64, 256], true)],
             results: vec![tensor(Dtype::Bf16, &[64, 128], true)],
             output_aliases: Vec::new(),
             ptxas_path: None,
             scratch_dir: None,
+        }
+    }
+
+    #[test]
+    fn c_api_end_to_end_plan_layout_folding_and_compile_roundtrip() {
+        assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
+
+        // Plan & compile `rime.swiglu` over C ABI (exercises all unsafe FFI framing and buffer allocation and
+        // freeing under Miri), and plan it again for a caller that takes no error buffer.
+        let plan_req = swiglu_plan_request();
+        let plan_resp = call_plan(&plan_req);
+        assert_eq!(plan_resp.custom_call_target, RIME_XLA_CUSTOM_CALL_TARGET);
+        assert_eq!(plan_resp.operand_layouts, vec![vec![1, 0]]);
+        assert_eq!(plan_resp.result_layouts, vec![vec![1, 0]]);
+        assert!(plan_resp.output_aliases.is_empty());
+
+        let req_bytes = plan_req.encode().unwrap();
+        let mut out_plan = RimeXlaBuf::empty();
+        // SAFETY: Valid input slice and writable output buffer; no error buffer.
+        let status = unsafe {
+            rime_xla_plan_region(req_bytes.as_ptr(), req_bytes.len(), &mut out_plan, ptr::null_mut())
         };
-        let kresp = call_compile(&compile_req);
+        assert_eq!(status, RimeXlaStatus::Ok as i32);
+        assert_eq!(RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap(), plan_resp);
+
+        let kresp = call_compile(&swiglu_compile_request(&plan_resp));
         assert_eq!(kresp.launches.len(), 1);
         let launch = &kresp.launches[0];
         assert!(launch.entry_symbol.starts_with("rime_rows_swiglu_"));
@@ -380,25 +470,19 @@ mod tests {
             panic!("expected PTX payload when ptxas_path is None");
         };
         assert!(ptx.contains(".entry "));
+    }
 
-        // 2. Recompiling an algebraically identical call yields identical entry_symbol & digest
-        //    (proving GpuExecutableProto::thunk_payloads deduplicates identical sites to 1 copy).
-        let creq_bytes = compile_req.encode().unwrap();
-        let mut out_kernel2 = RimeXlaBuf::empty();
-        // SAFETY: Valid input slice and writable output buffer.
-        let cstatus2 = unsafe {
-            rime_xla_compile_kernel(
-                creq_bytes.as_ptr(),
-                creq_bytes.len(),
-                &mut out_kernel2,
-                ptr::null_mut(),
-            )
-        };
-        assert_eq!(cstatus2, RimeXlaStatus::Ok as i32);
-        let kresp2 = CompileKernelResponse::decode(&take_buf_bytes(out_kernel2)).unwrap();
-        assert_eq!(kresp2.kernel_digest, kresp.kernel_digest);
-        assert_eq!(kresp2.launches.len(), 1);
-        assert_eq!(kresp2.launches[0].entry_symbol, launch.entry_symbol);
+    // Recompiling an algebraically identical call yields identical entry_symbol & digest (proving
+    // GpuExecutableProto::thunk_payloads deduplicates identical sites to 1 copy): safe code, whose second
+    // compile through Miri's interpreter added two minutes and no unsafe path.
+    #[cfg(not(miri))]
+    #[test]
+    fn c_api_recompiling_an_identical_call_keeps_its_symbol_and_digest() {
+        let compile_req = swiglu_compile_request(&call_plan(&swiglu_plan_request()));
+        let (first, again) = (call_compile(&compile_req), call_compile(&compile_req));
+        assert_eq!(again.kernel_digest, first.kernel_digest);
+        assert_eq!(again.launches.len(), 1);
+        assert_eq!(again.launches[0].entry_symbol, first.launches[0].entry_symbol);
     }
 
     #[cfg(not(miri))]

@@ -4344,7 +4344,7 @@ mod tests {
             };
             let plan = match plan_region(&req).unwrap() {
                 PlanOutcome::Accepted(plan) => plan,
-                PlanOutcome::Declined(reason) => panic!("fp32 attention ({precision}) on sm_{}{} declined: {reason}", device.sm_major, device.sm_minor),
+                other => panic!("fp32 attention ({precision}) on sm_{}{} declined: {other:?}", device.sm_major, device.sm_minor),
             };
             let compiled = compile_kernel(&CompileKernelRequest {
                 backend_config: plan.backend_config,
@@ -4615,7 +4615,7 @@ mod tests {
         };
         let d88_plan = match plan_region(&d88_req).unwrap() {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(reason) => panic!("a 2-CTA forward of heads 88 wide declined: {reason}"),
+            other => panic!("a 2-CTA forward of heads 88 wide declined: {other:?}"),
         };
         let Stage4FamilyPlan::Attention { head_dim: 88, value_dim: 88, .. } = Stage4FamilyPlan::decode(&d88_plan.backend_config).unwrap() else {
             panic!("expected an attention plan of heads 88 wide");
@@ -5482,7 +5482,7 @@ mod tests {
 
         // Sparse `output_only=true` backward prepends warp-parallel `row_support` scratch launch and reads
         // `ptr_row_support` in `O(1)` inside every backward pass (zero `L_SUPPORT_FIND_` per-KV-tile scan).
-        for (kid_heads, want_h_eff) in [(None, 1u64), (Some(8i64), 8u64)] {
+        for (ids, kid_heads, want_h_eff) in [(true, None, 1u64), (true, Some(8i64), 8u64), (false, None, 1u64)] {
             let make_ops = |laid: bool| {
                 let mut ops = vec![
                     tensor(Dtype::Bf16, &[2, 256, 8, 64], laid),
@@ -5495,12 +5495,14 @@ mod tests {
                     tensor(Dtype::F32, &[2, 256, 8, 64], laid),
                     tensor(Dtype::S32, &[2, 256], laid),
                     tensor(Dtype::S32, &[2, 256], laid),
-                    tensor(Dtype::S32, &[2, 256], laid),
                 ];
-                if let Some(h) = kid_heads {
-                    ops.push(tensor(Dtype::S32, &[2, h as u64, 256], laid));
-                } else {
+                if ids {
                     ops.push(tensor(Dtype::S32, &[2, 256], laid));
+                    if let Some(h) = kid_heads {
+                        ops.push(tensor(Dtype::S32, &[2, h as u64, 256], laid));
+                    } else {
+                        ops.push(tensor(Dtype::S32, &[2, 256], laid));
+                    }
                 }
                 ops.push(tensor(Dtype::S32, &[2, 8, 256], laid));
                 ops
@@ -5521,7 +5523,7 @@ mod tests {
                 ("output_only".into(), AttrValue::Bool(true)),
                 ("spans".into(), AttrValue::Bool(true)),
                 ("runs".into(), AttrValue::I64(1)),
-                ("ids".into(), AttrValue::Bool(true)),
+                ("ids".into(), AttrValue::Bool(ids)),
                 ("bits".into(), AttrValue::Bool(true)),
             ];
             let req = RegionPlanRequest {
@@ -5534,6 +5536,21 @@ mod tests {
             let want_bytes = 4 * want_h_eff * 2 * 256;
             assert_eq!(plan.scratch_buffers.len(), 1);
             assert_eq!(plan.scratch_buffers[0].size_bytes, want_bytes);
+            if !ids {
+                let with_abi = crate::compile::compile_kernel_with_abi(&CompileKernelRequest {
+                    backend_config: plan.backend_config.clone(),
+                    target: b200,
+                    operands: make_ops(true),
+                    results: make_rets(true),
+                    output_aliases: plan.output_aliases.clone(),
+                    ptxas_path: None,
+                    scratch_dir: None,
+                })
+                .expect("bits-only sparse output_only backward with ScalarU32 row_support");
+                assert_eq!(with_abi.emitted[0].scalars, vec![KernelParamBinding::ScalarU32(256)]);
+                crate::compile::certify_compiled_pipelines(&[(&[&with_abi], 1.0)], 0)
+                    .expect("certify_compiled_pipelines must accept ScalarU32 EmittedKernel");
+            }
             let compiled = compile_b200(plan, make_ops(true), make_rets(true));
             assert_row_support_launches(&compiled, 1, 2, want_bytes);
         }
@@ -6356,7 +6373,7 @@ mod tests {
         };
         let narrow_plan = match plan_region(&narrow_req).expect("narrow fwd plan") {
             PlanOutcome::Accepted(p) => p,
-            PlanOutcome::Declined(reason) => panic!("narrow BF16 prefill forward declined: {reason}"),
+            other => panic!("narrow BF16 prefill forward declined: {other:?}"),
         };
         let Stage4FamilyPlan::Attention { surface: narrow_surf, .. } =
             Stage4FamilyPlan::decode(&narrow_plan.backend_config).unwrap()
@@ -6408,7 +6425,7 @@ mod tests {
             };
             let delta_plan = match plan_region(&delta_req).expect("narrow delta plan") {
                 PlanOutcome::Accepted(p) => p,
-                PlanOutcome::Declined(reason) => panic!("narrow BF16 delta accurate={accurate} declined: {reason}"),
+                other => panic!("narrow BF16 delta accurate={accurate} declined: {other:?}"),
             };
             let Stage4FamilyPlan::Attention { surface: delta_surf, .. } =
                 Stage4FamilyPlan::decode(&delta_plan.backend_config).unwrap()

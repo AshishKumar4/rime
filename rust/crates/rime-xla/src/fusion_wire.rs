@@ -87,7 +87,7 @@ fn plan_replacement_for(
     };
     match outcome {
         PlanOutcome::Accepted(plan) => Ok(Some(plan)),
-        PlanOutcome::Declined(_) => Ok(None),
+        PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(None),
     }
 }
 
@@ -4095,7 +4095,7 @@ mod tests {
                         has_inplace_accumulator: false,
                     };
                     assert!(
-                        matches!(plan_region(&standalone_req(false)).unwrap(), PlanOutcome::Declined(_)),
+                        matches!(plan_region(&standalone_req(false)).unwrap(), PlanOutcome::Reference(_)),
                         "standalone plain BF16 rime.gemm must defer to XLA on sm_103a"
                     );
                     assert!(

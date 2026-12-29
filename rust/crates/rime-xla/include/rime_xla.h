@@ -21,6 +21,7 @@ typedef enum RimeXlaStatus {
   RIME_XLA_STATUS_INVALID_INPUT = 2,
   RIME_XLA_STATUS_COMPILE_FAILED = 3,
   RIME_XLA_STATUS_INTERNAL_PANIC = 4,
+  RIME_XLA_STATUS_REFERENCE = 5,
 } RimeXlaStatus;
 
 /* Owned byte buffer returned by librime_xla.so.
@@ -50,6 +51,15 @@ int32_t rime_xla_plan_region(const uint8_t* req_ptr,
                              size_t req_len,
                              RimeXlaBuf* out_plan,
                              RimeXlaBuf* out_err);
+
+/* rime_xla_plan_region, but a region Rime launches and leaves to XLA's own
+ * kernel, the faster there, returns REFERENCE, with its reason in out_err,
+ * where rime_xla_plan_region returns DECLINED: the caller inlines either, and
+ * DECLINED here is a region Rime cannot launch. */
+int32_t rime_xla_plan_region_or_reference(const uint8_t* req_ptr,
+                                          size_t req_len,
+                                          RimeXlaBuf* out_plan,
+                                          RimeXlaBuf* out_err);
 
 /* Compiles a planned "__rime$kernel" custom call after XLA LayoutAssignment
  * into a verified PTX or CUBIN payload + CustomKernelThunk launch metadata.

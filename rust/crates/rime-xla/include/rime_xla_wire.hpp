@@ -221,6 +221,8 @@ inline bool ValidateLayout(const std::vector<uint32_t>& layout,
 // it.
 struct RimeXlaApi {
   uint32_t (*abi_version)(void) = nullptr;
+  // `rime_xla_plan_region_or_reference`, whose REFERENCE a caller tells from
+  // DECLINED, or `rime_xla_plan_region`, which returns DECLINED for both.
   int32_t (*plan_region)(const uint8_t*, size_t, RimeXlaBuf*,
                          RimeXlaBuf*) = nullptr;
   int32_t (*compile_kernel)(const uint8_t*, size_t, RimeXlaBuf*,
