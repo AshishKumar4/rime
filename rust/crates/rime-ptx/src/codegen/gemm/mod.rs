@@ -12776,12 +12776,35 @@ mod tests {
             }),
             ..Hooks::default()
         };
+        let tma_param = |kern: &GeneratedKernel,
+                         name: &str,
+                         buf: usize,
+                         rows: usize,
+                         cols: usize,
+                         elem_bytes: u32,
+                         writable: bool| {
+            let idx = kern.module.kernels[0].params.iter().position(|p| p.name == name).unwrap();
+            let exp = kern
+                .formal_abi
+                .tma_expectations
+                .iter()
+                .find(|e| usize::from(e.param_index) == idx)
+                .unwrap();
+            let swz = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    box_rows: exp.box_dim[1],
+                    box_cols: exp.box_dim[0],
+                    elem_bytes,
+                }),
+                exp.swizzle,
+            );
+            if writable { ParamVal::Writable(Box::new(swz)) } else { swz }
+        };
         let hkern = emit_stage4_gemm_ptx_hooked(hspec, facts, hooks).unwrap();
         assert_eq!(hkern.formal_abi.required_cluster, [2, 1, 1]);
-        let b_idx = hkern.module.kernels[0].params.iter().position(|p| p.name == "tmap_b").unwrap();
-        let b_exp = hkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == b_idx).unwrap();
-        let o_idx = hkern.module.kernels[0].params.iter().position(|p| p.name == "tmap_out").unwrap();
-        let o_exp = hkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == o_idx).unwrap();
         let side_names: Vec<String> = hkern.module.kernels[0]
             .params
             .iter()
@@ -12796,34 +12819,8 @@ mod tests {
             hkern.smem_bytes,
             &[
                 ("p_a", ParamVal::Buf(0)),
-                (
-                    "tmap_b",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 1,
-                            rows: hn as u32,
-                            cols: hk_dim as u32,
-                            box_rows: b_exp.box_dim[1],
-                            box_cols: b_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        b_exp.swizzle,
-                    ),
-                ),
-                (
-                    "tmap_out",
-                    ParamVal::Writable(Box::new(ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 2,
-                            rows: hm as u32,
-                            cols: hn as u32,
-                            box_rows: o_exp.box_dim[1],
-                            box_cols: o_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        o_exp.swizzle,
-                    ))),
-                ),
+                ("tmap_b", tma_param(&hkern, "tmap_b", 1, hn, hk_dim, 2, false)),
+                ("tmap_out", tma_param(&hkern, "tmap_out", 2, hm, hn, 2, true)),
                 ("p_m", ParamVal::U32(hm as u32)),
                 ("p_n", ParamVal::U32(hn as u32)),
                 ("p_k", ParamVal::U32(hk_dim as u32)),
@@ -12924,70 +12921,15 @@ mod tests {
             assert_eq!(lkern.formal_abi.required_cluster, [2, 1, 1]);
             let la: Vec<f32> = (0..lm * lk).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.125).collect();
             let lb: Vec<f32> = (0..lk * ln).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.125).collect();
-            let tma_exp_for = |name: &str| {
-                let idx = lkern.module.kernels[0]
-                    .params
-                    .iter()
-                    .position(|p| p.name == name)
-                    .unwrap();
-                lkern
-                    .formal_abi
-                    .tma_expectations
-                    .iter()
-                    .find(|e| usize::from(e.param_index) == idx)
-                    .unwrap()
-            };
-            let a_exp = tma_exp_for("tmap_a");
-            let b_exp = tma_exp_for("tmap_b");
-            let o_exp = tma_exp_for("tmap_out");
             let lres = run_ptx_grid(
                 &lkern.ptx_text,
                 [2, 1],
                 lkern.threads_per_block,
                 lkern.smem_bytes,
                 &[
-                    (
-                        "tmap_a",
-                        ParamVal::Swizzled(
-                            Box::new(ParamVal::Tma2d {
-                                buf: 0,
-                                rows: lm as u32,
-                                cols: lk as u32,
-                                box_rows: a_exp.box_dim[1],
-                                box_cols: a_exp.box_dim[0],
-                                elem_bytes: 2,
-                            }),
-                            a_exp.swizzle,
-                        ),
-                    ),
-                    (
-                        "tmap_b",
-                        ParamVal::Swizzled(
-                            Box::new(ParamVal::Tma2d {
-                                buf: 1,
-                                rows: lk as u32,
-                                cols: ln as u32,
-                                box_rows: b_exp.box_dim[1],
-                                box_cols: b_exp.box_dim[0],
-                                elem_bytes: 2,
-                            }),
-                            b_exp.swizzle,
-                        ),
-                    ),
-                    (
-                        "tmap_out",
-                        ParamVal::Writable(Box::new(ParamVal::Swizzled(
-                            Box::new(ParamVal::Tma2d {
-                                buf: 2,
-                                rows: lm as u32,
-                                cols: ln as u32,
-                                box_rows: o_exp.box_dim[1],
-                                box_cols: o_exp.box_dim[0],
-                                elem_bytes: 4,
-                            }),
-                            o_exp.swizzle,
-                        ))),
-                    ),
+                    ("tmap_a", tma_param(&lkern, "tmap_a", 0, lm, lk, 2, false)),
+                    ("tmap_b", tma_param(&lkern, "tmap_b", 1, lk, ln, 2, false)),
+                    ("tmap_out", tma_param(&lkern, "tmap_out", 2, lm, ln, 4, true)),
                     ("p_m", ParamVal::U32(lm as u32)),
                     ("p_n", ParamVal::U32(ln as u32)),
                     ("p_k", ParamVal::U32(lk as u32)),
