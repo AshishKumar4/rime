@@ -486,15 +486,18 @@ fn order_for_memory(
     let mut indeg: Vec<usize> = accesses.waits.iter().map(Vec::len).collect();
     let mut scheduled = vec![false; n];
     // Min-heap key:
-    // - bucket 0 (`delta < 0`): strictly frees workspace -> largest release first (`delta` ascending).
-    // - bucket 1 (`delta >= 0`): ordered by earliest consumer `demand`, then smallest `delta`, then `nth`.
-    type MemKey = (u8, usize, i128, usize);
+    // - bucket 0 (`delta < 0`): strictly frees workspace -> Johnson-optimal order by smallest
+    //   transient `alloc` spike first (zero-alloc releases first), then largest net release
+    //   (`delta` ascending), then `nth`.
+    // - bucket 1 (`delta >= 0`): ordered by earliest consumer `demand`, then smallest `delta`,
+    //   then smallest transient `alloc` spike, then `nth`.
+    type MemKey = (u8, usize, i128, i128, usize);
     let key_of = |nth: usize, freed: &[u64]| -> MemKey {
         let delta = i128::from(alloc[nth]) - i128::from(freed[nth]);
         if delta < 0 {
-            (0, 0, delta, nth)
+            (0, 0, i128::from(alloc[nth]), delta, nth)
         } else {
-            (1, demand[nth], delta, nth)
+            (1, demand[nth], delta, i128::from(alloc[nth]), nth)
         }
     };
     let mut ready: BinaryHeap<Reverse<(MemKey, usize)>> = BinaryHeap::new();
@@ -913,7 +916,18 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             turn * if let Until::Count(count) = until { f64::from(*count) } else { crate::partition::SOME }
         }
         Action::Launch(kernel) => {
-            (all / speeds.memory).max(kernel.products / speeds.products).max(kernel.turns / speeds.cores)
+            let data_read = if kernel.fill_inputs.is_empty() {
+                read
+            } else {
+                step.reads
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| !kernel.fill_inputs.contains(&i))
+                    .map(|(_, &tensor)| tensors[tensor].shape.bytes() as f64)
+                    .sum::<f64>()
+            };
+            let traffic = data_read + written;
+            (traffic / speeds.memory).max(kernel.products / speeds.products).max(kernel.turns / speeds.cores)
         }
         _ => all / speeds.memory,
     }
@@ -972,4 +986,80 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
     assert_eq!(times.begins[0], times.begins[1]);
     assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);
     assert_eq!(exposed(&steps, &tensors, &speeds).0, times.ends[2]);
+}
+
+#[test]
+fn order_for_memory_prefers_smaller_alloc_spike_and_seconds_excludes_fill_inputs() {
+    use std::sync::Arc;
+    use crate::kernel::{Kernel, KernelCost};
+    use crate::number::Element;
+    use crate::program::{Shape, Space};
+
+    let make_tensor = |bytes: u64, in_workspace: bool| Tensor {
+        shape: Shape { element: Element::U8, dims: vec![bytes] },
+        constant: None,
+        space: Space::Device,
+        in_workspace,
+        origin: None,
+        within: None,
+    };
+    let make_kernel = |fill_inputs: Vec<usize>| {
+        Arc::new(Kernel {
+            name: "loops".into(),
+            launches: Vec::new(),
+            scratch: Vec::new(),
+            products: 0.0,
+            turns: 0.0,
+            cost: KernelCost::default(),
+            updates: if fill_inputs.is_empty() { Vec::new() } else { vec![(0, 0)] },
+            optional_updates: Vec::new(),
+            fill_inputs,
+        })
+    };
+    let step = |reads: Vec<usize>, writes: Vec<usize>, fill_inputs: Vec<usize>| Step {
+        action: Action::Launch(make_kernel(fill_inputs)),
+        reads,
+        writes,
+        definitions: Vec::new(),
+        assembling: Vec::new(),
+        recomputed: false,
+    };
+
+    // Johnson-optimal bucket-0 releasing order:
+    // Step 0 writes t0 (4 KiB) + t1 (10 KiB) -> live = 14 KiB.
+    // Step 1 reads t1 (10 KiB), writes t2 (4 KiB) -> alloc=4 KiB, freed=10 KiB, delta=-6 KiB.
+    // Step 2 reads t0 (4 KiB), writes external t3 -> alloc=0, freed=4 KiB, delta=-4 KiB.
+    // Step 3 reads t2 (4 KiB), writes external t4 -> alloc=0, freed=4 KiB.
+    // Static order [0, 1, 2, 3] spikes to 14 + 4 = 18 KiB; Johnson-optimal [0, 2, 1, 3] stays at 14 KiB.
+    let tensors = vec![
+        make_tensor(4096, true),
+        make_tensor(10240, true),
+        make_tensor(4096, true),
+        make_tensor(4096, false),
+        make_tensor(4096, false),
+    ];
+    let steps = vec![
+        step(vec![], vec![0, 1], vec![]),
+        step(vec![1], vec![2], vec![]),
+        step(vec![0], vec![3], vec![]),
+        step(vec![2], vec![4], vec![]),
+    ];
+    let uses = Uses::build(&steps, &tensors, false);
+    let is_own = |t: &usize| tensors[*t].in_workspace;
+    let order = order_for_memory(&steps, &is_own, &uses).expect("Johnson order lowers peak from 18 to 14 KiB");
+    assert_eq!(order, vec![0, 2, 1, 3]);
+
+    // `seconds` excludes write-only `fill_inputs` from read traffic so in-place DUS/Scatter
+    // storage pass-throughs are not double-counted as HBM reads.
+    let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
+    let bank_tensors = vec![make_tensor(1 << 20, true), make_tensor(4096, true)];
+    let with_fill = step(vec![0, 1], vec![0], vec![0]);
+    let without_fill = step(vec![0, 1], vec![0], vec![]);
+    let t_fill = seconds(&with_fill, &bank_tensors, &speeds);
+    let t_plain = seconds(&without_fill, &bank_tensors, &speeds);
+    let expected_fill = ((4096 + (1usize << 20)) as f64) / speeds.memory;
+    let expected_plain = (((1usize << 20) + 4096 + (1usize << 20)) as f64) / speeds.memory;
+    assert!((t_fill - expected_fill).abs() <= 1e-12, "got {t_fill}, want {expected_fill}");
+    assert!((t_plain - expected_plain).abs() <= 1e-12, "got {t_plain}, want {expected_plain}");
+    assert!(t_fill < t_plain);
 }
