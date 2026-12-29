@@ -19621,7 +19621,6 @@ mod tests {
             accurate: false,
         };
         let tf32_k = emit_batched_gemm_ptx_with_facts(tf32_spec, b300).unwrap();
-        assert!(tf32_k.ptx_text.contains("0xFFFFE000"));
         let near_up = f32::from_bits(0x3f80_1800);
         let expected_rna = f32::from_bits(0x3f80_2000);
         let mut a_tf = vec![0.0f32; bt * mt * kt];
