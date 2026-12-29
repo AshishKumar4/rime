@@ -382,6 +382,23 @@ impl Backend for Cuda {
         Ok(Arc::new(CudaMemory { tensor, device }))
     }
 
+    fn allocate_from_host(&self, device: i64, space: Space, bytes: &[u8]) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let device = Arc::clone(self.device(device)?);
+        if bytes.is_empty() {
+            return Ok((Arc::new(CudaMemory { tensor: None, device }), Event::over(Ok(()))));
+        }
+        let dims = [bytes.len() as u64];
+        if space == Space::PinnedHost {
+            let tensor = device.gpu.pinned_from_host(BufferDType::U8, &dims, bytes).map_err(failed)?;
+            return Ok((Arc::new(CudaMemory { tensor: Some(tensor), device }), Event::over(Ok(()))));
+        }
+        let mut work = lock(&device.work);
+        let tensor = device.gpu.from_host(&mut work, BufferDType::U8, &dims, bytes).map_err(failed)?;
+        let ready = device.end_of(&mut work, &[], None)?;
+        drop(work);
+        Ok((Arc::new(CudaMemory { tensor: Some(tensor), device }), ready))
+    }
+
     /// The device's memory there, which another owns: the device's work waits for what is on the other's `stream` so far.
     #[allow(unsafe_code)]
     fn view(

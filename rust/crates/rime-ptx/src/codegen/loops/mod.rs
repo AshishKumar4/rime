@@ -814,14 +814,27 @@ impl Loops {
         if to.is_none() || to != from {
             return false;
         }
-        let stores = |part: &Part| part.stores.iter().any(|store| store.output == output);
-        let alone = parts.iter().filter(|part| stores(part)).count() == 1;
-        parts.iter().all(|part| {
-            // All that the part stores there, and not only some of it, has to be the step's own.
-            let extents = part.extents();
-            let mut places = part.stores.iter().filter(|store| store.output == output).map(|store| store.at.over(&extents));
-            let place = places.next().filter(|place| alone && places.all(|other| other == *place) && part.is_apart(place));
-            let own = |at: &Index| place.as_ref().is_some_and(|store| at.over(&extents) == *store);
+        let extents: Vec<Vec<u64>> = parts.iter().map(Part::extents).collect();
+        parts.iter().enumerate().all(|(nth, part)| {
+            let ext = &extents[nth];
+            let mut places = part
+                .stores
+                .iter()
+                .filter(|store| store.output == output)
+                .map(|store| store.at.over(ext));
+            let place = places.next().filter(|place| {
+                places.all(|other| other == *place)
+                    && part.is_apart(place)
+                    && parts.iter().enumerate().all(|(other_nth, other_part)| {
+                        other_nth == nth
+                            || other_part
+                                .stores
+                                .iter()
+                                .filter(|store| store.output == output)
+                                .all(|store| place.disjoint(ext, &store.at.over(&extents[other_nth]), &extents[other_nth]))
+                    })
+            });
+            let own = |at: &Index| place.as_ref().is_some_and(|store| at.over(ext) == *store);
             part.nodes.iter().all(|node| !matches!(node, Node::Load { input: from, at } if *from == input && !own(at)))
         })
     }

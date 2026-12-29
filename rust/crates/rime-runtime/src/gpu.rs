@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use cuda_core::bytemuck::NoUninit;
+use cuda_core::bytemuck::{NoUninit, cast_slice};
 use cuda_core::{
-    Context, DeviceAllocation, DriverError, ForeignOwner, IntoResult, MemPool, RawDeviceBuffer,
-    malloc_from_pool_async, sys,
+    Context, DeviceAllocation, DriverError, Event, ForeignOwner, IntoResult, MemPool,
+    RawDeviceBuffer, malloc_from_pool_async, sys,
 };
 use rime_ptx::codegen::tma::BufferDType;
 
@@ -13,7 +14,7 @@ use crate::communicator::Network;
 use crate::error::{INVALID_CONTEXT, oom};
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
-use crate::tensor::contract;
+use crate::tensor::{check_bytes, check_host_type, contract};
 pub use crate::workspace::WorkspaceMemory;
 use crate::workspace::{MemoryTracker, Workspace};
 use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
@@ -52,6 +53,7 @@ pub struct Gpu {
     workspace: Arc<Mutex<Option<Arc<Workspace>>>>,
     tracker: Arc<MemoryTracker>,
     transfers: Arc<Transfers>,
+    events: Arc<EventPool>,
 }
 
 /// Peer access belongs to a pool, even if another GPU handle in the
@@ -99,6 +101,7 @@ impl Gpu {
             workspace: Arc::default(),
             tracker: Arc::default(),
             transfers: Arc::default(),
+            events: Arc::default(),
         })
     }
 
@@ -186,7 +189,7 @@ impl Gpu {
     }
 
     pub fn stream(&self) -> Result<Stream, RuntimeError> {
-        Ok(Stream::new(self.context.new_stream()?, &self.retirement, &self.transfers))
+        Ok(Stream::new(self.context.new_stream()?, &self.retirement, &self.transfers, &self.events))
     }
 
     /// Another runtime's stream, used in place: work put on it here runs in order with that
@@ -205,7 +208,7 @@ impl Gpu {
     ) -> Stream {
         // SAFETY: the caller's promise covers this function's.
         let raw = unsafe { cuda_core::Stream::borrow_with_owner(stream, &self.context, owner) };
-        Stream::new(raw, &self.retirement, &self.transfers)
+        Stream::new(raw, &self.retirement, &self.transfers, &self.events)
     }
 
     /// Joins the communicator `id` once every one of `ranks` has. `ranks` are its ranks in its own order, by
@@ -356,7 +359,27 @@ impl Gpu {
     /// copies reach as they do its own (CUDA's unified addressing).
     pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
-        let memory = Self::pinned_memory(&self.context, bytes, Weak::new())?;
+        let memory = Self::pinned_memory(&self.context, bytes, Weak::new(), true)?;
+        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.portable = true;
+        Ok(tensor)
+    }
+
+    /// A tensor in pinned, device-mapped host memory initialized directly from `data` on the CPU
+    /// without allocating a second staging buffer or enqueuing a stream copy.
+    pub fn pinned_from_host<T: NoUninit>(
+        &self,
+        dtype: BufferDType,
+        dims: &[u64],
+        data: &[T],
+    ) -> Result<Tensor, RuntimeError> {
+        check_host_type::<T>(dtype)?;
+        let (contract, bytes) = contract(dtype, dims)?;
+        check_bytes(contract, bytes, size_of_val(data))?;
+        let memory = Self::pinned_memory(&self.context, bytes, Weak::new(), false)?;
+        let src = cast_slice(data);
+        // SAFETY: `memory` is freshly allocated with `bytes == src.len()` bytes and not yet shared.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), memory.host.cast::<u8>(), bytes) };
         let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
         tensor.portable = true;
         Ok(tensor)
@@ -487,9 +510,14 @@ impl Gpu {
         Ok(())
     }
 
-    /// Ordinary pinned tensors and control words start at zero. Transfer
-    /// scratch is overwritten before being read.
-    fn pinned_memory(context: &Arc<Context>, bytes: usize, pool: Weak<Transfers>) -> Result<Arc<PinnedMemory>, RuntimeError> {
+    /// Ordinary pinned tensors and control words start at zero (`zero == true`). Transfer
+    /// scratch and `pinned_from_host` overwrite all bytes before being read.
+    fn pinned_memory(
+        context: &Arc<Context>,
+        bytes: usize,
+        pool: Weak<Transfers>,
+        zero: bool,
+    ) -> Result<Arc<PinnedMemory>, RuntimeError> {
         if let Some(cache) = pool.upgrade() {
             let mut free = cache.free.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, buffers)) = free.range_mut(bytes..).find(|(_, buffers)| !buffers.is_empty()) {
@@ -507,7 +535,7 @@ impl Gpu {
             .map_err(|err| oom(err, context.cu_device(), bytes as u64, true))?;
         // SAFETY: the driver gave `bytes` bytes there, mapped, which nothing else has yet.
         unsafe {
-            if pool.strong_count() == 0 {
+            if zero {
                 std::ptr::write_bytes(memory.host.cast::<u8>(), 0, bytes);
             }
             sys::cuMemHostGetDevicePointer_v2(&mut memory.address, memory.host, 0).result()?;
@@ -676,6 +704,129 @@ pub struct PoolHeld {
     pub reserved_most: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct EventPool {
+    blocking: Mutex<Vec<Owned<Event>>>,
+    non_blocking: Mutex<Vec<Owned<Event>>>,
+}
+
+impl std::fmt::Debug for EventPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventPool").finish_non_exhaustive()
+    }
+}
+
+impl EventPool {
+    /// Takes a pooled event (making `context` current) or creates one with `CU_EVENT_DISABLE_TIMING`
+    /// and optional `CU_EVENT_BLOCKING_SYNC`.
+    pub(crate) fn take(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+        blocking: bool,
+    ) -> Result<PooledEvent, DriverError> {
+        let bucket = if blocking { &self.blocking } else { &self.non_blocking };
+        let cached = bucket.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let event = match cached {
+            Some(event) => {
+                context.bind_to_thread()?;
+                event
+            }
+            None => {
+                let mut flags = sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING;
+                if blocking {
+                    flags |= sys::CUevent_flags_enum_CU_EVENT_BLOCKING_SYNC;
+                }
+                Owned::new(context.clone(), context.new_event_with_flags(Some(flags))?)
+            }
+        };
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::downgrade(self),
+            blocking,
+            completed: AtomicBool::new(false),
+        })
+    }
+}
+
+/// A CUDA event recycled into [`EventPool`] on drop only once it is known complete, preventing
+/// per-submission `cuEventCreate`/`cuEventDestroy` overhead while never reusing an in-flight handle.
+pub(crate) struct PooledEvent {
+    event: Option<Owned<Event>>,
+    pool: Weak<EventPool>,
+    blocking: bool,
+    completed: AtomicBool,
+}
+
+impl PooledEvent {
+    fn raw(&self) -> &Owned<Event> {
+        self.event.as_ref().expect("event live until drop")
+    }
+
+    pub(crate) fn cu_event(&self) -> sys::CUevent {
+        self.raw().cu_event()
+    }
+
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        self.raw().context()
+    }
+
+    pub(crate) fn mark_completed(&self) {
+        self.completed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn query(&self) -> Result<bool, DriverError> {
+        if self.completed.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let done = self.raw().query()?;
+        if done {
+            self.completed.store(true, Ordering::Release);
+        }
+        Ok(done)
+    }
+
+    pub(crate) fn wait(&self) -> Result<(), RuntimeError> {
+        // Not through cuda-core, which would take an error the context has yet to report for this call's own.
+        // SAFETY: the context is live. Only this thread's current context changes.
+        unsafe { sys::cuCtxSetCurrent(self.context().cu_ctx()) }.result()?;
+        if self.completed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // SAFETY: the event is live.
+        unsafe { sys::cuEventSynchronize(self.cu_event()) }.result()?;
+        self.completed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl Drop for PooledEvent {
+    fn drop(&mut self) {
+        let Some(event) = self.event.take() else {
+            return;
+        };
+        // Recycle only when the GPU has already reached the event (never hijack an in-flight mark),
+        // recording any unexpected driver error on the owning context without consuming `check_err`.
+        let done = if self.completed.load(Ordering::Acquire) {
+            true
+        } else {
+            // SAFETY: `event` is a live `CUevent` owned exclusively by this `PooledEvent` during
+            // drop, and `cuEventQuery` does not require a current context.
+            match unsafe { sys::cuEventQuery(event.cu_event()) } {
+                sys::cudaError_enum_CUDA_SUCCESS => true,
+                sys::cudaError_enum_CUDA_ERROR_NOT_READY => false,
+                other => {
+                    event.context().record_err(Err::<(), _>(DriverError(other)));
+                    false
+                }
+            }
+        };
+        if done && let Some(pool) = self.pool.upgrade() {
+            let bucket = if self.blocking { &pool.blocking } else { &pool.non_blocking };
+            bucket.lock().unwrap_or_else(PoisonError::into_inner).push(event);
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Transfers {
     free: Mutex<BTreeMap<usize, Vec<PinnedMemory>>>,
@@ -729,7 +880,8 @@ pub struct Staging {
 
 impl Staging {
     fn new(context: &Arc<Context>, bytes: usize, pool: Weak<Transfers>) -> Result<Self, RuntimeError> {
-        let memory = Gpu::pinned_memory(context, bytes, pool)?;
+        let zero = pool.strong_count() == 0;
+        let memory = Gpu::pinned_memory(context, bytes, pool, zero)?;
         let (contract, bytes) = contract(BufferDType::U8, &[memory.bytes as u64])?;
         let tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory.clone(), bytes))?;
         Ok(Self { tensor, memory })
