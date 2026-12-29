@@ -2867,15 +2867,12 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     )
                     .unwrap();
                     let bemit = emit_bilinear_gemm_kernels(&bplan, facts).unwrap();
-                    check_clean_cubin(
-                        &format!("{blabel}_basis_a"),
-                        &bemit.basis_a,
-                        sm,
-                        &bemit.basis_a.module.kernels[0].name,
-                        ptxas,
-                        &scratch,
-                        &mut report,
-                    );
+                    for (tag, kern) in [
+                        (format!("{blabel}_basis_a"), &bemit.basis_a),
+                        (format!("{blabel}_basis_b"), &bemit.basis_b),
+                    ] {
+                        check_clean_cubin(&tag, kern, sm, &kern.module.kernels[0].name, ptxas, &scratch, &mut report);
+                    }
                     for (step, kern) in bplan.steps.iter().zip(&bemit.steps) {
                         check_clean_cubin(
                             &format!("{blabel}_m{}", step.index),

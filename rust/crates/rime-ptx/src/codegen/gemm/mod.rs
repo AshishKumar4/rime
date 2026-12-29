@@ -18497,7 +18497,8 @@ mod tests {
     fn fused_2slice_residual_nvfp4_sm100_k64_and_sm103_k96_end_to_end() {
         use crate::codegen::abi::FormalParamRole;
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid, run_ptx_grid_3d,
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+            run_ptx_grid_3d, swizzled_tma2d_param,
         };
         use crate::codegen::reduction::ReductionIoDType;
         use crate::codegen::rows::plan::{BlockQuantFormat, BlockQuantizeSpec};
@@ -18624,8 +18625,15 @@ mod tests {
                 }
             };
             let spec = make_res2_spec(sm, (m as u32, n as u32, k as u32), (tile_m, tile_n, 256), GemmOutputDType::F32, tiled);
-            let planned = plan_stage4_gemm_residual2(spec, facts, Hooks::default()).unwrap();
-            let lp = planned.launch_plan.unwrap();
+            let (lp, kern) = if want_cluster == 4 {
+                super::persistent::emit_stage4_gemm_residual2_with_cluster_for_test(spec, facts, 4)
+                    .unwrap()
+            } else {
+                let planned = plan_stage4_gemm_residual2(spec, facts, Hooks::default()).unwrap();
+                let lp = planned.launch_plan.unwrap();
+                let kern = emit_stage4_gemm_residual2_with_facts(spec, facts, Hooks::default()).unwrap();
+                (lp, kern)
+            };
             assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.cluster_ctas), (tile_m, tile_n, 256, want_cluster), "{label}");
             if want_cluster == 4 {
                 assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
@@ -18638,7 +18646,6 @@ mod tests {
                     "{label}: sm_103a 2-slice residual must admit K=96 triples",
                 );
             }
-            let kern = emit_stage4_gemm_residual2_with_facts(spec, facts, Hooks::default()).unwrap();
 
             let sf_contract = |rows: usize| {
                 if tiled {
@@ -18671,22 +18678,16 @@ mod tests {
                 .enumerate()
                 .map(|(pidx, (p, role))| {
                     let name = p.name.as_str();
-                    let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
-                        let exp = kern.formal_abi.tma_expectations.iter()
-                            .find(|e| usize::from(e.param_index) == pidx)
-                            .unwrap();
-                        ParamVal::Swizzled(
-                            Box::new(ParamVal::Tma2d {
-                                buf, rows: rows as u32, cols: cols as u32,
-                                box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb,
-                            }),
-                            exp.swizzle,
-                        )
-                    };
                     let val = match *role {
-                        FormalParamRole::TmaInput(0) => tma(0, 2 * m, k / 2, 1),
-                        FormalParamRole::TmaInput(1) => tma(1, 2 * n, k / 2, 1),
-                        FormalParamRole::TmaOutput(0) => tma(4, m, n, 4),
+                        FormalParamRole::TmaInput(0) => swizzled_tma2d_param(
+                            &kern.formal_abi, pidx, 0, ((2 * m) as u32, (k / 2) as u32), 1,
+                        ),
+                        FormalParamRole::TmaInput(1) => swizzled_tma2d_param(
+                            &kern.formal_abi, pidx, 1, ((2 * n) as u32, (k / 2) as u32), 1,
+                        ),
+                        FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(
+                            &kern.formal_abi, pidx, 4, (m as u32, n as u32), 4,
+                        ),
                         FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
                         FormalParamRole::DeviceRet(0) => ParamVal::Buf(4),
                         FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(m as u32),

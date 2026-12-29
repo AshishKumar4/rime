@@ -319,6 +319,32 @@ pub struct RowNormPlanOpts {
     pub omit_dx: bool,
 }
 
+/// Owned option modifiers carried inside [`Stage4RowsPlan::BlockQuantize`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockQuantizePlanOpts {
+    pub prologue: Option<Program>,
+    pub input_parts: u32,
+    pub decoded_dtype: Option<ReductionIoDType>,
+    pub kept_dtype: Option<ReductionIoDType>,
+    pub scale_group_blocks: u32,
+    pub slices: Vec<u8>,
+    pub slice_planes: bool,
+}
+
+impl Default for BlockQuantizePlanOpts {
+    fn default() -> Self {
+        Self {
+            prologue: None,
+            input_parts: 1,
+            decoded_dtype: None,
+            kept_dtype: None,
+            scale_group_blocks: 1,
+            slices: Vec::new(),
+            slice_planes: false,
+        }
+    }
+}
+
 /// Canonical serialized Stage 4 `rows` kernel plan carried inside `backend_config` (`"RXS4"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage4RowsPlan {
@@ -360,13 +386,7 @@ pub enum Stage4RowsPlan {
     BlockQuantize {
         spec: BlockQuantizeSpec,
         tensor_scale_bits: Option<u32>,
-        prologue: Option<Program>,
-        input_parts: u32,
-        decoded_dtype: Option<ReductionIoDType>,
-        kept_dtype: Option<ReductionIoDType>,
-        scale_group_blocks: u32,
-        slices: Vec<u8>,
-        slice_planes: bool,
+        opts: BlockQuantizePlanOpts,
     },
     Router {
         spec: RouterSpec,
@@ -639,15 +659,7 @@ impl Stage4RowsPlan {
                     cols,
                 ))
             }
-            Self::BlockQuantize {
-                spec,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                ..
-            } => {
+            Self::BlockQuantize { spec, opts, .. } => {
                 let (rows, raw_cols) = if spec.batched {
                     let b = *op0?.dims.first()?;
                     let m = *op0?.dims.get(1)?;
@@ -656,7 +668,7 @@ impl Stage4RowsPlan {
                 } else {
                     (dim_u32(op0, 0)?, *op0?.dims.get(1)?)
                 };
-                let parts = if spec.fused_gated_swiglu { 2u64 } else { u64::from((*input_parts).max(1)) };
+                let parts = if spec.fused_gated_swiglu { 2u64 } else { u64::from(opts.input_parts.max(1)) };
                 if raw_cols == 0 || !raw_cols.is_multiple_of(parts) {
                     return None;
                 }
@@ -664,11 +676,11 @@ impl Stage4RowsPlan {
                 Some((
                     RowPriceSpec::BlockQuantize {
                         spec: *spec,
-                        input_parts: *input_parts,
-                        decoded_dtype: *decoded_dtype,
-                        kept_dtype: *kept_dtype,
-                        scale_group_blocks: *scale_group_blocks,
-                        prologue: block_quantize_price_opts(prologue.as_ref(), rows, cols),
+                        input_parts: opts.input_parts,
+                        decoded_dtype: opts.decoded_dtype,
+                        kept_dtype: opts.kept_dtype,
+                        scale_group_blocks: opts.scale_group_blocks,
+                        prologue: block_quantize_price_opts(opts.prologue.as_ref(), rows, cols),
                     },
                     rows,
                     cols,
@@ -907,26 +919,16 @@ impl Stage4RowsPlan {
                     cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
                 },
             ),
-            Self::BlockQuantize {
-                spec,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                slice_planes,
-                ..
-            } => RowsDispatch::BlockQuantize(
+            Self::BlockQuantize { spec, opts, .. } => RowsDispatch::BlockQuantize(
                 *spec,
                 BlockQuantizeOptions {
-                    prologue: prologue.as_ref(),
-                    input_parts: *input_parts,
-                    decoded_dtype: *decoded_dtype,
-                    kept_dtype: *kept_dtype,
-                    scale_group_blocks: *scale_group_blocks,
-                    slices: slices.as_slice(),
-                    slice_planes: *slice_planes,
+                    prologue: opts.prologue.as_ref(),
+                    input_parts: opts.input_parts,
+                    decoded_dtype: opts.decoded_dtype,
+                    kept_dtype: opts.kept_dtype,
+                    scale_group_blocks: opts.scale_group_blocks,
+                    slices: opts.slices.as_slice(),
+                    slice_planes: opts.slice_planes,
                 },
             ),
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
@@ -998,13 +1000,7 @@ impl Stage4RowsPlan {
                     return Err("MixedSources want_dweights requires backward and table_rows > 0".into());
                 }
             }
-            Self::BlockQuantize {
-                spec,
-                tensor_scale_bits,
-                input_parts,
-                scale_group_blocks,
-                ..
-            } => {
+            Self::BlockQuantize { spec, tensor_scale_bits, opts } => {
                 let needs_scalar =
                     matches!(spec.format, BlockQuantFormat::NvFp4) && !spec.dynamic_tensor_scale;
                 if tensor_scale_bits.is_some() != needs_scalar {
@@ -1017,17 +1013,21 @@ impl Stage4RowsPlan {
                 {
                     return Err("BlockQuantize tensor_scale must be finite f32".into());
                 }
-                if spec.fused_gated_swiglu && !matches!((*input_parts).max(1), 1 | 2) {
+                if spec.fused_gated_swiglu && !matches!(opts.input_parts.max(1), 1 | 2) {
                     return Err(format!(
-                        "BlockQuantize fused_gated_swiglu requires input_parts in 1..=2 (got {input_parts})"
+                        "BlockQuantize fused_gated_swiglu requires input_parts in 1..=2 (got {})",
+                        opts.input_parts
                     ));
                 }
-                if u8::try_from((*input_parts).max(1)).is_err() {
-                    return Err(format!("BlockQuantize input_parts {input_parts} exceeds u8"));
+                if u8::try_from(opts.input_parts.max(1)).is_err() {
+                    return Err(format!("BlockQuantize input_parts {} exceeds u8", opts.input_parts));
                 }
-                let gb = if *scale_group_blocks == 0 { 1 } else { *scale_group_blocks };
+                let gb = if opts.scale_group_blocks == 0 { 1 } else { opts.scale_group_blocks };
                 if gb != 1 && gb != 4 {
                     return Err("BlockQuantize scale_group_blocks must be 1 or 4".into());
+                }
+                if opts.slice_planes && (opts.slices.is_empty() || opts.slices.as_slice() == [0]) {
+                    return Err("BlockQuantize slice_planes requires non-empty slices".into());
                 }
             }
             Self::Router { spec, opts } => {
@@ -1362,17 +1362,11 @@ impl Stage4RowsPlan {
                     write_wire(&mut out, &spec.out_dtype)?;
                 }
             }
-            Self::BlockQuantize {
-                spec,
-                tensor_scale_bits,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                slice_planes,
-            } => {
+            Self::BlockQuantize { spec, tensor_scale_bits, opts } => {
+                let BlockQuantizePlanOpts {
+                    prologue, input_parts, decoded_dtype, kept_dtype,
+                    scale_group_blocks, slices, slice_planes,
+                } = opts;
                 out.push(TAG_BLOCK_QUANTIZE);
                 write_wire(&mut out, &spec.io_dtype)?;
                 write_wire(&mut out, &spec.format)?;
@@ -2036,13 +2030,10 @@ impl Stage4RowsPlan {
                         threads_per_block,
                     },
                     tensor_scale_bits,
-                    prologue,
-                    input_parts,
-                    decoded_dtype,
-                    kept_dtype,
-                    scale_group_blocks,
-                    slices,
-                    slice_planes,
+                    opts: BlockQuantizePlanOpts {
+                        prologue, input_parts, decoded_dtype, kept_dtype,
+                        scale_group_blocks, slices, slice_planes,
+                    },
                 }
             }
             TAG_TOP_K_MASK => {
@@ -3164,13 +3155,10 @@ fn build_rows_plan(
                     threads_per_block: threads,
                 },
                 tensor_scale_bits,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                slice_planes,
+                opts: BlockQuantizePlanOpts {
+                    prologue, input_parts, decoded_dtype, kept_dtype,
+                    scale_group_blocks, slices, slice_planes,
+                },
             }
         }
         COMPOSITE_ROUTER => {
@@ -5217,13 +5205,7 @@ mod tests {
                 threads_per_block: 128,
             },
             tensor_scale_bits: None,
-            prologue: None,
-            input_parts: 1,
-            decoded_dtype: None,
-            kept_dtype: None,
-            scale_group_blocks: 1,
-            slices: Vec::new(),
-            slice_planes: false,
+            opts: BlockQuantizePlanOpts::default(),
         }
         .encode(232_448, 148)
         .unwrap();
@@ -5505,13 +5487,7 @@ mod tests {
                     threads_per_block: 128,
                 },
                 tensor_scale_bits: None,
-                prologue: None,
-                input_parts: 1,
-                decoded_dtype: None,
-                kept_dtype: None,
-                scale_group_blocks: 1,
-                slices: Vec::new(),
-                slice_planes: false,
+                opts: BlockQuantizePlanOpts::default(),
             },
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
@@ -5533,13 +5509,7 @@ mod tests {
                     threads_per_block: 128,
                 },
                 tensor_scale_bits: None,
-                prologue: None,
-                input_parts: 1,
-                decoded_dtype: None,
-                kept_dtype: None,
-                scale_group_blocks: 1,
-                slices: Vec::new(),
-                slice_planes: false,
+                opts: BlockQuantizePlanOpts::default(),
             },
             Stage4RowsPlan::Router {
                 spec: RouterSpec {

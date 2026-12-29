@@ -5336,7 +5336,7 @@ mod tests {
                 let x_vals: Vec<f32> = (0..sl_rows * sl_cols)
                     .map(|i| bf16_to_f32(f32_to_bf16((((i * 29 + 5) % 61) as f32 - 30.0) * 0.13)))
                     .collect();
-                let run_sl = |kern: &GeneratedKernel, code_bytes: usize, scale_bytes: usize| {
+                let run_sl = |kern: &crate::codegen::ir::GeneratedKernel, code_bytes: usize, scale_bytes: usize| {
                     run_ptx_grid(
                         &kern.ptx_text,
                         [sl_rows as u32, 1],

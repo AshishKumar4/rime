@@ -33,10 +33,10 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, blackwell_epilogue_smem_box,
-    blackwell_is_layout_b, block_scale_smem_bytes_per_stage, block_scale_tmem_cols, copy_bytes,
-    derive_blackwell_tmem_turns_with_scales, derive_gemm_box_mn, derive_gemm_tma_box_mn,
-    derive_planar_snake_band, finished_splits, gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
-    validate_gemm_epilogue_and_scales,
+    blackwell_is_layout_b, blackwell_max_active_clusters, block_scale_smem_bytes_per_stage,
+    block_scale_tmem_cols, copy_bytes, derive_blackwell_tmem_turns_with_scales, derive_gemm_box_mn,
+    derive_gemm_tma_box_mn, derive_planar_snake_band, finished_splits, gemm_stage_trailer_bytes,
+    hopper_epilogue_tma_box, validate_gemm_epilogue_and_scales,
 };
 use crate::codegen::gemm::ring::{
     Arrival, BlackwellTmaEpilogue, Fetched, Turns, WsRing, blackwell_tcgen05_drain_chunk,
@@ -4565,6 +4565,15 @@ pub fn plan_stage4_gemm_residual2(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    plan_stage4_gemm_residual2_inner(spec, facts, hooks, None)
+}
+
+fn plan_stage4_gemm_residual2_inner(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    requested_cluster: Option<u32>,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     admit_dense(spec, facts, hooks)?;
     let spec = hooked_spec(spec, hooks)?;
     let req = spec.req;
@@ -4607,6 +4616,11 @@ pub fn plan_stage4_gemm_residual2(
 
     let mut best: Option<(f64, GemmLaunchPlan)> = None;
     for &(cluster_ctas, uses_cta_group_2, tile_m, tile_n, tile_k) in candidates {
+        if let Some(rc) = requested_cluster
+            && cluster_ctas != rc
+        {
+            continue;
+        }
         if (req.requested_tile_m != 0 && req.requested_tile_m != tile_m)
             || (req.requested_tile_n != 0 && req.requested_tile_n != tile_n)
             || (req.requested_tile_k != 0 && req.requested_tile_k != tile_k)
@@ -4645,15 +4659,15 @@ pub fn plan_stage4_gemm_residual2(
         let n_groups = n_tiles.div_ceil(bw_a_peers);
         let total_clusters = m_tiles.saturating_mul(n_groups).max(1);
         let uses_clc = req.uses_clc && facts.supports_clc && cluster_ctas <= 2;
-        let persistent = req.persistent || uses_clc || total_clusters > 1;
-        let max_clusters = (facts.multiprocessors / cluster_ctas).max(1);
+        let persistent = req.persistent || uses_clc;
+        let max_clusters = blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas).max(1);
         let active_ctas = if persistent && !uses_clc {
             total_clusters.min(max_clusters).saturating_mul(cluster_ctas)
         } else {
             total_clusters.saturating_mul(cluster_ctas)
         };
         let grid_block_n = derive_planar_snake_band(
-            (tile_m, tile_n),
+            (tile_m, tile_n * bw_a_peers),
             (m_tiles, n_groups),
             max_clusters,
             GemmGatherMode::None,
@@ -4786,6 +4800,27 @@ pub fn emit_stage4_gemm_residual2_with_facts(
     hooks: Hooks<'_>,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let planned = plan_stage4_gemm_residual2(spec, facts, hooks)?;
+    emit_stage4_gemm_residual2_planned(spec, facts, hooks, planned)
+}
+
+#[cfg(test)]
+pub(crate) fn emit_stage4_gemm_residual2_with_cluster_for_test(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    requested_cluster: u32,
+) -> Result<(GemmLaunchPlan, GeneratedKernel), EmitError<GemmPlanError>> {
+    let planned = plan_stage4_gemm_residual2_inner(spec, facts, Hooks::default(), Some(requested_cluster))?;
+    let lp = planned.launch_plan.ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let kern = emit_stage4_gemm_residual2_planned(spec, facts, Hooks::default(), planned)?;
+    Ok((lp, kern))
+}
+
+fn emit_stage4_gemm_residual2_planned(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    planned: PlannedGemmKernel,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let spec = hooked_spec(spec, hooks)?;
     let plan = planned
         .launch_plan

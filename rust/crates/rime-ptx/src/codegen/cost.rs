@@ -1538,7 +1538,9 @@ fn gemm_work_slices(
     let row = |raw: Option<RawOperand>, depth: u32| {
         raw.unwrap_or(RawOperand::Elements(req.dtype)).row_bytes(depth).map(f64::from)
     };
-    let b_row = |depth| if weights { Some(weight_bytes(req.scale_mode, depth)) } else { row(reads.b, depth) };
+    let res2_bs = residual_slices == 2 && req.scale_mode.is_block_scaled();
+    let a_row = |depth| if res2_bs { Some(weight_bytes(req.scale_mode, depth)) } else { row(reads.a, depth) };
+    let b_row = |depth| if weights || res2_bs { Some(weight_bytes(req.scale_mode, depth)) } else { row(reads.b, depth) };
     let bw_a_peers = i64::from(plan.blackwell_a_mcast_peers());
     let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
@@ -1551,7 +1553,7 @@ fn gemm_work_slices(
                     .saturating_mul(plan.blackwell_a_mcast_peers()),
             );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = f64::from(req.m) * row(reads.a, req.k)?
+            let ops = f64::from(req.m) * a_row(req.k)?
                 + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res = f64::from(req.m) * output_row_bytes(req.output_dtype, out_n);
@@ -1598,14 +1600,18 @@ fn gemm_work_slices(
     let k_steps = (depth / i64::from(plan.tile_k)) as f64;
     let steps = tiles_m as f64 * tiles_n as f64 * k_steps;
     let a_m_mult = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) { plan.cluster_ctas } else { cta_div };
-    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult;
+    let a_rows = if residual_slices == 2 {
+        plan.tile_m
+    } else {
+        crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult
+    };
     // Each operand's rows loaded from L2 across all tiles: Dense TMA and group-masked staging
     // zero-fill out-of-bounds rows without L2 reads, while ungathered GroupedGmm uses a single
     // global `[M, K]` TMA map whose interior group tails spill into the next group's rows and
     // clip only at global `M`.
     let (a_lying, b_lying) = match req.kind {
         GemmKernelKind::Dense => (
-            (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * row(reads.a, req.k)?,
+            (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * a_row(req.k)?,
             tiles_m as f64 * f64::from(req.n) * b_row(req.k)?,
         ),
         GemmKernelKind::GroupedGmm => {
@@ -1643,7 +1649,14 @@ fn gemm_work_slices(
     let operands = operands * slice_ops_mult;
     let a_lying = a_lying * slice_ops_mult;
     let b_lying = b_lying * slice_ops_mult;
-    let staged = steps * stage_payload(req, plan, a_rows) * slice_ops_mult;
+    let sf_smem = if res2_bs {
+        f64::from(crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
+            *req, family, plan.uses_tma, plan.tile_n, plan.tile_k,
+        )) * f64::from(cta_div)
+    } else {
+        0.0
+    };
+    let staged = steps * (stage_payload(req, plan, a_rows) + sf_smem) * slice_ops_mult;
     let per_piece_prod = 128 / req.dtype.element_bits();
     let narrow_conv = if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) { 0.5 } else { 1.0 };
     let mut moved = 0.0;
@@ -2558,6 +2571,7 @@ fn gemm_resident_ctas(
     i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).max(1))
 }
 
+#[cfg(test)]
 fn gemm_launch_geometry_with_hooks(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,

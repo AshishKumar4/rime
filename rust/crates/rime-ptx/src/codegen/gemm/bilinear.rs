@@ -16,12 +16,11 @@
 //!   callers adopt bilinear multiplication only past the hardware crossover.
 
 use rime_facts::TargetSm;
-use rime_facts::work::{Work, launch_seconds};
 
 use crate::codegen::certify::EmitError;
-use crate::codegen::cost::{gemm_product_seconds_for, priced_target};
+use crate::codegen::cost::{RowPriceSpec, gemm_product_seconds_for, resolve_row_plan_seconds};
 use crate::codegen::gemm::epilogue::GemmEpilogueScales;
-use crate::codegen::gemm::hooked::{Hooks, Read, Stored};
+use crate::codegen::gemm::hooked::{Hooks, Read, Stored, element_type};
 use crate::codegen::gemm::persistent::{
     Stage4GemmSpec, emit_stage4_gemm_ptx_hooked, plan_stage4_gemm_hooked,
     plan_stage4_gemm_with_facts,
@@ -84,6 +83,7 @@ pub enum BilinearQuadrantSource {
     Y3,
     TempT,
     TempM7,
+    TempTM5,
     OutC00,
     OutC01,
     OutC10,
@@ -113,6 +113,7 @@ pub struct BilinearProductStep {
     pub epilogue: Option<Program>,
     pub accumulate: bool,
     pub dest: BilinearQuadrantSource,
+    pub extra_dest: Option<BilinearQuadrantSource>,
     pub spec: Stage4GemmSpec,
     pub plan: GemmLaunchPlan,
     pub estimated_seconds: f64,
@@ -137,17 +138,6 @@ pub struct EmittedBilinearGemm {
     pub basis_a: GeneratedKernel,
     pub basis_b: GeneratedKernel,
     pub steps: Vec<GeneratedKernel>,
-}
-
-fn mma_to_hook_dtype(dtype: MmaDType) -> Result<HookDtype, GemmPlanError> {
-    match dtype {
-        MmaDType::Bf16 => Ok(HookDtype::Bf16),
-        MmaDType::F16 => Ok(HookDtype::F16),
-        MmaDType::F8E4M3 => Ok(HookDtype::F8E4M3),
-        MmaDType::F8E5M2 => Ok(HookDtype::F8E5M2),
-        MmaDType::Tf32 => Ok(HookDtype::F32),
-        MmaDType::NvFp4 | MmaDType::MxFp4 => Err(GemmPlanError::TileUnsupportedOnFamily),
-    }
 }
 
 fn output_to_hook_dtype(dtype: GemmOutputDType) -> Result<HookDtype, GemmPlanError> {
@@ -254,8 +244,7 @@ enum EpilogueCombine {
     None,
     LaneAddSide0,
     SumSidesSubLane,
-    SumSidesAddLane,
-    LaneSubSide0AddSide1,
+    SumSidesAddLaneAndTM5,
 }
 
 fn build_epilogue_combine(
@@ -265,55 +254,32 @@ fn build_epilogue_combine(
     let err = |_| GemmPlanError::TileUnsupportedOnFamily;
     let mut b = Builder::new(1);
     let acc = b.lane(0).map_err(err)?;
-    let out = match kind {
+    match kind {
         EpilogueCombine::None => return Ok(None),
         EpilogueCombine::LaneAddSide0 => {
             let s0 = b.side(HookDtype::F32, Index::ELEMENT).map_err(err)?;
-            b.binary(Binary::Add, acc, s0).map_err(err)?
+            let out = b.binary(Binary::Add, acc, s0).map_err(err)?;
+            b.output(out, out_hdt).map_err(err)?;
         }
         EpilogueCombine::SumSidesSubLane => {
             let s0 = b.side(HookDtype::F32, Index::ELEMENT).map_err(err)?;
             let s1 = b.side(HookDtype::F32, Index::ELEMENT).map_err(err)?;
             let t = b.binary(Binary::Add, s0, s1).map_err(err)?;
-            b.binary(Binary::Sub, t, acc).map_err(err)?
+            let out = b.binary(Binary::Sub, t, acc).map_err(err)?;
+            b.output(out, out_hdt).map_err(err)?;
         }
-        EpilogueCombine::SumSidesAddLane => {
+        EpilogueCombine::SumSidesAddLaneAndTM5 => {
+            // Emit both `C11 = round(t + M5 + m7)` and full-FP32 `TempTM5 = t + M5` so `M3`
+            // forms `C01 = round(M3 + TempTM5)` without feeding narrowed `C11` back into `C01`.
             let s0 = b.side(HookDtype::F32, Index::ELEMENT).map_err(err)?;
             let s1 = b.side(HookDtype::F32, Index::ELEMENT).map_err(err)?;
-            let t = b.binary(Binary::Add, s0, s1).map_err(err)?;
-            b.binary(Binary::Add, t, acc).map_err(err)?
+            let tm5 = b.binary(Binary::Add, s0, acc).map_err(err)?;
+            let c11 = b.binary(Binary::Add, tm5, s1).map_err(err)?;
+            b.output(c11, out_hdt).map_err(err)?;
+            b.output(tm5, HookDtype::F32).map_err(err)?;
         }
-        EpilogueCombine::LaneSubSide0AddSide1 => {
-            let m7 = b.side(HookDtype::F32, Index::ELEMENT).map_err(err)?;
-            let c11 = b.side(out_hdt, Index::ELEMENT).map_err(err)?;
-            let diff = b.binary(Binary::Sub, acc, m7).map_err(err)?;
-            b.binary(Binary::Add, diff, c11).map_err(err)?
-        }
-    };
-    b.output(out, out_hdt).map_err(err)?;
+    }
     Ok(Some(b.finish().map_err(err)?))
-}
-
-fn price_basis_stage(
-    (rows, cols): (u32, u32),
-    in_hdt: HookDtype,
-    (n_reads, n_writes): (u32, u32),
-    fp_ops_per_elem: f64,
-    threads: u32,
-    facts: NvidiaTargetFacts,
-) -> Result<f64, GemmPlanError> {
-    let target = priced_target(&facts).map_err(GemmPlanError::Legalize)?;
-    let elems = f64::from(rows) * f64::from(cols);
-    let bytes = elems * f64::from(n_reads + n_writes) * f64::from(in_hdt.bytes());
-    let work = Work {
-        device_bytes: bytes,
-        l2_bytes: bytes,
-        operations: elems * fp_ops_per_elem,
-        kernels: 1.0,
-        ..Work::default()
-    };
-    let resident = i64::from((facts.resident_threads / threads.max(1)).max(1));
-    Ok(launch_seconds(&work, i64::from(rows), &target, resident, f64::from(threads) / 32.0, None))
 }
 
 fn make_dense_spec(
@@ -357,7 +323,7 @@ pub fn plan_bilinear_gemm(
     {
         return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
     }
-    let in_hdt = mma_to_hook_dtype(spec.dtype)?;
+    let in_hdt = element_type(spec.dtype).ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let out_hdt = output_to_hook_dtype(spec.output_dtype)?;
     let (mh, nh, kh) = (spec.m / 2, spec.n / 2, spec.k / 2);
 
@@ -378,11 +344,12 @@ pub fn plan_bilinear_gemm(
     )?
     .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
 
-    // 2. Basis `row_map` stages (`phi_A` and `phi_B`).
-    let (n_reads, n_writes, basis_ops) = match spec.basis {
-        BilinearBasisMode::KarstadtSchwartz => (3u32, 1u32, 2.0),
-        BilinearBasisMode::KarstadtSchwartzH2 => (4u32, 4u32, 8.0),
+    // 2. Basis `row_map` stages (`phi_A` and `phi_B`) priced through CM02 `RowPriceSpec::RowMap`.
+    let (io_tensors, basis_ops) = match spec.basis {
+        BilinearBasisMode::KarstadtSchwartz => (4u32, 2u32),
+        BilinearBasisMode::KarstadtSchwartzH2 => (8u32, 8u32),
     };
+    let io_bytes = io_tensors * in_hdt.bytes();
     let build_stage = |is_a: bool, rows: u32| -> Result<BilinearStage, EmitError<GemmPlanError>> {
         let (program, outputs) = build_basis_program(spec.basis, is_a, in_hdt)?;
         let rm_spec = RowMapSpec {
@@ -392,12 +359,17 @@ pub fn plan_bilinear_gemm(
             threads_per_block: 0,
             row_width_hint: kh,
         };
-        let planned = plan_row_map_with_facts(rm_spec, &program, &outputs, facts)
+        let (chosen, estimated_seconds) = resolve_row_plan_seconds(
+            RowPriceSpec::RowMap { spec: rm_spec, io_bytes, row_sums: 0, ops: basis_ops },
+            rows,
+            kh,
+            &facts,
+        )
+        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+        let resolved_spec = RowMapSpec { threads_per_block: chosen.requested_threads(), ..rm_spec };
+        let _ = plan_row_map_with_facts(resolved_spec, &program, &outputs, facts)
             .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-        let estimated_seconds = price_basis_stage(
-            (rows, kh), in_hdt, (n_reads, n_writes), basis_ops, planned.threads_per_block, facts,
-        )?;
-        Ok(BilinearStage { spec: rm_spec, program, outputs, estimated_seconds })
+        Ok(BilinearStage { spec: resolved_spec, program, outputs, estimated_seconds })
     };
     let basis_a = build_stage(true, mh)?;
     let basis_b = build_stage(false, nh)?;
@@ -417,39 +389,44 @@ pub fn plan_bilinear_gemm(
         out_dtype: GemmOutputDType,
         accumulate: bool,
         dest: Q,
+        extra_dest: Option<Q>,
     }
     let defs = [
         StepDef {
             index: 1, a: (a0, None), b: (b0, None), ep: EpilogueCombine::None,
-            ep_sides: &[], out_dtype: GemmOutputDType::F32, accumulate: false, dest: Q::TempT,
+            ep_sides: &[], out_dtype: GemmOutputDType::F32, accumulate: false,
+            dest: Q::TempT, extra_dest: None,
         },
         StepDef {
             index: 2, a: (a1, None), b: (b1, None), ep: EpilogueCombine::LaneAddSide0,
-            ep_sides: &[Q::TempT], out_dtype: spec.output_dtype, accumulate: false, dest: Q::OutC00,
+            ep_sides: &[Q::TempT], out_dtype: spec.output_dtype, accumulate: false,
+            dest: Q::OutC00, extra_dest: None,
         },
         StepDef {
             index: 6, a: (a2, None), b: (b2, None), ep: EpilogueCombine::None,
-            ep_sides: &[], out_dtype: GemmOutputDType::F32, accumulate: true, dest: Q::TempT,
+            ep_sides: &[], out_dtype: GemmOutputDType::F32, accumulate: true,
+            dest: Q::TempT, extra_dest: None,
         },
         StepDef {
             index: 7, a: (a3, Some((a2, Binary::Sub))), b: (b2, Some((b0, Binary::Sub))),
             ep: EpilogueCombine::None, ep_sides: &[], out_dtype: GemmOutputDType::F32,
-            accumulate: false, dest: Q::TempM7,
+            accumulate: false, dest: Q::TempM7, extra_dest: None,
         },
         StepDef {
             index: 4, a: (a3, None), b: (b2, Some((b1, Binary::Sub))),
             ep: EpilogueCombine::SumSidesSubLane, ep_sides: &[Q::TempT, Q::TempM7],
-            out_dtype: spec.output_dtype, accumulate: false, dest: Q::OutC10,
+            out_dtype: spec.output_dtype, accumulate: false, dest: Q::OutC10, extra_dest: None,
         },
         StepDef {
             index: 5, a: (a2, Some((a0, Binary::Add))), b: (b3, Some((b2, Binary::Sub))),
-            ep: EpilogueCombine::SumSidesAddLane, ep_sides: &[Q::TempT, Q::TempM7],
-            out_dtype: spec.output_dtype, accumulate: false, dest: Q::OutC11,
+            ep: EpilogueCombine::SumSidesAddLaneAndTM5, ep_sides: &[Q::TempT, Q::TempM7],
+            out_dtype: spec.output_dtype, accumulate: false,
+            dest: Q::OutC11, extra_dest: Some(Q::TempTM5),
         },
         StepDef {
             index: 3, a: (a1, Some((a2, Binary::Sub))), b: (b3, None),
-            ep: EpilogueCombine::LaneSubSide0AddSide1, ep_sides: &[Q::TempM7, Q::OutC11],
-            out_dtype: spec.output_dtype, accumulate: false, dest: Q::OutC01,
+            ep: EpilogueCombine::LaneAddSide0, ep_sides: &[Q::TempTM5],
+            out_dtype: spec.output_dtype, accumulate: false, dest: Q::OutC01, extra_dest: None,
         },
     ];
 
@@ -499,6 +476,7 @@ pub fn plan_bilinear_gemm(
             epilogue,
             accumulate: def.accumulate,
             dest: def.dest,
+            extra_dest: def.extra_dest,
             spec: step_spec,
             plan,
             estimated_seconds,
@@ -555,6 +533,7 @@ mod tests {
     use crate::codegen::abi::FormalParamRole;
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
+        swizzled_tma2d_param,
     };
     use crate::codegen::tma::{BufferContract, BufferDType};
     use std::collections::HashMap;
@@ -666,12 +645,7 @@ mod tests {
             arg_bufs.push((buf2(out_dt, mh, nh), store[&step.dest].clone()));
         }
         for &src in &step.epilogue_sides {
-            let dt = if matches!(src, BilinearQuadrantSource::TempT | BilinearQuadrantSource::TempM7) {
-                BufferDType::F32
-            } else {
-                out_dt
-            };
-            arg_bufs.push((buf2(dt, mh, nh), store[&src].clone()));
+            arg_bufs.push((buf2(BufferDType::F32, mh, nh), store[&src].clone()));
         }
         if let Some(src) = step.a_side {
             arg_bufs.push((buf2(BufferDType::Bf16, mh, kh), store[&src].clone()));
@@ -681,16 +655,22 @@ mod tests {
         }
 
         let args: Vec<BufferContract> = arg_bufs.iter().map(|(c, _)| *c).collect();
-        let ret_contract = buf2(out_dt, mh, nh);
+        let mut rets = vec![buf2(out_dt, mh, nh)];
+        if step.extra_dest.is_some() {
+            rets.push(buf2(BufferDType::F32, mh, nh));
+        }
         let grid = kern
             .formal_abi
-            .eval_launch(target_sm, &args, &[ret_contract], &[], None)
+            .eval_launch(target_sm, &args, &rets, &[], None)
             .unwrap()
             .grid();
 
         let out_idx = arg_bufs.len();
         let mut buffers: Vec<Vec<u8>> = arg_bufs.into_iter().map(|(_, b)| b).collect();
         buffers.push(vec![0u8; mh * nh * out_bytes]);
+        if step.extra_dest.is_some() {
+            buffers.push(vec![0u8; mh * nh * 4]);
+        }
 
         let params: Vec<(&str, ParamVal)> = kern.module.kernels[0]
             .params
@@ -699,22 +679,18 @@ mod tests {
             .enumerate()
             .map(|(pidx, (p, role))| {
                 let name = p.name.as_str();
-                let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
-                    let exp = kern.formal_abi.tma_expectations.iter()
-                        .find(|e| usize::from(e.param_index) == pidx)
-                        .unwrap_or_else(|| panic!("missing TMA expectation for {name}"));
-                    let raw = ParamVal::Tma2d {
-                        buf, rows: rows as u32, cols: cols as u32,
-                        box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb,
-                    };
-                    ParamVal::Swizzled(Box::new(raw), exp.swizzle)
-                };
                 let val = match *role {
-                    FormalParamRole::TmaInput(0) => tma(0, mh, kh, 2),
-                    FormalParamRole::TmaInput(1) => tma(1, nh, kh, 2),
-                    FormalParamRole::TmaOutput(0) => tma(out_idx, mh, nh, out_bytes as u32),
+                    FormalParamRole::TmaInput(0) => {
+                        swizzled_tma2d_param(&kern.formal_abi, pidx, 0, (mh as u32, kh as u32), 2)
+                    }
+                    FormalParamRole::TmaInput(1) => {
+                        swizzled_tma2d_param(&kern.formal_abi, pidx, 1, (nh as u32, kh as u32), 2)
+                    }
+                    FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(
+                        &kern.formal_abi, pidx, out_idx, (mh as u32, nh as u32), out_bytes as u32,
+                    ),
                     FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
-                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(out_idx),
+                    FormalParamRole::DeviceRet(i) => ParamVal::Buf(out_idx + usize::from(i)),
                     FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(mh as u32),
                     FormalParamRole::ScalarU32 if name == "p_n" => ParamVal::U32(nh as u32),
                     FormalParamRole::ScalarU32 if name == "p_k" => ParamVal::U32(kh as u32),
@@ -725,6 +701,9 @@ mod tests {
             .collect();
         let res = run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &params, buffers);
         store.insert(step.dest, res.buffers[out_idx].clone());
+        if let Some(extra) = step.extra_dest {
+            store.insert(extra, res.buffers[out_idx + 1].clone());
+        }
     }
 
     #[test]
@@ -919,6 +898,53 @@ mod tests {
                 rel_l2 < tol,
                 "{basis:?} {output_dtype:?} rel_l2={rel_l2:.5} max_err={max_err:.5} exceeds {tol}"
             );
+        }
+
+        // Exact BF16 cancellation witness: A10 = B10 = 17/16, all other quadrants zero.
+        // All input transforms are exact in BF16; feeding full-FP32 `TempTM5 = t + M5` to `M3`
+        // (instead of narrowed BF16 `C11`) guarantees exact `C01 == 0.0` (would drift to -1/256 otherwise).
+        let exact_spec = BilinearGemmSpec {
+            target_sm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            basis: BilinearBasisMode::KarstadtSchwartz,
+            accurate: false,
+            uses_pdl: false,
+        };
+        let exact_plan = plan_bilinear_gemm(exact_spec, facts).unwrap();
+        let exact_emit = emit_bilinear_gemm_kernels(&exact_plan, facts).unwrap();
+        let mut store: HashMap<BilinearQuadrantSource, Vec<u8>> = HashMap::new();
+        use BilinearQuadrantSource as Q;
+        let zeros = bf16_bytes(&vec![0.0f32; mh * kh]);
+        let val = bf16_bytes(&vec![17.0f32 / 16.0; mh * kh]);
+        for (q, buf) in [
+            (Q::A00, &zeros), (Q::A01, &zeros), (Q::A10, &val), (Q::A11, &zeros),
+            (Q::B00, &zeros), (Q::B01, &zeros), (Q::B10, &val), (Q::B11, &zeros),
+        ] {
+            store.insert(q, buf.clone());
+        }
+        let xa = run_row_map_kernel(
+            &exact_emit.basis_a, target_sm, mh, kh,
+            vec![zeros.clone(), val.clone(), zeros.clone()], 1, 2,
+        );
+        store.insert(Q::X2, xa[0].clone());
+        let yb = run_row_map_kernel(
+            &exact_emit.basis_b, target_sm, nh, kh,
+            vec![zeros.clone(), val.clone(), zeros], 1, 2,
+        );
+        store.insert(Q::Y2, yb[0].clone());
+        for (step, kern) in exact_plan.steps.iter().zip(&exact_emit.steps) {
+            run_bilinear_step_kernel(kern, step, target_sm, mh, nh, kh, &mut store);
+        }
+        for (idx, &v) in read_bf16s(&store[&Q::OutC01]).iter().enumerate() {
+            assert_eq!(v, 0.0, "BF16 C01 leaked narrowed C11 rounding error at {idx}: got {v}");
+        }
+        let want_c11 = bf16_to_f32(f32_to_bf16((kh as f32) * (17.0f32 / 16.0) * (17.0f32 / 16.0)));
+        for (idx, &v) in read_bf16s(&store[&Q::OutC11]).iter().enumerate() {
+            assert_eq!(v, want_c11, "BF16 C11 mismatch at {idx}: got {v} want {want_c11}");
         }
     }
 
