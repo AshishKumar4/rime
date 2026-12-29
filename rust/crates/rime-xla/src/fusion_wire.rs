@@ -3556,29 +3556,29 @@ mod tests {
         }
 
         // Explicit `requested_splits > 1` must never be serialized to 1 launch by epilogue fusion:
-        // F32 emits a parallel split-K hooked pair preserving `requested_splits=2`, while BF16
-        // (which does not support multi-split bare TGMM) is cleanly declined.
-        {
-            let g_f32 = build_tgmm_graph(FusionDtype::F32, Some(2));
+        // both F32 and BF16 (generalized TGMM split-K pairs) emit a 2-launch hooked pair preserving
+        // `requested_splits=2`, while `deterministic=true` cleanly declines `requested_splits > 1`.
+        for out_dt in [FusionDtype::F32, FusionDtype::Bf16] {
+            let g_split = build_tgmm_graph(out_dt, Some(2));
             let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
-            let plan = rewrite_graph_admitted(&g_f32, sm80, &opts).expect("rewrite explicit f32 splits=2");
-            assert_eq!(plan.replacements.len(), 1, "explicit F32 requested_splits=2 should emit split pair: {plan:?}");
+            let plan = rewrite_graph_admitted(&g_split, sm80, &opts).expect("rewrite explicit splits=2");
+            assert_eq!(plan.replacements.len(), 1, "explicit {out_dt:?} requested_splits=2 should emit split pair: {plan:?}");
             let rep = &plan.replacements[0];
             assert!(
                 rep.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)),
-                "explicit requested_splits=2 must be preserved, got {:?}",
+                "explicit {out_dt:?} requested_splits=2 must be preserved, got {:?}",
                 rep.attrs
             );
             let (stage4, compiled) = plan_and_compile_tgmm(rep);
-            assert!(!stage4.scratch_buffers.is_empty(), "split-K hooked pair needs FP32 sums scratch");
-            assert_eq!(compiled.launches.len(), 2, "split-K hooked TGMM must emit 2-launch pair");
+            assert!(!stage4.scratch_buffers.is_empty(), "{out_dt:?} split-K hooked pair needs FP32 sums scratch");
+            assert_eq!(compiled.launches.len(), 2, "{out_dt:?} split-K hooked TGMM must emit 2-launch pair");
 
-            let g_bf16 = build_tgmm_graph(FusionDtype::Bf16, Some(2));
-            let plan_bf16 = rewrite_graph_admitted(&g_bf16, sm80, &opts).expect("rewrite explicit bf16 splits=2");
+            let det_opts = RewriteOptions { deterministic: true, use_cost_gate: false, ..RewriteOptions::default() };
+            let plan_det = rewrite_graph_admitted(&g_split, sm80, &det_opts).expect("rewrite deterministic splits=2");
             assert!(
-                plan_bf16.replacements.is_empty(),
-                "BF16 explicit requested_splits=2 must be declined, got {:?}",
-                plan_bf16.replacements
+                plan_det.replacements.is_empty(),
+                "{out_dt:?} explicit requested_splits=2 under deterministic=true must be declined, got {:?}",
+                plan_det.replacements
             );
         }
     }
