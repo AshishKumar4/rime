@@ -2684,14 +2684,40 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         body.push("setp.eq.u32 %p_jd, %r_vtmp, 0; and.pred %p_kd, %p_kd, %p_jd; @!%p_kd bra L_fs_sc;".into());
         emit_vec_store(&mut body, "%rd_ptr", &out_regs, spec.io_dtype);
         body.push("bra L_fi_n; L_fs_sc:".into());
-        for (k, out_r) in out_regs.iter().enumerate() {
-            if k == 0 {
-                emit_scalar_store_from_f32(&mut body, "%rd_ptr", out_r, spec.io_dtype);
-            } else {
-                body.push(format!("add.u64 %rd_c, %rd_col, {k}; setp.ge.u64 %p_kd, %rd_c, %rd_cols; @%p_kd bra L_fi_n;"));
-                body.push(format!("add.u64 %rd_vptr, %rd_ptr, {};", (k as u32) * elem_bytes));
-                emit_scalar_store_from_f32(&mut body, "%rd_vptr", out_r, spec.io_dtype);
+        let half = (vec_elems as usize) / 2;
+        let half_bytes = (half as u32) * elem_bytes;
+        for h in 0..2usize {
+            let base = h * half;
+            if h == 1 {
+                body.push(format!("add.u64 %rd_c, %rd_col, {base}; setp.ge.u64 %p_kd, %rd_c, %rd_cols; @%p_kd bra L_fi_n;"));
             }
+            let hptr = if h == 0 {
+                "%rd_ptr"
+            } else {
+                body.push(format!("add.u64 %rd_vptr, %rd_ptr, {};", (base as u32) * elem_bytes));
+                "%rd_vptr"
+            };
+            let hregs: Vec<&str> = out_regs[base..base + half].iter().map(String::as_str).collect();
+            body.push(format!("add.u64 %rd_c, %rd_col, {}; setp.le.u64 %p_kd, %rd_c, %rd_cols;", base + half));
+            body.push(format!("cvt.u32.u64 %r_vtmp, {hptr}; and.b32 %r_vtmp, %r_vtmp, {};", half_bytes - 1));
+            body.push(format!("setp.eq.u32 %p_jd, %r_vtmp, 0; and.pred %p_kd, %p_kd, %p_jd; @!%p_kd bra L_fs_h{h}_sc;"));
+            if half_bytes == 8 {
+                emit_v2_global_store_from_f32(&mut body, hptr, &hregs, spec.io_dtype);
+            } else {
+                emit_b32_global_store_from_f32(&mut body, hptr, &hregs, spec.io_dtype);
+            }
+            body.push(format!("bra L_fs_h{h}_done; L_fs_h{h}_sc:"));
+            for (j, out_r) in hregs.iter().enumerate() {
+                let k = base + j;
+                if k == 0 {
+                    emit_scalar_store_from_f32(&mut body, "%rd_ptr", out_r, spec.io_dtype);
+                } else {
+                    body.push(format!("add.u64 %rd_c, %rd_col, {k}; setp.ge.u64 %p_kd, %rd_c, %rd_cols; @%p_kd bra L_fi_n;"));
+                    body.push(format!("add.u64 %rd_vptr, %rd_ptr, {};", (k as u32) * elem_bytes));
+                    emit_scalar_store_from_f32(&mut body, "%rd_vptr", out_r, spec.io_dtype);
+                }
+            }
+            body.push(format!("L_fs_h{h}_done:"));
         }
         body.push("L_fi_n: add.u32 %r_i, %r_i, 1; bra L_fi;".into());
         body.push(format!("L_col_n: add.u64 %rd_col, %rd_col, {}; bra L_col;", u64::from(stride) * u64::from(vec_elems)));
