@@ -557,8 +557,8 @@ mod tests {
         );
         let gs_out = read_f32s(&gs_res.buffers[4]);
         for c in 0..8 {
-            let expected = 100.0 + 0.5 * src_vals[c] + 0.25 * src_vals[8 + c];
-            assert!((gs_out[c] - expected).abs() < 1e-5, "col {c}: got {} exp {expected}", gs_out[c]);
+            let expected = src_vals[8 + c].mul_add(0.25, src_vals[c].mul_add(0.5, 0.0)) + 100.0;
+            assert_eq!(gs_out[c].to_bits(), expected.to_bits(), "col {c}: got {} exp {expected}", gs_out[c]);
         }
 
         let gd = emit_gather_row_ptx(GatherRowSpec {
@@ -3546,59 +3546,67 @@ mod tests {
             }
         }
 
-        // 4. gather_sum with wider f32 initial and f32 output over bf16 rows (no double rounding).
+        // 4. gather_sum with wider f32 initial and f32 output over bf16 rows (no double rounding),
+        //    plus post-sum `has_initial` cancellation witness (`[2^24, -2^24] + 1 = 1`).
+        let run_gsum_init = |io_dtype, threads_per_block, cols: u32, rows_b, tbl: &[i32], wgt: &[f32], init: &[f32]| {
+            let k = emit_gather_row_ptx(GatherRowSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype,
+                out_dtype: ReductionIoDType::F32,
+                kind: GatherRowKind::GatherSum,
+                routes: 2,
+                has_weights: true,
+                has_initial: true,
+                uses_pdl: false,
+                threads_per_block,
+                row_width_hint: cols,
+            })
+            .unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [1, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_rows", ParamVal::Buf(0)),
+                    ("p_table", ParamVal::Buf(1)),
+                    ("p_weights", ParamVal::Buf(2)),
+                    ("p_init", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_src_rows", ParamVal::U32(2)),
+                    ("p_tokens", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(cols)),
+                ],
+                vec![rows_b, s32_bytes(tbl), f32_bytes(wgt), f32_bytes(init), vec![0u8; (cols as usize) * 4]],
+            );
+            read_f32s(&res.buffers[4])
+        };
         let g_rows: Vec<f32> = vec![
             bf16_to_f32(f32_to_bf16(0.5)), bf16_to_f32(f32_to_bf16(1.25)), bf16_to_f32(f32_to_bf16(-0.75)),
             bf16_to_f32(f32_to_bf16(0.25)), bf16_to_f32(f32_to_bf16(-0.5)), bf16_to_f32(f32_to_bf16(2.0)),
         ];
         let g_init = vec![1.000_061f32, -0.333_333_34, 0.000_122_070_31]; // non-bf16-representable f32
-        let g_tbl = vec![0i32, 1];
         let g_w = vec![0.3f32, 0.7];
-        let gsum = emit_gather_row_ptx(GatherRowSpec {
-            target_sm: TargetSm::Sm100a,
-            io_dtype: ReductionIoDType::Bf16,
-            out_dtype: ReductionIoDType::F32,
-            kind: GatherRowKind::GatherSum,
-            routes: 2,
-            has_weights: true,
-            has_initial: true,
-            uses_pdl: false,
-            threads_per_block: 64,
-            row_width_hint: 3,
-        })
-        .unwrap();
-        let gs_res = run_ptx_grid(
-            &gsum.ptx_text,
-            [1, 1],
-            gsum.threads_per_block,
-            gsum.smem_bytes,
-            &[
-                ("p_rows", ParamVal::Buf(0)),
-                ("p_table", ParamVal::Buf(1)),
-                ("p_weights", ParamVal::Buf(2)),
-                ("p_init", ParamVal::Buf(3)),
-                ("p_out", ParamVal::Buf(4)),
-                ("p_src_rows", ParamVal::U32(2)),
-                ("p_tokens", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(3)),
-            ],
-            vec![
-                bf16_bytes(&g_rows),
-                s32_bytes(&g_tbl),
-                f32_bytes(&g_w),
-                f32_bytes(&g_init),
-                vec![0u8; 12],
-            ],
-        );
-        let got_gs = read_f32s(&gs_res.buffers[4]);
+        let got_gs = run_gsum_init(ReductionIoDType::Bf16, 64, 3, bf16_bytes(&g_rows), &[0, 1], &g_w, &g_init);
         for c in 0..3 {
-            let exp = g_init[c] + g_w[0] * g_rows[c] + g_w[1] * g_rows[3 + c];
-            assert!(
-                (got_gs[c] - exp).abs() < 1e-6,
+            let exp = g_rows[3 + c].mul_add(g_w[1], g_rows[c].mul_add(g_w[0], 0.0)) + g_init[c];
+            assert_eq!(
+                got_gs[c].to_bits(),
+                exp.to_bits(),
                 "gather_sum f32 init/out [{c}]: got {} exp {exp}",
                 got_gs[c]
             );
         }
+        let got_cancel = run_gsum_init(
+            ReductionIoDType::F32,
+            32,
+            1,
+            f32_bytes(&[16_777_216.0f32, -16_777_216.0f32]),
+            &[0, 1],
+            &[1.0f32, 1.0f32],
+            &[1.0f32],
+        );
+        assert_eq!(got_cancel[0].to_bits(), 1.0f32.to_bits());
 
         // 5. Row 19669: BF16 inverse_rounded=true unweighted RMSNorm backward matches the
         //    established separate-rounding pullback contract and independent f64 truth.

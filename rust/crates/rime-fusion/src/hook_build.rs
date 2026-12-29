@@ -5,8 +5,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::hooks::{
-    Axis, Binary, Builder, Compare, Dtype as HookDtype, Index, Logic, Program, Unary, Value as HookVal,
+    Axis, Binary, Builder, Compare, Dtype as HookDtype, Index, Kind as HookKind, Logic, Program,
+    Unary, Value as HookVal,
 };
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::rows::hooked::validate_row_program;
 
 use crate::ir::{BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, Shape, SlotShape, UnaryOp, ValueId};
 
@@ -1239,4 +1242,119 @@ pub(crate) fn severed_side_materialization_cost(
         }
     }
     (bytes, count)
+}
+
+/// Verifies that no value in `operand_values` is produced by or transitively depends on any node
+/// in `replaced_nodes`.
+pub(crate) fn is_region_cycle_free(
+    graph: &Graph,
+    index: &GraphIndex,
+    replaced_nodes: &[NodeId],
+    operand_values: impl IntoIterator<Item = ValueId>,
+) -> bool {
+    let replaced_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+    let mut producers: HashSet<NodeId> = HashSet::new();
+    for v in operand_values {
+        if let Some((pid, _)) = index.producer_of(v) {
+            if replaced_set.contains(&pid) {
+                return false;
+            }
+            producers.insert(pid);
+        }
+    }
+    producers.is_empty() || !index.reaches_any(graph, replaced_nodes, &producers)
+}
+
+/// Private backward elementwise prologue chain captured over a 2D `[rows, cols]` tile grid for
+/// 1-lane Stage 4 row hooks (`rime.block_quantize(prologue=...)`, `rime.gated_read(streams_prologue=...)`).
+pub(crate) struct PrivateRowPrologue {
+    pub(crate) root_val: ValueId,
+    pub(crate) nodes: Vec<NodeId>,
+    pub(crate) compiled: CompiledHook,
+}
+
+/// Walks backward from `input_val` (`[rows, cols]`) across private same-grid elementwise ops
+/// (casts, scales, adds, activations), compiles them into a validated 1-lane `F32`-kind
+/// `hooks::Program`, and verifies neither `root_val`, any side operand, nor `extra_operands`
+/// depends on any absorbed node.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_private_row_prologue(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    input_val: ValueId,
+    grid: &TileGrid,
+    extra_operands: &[ValueId],
+) -> Option<PrivateRowPrologue> {
+    let x_sh = graph.value_shape(input_val);
+    let mut visited = Vec::new();
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    let mut cur = input_val;
+    let root_val = loop {
+        if index.is_graph_output(cur) {
+            break cur;
+        }
+        let users = index.users_of(cur);
+        if cur == input_val && users != [anchor_id] {
+            break cur;
+        }
+        if cur != input_val && users.iter().any(|&u| !seen.contains(&u)) {
+            break cur;
+        }
+        let Some((pid, _)) = index.producer_of(cur) else {
+            break cur;
+        };
+        if claimed.contains(&pid) || pid == anchor_id || !seen.insert(pid) {
+            break cur;
+        }
+        let pn = graph.node(pid);
+        if pn.results.len() != 1 || !pn.op.is_elementwise() || !grid.matches_element_grid(graph.value_shape(cur)) {
+            seen.remove(&pid);
+            break cur;
+        }
+        let next = pn.operands.iter().copied().find(|&op| {
+            grid.matches_element_grid(graph.value_shape(op))
+                && index.scalar_const(graph, op).is_none()
+                && resolve_side_index(graph, index, op, grid).is_none_or(|(_, idx, _)| idx == Index::ELEMENT)
+        });
+        visited.push(pid);
+        match next {
+            Some(v) => cur = v,
+            None => {
+                visited.pop();
+                seen.remove(&pid);
+                break cur;
+            }
+        }
+    };
+    if visited.is_empty() || root_val == input_val {
+        return None;
+    }
+    visited.reverse();
+    let compiled = compile_hook_subgraph(graph, index, grid, &[root_val], &visited, &[input_val], false)?;
+    if compiled.program.outputs().len() != 1
+        || compiled.program.outputs()[0].dtype.kind() != HookKind::F32
+        || validate_row_program(&compiled.program, 1, target).is_err()
+    {
+        return None;
+    }
+    let root_sh = graph.value_shape(root_val);
+    if root_sh.dtype.to_row_io_dtype().is_none() || root_sh.dims != x_sh.dims {
+        return None;
+    }
+    let mut replaced_nodes = visited.clone();
+    replaced_nodes.push(anchor_id);
+    if !is_region_cycle_free(
+        graph,
+        index,
+        &replaced_nodes,
+        std::iter::once(root_val)
+            .chain(extra_operands.iter().copied())
+            .chain(compiled.sides.iter().filter_map(|s| s.value)),
+    ) {
+        return None;
+    }
+    Some(PrivateRowPrologue { root_val, nodes: visited, compiled })
 }

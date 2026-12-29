@@ -1,25 +1,37 @@
-//! Post-op hook and write-statistics fusion for Stage 4 `rows` composites:
+//! Post-op hook, residual, prologue, and write-statistics fusion for Stage 4 `rows` composites:
 //! - `rime.row_norm_bwd` (`dx`) cotangent hooks (`hook=`),
 //! - `rime.mhc_collapsed_norm` (`backward=true`, `dstreams`) parted cotangent hooks (`hook=`, `hook_outs=`),
-//! - `rime.gated_read` (`backward=true`, `d_streams`) parted cotangent hooks (`hook=`, `hook_outs=`),
+//! - `rime.gated_read` (`backward=true`, native vectorized `has_other=true` fast path on `run_cols=0`
+//!   plus parted `hook=` / `hook_outs=`; `backward=false`, `streams_prologue=`),
 //! - `rime.row_norm_fwd` (`y`) and `rime.mhc_collapsed_norm` (`backward=false`, `y`) post-norm
 //!   epilogue hooks (`hook=` / `epilogue_hook=`, preserving source rounding sites),
-//! - `rime.mhc_stream_mix` (`backward=false`, `out`) + next-site sum-of-squares (`emit_squares=true`).
+//! - `rime.mhc_stream_mix` (`backward=false`, `out`) + next-site sum-of-squares (`emit_squares=true`),
+//! - `rime.gather_row` (`kind="gather_sum"`) trailing narrow `output_dtype` & residual `has_initial=true`,
+//! - `rime.chunked_prefix_scan` (3D channel scans) `input_scale`, `has_addend=true`, `has_zero_mask=true`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use rime_ptx::codegen::abi::FormalKernelAbi;
+use rime_ptx::codegen::cost::{RowPriceSpec, gated_read_price_opts, resolve_row_plan_seconds};
+use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::hooked::validate_row_program;
+use rime_ptx::codegen::rows::scan::{ScanTerms, plan_channel_scan_with_terms};
+use rime_ptx::codegen::rows::{
+    ChunkedPrefixScanSpec, CollapsedHookOut, GatherRowKind, GatherRowSpec, GatedReadHooks,
+    GatedReadSpec, PrefixScanOp, plan_gather_row_with_facts, plan_gated_read_with_facts,
+};
 
 use crate::RewriteOptions;
 use crate::hook_build::{
-    TileGrid, collect_forward_elementwise_region, collect_forward_elementwise_region_matching,
-    compile_hook_subgraph, compile_parted_hook_subgraph, is_pure_view_node,
-    severed_side_materialization_cost,
+    TileGrid, capture_private_row_prologue, collect_forward_elementwise_region,
+    collect_forward_elementwise_region_matching, compile_hook_subgraph, compile_parted_hook_subgraph,
+    is_pure_view_node, is_region_cycle_free, severed_side_materialization_cost,
 };
 use crate::ir::{
-    AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement, SlotShape,
-    ValueId,
+    AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
+    RowLaunchAttrs, Shape, SlotShape, ValueId, has_duplicate_attrs, set_attr,
 };
 
 #[derive(Clone, Copy)]
@@ -348,18 +360,14 @@ pub fn fuse_row_hooks(
                     None => None,
                 }
             }
-            "rime.gated_read" => {
-                if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
-                    None
-                } else {
-                    try_hook_gated_read_bwd(ctx, node.id, attrs)
-                }
-            }
+            "rime.gated_read" => try_fuse_gated_read(ctx, node.id, attrs),
             "rime.mhc_stream_mix" => {
                 TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
                     try_fuse_mhc_stream_mix_squares(ctx, node.id, attrs, primary_val, &grid)
                 })
             }
+            "rime.gather_row" => try_fuse_gather_row(ctx, node.id, attrs),
+            "rime.chunked_prefix_scan" => try_fuse_chunked_prefix_scan(ctx, node.id, attrs),
             _ => None,
         };
         let Some(rep) = rep else {
@@ -376,29 +384,500 @@ pub fn fuse_row_hooks(
     out
 }
 
-fn try_hook_gated_read_bwd(
+/// Strictly parsed attributes of a `rime.gated_read` composite, shared between `row_hook_fusion`
+/// and `rms_split_fusion` so duplicate or invalid attributes never get silently rewritten.
+pub(crate) struct ParsedGatedReadAttrs {
+    pub(crate) ways: u32,
+    pub(crate) backward: bool,
+    pub(crate) run_cols: u32,
+    pub(crate) has_other: bool,
+    pub(crate) streams_prologue: Option<HookProgram>,
+    pub(crate) cotangent: Option<(HookProgram, Vec<CollapsedHookOut>)>,
+    pub(crate) accurate: bool,
+    pub(crate) uses_pdl: bool,
+    pub(crate) threads_per_block: u32,
+    pub(crate) row_width_hint: u32,
+}
+
+impl ParsedGatedReadAttrs {
+    fn build_spec(
+        &self,
+        target: NvidiaTargetFacts,
+        dtypes: (ReductionIoDType, ReductionIoDType, ReductionIoDType),
+        cols: u32,
+        has_other: bool,
+        accurate: bool,
+    ) -> GatedReadSpec {
+        GatedReadSpec {
+            target_sm: target.target_sm,
+            io_dtype: dtypes.0,
+            up_dtype: dtypes.1,
+            out_dtype: dtypes.2,
+            ways: self.ways,
+            run_cols: self.run_cols,
+            backward: self.backward,
+            has_other,
+            accurate,
+            uses_pdl: self.uses_pdl,
+            threads_per_block: self.threads_per_block,
+            row_width_hint: if self.row_width_hint > 0 { self.row_width_hint } else { cols },
+        }
+    }
+}
+
+fn severed_cost_for_nodes(
+    graph: &Graph,
+    index: &GraphIndex,
+    sides: &[SlotShape],
+    replaced_nodes: &[NodeId],
+) -> (u64, usize) {
+    let region_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let mut memo = HashMap::new();
+    severed_side_materialization_cost(graph, index, sides, &region_set, &mut seen, &mut memo)
+}
+
+fn validate_bare_gated_read(
+    graph: &Graph,
+    node: &crate::ir::Node,
+    target: NvidiaTargetFacts,
+    parsed: &ParsedGatedReadAttrs,
+    dtypes: (Dtype, Dtype, Dtype),
+    cols: u32,
+) -> Option<(GatedReadSpec, Vec<SlotShape>, Vec<SlotShape>)> {
+    let bare_spec = parsed.build_spec(
+        target,
+        (dtypes.0.to_row_io_dtype()?, dtypes.1.to_row_io_dtype()?, dtypes.2.to_row_io_dtype()?),
+        cols,
+        parsed.has_other,
+        parsed.accurate,
+    );
+    let bare_hooks =
+        GatedReadHooks { streams_prologue: parsed.streams_prologue.as_ref(), cotangent: None };
+    let bare_plan = plan_gated_read_with_facts(bare_spec, bare_hooks, target).ok()?;
+    let orig_ops = graph.bound_slots(&node.operands);
+    let orig_rets = graph.bound_slots(&node.results);
+    validate_row_abi(&orig_ops, &orig_rets, target, &bare_plan.formal_abi)
+        .then_some((bare_spec, orig_ops, orig_rets))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gated_read_cost_delta(
+    bare_spec: GatedReadSpec,
+    fused_spec: GatedReadSpec,
+    fused_hooks: GatedReadHooks<'_>,
+    ways: u32,
+    rows: u32,
+    cols: u32,
+    target: NvidiaTargetFacts,
+) -> Option<f64> {
+    let (_, bare_s) = resolve_row_plan_seconds(
+        RowPriceSpec::GatedRead(bare_spec, gated_read_price_opts(GatedReadHooks::default(), ways, rows, cols)),
+        rows, cols, &target,
+    ).ok()?;
+    let (_, fused_s) = resolve_row_plan_seconds(
+        RowPriceSpec::GatedRead(fused_spec, gated_read_price_opts(fused_hooks, ways, rows, cols)),
+        rows, cols, &target,
+    ).ok()?;
+    Some(fused_s - bare_s)
+}
+
+pub(crate) fn parse_gated_read_attrs(
+    attrs: &[(String, AttrVal)],
+    allow_streams_prologue: bool,
+) -> Option<ParsedGatedReadAttrs> {
+    if has_duplicate_attrs(attrs) {
+        return None;
+    }
+    let mut ways = 0u32;
+    let mut backward: Option<bool> = None;
+    let mut run_cols = 0u32;
+    let mut has_other = false;
+    let mut streams_prologue: Option<HookProgram> = None;
+    let mut hook_text: Option<&str> = None;
+    let mut hook_outs_text: Option<&str> = None;
+    let mut launch = RowLaunchAttrs::default();
+    for (k, v) in attrs {
+        match k.as_str() {
+            "ways" => {
+                let AttrVal::I64(x) = v else { return None };
+                ways = u32::try_from(*x).ok()?;
+            }
+            "backward" => {
+                let AttrVal::Bool(b) = v else { return None };
+                backward = Some(*b);
+            }
+            "run_cols" => {
+                let AttrVal::I64(x) = v else { return None };
+                run_cols = u32::try_from(*x).ok()?;
+            }
+            "has_other" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_other = *b;
+            }
+            "hook" => {
+                let AttrVal::Str(s) = v else { return None };
+                hook_text = Some(s.as_str());
+            }
+            "hook_outs" => {
+                let AttrVal::Str(s) = v else { return None };
+                hook_outs_text = Some(s.as_str());
+            }
+            "streams_prologue" => {
+                if !allow_streams_prologue {
+                    return None;
+                }
+                let AttrVal::Str(s) = v else { return None };
+                streams_prologue = Some(HookProgram::parse(s).ok()?);
+            }
+            other => {
+                if !launch.parse_attr(other, v, true, true)? {
+                    return None;
+                }
+            }
+        }
+    }
+    let backward = backward?;
+    if ways == 0 || (has_other && !backward) {
+        return None;
+    }
+    let cotangent = match (hook_text, hook_outs_text) {
+        (None, None) => None,
+        (Some(text), Some(outs_str)) if backward => {
+            let prog = HookProgram::parse(text).ok()?;
+            let outs = CollapsedHookOut::parse_list(outs_str, &prog, ways).ok()?;
+            Some((prog, outs))
+        }
+        _ => return None,
+    };
+    Some(ParsedGatedReadAttrs {
+        ways,
+        backward,
+        run_cols,
+        has_other,
+        streams_prologue,
+        cotangent,
+        accurate: launch.accurate,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+        row_width_hint: launch.row_width_hint,
+    })
+}
+
+fn validate_row_abi(
+    operands: &[SlotShape],
+    results: &[SlotShape],
+    target: NvidiaTargetFacts,
+    abi: &FormalKernelAbi,
+) -> bool {
+    let to_buf = |slot: &SlotShape| {
+        Shape::new(slot.dtype, slot.composite_dims.clone()).to_buffer_contract()
+    };
+    let Some(args) = operands.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let Some(rets) = results.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    abi.eval_launch(target.target_sm, &args, &rets, &[], Some(&[])).is_ok()
+}
+
+/// Walks forward from `seed_val` across zero or more private dtype-preserving `Reshape`/`Bitcast`
+/// views (preserving `expected_dt` and `expected_numel`) to its sole non-view unclaimed user.
+fn walk_private_views_forward(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    seed_val: ValueId,
+    expected_dt: Dtype,
+    expected_numel: u64,
+) -> Option<(ValueId, NodeId, Vec<NodeId>)> {
+    let mut views = Vec::new();
+    let mut seen: HashSet<NodeId> = HashSet::from([anchor_id]);
+    let mut cur = seed_val;
+    loop {
+        if index.is_graph_output(cur) {
+            return None;
+        }
+        let &[uid] = index.users_of(cur) else { return None };
+        if claimed.contains(&uid) || !seen.insert(uid) {
+            return None;
+        }
+        let unode = graph.node(uid);
+        match &unode.op {
+            Op::Reshape | Op::Bitcast if unode.operands.len() == 1 && unode.results.len() == 1 => {
+                let res = unode.results[0];
+                let rsh = graph.value_shape(res);
+                if rsh.dtype != expected_dt || rsh.num_elements() != Some(expected_numel) {
+                    return None;
+                }
+                views.push(uid);
+                cur = res;
+            }
+            _ => return Some((cur, uid, views)),
+        }
+    }
+}
+
+/// Whether `start_val` feeds privately (across optional dtype-preserving views) into a single
+/// unclaimed materialized elementwise op that a parted row hook could extend further.
+fn has_private_materialized_consumer(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    start_val: ValueId,
+) -> bool {
+    let sh = graph.value_shape(start_val);
+    let Some(numel) = sh.num_elements() else { return false };
+    let Some((_, uid, _)) =
+        walk_private_views_forward(graph, index, claimed, anchor_id, start_val, sh.dtype, numel)
+    else {
+        return false;
+    };
+    let unode = graph.node(uid);
+    unode.op.is_elementwise() && !is_pure_view_node(graph, uid)
+}
+
+fn try_fuse_gated_read(
     ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
+    let parsed = parse_gated_read_attrs(orig_attrs, true)?;
+    if parsed.backward {
+        if parsed.cotangent.is_some() {
+            return None;
+        }
+        try_fuse_gated_read_bwd_other(ctx, anchor_id, orig_attrs, &parsed)
+            .or_else(|| try_hook_gated_read_bwd(ctx, anchor_id, orig_attrs, &parsed))
+    } else {
+        try_fuse_gated_read_fwd_prologue(ctx, anchor_id, orig_attrs, &parsed)
+    }
+}
+
+/// Fast path for contiguous (`run_cols=0`) `rime.gated_read(backward=true, has_other=false)`
+/// followed privately by a single same-dtype `d_streams + other`: uses native `has_other=true`
+/// instead of scalarized `hook=`, preserving exact rounding and 128-bit `v4.b32` vectorization.
+fn try_fuse_gated_read_bwd_other(
+    ctx: RowHookCtx<'_>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+    parsed: &ParsedGatedReadAttrs,
+) -> Option<Replacement> {
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
-    if !opt_attr_bool(orig_attrs, "backward", false)? {
+    if parsed.run_cols != 0 || parsed.has_other || parsed.streams_prologue.is_some() {
         return None;
     }
-    let ways = orig_attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        ("ways", AttrVal::I64(w)) if *w >= 1 => u32::try_from(*w).ok(),
-        _ => None,
-    })?;
+    let node = graph.node(anchor_id);
+    if node.operands.len() != 3 || node.results.len() != 2 {
+        return None;
+    }
+    let up_sh = graph.value_shape(node.operands[0]);
+    let st_sh = graph.value_shape(node.operands[1]);
+    let dr_sh = graph.value_shape(node.operands[2]);
+    let ds_val = node.results[1];
+    let ds_sh = graph.value_shape(ds_val);
+    if up_sh.rank() != 2 || st_sh.rank() != 2 || dr_sh.rank() != 2 || ds_sh.rank() != 2 {
+        return None;
+    }
+    let rows = u32::try_from(dr_sh.dims[0]).ok().filter(|&v| v > 0)?;
+    let cols = u32::try_from(dr_sh.dims[1]).ok().filter(|&v| v > 0)?;
+    let io_dt = st_sh.dtype;
+    let (bare_spec, orig_ops, orig_rets) = validate_bare_gated_read(
+        graph, node, target, parsed, (io_dt, up_sh.dtype, dr_sh.dtype), cols,
+    )?;
+
+    let expected_numel = ds_sh.num_elements()?;
+    let (cur_ds, add_id, views) =
+        walk_private_views_forward(graph, index, claimed, anchor_id, ds_val, io_dt, expected_numel)?;
+    let add_node = graph.node(add_id);
+    if !matches!(add_node.op, Op::Binary(BinaryOp::Add))
+        || add_node.operands.len() != 2
+        || add_node.results.len() != 1
+    {
+        return None;
+    }
+    let sum_val = add_node.results[0];
+    let other_val = if add_node.operands[0] == cur_ds {
+        add_node.operands[1]
+    } else if add_node.operands[1] == cur_ds {
+        add_node.operands[0]
+    } else {
+        return None;
+    };
+    let other_sh = graph.value_shape(other_val);
+    let sum_sh = graph.value_shape(sum_val);
+    if other_sh.dtype != io_dt
+        || sum_sh.dtype != io_dt
+        || other_sh.num_elements() != Some(expected_numel)
+        || sum_sh.num_elements() != Some(expected_numel)
+    {
+        return None;
+    }
+    if has_private_materialized_consumer(graph, index, claimed, add_id, sum_val) {
+        return None;
+    }
+
+    let mut replaced_nodes = Vec::with_capacity(views.len() + 2);
+    replaced_nodes.push(anchor_id);
+    replaced_nodes.extend(views);
+    replaced_nodes.push(add_id);
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    let mut operands = orig_ops;
+    operands.push(SlotShape::bound(other_val, io_dt, ds_sh.dims.clone()));
+    let mut results = orig_rets;
+    results[1] = SlotShape::bound(sum_val, io_dt, ds_sh.dims.clone());
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
+        return None;
+    }
+
+    let fused_spec = GatedReadSpec {
+        has_other: true,
+        accurate: options.accurate || parsed.accurate,
+        ..bare_spec
+    };
+    let fused_plan = plan_gated_read_with_facts(fused_spec, GatedReadHooks::default(), target).ok()?;
+    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+        return None;
+    }
+
+    let mut saved_seconds = 0.0;
+    if options.use_cost_gate {
+        let delta_s = gated_read_cost_delta(
+            bare_spec, fused_spec, GatedReadHooks::default(), parsed.ways, rows, cols, target,
+        )?;
+        let (sev_bytes, sev_cnt) = severed_cost_for_nodes(graph, index, &operands[3..], &replaced_nodes);
+        let ds_bytes = ds_sh.byte_size().unwrap_or(0);
+        let bw = crate::dram_bytes_per_sec(target);
+        let launch_s = if sev_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+        let unfused_add_s = launch_s + (ds_bytes.saturating_mul(3) as f64 - sev_bytes as f64) / bw;
+        saved_seconds = unfused_add_s - delta_s;
+        if saved_seconds <= 0.0 {
+            return None;
+        }
+    }
+
+    let mut attrs = orig_attrs.to_vec();
+    set_attr(&mut attrs, "has_other", AttrVal::Bool(true));
+    if options.accurate {
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+    }
+    Some(Replacement::new(
+        anchor_id, replaced_nodes, "rime.gated_read", attrs, operands, results, saved_seconds,
+    ))
+}
+
+/// Absorbs a private upstream elementwise/cast/add prologue on `streams` (`operands[1]`) into
+/// `rime.gated_read(backward=false, streams_prologue=...)`, priced with CM02 against the
+/// vectorized hookless kernel.
+fn try_fuse_gated_read_fwd_prologue(
+    ctx: RowHookCtx<'_>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+    parsed: &ParsedGatedReadAttrs,
+) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    if parsed.streams_prologue.is_some() || parsed.has_other {
+        return None;
+    }
+    let node = graph.node(anchor_id);
+    if node.operands.len() != 2 || node.results.len() != 1 {
+        return None;
+    }
+    let up_sh = graph.value_shape(node.operands[0]);
+    let st_val = node.operands[1];
+    let st_sh = graph.value_shape(st_val);
+    let out_sh = graph.value_shape(node.results[0]);
+    if up_sh.rank() != 2 || st_sh.rank() != 2 || out_sh.rank() != 2 {
+        return None;
+    }
+    let rows = u32::try_from(out_sh.dims[0]).ok().filter(|&v| v > 0)?;
+    let cols = u32::try_from(out_sh.dims[1]).ok().filter(|&v| v > 0)?;
+    let (bare_spec, orig_ops, orig_rets) = validate_bare_gated_read(
+        graph, node, target, parsed, (st_sh.dtype, up_sh.dtype, out_sh.dtype), cols,
+    )?;
+
+    let streams_grid = TileGrid::from_shape(st_sh)?;
+    let pro = capture_private_row_prologue(
+        graph, index, target, claimed, anchor_id, st_val, &streams_grid, &[node.operands[0]],
+    )?;
+    let root_sh = graph.value_shape(pro.root_val);
+    let fused_spec = GatedReadSpec {
+        io_dtype: root_sh.dtype.to_row_io_dtype()?,
+        accurate: options.accurate || parsed.accurate,
+        ..bare_spec
+    };
+    let fused_hooks = GatedReadHooks { streams_prologue: Some(&pro.compiled.program), cotangent: None };
+    let fused_plan = plan_gated_read_with_facts(fused_spec, fused_hooks, target).ok()?;
+
+    let mut operands = orig_ops;
+    operands[1] = graph.bound_slot(pro.root_val);
+    operands.extend(pro.compiled.sides.iter().cloned());
+    if !validate_row_abi(&operands, &orig_rets, target, &fused_plan.formal_abi) {
+        return None;
+    }
+
+    let mut replaced_nodes = pro.nodes;
+    replaced_nodes.push(anchor_id);
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    let mut saved_seconds = 0.0;
+    if options.use_cost_gate {
+        let delta_s = gated_read_cost_delta(
+            bare_spec, fused_spec, fused_hooks, parsed.ways, rows, cols, target,
+        )?;
+        let (sev_bytes, sev_cnt) = severed_cost_for_nodes(graph, index, &pro.compiled.sides, &replaced_nodes);
+        let root_bytes = root_sh.byte_size().unwrap_or(0);
+        let st_bytes = st_sh.byte_size().unwrap_or(0);
+        let bw = crate::dram_bytes_per_sec(target);
+        let launch_s = if sev_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+        // `side_bytes / bw` cancels between standalone prologue and fused `streams_prologue`.
+        let unfused_pro_s =
+            launch_s + (root_bytes.saturating_add(st_bytes) as f64 - sev_bytes as f64) / bw;
+        saved_seconds = unfused_pro_s - delta_s;
+        if saved_seconds <= 0.0 {
+            return None;
+        }
+    }
+
+    let mut attrs = orig_attrs.to_vec();
+    set_attr(&mut attrs, "streams_prologue", AttrVal::Str(pro.compiled.program.canonical()));
+    if options.accurate {
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+    }
+    Some(Replacement::new(
+        anchor_id, replaced_nodes, "rime.gated_read", attrs, operands, orig_rets, saved_seconds,
+    ))
+}
+
+fn try_hook_gated_read_bwd(
+    ctx: RowHookCtx<'_>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+    parsed: &ParsedGatedReadAttrs,
+) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    let ways = parsed.ways;
     let anchor_node = graph.node(anchor_id);
-    if anchor_node.results.len() != 2 {
+    if anchor_node.operands.len() < 3 || anchor_node.results.len() != 2 {
         return None;
     }
+    let up_sh = graph.value_shape(anchor_node.operands[0]);
+    let st_sh = graph.value_shape(anchor_node.operands[1]);
+    let dr_sh = graph.value_shape(anchor_node.operands[2]);
     let d_up_val = anchor_node.results[0];
     let d_streams_val = anchor_node.results[1];
     let parted_grid = TileGrid::from_shape(graph.value_shape(d_streams_val))?;
-    if !parted_grid.cols.is_multiple_of(u64::from(ways)) {
+    if !parted_grid.cols.is_multiple_of(u64::from(ways)) || dr_sh.rank() != 2 {
         return None;
     }
+    let cols = u32::try_from(dr_sh.dims[1]).ok().filter(|&v| v > 0)?;
+    let (bare_spec, orig_ops, _) = validate_bare_gated_read(
+        graph, anchor_node, target, parsed, (st_sh.dtype, up_sh.dtype, dr_sh.dtype), cols,
+    )?;
 
     let (region, compiled) = compile_parted_row_hook(
         graph,
@@ -411,21 +890,45 @@ fn try_hook_gated_read_bwd(
         ways,
     )?;
 
-    let mut operands = graph.bound_slots(&anchor_node.operands);
-    operands.extend(compiled.sides.iter().cloned());
+    // Exact `gated_read(backward=true)` ABI (`rows/gated_read.rs:279-309`):
+    // `[up, streams, d_read, (other?), cotangent_sides..., streams_prologue_sides...]`.
+    let pro_sides = parsed.streams_prologue.as_ref().map_or(0, |p| p.sides().len());
+    let insert_at = orig_ops.len().checked_sub(pro_sides)?;
+    let mut operands = orig_ops;
+    operands.splice(insert_at..insert_at, compiled.sides.iter().cloned());
 
     // Hooked `rime.gated_read` backward ABI: `[d_up, hook_outs...]`.
     let d_up_sh = graph.value_shape(d_up_val);
     let mut results = vec![SlotShape::bound(d_up_val, d_up_sh.dtype, d_up_sh.dims.clone())];
     results.extend(compiled.outputs.iter().cloned());
 
-    let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
-    let mut attrs = orig_attrs.to_vec();
-    attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
-    attrs.push(("hook_outs".to_owned(), AttrVal::Str(hook_outs)));
-
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
+        return None;
+    }
+
+    let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
+    let cot_outs = CollapsedHookOut::parse_list(&hook_outs, &compiled.program, ways).ok()?;
+    let fused_spec = GatedReadSpec {
+        accurate: options.accurate || parsed.accurate,
+        ..bare_spec
+    };
+    let fused_hooks = GatedReadHooks {
+        streams_prologue: parsed.streams_prologue.as_ref(),
+        cotangent: Some((&compiled.program, &cot_outs)),
+    };
+    let fused_plan = plan_gated_read_with_facts(fused_spec, fused_hooks, target).ok()?;
+    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+        return None;
+    }
+
+    let mut attrs = orig_attrs.to_vec();
+    set_attr(&mut attrs, "hook", AttrVal::Str(compiled.program.canonical()));
+    set_attr(&mut attrs, "hook_outs", AttrVal::Str(hook_outs));
+    if options.accurate {
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+    }
 
     let estimated_saved_seconds = row_hook_saved_seconds(
         graph,
@@ -447,6 +950,658 @@ fn try_hook_gated_read_bwd(
         operands,
         results,
         estimated_saved_seconds,
+    ))
+}
+
+fn parse_io_dtype_str(s: &str) -> Option<ReductionIoDType> {
+    match s {
+        "bf16" | "bfloat16" => Some(ReductionIoDType::Bf16),
+        "f16" | "float16" => Some(ReductionIoDType::F16),
+        "f32" | "float32" => Some(ReductionIoDType::F32),
+        _ => None,
+    }
+}
+
+/// Absorbs trailing FP32 -> BF16/F16 narrowing casts and/or residual/shared-expert additions
+/// (`initial + gather_sum`, preserving single-rounding FP32 accumulation) into
+/// `rime.gather_row(kind="gather_sum", has_initial=true, output_dtype=...)`.
+fn try_fuse_gather_row(
+    ctx: RowHookCtx<'_>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    if has_duplicate_attrs(orig_attrs) {
+        return None;
+    }
+    let mut kind: Option<GatherRowKind> = None;
+    let mut routes = 0u32;
+    let mut explicit_out: Option<ReductionIoDType> = None;
+    let mut has_weights = true;
+    let mut has_initial = false;
+    let mut launch = RowLaunchAttrs::default();
+    for (k, v) in orig_attrs {
+        match k.as_str() {
+            "kind" => {
+                let AttrVal::Str(s) = v else { return None };
+                kind = Some(match s.as_str() {
+                    "gather_sum" => GatherRowKind::GatherSum,
+                    "gather_dot" => GatherRowKind::GatherDot,
+                    _ => return None,
+                });
+            }
+            "routes" => {
+                let AttrVal::I64(x) = v else { return None };
+                routes = u32::try_from(*x).ok()?;
+            }
+            "output_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                explicit_out = Some(parse_io_dtype_str(s)?);
+            }
+            "has_weights" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_weights = *b;
+            }
+            "has_initial" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_initial = *b;
+            }
+            other => {
+                if !launch.parse_attr(other, v, false, true)? {
+                    return None;
+                }
+            }
+        }
+    }
+    if kind != Some(GatherRowKind::GatherSum) || routes == 0 || has_initial {
+        return None;
+    }
+    let node = graph.node(anchor_id);
+    if node.operands.len() != 2 + usize::from(has_weights) || node.results.len() != 1 {
+        return None;
+    }
+    let rows_sh = graph.value_shape(node.operands[0]);
+    let out_val = node.results[0];
+    let out_sh = graph.value_shape(out_val);
+    if out_sh.rank() != 2 {
+        return None;
+    }
+    let tokens = u32::try_from(out_sh.dims[0]).ok().filter(|&v| v > 0)?;
+    let cols = u32::try_from(out_sh.dims[1]).ok().filter(|&v| v > 0)?;
+    let bare_out_dt = out_sh.dtype.to_row_io_dtype()?;
+    if explicit_out.is_some_and(|dt| dt != bare_out_dt) || bare_out_dt != ReductionIoDType::F32 {
+        return None;
+    }
+    let bare_spec = GatherRowSpec {
+        target_sm: target.target_sm,
+        io_dtype: rows_sh.dtype.to_row_io_dtype()?,
+        out_dtype: bare_out_dt,
+        kind: GatherRowKind::GatherSum,
+        routes,
+        has_weights,
+        has_initial: false,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+        row_width_hint: if launch.row_width_hint > 0 { launch.row_width_hint } else { cols },
+    };
+    let bare_plan = plan_gather_row_with_facts(bare_spec, target).ok()?;
+    let orig_ops = graph.bound_slots(&node.operands);
+    let orig_rets = graph.bound_slots(&node.results);
+    if !validate_row_abi(&orig_ops, &orig_rets, target, &bare_plan.formal_abi) {
+        return None;
+    }
+
+    let numel = out_sh.num_elements()?;
+    let (cur_out, uid, mut absorbed) =
+        walk_private_views_forward(graph, index, claimed, anchor_id, out_val, Dtype::F32, numel)?;
+    let unode = graph.node(uid);
+    let (fused_out_dt, init_val, final_val): (ReductionIoDType, Option<ValueId>, ValueId) =
+        match &unode.op {
+            Op::Convert if unode.operands.len() == 1 && unode.results.len() == 1 => {
+                let res = unode.results[0];
+                let dst_dt = graph.value_shape(res).dtype;
+                if !matches!(dst_dt, Dtype::Bf16 | Dtype::F16) {
+                    return None;
+                }
+                absorbed.push(uid);
+                (dst_dt.to_row_io_dtype()?, None, res)
+            }
+            Op::Binary(BinaryOp::Add) if unode.operands.len() == 2 && unode.results.len() == 1 => {
+                let other = if unode.operands[0] == cur_out {
+                    unode.operands[1]
+                } else if unode.operands[1] == cur_out {
+                    unode.operands[0]
+                } else {
+                    return None;
+                };
+                let add_res = unode.results[0];
+                if graph.value_shape(other).dtype != Dtype::F32
+                    || graph.value_shape(other).num_elements() != Some(numel)
+                    || graph.value_shape(add_res).dtype != Dtype::F32
+                {
+                    return None;
+                }
+                absorbed.push(uid);
+                // If `Add(out_f32, Convert(init_narrow -> F32))` privately feeds `Convert(F32 -> narrow)`,
+                // fold BOTH the add and matching narrow dtype directly into `has_initial=true`.
+                let narrow_match = walk_private_views_forward(
+                    graph, index, claimed, uid, add_res, Dtype::F32, numel,
+                )
+                .and_then(|(_, cid, post_views)| {
+                    let cnode = graph.node(cid);
+                    if !matches!(cnode.op, Op::Convert)
+                        || cnode.operands.len() != 1
+                        || cnode.results.len() != 1
+                    {
+                        return None;
+                    }
+                    let narrow_res = cnode.results[0];
+                    let narrow_dt = graph.value_shape(narrow_res).dtype;
+                    if !matches!(narrow_dt, Dtype::Bf16 | Dtype::F16) {
+                        return None;
+                    }
+                    let (wid, _) = index.producer_of(other)?;
+                    if claimed.contains(&wid) || wid == anchor_id || wid == uid || wid == cid {
+                        return None;
+                    }
+                    let wnode = graph.node(wid);
+                    if !matches!(wnode.op, Op::Convert) || wnode.operands.len() != 1 {
+                        return None;
+                    }
+                    let raw_init = wnode.operands[0];
+                    let raw_sh = graph.value_shape(raw_init);
+                    if raw_sh.dtype != narrow_dt || raw_sh.num_elements() != Some(numel) {
+                        return None;
+                    }
+                    Some((narrow_dt.to_row_io_dtype()?, raw_init, wid, narrow_res, cid, post_views))
+                });
+                if let Some((narrow_io, raw_init, wid, narrow_res, cid, post_views)) = narrow_match {
+                    absorbed.extend(post_views);
+                    absorbed.push(cid);
+                    let mut reg: HashSet<NodeId> = absorbed.iter().copied().collect();
+                    reg.insert(anchor_id);
+                    if !index.escapes(other, &reg) {
+                        absorbed.push(wid);
+                    }
+                    (narrow_io, Some(raw_init), narrow_res)
+                } else {
+                    (ReductionIoDType::F32, Some(other), add_res)
+                }
+            }
+            _ => return None,
+        };
+
+    let mut replaced_nodes = Vec::with_capacity(absorbed.len() + 1);
+    replaced_nodes.push(anchor_id);
+    replaced_nodes.extend(absorbed);
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    replaced_nodes.dedup();
+
+    let mut operands = orig_ops;
+    if let Some(iv) = init_val {
+        operands.push(SlotShape::bound(iv, graph.value_shape(iv).dtype, out_sh.dims.clone()));
+    }
+    let results = vec![SlotShape::bound(
+        final_val,
+        graph.value_shape(final_val).dtype,
+        out_sh.dims.clone(),
+    )];
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
+        return None;
+    }
+
+    let fused_spec = GatherRowSpec {
+        out_dtype: fused_out_dt,
+        has_initial: init_val.is_some(),
+        ..bare_spec
+    };
+    let fused_plan = plan_gather_row_with_facts(fused_spec, target).ok()?;
+    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+        return None;
+    }
+
+    let mut saved_seconds = 0.0;
+    if options.use_cost_gate {
+        let (_, bare_s) =
+            resolve_row_plan_seconds(RowPriceSpec::GatherRow(bare_spec), tokens, cols, &target).ok()?;
+        let (_, fused_s) =
+            resolve_row_plan_seconds(RowPriceSpec::GatherRow(fused_spec), tokens, cols, &target).ok()?;
+        let extra_sides = if init_val.is_some() { &operands[operands.len() - 1..] } else { &[] };
+        let (sev_bytes, sev_cnt) = severed_cost_for_nodes(graph, index, extra_sides, &replaced_nodes);
+        let f32_bytes = out_sh.byte_size().unwrap_or(0);
+        let init_bytes = init_val.and_then(|v| graph.value_shape(v).byte_size()).unwrap_or(0);
+        let final_bytes = graph.value_shape(final_val).byte_size().unwrap_or(0);
+        let bw = crate::dram_bytes_per_sec(target);
+        let launch_s = if sev_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+        let unfused_extra_s = launch_s
+            + (f32_bytes.saturating_add(init_bytes).saturating_add(final_bytes) as f64
+                - sev_bytes as f64)
+                / bw;
+        saved_seconds = unfused_extra_s - (fused_s - bare_s);
+        if saved_seconds <= 0.0 {
+            return None;
+        }
+    }
+
+    let mut attrs = orig_attrs.to_vec();
+    set_attr(&mut attrs, "output_dtype", AttrVal::Str(fused_out_dt.tag().to_owned()));
+    if init_val.is_some() {
+        set_attr(&mut attrs, "has_initial", AttrVal::Bool(true));
+    }
+    Some(Replacement::new(
+        anchor_id, replaced_nodes, "rime.gather_row", attrs, operands, results, saved_seconds,
+    ))
+}
+
+fn is_zero_f32_const(graph: &Graph, index: &GraphIndex, v: ValueId, require_pos_zero: bool) -> bool {
+    if graph.value_shape(v).dtype != Dtype::F32 {
+        return false;
+    }
+    let Some(bits) = index.scalar_const(graph, v).and_then(|c| c.as_f32_bits()) else {
+        return false;
+    };
+    if require_pos_zero { bits == 0 } else { f32::from_bits(bits) == 0.0 }
+}
+
+/// Unwraps a `[rows, len]` -> `[rows, len, channels]` broadcast (`Broadcast { dims: [0, 1] }` or
+/// `Broadcast { dims: [0, 1, 2] }` of `Reshape/Bitcast([rows, len, 1])`), returning `(src_2d, nodes)`.
+fn unwrap_2d_to_3d_broadcast(
+    graph: &Graph,
+    index: &GraphIndex,
+    v: ValueId,
+    rows: u64,
+    len: u64,
+) -> Option<(ValueId, Vec<NodeId>)> {
+    let (bid, _) = index.producer_of(v)?;
+    let bnode = graph.node(bid);
+    let Op::Broadcast { dims } = &bnode.op else { return None };
+    let &src = bnode.operands.first()?;
+    let src_sh = graph.value_shape(src);
+    if dims.as_slice() == [0, 1] && src_sh.dims.as_slice() == [rows, len] {
+        return Some((src, vec![bid]));
+    }
+    if dims.as_slice() == [0, 1, 2] && src_sh.dims.as_slice() == [rows, len, 1] {
+        let (rid, _) = index.producer_of(src)?;
+        let rnode = graph.node(rid);
+        if matches!(rnode.op, Op::Reshape | Op::Bitcast)
+            && rnode.operands.len() == 1
+            && graph.value_shape(rnode.operands[0]).dims.as_slice() == [rows, len]
+            && graph.value_shape(rnode.operands[0]).dtype == src_sh.dtype
+        {
+            return Some((rnode.operands[0], vec![rid, bid]));
+        }
+    }
+    None
+}
+
+fn match_zero_compare(
+    graph: &Graph,
+    index: &GraphIndex,
+    cid: NodeId,
+    want_op: CompareOp,
+) -> Option<ValueId> {
+    let cnode = graph.node(cid);
+    let Op::Compare(op) = cnode.op else { return None };
+    if op != want_op || cnode.operands.len() != 2 {
+        return None;
+    }
+    if is_zero_f32_const(graph, index, cnode.operands[1], false) {
+        Some(cnode.operands[0])
+    } else if is_zero_f32_const(graph, index, cnode.operands[0], false) {
+        Some(cnode.operands[1])
+    } else {
+        None
+    }
+}
+
+/// Matches `Select(mask != 0.0, 0.0, data)` (or `Select(mask == 0.0, data, 0.0)`) on
+/// `F32[rows, len, channels]`, handling both `Compare(Broadcast(mask), 0)` and
+/// `Broadcast(Compare(mask, 0))`. Returns `(data_val, mask_2d_f32, helper_nodes)`.
+fn match_zero_mask_select(
+    graph: &Graph,
+    index: &GraphIndex,
+    sel_id: NodeId,
+    rows: u64,
+    len: u64,
+    channels: u64,
+) -> Option<(ValueId, ValueId, Vec<NodeId>)> {
+    let sel = graph.node(sel_id);
+    if !matches!(sel.op, Op::Select) || sel.operands.len() != 3 || sel.results.len() != 1 {
+        return None;
+    }
+    let (cond, t_val, f_val) = (sel.operands[0], sel.operands[1], sel.operands[2]);
+    let (data_val, zero_when_true) = if is_zero_f32_const(graph, index, t_val, true) {
+        (f_val, true)
+    } else if is_zero_f32_const(graph, index, f_val, true) {
+        (t_val, false)
+    } else {
+        return None;
+    };
+    let d_sh = graph.value_shape(data_val);
+    if d_sh.dtype != Dtype::F32 || d_sh.dims.as_slice() != [rows, len, channels] {
+        return None;
+    }
+    let want_op = if zero_when_true { CompareOp::Ne } else { CompareOp::Eq };
+    let (cid, _) = index.producer_of(cond)?;
+    // Form A: `Compare(want_op, Broadcast(mask_2d), 0.0)`
+    if let Some(mask_bc) = match_zero_compare(graph, index, cid, want_op) {
+        let (mask_2d, mut helpers) = unwrap_2d_to_3d_broadcast(graph, index, mask_bc, rows, len)?;
+        if graph.value_shape(mask_2d).dtype != Dtype::F32 {
+            return None;
+        }
+        helpers.push(cid);
+        return Some((data_val, mask_2d, helpers));
+    }
+    // Form B: `Broadcast(Compare(want_op, mask_2d, 0.0))`
+    let (cond_2d, mut helpers) = unwrap_2d_to_3d_broadcast(graph, index, cond, rows, len)?;
+    let (cid2, _) = index.producer_of(cond_2d)?;
+    let mask_2d = match_zero_compare(graph, index, cid2, want_op)?;
+    if graph.value_shape(mask_2d).dtype != Dtype::F32
+        || graph.value_shape(mask_2d).dims.as_slice() != [rows, len]
+    {
+        return None;
+    }
+    helpers.push(cid2);
+    Some((data_val, mask_2d, helpers))
+}
+
+/// Absorbs bit-exact IEEE FP32 surrounding ops into 3D channel `rime.chunked_prefix_scan`
+/// (`rows/scan.rs:1516-1546`): upstream `(b + addend) * input_scale`, forward upstream
+/// `Select(mask != 0, 0, b)`, and reverse downstream `Select(mask != 0, 0, out_b)`.
+fn try_fuse_chunked_prefix_scan(
+    ctx: RowHookCtx<'_>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    if has_duplicate_attrs(orig_attrs) {
+        return None;
+    }
+    let mut op: Option<PrefixScanOp> = None;
+    let mut exclusive = false;
+    let mut reverse = false;
+    let mut emit_chunk_totals = false;
+    let mut has_carry_in = false;
+    let mut input_scale = 1.0f32;
+    let mut has_addend = false;
+    let mut has_zero_mask = false;
+    let mut launch = RowLaunchAttrs::default();
+    for (k, v) in orig_attrs {
+        match k.as_str() {
+            "op" => {
+                let AttrVal::Str(s) = v else { return None };
+                op = Some(match s.as_str() {
+                    "add" => PrefixScanOp::Add,
+                    "mul" => PrefixScanOp::Mul,
+                    "logsumexp" | "lse" => PrefixScanOp::LogSumExp,
+                    "affine" => PrefixScanOp::Affine,
+                    _ => return None,
+                });
+            }
+            "exclusive" => {
+                let AttrVal::Bool(b) = v else { return None };
+                exclusive = *b;
+            }
+            "reverse" => {
+                let AttrVal::Bool(b) = v else { return None };
+                reverse = *b;
+            }
+            "emit_chunk_totals" => {
+                let AttrVal::Bool(b) = v else { return None };
+                emit_chunk_totals = *b;
+            }
+            "has_carry_in" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_carry_in = *b;
+            }
+            "input_scale" => {
+                let AttrVal::F64(x) = v else { return None };
+                let s = *x as f32;
+                if !s.is_finite() {
+                    return None;
+                }
+                input_scale = s;
+            }
+            "has_addend" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_addend = *b;
+            }
+            "has_zero_mask" => {
+                let AttrVal::Bool(b) = v else { return None };
+                has_zero_mask = *b;
+            }
+            other => {
+                if !launch.parse_attr(other, v, false, false)? {
+                    return None;
+                }
+            }
+        }
+    }
+    let op = op?;
+    let b_slot = usize::from(op == PrefixScanOp::Affine);
+    let node = graph.node(anchor_id);
+    let &b_val = node.operands.get(b_slot)?;
+    let b_sh = graph.value_shape(b_val);
+    if b_sh.rank() != 3 || b_sh.dtype != Dtype::F32 {
+        return None;
+    }
+    let [rows, len, channels] = [b_sh.dims[0], b_sh.dims[1], b_sh.dims[2]];
+    let spec = ChunkedPrefixScanSpec {
+        target_sm: target.target_sm,
+        op,
+        exclusive,
+        reverse,
+        emit_chunk_totals,
+        has_carry_in,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+    };
+    let bare_terms = ScanTerms::new(input_scale, has_addend, has_zero_mask)
+        .ok()?
+        .for_channels(channels);
+    let bare_plan = plan_channel_scan_with_terms(spec, target, bare_terms).ok()?;
+    let orig_ops = graph.bound_slots(&node.operands);
+    let orig_rets = graph.bound_slots(&node.results);
+    if !validate_row_abi(&orig_ops, &orig_rets, target, &bare_plan.formal_abi) {
+        return None;
+    }
+
+    let mut region_set: HashSet<NodeId> = HashSet::from([anchor_id]);
+    let mut cur_b = b_val;
+    let mut new_scale = input_scale;
+    let mut new_addend: Option<ValueId> = None;
+    let mut new_mask: Option<ValueId> = None;
+    let mut new_out_b: Option<ValueId> = None;
+    let mut upstream_absorbed = false;
+    let mut downstream_absorbed = false;
+
+    let absorb_private_helpers = |helpers: &[NodeId], reg: &mut HashSet<NodeId>| {
+        for &hid in helpers.iter().rev() {
+            if !claimed.contains(&hid)
+                && !reg.contains(&hid)
+                && graph.node(hid).results.iter().all(|&r| !index.escapes(r, reg))
+            {
+                reg.insert(hid);
+            }
+        }
+    };
+
+    // Walk upstream from `b` in exact reverse PTX evaluation order (`addend -> scale -> fwd mask`):
+    // never absorb an outer op ahead of an already-present inner scan term.
+    let orig_has_scale = input_scale.to_bits() != 1.0f32.to_bits();
+    // 1. Forward zero mask (`!reverse && !has_zero_mask && !orig_has_scale && !has_addend`)
+    if !reverse
+        && !has_zero_mask
+        && !orig_has_scale
+        && !has_addend
+        && !index.escapes(cur_b, &region_set)
+        && let Some((pid, _)) = index.producer_of(cur_b)
+        && !claimed.contains(&pid)
+        && !region_set.contains(&pid)
+        && let Some((inner, mask_2d, helpers)) =
+            match_zero_mask_select(graph, index, pid, rows, len, channels)
+    {
+        region_set.insert(pid);
+        absorb_private_helpers(&helpers, &mut region_set);
+        cur_b = inner;
+        new_mask = Some(mask_2d);
+        upstream_absorbed = true;
+    }
+
+    // 2. Input scale (`!orig_has_scale && !has_addend`, finite `s != 1.0`)
+    if !orig_has_scale
+        && !has_addend
+        && !index.escapes(cur_b, &region_set)
+        && let Some((pid, _)) = index.producer_of(cur_b)
+        && !claimed.contains(&pid)
+        && !region_set.contains(&pid)
+        && matches!(graph.node(pid).op, Op::Binary(BinaryOp::Mul))
+        && graph.node(pid).operands.len() == 2
+    {
+        let pnode = graph.node(pid);
+        let const_f32 = |v: ValueId| -> Option<f32> {
+            if graph.value_shape(v).dtype != Dtype::F32 {
+                return None;
+            }
+            let bits = index.scalar_const(graph, v)?.as_f32_bits()?;
+            let s = f32::from_bits(bits);
+            (s.is_finite() && s.to_bits() != 1.0f32.to_bits()).then_some(s)
+        };
+        let matched = if let Some(s) = const_f32(pnode.operands[1]) {
+            Some((pnode.operands[0], s))
+        } else {
+            const_f32(pnode.operands[0]).map(|s| (pnode.operands[1], s))
+        };
+        if let Some((inner, s)) = matched
+            && graph.value_shape(inner).dtype == Dtype::F32
+            && graph.value_shape(inner).dims.as_slice() == [rows, len, channels]
+        {
+            region_set.insert(pid);
+            cur_b = inner;
+            new_scale = s;
+            upstream_absorbed = true;
+        }
+    }
+
+    // 3. Addend (`!has_addend`)
+    if !has_addend
+        && !index.escapes(cur_b, &region_set)
+        && let Some((pid, _)) = index.producer_of(cur_b)
+        && !claimed.contains(&pid)
+        && !region_set.contains(&pid)
+        && matches!(graph.node(pid).op, Op::Binary(BinaryOp::Add))
+        && graph.node(pid).operands.len() == 2
+    {
+        let pnode = graph.node(pid);
+        let (lhs, rhs) = (pnode.operands[0], pnode.operands[1]);
+        if graph.value_shape(lhs).dtype == Dtype::F32
+            && graph.value_shape(rhs).dtype == Dtype::F32
+            && graph.value_shape(lhs).dims.as_slice() == [rows, len, channels]
+            && graph.value_shape(rhs).dims.as_slice() == [rows, len, channels]
+        {
+            region_set.insert(pid);
+            cur_b = lhs;
+            new_addend = Some(rhs);
+            upstream_absorbed = true;
+        }
+    }
+
+    // 4. Reverse downstream zero mask (`reverse && !has_zero_mask`)
+    let out_b = *node.results.get(b_slot)?;
+    if reverse
+        && !has_zero_mask
+        && new_mask.is_none()
+        && !index.is_graph_output(out_b)
+        && let &[uid] = index.users_of(out_b)
+        && !claimed.contains(&uid)
+        && !region_set.contains(&uid)
+        && let Some((data_val, mask_2d, helpers)) =
+            match_zero_mask_select(graph, index, uid, rows, len, channels)
+        && data_val == out_b
+    {
+        region_set.insert(uid);
+        absorb_private_helpers(&helpers, &mut region_set);
+        new_mask = Some(mask_2d);
+        new_out_b = Some(graph.node(uid).results[0]);
+        downstream_absorbed = true;
+    }
+
+    if !upstream_absorbed && !downstream_absorbed {
+        return None;
+    }
+
+    let mut replaced_nodes: Vec<NodeId> = region_set.iter().copied().collect();
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    let mut operands = orig_ops;
+    operands[b_slot] = graph.bound_slot(cur_b);
+    if let Some(add_v) = new_addend {
+        let insert_at = operands.len().saturating_sub(usize::from(has_zero_mask));
+        operands.insert(insert_at, graph.bound_slot(add_v));
+    }
+    if let Some(mask_v) = new_mask {
+        operands.push(graph.bound_slot(mask_v));
+    }
+    let mut results = orig_rets;
+    if let Some(ob) = new_out_b {
+        results[b_slot] = graph.bound_slot(ob);
+    }
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
+        return None;
+    }
+
+    let fused_terms = ScanTerms::new(
+        new_scale,
+        has_addend || new_addend.is_some(),
+        has_zero_mask || new_mask.is_some(),
+    )
+    .ok()?
+    .for_channels(channels);
+    let fused_plan = plan_channel_scan_with_terms(spec, target, fused_terms).ok()?;
+    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+        return None;
+    }
+
+    let mut saved_seconds = 0.0;
+    if options.use_cost_gate {
+        let boundaries = u32::from(upstream_absorbed) + u32::from(downstream_absorbed);
+        let mut new_sides = Vec::new();
+        if upstream_absorbed {
+            new_sides.push(graph.bound_slot(cur_b));
+        }
+        if let Some(v) = new_addend {
+            new_sides.push(graph.bound_slot(v));
+        }
+        if let Some(v) = new_mask {
+            new_sides.push(graph.bound_slot(v));
+        }
+        let (sev_bytes, sev_cnt) = severed_cost_for_nodes(graph, index, &new_sides, &replaced_nodes);
+        let b_bytes = b_sh.byte_size().unwrap_or(0);
+        let saved_bytes = b_bytes.saturating_mul(2).saturating_mul(u64::from(boundaries));
+        let bw = crate::dram_bytes_per_sec(target);
+        let launch_s = if sev_cnt == 0 {
+            f64::from(boundaries) * crate::kernel_launch_seconds(target)
+        } else {
+            0.0
+        };
+        saved_seconds = launch_s + (saved_bytes as f64 - sev_bytes as f64) / bw;
+        if saved_seconds <= 0.0 {
+            return None;
+        }
+    }
+
+    let mut attrs = orig_attrs.to_vec();
+    if new_scale.to_bits() != input_scale.to_bits() {
+        set_attr(&mut attrs, "input_scale", AttrVal::F64(f64::from(new_scale)));
+    }
+    if new_addend.is_some() {
+        set_attr(&mut attrs, "has_addend", AttrVal::Bool(true));
+    }
+    if new_mask.is_some() {
+        set_attr(&mut attrs, "has_zero_mask", AttrVal::Bool(true));
+    }
+    Some(Replacement::new(
+        anchor_id, replaced_nodes, "rime.chunked_prefix_scan", attrs, operands, results, saved_seconds,
     ))
 }
 
