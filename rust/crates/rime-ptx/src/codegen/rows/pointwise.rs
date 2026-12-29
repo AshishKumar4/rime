@@ -3746,7 +3746,7 @@ pub(crate) fn validate_mixed_sources_layout(
     let fast_fwd_reg_eligible = !opts.backward
         && r == 1
         && reg_vlen > 0
-        && spec.sources <= 16
+        && spec.sources <= 32
         && fwd_reg_est <= (facts.block_registers / plan.threads_per_block).min(128);
     if fast_fwd_reg_eligible {
         let fwd_slots = spec.sources * 2 + u32::from(opts.emit_stats);
@@ -3800,7 +3800,7 @@ pub(crate) fn validate_mixed_sources_layout(
         && r == 1
         && !opts.want_dweights
         && reg_vlen > 0
-        && spec.sources <= 16
+        && spec.sources <= 32
         && bwd_reg_est <= bwd_reg_cap;
     if fast_r1_reg_eligible {
         let total_red_slots = spec.sources * slots + u32::from(opts.stream_norm_bwd);

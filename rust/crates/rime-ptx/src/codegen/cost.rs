@@ -5188,15 +5188,35 @@ fn row_launch_work(
                         + (if is_anchored { elems * 8.0 * s } else { 0.0 })
                         + db_nonres_rmw
                 } else {
+                    let dstr_reread = if opts.stream_norm_bwd {
+                        dstr_bytes
+                    } else if need_dsd_red {
+                        dstr_bytes * s
+                    } else {
+                        0.0
+                    };
                     elems * elem * src_io_tensors * (1.0 + if opts.stream_norm_bwd { if need_dsd_red { 3.0 } else { 2.0 } } else { 0.0 })
-                        + table_l2 + dout_bytes * s + if need_dsd_red { dstr_bytes * s } else { 0.0 }
+                        + table_l2 + dout_bytes * s + dstr_reread
                 };
-                let active_per_s = f64::from(
-                    u8::from(need_dv_red)
-                        + u8::from(need_dsh_red)
-                        + u8::from(need_dsd_red)
-                        + u8::from(opts.stream_norm_bwd && need_dsd_red),
-                );
+                let general_snb_tiles = if !(fast_r1 || fast_r1_reg) && opts.stream_norm_bwd && need_dsd_red {
+                    let step = plan
+                        .threads_per_block
+                        .saturating_mul(if cols.is_multiple_of(4) { 4 } else { 1 })
+                        .max(1);
+                    f64::from(cols.div_ceil(step))
+                } else {
+                    1.0
+                };
+                let active_per_s = f64::from(u8::from(need_dv_red) + u8::from(need_dsh_red))
+                    + if need_dsd_red {
+                        if opts.stream_norm_bwd {
+                            2.0 * general_snb_tiles
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        0.0
+                    };
                 let shuf_passes = (if need_score_red { 2.0 * scored_s } else { 0.0 })
                     + s * active_per_s
                     + if opts.stream_norm_bwd { 1.0 } else { 0.0 };
@@ -5778,7 +5798,7 @@ fn row_candidate_warps(
                 && !opts.want_dweights
                 && cols > 0
                 && cols.is_multiple_of(4)
-                && ms.sources <= 16
+                && ms.sources <= 32
             {
                 let max_vlen = if cols.is_multiple_of(8) { 8 } else { 4 };
                 let reg_w = cols.div_ceil(max_vlen * 32).next_power_of_two();
