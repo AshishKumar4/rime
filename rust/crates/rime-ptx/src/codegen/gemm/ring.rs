@@ -2672,6 +2672,7 @@ fn emit_sm103_k96_triple_loop(
     body: &mut Vec<String>,
     cta_group: u32,
     cta_mod: &str,
+    empty_mask: &str,
     tile_m: u32,
     tile_n: u32,
     stages: u32,
@@ -2696,8 +2697,8 @@ fn emit_sm103_k96_triple_loop(
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
     };
-    let emit_commit = |body: &mut Vec<String>, bar_base: &str, boff: &str| {
-        emit_tcgen05_commit(body, cta_group, bar_base, boff);
+    let emit_empty = |body: &mut Vec<String>, boff: &str| {
+        emit_tcgen05_commit_mask(body, cta_group, "%r_empty_bars", boff, empty_mask);
     };
     let emit_cp_panel = |body: &mut Vec<String>, stage_reg: &str, smem_off: u32, tmem_col: u32| {
         crate::codegen::ir::emit_smem_desc_base(
@@ -2817,7 +2818,7 @@ fn emit_sm103_k96_triple_loop(
     emit_advance(body);
     emit_load_quartets(body, [("%r_sbase", 3), ("%r_bbase", 0), ("%r_bbase", 1)]);
     emit_mma_k96(body, "%r_sbase", 96, "%r_bbase", 0, 0, false);
-    emit_commit(body, "%r_empty_bars", "%r_st0");
+    emit_empty(body, "%r_st0");
     emit_mma_k96(body, "%r_bbase", 16, "%r_bbase", 1, 2, false);
 
     // Stage Z (reuses `%r_sbase`, `%r_st0`): Pair 2 (`Y+64`, `Y+112 -> Z`, release Y) + Pair 3 (`Z+32`, `Z+80`, release Z).
@@ -2828,17 +2829,17 @@ fn emit_sm103_k96_triple_loop(
     emit_load_quartets(body, [("%r_bbase", 2), ("%r_bbase", 3), ("%r_sbase", 0)]);
     emit_mma_k96(body, "%r_bbase", 64, "%r_bbase", 0, 0, false);
     emit_mma_k96(body, "%r_bbase", 112, "%r_sbase", 1, 2, false);
-    emit_commit(body, "%r_empty_bars", "%r_st1");
+    emit_empty(body, "%r_st1");
     emit_load_quartets(body, [("%r_sbase", 1), ("%r_sbase", 2), ("%r_sbase", 3)]);
     emit_mma_k96(body, "%r_sbase", 32, "%r_sbase", 0, 0, false);
     emit_mma_k96(body, "%r_sbase", 80, "%r_sbase", 1, 2, false);
-    emit_commit(body, "%r_empty_bars", "%r_st0");
+    emit_empty(body, "%r_st0");
 
     body.push("add.u32 %r_kidx, %r_kidx, 3;".into());
     body.push("setp.eq.u32 %p_last_k, %r_kidx, %r_kend;".into());
     body.push("@!%p_last_k bra L_MMA_K96;".into());
     body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
-    emit_commit(body, "%r_tfull_bars", "%r_tmp");
+    emit_tcgen05_commit(body, cta_group, "%r_tfull_bars", "%r_tmp");
     body.push("bra L_MMA_TILE_END;".into());
 }
 
@@ -4181,6 +4182,7 @@ fn build_ws_tcgen05_kernel(
             &mut body,
             cta_group,
             cta_mod,
+            if is_bw_mcast_a { "%rh_empty" } else { "%rh0" },
             plan.tile_m,
             plan.tile_n,
             stages,
@@ -4224,25 +4226,10 @@ fn build_ws_tcgen05_kernel(
     let sub_sf_cols = 4 + 4 * sfb_chunks;
     // Issue pipelined `tcgen05.cp` for every 512 B block-scale panel staged by warps 6..7.
     if is_block_scaled_in {
-        emit_mma_copy_block_scales(
-            &mut body,
-            cta_mod,
-            a_bytes + b_bytes,
-            sf_tmem_off,
-            sf_slots * (1 + sfb_chunks),
-            desc_sf_template,
-            "L_MMA_CP",
-        );
+        let total_panels = sf_slots * (1 + sfb_chunks);
+        emit_mma_copy_block_scales(&mut body, cta_mod, a_bytes + b_bytes, sf_tmem_off, total_panels, desc_sf_template, "L_MMA_CP");
         if residual2 {
-            emit_mma_copy_block_scales(
-                &mut body,
-                cta_mod,
-                half_stage + a_bytes + b_bytes,
-                sf_tmem_off + sf_slots * sub_sf_cols,
-                sf_slots * (1 + sfb_chunks),
-                desc_sf_template,
-                "L_MMA_CP1",
-            );
+            emit_mma_copy_block_scales(&mut body, cta_mod, half_stage + a_bytes + b_bytes, sf_tmem_off + sf_slots * sub_sf_cols, total_panels, desc_sf_template, "L_MMA_CP1");
         }
     }
 
@@ -4762,6 +4749,31 @@ fn finish_ws_tcgen05_kernel(
     }
 }
 
+fn dense_ws_config(
+    spec: Stage4GemmSpec,
+    b_kn_swz: Option<SwizzleMode>,
+    dense_split_k: bool,
+    legacy_params: bool,
+    tma_ep: Option<BlackwellTmaEpilogue>,
+    residual_slices: u8,
+) -> WsTcgen05Config {
+    WsTcgen05Config {
+        target_sm: spec.target_sm,
+        req: spec.req,
+        epilogue_scales: spec.epilogue_scales,
+        input_tiled_scales: spec.input_tiled_scales,
+        round_pre_act: spec.round_pre_act,
+        b_kn: spec.b_kn,
+        b_parts: spec.b_parts,
+        b_kn_swz,
+        is_gmm: false,
+        dense_split_k,
+        legacy_params,
+        tma_ep,
+        residual_slices,
+    }
+}
+
 /// Mode A (`WarpSpecializedTcgen05`) entry for dense Stage 4 Blackwell `tcgen05` GEMM.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ws_tcgen05_dense_kernel(
@@ -4776,21 +4788,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
-        WsTcgen05Config {
-            target_sm: spec.target_sm,
-            req: spec.req,
-            epilogue_scales: spec.epilogue_scales,
-            input_tiled_scales: spec.input_tiled_scales,
-            round_pre_act: spec.round_pre_act,
-            b_kn: spec.b_kn,
-            b_parts: spec.b_parts,
-            b_kn_swz,
-            is_gmm: false,
-            dense_split_k,
-            legacy_params,
-            tma_ep,
-            residual_slices: 1,
-        },
+        dense_ws_config(spec, b_kn_swz, dense_split_k, legacy_params, tma_ep, 1),
         plan,
         kernel_name,
         params,
@@ -4809,21 +4807,7 @@ pub(crate) fn build_ws_tcgen05_dense_residual2_kernel(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
-        WsTcgen05Config {
-            target_sm: spec.target_sm,
-            req: spec.req,
-            epilogue_scales: spec.epilogue_scales,
-            input_tiled_scales: spec.input_tiled_scales,
-            round_pre_act: spec.round_pre_act,
-            b_kn: false,
-            b_parts: 1,
-            b_kn_swz: None,
-            is_gmm: false,
-            dense_split_k: false,
-            legacy_params: false,
-            tma_ep,
-            residual_slices: 2,
-        },
+        dense_ws_config(spec, None, false, false, tma_ep, 2),
         plan,
         kernel_name,
         params,

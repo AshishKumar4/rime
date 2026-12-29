@@ -1505,6 +1505,7 @@ fn product_groups(req: &GemmPlanRequest) -> u32 {
 }
 
 /// A partial tile costs a whole one, and every tile stages its own copy of its rows and columns.
+#[cfg(test)]
 fn gemm_work(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,

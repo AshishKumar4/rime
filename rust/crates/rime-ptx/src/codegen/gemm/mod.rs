@@ -18495,7 +18495,7 @@ mod tests {
 
     #[test]
     fn fused_2slice_residual_nvfp4_sm100_k64_and_sm103_k96_end_to_end() {
-        use crate::codegen::abi::{BufferContract, FormalParamRole};
+        use crate::codegen::abi::FormalParamRole;
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid, run_ptx_grid_3d,
         };
@@ -18504,7 +18504,7 @@ mod tests {
         use crate::codegen::rows::quantize::{
             BlockQuantizeOptions, emit_block_quantize_ptx_with_options,
         };
-        use crate::codegen::tma::BufferDType;
+        use crate::codegen::tma::{BufferContract, BufferDType};
 
         let e2m1 = |nibble: u8| -> f64 {
             let lut = [0.0f64, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -18539,25 +18539,15 @@ mod tests {
         };
         let quantize_2slice = |sm: TargetSm, vals: &[f32], rows: usize, k: usize, tiled: bool| -> (Vec<u8>, Vec<u8>) {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let bq_spec = BlockQuantizeSpec {
+                target_sm: sm, io_dtype: ReductionIoDType::Bf16, format: BlockQuantFormat::NvFp4,
+                transpose: false, tiled_scales: tiled, dual_orientation: false,
+                tiled_scales_col: false, batched: false, has_live: false, rounded_to: None,
+                dynamic_tensor_scale: false, fused_gated_swiglu: false, keep_activation: false,
+                accurate: false, uses_pdl: false, threads_per_block: 128,
+            };
             let kq = emit_block_quantize_ptx_with_options(
-                BlockQuantizeSpec {
-                    target_sm: sm,
-                    io_dtype: ReductionIoDType::Bf16,
-                    format: BlockQuantFormat::NvFp4,
-                    transpose: false,
-                    tiled_scales: tiled,
-                    dual_orientation: false,
-                    tiled_scales_col: false,
-                    batched: false,
-                    has_live: false,
-                    rounded_to: None,
-                    dynamic_tensor_scale: false,
-                    fused_gated_swiglu: false,
-                    keep_activation: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    threads_per_block: 128,
-                },
+                bq_spec,
                 BlockQuantizeOptions { slices: &[0, 1], slice_planes: true, ..Default::default() },
                 facts,
             )
@@ -18587,12 +18577,14 @@ mod tests {
 
         // Cover: (1) Sm100a 1-CTA K=64 untiled, (2) Sm100a 2-CTA K=64 tiled,
         // (3) Sm103a 1-CTA K=96 triple + K=64 tail (K=1024) tiled,
-        // (4) Sm103a 2-CTA pure K=96 triple (256x256x768) tiled.
-        for (label, sm, m, n, k, tile_m, tile_n, tiled) in [
-            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false),
-            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true),
-            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true),
-            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 256, 768, 256, 256, true),
+        // (4) Sm103a 2-CTA pure K=96 triple (256x256x768) tiled,
+        // (5) Sm103a 4-CTA multicast-A K=96 triple + K=64 tail (256x512x1024, 2 stages) tiled.
+        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster) in [
+            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32),
+            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2),
+            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1),
+            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 256, 768, 256, 256, true, 2),
+            ("sm103_4cta_k96_plus_tail", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4),
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let a_vals: Vec<f32> = (0..m * k)
@@ -18618,40 +18610,26 @@ mod tests {
             let (_, a_sc_lin) = if tiled { quantize_2slice(sm, &a_vals, m, k, false) } else { (Vec::new(), a_scales.clone()) };
             let (_, b_sc_lin) = if tiled { quantize_2slice(sm, &b_vals, n, k, false) } else { (Vec::new(), b_scales.clone()) };
 
-            let spec = Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::Dense,
-                    dtype: MmaDType::NvFp4,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
-                    gather_mode: GemmGatherMode::None,
-                    m: m as u32,
-                    n: n as u32,
-                    k: k as u32,
-                    groups: 1,
-                    accumulate: false,
-                    tiled_scales: false,
-                    persistent: true,
-                    uses_pdl: false,
-                    uses_clc: false,
-                    accurate: false,
-                    requested_tile_m: tile_m,
-                    requested_tile_n: tile_n,
-                    requested_tile_k: 256,
-                    requested_stages: 0,
-                    requested_splits: 1,
-                },
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: tiled,
-                round_pre_act: false,
+            let make_res2_spec = |sm: TargetSm, (m, n, k): (u32, u32, u32), (tm, tn, tk): (u32, u32, u32), out: GemmOutputDType, tiled: bool| {
+                Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        dtype: MmaDType::NvFp4, output_dtype: out, epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::BlockScaledNvFp4, m, n, k, persistent: true,
+                        uses_pdl: false, requested_tile_m: tm, requested_tile_n: tn,
+                        requested_tile_k: tk, requested_splits: 1, ..base_stage4_req()
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: tiled, round_pre_act: false,
+                }
             };
+            let spec = make_res2_spec(sm, (m as u32, n as u32, k as u32), (tile_m, tile_n, 256), GemmOutputDType::F32, tiled);
             let planned = plan_stage4_gemm_residual2(spec, facts, Hooks::default()).unwrap();
             let lp = planned.launch_plan.unwrap();
-            assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k), (tile_m, tile_n, 256), "{label}");
+            assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.cluster_ctas), (tile_m, tile_n, 256, want_cluster), "{label}");
+            if want_cluster == 4 {
+                assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
+            }
             assert!(lp.tmem_columns <= facts.max_tmem_columns, "{label}: tmem {}", lp.tmem_columns);
             assert!(lp.smem_bytes <= facts.max_smem_bytes, "{label}: smem {}", lp.smem_bytes);
             if sm == TargetSm::Sm103a {
@@ -18772,33 +18750,13 @@ mod tests {
         let big_spec = Stage4GemmSpec {
             target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::NvFp4,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::BlockScaledNvFp4,
-                gather_mode: GemmGatherMode::None,
-                m: 4096,
-                n: 4096,
-                k: 4096,
-                groups: 1,
-                accumulate: false,
-                tiled_scales: false,
-                persistent: true,
-                uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: 0,
-                requested_tile_n: 0,
-                requested_tile_k: 0,
-                requested_stages: 0,
-                requested_splits: 1,
+                dtype: MmaDType::NvFp4, output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                m: 4096, n: 4096, k: 4096, persistent: true, uses_pdl: false, requested_splits: 1,
+                ..base_stage4_req()
             },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: true,
-            round_pre_act: false,
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: true, round_pre_act: false,
         };
         let p_res2 = plan_stage4_gemm_residual2(big_spec, b300, Hooks::default()).unwrap().launch_plan.unwrap();
         let t_res2 = crate::codegen::cost::gemm_residual2_seconds(&big_spec.req, &p_res2, &b300, Hooks::default(), false)

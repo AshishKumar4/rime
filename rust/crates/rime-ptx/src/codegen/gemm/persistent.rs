@@ -34,9 +34,9 @@ use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, blackwell_epilogue_smem_box,
     blackwell_is_layout_b, block_scale_smem_bytes_per_stage, block_scale_tmem_cols, copy_bytes,
-    derive_blackwell_tmem_turns, derive_gemm_box_mn, derive_gemm_tma_box_mn,
+    derive_blackwell_tmem_turns_with_scales, derive_gemm_box_mn, derive_gemm_tma_box_mn,
     derive_planar_snake_band, finished_splits, gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
-    next_tmem_pow2, validate_gemm_epilogue_and_scales,
+    validate_gemm_epilogue_and_scales,
 };
 use crate::codegen::gemm::ring::{
     Arrival, BlackwellTmaEpilogue, Fetched, Turns, WsRing, blackwell_tcgen05_drain_chunk,
@@ -4577,7 +4577,7 @@ pub fn plan_stage4_gemm_residual2(
         || facts.family != NvidiaIsaFamily::BlackwellTcgen05Tmem
         || req.requested_splits > 1
     {
-        return Err(EmitError::Spec(GemmPlanError::TileUnsupportedOnFamily));
+        return Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily));
     }
     if req.m == 0
         || req.n == 0
@@ -4586,7 +4586,7 @@ pub fn plan_stage4_gemm_residual2(
         || (req.epilogue.is_gated_packed() && !req.n.is_multiple_of(2))
         || (spec.input_tiled_scales && (!req.m.is_multiple_of(128) || !req.n.is_multiple_of(128)))
     {
-        return Err(EmitError::Spec(GemmPlanError::InvalidDimensions));
+        return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
     }
     validate_gemm_epilogue_and_scales(req, facts)?;
 
@@ -4630,17 +4630,13 @@ pub fn plan_stage4_gemm_residual2(
         };
         let Some(stage_stride_bytes) = half_stage.checked_mul(2) else { continue };
         let sf_tmem_cols = 2 * block_scale_tmem_cols(req, tile_n, tile_k);
-        let tmem_turns = derive_blackwell_tmem_turns(tile_m, tile_n, cta_group, sf_tmem_cols);
         let layout_b = blackwell_is_layout_b(family, tile_m, cta_group);
         let turn_stride = if layout_b { tile_n / 2 } else { tile_n };
-        let tmem_needed = tmem_turns.saturating_mul(turn_stride).saturating_add(sf_tmem_cols);
-        if tmem_needed > facts.max_tmem_columns {
+        let Ok((tmem_turns, tmem_columns)) =
+            derive_blackwell_tmem_turns_with_scales(turn_stride, sf_tmem_cols, facts.max_tmem_columns)
+        else {
             continue;
-        }
-        let tmem_columns = next_tmem_pow2(tmem_needed);
-        if tmem_columns > facts.max_tmem_columns {
-            continue;
-        }
+        };
         let swizzle = if tile_k >= 256 { SwizzleMode::B128 } else { SwizzleMode::B64 };
         let k_tiles = req.k.div_ceil(tile_k).max(1);
         let bw_a_peers = if cluster_ctas == 4 && uses_cta_group_2 { 2u32 } else { 1u32 };
@@ -4656,7 +4652,12 @@ pub fn plan_stage4_gemm_residual2(
         } else {
             total_clusters.saturating_mul(cluster_ctas)
         };
-        let grid_block_n = derive_planar_snake_band(m_tiles, n_groups, max_clusters);
+        let grid_block_n = derive_planar_snake_band(
+            (tile_m, tile_n),
+            (m_tiles, n_groups),
+            max_clusters,
+            GemmGatherMode::None,
+        );
 
         let max_stages = (1..=crate::codegen::gemm::plan::GEMM_MAX_STAGES)
             .take_while(|&st| {
@@ -4742,7 +4743,7 @@ pub fn plan_stage4_gemm_residual2(
         }
     }
 
-    let (_, plan) = best.ok_or(EmitError::Spec(GemmPlanError::TileUnsupportedOnFamily))?;
+    let (_, plan) = best.ok_or(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))?;
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_100a");
     let sc_tag = if spec.epilogue_scales.any() {

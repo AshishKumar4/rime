@@ -398,7 +398,7 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
                 let AttrVal::I64(_) = v else { return None };
             }
             "transpose" | "dual_orientation" | "tiled_scales_col" | "batched" | "has_live"
-            | "fused_gated_swiglu" | "keep_activation" => {
+            | "fused_gated_swiglu" | "keep_activation" | "slice_planes" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }
@@ -540,7 +540,7 @@ pub(crate) fn parse_block_quantize_attrs(
                 let AttrVal::I64(x) = v else { return None };
                 parsed.threads_per_block = u32::try_from(*x).ok()?;
             }
-            "fused_gated_swiglu" | "dual_orientation" | "keep_activation" => {
+            "fused_gated_swiglu" | "dual_orientation" | "keep_activation" | "slice_planes" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }

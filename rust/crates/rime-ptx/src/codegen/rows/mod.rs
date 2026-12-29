@@ -5300,6 +5300,7 @@ mod tests {
                     kept_dtype: Some(ReductionIoDType::F32),
                     scale_group_blocks: 1,
                     slices: &[],
+                    slice_planes: false,
                 },
                 f,
             )
@@ -5335,25 +5336,24 @@ mod tests {
                 let x_vals: Vec<f32> = (0..sl_rows * sl_cols)
                     .map(|i| bf16_to_f32(f32_to_bf16((((i * 29 + 5) % 61) as f32 - 30.0) * 0.13)))
                     .collect();
-                let res = run_ptx_grid(
-                    &k_sl.ptx_text,
-                    [sl_rows as u32, 1],
-                    k_sl.threads_per_block,
-                    k_sl.smem_bytes,
-                    &[
-                        ("p_x", ParamVal::Buf(0)),
-                        ("p_codes", ParamVal::Buf(1)),
-                        ("p_scales", ParamVal::Buf(2)),
-                        ("p_rows", ParamVal::U32(sl_rows as u32)),
-                        ("p_cols", ParamVal::U32(sl_cols as u32)),
-                        ("p_tensor_scale", ParamVal::F32(tscale)),
-                    ],
-                    vec![
-                        bf16_bytes(&x_vals),
-                        vec![0u8; sl_rows * (sl_cols / 2) * 3],
-                        vec![0u8; sl_rows * (sl_cols / 16) * 3],
-                    ],
-                );
+                let run_sl = |kern: &GeneratedKernel, code_bytes: usize, scale_bytes: usize| {
+                    run_ptx_grid(
+                        &kern.ptx_text,
+                        [sl_rows as u32, 1],
+                        kern.threads_per_block,
+                        kern.smem_bytes,
+                        &[
+                            ("p_x", ParamVal::Buf(0)),
+                            ("p_codes", ParamVal::Buf(1)),
+                            ("p_scales", ParamVal::Buf(2)),
+                            ("p_rows", ParamVal::U32(sl_rows as u32)),
+                            ("p_cols", ParamVal::U32(sl_cols as u32)),
+                            ("p_tensor_scale", ParamVal::F32(tscale)),
+                        ],
+                        vec![bf16_bytes(&x_vals), vec![0u8; code_bytes], vec![0u8; scale_bytes]],
+                    )
+                };
+                let res = run_sl(&k_sl, sl_rows * (sl_cols / 2) * 3, sl_rows * (sl_cols / 16) * 3);
                 let got_codes = &res.buffers[1];
                 let got_scales = &res.buffers[2];
                 // Reference matching `emit_nvfp4_scale_from_peak` + Dekker split `bits.nvfp4_slices`:
@@ -5423,25 +5423,7 @@ mod tests {
                 )
                 .unwrap();
                 audit_kernel_ir(&k_pl.module.kernels[0]).unwrap();
-                let res_pl = run_ptx_grid(
-                    &k_pl.ptx_text,
-                    [sl_rows as u32, 1],
-                    k_pl.threads_per_block,
-                    k_pl.smem_bytes,
-                    &[
-                        ("p_x", ParamVal::Buf(0)),
-                        ("p_codes", ParamVal::Buf(1)),
-                        ("p_scales", ParamVal::Buf(2)),
-                        ("p_rows", ParamVal::U32(sl_rows as u32)),
-                        ("p_cols", ParamVal::U32(sl_cols as u32)),
-                        ("p_tensor_scale", ParamVal::F32(tscale)),
-                    ],
-                    vec![
-                        bf16_bytes(&x_vals),
-                        vec![0u8; 2 * sl_rows * (sl_cols / 2)],
-                        vec![0u8; 2 * sl_rows * (sl_cols / 16)],
-                    ],
-                );
+                let res_pl = run_sl(&k_pl, 2 * sl_rows * (sl_cols / 2), 2 * sl_rows * (sl_cols / 16));
                 for plane in 0..2usize {
                     for r in 0..sl_rows {
                         for b in 0..(sl_cols / 16) {

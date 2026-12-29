@@ -324,35 +324,17 @@ fn make_dense_spec(
     output_dtype: GemmOutputDType,
     accumulate: bool,
 ) -> Stage4GemmSpec {
+    let req = GemmPlanRequest {
+        kind: GemmKernelKind::Dense, dtype: spec.dtype, output_dtype, epilogue: GemmEpilogue::Plain,
+        scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None, m, n, k, groups: 1,
+        accumulate, tiled_scales: false, persistent: true, uses_pdl: spec.uses_pdl,
+        uses_clc: false, accurate: spec.accurate,
+        requested_tile_m: 0, requested_tile_n: 0, requested_tile_k: 0, requested_stages: 0,
+        requested_splits: 1,
+    };
     Stage4GemmSpec {
-        target_sm: spec.target_sm,
-        req: GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
-            dtype: spec.dtype,
-            output_dtype,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m,
-            n,
-            k,
-            groups: 1,
-            accumulate,
-            tiled_scales: false,
-            persistent: true,
-            uses_pdl: spec.uses_pdl,
-            uses_clc: false,
-            accurate: spec.accurate,
-            requested_tile_m: 0,
-            requested_tile_n: 0,
-            requested_tile_k: 0,
-            requested_stages: 0,
-            requested_splits: 1,
-        },
-        b_kn: false,
-        b_parts: 1,
-        epilogue_scales: GemmEpilogueScales::default(),
-        input_tiled_scales: false,
+        target_sm: spec.target_sm, req, b_kn: false, b_parts: 1,
+        epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false,
         round_pre_act: false,
     }
 }
@@ -364,7 +346,7 @@ pub fn plan_bilinear_gemm(
     facts: NvidiaTargetFacts,
 ) -> Result<BilinearGemmPlan, EmitError<GemmPlanError>> {
     if spec.target_sm != facts.target_sm {
-        return Err(EmitError::Spec(GemmPlanError::TileUnsupportedOnFamily));
+        return Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily));
     }
     if spec.m == 0
         || spec.n == 0
@@ -373,7 +355,7 @@ pub fn plan_bilinear_gemm(
         || !spec.n.is_multiple_of(2)
         || !spec.k.is_multiple_of(2)
     {
-        return Err(EmitError::Spec(GemmPlanError::InvalidDimensions));
+        return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
     }
     let in_hdt = mma_to_hook_dtype(spec.dtype)?;
     let out_hdt = output_to_hook_dtype(spec.output_dtype)?;
@@ -546,14 +528,14 @@ pub fn emit_bilinear_gemm_kernels(
         &plan.basis_a.outputs,
         facts,
     )
-    .map_err(|_| EmitError::Spec(GemmPlanError::TileUnsupportedOnFamily))?;
+    .map_err(|_| EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))?;
     let basis_b = emit_row_map_ptx_with_facts(
         plan.basis_b.spec,
         &plan.basis_b.program,
         &plan.basis_b.outputs,
         facts,
     )
-    .map_err(|_| EmitError::Spec(GemmPlanError::TileUnsupportedOnFamily))?;
+    .map_err(|_| EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))?;
     let stored = Stored::Elements(plan.spec.dtype);
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
@@ -570,20 +552,20 @@ pub fn emit_bilinear_gemm_kernels(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::abi::{BufferContract, FormalParamRole};
+    use crate::codegen::abi::FormalParamRole;
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
     };
-    use crate::codegen::tma::BufferDType;
+    use crate::codegen::tma::{BufferContract, BufferDType};
     use std::collections::HashMap;
 
-    fn split_quadrants(mat: &[f32], rows: usize, cols: usize) -> [Vec<f32>; 4] {
+    fn split_quadrants<T: Copy + Default>(mat: &[T], rows: usize, cols: usize) -> [Vec<T>; 4] {
         let (rh, ch) = (rows / 2, cols / 2);
         let mut qs = [
-            vec![0.0f32; rh * ch],
-            vec![0.0f32; rh * ch],
-            vec![0.0f32; rh * ch],
-            vec![0.0f32; rh * ch],
+            vec![T::default(); rh * ch],
+            vec![T::default(); rh * ch],
+            vec![T::default(); rh * ch],
+            vec![T::default(); rh * ch],
         ];
         for r in 0..rh {
             for c in 0..ch {
@@ -594,6 +576,22 @@ mod tests {
             }
         }
         qs
+    }
+
+    fn visit_quadrants<T: Copy>(
+        mh: usize,
+        nh: usize,
+        (c00, c01, c10, c11): (&[T], &[T], &[T], &[T]),
+        mut f: impl FnMut(T, usize, usize),
+    ) {
+        for r in 0..mh {
+            for c in 0..nh {
+                f(c00[r * nh + c], r, c);
+                f(c01[r * nh + c], r, nh + c);
+                f(c10[r * nh + c], mh + r, c);
+                f(c11[r * nh + c], mh + r, nh + c);
+            }
+        }
     }
 
     fn run_row_map_kernel(
@@ -702,23 +700,14 @@ mod tests {
             .map(|(pidx, (p, role))| {
                 let name = p.name.as_str();
                 let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
-                    let exp = kern
-                        .formal_abi
-                        .tma_expectations
-                        .iter()
+                    let exp = kern.formal_abi.tma_expectations.iter()
                         .find(|e| usize::from(e.param_index) == pidx)
                         .unwrap_or_else(|| panic!("missing TMA expectation for {name}"));
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            box_rows: exp.box_dim[1],
-                            box_cols: exp.box_dim[0],
-                            elem_bytes: eb,
-                        }),
-                        exp.swizzle,
-                    )
+                    let raw = ParamVal::Tma2d {
+                        buf, rows: rows as u32, cols: cols as u32,
+                        box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb,
+                    };
+                    ParamVal::Swizzled(Box::new(raw), exp.swizzle)
                 };
                 let val = match *role {
                     FormalParamRole::TmaInput(0) => tma(0, mh, kh, 2),
@@ -758,21 +747,8 @@ mod tests {
         };
         let ref_c = mm(&a, &b, m, n, k);
         let (mh, nh, kh) = (m / 2, n / 2, k / 2);
-        let quad = |mat: &[f64], rows: usize, cols: usize| -> [Vec<f64>; 4] {
-            let (rh, ch) = (rows / 2, cols / 2);
-            let mut q = [vec![0.0; rh * ch], vec![0.0; rh * ch], vec![0.0; rh * ch], vec![0.0; rh * ch]];
-            for r in 0..rh {
-                for c in 0..ch {
-                    q[0][r * ch + c] = mat[r * cols + c];
-                    q[1][r * ch + c] = mat[r * cols + ch + c];
-                    q[2][r * ch + c] = mat[(rh + r) * cols + c];
-                    q[3][r * ch + c] = mat[(rh + r) * cols + ch + c];
-                }
-            }
-            q
-        };
-        let [a00, a01, a10, a11] = quad(&a, m, k);
-        let [b00, b01, b10, b11] = quad(&b, n, k);
+        let [a00, a01, a10, a11] = split_quadrants(&a, m, k);
+        let [b00, b01, b10, b11] = split_quadrants(&b, n, k);
         let add = |u: &[f64], v: &[f64]| u.iter().zip(v).map(|(x, y)| x + y).collect::<Vec<_>>();
         let sub = |u: &[f64], v: &[f64]| u.iter().zip(v).map(|(x, y)| x - y).collect::<Vec<_>>();
 
@@ -806,19 +782,10 @@ mod tests {
             let c10 = sub(&t7, &m4);
             let c11 = add(&t7, &m5);
             let c01 = add(&sub(&m3, &m7), &c11);
-            for r in 0..mh {
-                for c in 0..nh {
-                    for (got, rr, cc) in [
-                        (c00[r * nh + c], r, c),
-                        (c01[r * nh + c], r, nh + c),
-                        (c10[r * nh + c], mh + r, c),
-                        (c11[r * nh + c], mh + r, nh + c),
-                    ] {
-                        let err = (got - ref_c[rr * n + cc]).abs();
-                        assert!(err < 1e-12, "use_h2={use_h2} ({rr},{cc}): got {got} ref {}", ref_c[rr * n + cc]);
-                    }
-                }
-            }
+            visit_quadrants(mh, nh, (&c00, &c01, &c10, &c11), |got, rr, cc| {
+                let err = (got - ref_c[rr * n + cc]).abs();
+                assert!(err < 1e-12, "use_h2={use_h2} ({rr},{cc}): got {got} ref {}", ref_c[rr * n + cc]);
+            });
         }
     }
 
@@ -933,25 +900,13 @@ mod tests {
             let mut sq_err = 0.0f64;
             let mut sq_ref = 0.0f64;
             let mut max_err = 0.0f64;
-            for r in 0..mh {
-                for c in 0..nh {
-                    for (got, rr, cc) in [
-                        (c00[r * nh + c], r, c),
-                        (c01[r * nh + c], r, nh + c),
-                        (c10[r * nh + c], mh + r, c),
-                        (c11[r * nh + c], mh + r, nh + c),
-                    ] {
-                        let mut ref_v = 0.0f64;
-                        for kk in 0..k {
-                            ref_v += f64::from(a[rr * k + kk]) * f64::from(b[cc * k + kk]);
-                        }
-                        let e = (f64::from(got) - ref_v).abs();
-                        sq_err += e * e;
-                        sq_ref += ref_v * ref_v;
-                        max_err = max_err.max(e);
-                    }
-                }
-            }
+            visit_quadrants(mh, nh, (&c00, &c01, &c10, &c11), |got, rr, cc| {
+                let ref_v: f64 = (0..k).map(|kk| f64::from(a[rr * k + kk]) * f64::from(b[cc * k + kk])).sum();
+                let e = (f64::from(got) - ref_v).abs();
+                sq_err += e * e;
+                sq_ref += ref_v * ref_v;
+                max_err = max_err.max(e);
+            });
             let rel_l2 = (sq_err / sq_ref.max(1e-30)).sqrt();
             // Plain BF16 Karstadt–Schwartz rounds intermediate sums/prologues to BF16 (`eps ~ 7.8e-3`).
             let tol = match (basis, output_dtype) {
