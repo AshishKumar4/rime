@@ -10269,61 +10269,101 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         );
     }
     {
-        // (c) Mixed-placement witness: a 1-turn counted loop taking a device-computed bank `x`
-        //     and returning `Place(PinnedHost, arg)` must NOT poison `x` as pinned-host during
-        //     unrolling, so a subsequent 2-turn hardware-product scan slicing `x` still unrolls.
-        let mut m = Maker::new(207458);
-        let raw_bank = m.param(Element::Bf16, &[2, 64, 64]);
-        let x0 = m.param(Element::Bf16, &[64, 64]);
-        let bank = m.op(0, Op::Unary(Unary::Negate), &[raw_bank], (Element::Bf16, &[2, 64, 64]));
-        let z0 = m.splat(0, Element::S32, &[], 0);
+        // (c) & (d) Mixed-placement witnesses:
+        //   (c) 1-turn loop taking device bank `x` and returning `Place(PinnedHost, arg)` must NOT
+        //       poison `x` as pinned-host during unrolling.
+        //   (d) 1-turn loop taking a `PinnedHost` initial state and returning `Place(Device, arg)`
+        //       must clear stale hosted membership on a downstream `Reshape` of its result.
+        //   In both cases a following 2-turn hardware-product scan slicing the device bank unrolls.
+        let one_turn_place = |m: &mut Maker, z0: Value, init: Value, dims: &[u64], to: Space| {
+            let c1 = m.body(&[z0, init]);
+            let c1_i = m.program.bodies[c1].args[0];
+            let c1_lim = m.splat(c1, Element::S32, &[], 1);
+            let c1_p = m.op(c1, Op::Compare(Compare::Lt), &[c1_i, c1_lim], (Element::Pred, &[]));
+            m.program.bodies[c1].results = vec![c1_p];
 
-        let c1 = m.body(&[z0, bank]);
-        let c1_i = m.program.bodies[c1].args[0];
-        let c1_lim = m.splat(c1, Element::S32, &[], 1);
-        let c1_p = m.op(c1, Op::Compare(Compare::Lt), &[c1_i, c1_lim], (Element::Pred, &[]));
-        m.program.bodies[c1].results = vec![c1_p];
+            let b1 = m.body(&[z0, init]);
+            let [b1_i, b1_arg] = m.program.bodies[b1].args[..] else { unreachable!() };
+            let b1_one = m.splat(b1, Element::S32, &[], 1);
+            let b1_next = m.op(b1, Op::Binary(Binary::Add), &[b1_i, b1_one], (Element::S32, &[]));
+            let b1_out = m.op(b1, Op::Place(to), &[b1_arg], (Element::Bf16, dims));
+            m.program.bodies[b1].results = vec![b1_next, b1_out];
 
-        let b1 = m.body(&[z0, bank]);
-        let [b1_i, b1_arg] = m.program.bodies[b1].args[..] else { unreachable!() };
-        let b1_one = m.splat(b1, Element::S32, &[], 1);
-        let b1_next = m.op(b1, Op::Binary(Binary::Add), &[b1_i, b1_one], (Element::S32, &[]));
-        let b1_host = m.op(b1, Op::Place(Space::PinnedHost), &[b1_arg], (Element::Bf16, &[2, 64, 64]));
-        m.program.bodies[b1].results = vec![b1_next, b1_host];
+            let r1_i = m.value(Element::S32, &[]);
+            let r1_out = m.value(Element::Bf16, dims);
+            m.node(0, Op::While { condition: c1, body: b1 }, &[z0, init], vec![r1_i, r1_out]);
+            r1_out
+        };
+        let two_turn_dot_scan = |m: &mut Maker, z0: Value, x0: Value, bank: Value| {
+            let c2 = m.body(&[z0, x0]);
+            let c2_i = m.program.bodies[c2].args[0];
+            let c2_lim = m.splat(c2, Element::S32, &[], 2);
+            let c2_p = m.op(c2, Op::Compare(Compare::Lt), &[c2_i, c2_lim], (Element::Pred, &[]));
+            m.program.bodies[c2].results = vec![c2_p];
 
-        let r1_i = m.value(Element::S32, &[]);
-        let r1_host = m.value(Element::Bf16, &[2, 64, 64]);
-        m.node(0, Op::While { condition: c1, body: b1 }, &[z0, bank], vec![r1_i, r1_host]);
-        let r1_dev = m.op(0, Op::Place(Space::Device), &[r1_host], (Element::Bf16, &[2, 64, 64]));
+            let b2 = m.body(&[z0, x0]);
+            let [b2_i, b2_x] = m.program.bodies[b2].args[..] else { unreachable!() };
+            let b2_z = m.splat(b2, Element::S32, &[], 0);
+            let b2_one = m.splat(b2, Element::S32, &[], 1);
+            let w_sl = m.op(b2, Op::DynamicSlice, &[bank, b2_i, b2_z, b2_z], (Element::Bf16, &[1, 64, 64]));
+            let w_2d = m.op(b2, Op::Reshape, &[w_sl], (Element::Bf16, &[64, 64]));
+            let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+            let y_f32 = m.op(b2, Op::Dot(dot), &[b2_x, w_2d], (Element::F32, &[64, 64]));
+            let y_bf16 = m.op(b2, Op::Convert, &[y_f32], (Element::Bf16, &[64, 64]));
+            let b2_next = m.op(b2, Op::Binary(Binary::Add), &[b2_i, b2_one], (Element::S32, &[]));
+            m.program.bodies[b2].results = vec![b2_next, y_bf16];
 
-        let c2 = m.body(&[z0, x0]);
-        let c2_i = m.program.bodies[c2].args[0];
-        let c2_lim = m.splat(c2, Element::S32, &[], 2);
-        let c2_p = m.op(c2, Op::Compare(Compare::Lt), &[c2_i, c2_lim], (Element::Pred, &[]));
-        m.program.bodies[c2].results = vec![c2_p];
+            let r2_i = m.value(Element::S32, &[]);
+            let r2_x = m.value(Element::Bf16, &[64, 64]);
+            m.node(0, Op::While { condition: c2, body: b2 }, &[z0, x0], vec![r2_i, r2_x]);
+            r2_x
+        };
 
-        let b2 = m.body(&[z0, x0]);
-        let [b2_i, b2_x] = m.program.bodies[b2].args[..] else { unreachable!() };
-        let b2_z = m.splat(b2, Element::S32, &[], 0);
-        let b2_one = m.splat(b2, Element::S32, &[], 1);
-        let w_sl = m.op(b2, Op::DynamicSlice, &[bank, b2_i, b2_z, b2_z], (Element::Bf16, &[1, 64, 64]));
-        let w_2d = m.op(b2, Op::Reshape, &[w_sl], (Element::Bf16, &[64, 64]));
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
-        let y_f32 = m.op(b2, Op::Dot(dot), &[b2_x, w_2d], (Element::F32, &[64, 64]));
-        let y_bf16 = m.op(b2, Op::Convert, &[y_f32], (Element::Bf16, &[64, 64]));
-        let b2_next = m.op(b2, Op::Binary(Binary::Add), &[b2_i, b2_one], (Element::S32, &[]));
-        m.program.bodies[b2].results = vec![b2_next, y_bf16];
-
-        let r2_i = m.value(Element::S32, &[]);
-        let r2_x = m.value(Element::Bf16, &[64, 64]);
-        m.node(0, Op::While { condition: c2, body: b2 }, &[z0, x0], vec![r2_i, r2_x]);
-
-        let prog = m.returns(&[r2_x, r1_dev]);
-        let (dev, found, want) = both(&prog, &mut m.random);
-        near(&found, &want, &dev);
+        // (c) device bank -> 1-turn Place(PinnedHost) -> 2-turn Dot scan slicing caller bank.
+        let mut mc = Maker::new(207458);
+        let raw_bank = mc.param(Element::Bf16, &[2, 64, 64]);
+        let x0 = mc.param(Element::Bf16, &[64, 64]);
+        let bank = mc.op(0, Op::Unary(Unary::Negate), &[raw_bank], (Element::Bf16, &[2, 64, 64]));
+        let z0 = mc.splat(0, Element::S32, &[], 0);
+        let r1_host = one_turn_place(&mut mc, z0, bank, &[2, 64, 64], Space::PinnedHost);
+        let r1_dev = mc.op(0, Op::Place(Space::Device), &[r1_host], (Element::Bf16, &[2, 64, 64]));
+        let r2_x = two_turn_dot_scan(&mut mc, z0, x0, bank);
+        let (dev_c, found_c, want_c) = both(&mc.returns(&[r2_x, r1_dev]), &mut mc.random);
+        near(&found_c, &want_c, &dev_c);
         assert!(
-            !dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            !dev_c.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
             "unrolling mixed-placement 1-turn loop must keep caller device bank unhosted so the 2-turn Dot scan unrolls"
         );
+
+        // (d) PinnedHost init -> 1-turn Place(Device) -> Reshape -> 2-turn Dot scan vs expanded baseline.
+        let build_rev = |with_one_turn_loop: bool| {
+            let mut m = Maker::new(207459);
+            let raw = m.param(Element::Bf16, &[1, 2, 64, 64]);
+            let x0 = m.param(Element::Bf16, &[64, 64]);
+            let pinned_init = m.op(0, Op::Place(Space::PinnedHost), &[raw], (Element::Bf16, &[1, 2, 64, 64]));
+            let z0 = m.splat(0, Element::S32, &[], 0);
+            let dev_bank_4d = if with_one_turn_loop {
+                one_turn_place(&mut m, z0, pinned_init, &[1, 2, 64, 64], Space::Device)
+            } else {
+                m.op(0, Op::Place(Space::Device), &[pinned_init], (Element::Bf16, &[1, 2, 64, 64]))
+            };
+            let bank = m.op(0, Op::Reshape, &[dev_bank_4d], (Element::Bf16, &[2, 64, 64]));
+            let r2_x = two_turn_dot_scan(&mut m, z0, x0, bank);
+            (m.returns(&[r2_x]), m.random)
+        };
+        let (prog_loop, mut rng) = build_rev(true);
+        let (prog_flat, _) = build_rev(false);
+        let dev_loop = compile(prog_loop, &Options::default(), &b300_1)
+            .expect("reverse mixed-placement 1-turn loop must compile on device");
+        let host_flat = compile(prog_flat, &Options::default(), &Target::default())
+            .expect("explicitly expanded baseline must compile on host");
+        assert!(
+            !dev_loop.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "demoting pinned->device across 1-turn loop must clear stale hosted membership on downstream Reshape so the 2-turn Dot scan unrolls"
+        );
+        let inputs = vec![dev_loop.inputs.iter().map(|t| rng.tensor(&dev_loop.tensors[*t].shape)).collect()];
+        let found = run(&dev_loop, &inputs);
+        let want = run(&host_flat, &inputs);
+        near(&found, &want, &dev_loop);
     }
 }

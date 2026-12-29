@@ -763,17 +763,8 @@ impl BaseResults {
         if self.whole {
             return true;
         }
-        let mut i = self.slices.partition_point(|&(s, _)| s < end);
-        while i > 0 {
-            i -= 1;
-            if self.prefix_max_end[i] <= at {
-                break;
-            }
-            if self.slices[i].1 > at {
-                return true;
-            }
-        }
-        false
+        let i = self.slices.partition_point(|&(s, _)| s < end);
+        i > 0 && self.prefix_max_end[i - 1] > at
     }
 }
 

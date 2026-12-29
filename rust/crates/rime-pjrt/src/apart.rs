@@ -191,6 +191,44 @@ fn apply_same(node: &mut Node, same: &HashMap<Value, Value>) {
     }
 }
 
+fn recompute_node_hosted(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
+    for &r in &node.results {
+        hosted.remove(&r);
+    }
+    let sub = node.op.bodies();
+    if sub.is_empty() {
+        crate::spaces::spread(program, node, hosted);
+        return;
+    }
+    let mut stack = sub;
+    let mut bodies = Vec::new();
+    while let Some(b) = stack.pop() {
+        bodies.push(b);
+        let body = &program.bodies[b];
+        for &a in &body.args {
+            hosted.remove(&a);
+        }
+        for n in &body.nodes {
+            for &r in &n.results {
+                hosted.remove(&r);
+            }
+            stack.extend(n.op.bodies());
+        }
+    }
+    loop {
+        let before = hosted.len();
+        crate::spaces::spread(program, node, hosted);
+        for &b in &bodies {
+            for n in &program.bodies[b].nodes {
+                crate::spaces::spread(program, n, hosted);
+            }
+        }
+        if hosted.len() == before {
+            break;
+        }
+    }
+}
+
 /// Has each loop of `local` that takes its products' operands from slices, at its count, of one of `viewable` (the
 /// arguments in the device's memory) or a loop-invariant device tensor feeding a tensor-core/composite product
 /// written out turn by turn.
@@ -214,6 +252,7 @@ pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<
             .collect();
         let mut out = Vec::with_capacity(todo.len());
         let mut same: HashMap<Value, Value> = HashMap::new();
+        let mut demote_epoch = 0usize;
 
         while let Some((mut node, epoch)) = todo.pop() {
             if epoch < same.len() {
@@ -223,16 +262,29 @@ pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<
                     rename(&mut local.program, &sub, &same);
                 }
             }
+            if epoch < demote_epoch {
+                recompute_node_hosted(&local.program, &node, &mut state.hosted);
+            }
             if matches!(node.op, Op::While { .. })
                 && let Some(Unrolled { nodes: written, same: new_same }) =
                     unroll(local, &body_uses, &node, viewable, &mut copier, &mut state)
             {
+                let mut demoted = false;
+                for &(old, new) in &new_same {
+                    if state.hosted.contains(&old) && !state.hosted.contains(&new) {
+                        state.hosted.remove(&old);
+                        demoted = true;
+                    }
+                }
                 body_uses.merge_same(&new_same);
                 for n in &written {
                     body_uses.record_node(n, &local.program.values);
                 }
                 same.extend(new_same);
                 let cur_epoch = same.len();
+                if demoted {
+                    demote_epoch = cur_epoch;
+                }
                 todo.extend(written.into_iter().rev().map(|n| (n, cur_epoch)));
                 any_written = true;
                 continue;
