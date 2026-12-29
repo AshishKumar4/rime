@@ -25,6 +25,7 @@ use rime_ptx::codegen::gemm::persistent::{
 };
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+    weight_only_codes,
 };
 use rime_ptx::codegen::gemm::specialized::{
     BatchedGemmSpec, SyrkSpec, plan_batched_gemm_with_facts, plan_syrk_with_facts,
@@ -629,6 +630,22 @@ fn unwrap_batched_transpose(
     (node.operands[0], !flipped, Some((pid, bytes)))
 }
 
+struct BatchedLayout {
+    a_val: ValueId,
+    b_val: ValueId,
+    a_km: bool,
+    b_kn: bool,
+    trs: Vec<(NodeId, ValueId, u64)>,
+}
+
+struct BatchedOutcome {
+    epilogue: GemmEpilogue,
+    extra_ops: Vec<SlotShape>,
+    out_val: ValueId,
+    nodes: Vec<NodeId>,
+    saved_s: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_batched_matmul(
     graph: &Graph,
@@ -651,14 +668,14 @@ fn try_fuse_batched_matmul(
     let bw = crate::dram_bytes_per_sec(target);
     let launch_s = crate::kernel_launch_seconds(target);
 
-    // Collect deduplicated `(a_val, b_val, a_km, b_kn, tr_nodes)` layout options, preferring
-    // unwrapped trailing-axis A/B transposes only when every unwrapped transpose is eliminated.
+    // Collect deduplicated layout options, preferring unwrapped trailing-axis A/B transposes only
+    // when every unwrapped transpose is eliminated.
     let (ua, ua_km, a_tr) = unwrap_batched_transpose(graph, index, claimed, bm.a_val, bm.a_km, bm.b_rank);
     let (ub, ub_kn, b_tr) = unwrap_batched_transpose(graph, index, claimed, bm.b_val, bm.b_kn, bm.b_rank);
-    let mut layouts: Vec<(ValueId, ValueId, bool, bool, Vec<(NodeId, ValueId, u64)>)> = Vec::with_capacity(4);
-    let mut push_layout = |av: ValueId, bv: ValueId, akm: bool, bkn: bool, trs: Vec<(NodeId, ValueId, u64)>| {
-        if !layouts.iter().any(|l| l.0 == av && l.1 == bv && l.2 == akm && l.3 == bkn) {
-            layouts.push((av, bv, akm, bkn, trs));
+    let mut layouts: Vec<BatchedLayout> = Vec::with_capacity(4);
+    let mut push_layout = |a_val: ValueId, b_val: ValueId, a_km: bool, b_kn: bool, trs: Vec<(NodeId, ValueId, u64)>| {
+        if !layouts.iter().any(|l| l.a_val == a_val && l.b_val == b_val && l.a_km == a_km && l.b_kn == b_kn) {
+            layouts.push(BatchedLayout { a_val, b_val, a_km, b_kn, trs });
         }
     };
     if let (Some((ta, ab)), Some((tb, bb))) = (a_tr, b_tr) {
@@ -676,9 +693,8 @@ fn try_fuse_batched_matmul(
     }
     push_layout(bm.a_val, bm.b_val, bm.a_km, bm.b_kn, Vec::new());
 
-    // Downstream epilogue forms preserving exact FP32 accumulator semantics:
-    // (epilogue, extra_ops, out_val, base_replaced_nodes, base_saved_s).
-    let mut outcomes: Vec<(GemmEpilogue, Vec<SlotShape>, ValueId, Vec<NodeId>, f64)> = Vec::new();
+    // Downstream epilogue forms preserving exact FP32 accumulator semantics.
+    let mut outcomes: Vec<BatchedOutcome> = Vec::new();
     let dot_users = index.users_of(bm.out_val);
     let dot_bytes = graph.value_shape(bm.out_val).byte_size().unwrap_or(0);
     if graph.value_shape(bm.out_val).dtype == Dtype::F32
@@ -696,7 +712,13 @@ fn try_fuse_batched_matmul(
                     && conv_sh.num_elements() == graph.value_shape(bm.out_val).num_elements()
                 {
                     let saved_s = launch_s + dot_bytes.saturating_mul(2) as f64 / bw;
-                    outcomes.push((GemmEpilogue::Plain, Vec::new(), conv_out, vec![dot_id, user_id], saved_s));
+                    outcomes.push(BatchedOutcome {
+                        epilogue: GemmEpilogue::Plain,
+                        extra_ops: Vec::new(),
+                        out_val: conv_out,
+                        nodes: vec![dot_id, user_id],
+                        saved_s,
+                    });
                 }
             }
             // 1b. Residual add `dot_f32 + other_f32`, plus optional narrowing
@@ -748,51 +770,60 @@ fn try_fuse_batched_matmul(
                                 let wide_b = other_shape.byte_size().unwrap_or(0);
                                 saved_s += launch_s + res_b.saturating_add(wide_b) as f64 / bw;
                             }
-                            outcomes.push((
-                                GemmEpilogue::ResidualAdd,
-                                vec![SlotShape::bound(res_narrow, res_sh.dtype, vec![bm.batch, bm.m, bm.n])],
-                                conv_out,
-                                rep_nodes,
+                            outcomes.push(BatchedOutcome {
+                                epilogue: GemmEpilogue::ResidualAdd,
+                                extra_ops: vec![SlotShape::bound(res_narrow, res_sh.dtype, vec![bm.batch, bm.m, bm.n])],
+                                out_val: conv_out,
+                                nodes: rep_nodes,
                                 saved_s,
-                            ));
+                            });
                         }
                     }
                     if no_cycle(other) {
                         let saved_s = launch_s + dot_bytes.saturating_mul(2) as f64 / bw;
-                        outcomes.push((
-                            GemmEpilogue::ResidualAdd,
-                            vec![SlotShape::bound(other, other_shape.dtype, vec![bm.batch, bm.m, bm.n])],
-                            add_out,
-                            vec![dot_id, user_id],
+                        outcomes.push(BatchedOutcome {
+                            epilogue: GemmEpilogue::ResidualAdd,
+                            extra_ops: vec![SlotShape::bound(other, other_shape.dtype, vec![bm.batch, bm.m, bm.n])],
+                            out_val: add_out,
+                            nodes: vec![dot_id, user_id],
                             saved_s,
-                        ));
+                        });
                     }
                 }
             }
         }
     }
     // Bare `rime.batched_gemm` / `rime.syrk`.
-    outcomes.push((GemmEpilogue::Plain, Vec::new(), bm.out_val, vec![dot_id], 0.0));
+    outcomes.push(BatchedOutcome {
+        epilogue: GemmEpilogue::Plain,
+        extra_ops: Vec::new(),
+        out_val: bm.out_val,
+        nodes: vec![dot_id],
+        saved_s: 0.0,
+    });
 
     let mut candidates: Vec<(f64, usize, usize, Replacement)> = Vec::new();
-    for (a_val, b_val, a_km, b_kn, trs) in &layouts {
-        for (epilogue, extra_ops, out_val, base_nodes, base_saved_s) in &outcomes {
-            let mut rep_nodes = base_nodes.clone();
-            let mut saved_s = *base_saved_s;
-            if !trs.is_empty() {
+    for layout in &layouts {
+        let (a_val, b_val, a_km, b_kn) = (layout.a_val, layout.b_val, layout.a_km, layout.b_kn);
+        for outcome in &outcomes {
+            let (epilogue, out_val) = (outcome.epilogue, outcome.out_val);
+            let extra_ops = &outcome.extra_ops;
+            let mut rep_nodes = outcome.nodes.clone();
+            let mut saved_s = outcome.saved_s;
+            if !layout.trs.is_empty() {
                 let mut check_set: HashSet<NodeId> = rep_nodes.iter().copied().collect();
-                for &(tid, _, _) in trs {
+                for &(tid, _, _) in &layout.trs {
                     check_set.insert(tid);
                 }
                 // Only unwrap a batched transpose when every unwrapped transpose in this layout
                 // variant is actually eliminated (neither read by `extra_ops` nor escaping).
-                let all_dead = trs.iter().all(|&(_, tv, _)| {
+                let all_dead = layout.trs.iter().all(|&(_, tv, _)| {
                     !extra_ops.iter().any(|s| s.value == Some(tv)) && !index.escapes(tv, &check_set)
                 });
                 if !all_dead {
                     continue;
                 }
-                for &(tid, _, tbytes) in trs {
+                for &(tid, _, tbytes) in &layout.trs {
                     rep_nodes.push(tid);
                     saved_s += launch_s + tbytes.saturating_mul(2) as f64 / bw;
                 }
@@ -800,15 +831,15 @@ fn try_fuse_batched_matmul(
             rep_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
             rep_nodes.dedup();
 
-            let out_shape = graph.value_shape(*out_val);
+            let out_shape = graph.value_shape(out_val);
             let Some(output_dtype) = wire_to_gemm_out_dtype(out_shape.dtype) else {
                 continue;
             };
             if !matches!(output_dtype, GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16) {
                 continue;
             }
-            let a_dims = if *a_km { vec![bm.batch, bm.k, bm.m] } else { vec![bm.batch, bm.m, bm.k] };
-            let b_dims = if *b_kn { vec![bm.batch, bm.k, bm.n] } else { vec![bm.batch, bm.n, bm.k] };
+            let a_dims = if a_km { vec![bm.batch, bm.k, bm.m] } else { vec![bm.batch, bm.m, bm.k] };
+            let b_dims = if b_kn { vec![bm.batch, bm.k, bm.n] } else { vec![bm.batch, bm.n, bm.k] };
 
             // Symmetric `rime.syrk` halves FLOPs & TMA reads on `X @ X^T` / `X^T @ X` (including
             // trailing narrow `Convert(F32 -> Bf16/F16)` and unwrapped self-transpose!).
@@ -825,7 +856,7 @@ fn try_fuse_batched_matmul(
                         batch: Some(batch),
                         m,
                         k,
-                        a_km: *a_km,
+                        a_km,
                         accumulate: false,
                         uses_pdl: false,
                         requested_tile: 0,
@@ -835,7 +866,7 @@ fn try_fuse_batched_matmul(
                 .is_ok()
             {
                 let mut attrs = vec![("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned()))];
-                if *a_km {
+                if a_km {
                     attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
                 }
                 let ord = candidates.len();
@@ -848,8 +879,8 @@ fn try_fuse_batched_matmul(
                         rep_nodes.clone(),
                         "rime.syrk",
                         attrs,
-                        vec![SlotShape::bound(*a_val, graph.value_shape(*a_val).dtype, a_dims.clone())],
-                        vec![SlotShape::bound(*out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])],
+                        vec![SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims.clone())],
+                        vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])],
                         saved_s,
                     ),
                 ));
@@ -859,13 +890,13 @@ fn try_fuse_batched_matmul(
                 target_sm: target.target_sm,
                 dtype: bm.mma_dtype,
                 output_dtype,
-                epilogue: *epilogue,
+                epilogue,
                 batch,
                 m,
                 n,
                 k,
-                a_km: *a_km,
-                b_kn: *b_kn,
+                a_km,
+                b_kn,
                 accumulate: false,
                 uses_pdl: false,
                 accurate: options.accurate,
@@ -874,8 +905,8 @@ fn try_fuse_batched_matmul(
                 continue;
             }
             let mut operands = vec![
-                SlotShape::bound(*a_val, graph.value_shape(*a_val).dtype, a_dims),
-                SlotShape::bound(*b_val, graph.value_shape(*b_val).dtype, b_dims),
+                SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims),
+                SlotShape::bound(b_val, graph.value_shape(b_val).dtype, b_dims),
             ];
             operands.extend(extra_ops.iter().cloned());
             let ep_attr = match epilogue {
@@ -888,10 +919,10 @@ fn try_fuse_batched_matmul(
                 ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
                 ("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned())),
             ];
-            if *a_km {
+            if a_km {
                 attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
             }
-            if *b_kn {
+            if b_kn {
                 attrs.push(("b_layout".to_owned(), AttrVal::Str("kn".to_owned())));
             }
             let ord = candidates.len();
@@ -905,7 +936,7 @@ fn try_fuse_batched_matmul(
                     "rime.batched_gemm",
                     attrs,
                     operands,
-                    vec![SlotShape::bound(*out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.n])],
+                    vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.n])],
                     saved_s,
                 ),
             ));
@@ -931,6 +962,51 @@ pub(crate) fn parse_b_layout_str(s: &str) -> Option<bool> {
     }
 }
 
+struct PlainProductAttrs {
+    b_kn: bool,
+    gather_mode: GemmGatherMode,
+    scale_mode: GemmScaleMode,
+    first: bool,
+    explicit_output_dtype: Option<GemmOutputDType>,
+    controls: GemmControls,
+}
+
+fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
+    !attrs.iter().all(|(k, _)| seen.insert(k.as_str()))
+}
+
+fn validate_explicit_output_dtype(
+    explicit: Option<GemmOutputDType>,
+    actual: Dtype,
+) -> Option<GemmOutputDType> {
+    let bare = wire_to_gemm_out_dtype(actual)?;
+    if explicit.is_some_and(|dt| dt != bare) {
+        return None;
+    }
+    Some(bare)
+}
+
+/// Validates a grouped composite's `offsets` (`S32[groups + 1]` with `groups >= 1`) and, when
+/// `bank_opt = Some((bank, first))`, enforces `bank >= groups` (`first=true`) or `bank == groups`.
+fn validated_group_count(
+    graph: &Graph,
+    offsets_val: ValueId,
+    bank_opt: Option<(u64, bool)>,
+) -> Option<u64> {
+    let off_sh = graph.value_shape(offsets_val);
+    if off_sh.rank() != 1 || off_sh.dtype != Dtype::S32 || off_sh.dims[0] < 2 {
+        return None;
+    }
+    let groups = off_sh.dims[0] - 1;
+    if let Some((bank, first)) = bank_opt
+        && (if first { bank < groups } else { bank != groups })
+    {
+        return None;
+    }
+    Some(groups)
+}
+
 /// Parses common unhooked composite controls shared across `rime.gemm`, `rime.grouped_gmm`, and
 /// `rime.grouped_tgmm`. When `allow_grouped_extras` is true (for `rime.grouped_gmm` SwiGLU fusion),
 /// also admits weight-only scale modes, `gather_mode="gathered_rows"`, `first`, and `b_parts=1`.
@@ -940,11 +1016,15 @@ fn parse_plain_product_attrs(
     allow_b_kn: bool,
     allow_tgmm_gather: bool,
     allow_grouped_extras: bool,
-) -> Option<(bool, GemmGatherMode, GemmScaleMode, bool, GemmControls)> {
+) -> Option<PlainProductAttrs> {
+    if has_duplicate_attrs(attrs) {
+        return None;
+    }
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
     let mut gather_mode = GemmGatherMode::None;
     let mut scale_mode = GemmScaleMode::None;
     let mut first = false;
+    let mut explicit_output_dtype: Option<GemmOutputDType> = None;
     let mut controls = GemmControls::default();
     for (k, v) in attrs {
         if controls.parse_attr(k.as_str(), v, allow_splits, allow_splits && allow_b_kn)? {
@@ -959,7 +1039,8 @@ fn parse_plain_product_attrs(
                 }
             }
             "output_dtype" => {
-                let AttrVal::Str(_) = v else { return None };
+                let AttrVal::Str(s) = v else { return None };
+                explicit_output_dtype = Some(GemmOutputDType::from_str_name(s).ok()?);
             }
             "epilogue" => {
                 if !matches!(v, AttrVal::Str(s) if s == "plain" || s == "none") {
@@ -1008,7 +1089,14 @@ fn parse_plain_product_attrs(
     if scale_mode.is_weight_only() && b_kn {
         return None;
     }
-    Some((b_kn, gather_mode, scale_mode, first, controls))
+    Some(PlainProductAttrs {
+        b_kn,
+        gather_mode,
+        scale_mode,
+        first,
+        explicit_output_dtype,
+        controls,
+    })
 }
 
 pub(crate) const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str {
@@ -1053,48 +1141,64 @@ fn match_gemm_composite_inner(
     if node.operands.len() < min_ops || node.results.len() != 1 {
         return None;
     }
-    let (b_kn, gather_mode, scale_mode, first, controls) =
-        parse_plain_product_attrs(attrs, !grouped, true, false, allow_grouped_extras)?;
+    let PlainProductAttrs {
+        b_kn,
+        gather_mode,
+        scale_mode,
+        first,
+        explicit_output_dtype,
+        controls,
+    } = parse_plain_product_attrs(attrs, !grouped, true, false, allow_grouped_extras)?;
     let a_val = node.operands[0];
     let b_val = node.operands[1];
     let out_val = node.results[0];
     let a_shape = graph.value_shape(a_val);
     let b_shape = graph.value_shape(b_val);
     let out_shape = graph.value_shape(out_val);
+    validate_explicit_output_dtype(explicit_output_dtype, out_shape.dtype)?;
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
     if grouped {
         let offsets_val = node.operands[2];
-        let offsets_shape = graph.value_shape(offsets_val);
-        if a_shape.rank() != 2 || b_shape.rank() != 3 || offsets_shape.rank() != 1 {
+        if a_shape.rank() != 2 || b_shape.rank() != 3 {
             return None;
         }
-        let num_offsets = offsets_shape.dims[0];
-        if num_offsets < 2 {
-            return None;
-        }
-        let groups_u64 = num_offsets - 1;
+        let groups_u64 = validated_group_count(graph, offsets_val, Some((b_shape.dims[0], first)))?;
         let groups = u32::try_from(groups_u64).ok()?;
-        if b_shape.dims[0] == 0 || (!first && b_shape.dims[0] != groups_u64) {
-            return None;
-        }
         let k = a_shape.dims[1];
-        let n = if scale_mode.is_weight_only() {
-            if !matches!(mma_dtype, MmaDType::Bf16 | MmaDType::F16) {
+        let (n, sfb_val, mut idx) = if scale_mode.is_weight_only() {
+            // `plan.rs:812-822` requires BF16/F16 A and K % 32 == 0 for both weight-only modes;
+            // `weight_only_codes` owns code width and per-scale block depth (`16` vs `32`).
+            if !matches!(mma_dtype, MmaDType::Bf16 | MmaDType::F16)
+                || k == 0
+                || !k.is_multiple_of(32)
+            {
                 return None;
             }
-            let (blk, w_ok) = match scale_mode {
-                GemmScaleMode::WeightOnlyMxFp8 => {
-                    (32u64, matches!(b_shape.dtype, Dtype::F8E4M3Fn | Dtype::U8) && b_shape.dims[2] == k)
-                }
-                GemmScaleMode::WeightOnlyNvFp4 => {
-                    (16u64, b_shape.dtype == Dtype::U8 && b_shape.dims[2].checked_mul(2) == Some(k))
-                }
+            let (code_bits, scale_block) = weight_only_codes(scale_mode);
+            let packed_k_div = u64::from(8 / code_bits);
+            let scale_blk = u64::from(scale_block);
+            let sv = *node.operands.get(3)?;
+            let s_sh = graph.value_shape(sv);
+            let (w_dt_ok, sfb_dt_ok) = match scale_mode {
+                GemmScaleMode::WeightOnlyMxFp8 => (
+                    matches!(b_shape.dtype, Dtype::F8E4M3Fn | Dtype::U8),
+                    matches!(s_sh.dtype, Dtype::F8E8M0Fnu | Dtype::U8),
+                ),
+                GemmScaleMode::WeightOnlyNvFp4 => (
+                    b_shape.dtype == Dtype::U8,
+                    matches!(s_sh.dtype, Dtype::F8E4M3Fn | Dtype::U8),
+                ),
                 _ => return None,
             };
-            if !w_ok || k == 0 || !k.is_multiple_of(blk) {
+            let n = b_shape.dims[1];
+            if !w_dt_ok
+                || !sfb_dt_ok
+                || b_shape.dims[2].checked_mul(packed_k_div) != Some(k)
+                || s_sh.dims.as_slice() != [b_shape.dims[0], n, k / scale_blk]
+            {
                 return None;
             }
-            b_shape.dims[1]
+            (n, Some(sv), 4usize)
         } else {
             if a_shape.dtype != b_shape.dtype {
                 return None;
@@ -1107,28 +1211,7 @@ fn match_gemm_composite_inner(
             if bk != k {
                 return None;
             }
-            n
-        };
-        let mut idx = 3usize;
-        let sfb_val = if scale_mode.is_weight_only() {
-            let sv = *node.operands.get(idx)?;
-            idx += 1;
-            let s_sh = graph.value_shape(sv);
-            let (blk, dt_ok) = match scale_mode {
-                GemmScaleMode::WeightOnlyMxFp8 => {
-                    (32u64, matches!(s_sh.dtype, Dtype::F8E8M0Fnu | Dtype::U8))
-                }
-                GemmScaleMode::WeightOnlyNvFp4 => {
-                    (16u64, matches!(s_sh.dtype, Dtype::F8E4M3Fn | Dtype::U8))
-                }
-                _ => return None,
-            };
-            if !dt_ok || s_sh.dims.as_slice() != [b_shape.dims[0], n, k / blk] {
-                return None;
-            }
-            Some(sv)
-        } else {
-            None
+            (n, None, 3usize)
         };
         let (gather_val, m) = if gather_mode == GemmGatherMode::GatheredRows {
             let gv = *node.operands.get(idx)?;
@@ -1471,21 +1554,21 @@ fn try_fuse_matmul_inner(
             plan_gemm_launch(target, plan_req, GemmLaunchOptions::plain(plan_b_kn), plan_hooks)
         };
 
-        let acc_attempt = inplace_acc_slot.as_ref().and_then(|_| {
-            let acc_req = GemmPlanRequest { accumulate: true, ..base_req };
-            let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
-            try_plan(acc_req, eff_b_kn, acc_hooks).map(|planned| (acc_req, acc_hooks, planned, true))
-        });
-        let Some((req, hooks, (fused_planned, fused_is_split), use_inplace_acc)) =
-            acc_attempt.or_else(|| {
-                let hook_hooks = Hooks {
-                    epilogue: ce.map(|e| &e.hook.program),
-                    a: read_a,
-                    b: read_b,
-                };
-                try_plan(base_req, eff_b_kn, hook_hooks)
-                    .map(|planned| (base_req, hook_hooks, planned, false))
-            })
+        let Some(PlannedHookedGemm {
+            req,
+            hooks,
+            planned: fused_planned,
+            is_split: fused_is_split,
+            use_inplace_acc,
+        }) = plan_hooked_or_acc_gemm(
+            target,
+            base_req,
+            GemmLaunchOptions::plain(eff_b_kn),
+            read_a,
+            read_b,
+            ce,
+            inplace_acc_slot.is_some(),
+        )
         else {
             continue;
         };
@@ -1547,18 +1630,11 @@ fn try_fuse_matmul_inner(
         if let Some((tid, _)) = b_tr_node {
             region_set.insert(tid);
         }
-        let keep = compute_prologue_keep_closure(graph, index, &region_set, &operands, [ca, cb]);
-        if keep.contains(&dot_id) || ce.is_some_and(|e| e.nodes.iter().any(|n| keep.contains(n))) {
+        let Some((keep, replaced_set, replaced_nodes)) = resolve_hooked_region_nodes(
+            graph, index, dot_id, ce, &region_set, &operands, [ca, cb],
+        ) else {
             continue;
-        }
-
-        let replaced_set: HashSet<NodeId> = region_set
-            .iter()
-            .copied()
-            .filter(|nid| !keep.contains(nid))
-            .collect();
-        let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
-        replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        };
 
         // Verify CM02 cost gate strictly over boundary DRAM traffic of ACTUALLY REMOVED regions.
         let mut saved_seconds = 0.0;
@@ -1624,27 +1700,10 @@ fn try_fuse_matmul_inner(
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
         ];
         mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
-        if use_inplace_acc {
-            accumulate_in_place(&mut attrs);
-        } else if let Some(e) = ce {
-            push_epilogue_hook_attrs(
-                &mut attrs,
-                index,
-                e,
-                &[mm.m, mm.n],
-                req.output_dtype,
-                &fused_planned,
-                fused_is_split,
-                &operands,
-                &replaced_set,
-            );
-        }
-        if let Some(a) = ca.filter(|_| !a_is_identity) {
-            attrs.push(("prologue_a".to_owned(), AttrVal::Str(a.hook.program.canonical())));
-        }
-        if let Some(b) = cb.filter(|_| !b_is_identity) {
-            attrs.push(("prologue_b".to_owned(), AttrVal::Str(b.hook.program.canonical())));
-        }
+        push_product_hook_attrs(
+            &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,
+            &[mm.m, mm.n], req.output_dtype, &fused_planned, fused_is_split, &operands, &replaced_set,
+        );
 
         let n_rep = replaced_nodes.len();
         let hook_count = u8::from(use_a) + u8::from(use_b) + u8::from(use_e);
@@ -2072,15 +2131,17 @@ const fn is_fusible_hook_op(op: &Op) -> bool {
     )
 }
 
-/// Computes the transitive closure of `region_set` nodes that must remain live because they are
-/// referenced by external users, graph outputs, or any operand of the fused replacement.
-fn compute_prologue_keep_closure(
+/// Computes the transitive keep closure of `region_set` and returns `(keep, replaced_set,
+/// topo_sorted_replaced_nodes)` when neither `anchor` nor any epilogue node is forced live.
+fn resolve_hooked_region_nodes(
     graph: &Graph,
     index: &GraphIndex,
+    anchor: NodeId,
+    ce: Option<&EpilogueCapture>,
     region_set: &HashSet<NodeId>,
     operands: &[SlotShape],
     prologues: [Option<&PrologueCapture>; 2],
-) -> HashSet<NodeId> {
+) -> Option<(HashSet<NodeId>, HashSet<NodeId>, Vec<NodeId>)> {
     let mut keep: HashSet<NodeId> = HashSet::new();
     let mut keep_q: VecDeque<NodeId> = VecDeque::new();
     for op_slot in operands {
@@ -2111,7 +2172,84 @@ fn compute_prologue_keep_closure(
             }
         }
     }
-    keep
+    if keep.contains(&anchor) || ce.is_some_and(|e| e.nodes.iter().any(|n| keep.contains(n))) {
+        return None;
+    }
+    let replaced_set: HashSet<NodeId> = region_set
+        .iter()
+        .copied()
+        .filter(|nid| !keep.contains(nid))
+        .collect();
+    let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    Some((keep, replaced_set, replaced_nodes))
+}
+
+struct PlannedHookedGemm<'a> {
+    req: GemmPlanRequest,
+    hooks: Hooks<'a>,
+    planned: PlannedGemmKernel,
+    is_split: bool,
+    use_inplace_acc: bool,
+}
+
+fn plan_hooked_or_acc_gemm<'a>(
+    target: NvidiaTargetFacts,
+    base_req: GemmPlanRequest,
+    launch_opts: GemmLaunchOptions,
+    read_a: Option<Read<'a>>,
+    read_b: Option<Read<'a>>,
+    ce: Option<&'a EpilogueCapture>,
+    try_inplace_acc: bool,
+) -> Option<PlannedHookedGemm<'a>> {
+    if try_inplace_acc {
+        let acc_req = GemmPlanRequest { accumulate: true, ..base_req };
+        let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
+        if let Some((planned, is_split)) = plan_gemm_launch(target, acc_req, launch_opts, acc_hooks) {
+            return Some(PlannedHookedGemm {
+                req: acc_req,
+                hooks: acc_hooks,
+                planned,
+                is_split,
+                use_inplace_acc: true,
+            });
+        }
+    }
+    let hooks = Hooks { epilogue: ce.map(|e| &e.hook.program), a: read_a, b: read_b };
+    let (planned, is_split) = plan_gemm_launch(target, base_req, launch_opts, hooks)?;
+    Some(PlannedHookedGemm { req: base_req, hooks, planned, is_split, use_inplace_acc: false })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_product_hook_attrs(
+    attrs: &mut Vec<(String, AttrVal)>,
+    index: &GraphIndex,
+    use_inplace_acc: bool,
+    ce: Option<&EpilogueCapture>,
+    ca: Option<&PrologueCapture>,
+    a_is_identity: bool,
+    cb: Option<&PrologueCapture>,
+    b_is_identity: bool,
+    out_dims: &[u64],
+    out_dtype: GemmOutputDType,
+    fused_planned: &PlannedGemmKernel,
+    fused_is_split: bool,
+    operands: &[SlotShape],
+    replaced_set: &HashSet<NodeId>,
+) {
+    if use_inplace_acc {
+        accumulate_in_place(attrs);
+    } else if let Some(e) = ce {
+        push_epilogue_hook_attrs(
+            attrs, index, e, out_dims, out_dtype, fused_planned, fused_is_split, operands, replaced_set,
+        );
+    }
+    if let Some(a) = ca.filter(|_| !a_is_identity) {
+        attrs.push(("prologue_a".to_owned(), AttrVal::Str(a.hook.program.canonical())));
+    }
+    if let Some(b) = cb.filter(|_| !b_is_identity) {
+        attrs.push(("prologue_b".to_owned(), AttrVal::Str(b.hook.program.canonical())));
+    }
 }
 
 /// Computes the net standalone time (launch + boundary DRAM minus severed side penalties) saved
@@ -2255,7 +2393,7 @@ fn try_fuse_existing_product(
 ) -> Option<Replacement> {
     let grouped = matches!(kind, GemmKernelKind::GroupedGmm);
     let node = graph.node(node_id);
-    if node.results.len() != 1 {
+    if node.results.len() != 1 || has_duplicate_attrs(orig_attrs) {
         return None;
     }
 
@@ -2392,10 +2530,7 @@ fn try_fuse_existing_product(
     let b_sh = graph.value_shape(node.operands[1]);
     let out_val = node.results[0];
     let out_sh = graph.value_shape(out_val);
-    let bare_out_dtype = wire_to_gemm_out_dtype(out_sh.dtype)?;
-    if explicit_output_dtype.is_some_and(|dt| dt != bare_out_dtype) {
-        return None;
-    }
+    let bare_out_dtype = validate_explicit_output_dtype(explicit_output_dtype, out_sh.dtype)?;
 
     let read_a_owned = match prologue_a {
         None => None,
@@ -2449,14 +2584,8 @@ fn try_fuse_existing_product(
         if a_sh.rank() != 2 || b_sh.rank() != 3 || a_sh.dims[0] == 0 || b_sh.dims[0] == 0 {
             return None;
         }
-        let off_sh = graph.value_shape(node.operands[2 + past]);
-        if off_sh.rank() != 1 || off_sh.dims[0] < 2 {
-            return None;
-        }
-        let g_off = off_sh.dims[0] - 1;
-        if !first && b_sh.dims[0] != g_off {
-            return None;
-        }
+        let g_val =
+            validated_group_count(graph, node.operands[2 + past], Some((b_sh.dims[0], first)))?;
         let gather_op_idx = past
             + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                 5usize
@@ -2475,7 +2604,7 @@ fn try_fuse_existing_product(
             a_sh.dims[0]
         };
         let w_n = b_sh.dims[1 + usize::from(b_kn)].checked_mul(u64::from(b_parts))?;
-        (m_val, w_n, raw_k, g_off)
+        (m_val, w_n, raw_k, g_val)
     } else {
         if a_sh.rank() != 2 || b_sh.rank() != 2 {
             return None;
@@ -2669,17 +2798,11 @@ fn try_fuse_existing_product(
         } else {
             base_operands.clone()
         };
-        let keep = compute_prologue_keep_closure(graph, index, &region_set, &probe_operands, [ca, cb]);
-        if keep.contains(&node_id) || ce.is_some_and(|e| e.nodes.iter().any(|n| keep.contains(n))) {
+        let Some((keep, replaced_set, replaced_nodes)) = resolve_hooked_region_nodes(
+            graph, index, node_id, ce, &region_set, &probe_operands, [ca, cb],
+        ) else {
             continue;
-        }
-        let replaced_set: HashSet<NodeId> = region_set
-            .iter()
-            .copied()
-            .filter(|nid| !keep.contains(nid))
-            .collect();
-        let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
-        replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        };
 
         let inplace_acc_slot = ce.and_then(|e| {
             if e.hook.outputs.len() == 1
@@ -2701,22 +2824,21 @@ fn try_fuse_existing_product(
         });
 
         let base_req = GemmPlanRequest { output_dtype: primary_out_dtype, ..bare_req };
-        let acc_attempt = inplace_acc_slot.as_ref().and_then(|_| {
-            let acc_req = GemmPlanRequest { accumulate: true, ..base_req };
-            let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
-            plan_gemm_launch(target, acc_req, launch_opts, acc_hooks)
-                .map(|planned| (acc_req, acc_hooks, planned, true))
-        });
-        let Some((fused_req, fused_hooks, (fused_planned, fused_is_split), use_inplace_acc)) =
-            acc_attempt.or_else(|| {
-                let hook_hooks = Hooks {
-                    epilogue: ce.map(|e| &e.hook.program),
-                    a: read_a,
-                    b: read_b,
-                };
-                plan_gemm_launch(target, base_req, launch_opts, hook_hooks)
-                    .map(|planned| (base_req, hook_hooks, planned, false))
-            })
+        let Some(PlannedHookedGemm {
+            req: fused_req,
+            hooks: fused_hooks,
+            planned: fused_planned,
+            is_split: fused_is_split,
+            use_inplace_acc,
+        }) = plan_hooked_or_acc_gemm(
+            target,
+            base_req,
+            launch_opts,
+            read_a,
+            read_b,
+            ce,
+            inplace_acc_slot.is_some(),
+        )
         else {
             continue;
         };
@@ -2799,27 +2921,10 @@ fn try_fuse_existing_product(
                 AttrVal::I64(i64::from(controls.requested_splits)),
             ));
         }
-        if use_inplace_acc {
-            accumulate_in_place(&mut attrs);
-        } else if let Some(e) = ce {
-            push_epilogue_hook_attrs(
-                &mut attrs,
-                index,
-                e,
-                &[m_raw, n_raw],
-                primary_out_dtype,
-                &fused_planned,
-                fused_is_split,
-                &operands,
-                &replaced_set,
-            );
-        }
-        if let Some(a) = ca.filter(|_| !a_is_identity) {
-            attrs.push(("prologue_a".to_owned(), AttrVal::Str(a.hook.program.canonical())));
-        }
-        if let Some(b) = cb.filter(|_| !b_is_identity) {
-            attrs.push(("prologue_b".to_owned(), AttrVal::Str(b.hook.program.canonical())));
-        }
+        push_product_hook_attrs(
+            &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,
+            &[m_raw, n_raw], primary_out_dtype, &fused_planned, fused_is_split, &operands, &replaced_set,
+        );
 
         let n_rep = replaced_nodes.len();
         let hook_count = u8::from(use_a) + u8::from(use_b) + u8::from(use_e);
@@ -2861,7 +2966,12 @@ fn try_fuse_grouped_tgmm(
     if node.results.len() != 1 {
         return None;
     }
-    let (_, gather_mode, _, _, mut controls) = parse_plain_product_attrs(attrs, true, false, true, false)?;
+    let PlainProductAttrs {
+        gather_mode,
+        explicit_output_dtype,
+        mut controls,
+        ..
+    } = parse_plain_product_attrs(attrs, true, false, true, false)?;
     let expected_ops = match gather_mode {
         GemmGatherMode::None => 3,
         GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredRows => 4,
@@ -2876,23 +2986,21 @@ fn try_fuse_grouped_tgmm(
 
     let (a_val, b_val, offsets_val) = (node.operands[0], node.operands[1], node.operands[2]);
     let out_val = node.results[0];
-    let (a_shape, b_shape, offsets_shape, out_shape) = (
+    let (a_shape, b_shape, out_shape) = (
         graph.value_shape(a_val),
         graph.value_shape(b_val),
-        graph.value_shape(offsets_val),
         graph.value_shape(out_val),
     );
     if a_shape.dtype != b_shape.dtype
         || a_shape.rank() != 2
         || b_shape.rank() != 2
-        || offsets_shape.rank() != 1
         || out_shape.rank() != 3
-        || offsets_shape.dims[0] < 2
     {
         return None;
     }
+    let groups_u64 = validated_group_count(graph, offsets_val, None)?;
+    validate_explicit_output_dtype(explicit_output_dtype, out_shape.dtype)?;
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
-    let groups_u64 = offsets_shape.dims[0] - 1;
     let groups = u32::try_from(groups_u64).ok()?;
     let (n, k) = (a_shape.dims[1], b_shape.dims[1]);
     let m = match gather_mode {
