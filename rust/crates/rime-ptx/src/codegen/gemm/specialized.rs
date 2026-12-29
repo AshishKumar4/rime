@@ -24,10 +24,10 @@ use crate::codegen::prefetch::{
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, StageLayout, TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32,
-    emit_epilogue_store_f32, emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem,
-    emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst_major,
-    legalize_gemm_isa_request,
+    PlannedGemmKernel, StageLayout, TileRowSource, TmaLoadCluster, emit_epilogue_elem_f32,
+    emit_epilogue_load_f32, emit_epilogue_store_f32, emit_stage_kn_b_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
+    format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -277,7 +277,7 @@ fn emit_spec_tma_load(
     if let Some(a_swz) = cfg.a_km_swz {
         emit_tma_kn_b_atoms(
             body, cfg.dtype, a_swz, plan.tile_k, plan.tile_m, cfg.a_tmap, sbase,
-            "%r_arow", "%r_kcoord", cfg.batch_coord, ("", "0"), bar, false, None,
+            "%r_arow", "%r_kcoord", cfg.batch_coord, ("", "0"), bar, false, TmaLoadCluster::Local,
         );
     } else {
         emit_single_tma_atoms(
@@ -291,7 +291,7 @@ fn emit_spec_tma_load(
             body.push(format!("add.u32 %r_bbase, {sbase}, {b_off};"));
             emit_tma_kn_b_atoms(
                 body, cfg.dtype, b_swz, plan.tile_k, plan.tile_n, b_tmap, "%r_bbase",
-                "%r_bcol", "%r_kcoord", cfg.batch_coord, ("", "0"), bar, false, None,
+                "%r_bcol", "%r_kcoord", cfg.batch_coord, ("", "0"), bar, false, TmaLoadCluster::Local,
             );
         } else {
             emit_single_tma_atoms(

@@ -1729,7 +1729,6 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
         };
 
-        let base = base_stage4_req();
         let m_tok = 200usize;
         let (m_a, m_src) = (220usize, 230usize);
         let offsets = [0i32, 37, 37, 130, 200];
@@ -1757,18 +1756,7 @@ mod tests {
         ] {
             let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             facts.multiprocessors = 2;
-            let req = GemmPlanRequest {
-                kind: GemmKernelKind::GroupedTgmm,
-                output_dtype: GemmOutputDType::F32,
-                gather_mode,
-                m: m_tok as u32,
-                n: n as u32,
-                k: k as u32,
-                groups: groups as u32,
-                uses_pdl: false,
-                requested_splits: splits,
-                ..base
-            };
+            let req = test_tgmm_f32_req(m_tok, n, k, groups, gather_mode, splits);
             let spec = test_grouped_spec(target_sm, req);
             let case = format!("{target_sm:?} {n}x{k} {gather_mode:?} sp={splits}");
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap_or_else(|e| panic!("{case}: {e:?}"));
@@ -1851,6 +1839,28 @@ mod tests {
         }
     }
 
+    fn test_tgmm_f32_req(
+        m_tok: usize,
+        n: usize,
+        k: usize,
+        groups: usize,
+        gather_mode: GemmGatherMode,
+        splits: u32,
+    ) -> GemmPlanRequest {
+        GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            output_dtype: GemmOutputDType::F32,
+            gather_mode,
+            m: m_tok as u32,
+            n: n as u32,
+            k: k as u32,
+            groups: groups as u32,
+            uses_pdl: false,
+            requested_splits: splits,
+            ..base_stage4_req()
+        }
+    }
+
     fn test_grouped_spec(
         target_sm: TargetSm,
         req: GemmPlanRequest,
@@ -1872,7 +1882,6 @@ mod tests {
         };
         let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
         facts.multiprocessors = 2;
-        let base = base_stage4_req();
         let m_tok = 200usize;
         let offsets = [0i32, 37, 37, 130, 200];
         let groups = offsets.len() - 1;
@@ -1882,17 +1891,7 @@ mod tests {
                 .collect()
         };
         for &(n_dim, k_dim, splits) in cases {
-            let req = GemmPlanRequest {
-                kind: GemmKernelKind::GroupedTgmm,
-                output_dtype: GemmOutputDType::F32,
-                m: m_tok as u32,
-                n: n_dim as u32,
-                k: k_dim as u32,
-                groups: groups as u32,
-                uses_pdl: false,
-                requested_splits: splits,
-                ..base
-            };
+            let req = test_tgmm_f32_req(m_tok, n_dim, k_dim, groups, GemmGatherMode::None, splits);
             let spec = test_grouped_spec(target_sm, req);
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
             let plan = plan_grouped_tgmm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
@@ -1974,7 +1973,6 @@ mod tests {
         b.output(normed, Dtype::Bf16).unwrap();
         let prog = b.finish().unwrap();
 
-        let base = base_stage4_req();
         let m_tok = 96usize;
         let offsets = [0i32, 29, 29, 96];
         let groups = offsets.len() - 1;
@@ -1991,17 +1989,7 @@ mod tests {
         ] {
             let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             facts.multiprocessors = 2;
-            let req = GemmPlanRequest {
-                kind: GemmKernelKind::GroupedTgmm,
-                output_dtype: GemmOutputDType::F32,
-                m: m_tok as u32,
-                n: n_dim as u32,
-                k: k_dim as u32,
-                groups: groups as u32,
-                uses_pdl: false,
-                requested_splits: 1,
-                ..base
-            };
+            let req = test_tgmm_f32_req(m_tok, n_dim, k_dim, groups, GemmGatherMode::None, 1);
             let spec = test_grouped_spec(target_sm, req);
             let read = Read { stored: Stored::Elements(MmaDType::Bf16), program: &prog };
             let hooks = if hook_a {
@@ -13316,6 +13304,19 @@ mod tests {
                 db[c * dk + k] = if c < 64 { 0.5 } else { 1.5 } * if k % 2 == 0 { 1.0 } else { -0.5 };
             }
         }
+        let tma2d = |buf: usize, rows: usize, cols: usize, exp: &crate::codegen::abi::ExpectedTmaSpec| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    box_rows: exp.box_dim[1],
+                    box_cols: exp.box_dim[0],
+                    elem_bytes: 2,
+                }),
+                exp.swizzle,
+            )
+        };
         let d_exp_a = &direct_dense_k.formal_abi.tma_expectations[0];
         let d_exp_b = &direct_dense_k.formal_abi.tma_expectations[1];
         let d_res = run_ptx_grid(
@@ -13324,34 +13325,8 @@ mod tests {
             direct_dense_k.threads_per_block,
             direct_dense_k.smem_bytes,
             &[
-                (
-                    "tmap_a",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 0,
-                            rows: dm as u32,
-                            cols: dk as u32,
-                            box_rows: d_exp_a.box_dim[1],
-                            box_cols: d_exp_a.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        d_exp_a.swizzle,
-                    ),
-                ),
-                (
-                    "tmap_b",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 1,
-                            rows: dn as u32,
-                            cols: dk as u32,
-                            box_rows: d_exp_b.box_dim[1],
-                            box_cols: d_exp_b.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        d_exp_b.swizzle,
-                    ),
-                ),
+                ("tmap_a", tma2d(0, dm, dk, d_exp_a)),
+                ("tmap_b", tma2d(1, dn, dk, d_exp_b)),
                 out_bound(&direct_dense_k, 2, dm as u32, dn as u32, 4),
                 ("p_m", ParamVal::U32(dm as u32)),
                 ("p_n", ParamVal::U32(dn as u32)),
@@ -13429,20 +13404,7 @@ mod tests {
             g4_gmm_k.threads_per_block,
             g4_gmm_k.smem_bytes,
             &[
-                (
-                    "tmap_a",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 0,
-                            rows: gm_src as u32,
-                            cols: gk as u32,
-                            box_rows: g4_a_exp.box_dim[1],
-                            box_cols: g4_a_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        g4_a_exp.swizzle,
-                    ),
-                ),
+                ("tmap_a", tma2d(0, gm_src, gk, g4_a_exp)),
                 (
                     "tmap_w",
                     ParamVal::Swizzled(

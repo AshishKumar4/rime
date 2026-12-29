@@ -3753,12 +3753,12 @@ private theorem derive_blackwell_dc_tile_cluster_spec
   intro max_tn hmax_tn
   apply WP.spec_bind (blackwell_select_raw_tile_spec { req with scale_mode := gsm } facts)
   rintro ⟨tm, tn, raw_cg⟩ ⟨hcg_12, hcg_nd⟩
-  dsimp only at hcg_12 hcg_nd
+  dsimp only at hcg_12 hcg_nd ⊢
   by_cases htn0 : tn = 0#u32
-  · rw [ite_eq_left htn0, WP.spec_ok]; trivial
+  · rw [ite_eq_left htn0]; exact (WP.spec_ok _).mpr trivial
   rw [ite_eq_right htn0]
   by_cases htn_max : tn > max_tn
-  · rw [ite_eq_left htn_max, WP.spec_ok]; trivial
+  · rw [ite_eq_left htn_max]; exact (WP.spec_ok _).mpr trivial
   rw [ite_eq_right htn_max]
   have htn_pos : tn.val > 0 := by scalar_tac
   have htn_le256 : tn.val ≤ 256 := by
@@ -7012,7 +7012,15 @@ private theorem blackwell_epilogue_smem_box_spec
                                  if i7 > 0#u32 then ok (i7, i8, i9)
                                  else codegen.gemm.plan.blackwell_ep_try_row out_row_bytes seg_bytes ep_rows avail_smem 32#u32 want_double
                                else codegen.gemm.plan.blackwell_ep_try_row out_row_bytes seg_bytes ep_rows avail_smem 32#u32 want_double
-                           else ok (i4, i5, i6)
+                           else do
+                             let b8 ← match god with
+                               | .F32 => ok true | .Bf16 => ok true | .F16 => ok true
+                               | .F8E4M3 => ok false | .MxFp8 => ok false | .NvFp4 => ok false
+                             if b8 = true then do
+                               let (i7, i8, i9) ← codegen.gemm.plan.blackwell_ep_try_row out_row_bytes seg_bytes ep_rows avail_smem 64#u32 want_double
+                               if i7 > 0#u32 then ok (i7, i8, i9)
+                               else codegen.gemm.plan.blackwell_ep_try_row out_row_bytes seg_bytes ep_rows avail_smem 32#u32 want_double
+                             else codegen.gemm.plan.blackwell_ep_try_row out_row_bytes seg_bytes ep_rows avail_smem 32#u32 want_double
                          else do
                            let b7 ← match god with
                              | .F32 => ok true | .Bf16 => ok true | .F16 => ok true
@@ -8897,6 +8905,9 @@ private theorem plan_gemm_rows_cluster_spec (req : codegen.gemm.plan.GemmPlanReq
           · simp only [↓reduceIte]
             by_cases hpc : facts.portable_cluster_ctas ≥ 2#u32
             · simp only [hpc, ↓reduceIte]
+              have hreq_eq : { req with kind := req.kind } = req := by cases req; rfl
+              have hfacts_eq : { facts with family := facts.family } = facts := by cases facts; rfl
+              rw [hreq_eq, hfacts_eq]
               exact plan_gemm_rows_cluster_once_spec req facts rows 2#u32
                 hm hn hk hpdl hclc hgrp hnot_gemv hnot_merge hnot_wo hminor hboth
             · simp only [hpc, ↓reduceIte, WP.spec_ok]
