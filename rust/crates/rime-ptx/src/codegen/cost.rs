@@ -704,6 +704,9 @@ fn gemm_chains(
             && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(*req, *plan);
         let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan)
             || crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
+        let is_bs_ring = !direct_wo
+            && req.scale_mode.is_block_scaled()
+            && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let mut fenced = 0.0;
         let mut settles = false;
         for (_is_a, tma, raw, rows, gathered) in [
@@ -720,8 +723,20 @@ fn gemm_chains(
                 };
                 fenced += steps * f64::from(rows) * (stored + placed);
             } else if gathered {
+                settles = true;
                 fenced += steps * f64::from(rows) * placed;
             }
+        }
+        if is_bs_ring {
+            settles = true;
+            let sf_b = f64::from(crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
+                *req,
+                family,
+                plan.uses_tma,
+                plan.tile_n,
+                plan.tile_k,
+            ));
+            fenced += steps * sf_b;
         }
         Some((fenced, settles))
     };
@@ -742,7 +757,10 @@ fn gemm_chains(
                 // issues both an acquire fence (after `cp.async`) and a release fence (after settle).
                 let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
                 let direct_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
-                let fences_per_step = if direct_wo || direct_wasa { 1.0 } else { 2.0 };
+                let direct_aux = direct_wo
+                    || direct_wasa
+                    || (plan.uses_tma && plan.b_uses_tma);
+                let fences_per_step = if direct_aux { 1.0 } else { 2.0 };
                 let prod_copy_bytes = if direct_wo {
                     steps * f64::from(plan.tile_n) * weight_bytes(req.scale_mode, plan.tile_k)
                 } else {
@@ -1533,7 +1551,18 @@ fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f
     } else {
         1.0
     };
-    f64::from(a_rows) * row + f64::from(plan.tile_n) * b_copies * weight
+    let sf_b = if req.scale_mode.is_block_scaled() {
+        f64::from(crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
+            *req,
+            plan.exec_family(),
+            plan.uses_tma,
+            plan.tile_n,
+            plan.tile_k,
+        ))
+    } else {
+        0.0
+    };
+    f64::from(a_rows) * row + f64::from(plan.tile_n) * b_copies * weight + sf_b
 }
 
 /// Weight expansion in build_gmm_weight_only and the vector dot loops.
@@ -1875,16 +1904,39 @@ fn gemm_work(
         producer_work.shared_bytes = w_elems * element + packed_ring_smem;
         producer_work.l2_bytes = b_lying;
     } else if tcgen05_wasa {
-        // `weight_only::build_tcgen05_block_scaled_was_a`: 64-thread W+sfa + 32-thread X+sfb
-        // direct global -> swizzled SMEM loaders with zero decode ALU and native FP4/FP8 MMA.
-        // Scale-plane global/L2 traffic is already folded into `a_lying` and `b_lying` via `a_row`/`b_row`,
+        // `weight_only::build_tcgen05_block_scaled_was_a`: Role 0 (64 threads) loads W+sfa and
+        // Role 1 (32 threads) loads X+sfb concurrently into swizzled SMEM with zero decode ALU.
+        // Scale-plane global/L2 traffic is already folded into `a_lying`/`b_lying` via `a_row`/`b_row`,
         // and the FP32 SMEM transpose epilogue is accounted once by `blackwell_drain_kind`.
-        let sf_b = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
-            * 1024.0;
+        let sf_half = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
+            * 512.0;
         let row_b = f64::from(plan.tile_k) * element;
-        copier_threads = 64;
-        producer_work.shared_bytes = steps * (f64::from(plan.tile_m + plan.tile_n) * row_b + sf_b);
-        producer_work.l2_bytes = a_lying + b_lying;
+        for (threads, smem_b, l2_b) in [
+            (64u32, steps * (f64::from(plan.tile_n) * row_b + sf_half), b_lying),
+            (32u32, steps * (f64::from(plan.tile_m) * row_b + sf_half), a_lying),
+        ] {
+            let op_work = Work {
+                shared_bytes: smem_b,
+                l2_bytes: l2_b,
+                ..Work::default()
+            };
+            if let Some(ch) = staged_producer_chain(
+                facts,
+                programs,
+                resident,
+                &op_work,
+                StagedProducerParams {
+                    cta_threads: plan.threads_per_block,
+                    copier_threads: threads,
+                    copier_ilp,
+                    l1_stall_ops: 0.0,
+                    l2_stall_ops: 0.0,
+                    inline_consumer: false,
+                },
+            ) {
+                extra_prod_chains.push(ch);
+            }
+        }
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
         let codes = steps * f64::from(plan.tile_n * plan.tile_k * warps_m);
@@ -2284,6 +2336,49 @@ fn gemm_work(
                 moved = 0.5 * (copied_op_bytes + extra_l2_bytes);
             }
             _ => {}
+        }
+    } else if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && !req.kind.is_tgmm() {
+        // `ring.rs::L_AUX_K` runs 64 threads for gathered-A software staging (`a_copied`) and/or
+        // block-scale panel packing (`is_block_scaled_in`) on unhooked TMA `tcgen05` rings.
+        let a_copied = matches!(req.kind, GemmKernelKind::GroupedGmm)
+            && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
+            && plan.uses_tma
+            && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(*req, *plan);
+        let is_bs = req.scale_mode.is_block_scaled();
+        if a_copied || is_bs {
+            let local_a_smem = if a_copied {
+                steps * f64::from(a_rows / cta_div) * f64::from(plan.tile_k) * element
+            } else {
+                0.0
+            };
+            let sf_smem = if is_bs {
+                steps
+                    * f64::from(crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
+                        *req,
+                        family,
+                        plan.uses_tma,
+                        plan.tile_n,
+                        plan.tile_k,
+                    ))
+            } else {
+                0.0
+            };
+            let sf_l2 = if is_bs {
+                let sf_a = if a_copied {
+                    0.0
+                } else {
+                    (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * sf_row(req.k)
+                };
+                let sf_b = tiles_m as f64 * f64::from(req.n) * sf_row(req.k);
+                sf_a + sf_b
+            } else {
+                0.0
+            };
+            copier_threads = settle_threads_for(family);
+            producer_work.shared_bytes = local_a_smem + sf_smem;
+            producer_work.l2_bytes = (if a_copied { a_lying } else { 0.0 }) + sf_l2;
+            producer_work.integer_operations =
+                (local_a_smem / 16.0) * 6.0 + (sf_smem / 4.0) * 4.0;
         }
     }
     // Non-split Blackwell epilogue SMEM/LSU transfers (split-K reductions are accounted once per
@@ -3676,14 +3771,33 @@ fn rank_dense_gemm_tiles_pass(
     } else {
         match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let mut ms = if crate::codegen::gemm::plan::block_scaled_was_a_eligible(
+            let wasa_eligible = crate::codegen::gemm::plan::block_scaled_was_a_eligible(
                 req, *facts, b_layout.0, b_layout.1,
-            ) {
+            );
+            let wasa_pin_ok = (req.requested_tile_n == 0 || req.requested_tile_n == 128)
+                && (req.requested_tile_k == 0
+                    || (req.dtype.is_block_scaled_fp4() && matches!(req.requested_tile_k, 128 | 256))
+                    || (!req.dtype.is_block_scaled_fp4() && req.requested_tile_k == 128));
+            let active_g = req.groups.min(req.m).max(1);
+            let m_per_g = req.m.div_ceil(active_g);
+            let mut ms = if wasa_eligible && wasa_pin_ok && !part_rows_only && m_per_g <= 64 {
+                // At `m_per_g <= 64`, `tile_m = 128` reduces zero M-tiles while adding 2x-32x row
+                // padding and dropping residency to 1 CTA/SM; rank W-as-A tiles in pass 1 and keep
+                // M128/M256 available via `part_rows_only` or explicit pins.
+                has_part_rows = true;
+                if m_per_g <= 16 {
+                    vec![16, 32]
+                } else {
+                    vec![16, 32, 64]
+                }
+            } else if wasa_eligible {
                 vec![16, 32, 64, 128]
             } else {
                 vec![64, 128]
             };
-            if !underfilled_bw_2cta || part_rows_only {
+            if (!underfilled_bw_2cta && !(wasa_eligible && wasa_pin_ok && !part_rows_only && m_per_g <= 64))
+                || part_rows_only
+            {
                 ms.push(256);
             } else {
                 has_part_rows = true;

@@ -11685,8 +11685,19 @@ mod tests {
         let (mkern, mplan, mbufs) = run_wo_gmm(
             TargetSm::Sm103a, facts, mreq, false, (&ma, mw_codes.clone(), &moff, mw_scales.clone()), None,
         );
-        assert_eq!((mplan.tile_m, mplan.tile_n, mplan.tile_k), (16, 128, 128));
+        assert_eq!((mplan.tile_m, mplan.tile_n), (16, 128));
+        assert!(matches!(mplan.tile_k, 64 | 128), "unexpected mxfp8_w tile_k: {}", mplan.tile_k);
         assert!(super::plan::is_weight_only_tcgen05(mreq, mplan));
+        // Explicit `requested_tile_k = 128` exercises `K = 192` (`K % tile_k != 0`) tail handling.
+        let (_, mplan_k128, mbufs_k128) = run_wo_gmm(
+            TargetSm::Sm103a,
+            facts,
+            GemmPlanRequest { requested_tile_k: 128, ..mreq },
+            false,
+            (&ma, mw_codes.clone(), &moff, mw_scales.clone()),
+            None,
+        );
+        assert_eq!((mplan_k128.tile_m, mplan_k128.tile_n, mplan_k128.tile_k), (16, 128, 128));
         assert!(mkern.symbol.starts_with("rime_gmm_bf16_"), "{}", mkern.symbol);
         let m512 = plan_grouped_gmm_with_facts(
             GroupedGemmSpec {
@@ -11802,7 +11813,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mxfp8_k192_k.formal_abi.tma_expectations.len(), 2);
-        let mgot = read_f32s(&mbufs[4]);
+        let mgot_auto = read_f32s(&mbufs[4]);
+        let mgot_k128 = read_f32s(&mbufs_k128[4]);
         for row in [0usize, 4, 5, 11, 12, 17] {
             let eg = (0..mg).find(|&e| (row as i32) >= moff[e] && (row as i32) < moff[e + 1]).unwrap();
             for col in [0usize, 31, 63, 64, 95] {
@@ -11814,11 +11826,13 @@ mod tests {
                     want += ma[row * mk + p] * wq;
                 }
                 let tol = 1e-2f32.max(want.abs() * 1e-3);
-                assert!(
-                    (mgot[row * mn + col] - want).abs() <= tol,
-                    "tcgen05 mxfp8_w n128 k192 n96 g1024 mismatch at ({row},{col}): got {} want {want}",
-                    mgot[row * mn + col]
-                );
+                for (label, mgot) in [("auto", &mgot_auto), ("k128", &mgot_k128)] {
+                    assert!(
+                        (mgot[row * mn + col] - want).abs() <= tol,
+                        "tcgen05 mxfp8_w n128 k192 n96 g1024 {label} mismatch at ({row},{col}): got {} want {want}",
+                        mgot[row * mn + col]
+                    );
+                }
             }
         }
 
