@@ -4132,15 +4132,16 @@ fn emit_key_sources(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
 /// Exact count of 32-bit scalar registers live across `mbarrier.try_wait` in a paged TMA loader warp
 /// (loop/ring/page-coord state plus 2 regs per 64-bit pointer), bounding the pre-wait `%r_kv_pg` bank
 /// inside `loader_regs` without spilling `setmaxnreg.dec` producer warpgroups.
-const fn loader_live_regs(persistent: bool, split_kv_d256: bool, rounds: bool, has_sources: bool) -> u32 {
+const fn loader_live_regs(persistent: bool, split_kv_ring: bool, rounds: bool, has_sources: bool) -> u32 {
     // Common live state: smem32, kv, kv_end, stage, phase, loads, table_last, kv_head, kv_in, kv_pidx, bar, parity (12)
     // plus rd_pages (2) and TMA descriptor/table pointers.
     if persistent {
         // One tmap (2) + rd_pages_base (2) + rd_kv_lens_base (2) + batch/stride/total/table_cols/reach/seq_q/pf_len (7).
         12 + 8 + 7 + if has_sources { 4 } else { 0 }
     } else {
-        // Both tmap_k and tmap_v (4) + optional split-V ring (2) / double-walk (3).
-        12 + 6 + if split_kv_d256 { 2 } else { 0 } + if rounds { 3 } else { 0 }
+        // Both tmap_k and tmap_v (4) + split/values_ring bar & addr regs (4: empty_bar, vfull_bar, vempty_bar, v_addr)
+        // + optional double-walk (3).
+        12 + 6 + if split_kv_ring { 4 } else { 0 } + if rounds { 3 } else { 0 }
     }
 }
 
@@ -4159,7 +4160,13 @@ enum KeyPagePrefetch {
     MultiPage { prefetched: u32 },
 }
 
-fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32, loader_regs: u32, live_regs: u32) -> KeyPagePrefetch {
+fn key_tile_page_prefetch(
+    spec: &AttentionCodegenSpec,
+    rows: u32,
+    loader_regs: u32,
+    live_regs: u32,
+    shared_kv_loader: bool,
+) -> KeyPagePrefetch {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return KeyPagePrefetch::None;
     };
@@ -4172,7 +4179,15 @@ fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32, loader_regs: u
         if pages.size > rows { KeyPagePrefetch::CarrySinglePage } else { KeyPagePrefetch::SinglePage }
     } else {
         let bank = loader_regs.saturating_sub(live_regs).max(1);
-        KeyPagePrefetch::MultiPage { prefetched: n_pages.min(bank) }
+        if n_pages <= bank {
+            KeyPagePrefetch::MultiPage { prefetched: n_pages }
+        } else {
+            // On a shared K+V loader warp, all hoisted `%r_kv_pg*` stay live across K's rolled tail loop
+            // for V's reuse, overlapping with `%r_kv_at`, `%r_kv_dst`, and `%r_kv_page`.
+            let tail_overlap = if shared_kv_loader { 3 } else { 0 };
+            let prefetched = loader_regs.saturating_sub(live_regs + tail_overlap).max(1);
+            KeyPagePrefetch::MultiPage { prefetched: n_pages.min(prefetched) }
+        }
     }
 }
 
@@ -5768,6 +5783,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             spec.block_kv,
             loader_regs,
             loader_live_regs(persistent, split_kv_d256, rounds, has_sources),
+            !persistent,
         )
     } else {
         KeyPagePrefetch::None
@@ -7384,13 +7400,15 @@ fn build_blackwell_tcgen05_attn_kernel(
                 body.push(format!("mul.f32 {sr}, {sr}, %f_drop;"));
             }
         }
-        // A `tcgen05.st` holds its registers until `tcgen05.wait::st`, so each chunk packs into its own.
-        let words = emit_pack_p(&mut body, spec.dtype, base, chunk * p_chunk_cols);
+        // A `tcgen05.st` holds its registers until `tcgen05.wait::st`: `in_regs` overlaps all chunk stores into
+        // distinct `%r_p` slices, while `!in_regs` already waits on `tcgen05.wait::st` each chunk and reuses `%r_p0..`.
+        let p_word = if in_regs { chunk * p_chunk_cols } else { 0 };
+        let words = emit_pack_p(&mut body, spec.dtype, base, p_word);
         body.extend([
             format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * p_chunk_cols),
             format!(
                 "tcgen05.st.sync.aligned.32x32b.x{words}.b32 [%r_tmem_col], {{{}}};",
-                regs_of(chunk * p_chunk_cols, words, "%r_p")
+                regs_of(p_word, words, "%r_p")
             ),
         ]);
     }
@@ -7399,9 +7417,10 @@ fn build_blackwell_tcgen05_attn_kernel(
         "add.f32 %f_rsum2, %f_rsum2, %f_rsum3;".into(),
         "add.f32 %f_row_sum, %f_row_sum, %f_rsum2;".into(),
     ]);
+    let p_bank = if in_regs { chunks * p_chunk_cols } else { p_chunk_cols };
     if p_pad_cols > 0 {
         // The products read `pv_k` keys; the ones past `block_kv` weigh nothing.
-        let zero = format!("%r_p{}", chunks * p_chunk_cols);
+        let zero = format!("%r_p{p_bank}");
         body.push(format!("mov.b32 {zero}, 0;"));
         let zeros = vec![zero.as_str(); p_pad_cols as usize].join(", ");
         body.extend([
@@ -7839,7 +7858,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     reg_decls.extend([
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]),
-        PtxRegDecl::bank(PtxType::B32, "%r_p", chunks * p_chunk_cols + 1),
+        PtxRegDecl::bank(PtxType::B32, "%r_p", p_bank + 1),
         // `tcgen05.mma` takes its tensor-memory addresses in `.b32` registers.
         PtxRegDecl::named(
             PtxType::B32,
@@ -8244,6 +8263,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             spec.block_kv,
             prod_dec_regs,
             loader_live_regs(false, values_ring, rounds, false),
+            true,
         )
     } else {
         KeyPagePrefetch::None
@@ -15375,8 +15395,16 @@ pub(crate) mod tests {
             let emitted = emit_attention_ptx(&pdec).unwrap_or_else(|e| panic!("persistent decode {tag}: {e}"));
             if tag == "paged8_bkv128_16pg" {
                 let prod_regs = blackwell_fwd_setmaxnreg(true, false, 1, emitted.threads_per_block).unwrap().0;
-                let max_bank = prod_regs.saturating_sub(loader_live_regs(true, false, false, false)).max(1);
-                assert!(max_bank > 8, "derived persistent bank must exceed 8 pages");
+                let KeyPagePrefetch::MultiPage { prefetched: max_bank } = key_tile_page_prefetch(
+                    &pdec,
+                    128,
+                    prod_regs,
+                    loader_live_regs(true, false, false, false),
+                    false,
+                ) else {
+                    panic!("expected MultiPage prefetch on persistent 16-page tile");
+                };
+                assert!(max_bank > 8 && max_bank < 16, "derived persistent bank must exceed 8 and partition 16 pages");
                 assert_partitioned_paged_tma(&emitted.module.kernels[0], 16, 4, max_bank, "persistent 16-page");
             }
             if tag == "st32_d16" {
@@ -15438,7 +15466,15 @@ pub(crate) mod tests {
             let h_em = emit_attention_ptx(&h_stream).expect("Hopper 32-page partitioned prefetch must certify");
             let prod_regs = hopper_setmaxnreg_budgets(h_em.threads_per_block / 128, 1).0;
             let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, 64, 0, 2);
-            let max_bank = prod_regs.saturating_sub(loader_live_regs(false, values_ring, false, false)).max(1);
+            let KeyPagePrefetch::MultiPage { prefetched: max_bank } = key_tile_page_prefetch(
+                &h_stream,
+                256,
+                prod_regs,
+                loader_live_regs(false, values_ring, false, false),
+                true,
+            ) else {
+                panic!("expected MultiPage prefetch on Hopper 32-page tile");
+            };
             assert!(max_bank > 8 && max_bank < 32, "Hopper 32-page tile must exercise partitioned prefetch + tail stream");
             assert_partitioned_paged_tma(&h_em.module.kernels[0], 32, 2, max_bank, "Hopper 32-page");
         }
