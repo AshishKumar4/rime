@@ -16,11 +16,13 @@ use crate::Error;
 
 struct Cut {
     producer: usize,
+    /// Ordered step indices executed at `resume` (ancestors followed by `producer`).
+    chain: Vec<usize>,
+    /// Subset of `chain` moved from their original positions (zero recompute cost).
+    moved: HashSet<usize>,
     resume: usize,
     anchor: usize,
     readers: Vec<usize>,
-    /// True when no output is read before `resume`, so `producer` moves instead of replaying.
-    defer: bool,
     /// Proposal in which this cut first contributes to a live peak.
     proposal: Option<usize>,
 }
@@ -71,23 +73,76 @@ impl Releases {
             });
         }
 
-        let mut units = Vec::new();
-        let mut cuts = Vec::new();
-        for (producer, step) in steps.iter().enumerate() {
-            // Captured communication, reads from a host channel, assembly starts, writes
-            // through aliases and in-place updates are not pure producers. Zero-read `Launch`
-            // steps (e.g. `Broadcast`/`Iota` masks) are eligible when gated on a compute anchor.
+        // Baseline live-byte curve over `[0, 2 * steps.len() + 2)` so multi-reader producers pick
+        // the gap spanning the highest live memory peak rather than raw step distance alone.
+        let mut diff = vec![0i128; 2 * steps.len() + 2];
+        for span in &spans {
+            diff[span.start as usize] += i128::from(span.bytes);
+            diff[span.end as usize] -= i128::from(span.bytes);
+        }
+        let mut baseline_live = Vec::with_capacity(diff.len());
+        let mut cur_live = 0i128;
+        for d in diff {
+            cur_live += d;
+            baseline_live.push(cur_live.max(0) as u64);
+        }
+
+        // Captured communication, reads from a host channel, assembly starts, writes through
+        // aliases and in-place updates are not pure producers. Zero-read `Launch` steps (e.g.
+        // `Broadcast`/`Iota` masks) are eligible when gated on a compute anchor.
+        let is_pure_producer = |idx: usize| -> bool {
+            let step = &steps[idx];
             let pure_launch = matches!(step.action, Action::Launch(_));
             if !matches!(step.action, Action::Launch(_) | Action::Copy)
                 || !super::repeatable(&step.action)
                 || !step.assembling.is_empty()
                 || (step.reads.is_empty() && !pure_launch)
-                || step.writes.is_empty()
-                || step.writes.iter().any(|&id| !by_root.contains_key(&id)
-                    || uses.wrote(id) != [producer] || uses.read(id).contains(&producer))
             {
+                return false;
+            }
+            let mut has_ws_write = false;
+            for &id in &step.writes {
+                if tensors[id].shape.bytes() == 0 {
+                    continue;
+                }
+                if tensors[id].within.is_some()
+                    || !by_root.contains_key(&id)
+                    || uses.wrote(id) != [idx]
+                    || uses.read(id).contains(&idx)
+                {
+                    return false;
+                }
+                has_ws_write = true;
+            }
+            has_ws_write
+        };
+
+        let is_compute_anchor = |step_idx: usize| {
+            matches!(steps[step_idx].action, Action::Launch(_) | Action::Copy | Action::Zero)
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct Gap {
+            peak: u64,
+            width: usize,
+            defer: bool,
+            resume: usize,
+            anchor: usize,
+            anchor_is_compute: bool,
+        }
+
+        struct Candidate {
+            producer: usize,
+            gap: Gap,
+            readers: Vec<usize>,
+        }
+
+        let mut candidates = Vec::new();
+        for producer in 0..steps.len() {
+            if !is_pure_producer(producer) {
                 continue;
             }
+            let step = &steps[producer];
             let readers: BTreeSet<_> = step.writes.iter().flat_map(|&id| uses.read(id)).copied().collect();
             let readers: Vec<_> = readers.into_iter().collect();
             if readers.is_empty() { continue; }
@@ -96,28 +151,172 @@ impl Releases {
             // activation, even if the write is through a nested view.
             let invalidated = inputs.iter().flat_map(|&id| uses.wrote(id)).copied().filter(|&i| i > producer).min();
             let zero_reads = step.reads.is_empty();
-            let find_gap = |left: usize, right: usize, defer: bool| -> Option<(usize, bool, usize, usize, usize)> {
-                if right <= left + 1 || invalidated.is_some_and(|i| i < right) { return None; }
+            let find_gap = |left: usize, right: usize, defer: bool| -> Result<Option<Gap>, Error> {
+                if right <= left + 1 || invalidated.is_some_and(|i| i < right) { return Ok(None); }
                 // Gate the moved/replayed execution on the consumer's newest input from inside
                 // the gap. Zero-read launches require a compute-step anchor so device placement's
                 // serial compute token strictly orders them after the anchor's producer.
-                let (birth, anchor) = steps[right].reads.iter().filter_map(|&id| {
+                let Some((birth, anchor_is_compute, anchor)) = steps[right].reads.iter().filter_map(|&id| {
                     let last = *uses.wrote(id).iter().rev().find(|&&i| i < right)?;
-                    let compute_ok = !zero_reads
-                        || matches!(steps[last].action, Action::Launch(_) | Action::Copy | Action::Zero);
-                    (last > left && compute_ok && tensors[id].shape.bytes() > 0).then_some((last, id))
-                }).max()?;
-                Some((birth - left, defer, left, right, anchor))
+                    let comp = is_compute_anchor(last);
+                    let compute_ok = !zero_reads || comp;
+                    (last > left && compute_ok && tensors[id].shape.bytes() > 0).then_some((last, comp, id))
+                }).max() else {
+                    return Ok(None);
+                };
+                let gap_start = (at(left + 1)? - 1) as usize;
+                let gap_end = (at(right)? - 1) as usize;
+                let peak = baseline_live[gap_start..gap_end].iter().copied().max().unwrap_or(0);
+                Ok(Some(Gap { peak, width: birth - left, defer, resume: right, anchor, anchor_is_compute }))
             };
-            let first_gap = find_gap(producer, readers[0], true);
-            let later_gaps = readers.windows(2).filter_map(|pair| find_gap(pair[0], pair[1], false));
-            let Some((_, defer, _, resume, anchor)) = first_gap.into_iter().chain(later_gaps).max() else {
+            let mut best_gap = find_gap(producer, readers[0], true)?;
+            for pair in readers.windows(2) {
+                if let Some(gap) = find_gap(pair[0], pair[1], false)?
+                    && best_gap.is_none_or(|cur| gap > cur)
+                {
+                    best_gap = Some(gap);
+                }
+            }
+            let Some(gap) = best_gap else {
                 continue;
             };
+            candidates.push(Candidate { producer, gap, readers });
+        }
+
+        let cut_producers: HashSet<usize> = candidates.iter().map(|c| c.producer).collect();
+        let mut units = Vec::new();
+        let mut cuts = Vec::new();
+        for cand in candidates {
+            let Candidate {
+                producer,
+                gap: Gap { defer, resume, anchor, anchor_is_compute, .. },
+                readers,
+            } = cand;
             let replay_at = at(resume)? - 1;
+
+            // Expand backward through pure workspace ancestors whose outputs die before `replay_at`
+            // whenever replacing an extended boundary input with its ancestor's unextended inputs
+            // stays non-increasing and reaches a strictly smaller extended boundary (e.g. a live
+            // checkpoint or external parameter).
+            let mut trial: BTreeSet<usize> = BTreeSet::from([producer]);
+            let mut trial_writes: HashSet<usize> = steps[producer]
+                .writes
+                .iter()
+                .copied()
+                .filter(|&id| tensors[id].shape.bytes() > 0)
+                .collect();
+            let mut trial_ext: BTreeMap<usize, u64> = BTreeMap::new();
+            for &r in &steps[producer].reads {
+                let rid = root(r);
+                if !trial_writes.contains(&rid)
+                    && let Some(&si) = by_root.get(&rid)
+                    && spans[si].end < replay_at
+                {
+                    trial_ext.insert(rid, spans[si].bytes);
+                }
+            }
+            let mut best_ext_bytes: u64 = trial_ext.values().copied().fold(0u64, u64::saturating_add);
+            let mut best_chain: BTreeSet<usize> = trial.clone();
+            let mut visited: HashSet<usize> = HashSet::from([producer]);
+
+            while !trial_ext.is_empty() {
+                let next_anc = trial_ext
+                    .iter()
+                    .filter_map(|(&rid, &bytes)| {
+                        let [anc] = uses.wrote(rid) else { return None };
+                        if *anc >= producer
+                            || visited.contains(anc)
+                            || !is_pure_producer(*anc)
+                            || (steps[*anc].reads.is_empty() && !anchor_is_compute)
+                        {
+                            return None;
+                        }
+                        let anc_inputs: BTreeSet<usize> = steps[*anc].reads.iter().map(|&r| root(r)).collect();
+                        if anc_inputs
+                            .iter()
+                            .any(|&inp| uses.wrote(inp).iter().any(|&i| i > *anc && i < resume))
+                        {
+                            return None;
+                        }
+                        let anc_writes: BTreeSet<usize> = steps[*anc].writes.iter().copied().collect();
+                        let freed: u64 = anc_writes
+                            .iter()
+                            .filter_map(|w| trial_ext.get(w).copied())
+                            .fold(0u64, u64::saturating_add);
+                        let added: u64 = anc_inputs
+                            .iter()
+                            .filter(|&&inp| !trial_writes.contains(&inp) && !trial_ext.contains_key(&inp))
+                            .filter_map(|&inp| by_root.get(&inp).map(|&si| &spans[si]))
+                            .filter(|span| span.end < replay_at)
+                            .map(|span| span.bytes)
+                            .fold(0u64, u64::saturating_add);
+                        (added <= freed).then_some((bytes, *anc, anc_inputs))
+                    })
+                    .max_by_key(|&(bytes, anc, _)| (bytes, anc));
+                let Some((_, anc, anc_inputs)) = next_anc else {
+                    break;
+                };
+                visited.insert(anc);
+                trial.insert(anc);
+                for &w in &steps[anc].writes {
+                    if tensors[w].shape.bytes() > 0 {
+                        trial_writes.insert(w);
+                        trial_ext.remove(&w);
+                    }
+                }
+                for inp in anc_inputs {
+                    if !trial_writes.contains(&inp)
+                        && let Some(&si) = by_root.get(&inp)
+                        && spans[si].end < replay_at
+                    {
+                        trial_ext.insert(inp, spans[si].bytes);
+                    }
+                }
+                let ext_bytes: u64 = trial_ext.values().copied().fold(0u64, u64::saturating_add);
+                if ext_bytes < best_ext_bytes {
+                    best_ext_bytes = ext_bytes;
+                    best_chain = trial.clone();
+                }
+            }
+
+            let chain: Vec<usize> = best_chain.into_iter().collect();
+            let mut moved = HashSet::new();
+            if defer {
+                moved.insert(producer);
+                // Move single-chain-only ancestors backward from `producer` when they own no cut
+                // of their own (guaranteeing pairwise disjoint `moved` sets across all cuts).
+                for &anc in chain.iter().rev().skip(1) {
+                    if cut_producers.contains(&anc) {
+                        continue;
+                    }
+                    let all_readers_moved = steps[anc]
+                        .writes
+                        .iter()
+                        .flat_map(|&w| uses.read(w))
+                        .all(|r| moved.contains(r));
+                    if all_readers_moved {
+                        moved.insert(anc);
+                    }
+                }
+            }
+
+            let chain_writes: HashSet<usize> = chain
+                .iter()
+                .flat_map(|&s| steps[s].writes.iter().copied())
+                .filter(|&id| tensors[id].shape.bytes() > 0)
+                .collect();
+            let boundary_inputs: BTreeSet<usize> = chain
+                .iter()
+                .flat_map(|&s| steps[s].reads.iter().map(|&r| root(r)))
+                .filter(|rid| !chain_writes.contains(rid))
+                .collect();
+
             let unit = position(units.len())?;
-            let mut scratch = 0;
-            for &output in &step.writes {
+            let mut scratch = 0u64;
+            for &output in &steps[producer].writes {
+                if tensors[output].shape.bytes() == 0 {
+                    continue;
+                }
                 let span = &mut spans[by_root[&output]];
                 if span.end > replay_at {
                     // A sibling may have had an earlier last use, or
@@ -127,21 +326,40 @@ impl Releases {
                     span.recompute_start = replay_at;
                     span.remat_unit = Some(unit);
                 } else {
-                    scratch += span.bytes;
+                    scratch = scratch.saturating_add(span.bytes);
                 }
             }
-            let required_when_dropped = inputs.into_iter().filter_map(|id| {
-                let span = &spans[*by_root.get(&id)?];
-                // A dependency which is itself recomputed must keep the
-                // original version for this replay as well.
-                Some((span.storage_group, span.start, replay_at + 1, span.bytes))
-            }).collect();
+            for &anc in &chain {
+                if anc == producer {
+                    continue;
+                }
+                for &output in &steps[anc].writes {
+                    if tensors[output].shape.bytes() == 0 {
+                        continue;
+                    }
+                    scratch = scratch.saturating_add(spans[by_root[&output]].bytes);
+                }
+            }
+            let required_when_dropped = boundary_inputs
+                .into_iter()
+                .filter_map(|id| {
+                    let span = &spans[*by_root.get(&id)?];
+                    // A dependency which is itself recomputed must keep the
+                    // original version for this replay as well.
+                    Some((span.storage_group, span.start, replay_at + 1, span.bytes))
+                })
+                .collect();
+            let recompute_cost: f64 = chain
+                .iter()
+                .filter(|s| !moved.contains(s))
+                .map(|&s| seconds(&steps[s], tensors, speeds))
+                .sum();
             units.push(RematUnit {
-                recompute_cost: if defer { 0.0 } else { seconds(step, tensors, speeds) },
+                recompute_cost,
                 recompute_scratch: (scratch > 0).then_some((replay_at, replay_at + 1, scratch)),
                 required_when_dropped,
             });
-            cuts.push(Cut { producer, resume, anchor, readers, defer, proposal: None });
+            cuts.push(Cut { producer, chain, moved, resume, anchor, readers, proposal: None });
         }
         let problem = RematProblem { spans, units, dependencies: Vec::new(), memory_budget_bytes: 0 };
         let mut children = Vec::new();
@@ -205,25 +423,39 @@ impl Releases {
         }
         let mut more = Insertions::new();
         let mut removed = HashSet::new();
-        let mut replayed: HashMap<usize, Step> = HashMap::new();
+        let mut emitted_chains: HashMap<usize, Vec<(usize, Step)>> = HashMap::new();
         let mut rebind_for: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
         let mut by_resume: BTreeMap<usize, Vec<&Cut>> = BTreeMap::new();
 
-        // Phase A: materialize fresh outputs and consumer renamings for non-deferred replays first
+        // Phase A: materialize fresh outputs and consumer renamings for every active chain first
         // so moved/deferred steps and anchors observe any upstream replay rebindings.
         for &cut in &active {
             by_resume.entry(cut.resume).or_default().push(cut);
-            if cut.defer {
-                removed.insert(cut.producer);
-            } else {
-                let mut names = HashMap::new();
-                let again = replay(&steps[cut.producer], &mut names, tensors, memory);
-                replayed.insert(cut.producer, again);
-                for user in cut.readers.iter().copied().filter(|&nth| nth >= cut.resume) {
-                    rebind_for.entry(user).or_default().extend(names.iter().map(|(&a, &b)| (a, b)));
-                    more.entry(user).or_default().1.extend(names.iter().map(|(&a, &b)| (a, b)));
+            let mut local_names = HashMap::new();
+            let mut chain_steps = Vec::with_capacity(cut.chain.len());
+            for &orig_idx in &cut.chain {
+                if cut.moved.contains(&orig_idx) {
+                    removed.insert(orig_idx);
+                    let mut moved_step = steps[orig_idx].clone();
+                    rename(&mut moved_step, &mut local_names, tensors, memory);
+                    chain_steps.push((orig_idx, moved_step));
+                } else {
+                    let again = replay(&steps[orig_idx], &mut local_names, tensors, memory);
+                    chain_steps.push((orig_idx, again));
                 }
             }
+            if !cut.moved.contains(&cut.producer) {
+                let prod_rebinds: Vec<(usize, usize)> = steps[cut.producer]
+                    .writes
+                    .iter()
+                    .filter_map(|w| Some((*w, *local_names.get(w)?)))
+                    .collect();
+                for user in cut.readers.iter().copied().filter(|&nth| nth >= cut.resume) {
+                    rebind_for.entry(user).or_default().extend(prod_rebinds.iter().copied());
+                    more.entry(user).or_default().1.extend(prod_rebinds.iter().copied());
+                }
+            }
+            emitted_chains.insert(cut.producer, chain_steps);
         }
 
         // Phase B: emit cuts at each `resume` in descending `producer` order so any cut whose
@@ -233,18 +465,35 @@ impl Releases {
             group.sort_by_key(|cut| Reverse(cut.producer));
             let (before, resume_rebind) = more.entry(resume).or_default();
             for cut in group {
-                let mut emitted = if cut.defer {
-                    steps[cut.producer].clone()
-                } else {
-                    replayed.remove(&cut.producer).expect("non-deferred replay materialized")
-                };
-                if let Some(mut prod_rebind) = rebind_for.get(&cut.producer).cloned() {
-                    rename(&mut emitted, &mut prod_rebind, tensors, memory);
+                let mut chain_steps = emitted_chains.remove(&cut.producer).expect("emitted chain materialized");
+                let internal_roots: HashSet<usize> = chain_steps
+                    .iter()
+                    .flat_map(|(_, s)| s.writes.iter().map(|&w| Tensor::root(tensors, w)))
+                    .collect();
+                for (orig_idx, step) in &mut chain_steps {
+                    if let Some(ext_rebind) = rebind_for.get(orig_idx) {
+                        let mut filtered: HashMap<usize, usize> = ext_rebind
+                            .iter()
+                            .filter(|&(&k, _)| !internal_roots.contains(&Tensor::root(tensors, k)))
+                            .map(|(&k, &v)| (k, v))
+                            .collect();
+                        rename(step, &mut filtered, tensors, memory);
+                    }
+                }
+                let mut joined = Vec::new();
+                let mut seen_joined = HashSet::new();
+                for (_, step) in &chain_steps {
+                    for &r in &step.reads {
+                        if !internal_roots.contains(&Tensor::root(tensors, r)) && seen_joined.insert(r) {
+                            joined.push(r);
+                        }
+                    }
                 }
                 let mut anchor = cut.anchor;
                 remap_tensor(&mut anchor, resume_rebind, tensors, memory);
-                let mut joined = emitted.reads.clone();
-                joined.push(anchor);
+                if seen_joined.insert(anchor) {
+                    joined.push(anchor);
+                }
                 before.push(Step {
                     action: Action::Barrier,
                     reads: joined.clone(),
@@ -253,7 +502,7 @@ impl Releases {
                     assembling: Vec::new(),
                     recomputed: false,
                 });
-                before.push(emitted);
+                before.extend(chain_steps.into_iter().map(|(_, s)| s));
             }
         }
         splice_with_removed(steps, more, &removed, tensors, memory);
@@ -514,10 +763,15 @@ mod tests {
         let before_peak = evaluate_peak(&releases.problem, &vec![false; releases.cuts.len()]).expect("before peak");
         assert_eq!(before_peak.peak_bytes, (6 << 20) + (64 << 10));
         // Both t1 (step 0) and zero-read t2 (step 1) must be zero-cost deferred cuts.
-        let deferred: Vec<usize> = releases.cuts.iter().filter(|c| c.defer).map(|c| c.producer).collect();
+        let deferred: Vec<usize> = releases
+            .cuts
+            .iter()
+            .filter(|c| c.moved.contains(&c.producer))
+            .map(|c| c.producer)
+            .collect();
         assert_eq!(deferred, vec![0, 1], "both single-consumer t1 and zero-read t2 must be deferred");
         for (idx, cut) in releases.cuts.iter().enumerate() {
-            if cut.defer {
+            if cut.moved.contains(&cut.producer) {
                 assert_eq!(releases.problem.units[idx].recompute_cost, 0.0);
             }
         }
@@ -554,14 +808,16 @@ mod tests {
         );
 
         // 2. Non-deferred replay feeding a deferred consumer (`rebind_for` updates moved step's read):
-        //    - step 0: t1 = f(t0) [1 MiB], read at step 1 and step 3 -> non-deferred replay at step 3
-        //    - step 1: t2 = g(t1) [4 KiB], read at step 2
-        //    - step 2: t3 = h(t2) [2 MiB], read at step 4 (anchor for step 3)
-        //    - step 3: t4 = k(t1, t3) [1 MiB], read ONCE at step 5 -> deferred to step 5!
-        //    - step 4: t5 = m(t3) [2 MiB], read at step 5 (anchor for step 3->5)
-        //    - step 5: t6 = out(t4, t5)
+        //    - step 0: zero-fill t_seed [2 MiB] (non-pure producer so p3_defer cannot pull p0 into
+        //      its chain: added 2 MiB > freed 1 MiB, ensuring `rebind_for` is genuinely exercised)
+        //    - step 1: t1 = p0(t_seed) [1 MiB], read at step 2 and step 4 -> non-deferred replay at step 4
+        //    - step 2: t2 = p1(t1) [4 KiB], read at step 3
+        //    - step 3: t3 = p2(t2) [2 MiB], read at step 4 and step 5 (anchor for step 4)
+        //    - step 4: t4 = p3_defer(t1, t3) [1 MiB], read ONCE at step 6 -> deferred to step 6!
+        //    - step 5: t5 = p4_peak(t3) [2 MiB], read at step 6 (anchor for step 4->6)
+        //    - step 6: t6 = p5_out(t4, t5)
         let specs2 = [
-            (4096, false),
+            (2 << 20, true),
             (1 << 20, true),
             (4096, true),
             (2 << 20, true),
@@ -571,6 +827,14 @@ mod tests {
         ];
         let (mut t2, mut m2): (Vec<_>, Vec<_>) = specs2.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
         let mut s2 = vec![
+            Step {
+                action: Action::Zero,
+                reads: Vec::new(),
+                writes: vec![0],
+                definitions: Vec::new(),
+                assembling: Vec::new(),
+                recomputed: false,
+            },
             launch_step("p0", vec![0], vec![1]),
             launch_step("p1", vec![1], vec![2]),
             launch_step("p2", vec![2], vec![3]),
@@ -579,6 +843,8 @@ mod tests {
             launch_step("p5_out", vec![4, 5], vec![6]),
         ];
         let mut rel2 = Releases::new(&s2, &t2, &m2, &speeds).expect("build releases 2");
+        let p3_cut = rel2.cuts.iter().find(|c| c.producer == 4).expect("p3_defer cut");
+        assert_eq!(p3_cut.chain, vec![4], "p3_defer must not expand through larger unrepeatable t_seed");
         for cut in &mut rel2.cuts {
             cut.proposal = Some(0);
         }
@@ -588,7 +854,7 @@ mod tests {
             .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "p3_defer"))
             .expect("p3_defer moved");
         assert_ne!(p3_moved.reads[0], 1, "deferred p3 must rebind read of replayed t1 to fresh replay slot");
-        assert_no_use_before_def(&s2, &t2, &[0]);
+        assert_no_use_before_def(&s2, &t2, &[]);
 
         // 2b. View anchor of a replayed root: when `p1`'s output `t2` is replayed at step 4 (for
         //     consumers 4 and 5) and deferred `p0` at step 5 uses a `within` view `t2_view` of
@@ -744,5 +1010,135 @@ mod tests {
                 assert!((got_cost - opt_cost).abs() <= 1e-12);
             }
         }
+
+        // 4. Multi-step chained replay through dead-in-gap intermediates back to an already-live
+        //    checkpoint: `t0 (ext) -> p1 (t1, 1 MiB) -> p2 (t2, 1 MiB) -> p3 (t3, 1 MiB)` where
+        //    `t3` is read at `fwd_use` (step 3) and `bwd_use` (step 6) across a 4 MiB peak at
+        //    steps 4..5. Single-step remat of `p3` extends `t2` (+1 MiB, 0 net savings); chained
+        //    remat replays `[p1, p2, p3]` from `t0` and cuts realized peak by 1 MiB.
+        let specs_c = [
+            (4096, false),
+            (1 << 20, true),
+            (1 << 20, true),
+            (1 << 20, true),
+            (64 << 10, true),
+            (4 << 20, true),
+            (64 << 10, true),
+            (4096, false),
+        ];
+        let (mut tc, mut mc): (Vec<_>, Vec<_>) = specs_c.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
+        let mut sc = vec![
+            launch_step("c_p1", vec![0], vec![1]),
+            launch_step("c_p2", vec![1], vec![2]),
+            launch_step("c_p3", vec![2], vec![3]),
+            launch_step("c_fwd", vec![3], vec![4]),
+            launch_step("c_peak_big", vec![4], vec![5]),
+            launch_step("c_peak_anchor", vec![5], vec![6]),
+            launch_step("c_bwd", vec![3, 6], vec![7]),
+        ];
+        let mut relc = Releases::new(&sc, &tc, &mc, &speeds).expect("chained replay releases");
+        let p3_c = relc.cuts.iter().find(|c| c.producer == 2).expect("p3 cut");
+        assert_eq!(p3_c.chain, vec![0, 1, 2], "p3 must expand backward through p2 and p1 to external t0");
+        assert!(p3_c.moved.is_empty(), "non-deferred chain replays all three steps");
+        let before_c = evaluate_peak(&relc.problem, &vec![false; relc.cuts.len()]).expect("before chained peak");
+        assert_eq!(before_c.peak_bytes, (5 << 20) + (64 << 10));
+        assert!(relc.advance(1 << 20, 0).expect("advance chained replay"));
+        relc.install(&mut sc, &mut tc, &mut mc, 0);
+        assert_no_use_before_def(&sc, &tc, &[0]);
+        assert_eq!(
+            sc.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "c_p1")).count(),
+            2,
+            "c_p1 must stay for original c_p2 and also replay at c_bwd"
+        );
+        assert_eq!(
+            sc.iter().filter(|s| s.recomputed).count(),
+            3,
+            "all three replayed chain steps must carry recomputed=true"
+        );
+        let after_relc = Releases::new(&sc, &tc, &mc, &speeds).expect("after chained releases");
+        let after_c = evaluate_peak(&after_relc.problem, &vec![false; after_relc.cuts.len()]).expect("after chained peak");
+        assert_eq!(
+            after_c.peak_bytes,
+            (4 << 20) + (64 << 10),
+            "chained replay must cut realized peak from 5 MiB + 64 KiB to 4 MiB + 64 KiB"
+        );
+
+        // 5. Zero-cost multi-step deferral: `t0 (ext) -> d_p1 (t1, 1 MiB, sole reader d_p2) ->
+        //    d_p2 (t2, 1 MiB, sole reader d_consume)` moves BOTH `d_p1` and `d_p2` to `d_consume`
+        //    with `recompute_cost == 0.0`, zero duplicate launches, and `-1 MiB` realized peak.
+        let specs_d = [
+            (4096, false),
+            (1 << 20, true),
+            (1 << 20, true),
+            (4 << 20, true),
+            (64 << 10, true),
+            (4096, false),
+        ];
+        let (mut td, mut md): (Vec<_>, Vec<_>) = specs_d.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
+        let mut sd = vec![
+            launch_step("d_p1", vec![0], vec![1]),
+            launch_step("d_p2", vec![1], vec![2]),
+            launch_step("d_peak_big", vec![0], vec![3]),
+            launch_step("d_peak_anchor", vec![3], vec![4]),
+            launch_step("d_consume", vec![2, 4], vec![5]),
+        ];
+        let mut reld = Releases::new(&sd, &td, &md, &speeds).expect("chained defer releases");
+        let d_cut_idx = reld.cuts.iter().position(|c| c.producer == 1).expect("d_p2 cut");
+        assert_eq!(reld.cuts[d_cut_idx].chain, vec![0, 1]);
+        assert_eq!(reld.cuts[d_cut_idx].moved, HashSet::from([0, 1]));
+        assert_eq!(reld.problem.units[d_cut_idx].recompute_cost, 0.0);
+        let orig_td_len = td.len();
+        assert!(reld.advance(1 << 20, 0).expect("advance chained defer"));
+        reld.install(&mut sd, &mut td, &mut md, 0);
+        assert_no_use_before_def(&sd, &td, &[0]);
+        assert_eq!(td.len(), orig_td_len, "deferred chain reuses original tensor IDs");
+        assert!(sd.iter().all(|s| !s.recomputed), "deferred chain sets recomputed=false");
+        assert_eq!(
+            sd.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "d_p1")).count(),
+            1,
+            "d_p1 must be moved once, not duplicated"
+        );
+        let after_reld = Releases::new(&sd, &td, &md, &speeds).expect("after chained defer releases");
+        let after_d = evaluate_peak(&after_reld.problem, &vec![false; after_reld.cuts.len()]).expect("after chained defer peak");
+        assert_eq!(after_d.peak_bytes, (4 << 20) + (64 << 10));
+
+        // 6. Peak-aware gap selection: `t1` (2 MiB) is read at steps 1, 4, and 8. Gap (1, 4) spans
+        //    the 6 MiB peak at steps 2..3 (width 2), while gap (4, 8) spans only 64 KiB (width 3).
+        //    `Releases::of` must pick gap (1, 4) over the wider low-memory gap (4, 8) and cut 2 MiB.
+        let specs_g = [
+            (4096, false),
+            (2 << 20, true), // t1: multi-reader activation
+            (64 << 10, true),
+            (6 << 20, true), // t3: peak tensor inside shorter gap (1, 4)
+            (64 << 10, true),
+            (64 << 10, true),
+            (64 << 10, true),
+            (64 << 10, true),
+            (64 << 10, true),
+            (4096, false),
+        ];
+        let (mut tg, mut mg): (Vec<_>, Vec<_>) = specs_g.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
+        let mut sg = vec![
+            launch_step("g_prod", vec![0], vec![1]),
+            launch_step("g_use1", vec![1], vec![2]),
+            launch_step("g_peak_hi", vec![2], vec![3]),
+            launch_step("g_peak_anc", vec![3], vec![4]),
+            launch_step("g_use2", vec![1, 4], vec![5]),
+            launch_step("g_low1", vec![5], vec![6]),
+            launch_step("g_low2", vec![6], vec![7]),
+            launch_step("g_low3", vec![7], vec![8]),
+            launch_step("g_use3", vec![1, 8], vec![9]),
+        ];
+        let mut relg = Releases::new(&sg, &tg, &mg, &speeds).expect("peak-aware gap releases");
+        let g_cut = relg.cuts.iter().find(|c| c.producer == 0).expect("g_prod cut");
+        assert_eq!(g_cut.resume, 4, "must select gap (1, 4) covering 6 MiB peak instead of wider low-memory gap (4, 8)");
+        let before_g = evaluate_peak(&relg.problem, &vec![false; relg.cuts.len()]).expect("before gap peak");
+        assert_eq!(before_g.peak_bytes, (8 << 20) + (64 << 10));
+        assert!(relg.advance(2 << 20, 0).expect("advance peak-aware gap"));
+        relg.install(&mut sg, &mut tg, &mut mg, 0);
+        assert_no_use_before_def(&sg, &tg, &[0]);
+        let after_relg = Releases::new(&sg, &tg, &mg, &speeds).expect("after peak-aware gap releases");
+        let after_g = evaluate_peak(&after_relg.problem, &vec![false; after_relg.cuts.len()]).expect("after gap peak");
+        assert_eq!(after_g.peak_bytes, (6 << 20) + (64 << 10));
     }
 }
