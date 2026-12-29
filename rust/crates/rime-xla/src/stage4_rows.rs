@@ -639,14 +639,8 @@ impl Stage4RowsPlan {
                 ))
             }
             Self::BlockQuantize {
-                spec,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                ..
+                spec, prologue, input_parts, decoded_dtype,
+                kept_dtype, scale_group_blocks, slices, ..
             } => {
                 let (batch, rows, raw_cols) = if spec.batched {
                     (dim_u32(op0, 0)?, dim_u32(op0, 1)?, *op0?.dims.get(2)?)

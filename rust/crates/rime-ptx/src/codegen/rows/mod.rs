@@ -9393,6 +9393,23 @@ mod tests {
             uses_pdl: false,
             threads_per_block: 32,
         };
+        let run_bq = |k: &crate::codegen::ir::GeneratedKernel,
+                      grid: [u32; 2],
+                      r: usize,
+                      c: usize,
+                      extra: &[(&str, ParamVal)],
+                      bufs: Vec<Vec<u8>>| {
+            let mut params = vec![
+                ("p_x", ParamVal::Buf(0)),
+                ("p_live", ParamVal::Buf(1)),
+                ("p_codes", ParamVal::Buf(2)),
+                ("p_scales", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(r as u32)),
+                ("p_cols", ParamVal::U32(c as u32)),
+            ];
+            params.extend_from_slice(extra);
+            run_ptx_grid(&k.ptx_text, grid, k.threads_per_block, k.smem_bytes, &params, bufs)
+        };
         let run_nv = |threads: u32, grid: [u32; 2], slices: &[u8]| {
             let k = emit_block_quantize_ptx_with_options(
                 BlockQuantizeSpec { threads_per_block: threads, ..nv_base },
@@ -9401,20 +9418,12 @@ mod tests {
             )
             .unwrap();
             let copies = if slices.is_empty() { 1 } else { slices.len() };
-            let res = run_ptx_grid(
-                &k.ptx_text,
+            let res = run_bq(
+                &k,
                 grid,
-                k.threads_per_block,
-                k.smem_bytes,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_live", ParamVal::Buf(1)),
-                    ("p_codes", ParamVal::Buf(2)),
-                    ("p_scales", ParamVal::Buf(3)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                    ("p_tensor_scale", ParamVal::F32(tscale)),
-                ],
+                rows,
+                cols,
+                &[("p_tensor_scale", ParamVal::F32(tscale))],
                 vec![
                     x_bf16.clone(),
                     s32_bytes(&[live_val]),
@@ -9485,20 +9494,12 @@ mod tests {
                 facts,
             )
             .unwrap();
-            let res = run_ptx_grid(
-                &k.ptx_text,
+            let res = run_bq(
+                &k,
                 grid,
-                k.threads_per_block,
-                k.smem_bytes,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_live", ParamVal::Buf(1)),
-                    ("p_codes", ParamVal::Buf(2)),
-                    ("p_scales", ParamVal::Buf(3)),
-                    ("p_kept", ParamVal::Buf(4)),
-                    ("p_rows", ParamVal::U32(pro_rows as u32)),
-                    ("p_cols", ParamVal::U32(pro_cols as u32)),
-                ],
+                pro_rows,
+                pro_cols,
+                &[("p_kept", ParamVal::Buf(4))],
                 vec![
                     pro_x_b.clone(),
                     s32_bytes(&[pro_live]),

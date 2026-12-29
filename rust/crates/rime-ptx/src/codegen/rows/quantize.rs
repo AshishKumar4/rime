@@ -127,6 +127,22 @@ impl<'a> BlockQuantizeOptions<'a> {
     }
 }
 
+/// Emits OCP MXFP8 scale computation from `%r_peak` and scales `val_reg` into `%f_sc`.
+fn emit_mxfp8_scale_and_mul(body: &mut Vec<String>, val_reg: &str) {
+    emit_mxfp8_scale_from_peak(
+        body,
+        "%r_peak",
+        "%r_biased",
+        "%r_tmp",
+        "%r_inv_b",
+        "%r_stored",
+        "%f_inv",
+        "%p_fin",
+        "%p_gt8",
+    );
+    body.push(format!("mul.f32 %f_sc, {val_reg}, %f_inv;"));
+}
+
 /// Shared layout decision: whether `BlockQuantize` executes the coalesced `[32×32]` padded-SMEM
 /// transpose fast path (`4,352 B` SMEM, zero bank conflicts, interleaved warp ownership so lane-0
 /// scale stores never form 16-byte scalar runs). Shared by emitter planning and `cost.rs`.
@@ -1155,18 +1171,7 @@ pub fn emit_block_quantize_ptx_with_options(
             body.push(format!("mul.wide.u32 %rd_co, {across}, {along_len}; cvt.u64.u32 %rd_tmp, {along}; add.u64 %rd_co, %rd_co, %rd_tmp;"));
             body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
         } else if !is_fp4 {
-            emit_mxfp8_scale_from_peak(
-                body,
-                "%r_peak",
-                "%r_biased",
-                "%r_tmp",
-                "%r_inv_b",
-                "%r_stored",
-                "%f_inv",
-                "%p_fin",
-                "%p_gt8",
-            );
-            body.push(format!("mul.f32 %f_sc, {val_reg}, %f_inv;"));
+            emit_mxfp8_scale_and_mul(body, val_reg);
             body.push(format!("@!%p_in bra {skip_lbl};"));
             body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc;".into());
             if let Some(dec_dt) = opts.decoded_dtype {
@@ -1551,18 +1556,7 @@ fn emit_block_quantize_dual_ptx(
         |body: &mut Vec<String>, val_reg: &str, dst: &DualMxfp8Store<'_>, skip_lbl: &str, advance: bool| {
             body.push(format!("mov.b32 %r_abs, {val_reg}; and.b32 %r_abs, %r_abs, 0x7fffffff;"));
             emit_subwarp_max_u32(body, "%r_abs", "%r_peak", false);
-            emit_mxfp8_scale_from_peak(
-                body,
-                "%r_peak",
-                "%r_biased",
-                "%r_tmp",
-                "%r_inv_b",
-                "%r_stored",
-                "%f_inv",
-                "%p_fin",
-                "%p_gt8",
-            );
-            body.push(format!("mul.f32 %f_sc, {val_reg}, %f_inv;"));
+            emit_mxfp8_scale_and_mul(body, val_reg);
             body.push(
                 "cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc; mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;"
                     .into(),

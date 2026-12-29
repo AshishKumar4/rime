@@ -8404,24 +8404,7 @@ mod tests {
         );
         let bq_g4 = cheapest_row_spec(
             RowPriceSpec::BlockQuantize {
-                spec: BlockQuantizeSpec {
-                    target_sm: TargetSm::Sm103a,
-                    io_dtype: ReductionIoDType::Bf16,
-                    format: BlockQuantFormat::MxFp8,
-                    transpose: false,
-                    tiled_scales: false,
-                    dual_orientation: false,
-                    tiled_scales_col: false,
-                    batched: false,
-                    has_live: false,
-                    rounded_to: None,
-                    dynamic_tensor_scale: false,
-                    fused_gated_swiglu: false,
-                    keep_activation: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    threads_per_block: 0,
-                },
+                spec: block_quantize_spec(TargetSm::Sm103a, 0),
                 input_parts: 1,
                 decoded_dtype: None,
                 kept_dtype: None,
@@ -8435,22 +8418,9 @@ mod tests {
         .unwrap();
         assert!(bq_g4.requested_threads() >= 128 && bq_g4.requested_threads().is_multiple_of(128));
         let bq_tr_spec = BlockQuantizeSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::Bf16,
             format: BlockQuantFormat::NvFp4,
             transpose: true,
-            tiled_scales: false,
-            dual_orientation: false,
-            tiled_scales_col: false,
-            batched: false,
-            has_live: false,
-            rounded_to: None,
-            dynamic_tensor_scale: false,
-            fused_gated_swiglu: false,
-            keep_activation: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 0,
+            ..block_quantize_spec(TargetSm::Sm103a, 0)
         };
         let bq_tr_narrow = RowPriceSpec::BlockQuantize {
             spec: bq_tr_spec,
