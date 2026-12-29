@@ -2069,6 +2069,19 @@ mod tests {
         //         multiple private full-tile terms — both F32 and BF16 widened via `Convert(F32)`
         //         peeled by `resolve_side_index` — must NOT fuse the `Add` chain into a hooked
         //         `rime.gemm` that forces XLA to materialize all terms simultaneously in DRAM.
+        let assert_ungated_hooks_gemm = |g: &Graph, label: &str| {
+            let ungated = rewrite_graph(
+                g,
+                sm103_facts(),
+                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+            );
+            assert!(
+                ungated.replacements.iter().any(|r| {
+                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
+                }),
+                "ungated rewrite must reach epilogue hooking ({label}): {ungated:?}"
+            );
+        };
         for widen_bf16_terms in [false, true] {
             let mut g = Graph::default();
             let (_, low) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 32])]);
@@ -2098,17 +2111,7 @@ mod tests {
             let (_, out) = g.push_node(Op::Convert, vec![acc], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             g.outputs = vec![out[0]];
             // With cost gate off, the 8-term epilogue actually reaches hooking (non-vacuous witness).
-            let ungated = rewrite_graph(
-                &g,
-                sm103_facts(),
-                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-            );
-            assert!(
-                ungated.replacements.iter().any(|r| {
-                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
-                }),
-                "ungated rewrite must reach epilogue hooking on the 8-term chain (widen={widen_bf16_terms}): {ungated:?}"
-            );
+            assert_ungated_hooks_gemm(&g, &format!("8-term chain widen={widen_bf16_terms}"));
             // With cost gate on, CM02 declines the severed-side hook and retains the bare GEMM.
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(
@@ -2234,17 +2237,7 @@ mod tests {
             let (_, out) = g.push_node(Op::Convert, vec![add1[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             g.outputs = vec![out[0]];
             // Non-vacuous check: ungated rewrite always attaches the epilogue hook.
-            let ungated = rewrite_graph(
-                &g,
-                sm103_facts(),
-                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-            );
-            assert!(
-                ungated.replacements.iter().any(|r| {
-                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
-                }),
-                "ungated rewrite must reach epilogue hooking for kind={kind}: {ungated:?}"
-            );
+            assert_ungated_hooks_gemm(&g, &format!("kind={kind}"));
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 1, "kind={kind}: {plan:?}");
             let has_hook = plan.replacements[0].attrs.iter().any(|(k, _)| k == "hook");
