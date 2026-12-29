@@ -811,20 +811,25 @@ fn resolve_parted_side_index(
     None
 }
 
-/// Emits `nodes` in topological order into `builder`, updating `env`, inlining scalar constants,
-/// and declaring deduplicated side buffers via `resolve_side`.
-#[allow(clippy::too_many_arguments)]
+struct HookEmitState<'a> {
+    graph: &'a Graph,
+    index: &'a GraphIndex,
+    builder: &'a mut Builder,
+    env: &'a mut HashMap<ValueId, HookVal>,
+    side_map: &'a mut HashMap<(ValueId, Index), u8>,
+    sides: &'a mut Vec<SlotShape>,
+}
+
+/// Emits `nodes` in topological order into `state.builder`, updating `state.env`, inlining scalar
+/// constants, and declaring deduplicated side buffers via `resolve_side`.
 fn emit_hook_node_list(
-    graph: &Graph,
-    index: &GraphIndex,
-    builder: &mut Builder,
+    state: &mut HookEmitState<'_>,
     nodes: &[NodeId],
-    env: &mut HashMap<ValueId, HookVal>,
-    side_map: &mut HashMap<(ValueId, Index), u8>,
-    sides: &mut Vec<SlotShape>,
     grid_matches: impl Fn(&Shape) -> bool,
     resolve_side: impl Fn(ValueId) -> Option<(ValueId, Index, Vec<u64>)>,
 ) -> Option<()> {
+    let (graph, index, side_map, sides) =
+        (state.graph, state.index, &mut *state.side_map, &mut *state.sides);
     let mut resolve =
         |b: &mut Builder, v: ValueId, env: &mut HashMap<ValueId, HookVal>| -> Option<HookVal> {
             if let Some(&hv) = env.get(&v) {
@@ -864,20 +869,20 @@ fn emit_hook_node_list(
                 if !grid_matches(res_shape) {
                     return None;
                 }
-                resolve(builder, node.operands[0], env)?
+                resolve(state.builder, node.operands[0], state.env)?
             }
-            Op::Broadcast { .. } => resolve(builder, res, env)?,
-            Op::Constant(c) => builder.constant_bits(c.as_f32_bits()?).ok()?,
+            Op::Broadcast { .. } => resolve(state.builder, res, state.env)?,
+            Op::Constant(c) => state.builder.constant_bits(c.as_f32_bits()?).ok()?,
             _ => {
                 if !grid_matches(res_shape) {
                     return None;
                 }
-                emit_elementwise_op(builder, graph, node, res_shape.dtype, &mut |b, op_v| {
-                    resolve(b, op_v, env)
+                emit_elementwise_op(state.builder, graph, node, res_shape.dtype, &mut |b, op_v| {
+                    resolve(b, op_v, state.env)
                 })?
             }
         };
-        env.insert(res, hv);
+        state.env.insert(res, hv);
     }
     Some(())
 }
@@ -909,14 +914,13 @@ pub fn compile_parted_hook_subgraph(
         let lane_hv = builder.lane(u8::try_from(s).ok()?).ok()?;
         env.insert(seed_val, lane_hv);
 
+        let mut st = HookEmitState {
+            graph, index, builder: &mut builder, env: &mut env,
+            side_map: &mut side_map, sides: &mut sides,
+        };
         emit_hook_node_list(
-            graph,
-            index,
-            &mut builder,
+            &mut st,
             nodes,
-            &mut env,
-            &mut side_map,
-            &mut sides,
             |sh| parted_grid.matches_parted_grid(sh, streams),
             |v| resolve_parted_side_index(graph, index, v, parted_grid, streams, s),
         )?;
@@ -982,14 +986,13 @@ pub fn compile_hook_subgraph(
         env.insert(seed, hv);
     }
 
+    let mut st = HookEmitState {
+        graph, index, builder: &mut builder, env: &mut env,
+        side_map: &mut side_map, sides: &mut sides,
+    };
     emit_hook_node_list(
-        graph,
-        index,
-        &mut builder,
+        &mut st,
         nodes,
-        &mut env,
-        &mut side_map,
-        &mut sides,
         |sh| grid.matches_element_grid(sh),
         |v| resolve_side_index(graph, index, v, grid),
     )?;

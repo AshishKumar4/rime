@@ -971,9 +971,11 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
             vec![Shape::new(FusionDtype::Bf16, [256, 256])],
         )[0];
         g_bad_side.outputs = vec![bg];
-        let bad_side_plan = rewrite_graph_admitted(&g_bad_side, target, &opts)
-            .expect("invalid inplace_side=99 must decline transpose rewrite");
-        assert!(bad_side_plan.replacements.is_empty());
+        let bad_side_res = rewrite_graph_admitted(&g_bad_side, target, &opts);
+        assert!(
+            matches!(bad_side_res, Err(rime_xla::XlaError::InvalidContract { .. })),
+            "invalid inplace_side=99 must surface InvalidContract rather than being stripped: {bad_side_res:?}"
+        );
 
         // 4f. Conflicting native accumulator alias: `gemm(A, transpose(W), W, accumulate=true,
         //     inplace=true)` must decline so `W` is never overwritten in place, while the paired
