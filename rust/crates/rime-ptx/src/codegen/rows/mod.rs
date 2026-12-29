@@ -5828,18 +5828,24 @@ mod tests {
                     }
                 }
                 let (want2_c, want2_s, want2_r) = pr46_ref(&pr2_exp, pr_rows, pr_cols);
-                let k_pr2 = emit_block_quantize_ptx_with_options(
-                    pr_spec,
-                    BlockQuantizeOptions {
-                        prologue: Some(&mul_gamma_pro),
-                        input_parts: 2,
-                        per_row_46_mae: true,
-                        row_width_hint: pr_cols as u32,
-                        ..Default::default()
-                    },
+                let pr2_opts = BlockQuantizeOptions {
+                    prologue: Some(&mul_gamma_pro),
+                    input_parts: 2,
+                    per_row_46_mae: true,
+                    row_width_hint: pr_cols as u32,
+                    ..Default::default()
+                };
+                let k_pr2 = emit_block_quantize_ptx_with_options(pr_spec, pr2_opts, f).unwrap();
+                let k_pr2_acc = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { accurate: true, ..pr_spec },
+                    pr2_opts,
                     f,
                 )
                 .unwrap();
+                assert_ne!(
+                    k_pr2.module.kernels[0].name, k_pr2_acc.module.kernels[0].name,
+                    "per_row_46_mae accurate flag must disambiguate prologue symbol keys"
+                );
                 audit_kernel_ir(&k_pr2.module.kernels[0]).unwrap();
                 let pr2_res = run_ptx_grid(
                     &k_pr2.ptx_text,

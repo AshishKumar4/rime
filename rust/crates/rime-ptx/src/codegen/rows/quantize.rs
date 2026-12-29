@@ -1584,12 +1584,13 @@ fn emit_block_quantize_per_row_46_ptx(
         opt_tag.push_str(&hooks_symbol_tag(Some(prog), None, &[]));
     }
     let spec_key = format!(
-        "rime_rows_bquant_nvfp4_{}_n{}{}{}{}{}{}_{}",
+        "rime_rows_bquant_nvfp4_{}_n{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if spec.has_live { "_live" } else { "" },
         round_tag,
         if spec.tiled_scales { "_tiled" } else { "" },
         if keep_act { "_kept" } else { "" },
+        if spec.accurate { "_acc" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         opt_tag,
         arch,

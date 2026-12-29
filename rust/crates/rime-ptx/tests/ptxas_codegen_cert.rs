@@ -3052,7 +3052,10 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             }
             // Per-row 4/6 MAE NVFP4 quantizer (cached plain + 2-part gated prologue with row side).
             let pr46_pro = {
-                use rime_ptx::codegen::hooks::Unary as HU;
+                use rime_ptx::codegen::hooks::{
+                    Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype,
+                    Index as HookIndex, Unary as HU,
+                };
                 let mut b = HookBuilder::new(2);
                 let g = b.lane(0).unwrap();
                 let u = b.lane(1).unwrap();
