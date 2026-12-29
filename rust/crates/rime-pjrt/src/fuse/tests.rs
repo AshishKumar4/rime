@@ -11697,3 +11697,33 @@ fn sm86_wide_payload_radix_sort_uses_direct_zero_smem_warp_bitonic() {
         .expect_err("multi-element comparator intermediates must be refused cleanly");
     assert_eq!(err.code, crate::Code::Unimplemented, "unexpected error: {err:?}");
 }
+
+/// Parallel multi-stage reductions (such as global gradient-norm `sum(g_i^2)` across many
+/// independent parameter tensors) pack at their true DAG depth in `beside()` instead of
+/// serializing Stage 1 of tensor `i+1` into Stage 2 of tensor `i` (`N+1` launches -> 2 launches),
+/// while never hoisting shrinking loops across non-`Loops` barriers/kernels.
+#[test]
+fn parallel_split_reductions_pack_by_dag_depth_in_beside() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let mut m = Maker::new(901);
+    let mut partials = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let g = m.param(Element::S32, &[1, 66_000]);
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[g, g], (Element::S32, &[1, 66_000]));
+        let s = m.reduce(0, sq, &[1], Binary::Add, 0);
+        partials.push(s);
+    }
+    let mut total = partials[0];
+    for &p in &partials[1..] {
+        total = m.op(0, Op::Binary(Binary::Add), &[total, p], (Element::S32, &[1]));
+    }
+    let prog = m.returns(&[total]);
+    let (c, f, w) = both_on(&prog, &mut m.random, one_sm);
+    let names = launch_names(&c);
+    assert!(
+        names.len() <= 3,
+        "16 parallel split-fold grad norms must pack by DAG depth into <=3 launches, got {}",
+        names.len()
+    );
+    assert_eq!(f, w, "DAG-depth packed parallel split reductions must match Host exactly");
+}

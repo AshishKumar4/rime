@@ -2052,6 +2052,11 @@ struct BesideIndex {
     /// Open `Doing::Loops` indices indexed by `(epoch, exact_read_value) -> free_slots` so loops
     /// with residual capacity `< next.writes + next.reads` are only visited when sharing inputs.
     shared_by_free: HashMap<(usize, Value), FreeBuckets>,
+    /// Open `Doing::Loops` indices within the current contiguous loops-only run (`>= loops_run_start`)
+    /// indexed by `(epoch, depth) -> free_slots` so shrinking loops (e.g. parallel multi-stage
+    /// reductions in global grad norm) pack in O(1) at their exact DAG depth instead of
+    /// serializing into deeper slots.
+    open_in_run: HashMap<(usize, usize), FreeBuckets>,
 }
 
 impl BesideIndex {
@@ -2068,7 +2073,7 @@ impl BesideIndex {
         }
     }
 
-    fn insert(&mut self, idx: usize, work: &Work, epoch: usize, sp: &WorkSpans) {
+    fn insert(&mut self, idx: usize, work: &Work, epoch: usize, depth: usize, in_run: bool, sp: &WorkSpans) {
         self.spans.insert(idx, sp);
         if matches!(work.doing, Doing::Loops(_)) {
             let free = MOST_BUFFERS.saturating_sub(work.reads.len() + work.writes.len());
@@ -2077,11 +2082,14 @@ impl BesideIndex {
                 for &r in &work.reads {
                     Self::insert_bucket(self.shared_by_free.entry((epoch, r)).or_default(), free, idx);
                 }
+                if in_run {
+                    Self::insert_bucket(self.open_in_run.entry((epoch, depth)).or_default(), free, idx);
+                }
             }
         }
     }
 
-    fn remove(&mut self, idx: usize, work: &Work, epoch: usize, sp: &WorkSpans) {
+    fn remove(&mut self, idx: usize, work: &Work, epoch: usize, depth: usize, in_run: bool, sp: &WorkSpans) {
         self.spans.remove(idx, sp);
         if matches!(work.doing, Doing::Loops(_)) {
             let free = MOST_BUFFERS.saturating_sub(work.reads.len() + work.writes.len());
@@ -2094,15 +2102,33 @@ impl BesideIndex {
                         Self::remove_bucket(buckets, free, idx);
                     }
                 }
+                if in_run && let Some(buckets) = self.open_in_run.get_mut(&(epoch, depth)) {
+                    Self::remove_bucket(buckets, free, idx);
+                    if buckets.is_empty() {
+                        self.open_in_run.remove(&(epoch, depth));
+                    }
+                }
             }
         }
+    }
+
+    fn clear_run(&mut self) {
+        self.open_in_run.clear();
     }
 
     fn clear(&mut self) {
         self.spans.clear();
         self.open_by_free.clear();
         self.shared_by_free.clear();
+        self.open_in_run.clear();
     }
+}
+
+struct JoinedSlot {
+    work: Work,
+    epoch: usize,
+    depth: usize,
+    int_write_bytes: u64,
 }
 
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
@@ -2122,19 +2148,29 @@ fn beside(
         .map(|w| WorkSpans::of(w, alias_of, views, program))
         .collect();
     let epochs = consumer_fence_epoch(&work, &initial_spans, results, views, program);
-    let mut joined: Vec<(Work, usize)> = Vec::with_capacity(work.len());
+    let result_roots: HashSet<Value> = results.iter().map(|&r| views.viewed(r).0).collect();
+    let mut joined: Vec<JoinedSlot> = Vec::with_capacity(work.len());
     let mut joined_spans: Vec<WorkSpans> = Vec::with_capacity(work.len());
     let mut index = BesideIndex::default();
     let mut seg_start = 0usize;
+    let mut loops_run_start = 0usize;
 
     'next: for ((next, next_span), next_epoch) in work.into_iter().zip(initial_spans).zip(epochs) {
         if next.is_fence() {
-            joined.push((next, next_epoch));
+            joined.push(JoinedSlot { work: next, epoch: next_epoch, depth: 0, int_write_bytes: 0 });
             joined_spans.push(next_span);
             index.clear();
             seg_start = joined.len();
+            loops_run_start = joined.len();
             continue;
         }
+        let next_int_write_bytes: u64 = next
+            .writes
+            .iter()
+            .filter(|&&w| !result_roots.contains(&views.viewed(w).0))
+            .map(|&w| program.values[w].bytes() as u64)
+            .fold(0u64, u64::saturating_add);
+        let mut next_depth = 0usize;
         if matches!(&next.doing, Doing::Loops(_)) && !next.writes.is_empty() && seg_start < joined.len() {
             let mut conflicts = RevMerge::new();
             for &r in &next_span.reads {
@@ -2161,7 +2197,7 @@ fn beside(
                 if c < stop_strict || c < stop_inclusive {
                     break;
                 }
-                if matches!(joined[c].0.doing, Doing::Zero) && joined[c].0.reads.is_empty() {
+                if matches!(joined[c].work.doing, Doing::Zero) && joined[c].work.reads.is_empty() {
                     if data_waits_spans(&joined_spans[c], &next_span) {
                         hoist_zeros.push(c);
                         // Stop before anything earlier in the segment that conflicts with this zero.
@@ -2195,65 +2231,96 @@ fn beside(
                 }
             }
 
+            next_depth = if stop_strict == seg_start { 0 } else { joined[stop_strict - 1].depth + 1 };
             let min_at = stop_strict.max(stop_inclusive);
-            let mut open_merge = RevMerge::new();
             let need_writes = next.writes.len();
             let mut unique_reads: Vec<Value> = next.reads.clone();
             unique_reads.sort_unstable();
             unique_reads.dedup();
             let disjoint_free = need_writes + unique_reads.len();
-            if let Some(buckets) = index.open_by_free.get(&next_epoch) {
-                for (_, set) in buckets.range(disjoint_free..) {
-                    open_merge.push_range(Some(set), min_at);
-                }
-            }
-            // Any loop with `need_writes <= free < disjoint_free` must share at least
-            // `need_shared = disjoint_free - free` reads with `next`; by pigeonhole it must appear
-            // in at least one of the `unique_reads.len() - need_shared + 1` smallest read buckets.
-            if !unique_reads.is_empty() {
-                for free in need_writes..disjoint_free {
-                    let need_shared = disjoint_free - free;
-                    let mut by_len: Vec<(usize, &BTreeSet<usize>)> = unique_reads
-                        .iter()
-                        .filter_map(|&r| {
-                            index
-                                .shared_by_free
-                                .get(&(next_epoch, r))
-                                .and_then(|b| b.get(&free))
-                                .map(|s| (s.len(), s))
-                        })
-                        .collect();
-                    if by_len.len() < need_shared {
-                        continue;
-                    }
-                    by_len.sort_unstable_by_key(|&(len, _)| len);
-                    let take_k = by_len.len() - need_shared + 1;
-                    for &(_, set) in &by_len[..take_k] {
-                        open_merge.push_range(Some(set), min_at);
-                    }
-                }
-            }
+            let next_read_bytes: u64 = unique_reads
+                .iter()
+                .map(|&r| program.values[r].bytes() as u64)
+                .fold(0u64, u64::saturating_add);
+            let shrinking = next_int_write_bytes < next_read_bytes && next_span.targets.is_empty();
 
-            let mut chosen: Option<(usize, Option<Work>)> = None;
-            let mut last_at = None;
-            while let Some(at) = open_merge.next_max() {
-                if last_at == Some(at) {
-                    continue;
-                }
-                last_at = Some(at);
-                if !fit_beside(&joined[at].0, &next) {
-                    continue;
+            let try_slot = |at: usize| -> Option<(usize, Option<Work>)> {
+                if !fit_beside(&joined[at].work, &next) {
+                    return None;
                 }
                 let alias_hazard = reads_alias_spans(&joined_spans[at], &next_span)
                     || reads_alias_spans(&next_span, &joined_spans[at]);
                 if !alias_hazard {
-                    chosen = Some((at, None));
-                    break;
+                    return Some((at, None));
                 }
-                let candidate = join(joined[at].0.clone(), next.clone());
-                if can_alias_all(&candidate, alias_of, views, program) {
-                    chosen = Some((at, Some(candidate)));
-                    break;
+                let candidate = join(joined[at].work.clone(), next.clone());
+                can_alias_all(&candidate, alias_of, views, program).then_some((at, Some(candidate)))
+            };
+
+            let mut chosen: Option<(usize, Option<Work>)> = None;
+            // For shrinking loops (e.g. parallel Stage 1/2 folds in global grad norm) inside a
+            // contiguous loops-only run, check the latest open slot at exact `(next_epoch, next_depth)`
+            // in O(1) while keeping cumulative intermediate write bytes bounded by one read pass.
+            if shrinking
+                && hoist_zeros.is_empty()
+                && let Some(buckets) = index.open_in_run.get(&(next_epoch, next_depth))
+            {
+                let run_min = min_at.max(loops_run_start);
+                let mut depth_merge = RevMerge::new();
+                for (_, set) in buckets.range(disjoint_free..) {
+                    depth_merge.push_range(Some(set), run_min);
+                }
+                if let Some(at) = depth_merge.next_max()
+                    && joined[at].int_write_bytes.saturating_add(next_int_write_bytes) <= next_read_bytes
+                {
+                    chosen = try_slot(at);
+                }
+            }
+
+            if chosen.is_none() {
+                let mut open_merge = RevMerge::new();
+                if let Some(buckets) = index.open_by_free.get(&next_epoch) {
+                    for (_, set) in buckets.range(disjoint_free..) {
+                        open_merge.push_range(Some(set), min_at);
+                    }
+                }
+                // Any loop with `need_writes <= free < disjoint_free` must share at least
+                // `need_shared = disjoint_free - free` reads with `next`; by pigeonhole it must appear
+                // in at least one of the `unique_reads.len() - need_shared + 1` smallest read buckets.
+                if !unique_reads.is_empty() {
+                    for free in need_writes..disjoint_free {
+                        let need_shared = disjoint_free - free;
+                        let mut by_len: Vec<(usize, &BTreeSet<usize>)> = unique_reads
+                            .iter()
+                            .filter_map(|&r| {
+                                index
+                                    .shared_by_free
+                                    .get(&(next_epoch, r))
+                                    .and_then(|b| b.get(&free))
+                                    .map(|s| (s.len(), s))
+                            })
+                            .collect();
+                        if by_len.len() < need_shared {
+                            continue;
+                        }
+                        by_len.sort_unstable_by_key(|&(len, _)| len);
+                        let take_k = by_len.len() - need_shared + 1;
+                        for &(_, set) in &by_len[..take_k] {
+                            open_merge.push_range(Some(set), min_at);
+                        }
+                    }
+                }
+
+                let mut last_at = None;
+                while let Some(at) = open_merge.next_max() {
+                    if last_at == Some(at) {
+                        continue;
+                    }
+                    last_at = Some(at);
+                    if let Some(hit) = try_slot(at) {
+                        chosen = Some(hit);
+                        break;
+                    }
                 }
             }
 
@@ -2261,12 +2328,13 @@ fn beside(
                 hoist_zeros.retain(|&z| z > at);
                 let max_z = hoist_zeros.iter().copied().max().unwrap_or(at);
                 for k in at..=max_z {
-                    index.remove(k, &joined[k].0, joined[k].1, &joined_spans[k]);
+                    let slot = &joined[k];
+                    index.remove(k, &slot.work, slot.epoch, slot.depth, k >= loops_run_start, &joined_spans[k]);
                 }
                 let merged = match prebuilt {
                     Some(cand) => cand,
                     None => {
-                        let before = std::mem::replace(&mut joined[at].0, Work {
+                        let before = std::mem::replace(&mut joined[at].work, Work {
                             reads: Vec::new(),
                             writes: Vec::new(),
                             doing: Doing::Zero,
@@ -2276,7 +2344,9 @@ fn beside(
                     }
                 };
                 joined_spans[at] = WorkSpans::of(&merged, alias_of, views, program);
-                joined[at].0 = merged;
+                joined[at].work = merged;
+                joined[at].depth = joined[at].depth.max(next_depth);
+                joined[at].int_write_bytes = joined[at].int_write_bytes.saturating_add(next_int_write_bytes);
                 if !hoist_zeros.is_empty() {
                     let mut move_last = vec![true; max_z - at + 1];
                     for &z in &hoist_zeros {
@@ -2284,19 +2354,32 @@ fn beside(
                     }
                     stable_partition_in_place(&mut joined[at..=max_z], &move_last);
                     stable_partition_in_place(&mut joined_spans[at..=max_z], &move_last);
+                    index.clear_run();
+                    loops_run_start = joined.len();
                 }
                 for k in at..=max_z {
-                    index.insert(k, &joined[k].0, joined[k].1, &joined_spans[k]);
+                    let slot = &joined[k];
+                    index.insert(k, &slot.work, slot.epoch, slot.depth, k >= loops_run_start, &joined_spans[k]);
                 }
                 continue 'next;
             }
         }
         let idx = joined.len();
-        index.insert(idx, &next, next_epoch, &next_span);
-        joined.push((next, next_epoch));
+        let is_loops = matches!(&next.doing, Doing::Loops(_));
+        if !is_loops {
+            index.clear_run();
+            loops_run_start = idx + 1;
+        }
+        index.insert(idx, &next, next_epoch, next_depth, is_loops && idx >= loops_run_start, &next_span);
+        joined.push(JoinedSlot {
+            work: next,
+            epoch: next_epoch,
+            depth: next_depth,
+            int_write_bytes: next_int_write_bytes,
+        });
         joined_spans.push(next_span);
     }
-    joined.into_iter().map(|(w, _)| w).collect()
+    joined.into_iter().map(|slot| slot.work).collect()
 }
 
 /// The phases of `before`, its loops or phases, then the loops of `next` as one more: each input of those that `before`
