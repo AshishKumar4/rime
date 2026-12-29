@@ -121,10 +121,19 @@ fn blackwell_wave_ctas(
     None
 }
 
+type LaunchScoreEntry = (
+    Work,
+    LaunchGeometry,
+    u32,
+    i64,
+    Option<rime_facts::work::Serial>,
+    Option<i64>,
+);
+
 fn score_launches_with_slots<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
-    entries: &[(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>, Option<i64>)],
+    entries: &[LaunchScoreEntry],
     scorer: F,
 ) -> Result<f64, IsaLegalityError>
 where
@@ -3104,6 +3113,7 @@ fn rank_dense_gemm_tiles_pass(
             // width; cap `tile_m` at the smallest power-of-two covering `m_per_g` so sparse
             // decode never pads 2x-8x zero rows without reducing tile count.
             let n_step = if req.n >= 64 || req.epilogue.is_gated_packed() { 64 } else { 32 };
+            let n_cap = if req.n <= 64 && !req.epilogue.is_gated_packed() { 64 } else { 128 };
             let active_g = req.groups.min(req.m).max(1);
             let m_per_g = req.m.div_ceil(active_g);
             let ms = if m_per_g <= 16 {
@@ -3115,7 +3125,7 @@ fn rank_dense_gemm_tiles_pass(
             } else {
                 vec![32, 64, 128]
             };
-            (ms, n_step, 128, 128 * 128, 8)
+            (ms, n_step, n_cap, 128 * 128, 8)
         } else {
             (vec![16, 32, 64], 32, 128, 128 * 128, 8)
         }

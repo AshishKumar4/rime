@@ -2480,8 +2480,10 @@ fn build_stage4_hopper_wgmma(
 /// Emits Stage 4 `2×2` warp-grid `mma.sync` persistent GEMM for Ampere (`sm_80`/`sm_86`),
 /// Ada (`sm_89`), and Blackwell Consumer (`sm_120a`) with arbitrary `(M, N, K)` boundary masking,
 /// planar-snake L2 swizzle, `StepScales1x128`, and full fused epilogues.
+#[allow(clippy::too_many_arguments)]
 fn build_stage4_mma_sync(
     spec: Stage4GemmSpec,
+    facts: Option<NvidiaTargetFacts>,
     plan: GemmLaunchPlan,
     legacy_params: bool,
     kernel_name: String,
@@ -3627,7 +3629,7 @@ fn build_stage4_mma_sync(
 
     let min_ctas_per_sm = if a_read.is_none()
         && b_read.is_none()
-        && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
+        && facts.is_some_and(|f| {
             super::plan::ampere_2cta_per_sm(
                 req,
                 plan.exec_family(),
@@ -3754,8 +3756,7 @@ fn plan_dense(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         let ef = plan.exec_family();
-        let layout_b = super::plan::blackwell_is_layout_b(ef, plan.tile_m, if plan.uses_cta_group_2 { 2 } else { 1 });
-        hooks.sums_on(ef, if layout_b { plan.tile_n / 2 } else { plan.tile_n }, spec.req)?;
+        hooks.sums_on(ef, plan, spec.req)?;
         if matches!(
             ef,
             NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
@@ -3912,7 +3913,7 @@ fn emit_dense(
             build_stage4_hopper_wgmma(spec, plan, b_kn_swz, false, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_stage4_mma_sync(spec, plan, false, kernel_name, params, hooks)
+            build_stage4_mma_sync(spec, Some(facts), plan, false, kernel_name, params, hooks)
         }
     };
     if plan.pingpong {
@@ -4037,7 +4038,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
         ),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             build_stage4_mma_sync(
-                stage4, launch_plan, true, spec.symbol.clone(), params, Hooks::default(),
+                stage4, None, launch_plan, true, spec.symbol.clone(), params, Hooks::default(),
             )
         }
     }

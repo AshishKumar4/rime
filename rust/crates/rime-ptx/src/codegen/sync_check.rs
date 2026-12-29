@@ -900,12 +900,14 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
     Ok((start, end))
 }
 
+type TemplateMatchSpan = (usize, usize, Option<(usize, usize)>);
+
 /// Like [`matched`], also returning the inclusive `(issue_start, issue_end)` slice of the template's
 /// TMA `Item::Issue { loads: true, .. }` stage when present.
 fn matched_with_issue(
     stmts: &[PtxStmt],
     template: &Template,
-) -> Result<(usize, usize, Option<(usize, usize)>), String> {
+) -> Result<TemplateMatchSpan, String> {
     let name = &template.name;
     // Anchored at its first label, which is the kernel's only one of that name.
     let label_of = |item: &Item| match item {

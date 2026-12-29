@@ -603,13 +603,10 @@ fn emit_tma_tile_addr(
     }
 }
 
-/// Eight rows of an ldmatrix each read a 16-byte sector. The pitch already supplies
-/// the high bank bits that differ between rows. Supply the missing low bits by XORing
-/// in the corresponding bits of the row number, within each aligned part of the row.
-/// This keeps all eight accesses in different banks and leaves each sector intact.
+/// Eight rows of an ldmatrix each read a 16-byte sector. Delegates to the shared
+/// [`crate::codegen::tma::smem_row_bank_swizzle`] derivation.
 pub(super) fn bank_bits(row_bytes: u32) -> (u32, u32) {
-    let sector_bits = (row_bytes / 16).trailing_zeros().min(3);
-    (sector_bits + 1, ((1 << sector_bits) - 1) << 4)
+    crate::codegen::tma::smem_row_bank_swizzle(row_bytes)
 }
 
 fn emit_bank_address(body: &mut Vec<String>, dst: &str, row: &str, row_bytes: u32) {

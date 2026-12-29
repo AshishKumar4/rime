@@ -444,18 +444,28 @@ impl<'a> Hooks<'a> {
     /// Whether the kernel `plan` lays out stores the epilogue's outputs summed over runs of a row's columns
     /// (`hooks::Output::summed`): a kernel walking each row's columns in order, a thread a row (Blackwell's
     /// tcgen05 epilogue, `Kept`; Hopper's and the mma.sync kernels' fragments hold a row's columns across a
-    /// quad's threads, whose runs none of them sums yet), whose output tile (a gated pair's half of `tile_n`)
-    /// holds whole runs, so no run's columns lie in two CTAs.
-    pub fn sums_on(&self, family: NvidiaIsaFamily, tile_n: u32, req: GemmPlanRequest) -> Result<(), GemmPlanError> {
+    /// quad's threads, whose runs none of them sums yet), whose per-thread output column width (halved by
+    /// gated pairs and halved again under Blackwell Layout B where warps 0..1 and 2..3 split columns)
+    /// holds whole runs, so no run's columns lie in two CTAs or two warps.
+    pub fn sums_on(
+        &self,
+        family: NvidiaIsaFamily,
+        plan: &super::plan::GemmLaunchPlan,
+        req: GemmPlanRequest,
+    ) -> Result<(), GemmPlanError> {
         let Some(program) = self.epilogue.filter(|program| program.sums_rows()) else {
             return Ok(());
         };
-        let tile = if req.epilogue.is_gated_packed() { tile_n / 2 } else { tile_n };
-        let whole_runs = program
-            .outputs()
-            .iter()
-            .filter_map(|output| output.summed)
-            .all(|span| tile.is_multiple_of(u32::from(span)));
+        let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let layout_b = super::plan::blackwell_is_layout_b(family, plan.tile_m, cta_group);
+        let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+        let tile = if layout_b { out_tile_n / 2 } else { out_tile_n };
+        let whole_runs = tile > 0
+            && program
+                .outputs()
+                .iter()
+                .filter_map(|output| output.summed)
+                .all(|span| tile.is_multiple_of(u32::from(span)));
         if family != NvidiaIsaFamily::BlackwellTcgen05Tmem || !whole_runs {
             return Err(GemmPlanError::ProgramUnfit);
         }

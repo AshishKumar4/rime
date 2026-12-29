@@ -654,19 +654,10 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Res(0),
-                ScalarU32(8),
-                ScalarU32(256),
-                ScalarU32(256),
-                ScalarU32(512),
-                ScalarU32(384),
-            ],
+            expect_bindings: [0u8, 1, 2, 3, 4].into_iter().map(Operand)
+                .chain([Res(0)])
+                .chain([8u32, 256, 256, 512, 384].into_iter().map(ScalarU32))
+                .collect(),
         },
         // 4. Stage 4 MoE grouped TGMM (split along its tokens; pins groups=4, m_tok=16384, m_src=8192).
         CertCase {
@@ -686,18 +677,10 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(4),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarU32(16_384),
-                ScalarU32(8_192),
-            ],
+            expect_bindings: [0u8, 1, 2, 3].into_iter().map(Operand)
+                .chain([Res(0)])
+                .chain([4u32, 128, 128, 16_384, 8_192].into_iter().map(ScalarU32))
+                .collect(),
         },
         // 5. Stage 4 attention (B300 fwd 3-TMA + H100 bwd 4-TMA with required dQ alias).
         CertCase {
