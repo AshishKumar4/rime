@@ -480,7 +480,7 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
     let shares = distribution(loops, device);
     let (starts, steps) = laid_out(&shares)?;
     let threads = super::threads(steps);
-    let max_step = steps.div_ceil(u64::from(threads)).checked_mul(u64::from(threads));
+    let max_step = steps.checked_next_multiple_of(threads);
     let wide = max_step.is_none_or(|m| m > u64::from(u32::MAX))
         || loops.parts.iter().any(part_counters_exceed_u32);
     let (mut body, params) = Body::new(

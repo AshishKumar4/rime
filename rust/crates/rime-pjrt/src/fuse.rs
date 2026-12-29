@@ -2564,7 +2564,9 @@ impl Pass<'_, '_> {
                         &mut pending,
                         cursor,
                         (group, part, axis),
-                        (&pieces, &new_parts, &new_extents),
+                        &pieces,
+                        &new_parts,
+                        &new_extents,
                     );
                     let (group, part, at) = pending[cursor].clone();
                     self.groups[group].asks.remove(&result_val);
@@ -2587,7 +2589,9 @@ impl Pass<'_, '_> {
         entries: &mut Vec<(usize, usize, Vec<Index>)>,
         start: usize,
         (group, part, axis): (usize, usize, usize),
-        (pieces, part_ids, extents): (&[(u64, u64)], &[usize], &[Vec<u64>]),
+        pieces: &[(u64, u64)],
+        part_ids: &[usize],
+        extents: &[Vec<u64>],
     ) {
         let mut extra = Vec::new();
         for entry in &mut entries[start..] {
@@ -2704,7 +2708,7 @@ impl Pass<'_, '_> {
         let asked_vals: Vec<Value> = self.groups[group].asks.iter().copied().collect();
         for val in asked_vals {
             if let Some(entries) = self.asked.get_mut(&val) {
-                Self::shift_asks_for_split(entries, 0, (group, part, axis), (pieces, &part_ids, &extents));
+                Self::shift_asks_for_split(entries, 0, (group, part, axis), pieces, &part_ids, &extents);
             }
         }
         (part_ids, extents)

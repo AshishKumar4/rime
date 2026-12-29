@@ -1896,20 +1896,23 @@ fn radix_sort_keys_descending_and_stability() {
 /// and disjoint multi-part stores allow zero-copy in-place updates.
 #[test]
 fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
-    // 1. Two-part kernel combining a narrow non-pow2 `[16, 33, 16]` BF16 part with a >u32::MAX
-    //    `6_040_977_408`-element KV-cache scatter store (`[36, 8, 5121, 64, 64]` U32): counters
-    //    stay 32-bit while the wide store addresses >4B elements cleanly across all targets.
+    // 1. Two-part kernel combining a narrow transposed non-pow2 `[16, 33, 16]` BF16 part
+    //    (preventing `Part::simplify` from coalescing dims 0 and 1, forcing a real divisor 33)
+    //    with a >u32::MAX `6_040_977_408`-element KV-cache scatter store (`[36, 8, 5121, 64, 64]`):
+    //    parsed PTX ops prove counters/divisors stay 32-bit (`DivU32`/`RemU32`, zero `DivU64`/`RemU64`)
+    //    while only the >4B store uses 64-bit address arithmetic (`MulLoU64`/`MadLoU64`).
     let kv_count: u64 = 36 * 8 * 5121 * 64 * 64;
     assert!(kv_count > u64::from(u32::MAX));
-    let narrow_at = Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[16, 33, 16]);
+    let narrow_load_at = Index::ravel(&[Index::dim(1), Index::dim(0), Index::dim(2)], &[33, 16, 16]);
+    let narrow_store_at = Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[16, 33, 16]);
     let narrow_part = Part {
         dims: vec![16, 33, 16],
         nodes: vec![
-            load(0, narrow_at.clone()),
+            load(0, narrow_load_at),
             Node::Binary(Binary::Add, 0, 0),
         ],
         fold: None,
-        stores: vec![Store::new(0, narrow_at, 1)],
+        stores: vec![Store::new(0, narrow_store_at, 1)],
     };
     let kv_at = Index::start(1, 5120)
         .times(64 * 64)
@@ -1944,6 +1947,28 @@ fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
     for target in TARGETS {
         let k = emit(&mixed, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
         assert!(k.formal_abi.arg_specs.len() == 3 && k.formal_abi.ret_specs.len() == 2);
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed PTX statements");
+        let (mut div_rem_u32, mut div_rem_u64, mut mul_wide_u32, mut mul_u64) = (0usize, 0usize, 0usize, 0usize);
+        for stmt in stmts {
+            if let crate::codegen::inst::PtxStmt::Op {
+                inst: crate::codegen::inst::PtxInst::Scalar { op, .. },
+                ..
+            } = stmt
+            {
+                use crate::codegen::inst::ScalarOp;
+                match op {
+                    ScalarOp::DivU32 | ScalarOp::RemU32 => div_rem_u32 += 1,
+                    ScalarOp::DivU64 | ScalarOp::RemU64 => div_rem_u64 += 1,
+                    ScalarOp::MulWideU32 => mul_wide_u32 += 1,
+                    ScalarOp::MulLoU64 | ScalarOp::MadLoU64 => mul_u64 += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(div_rem_u32 >= 2, "{target:?}: non-pow2 dim 33 must use 32-bit div/rem, got {div_rem_u32}");
+        assert_eq!(div_rem_u64, 0, "{target:?}: >4B KV store must not force 64-bit div/rem on counters");
+        assert!(mul_wide_u32 >= 1, "{target:?}: narrow addresses must use mul.wide.u32");
+        assert!(mul_u64 >= 1, "{target:?}: >4B KV store address must use 64-bit mul/mad");
     }
 
     // 2. Executable narrow-counter kernel computing a wide `Node::Count` (`> u32::MAX`) combining
@@ -1974,7 +1999,7 @@ fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
     let start_bytes = start_in.to_le_bytes().to_vec();
     let want_wide: Vec<i64> = (0..16i64).map(|i| start_in + i * 1_000_000_000 + i / 2).collect();
     for shift in SHIFTS {
-        let out = run(&wide_loops, &[start_bytes.clone()], shift);
+        let out = run(&wide_loops, std::slice::from_ref(&start_bytes), shift);
         let got: Vec<i64> = out[0].as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect();
         assert_eq!(got, want_wide, "wide Start + Div + scaled Dim execution at shift={shift}");
     }

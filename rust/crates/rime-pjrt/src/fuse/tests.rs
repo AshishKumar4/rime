@@ -11056,7 +11056,9 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     };
     let from_bf16 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
     let pack_bf16 = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|&v| to_bf16(v).to_le_bytes()).collect() };
-    let unpack_bf16 = |bs: &[u8]| -> Vec<u16> { bs.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+    let unpack_bf16 = |bs: &[u8]| -> Vec<u16> {
+        bs.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+    };
 
     let q_f: Vec<f32> = (0..(t * hq * d) as usize).map(|i| ((i % 31) as f32 - 15.0) * 0.125).collect();
     let k_f: Vec<f32> = (0..(t * hk * d) as usize).map(|i| ((i % 23) as f32 - 11.0) * 0.25).collect();
@@ -11149,7 +11151,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     assert_eq!(unpack_bf16(&outs[3]), want_odd, "odd unsplit concat must match exact oracle");
 
     // Oracle check: in-bounds sliced Pad negate
-    let got_pad: Vec<f32> = outs[4].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let got_pad: Vec<f32> = outs[4].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
     let want_pad: Vec<f32> = pad_f.iter().map(|&v| -v).collect();
     assert_eq!(got_pad, want_pad, "folded in-bounds sliced Pad must match exact oracle");
 }
