@@ -2488,10 +2488,16 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 let zero_u = b.integer(0).unwrap();
                 let live = b.compare(HookCompare::Ne, act, zero_u).unwrap();
                 let zero = b.constant(0.0).unwrap();
+                let one = b.constant(1.0).unwrap();
                 let sig = b.unary(HookUnary::Sigmoid, g).unwrap();
                 let silu = b.binary(HookBinary::Mul, g, sig).unwrap();
+                let one_m_sig = b.binary(HookBinary::Sub, one, sig).unwrap();
+                let g_oms = b.binary(HookBinary::Mul, g, one_m_sig).unwrap();
+                let one_p = b.binary(HookBinary::Add, one, g_oms).unwrap();
+                let dsilu = b.binary(HookBinary::Mul, sig, one_p).unwrap();
+                let dy_u = b.binary(HookBinary::Mul, dy, u).unwrap();
                 let du = b.binary(HookBinary::Mul, dy, silu).unwrap();
-                let dg = b.binary(HookBinary::Mul, dy, u).unwrap();
+                let dg = b.binary(HookBinary::Mul, dy_u, dsilu).unwrap();
                 let du_m = b.select(live, du, zero).unwrap();
                 let dg_m = b.select(live, dg, zero).unwrap();
                 b.output(dg_m, HookDtype::Bf16).unwrap();

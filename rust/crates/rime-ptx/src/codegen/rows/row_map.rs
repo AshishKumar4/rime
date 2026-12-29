@@ -446,57 +446,141 @@ pub fn plan_row_map_with_facts(
     plan_row_map_inner(spec, program, outputs, facts).map(|(_, _, planned)| planned)
 }
 
-/// Selects hardware-register-bounded column vector width (`8`, `4`, or `1`) for pointwise
-/// `rime.row_map` (`total_rowsums == 0`, all outputs in `{Bf16, F16, F32}`), pairing `hooks::emit`'s
-/// 128-bit `col_vector_sides` loads with 64/128-bit `v2`/`v4` packed output stores.
-fn row_map_vec_elems(
-    program: &Program,
-    outputs: &[RowMapOut],
-    total_rowsums: usize,
+/// Copyable pricing & vectorization summary for a `rime.row_map` program + outputs, shared
+/// between PTX emission (`row_map_vec_elems`) and Stage 4 cost ranking (`codegen::cost`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RowMapPriceOpts {
+    pub io_bytes: u32,
+    pub row_sums: u32,
+    pub ops: u32,
+    /// All outputs are vectorizable (`Bf16`/`F16`/`F32`) and `row_sums == 0`.
+    pub vectorizable: bool,
+    /// Maximum output element byte width (`2` or `4`) when `vectorizable`.
+    pub max_out_bytes: u32,
+    /// Total packed output bytes per column across all outputs.
+    pub out_bytes_per_col: u32,
+    /// Total narrow (`< 4 B`) output slots across all outputs.
+    pub out_narrow_slots: u32,
+    /// Count of `col_vector_sides(program, 8)` operands.
+    pub vec_sides_8: u32,
+    /// Count of `col_vector_sides(program, 4)` operands.
+    pub vec_sides_4: u32,
+    /// Whether any `col_vector_sides(program, 8)` operand has `Dtype::F32`.
+    pub any_f32_col_side: bool,
+}
+
+/// Summarizes a `rime.row_map` program and outputs for Stage 4 cost ranking and shared
+/// vectorization/register budgeting.
+pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPriceOpts {
+    let io_bytes: u32 = program
+        .sides()
+        .iter()
+        .filter(|s| !matches!(s.index.row, Axis::Broadcast) && !matches!(s.index.col, Axis::Broadcast))
+        .map(|s| s.dtype.bytes())
+        .sum::<u32>()
+        + outputs
+            .iter()
+            .map(|o| match *o {
+                RowMapOut::Row(d) => d.bytes(),
+                RowMapOut::Parted { parts, dtype } => u32::from(parts) * dtype.bytes(),
+                RowMapOut::RowSums { .. } => 0,
+            })
+            .sum::<u32>();
+    let row_sums: u32 = outputs
+        .iter()
+        .map(|o| match *o {
+            RowMapOut::RowSums { count, .. } => u32::from(count),
+            _ => 0,
+        })
+        .sum();
+    let ops = (program.nodes().len() as u32).max(1);
+    let mut vectorizable = row_sums == 0 && !outputs.is_empty();
+    let mut max_out_bytes = 0u32;
+    let mut out_bytes_per_col = 0u32;
+    let mut out_narrow_slots = 0u32;
+    if vectorizable {
+        for &out in outputs {
+            let Some(io) = hook_out_io_dtype(out.dtype()) else {
+                vectorizable = false;
+                break;
+            };
+            let eb = io.element_bytes();
+            let slots = out.program_outputs() as u32;
+            max_out_bytes = max_out_bytes.max(eb);
+            out_bytes_per_col = out_bytes_per_col.saturating_add(slots.saturating_mul(eb));
+            if eb < 4 {
+                out_narrow_slots = out_narrow_slots.saturating_add(slots);
+            }
+        }
+    }
+    let (vec_sides_8, vec_sides_4, any_f32_col_side) = if vectorizable {
+        let s8 = col_vector_sides(program, 8);
+        let s4 = col_vector_sides(program, 4);
+        let any_f32 = s8
+            .iter()
+            .any(|&(s, _)| matches!(program.sides()[usize::from(s)].dtype, Dtype::F32));
+        (s8.len() as u32, s4.len() as u32, any_f32)
+    } else {
+        (0, 0, false)
+    };
+    RowMapPriceOpts {
+        io_bytes,
+        row_sums,
+        ops,
+        vectorizable,
+        max_out_bytes,
+        out_bytes_per_col,
+        out_narrow_slots,
+        vec_sides_8,
+        vec_sides_4,
+        any_f32_col_side,
+    }
+}
+
+/// Shared hardware-register-bounded column vector width (`8`, `4`, or `1`) and estimated live
+/// register footprint for `rime.row_map` at `threads` threads/CTA.
+pub(crate) fn row_map_vec_width_and_regs(
+    opts: RowMapPriceOpts,
     threads: u32,
     facts: NvidiaTargetFacts,
-) -> (u32, Vec<(u8, u32)>) {
-    if total_rowsums > 0 || outputs.is_empty() {
-        return (1, Vec::new());
-    }
-    let mut max_out_b = 0u32;
-    let mut out_narrow_slots = 0u32;
-    let mut out_bytes_per_col = 0u32;
-    for &out in outputs {
-        let Some(io) = hook_out_io_dtype(out.dtype()) else {
-            return (1, Vec::new());
-        };
-        let eb = io.element_bytes();
-        let slots = out.program_outputs() as u32;
-        max_out_b = max_out_b.max(eb);
-        out_bytes_per_col = out_bytes_per_col.saturating_add(slots.saturating_mul(eb));
-        if eb < 4 {
-            out_narrow_slots = out_narrow_slots.saturating_add(slots);
-        }
+) -> (u32, u32) {
+    let scalar_regs = 40u32.saturating_add(opts.row_sums).min(facts.thread_registers);
+    if !opts.vectorizable || opts.row_sums > 0 {
+        return (1, scalar_regs);
     }
     let per_thread = target_thread_reg_budget(threads, facts);
     // `col_vector_sides` allocates 4 slots per F32 side (`4 * 4 = 16 B` at `v = 4`), so cap to
     // `v = 4` whenever any F32 vector side or F32 output is present.
-    let any_f32_col_side = col_vector_sides(program, 8)
-        .iter()
-        .any(|&(s, _)| matches!(program.sides()[usize::from(s)].dtype, Dtype::F32));
-    let start_v = if max_out_b == 4 || any_f32_col_side { 4 } else { 8 };
+    let start_v = if opts.max_out_bytes == 4 || opts.any_f32_col_side { 4 } else { 8 };
     let mut v = start_v;
     while v >= 4 {
-        let vec_sides = col_vector_sides(program, v);
-        let side_regs = (vec_sides.len() as u32).saturating_mul(4);
-        let out_packed_regs = out_bytes_per_col.saturating_mul(v) / 4;
+        let side_count = if v == 8 { opts.vec_sides_8 } else { opts.vec_sides_4 };
+        let side_regs = side_count.saturating_mul(4);
+        let out_packed_regs = opts.out_bytes_per_col.saturating_mul(v) / 4;
         let est_regs = ROW_CONTROL_REGISTERS
             .saturating_add(32)
             .saturating_add(side_regs)
             .saturating_add(out_packed_regs)
-            .saturating_add(out_narrow_slots);
+            .saturating_add(opts.out_narrow_slots);
         if est_regs <= per_thread {
-            return (v, vec_sides);
+            return (v, est_regs);
         }
         v /= 2;
     }
-    (1, Vec::new())
+    (1, scalar_regs)
+}
+
+/// Selects hardware-register-bounded column vector width (`8`, `4`, or `1`) and `col_vector_sides`
+/// for pointwise `rime.row_map`, sharing [`row_map_vec_width_and_regs`] with `codegen::cost`.
+fn row_map_vec_elems(
+    program: &Program,
+    outputs: &[RowMapOut],
+    threads: u32,
+    facts: NvidiaTargetFacts,
+) -> (u32, Vec<(u8, u32)>) {
+    let (vlen, _) = row_map_vec_width_and_regs(row_map_price_opts(program, outputs), threads, facts);
+    let vec_sides = if vlen > 1 { col_vector_sides(program, vlen) } else { Vec::new() };
+    (vlen, vec_sides)
 }
 
 /// Emits a certified Stage 4 `rime.row_map` kernel for `program` and `outputs`.
@@ -525,7 +609,7 @@ pub fn emit_row_map_ptx_with_facts(
     );
     let kernel_name = crate::codegen::ir::kernel_symbol("rime_rows_map", &spec_key);
 
-    let (vlen, vec_sides) = row_map_vec_elems(program, outputs, total_rowsums, stride, facts);
+    let (vlen, vec_sides) = row_map_vec_elems(program, outputs, stride, facts);
     let can_vec = vlen > 1;
     let held = held_over(program, Run { along: Coordinate::Col, length: 0 });
     let has_held = held.iter().any(|&h| h);

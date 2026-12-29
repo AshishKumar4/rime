@@ -76,7 +76,9 @@ use crate::codegen::rows::quantize::{
     RouterGroupScore, RouterOptions, RouterScore, block_quantize_uses_tiled_transpose_params,
     router_warp_grouped, validate_router_plan_with_options,
 };
-use crate::codegen::rows::row_map::{RowMapSpec, row_map_smem_bytes};
+use crate::codegen::rows::row_map::{
+    RowMapPriceOpts, RowMapSpec, row_map_smem_bytes, row_map_vec_width_and_regs,
+};
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count,
 /// cached per `(target_sm, multiprocessors)` so tile ranking never rebuilds `PricedTarget` per candidate.
@@ -5859,9 +5861,7 @@ pub enum RowPriceSpec {
     RowChain(RowChainSpec),
     RowMap {
         spec: RowMapSpec,
-        io_bytes: u32,
-        row_sums: u32,
-        ops: u32,
+        opts: RowMapPriceOpts,
     },
     TopKMask(TopKMaskSpec),
     ChunkedPrefixScan(ChunkedPrefixScanSpec),
@@ -5936,11 +5936,9 @@ impl RowPriceSpec {
             }
             Self::GatherRow(spec) => Self::GatherRow(GatherRowSpec { threads_per_block: threads, ..spec }),
             Self::RowChain(spec) => Self::RowChain(RowChainSpec { threads_per_block: threads, ..spec }),
-            Self::RowMap { spec, io_bytes, row_sums, ops } => Self::RowMap {
+            Self::RowMap { spec, opts } => Self::RowMap {
                 spec: RowMapSpec { threads_per_block: threads, ..spec },
-                io_bytes,
-                row_sums,
-                ops,
+                opts,
             },
             Self::TopKMask(spec) => Self::TopKMask(TopKMaskSpec { threads_per_block: threads, ..spec }),
             Self::ChunkedPrefixScan(spec) => {
@@ -6892,7 +6890,7 @@ fn row_launch_work(
             };
             Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 48))
         }
-        RowPriceSpec::RowMap { spec, io_bytes, row_sums, ops } => {
+        RowPriceSpec::RowMap { spec, opts } => {
             let plan = derive_row_launch_plan(
                 ReductionIoDType::Bf16,
                 spec.row_width_hint,
@@ -6901,21 +6899,22 @@ fn row_launch_work(
                 spec.threads_per_block,
                 *facts,
             )?;
-            let rs = f64::from(row_sums);
-            let device_bytes = elems * f64::from(io_bytes.max(4)) + r * rs * 4.0;
-            let smem = row_map_smem_bytes(row_sums as usize, plan.warps_per_block, facts.max_smem_bytes)?;
-            let multi_warp_red = row_sums > 0 && plan.warps_per_block > 1;
+            let (_, live_regs) = row_map_vec_width_and_regs(opts, plan.threads_per_block, *facts);
+            let rs = f64::from(opts.row_sums);
+            let device_bytes = elems * f64::from(opts.io_bytes.max(4)) + r * rs * 4.0;
+            let smem = row_map_smem_bytes(opts.row_sums as usize, plan.warps_per_block, facts.max_smem_bytes)?;
+            let multi_warp_red = opts.row_sums > 0 && plan.warps_per_block > 1;
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes: if multi_warp_red { warp_reduce_smem(r, plan.warps_per_block, rs) } else { 0.0 },
-                operations: elems * f64::from(ops.max(1)),
-                shuffles: if row_sums > 0 { warp_reduce_shuffles(r, plan.threads_per_block, rs) } else { 0.0 },
+                operations: elems * f64::from(opts.ops.max(1)),
+                shuffles: if opts.row_sums > 0 { warp_reduce_shuffles(r, plan.threads_per_block, rs) } else { 0.0 },
                 whole_reductions: if multi_warp_red { r } else { 0.0 },
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, smem, 40))
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, live_regs))
         }
         RowPriceSpec::TopKMask(spec) => {
             let plan = validate_top_k_mask_spec(spec, *facts)?;
@@ -7171,11 +7170,23 @@ fn row_candidate_warps(
         RowPriceSpec::BlockQuantize { spec: bq, .. } => {
             pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
         }
+        RowPriceSpec::RowMap { opts, .. } => {
+            let (max_vlen, _) = row_map_vec_width_and_regs(opts, 32, *facts);
+            [1u32, 2, 4, 8, 16, 32]
+                .into_iter()
+                .filter(|&w| {
+                    let (vlen, _) = row_map_vec_width_and_regs(opts, w * 32, *facts);
+                    let active = if vlen > 1 { (cols / vlen).max(cols % vlen) } else { cols };
+                    w <= max_warps
+                        && (w == 1 || vlen == max_vlen)
+                        && w <= active.div_ceil(32).max(1)
+                })
+                .collect()
+        }
         RowPriceSpec::MixedSources(..)
         | RowPriceSpec::Router(..)
         | RowPriceSpec::GatherRow(_)
         | RowPriceSpec::RowChain(_)
-        | RowPriceSpec::RowMap { .. }
         | RowPriceSpec::TopKMask(_) => pow2(cols.div_ceil(32)),
     }
 }
@@ -8565,17 +8576,54 @@ mod tests {
                 threads_per_block: tpb,
                 row_width_hint: 2560,
             },
-            io_bytes: 8,
-            row_sums,
-            ops: 6,
+            opts: RowMapPriceOpts { io_bytes: 8, row_sums, ops: 6, ..Default::default() },
         };
         let rm_best = cheapest_row_spec(rm_spec(0, 1), 1024, 2560, &sm103).unwrap();
         assert!(rm_best.requested_threads() >= 32);
-        let (rm_w32, _, _, rm_sm32, _) = row_launch_work(rm_spec(32, 4), 16, 2560, &sm103).unwrap();
+        let (rm_w32, _, _, rm_sm32, rm_regs32) = row_launch_work(rm_spec(32, 4), 16, 2560, &sm103).unwrap();
         let (rm_w512, _, _, rm_sm512, _) = row_launch_work(rm_spec(512, 4), 16, 2560, &sm103).unwrap();
-        assert_eq!((rm_sm32, rm_w32.shared_bytes, rm_w32.whole_reductions), (0, 0.0, 0.0));
+        assert_eq!((rm_sm32, rm_w32.shared_bytes, rm_w32.whole_reductions, rm_regs32), (0, 0.0, 0.0, 44));
         assert_eq!((rm_sm512, rm_w512.whole_reductions), (256, 16.0));
         assert!(rm_w512.shared_bytes > 0.0);
+        // Pointwise BF16 `row_map` shares `row_map_vec_width_and_regs` with pricing: a 256-col
+        // 8-wide map has 32 active vector lanes (1 warp max, never 8), while scalar tails and
+        // `RowSums` keep full column-level warp candidates and honest register estimates.
+        {
+            use crate::codegen::hooks::{Builder, Index};
+            use crate::codegen::rows::row_map::{RowMapOut, row_map_price_opts};
+            let mut b = Builder::new(0);
+            let s0 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let s1 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+            let y = b.binary(Binary::Mul, s0, s1).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            let prog = b.finish().unwrap();
+            let vec_opts = row_map_price_opts(&prog, &[RowMapOut::Row(HookDtype::Bf16)]);
+            let rs_opts = row_map_price_opts(&prog, &[RowMapOut::RowSums { count: 1, dtype: HookDtype::F32 }]);
+            let make_rm = |cols, opts| RowPriceSpec::RowMap {
+                spec: RowMapSpec {
+                    target_sm: TargetSm::Sm103a,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: cols,
+                },
+                opts,
+            };
+            assert_eq!(row_candidate_warps(make_rm(256, vec_opts), 1024, 256, &sm103), vec![1]);
+            assert_eq!(cheapest_row_spec(make_rm(256, vec_opts), 1024, 256, &sm103).unwrap().requested_threads(), 32);
+            assert_eq!(row_candidate_warps(make_rm(260, vec_opts), 1024, 260, &sm103), vec![1]);
+            assert_eq!(row_candidate_warps(make_rm(264, vec_opts), 1024, 264, &sm103), vec![1, 2]);
+            assert_eq!(row_candidate_warps(make_rm(5, vec_opts), 1024, 5, &sm103), vec![1]);
+            assert_eq!(row_candidate_warps(make_rm(256, rs_opts), 1024, 256, &sm103), vec![1, 2, 4, 8]);
+            assert_eq!(row_candidate_warps(make_rm(2048, vec_opts), 1024, 2048, &sm103), vec![1, 2, 4, 8]);
+            assert_eq!(row_candidate_warps(make_rm(8192, vec_opts), 1024, 8192, &sm103), vec![1, 2, 4, 8, 16]);
+            let (_, _, _, _, vec_regs) =
+                row_launch_work(make_rm(256, vec_opts).with_threads(32), 1024, 256, &sm103).unwrap();
+            let (_, _, _, _, rs_regs) =
+                row_launch_work(make_rm(256, rs_opts).with_threads(32), 1024, 256, &sm103).unwrap();
+            assert_eq!(vec_regs, row_map_vec_width_and_regs(vec_opts, 32, sm103).1);
+            assert!(vec_regs > 40 && rs_regs == 41);
+        }
         assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
         assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
         assert!(w_anch.device_bytes > w_plain.device_bytes, "anchored+shifted must include bias and state bytes");

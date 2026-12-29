@@ -79,7 +79,8 @@ pub use quantize::{
     plan_gather_row_with_facts, plan_router_with_facts, plan_router_with_options,
 };
 pub use row_map::{
-    RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
+    RowMapOut, RowMapPriceOpts, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
+    row_map_price_opts,
 };
 pub use scan::{
     SCAN_ITEMS_PER_THREAD, emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts,

@@ -43,6 +43,7 @@ use rime_ptx::codegen::rows::{
     plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_options,
     plan_mixed_sources_with_options, plan_router_with_options, plan_row_chain_with_facts,
     plan_row_map_with_facts, plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands,
+    row_map_price_opts,
     plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_facts,
     validate_row_chain_ops, validate_row_chain_spec,
 };
@@ -722,33 +723,10 @@ impl Stage4RowsPlan {
                         };
                     }
                 }
-                let io_bytes: u32 = program
-                    .sides()
-                    .iter()
-                    .filter(|s| !matches!(s.index.row, Axis::Broadcast) && !matches!(s.index.col, Axis::Broadcast))
-                    .map(|s| s.dtype.bytes())
-                    .sum::<u32>()
-                    + outputs
-                        .iter()
-                        .map(|o| match *o {
-                            RowMapOut::Row(d) => d.bytes(),
-                            RowMapOut::Parted { parts, dtype } => u32::from(parts) * dtype.bytes(),
-                            RowMapOut::RowSums { .. } => 0,
-                        })
-                        .sum::<u32>();
-                let row_sums: u32 = outputs
-                    .iter()
-                    .map(|o| match *o {
-                        RowMapOut::RowSums { count, .. } => u32::from(count),
-                        _ => 0,
-                    })
-                    .sum();
                 Some((
                     RowPriceSpec::RowMap {
                         spec: *spec,
-                        io_bytes,
-                        row_sums,
-                        ops: (program.nodes().len() as u32).max(1),
+                        opts: row_map_price_opts(program, outputs),
                     },
                     rows_opt?,
                     cols_opt?,
