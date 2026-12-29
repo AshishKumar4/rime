@@ -7746,6 +7746,33 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
             driver_ptx_minor: 1,
         };
         let h100_target = Target { device: Some(h100), devices: vec![0], ..Target::default() };
+        let push_tgmm_composite = |m: &mut Maker,
+                                   dy: Value,
+                                   x: Value,
+                                   offs: Value,
+                                   elem: Element,
+                                   dims: &[u64],
+                                   attrs: Vec<(String, crate::program::Setting)>| {
+            use crate::program::Composite;
+            let fn_body = m.body(&[dy, x, offs]);
+            let [fdy, fx, foffs] = m.program.bodies[fn_body].args[..] else { unreachable!() };
+            let fdw = m.op(fn_body, Op::Grouped(crate::program::Grouped::Weight), &[fdy, fx, foffs], (elem, dims));
+            m.program.bodies[fn_body].results = vec![fdw];
+            let fn_id = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rime.grouped_tgmm".into(),
+                body: fn_body,
+                params: vec![Param::default(); 3],
+                results: vec![None],
+                spaces: vec![Space::Device],
+            });
+            m.op(
+                0,
+                Op::Composite(Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs, function: fn_id }),
+                &[dy, x, offs],
+                (elem, dims),
+            )
+        };
         let build_tgmm = |explicit_splits: Option<i64>| {
             let mut m = Maker::new(207423);
             let dy = m.param(Element::Bf16, &[2048, 4096]);
@@ -7760,34 +7787,12 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
                 (Element::S32, &[2]),
             );
             let dw_f32 = if let Some(splits) = explicit_splits {
-                use crate::program::{Composite, Setting};
-                let fn_body = m.body(&[dy, x, offs]);
-                let [fdy, fx, foffs] = m.program.bodies[fn_body].args[..] else { unreachable!() };
-                let fdw = m.op(
-                    fn_body,
-                    Op::Grouped(crate::program::Grouped::Weight),
-                    &[fdy, fx, foffs],
-                    (Element::F32, &[1, 4096, 2560]),
-                );
-                m.program.bodies[fn_body].results = vec![fdw];
-                let fn_id = m.program.functions.len();
-                m.program.functions.push(Function {
-                    name: "rime.grouped_tgmm".into(),
-                    body: fn_body,
-                    params: vec![Param::default(); 3],
-                    results: vec![None],
-                    spaces: vec![Space::Device],
-                });
+                use crate::program::Setting;
                 let attrs = vec![
                     ("requested_splits".into(), Setting::Integer(splits)),
                     ("output_dtype".into(), Setting::Text("f32".into())),
                 ];
-                m.op(
-                    0,
-                    Op::Composite(Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs, function: fn_id }),
-                    &[dy, x, offs],
-                    (Element::F32, &[1, 4096, 2560]),
-                )
+                push_tgmm_composite(&mut m, dy, x, offs, Element::F32, &[1, 4096, 2560], attrs)
             } else {
                 m.op(
                     0,
@@ -7815,6 +7820,48 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
             2,
             "explicit requested_splits=2 must not silently narrow to 1 split"
         );
+
+        // 3. Scanned-layer `rime.grouped_tgmm(bf16) -> Reshape -> Convert(f32) -> Reshape ->
+        //    DynamicUpdateSlice(stack, update, ...)` through the PJRT bridge keeps the TGMM output
+        //    in `Bf16` (the DUS update absorbs the widening cast without doubling TGMM HBM traffic).
+        {
+            use crate::program::Setting;
+            let mut m = Maker::new(0x21086);
+            let dy = m.param(Element::Bf16, &[4096, 1024]);
+            let x = m.param(Element::Bf16, &[4096, 2816]);
+            let offs = m.op(
+                0,
+                Op::Constant(Literal {
+                    bytes: [0i32, 4096i32].into_iter().flat_map(i32::to_le_bytes).collect(),
+                    splat: false,
+                }),
+                &[],
+                (Element::S32, &[2]),
+            );
+            let stack = m.param(Element::F32, &[24, 1024, 2816]);
+            let idx = m.param(Element::S32, &[]);
+            let zero = m.splat(0, Element::S32, &[], 0);
+            let dw_bf16 = push_tgmm_composite(
+                &mut m, dy, x, offs, Element::Bf16, &[1, 1024, 2816],
+                vec![("output_dtype".into(), Setting::Text("bf16".into()))],
+            );
+            let dw_2d = m.op(0, Op::Reshape, &[dw_bf16], (Element::Bf16, &[1024, 2816]));
+            let dw_f32 = m.op(0, Op::Convert, &[dw_2d], (Element::F32, &[1024, 2816]));
+            let dw_3d = m.op(0, Op::Reshape, &[dw_f32], (Element::F32, &[1, 1024, 2816]));
+            let updated = m.op(0, Op::DynamicUpdateSlice, &[stack, dw_3d, idx, zero, zero], (Element::F32, &[24, 1024, 2816]));
+            let dev = compile(m.returns(&[updated]), &Options::default(), &h100_target)
+                .expect("h100 scanned tgmm -> cast -> DUS");
+            let tgmm_step = dev
+                .steps
+                .iter()
+                .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.grouped_tgmm"))
+                .expect("expected rime.grouped_tgmm launch");
+            assert_eq!(
+                dev.tensors[tgmm_step.writes[0]].shape.element,
+                Element::Bf16,
+                "widening cast into DUS update must not widen rime.grouped_tgmm output to F32"
+            );
+        }
     }
 }
 
