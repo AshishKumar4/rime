@@ -1131,3 +1131,389 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     let err = Target::cuda_offline("sm_90", &[]).expect_err("explicit sm_90 must not silently promote to sm_90a");
     assert_eq!(err.code, crate::Code::InvalidArgument);
 }
+
+fn int_opt(name: &'static str, value: i64) -> PJRT_NamedValue {
+    PJRT_NamedValue {
+        struct_size: size_of::<PJRT_NamedValue>(),
+        extension_start: null_mut(),
+        name: name.as_ptr().cast(),
+        name_size: name.len(),
+        type_: PJRT_NamedValue_kInt64,
+        value: PJRT_NamedValue_Value { int64_value: value },
+        value_size: 1,
+    }
+}
+
+#[test]
+fn multi_process_c_abi_guards_callbacks_and_process_info_struct_size() {
+    let client = open();
+    let mut bad_small: PJRT_ProcessInfo = unsafe { std::mem::zeroed() };
+    bad_small.struct_size = PJRT_ProcessInfo::SIZE - 1;
+    let (_, small_err) = ask!(Client_UpdateGlobalProcessInfo(PJRT_Client_UpdateGlobalProcessInfo_Args {
+        client,
+        process_infos: &raw mut bad_small,
+        num_process_infos: 1,
+    }));
+    assert_eq!(small_err.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+    let mut bad_large: PJRT_ProcessInfo = unsafe { std::mem::zeroed() };
+    bad_large.struct_size = size_of::<PJRT_ProcessInfo>() + 8;
+    let (_, large_err) = ask!(Client_UpdateGlobalProcessInfo(PJRT_Client_UpdateGlobalProcessInfo_Args {
+        client,
+        process_infos: &raw mut bad_large,
+        num_process_infos: 1,
+    }));
+    assert_eq!(large_err.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+    let mut good = [
+        PJRT_ProcessInfo {
+            struct_size: size_of::<PJRT_ProcessInfo>(),
+            task_id: 0,
+            incarnation_id: 1,
+            state: PJRT_ProcessState_kConnected,
+            error_code: 0,
+            error_message: null(),
+            error_message_size: 0,
+        },
+        PJRT_ProcessInfo {
+            struct_size: size_of::<PJRT_ProcessInfo>(),
+            task_id: 1,
+            incarnation_id: 0,
+            state: PJRT_ProcessState_kDisconnected,
+            error_code: 0,
+            error_message: null(),
+            error_message_size: 0,
+        },
+    ];
+    get!(Client_UpdateGlobalProcessInfo(PJRT_Client_UpdateGlobalProcessInfo_Args {
+        client,
+        process_infos: good.as_mut_ptr(),
+        num_process_infos: good.len(),
+    }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+
+    // Multi-process client creation without KV callbacks fails cleanly with InvalidArgument.
+    let numbers = [3i64, 1];
+    let opts = [
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>(),
+            extension_start: null_mut(),
+            name: b"text".as_ptr().cast(),
+            name_size: 4,
+            type_: PJRT_NamedValue_kString,
+            value: PJRT_NamedValue_Value { string_value: c"a b".as_ptr() },
+            value_size: 3,
+        },
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>(),
+            extension_start: null_mut(),
+            name: b"list".as_ptr().cast(),
+            name_size: 4,
+            type_: PJRT_NamedValue_kInt64List,
+            value: PJRT_NamedValue_Value { int64_array_value: numbers.as_ptr() },
+            value_size: 2,
+        },
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>(),
+            extension_start: null_mut(),
+            name: b"flag".as_ptr().cast(),
+            name_size: 4,
+            type_: PJRT_NamedValue_kBool,
+            value: PJRT_NamedValue_Value { bool_value: true },
+            value_size: 1,
+        },
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>(),
+            extension_start: null_mut(),
+            name: b"ratio".as_ptr().cast(),
+            name_size: 5,
+            type_: PJRT_NamedValue_kFloat,
+            value: PJRT_NamedValue_Value { float_value: 0.5 },
+            value_size: 1,
+        },
+        int_opt("node_id", 0),
+        int_opt("num_nodes", 2),
+    ];
+    let (_, missing_kv) = ask!(Client_Create(PJRT_Client_Create_Args {
+        create_options: opts.as_ptr(),
+        num_options: opts.len(),
+    }));
+    assert_eq!(missing_kv.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn multi_process_c_abi_exposes_process_indices_addressable_ranks_and_zero_kv_on_replay() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct OneHost;
+    impl Plugin for OneHost {
+        fn open(_: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
+            Ok(Box::new(Host::new(1)))
+        }
+    }
+    static MULTI_API: Api = api::<OneHost>();
+
+    #[derive(Default)]
+    struct KvState {
+        map: Mutex<HashMap<String, Vec<u8>>>,
+        changed: Condvar,
+        gets: AtomicUsize,
+        puts: AtomicUsize,
+        sealed: AtomicBool,
+    }
+
+    unsafe extern "C" fn delete_value(ptr: *mut c_char) {
+        if !ptr.is_null() {
+            // SAFETY: allocated with `libc::malloc` by `kv_get` and released once by PJRT.
+            unsafe { libc::free(ptr.cast()) };
+        }
+    }
+
+    unsafe extern "C" fn kv_put(args: *mut PJRT_KeyValuePutCallback_Args) -> *mut PJRT_Error {
+        // SAFETY: test owns `KvState` for the duration of `thread::scope`.
+        unsafe {
+            let state = &*(*args).user_arg.cast::<KvState>();
+            assert!(!state.sealed.load(Ordering::Acquire), "unexpected KV put after Client_Create");
+            state.puts.fetch_add(1, Ordering::AcqRel);
+            let key = text((*args).key, (*args).key_size).expect("utf8 key");
+            let val = elements((*args).value.cast::<u8>(), (*args).value_size).expect("val").to_vec();
+            state.map.lock().unwrap().insert(key, val);
+            state.changed.notify_all();
+            null_mut()
+        }
+    }
+
+    unsafe extern "C" fn kv_get(args: *mut PJRT_KeyValueGetCallback_Args) -> *mut PJRT_Error {
+        // SAFETY: test owns `KvState` for the duration of `thread::scope`.
+        unsafe {
+            let state = &*(*args).user_arg.cast::<KvState>();
+            assert!(!state.sealed.load(Ordering::Acquire), "unexpected KV get after Client_Create");
+            state.gets.fetch_add(1, Ordering::AcqRel);
+            let key = text((*args).key, (*args).key_size).expect("utf8 key");
+            let guard = state.changed.wait_while(state.map.lock().unwrap(), |m| !m.contains_key(&key)).unwrap();
+            let val = &guard[&key];
+            let buf = libc::malloc(val.len().max(1)).cast::<u8>();
+            assert!(!buf.is_null());
+            if !val.is_empty() {
+                ptr::copy_nonoverlapping(val.as_ptr(), buf, val.len());
+            }
+            (*args).value = buf.cast();
+            (*args).value_size = val.len();
+            (*args).value_deleter_callback = Some(delete_value);
+            null_mut()
+        }
+    }
+
+    let kv = KvState::default();
+    let created = std::sync::Barrier::new(2);
+    let mlir = r#""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>):
+        %y = "sdy.manual_computation"(%x) <{
+          in_shardings = #sdy.sharding_per_value<[<@m, [{"d"}]>]>,
+          manual_axes = #sdy<manual_axes{"d"}>,
+          out_shardings = #sdy.sharding_per_value<[<@m, [{"d"}]>]>}> ({
+        ^bb0(%a: tensor<1xf32>):
+          %s = "stablehlo.all_reduce"(%a) <{
+            channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+            replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+            use_global_device_ids
+          }> ({
+          ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+            %sum = "stablehlo.add"(%lhs, %rhs) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+            "stablehlo.return"(%sum) : (tensor<f32>) -> ()
+          }) : (tensor<1xf32>) -> tensor<1xf32>
+          "sdy.return"(%s) : (tensor<1xf32>) -> ()
+        }) : (tensor<2xf32>) -> tensor<2xf32>
+        "func.return"(%y) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let compile_opts = [0x1a_u8, 7, 0x28, 2, 0x60, 1, 0x90, 1, 1];
+
+    std::thread::scope(|scope| {
+        let workers = [0i32, 1].map(|process| {
+            let kv_ref = &kv;
+            let barrier = &created;
+            scope.spawn(move || unsafe {
+                let opts = [int_opt("node_id", i64::from(process)), int_opt("num_nodes", 2)];
+                let kv_ptr = std::ptr::from_ref(kv_ref).cast_mut().cast::<c_void>();
+                let mut create: PJRT_Client_Create_Args = std::mem::zeroed();
+                create.struct_size = size_of::<PJRT_Client_Create_Args>();
+                create.create_options = opts.as_ptr();
+                create.num_options = opts.len();
+                create.kv_get_callback = Some(kv_get);
+                create.kv_get_user_arg = kv_ptr;
+                create.kv_put_callback = Some(kv_put);
+                create.kv_put_user_arg = kv_ptr;
+                assert_eq!(outcome(MULTI_API.0.Client_Create.unwrap()(&raw mut create)), Ok(()));
+                let client = create.client;
+
+                // Seal the KV store once both processes finish Client_Create so any KV traffic
+                // during compile, execute, or replay fails immediately.
+                barrier.wait();
+                if process == 0 {
+                    kv_ref.sealed.store(true, Ordering::Release);
+                }
+                barrier.wait();
+                let gets_at_create = kv_ref.gets.load(Ordering::Acquire);
+                let puts_at_create = kv_ref.puts.load(Ordering::Acquire);
+                assert!(gets_at_create > 0 && puts_at_create > 0);
+
+                // Verify process index, global devices, per-device process indices, and addressable rank.
+                let mut pidx: PJRT_Client_ProcessIndex_Args = std::mem::zeroed();
+                pidx.struct_size = size_of::<PJRT_Client_ProcessIndex_Args>();
+                pidx.client = client;
+                assert_eq!(outcome(MULTI_API.0.Client_ProcessIndex.unwrap()(&raw mut pidx)), Ok(()));
+                assert_eq!(pidx.process_index, process);
+
+                let mut devs: PJRT_Client_Devices_Args = std::mem::zeroed();
+                devs.struct_size = size_of::<PJRT_Client_Devices_Args>();
+                devs.client = client;
+                assert_eq!(outcome(MULTI_API.0.Client_Devices.unwrap()(&raw mut devs)), Ok(()));
+                let global = list(devs.devices, devs.num_devices);
+                assert_eq!(global.len(), 2);
+
+                let mut seen_procs = Vec::new();
+                for &dev in global {
+                    let mut gd: PJRT_Device_GetDescription_Args = std::mem::zeroed();
+                    gd.struct_size = size_of::<PJRT_Device_GetDescription_Args>();
+                    gd.device = dev;
+                    assert_eq!(outcome(MULTI_API.0.Device_GetDescription.unwrap()(&raw mut gd)), Ok(()));
+                    let mut dp: PJRT_DeviceDescription_ProcessIndex_Args = std::mem::zeroed();
+                    dp.struct_size = size_of::<PJRT_DeviceDescription_ProcessIndex_Args>();
+                    dp.device_description = gd.device_description;
+                    assert_eq!(outcome(MULTI_API.0.DeviceDescription_ProcessIndex.unwrap()(&raw mut dp)), Ok(()));
+                    seen_procs.push(dp.process_index);
+
+                    let mut addr: PJRT_Device_IsAddressable_Args = std::mem::zeroed();
+                    addr.struct_size = size_of::<PJRT_Device_IsAddressable_Args>();
+                    addr.device = dev;
+                    assert_eq!(outcome(MULTI_API.0.Device_IsAddressable.unwrap()(&raw mut addr)), Ok(()));
+                    assert_eq!(addr.is_addressable, dp.process_index == process);
+
+                    let mut lhid: PJRT_Device_LocalHardwareId_Args = std::mem::zeroed();
+                    lhid.struct_size = size_of::<PJRT_Device_LocalHardwareId_Args>();
+                    lhid.device = dev;
+                    assert_eq!(outcome(MULTI_API.0.Device_LocalHardwareId.unwrap()(&raw mut lhid)), Ok(()));
+                    assert_eq!(lhid.local_hardware_id, if dp.process_index == process { 0 } else { -1 });
+                }
+                assert_eq!(seen_procs, [0, 1]);
+
+                let mut local_devs: PJRT_Client_AddressableDevices_Args = std::mem::zeroed();
+                local_devs.struct_size = size_of::<PJRT_Client_AddressableDevices_Args>();
+                local_devs.client = client;
+                assert_eq!(outcome(MULTI_API.0.Client_AddressableDevices.unwrap()(&raw mut local_devs)), Ok(()));
+                let addressable = list(local_devs.addressable_devices, local_devs.num_addressable_devices);
+                assert_eq!(addressable, &[global[process as usize]]);
+
+                // Compile and execute twice (initial + replay) across processes with KV sealed.
+                let mut prog = PJRT_Program {
+                    struct_size: size_of::<PJRT_Program>(),
+                    extension_start: null_mut(),
+                    code: mlir.as_ptr().cast_mut().cast(),
+                    code_size: mlir.len(),
+                    format: c"mlir".as_ptr(),
+                    format_size: 4,
+                };
+                let mut comp: PJRT_Client_Compile_Args = std::mem::zeroed();
+                comp.struct_size = size_of::<PJRT_Client_Compile_Args>();
+                comp.client = client;
+                comp.program = &raw mut prog;
+                comp.compile_options = compile_opts.as_ptr().cast();
+                comp.compile_options_size = compile_opts.len();
+                assert_eq!(outcome(MULTI_API.0.Client_Compile.unwrap()(&raw mut comp)), Ok(()));
+                let exec = comp.executable;
+
+                for step in [1.0f32, 5.0] {
+                    let val = [step * (process as f32 + 1.0)];
+                    let dims = [1i64];
+                    let mut mk: PJRT_Client_BufferFromHostBuffer_Args = std::mem::zeroed();
+                    mk.struct_size = size_of::<PJRT_Client_BufferFromHostBuffer_Args>();
+                    mk.client = client;
+                    mk.data = val.as_ptr().cast();
+                    mk.type_ = Element::F32.code();
+                    mk.dims = dims.as_ptr();
+                    mk.num_dims = 1;
+                    mk.device = addressable[0];
+                    assert_eq!(outcome(MULTI_API.0.Client_BufferFromHostBuffer.unwrap()(&raw mut mk)), Ok(()));
+                    let mut await_ev: PJRT_Event_Await_Args = std::mem::zeroed();
+                    await_ev.struct_size = size_of::<PJRT_Event_Await_Args>();
+                    await_ev.event = mk.done_with_host_buffer;
+                    assert_eq!(outcome(MULTI_API.0.Event_Await.unwrap()(&raw mut await_ev)), Ok(()));
+                    let mut drop_ev: PJRT_Event_Destroy_Args = std::mem::zeroed();
+                    drop_ev.struct_size = size_of::<PJRT_Event_Destroy_Args>();
+                    drop_ev.event = mk.done_with_host_buffer;
+                    assert_eq!(outcome(MULTI_API.0.Event_Destroy.unwrap()(&raw mut drop_ev)), Ok(()));
+
+                    let in_buf = mk.buffer;
+                    let arg_list: *const *mut PJRT_Buffer = &raw const in_buf;
+                    let mut out_buf: *mut PJRT_Buffer = null_mut();
+                    let mut out_list = &raw mut out_buf;
+                    let mut done_ev: *mut PJRT_Event = null_mut();
+                    let mut exec_opts: PJRT_ExecuteOptions = std::mem::zeroed();
+                    exec_opts.struct_size = size_of::<PJRT_ExecuteOptions>();
+                    exec_opts.launch_id = step as i32;
+                    let mut run: PJRT_LoadedExecutable_Execute_Args = std::mem::zeroed();
+                    run.struct_size = size_of::<PJRT_LoadedExecutable_Execute_Args>();
+                    run.executable = exec;
+                    run.options = &raw mut exec_opts;
+                    run.argument_lists = &raw const arg_list;
+                    run.num_devices = 1;
+                    run.num_args = 1;
+                    run.output_lists = &raw mut out_list;
+                    run.device_complete_events = &raw mut done_ev;
+                    assert_eq!(outcome(MULTI_API.0.LoadedExecutable_Execute.unwrap()(&raw mut run)), Ok(()));
+                    let mut w: PJRT_Event_Await_Args = std::mem::zeroed();
+                    w.struct_size = size_of::<PJRT_Event_Await_Args>();
+                    w.event = done_ev;
+                    assert_eq!(outcome(MULTI_API.0.Event_Await.unwrap()(&raw mut w)), Ok(()));
+                    let mut de: PJRT_Event_Destroy_Args = std::mem::zeroed();
+                    de.struct_size = size_of::<PJRT_Event_Destroy_Args>();
+                    de.event = done_ev;
+                    assert_eq!(outcome(MULTI_API.0.Event_Destroy.unwrap()(&raw mut de)), Ok(()));
+
+                    let mut got = [0.0f32];
+                    let mut read: PJRT_Buffer_ToHostBuffer_Args = std::mem::zeroed();
+                    read.struct_size = size_of::<PJRT_Buffer_ToHostBuffer_Args>();
+                    read.src = out_buf;
+                    read.dst = got.as_mut_ptr().cast();
+                    read.dst_size = 4;
+                    assert_eq!(outcome(MULTI_API.0.Buffer_ToHostBuffer.unwrap()(&raw mut read)), Ok(()));
+                    let mut rw: PJRT_Event_Await_Args = std::mem::zeroed();
+                    rw.struct_size = size_of::<PJRT_Event_Await_Args>();
+                    rw.event = read.event;
+                    assert_eq!(outcome(MULTI_API.0.Event_Await.unwrap()(&raw mut rw)), Ok(()));
+                    let mut rde: PJRT_Event_Destroy_Args = std::mem::zeroed();
+                    rde.struct_size = size_of::<PJRT_Event_Destroy_Args>();
+                    rde.event = read.event;
+                    assert_eq!(outcome(MULTI_API.0.Event_Destroy.unwrap()(&raw mut rde)), Ok(()));
+                    assert_eq!(got[0], step * 3.0);
+
+                    for buf in [in_buf, out_buf] {
+                        let mut db: PJRT_Buffer_Destroy_Args = std::mem::zeroed();
+                        db.struct_size = size_of::<PJRT_Buffer_Destroy_Args>();
+                        db.buffer = buf;
+                        assert_eq!(outcome(MULTI_API.0.Buffer_Destroy.unwrap()(&raw mut db)), Ok(()));
+                    }
+                }
+
+                assert_eq!(kv_ref.gets.load(Ordering::Acquire), gets_at_create);
+                assert_eq!(kv_ref.puts.load(Ordering::Acquire), puts_at_create);
+
+                let mut dex: PJRT_LoadedExecutable_Destroy_Args = std::mem::zeroed();
+                dex.struct_size = size_of::<PJRT_LoadedExecutable_Destroy_Args>();
+                dex.executable = exec;
+                assert_eq!(outcome(MULTI_API.0.LoadedExecutable_Destroy.unwrap()(&raw mut dex)), Ok(()));
+                let mut dc: PJRT_Client_Destroy_Args = std::mem::zeroed();
+                dc.struct_size = size_of::<PJRT_Client_Destroy_Args>();
+                dc.client = client;
+                assert_eq!(outcome(MULTI_API.0.Client_Destroy.unwrap()(&raw mut dc)), Ok(()));
+            })
+        });
+        for w in workers {
+            w.join().unwrap();
+        }
+    });
+}

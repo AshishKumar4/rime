@@ -253,7 +253,19 @@ impl TryFrom<EmittedKernel> for Launch {
             turns: kernel.turns,
             repeatable,
         });
-        let scalars = scalars.into_iter().map(u64::from).collect();
+        let scalars: Vec<u64> = scalars
+            .into_iter()
+            .map(|binding| match binding {
+                KernelParamBinding::ScalarU32(v) => Ok(u64::from(v)),
+                KernelParamBinding::ScalarU64(v) => Ok(v),
+                KernelParamBinding::ScalarF32Bits(bits) => Ok(u64::from(bits)),
+                KernelParamBinding::ScalarF64Bits(bits) => Ok(bits),
+                other => Err(Error::internal(format!(
+                    "{}: unsupported free scalar binding {other:?}",
+                    code.symbol
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch })
     }
 }
