@@ -4572,7 +4572,7 @@ fn emit_gradient_rows(
     let key = ["%f_c16", "%f_c17", "%f_c18", "%f_c19"];
     let end = ["%f_c20", "%f_c21", "%f_c22", "%f_c23"];
     let dg = ["%f_c24", "%f_c25", "%f_c26", "%f_c27"];
-    let floats = |body: &mut Vec<String>, base: &str, row: &str, _offset: &str, regs: [&str; 4]| {
+    let floats = |body: &mut Vec<String>, base: &str, row: &str, regs: [&str; 4]| {
         emit_f32_swizzle_off(body, "%r_saddr", base, row, "%r_lc", dk);
         body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", regs.join(", ")));
     };
@@ -4601,16 +4601,12 @@ fn emit_gradient_rows(
             body.push(format!("setp.ge.u32 %p_oob, %r_lc, {dk};"));
             body.push(format!("@%p_oob bra L_GRAD_JOIN_{base};"));
         }
-        if !swizzled_f32 {
-            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_lc;"));
-            body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-        }
         body.push(format!("mul.wide.u32 %rd_off, %r_lc, {eb};"));
         body.push("add.u64 %rd_off, %rd_off, %rd_tmp;".into());
-        floats(body, "%r_dq_addr", "%r_lr", "%r_soff", dq);
-        floats(body, "%r_dk_addr", "%r_lr", "%r_soff", dk_bar);
+        floats(body, "%r_dq_addr", "%r_lr", dq);
+        floats(body, "%r_dk_addr", "%r_lr", dk_bar);
         if held_dw {
-            floats(body, "%r_dw_addr", "%r_lr", "%r_soff", dw);
+            floats(body, "%r_dw_addr", "%r_lr", dw);
         }
         for (ptr, values) in [("%rd_dq_c", dq), ("%rd_dk_c", dk_bar)].into_iter()
             .chain(held_dw.then_some(("%rd_dw_c", dw)))
@@ -4630,11 +4626,7 @@ fn emit_gradient_rows(
             emit_tile_addr(body, core, "%r_sa_addr", query_row, "%r_lcb", CHUNK, dk * eb);
             gram::load_quad(body, query, req.dtype);
             if before {
-                if !swizzled_f32 {
-                    body.push(format!("mad.lo.u32 %r_idx, {query_row}, {dk}, %r_lc;"));
-                    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                }
-                floats(body, "%r_dq_addr", query_row, "%r_soff", dq);
+                floats(body, "%r_dq_addr", query_row, dq);
             }
             emit_tile_addr(body, core, "%r_sb_addr", "%r_lr", "%r_lcb", CHUNK, dk * eb);
             gram::load_quad(body, key, req.dtype);
