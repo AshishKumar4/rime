@@ -976,7 +976,7 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
 /// Work that nothing could show to be done is not started, and its buffers are not held for it.
 #[test]
 fn work_is_not_started_without_an_event() {
-    let mut driver = Driver::take();
+    let driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let (mut stream, handle) = driver.stream(&gpu);
     driver.hold(handle);
