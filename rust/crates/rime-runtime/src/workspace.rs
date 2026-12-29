@@ -436,22 +436,22 @@ impl OnePiece {
 
     fn map(backing: Arc<Backing>, bytes: usize) -> Result<Self, RuntimeError> {
         let Backing { context, handle, mapped, alignment, .. } = &*backing;
-        let device = context.cu_device();
+        let (device, mapped) = (context.cu_device(), *mapped);
         let mut base = 0;
         // SAFETY: the context is current and the driver writes one address.
-        unsafe { sys::cuMemAddressReserve(&mut base, *mapped, *alignment, 0, 0) }
+        unsafe { sys::cuMemAddressReserve(&mut base, mapped, *alignment, 0, 0) }
             .result()
-            .map_err(|err| oom(err, device, *mapped as u64, false))?;
+            .map_err(|err| oom(err, device, mapped as u64, false))?;
         // SAFETY: the range was just reserved for this physical allocation.
-        if let Err(why) = unsafe { sys::cuMemMap(base, *mapped, 0, *handle, 0) }.result() {
+        if let Err(why) = unsafe { sys::cuMemMap(base, mapped, 0, *handle, 0) }.result() {
             // SAFETY: the address is reserved and nothing is mapped there.
-            context.record_err(unsafe { sys::cuMemAddressFree(base, *mapped) }.result());
-            return Err(oom(why, device, *mapped as u64, false));
+            context.record_err(unsafe { sys::cuMemAddressFree(base, mapped) }.result());
+            return Err(oom(why, device, mapped as u64, false));
         }
         let piece = Self { backing, base, bytes };
         piece
             .reach(&[piece.backing.context.cu_device()])
-            .map_err(|err| oom(err, device, *mapped as u64, false))?;
+            .map_err(|err| oom(err, device, mapped as u64, false))?;
         Ok(piece)
     }
 }
