@@ -42,7 +42,8 @@ use crate::hook_build::{
     CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
 };
 use crate::ir::{
-    AttrVal, BinaryOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
+    AttrVal, BinaryOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape,
+    ValueId, has_duplicate_attrs,
 };
 use crate::{RewriteOptions, deterministic_splits};
 
@@ -1042,11 +1043,6 @@ struct PlainProductAttrs {
     first: bool,
     explicit_output_dtype: Option<GemmOutputDType>,
     controls: GemmControls,
-}
-
-fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
-    !attrs.iter().all(|(k, _)| seen.insert(k.as_str()))
 }
 
 fn validate_explicit_output_dtype(
@@ -2962,21 +2958,6 @@ fn plan_and_validate_existing_gemm(
     planned.validate_node(graph, node, target).then(|| planned.into_launch())
 }
 
-fn shape_to_buffer_contract(shape: &crate::ir::Shape) -> Option<BufferContract> {
-    if shape.dims.is_empty() || shape.dims.len() > 5 {
-        return None;
-    }
-    let dtype = shape.dtype.to_buffer_dtype()?;
-    let mut dims = [0u64; 5];
-    for (i, &d) in shape.dims.iter().enumerate() {
-        if d == 0 {
-            return None;
-        }
-        dims[i] = d;
-    }
-    Some(BufferContract { dtype, rank: shape.dims.len() as u8, dims })
-}
-
 struct PlannedPairFinish {
     finish: PlannedGemmKernel,
     sums_operands: Vec<u32>,
@@ -3015,7 +2996,7 @@ impl PlannedGemm {
         let Some(args) = node
             .operands
             .iter()
-            .map(|&v| shape_to_buffer_contract(graph.value_shape(v)))
+            .map(|&v| graph.value_shape(v).to_buffer_contract())
             .collect::<Option<Vec<_>>>()
         else {
             return false;
@@ -3023,7 +3004,7 @@ impl PlannedGemm {
         let Some(rets) = node
             .results
             .iter()
-            .map(|&v| shape_to_buffer_contract(graph.value_shape(v)))
+            .map(|&v| graph.value_shape(v).to_buffer_contract())
             .collect::<Option<Vec<_>>>()
         else {
             return false;
