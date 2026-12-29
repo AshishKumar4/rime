@@ -242,17 +242,22 @@ impl Workspace {
         unsafe { sys::cuMemCreate(&mut handle, bytes, &on_device(device), 0) }
             .result()
             .map_err(|err| oom(err, device, bytes as u64, false))?;
+        let address = self.base + at as u64;
         // SAFETY: the addresses are this range's, past all that is mapped, and the memory was just made.
-        let mapped = unsafe { sys::cuMemMap(self.base + at as u64, bytes, 0, handle, 0) }.result();
-        if let Err(why) = mapped {
+        if let Err(why) = unsafe { sys::cuMemMap(address, bytes, 0, handle, 0) }.result() {
             // SAFETY: nothing maps it.
             self.context.record_err(unsafe { sys::cuMemRelease(handle) }.result());
-            return Err(why.into());
+            return Err(oom(why, device, bytes as u64, false));
+        }
+        let devices: Vec<sys::CUdevice> = [device].into_iter().chain(held.peers.iter().copied()).collect();
+        if let Err(why) = grant(address, bytes, &devices) {
+            // SAFETY: this range was just mapped above and has not been published to `held.pieces`.
+            self.context.record_err(unsafe { sys::cuMemUnmap(address, bytes) }.result());
+            self.context.record_err(unsafe { sys::cuMemRelease(handle) }.result());
+            return Err(oom(why, device, bytes as u64, false));
         }
         held.pieces.push((handle, bytes));
         self.tracker.add_workspace(bytes as u64);
-        let devices: Vec<sys::CUdevice> = [self.context.cu_device()].into_iter().chain(held.peers.iter().copied()).collect();
-        grant(self.base + at as u64, bytes, &devices)?;
         Ok(())
     }
 
@@ -363,13 +368,15 @@ impl Backing {
             Ok::<_, DriverError>(flag != 0)
         };
         prop.allocFlags.gpuDirectRDMACapable = u8::from(supports(rdma)?);
-        let mut allocate = |handles| {
+        let mut allocate = |handles| -> Result<Arc<Self>, (DriverError, u64)> {
             prop.requestedHandleTypes = handles;
-            let alignment = recommended(&prop)?;
+            let alignment = recommended(&prop).map_err(|e| (e, bytes as u64))?;
             let mapped = bytes.next_multiple_of(alignment);
             let mut handle = 0;
             // SAFETY: the driver writes one handle to the new allocation.
-            unsafe { sys::cuMemCreate(&mut handle, mapped, &prop, 0) }.result()?;
+            unsafe { sys::cuMemCreate(&mut handle, mapped, &prop, 0) }
+                .result()
+                .map_err(|e| (e, mapped as u64))?;
             tracker.add_workspace(mapped as u64);
             Ok(Arc::new(Self {
                 context: context.clone(),
@@ -385,11 +392,11 @@ impl Backing {
         if supports(fabric)? {
             let both = fd | sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_FABRIC;
             match allocate(both) {
-                Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_PERMITTED | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED)) => {}
-                result => return result.map_err(|err| oom(err, device, bytes as u64, false)),
+                Err((DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_PERMITTED | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED), _)) => {}
+                result => return result.map_err(|(err, req)| oom(err, device, req, false)),
             }
         }
-        allocate(fd).map_err(|err| oom(err, device, bytes as u64, false))
+        allocate(fd).map_err(|(err, req)| oom(err, device, req, false))
     }
 }
 
@@ -442,7 +449,9 @@ impl OnePiece {
             return Err(oom(why, device, *mapped as u64, false));
         }
         let piece = Self { backing, base, bytes };
-        piece.reach(&[piece.backing.context.cu_device()])?;
+        piece
+            .reach(&[piece.backing.context.cu_device()])
+            .map_err(|err| oom(err, device, *mapped as u64, false))?;
         Ok(piece)
     }
 }

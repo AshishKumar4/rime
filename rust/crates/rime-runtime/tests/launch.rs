@@ -59,6 +59,7 @@ impl Driver {
         driver.set_capability(10, 3);
         driver.refuse_launches(false);
         driver.refuse_events(false);
+        driver.set(b"stand_in_refuse_allocs", 0);
         for setting in [
             &b"stand_in_reach_out"[..],
             b"stand_in_delay",
@@ -2063,5 +2064,63 @@ fn shared_workspace_tracks_workspace_and_simultaneous_total_peak_across_trim() {
     assert_eq!(gpu.pool_held().unwrap().used_most, pool_max);
     drop(reused);
     drop(other);
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn stand_in_allocation_ooms_preserve_host_device_and_vmm_rollback() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    gpu.share_workspace().unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // 1. Device pool allocation OOM preserves device ordinal, requested bytes, and host=false.
+    driver.set(b"stand_in_refuse_allocs", 1);
+    let pool_err = gpu.uninitialized(&mut stream, BufferDType::U8, &[4096]).unwrap_err();
+    driver.set(b"stand_in_refuse_allocs", 0);
+    assert!(
+        matches!(pool_err, RuntimeError::OutOfMemory { device: 1, bytes: 4096, host: false }),
+        "unexpected pool OOM error: {pool_err:?}"
+    );
+
+    // 2. Pinned host allocation (`cuMemHostAlloc`) OOM preserves host=true, ordinal, and bytes.
+    driver.set(b"stand_in_refuse_allocs", 2);
+    let host_err = gpu.pinned(BufferDType::U8, &[8192]).unwrap_err();
+    driver.set(b"stand_in_refuse_allocs", 0);
+    assert!(
+        matches!(host_err, RuntimeError::OutOfMemory { device: 1, bytes: 8192, host: true }),
+        "unexpected pinned host OOM error: {host_err:?}"
+    );
+
+    // 3. Shared workspace VMM `cuMemMap` and `cuMemSetAccess` failures preserve OOM context
+    //    and roll back without publishing inaccessible pieces, so a subsequent lease succeeds.
+    let count = 1u64 << 18; // 1 MiB f32 tensor -> 2 MiB VMM granularity
+    let src = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let dst = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
+    let mut step = Step::new();
+    let a = step.argument(BufferDType::F32, &[count]).unwrap();
+    let b = step.argument(BufferDType::F32, &[count]).unwrap();
+    let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
+    step.copy(a, tmp).unwrap();
+    step.copy(tmp, b).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(gpu.workspace_memory().mapped, 0);
+
+    for mask in [8, 4] {
+        driver.set(b"stand_in_refuse_allocs", mask);
+        let err = stream.replay_with(&mut graph, &[&src, &dst], None).unwrap_err();
+        driver.set(b"stand_in_refuse_allocs", 0);
+        assert!(
+            matches!(err, RuntimeError::OutOfMemory { device: 1, bytes: 2_097_152, host: false }),
+            "mask={mask}: unexpected workspace VMM error: {err:?}"
+        );
+        assert_eq!(gpu.workspace_memory().mapped, 0, "mask={mask}: failed map/grant must not publish piece");
+    }
+
+    // Subsequent replay after clearing the fault maps cleanly and completes.
+    stream.replay_with(&mut graph, &[&src, &dst], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(gpu.workspace_memory().mapped, 2_097_152);
+    drop((graph, src, dst));
     driver.assert_no_misuse();
 }

@@ -116,6 +116,7 @@ std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
+int refusing_allocs = 0;  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
 int primary_contexts[kDevices], host_context;
 thread_local CUcontext current = nullptr;
@@ -474,6 +475,10 @@ void stand_in_refuse_events(int refuse) {
     Guard guard(lock);
     refusing_events = refuse;
 }
+void stand_in_refuse_allocs(int mask) {
+    Guard guard(lock);
+    refusing_allocs = mask;
+}
 // On the calling thread alone.
 void stand_in_refuse_graphs(int refuse) { refusing_graphs = refuse; }
 void stand_in_hold(CUstream stream) {
@@ -557,6 +562,7 @@ CUresult CUDAAPI cuMemAddressFree(CUdeviceptr base, size_t bytes) {
 CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle* handle, size_t bytes, const CUmemAllocationProp* prop,
                              unsigned long long) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    if (refusing_allocs & 1) return CUDA_ERROR_OUT_OF_MEMORY;
     // Device capability doesn't grant this process access to IMEX.
     if (prop->requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) return CUDA_ERROR_NOT_PERMITTED;
     if (prop->requestedHandleTypes && !prop->allocFlags.gpuDirectRDMACapable) return CUDA_ERROR_INVALID_VALUE;
@@ -568,6 +574,7 @@ CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle handle) {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemMap(CUdeviceptr at, size_t bytes, size_t, CUmemGenericAllocationHandle, unsigned long long) {
+    if (refusing_allocs & 8) return CUDA_ERROR_OUT_OF_MEMORY;
     void* mapped = mmap(reinterpret_cast<void*>(at), bytes, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
                         -1, 0);
     return mapped == MAP_FAILED ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
@@ -577,7 +584,10 @@ CUresult CUDAAPI cuMemUnmap(CUdeviceptr at, size_t bytes) {
                           MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return reserved == MAP_FAILED ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
 }
-CUresult CUDAAPI cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) {
+    if (refusing_allocs & 4) return CUDA_ERROR_OUT_OF_MEMORY;
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuMemGetInfo(size_t* available, size_t* total) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
     // All of it, which a device opened has free.
@@ -704,6 +714,7 @@ CUresult CUDAAPI cuMemPoolSetAccess(CUmemoryPool, const CUmemAccessDesc*, size_t
 CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool, size_t) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool handle, CUstream stream) {
     Guard guard(lock);
+    if (refusing_allocs & 1) return CUDA_ERROR_OUT_OF_MEMORY;
     CUresult allocated = allocate(out, bytes);
     if (allocated != CUDA_SUCCESS) return allocated;
     Pool* pool = reinterpret_cast<Pool*>(handle);
@@ -772,6 +783,7 @@ CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr to, CUdeviceptr from, size_t byte
 CUresult CUDAAPI cuMemHostAlloc(void** host, size_t bytes, unsigned int) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
     Guard guard(lock);
+    if (refusing_allocs & 2) return CUDA_ERROR_OUT_OF_MEMORY;
     note("pin ", bytes);
     *host = std::malloc(bytes == 0 ? 1 : bytes);
     return *host ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
