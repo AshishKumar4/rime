@@ -5065,7 +5065,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         }
 
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-        let paired_terms = ScanTerms::new(1.442695, true, true).unwrap();
+        let paired_terms = ScanTerms::new(std::f32::consts::LOG2_E, true, true).unwrap();
         for (tag, op, rev, chunked, terms) in [
             ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default()),
             ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms),
