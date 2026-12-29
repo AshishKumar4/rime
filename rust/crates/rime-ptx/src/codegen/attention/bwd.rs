@@ -3939,30 +3939,13 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         if spec.surface.delta && chunk > 0 {
             body.push("tcgen05.wait::st.sync.aligned;".into());
         }
+        let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
         for c in 0..8u32 {
             let col = col_base + c;
             if needs_kv_tok {
                 body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
             }
-            body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
-            if spec.softcap {
-                super::emit_softcap_z(&mut body, spec, &format!("%f_s{c}"), "%f_sc_z");
-                super::emit_softcap_from_z_f32(
-                    &mut body,
-                    "%f_sc_z",
-                    &format!("%f_s{c}"),
-                    "%f_cap",
-                    Some("%f_dcap"),
-                    super::exact_softcap(spec),
-                );
-            }
-            surface::emit_bias(&mut body, spec, "0", "%r_kv_tok", &format!("%f_s{c}"));
-            let stands = emit_bwd_col_vis(&mut body, spec, col, &format!("%f_s{c}"));
-            body.push(format!("sub.f32 %f_p{c}, %f_s{c}, %f_lse;"));
-            surface::emit_lse_tail(&mut body, spec, "0", &format!("%f_p{c}"));
-            let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-            body.push(format!("{ex2} %f_p{c}, %f_p{c};"));
-            body.push(format!("selp.f32 %f_p{c}, %f_p{c}, 0f00000000, {stands};"));
+            emit_blackwell_bwd_score_to_prob(&mut body, spec, col, &format!("%f_s{c}"), &format!("%f_p{c}"), false, true, ex2);
             if spec.softcap {
                 body.push(format!("mul.f32 %f_s{c}, %f_p{c}, %f_dcap;"));
                 body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale_ln;"));

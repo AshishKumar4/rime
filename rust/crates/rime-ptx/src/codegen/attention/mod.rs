@@ -13280,20 +13280,32 @@ pub(crate) mod tests {
 
         // Case 5: Shared-head `spans.ids` (Hopper 8B-aligned `v2.u32` cached `key_ids` + uniform-doc fast path;
         // Blackwell 4-wide `ld.shared.v4.b32` doc-boundary scan + warp-uniform all-visible fast path + 4-chunk
-        // double-buffered non-interleaved RoPE pullback + sentinel-seeded empty KV tile zero-skip + `BackwardDq`).
+        // double-buffered non-interleaved RoPE pullback + NaN-sentinel empty KV tile zero-skip + `BackwardDq`).
         let (sq5, skv5, half5) = (128usize, 192usize, d / 2);
-        let q5 = fill(sq5 * d, 5, 11, 0.08);
-        let k5 = fill(skv5 * d, 7, 13, 0.08);
-        let v5 = fill(skv5 * d, 9, 15, 0.09);
-        let do5 = fill(sq5 * d, 11, 9, 0.10);
+        let hash_bf16 = |seed: u32, len: usize, amp: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    let mut x = (i as u32).wrapping_add(seed).wrapping_mul(0x9E37_79B9);
+                    x ^= x >> 16;
+                    x = x.wrapping_mul(0x85EB_CA6B);
+                    x ^= x >> 13;
+                    rbf16((((x & 0xFFFF) as f32) / 32767.5 - 1.0) * amp)
+                })
+                .collect()
+        };
+        let nan_bytes = |n: usize| f32_bytes(&vec![f32::NAN; n]);
+        let q5 = hash_bf16(11, sq5 * d, 1.8);
+        let k5 = hash_bf16(29, skv5 * d, 1.8);
+        let v5 = hash_bf16(47, skv5 * d, 1.2);
+        let do5 = hash_bf16(71, sq5 * d, 1.2);
         let s0_5 = vec![0i32; sq5];
         let s1_5 = vec![skv5 as i32; sq5];
         let qids5: Vec<i32> = (0..sq5).map(|q| if q < 32 { 0 } else if q < 64 { 1 } else { 2 }).collect();
         let kids5: Vec<i32> = (0..skv5).map(|k| if k < 32 { 0 } else if k < 64 { 1 } else if k < 128 { 2 } else { 9 }).collect();
-        let q_cos5: Vec<f32> = (0..sq5 * half5).map(|i| (i as f32 * 0.13).cos()).collect();
-        let q_sin5: Vec<f32> = (0..sq5 * half5).map(|i| (i as f32 * 0.13).sin()).collect();
-        let k_cos5: Vec<f32> = (0..skv5 * half5).map(|i| (i as f32 * 0.17).cos()).collect();
-        let k_sin5: Vec<f32> = (0..skv5 * half5).map(|i| (i as f32 * 0.17).sin()).collect();
+        let q_cos5: Vec<f32> = (0..sq5 * half5).map(|i| (i as f32 * 0.13 + 0.37).cos()).collect();
+        let q_sin5: Vec<f32> = (0..sq5 * half5).map(|i| (i as f32 * 0.13 + 0.37).sin()).collect();
+        let k_cos5: Vec<f32> = (0..skv5 * half5).map(|i| (i as f32 * 0.17 + 0.53).cos()).collect();
+        let k_sin5: Vec<f32> = (0..skv5 * half5).map(|i| (i as f32 * 0.17 + 0.53).sin()).collect();
         let mut ref_o5 = vec![0.0f64; sq5 * d];
         let mut ref_dq5 = vec![0.0f64; sq5 * d];
         let mut ref_dk5 = vec![0.0f64; skv5 * d];
@@ -13347,6 +13359,26 @@ pub(crate) mod tests {
             }
             out
         };
+        let check_blocks = |tag: &str, got: &[f32], want: &[f64], ranges: &[std::ops::Range<usize>], tol: f64| {
+            for range in ranges {
+                let (mut chunk_err2, mut chunk_ref2) = ([0.0f64; 8], [0.0f64; 8]);
+                for r in range.clone() {
+                    for j in 0..d {
+                        let idx = r * d + j;
+                        assert!(got[idx].is_finite(), "{tag} non-finite at [{r},{j}]={}", got[idx]);
+                        let diff = f64::from(got[idx]) - want[idx];
+                        chunk_err2[j / 8] += diff * diff;
+                        chunk_ref2[j / 8] += want[idx] * want[idx];
+                    }
+                }
+                for ch in 0..8 {
+                    assert!(chunk_ref2[ch] > 1e-2, "{tag} rows {range:?} chunk {ch} ref energy too small: {}", chunk_ref2[ch]);
+                    let rel = (chunk_err2[ch] / chunk_ref2[ch]).sqrt();
+                    assert!(rel < tol, "{tag} rows {range:?} chunk {ch} rel_l2={rel:.4} >= {tol}");
+                }
+            }
+        };
+        let active_blocks = [0..32, 32..64, 64..128];
         let ref_dq5_rot = inv_rope_ref(&ref_dq5, sq5, &q_cos5, &q_sin5);
         let ref_dk5_rot = inv_rope_ref(&ref_dk5, skv5, &k_cos5, &k_sin5);
         let doc_ids_surf = AttentionSurface {
@@ -13380,14 +13412,12 @@ pub(crate) mod tests {
             ],
             vec![
                 bf16_bytes(&q5), bf16_bytes(&k5), bf16_bytes(&v5),
-                vec![0xAAu8; sq5 * d * 4], vec![0xAAu8; sq5 * 4], vec![0xAAu8; sq5 * 4],
+                nan_bytes(sq5 * d), nan_bytes(sq5), nan_bytes(sq5),
                 s32_bytes(&s0_5), s32_bytes(&s1_5), s32_bytes(&qids5), s32_bytes(&kids5),
             ],
         );
         let got_o5 = read_f32s(&fwd5_res.buffers[3]);
-        for (i, want) in ref_o5.iter().enumerate() {
-            assert!(got_o5[i].is_finite() && (f64::from(got_o5[i]) - want).abs() < 2e-2 * want.abs().max(1.0), "Hopper cached kids O[{i}] got={} ref={want}", got_o5[i]);
-        }
+        check_blocks("Hopper cached kids O", &got_o5, &ref_o5, &active_blocks, 2e-2);
         let d_row5: Vec<f32> = (0..sq5).map(|qi| (0..d).map(|j| got_o5[qi * d + j] * do5[qi * d + j]).sum()).collect();
         let rope_surf = AttentionSurface {
             rope_pullback: Some(RopePullback {
@@ -13418,18 +13448,16 @@ pub(crate) mod tests {
             vec![
                 bf16_bytes(&q5), bf16_bytes(&k5), bf16_bytes(&v5), bf16_bytes(&do5),
                 fwd5_res.buffers[4].clone(), fwd5_res.buffers[5].clone(), f32_bytes(&d_row5),
-                vec![0u8; sq5 * d * 4], vec![0xAAu8; skv5 * d * 4], vec![0xAAu8; skv5 * d * 4],
+                vec![0u8; sq5 * d * 4], nan_bytes(skv5 * d), nan_bytes(skv5 * d),
                 s32_bytes(&s0_5), s32_bytes(&s1_5), s32_bytes(&qids5), s32_bytes(&kids5),
                 f32_bytes(&q_cos5), f32_bytes(&q_sin5), f32_bytes(&k_cos5), f32_bytes(&k_sin5),
             ],
         );
         let (got_dq5, got_dk5, got_dv5) = (read_f32s(&bwd5_res.buffers[7]), read_f32s(&bwd5_res.buffers[8]), read_f32s(&bwd5_res.buffers[9]));
-        for (name, got, want) in [("dQ5", &got_dq5, &ref_dq5_rot), ("dK5", &got_dk5, &ref_dk5_rot), ("dV5", &got_dv5, &ref_dv5)] {
-            for (i, want) in want.iter().enumerate() {
-                assert!(got[i].is_finite() && (f64::from(got[i]) - want).abs() < 3e-2 * want.abs().max(1.0), "Sm103a doc+rope {name}[{i}] got={} ref={want}", got[i]);
-            }
-        }
-        assert!(got_dk5[128 * d..].iter().all(|&x| x == 0.0) && got_dv5[128 * d..].iter().all(|&x| x == 0.0), "empty KV tile 2 must zero sentinel dK/dV");
+        check_blocks("Sm103a doc+rope dQ5", &got_dq5, &ref_dq5_rot, &active_blocks, 3e-2);
+        check_blocks("Sm103a doc+rope dK5", &got_dk5, &ref_dk5_rot, &active_blocks, 3e-2);
+        check_blocks("Sm103a doc+rope dV5", &got_dv5, &ref_dv5, &active_blocks, 3e-2);
+        assert!(got_dk5[128 * d..].iter().all(|&x| x == 0.0) && got_dv5[128 * d..].iter().all(|&x| x == 0.0), "empty KV tile 2 must zero NaN-sentinel dK/dV");
 
         let dq5_spec = make_spec("rime_attn_doc_ids_dq_sm103a".into(), TargetSm::Sm103a, AttentionDirection::BackwardDq, 64, 1, doc_ids_surf);
         let k_dq5 = emit_attention_ptx(&dq5_spec).unwrap();
@@ -13449,12 +13477,10 @@ pub(crate) mod tests {
             vec![
                 bf16_bytes(&q5), bf16_bytes(&k5), bf16_bytes(&v5), bf16_bytes(&do5),
                 fwd5_res.buffers[4].clone(), fwd5_res.buffers[5].clone(), f32_bytes(&d_row5),
-                vec![0xAAu8; sq5 * d * 4], s32_bytes(&s0_5), s32_bytes(&s1_5), s32_bytes(&qids5), s32_bytes(&kids5),
+                nan_bytes(sq5 * d), s32_bytes(&s0_5), s32_bytes(&s1_5), s32_bytes(&qids5), s32_bytes(&kids5),
             ],
         );
-        for (i, (&got, &want)) in read_f32s(&dq5_res.buffers[7]).iter().zip(&ref_dq5).enumerate() {
-            assert!(got.is_finite() && (f64::from(got) - want).abs() < 3e-2 * want.abs().max(1.0), "Sm103a BackwardDq doc_ids dQ[{i}] got={got} ref={want}");
-        }
+        check_blocks("Sm103a BackwardDq doc_ids dQ5", &read_f32s(&dq5_res.buffers[7]), &ref_dq5, &active_blocks, 3e-2);
     }
 
     /// A delta call's plan holds what it makes, so that what it emits is what it planned: a walk's tiles of queries and no
