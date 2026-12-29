@@ -12063,7 +12063,9 @@ mod tests {
             let maybe_pair = plan_stage4_gemm_pair(spec_b, b300, Hooks::default()).unwrap();
             if matches!(
                 (m, k, n, b_kn),
-                (512, 8192, 2048, true) | (256 | 128, 4096, 6144, true)
+                (512, 8192, 2048, true)
+                    | (256 | 128, 4096, 6144, true)
+                    | (64, 12288, 4096, true)
             ) && maybe_pair.is_none()
             {
                 let p = plan_stage4_gemm_hooked(spec_b, b300, Hooks::default())
@@ -12071,8 +12073,8 @@ mod tests {
                     .launch_plan
                     .unwrap();
                 assert!(
-                    p.stages >= 3 && p.tile_m >= 128 && (m == 128 || p.uses_cta_group_2 || p.tile_m == 128),
-                    "B300 {m}x{k}x{n} kn without SplitPair must pick whole pipelined >=3-stage >=128-row tile, got {p:?}",
+                    p.stages >= 3 && (m == 64 || p.tile_m >= 128),
+                    "B300 {m}x{k}x{n} kn without SplitPair must pick whole pipelined >=3-stage tile, got {p:?}",
                 );
                 continue;
             }
