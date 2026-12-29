@@ -1387,7 +1387,9 @@ impl Fuser<'_> {
                     Ok(w) => {
                         if w.is_fence()
                             || w.reads.iter().any(|&r| fold_result_roots.contains(&self.views.viewed(r).0))
-                            || w.updates().any(|(_, i)| fold_ask_roots.contains(&self.views.viewed(w.reads[i]).0))
+                            || w.updates()
+                                .into_iter()
+                                .any(|(_, i)| fold_ask_roots.contains(&self.views.viewed(w.reads[i]).0))
                             || w.writes.iter().any(|&v| fold_ask_roots.contains(&self.views.viewed(v).0))
                         {
                             break;
