@@ -5694,8 +5694,6 @@ fn build_blackwell_tcgen05_attn_kernel(
         "setp.ne.u32 %p_in_q, %r_tid, %r_tid;".into(),
         "mov.u64 %rd_out, 0;".into(),
     ]);
-    // The output's last columns, stored by every thread after tensor memory is freed: zero where no key was seen.
-    body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
     // A slot's `P` is written by the 4 warps of its warpgroup; the leader of a pair counts those of both CTAs.
     if pair {
         body.push("shl.b32 %r_softmax_warps, %r_loaders, 2;".into());
@@ -7712,8 +7710,15 @@ fn build_blackwell_tcgen05_attn_kernel(
         for reg in regs {
             body.push(format!("mul.f32 {reg}, {reg}, %f_inv_l;"));
         }
-        if persistent || chunk + 1 < o_chunks {
+        // Defer storing the penultimate chunk until after TMEM release (`o_empty_off` / `tcgen05.dealloc`)
+        // so zero global stores sit between the final `tcgen05.ld` and TMEM release (`ReleaseBeforeStore`).
+        if chunk + 2 < o_chunks {
             store_o(&mut body, chunk, regs);
+        } else if persistent && chunk + 1 == o_chunks {
+            if o_chunks >= 2 {
+                store_o(&mut body, o_chunks - 2, &s_ep_regs);
+            }
+            store_o(&mut body, o_chunks - 1, &o_regs);
         }
     }
     if has_empty_o {
@@ -7731,7 +7736,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 body.push("L_SM_O_EMPTY_NO_REL:".into());
             }
         }
-        let empty_chunks = if persistent { o_chunks } else { o_chunks - 1 };
+        let empty_chunks = if persistent { o_chunks } else { o_chunks.saturating_sub(2) };
         let gate_mutates = spec.surface.gate.is_some() && !spec.writes_partials();
         for chunk in 0..empty_chunks {
             if chunk == 0 || gate_mutates {
@@ -7739,8 +7744,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             }
             store_o(&mut body, chunk, &o_regs);
         }
-        if !persistent && (empty_chunks == 0 || gate_mutates) {
-            body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
+        if !persistent {
+            if o_chunks >= 2 {
+                body.extend((0..16).map(|i| format!("mov.f32 %f_s{i}, 0f00000000;")));
+            }
+            if empty_chunks == 0 || gate_mutates {
+                body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
+            }
         }
         if persistent {
             body.push("L_SM_O_DONE:".into());
@@ -7774,7 +7784,15 @@ fn build_blackwell_tcgen05_attn_kernel(
         "L_TMEM_FREED:".into(),
     ]);
     if !persistent {
+        body.extend([
+            format!("setp.lt.u32 %p_role, %r_warp, {load_warp};"),
+            "@!%p_role bra L_AFTER_FINAL_O;".into(),
+        ]);
+        if o_chunks >= 2 {
+            store_o(&mut body, o_chunks - 2, &s_ep_regs);
+        }
         store_o(&mut body, o_chunks - 1, &o_regs);
+        body.push("L_AFTER_FINAL_O:".into());
     }
     emit_pdl_exit(&mut body, spec.uses_pdl, Some(&meet));
     if fast_empty {
