@@ -21,9 +21,9 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-py` | PyO3 `abi3-py312` bridge | Integration tests | Exposes compiled `_rime` to Python with zero CUDA or `jaxlib` linkage |
 | `rime-pjrt` | Safe core + audited `abi` | Miri on `abi`; damaged programs of every form; the host's results against JAX on XLA's CPU backend | Runs StableHLO programs behind the PJRT C API, so that JAX can use Rime as a device: reads MLIR bytecode and generic text, checks every operation, joins what `rime-ptx` can compute in one loop, and has `rime-graph` order and place it |
 | `rime-pjrt-host` | One exported function | As above | The plugin whose device is the host, which computes each operation by its definition: a reference, not a fast way to run anything |
-| `rime-pjrt-cuda` | One exported function, and the promise that `rime-ptx`'s kernels do what their ABIs say; a workspace of its own | JAX programs on an emulated B200 against XLA's CPU backend; several devices on `rime-runtime`'s stand-ins | The plugin whose devices are CUDA's: a program is one CUDA graph of `rime-runtime`, given its arguments and results each time it runs |
+| `rime-pjrt-cuda` | One exported function, and the promise that `rime-ptx`'s kernels do what their ABIs say; built only where it is named | JAX programs on an emulated B200 against XLA's CPU backend; several devices on `rime-runtime`'s stand-ins | The plugin whose devices are CUDA's: a program is one CUDA graph of `rime-runtime`, given its arguments and results each time it runs |
 | `rime-pjrt-client` | C, and bindings to it | Every struct of the API against a C compiler's layout | A PJRT client in C that checks a plugin the way its callers see it |
-| `rime-runtime` | Audited CUDA boundary, a workspace of its own | Tests on a stand-in driver and NCCL built from `cuda.h` and `nccl.h`, and numbers checked on an emulated B200, H100 and A100; no proofs | Loads `rime-ptx` kernels on a CUDA device through NVIDIA's `cuda-core`, launches them with arguments checked against `FormalKernelAbi`, and runs whole steps, loops and NCCL collectives included, as one CUDA graph. Building it needs CUDA 13 headers |
+| `rime-runtime` | Audited CUDA boundary, built only where it is named | Tests on a stand-in driver and NCCL built from `cuda.h` and `nccl.h`, and numbers checked on an emulated B200, H100 and A100; no proofs | Loads `rime-ptx` kernels on a CUDA device through NVIDIA's `cuda-core`, launches them with arguments checked against `FormalKernelAbi`, and runs whole steps, loops and NCCL collectives included, as one CUDA graph. Building it needs CUDA 13 headers |
 
 ## Code Generation (`rime-ptx::codegen`)
 
@@ -80,7 +80,7 @@ Rime ships one reproducible artifact, for Linux x86-64 and aarch64, from `rust/p
 
 In Stage 5, XLA:GPU loads `librime_xla.so` and calls it through two narrow seams:
 
-1. **HLO composite lowering (`RimeCompositeRewriter`).** Frontends emit `stablehlo.composite` ops named `"rime.<family>"` whose decomposition is the portable reference lowering. Single-device and explicitly local multi-GPU SPMD composites survive pre-SPMD inlining. After SPMD partitioning, `RimeCompositeRewriter` sends each composite (and legal surrounding epilogues) to `rime_xla_plan_region`. Accepted regions become layout-constrained `"__rime$kernel"` custom calls with explicit `output_to_operand_aliasing`. Declined regions stay intact for the immediately following `CallInliner`.
+1. **HLO composite lowering (`RimeCompositeRewriter`).** Frontends emit `stablehlo.composite` ops named `"rime.<family>"` whose decomposition is the portable reference lowering. Single-device and explicitly local multi-GPU SPMD composites survive pre-SPMD inlining. After SPMD partitioning, `RimeCompositeRewriter` sends each composite (and legal surrounding epilogues) to `rime_xla_plan_region_or_reference`. Accepted regions become layout-constrained `"__rime$kernel"` custom calls with explicit `output_to_operand_aliasing`. Declined regions stay intact for the immediately following `CallInliner`, as do those Rime launches and leaves to XLA's own kernel, the faster there (`RIME_XLA_STATUS_REFERENCE`: a plain BF16 product on Ampere and Blackwell).
 2. **Native thunk folding (`EmitRimeNativeCustomCall`).** After `LayoutAssignment` and `BufferAssignment`, the `"__rime$kernel"` handler verifies exact slice equality for aliases, rejects partial overlaps, calls `rime_xla_compile_kernel`, and emits a native `xla::gpu::CustomKernelThunk`. Identical kernel payloads deduplicate automatically in `GpuExecutableProto::thunk_payloads`.
 
 ## Stage 6: Standalone Verified GPU Compiler and Runtime
@@ -105,10 +105,10 @@ A program is read from MLIR bytecode, with StableHLO as VHLO of any version from
 
 `rime-graph` then finds which operations need their order and packs what only they see, and its checker accepts the plan before anything runs by it.
 
-The plugin for CUDA devices is built in its own workspace, with `CUDA_TOOLKIT_PATH` naming a CUDA 13 toolkit:
+Cargo builds the plugin for CUDA devices only where it is named, with `CUDA_TOOLKIT_PATH` naming a CUDA 13 toolkit:
 
 ```sh
-cargo build --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release
+cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-cuda --release
 PJRT_NAMES_AND_LIBRARY_PATHS=rime_cuda:<target>/release/librime_pjrt_cuda.so JAX_PLATFORMS=rime_cuda python run.py
 ```
 

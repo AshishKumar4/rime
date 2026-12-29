@@ -38,15 +38,21 @@ enum HeadLayout {
     RecurrenceStaged { conv_width: u64, has_bias: bool },
 }
 
-fn attr_u64(composite: &Composite, name: &str) -> u64 {
-    composite
-        .attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            (key, Setting::Integer(n)) if key == name && *n > 0 => Some(*n as u64),
-            _ => None,
-        })
-        .unwrap_or(0)
+/// Mirrors Stage 4 `AttrMap::take_u32`: absent -> `Ok(0)`, valid `u32` -> `Ok(v)`, negative,
+/// overflowing, or non-integer values -> `Err(Error::invalid(...))`.
+fn attr_u32(composite: &Composite, name: &str) -> Result<u64, Error> {
+    let Some((_, val)) = composite.attrs.iter().find(|(k, _)| k == name) else {
+        return Ok(0);
+    };
+    match val {
+        Setting::Integer(n) => u32::try_from(*n).map(u64::from).map_err(|_| {
+            Error::invalid(format!(
+                "{} attribute {name:?} value {n} out of u32 range",
+                composite.name
+            ))
+        }),
+        _ => Err(Error::invalid(format!("{} attribute {name:?} must be integer", composite.name))),
+    }
 }
 
 fn attr_bool(composite: &Composite, name: &str) -> bool {
@@ -60,8 +66,8 @@ fn attr_bool(composite: &Composite, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn head_layout(composite: &Composite) -> Option<HeadLayout> {
-    match composite.name.as_str() {
+fn head_layout(composite: &Composite) -> Result<Option<HeadLayout>, Error> {
+    Ok(match composite.name.as_str() {
         COMPOSITE_ATTENTION => {
             let is_bshd = composite
                 .attrs
@@ -81,11 +87,11 @@ fn head_layout(composite: &Composite) -> Option<HeadLayout> {
             Some(HeadLayout::Flattened { attr_name: "num_heads", check_gqa: false })
         }
         COMPOSITE_RECURRENCE_STEP_STAGED => Some(HeadLayout::RecurrenceStaged {
-            conv_width: attr_u64(composite, "conv_width"),
+            conv_width: attr_u32(composite, "conv_width")?,
             has_bias: attr_bool(composite, "has_bias"),
         }),
         _ => None,
-    }
+    })
 }
 
 /// Validates explicit Stage 4 head-count and GQA attributes on every reachable `Op::Composite`
@@ -107,39 +113,28 @@ fn validate_composite_head_contract(
     operands: &[Value],
     values: &[Shape],
 ) -> Result<(), Error> {
-    let Some(layout) = head_layout(composite) else {
+    let Some(layout) = head_layout(composite)? else {
         return Ok(());
     };
     let dims = |at: usize| operands.get(at).map(|&v| values[v].dims.as_slice());
     match layout {
         HeadLayout::Bshd { check_gqa } => {
-            let h = attr_u64(composite, "heads");
-            if h > 0
-                && let Some(oq) = dims(0)
-                && oq.len() == 4
-                && h != oq[2]
-            {
-                return Err(Error::invalid(format!(
-                    "{} heads={h} does not match global query heads {}",
-                    composite.name, oq[2]
-                )));
-            }
-            let g = attr_u64(composite, "gqa_ratio");
-            if check_gqa
-                && g > 0
-                && let (Some(oq), Some(ok)) = (dims(0), dims(1))
-                && oq.len() == 4
-                && ok.len() == 4
-                && ok[2].checked_mul(g) != Some(oq[2])
-            {
-                return Err(Error::invalid(format!(
-                    "{} gqa_ratio={g} disagrees with global Q/KV heads ({}/{})",
-                    composite.name, oq[2], ok[2]
-                )));
+            let h = attr_u32(composite, "heads")?;
+            let g = if check_gqa { attr_u32(composite, "gqa_ratio")? } else { 0 };
+            if let Some(oq) = dims(0) {
+                let kv_heads = dims(1).filter(|ok| ok.len() == 4).map(|ok| ok[2]);
+                rime_xla::stage4_families::validate_bshd_head_contract(
+                    &composite.name,
+                    h,
+                    g,
+                    oq,
+                    kv_heads,
+                )
+                .map_err(Error::invalid)?;
             }
         }
         HeadLayout::Flattened { attr_name, check_gqa } => {
-            let h = attr_u64(composite, attr_name);
+            let h = attr_u32(composite, attr_name)?;
             if h > 0
                 && let Some(oq) = dims(0)
                 && !oq.is_empty()
@@ -162,7 +157,7 @@ fn validate_composite_head_contract(
                     )));
                 }
             }
-            let g = attr_u64(composite, "gqa_ratio");
+            let g = if check_gqa { attr_u32(composite, "gqa_ratio")? } else { 0 };
             if check_gqa
                 && g > 0
                 && let (Some(oq), Some(ok)) = (dims(0), dims(1))
@@ -177,19 +172,15 @@ fn validate_composite_head_contract(
             }
         }
         HeadLayout::RecurrenceStaged { conv_width: 0, .. } => {
-            let kh = attr_u64(composite, "key_heads");
-            if kh > 0
-                && let Some(oq) = dims(0)
-                && oq.len() == 4
-                && kh != oq[2]
-            {
-                return Err(Error::invalid(format!(
-                    "{} key_heads={kh} does not match global key heads {}",
-                    composite.name, oq[2]
-                )));
+            let kh = attr_u32(composite, "key_heads")?;
+            if let Some(oq) = dims(0) {
+                rime_xla::stage4_families::validate_rank4_key_heads(&composite.name, kh, oq)
+                    .map_err(Error::invalid)?;
             }
         }
-        HeadLayout::RecurrenceStaged { .. } => {}
+        HeadLayout::RecurrenceStaged { .. } => {
+            let _ = attr_u32(composite, "key_heads")?;
+        }
     }
     Ok(())
 }
@@ -271,7 +262,7 @@ pub(super) fn scaled_composite_attrs(
     grid: &Grid,
 ) -> Vec<(String, Setting)> {
     let mut attrs = composite.attrs.clone();
-    let Some(layout) = head_layout(composite) else {
+    let Some(layout) = head_layout(composite).ok().flatten() else {
         return attrs;
     };
     let head_divisor = |pinned: u64| -> u64 {
@@ -494,6 +485,12 @@ impl CompositeAnalysis<'_> {
                     }
                     continue;
                 }
+                Op::Barrier => {
+                    for (&op, &res) in node.operands.iter().zip(&node.results) {
+                        self.join_values(op, res);
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let own = rule(self.program, node);
@@ -620,9 +617,9 @@ impl CompositeAnalysis<'_> {
     /// Returns an optional `(root, batch, heads)` derived factorization for an unsplit flattened
     /// `[B * H, ...]` head dimension when the composite body did not separate `B` and `H`.
     fn resolve(&mut self, composite: &Composite, body: &Body) -> Option<(Place, u64, u64)> {
-        let layout = head_layout(composite);
+        let layout = head_layout(composite).ok().flatten();
         if let Some(HeadLayout::RecurrenceStaged { conv_width, has_bias }) = layout {
-            let key_heads = attr_u64(composite, "key_heads");
+            let key_heads = attr_u32(composite, "key_heads").unwrap_or(0);
             let state_idx = 3 + usize::from(has_bias);
             if conv_width > 0
                 && key_heads > 0
@@ -635,7 +632,7 @@ impl CompositeAnalysis<'_> {
         }
         let pinned_bh = match layout {
             Some(HeadLayout::Flattened { attr_name, .. }) => {
-                let h = attr_u64(composite, attr_name);
+                let h = attr_u32(composite, attr_name).unwrap_or(0);
                 (h > 0).then(|| body.args.first().map(|&arg0| (arg0, h))).flatten()
             }
             _ => None,

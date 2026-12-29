@@ -1309,7 +1309,7 @@ def guarantees : List Guarantee := [
     domain := "every RecurrencePlanRequest and NvidiaTargetFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (any T, its last chunk a tail; Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_recurrence_plan_mode,
     proof := `Rime.Ptx.derive_recurrence_plan_mode_sound
-    domain := "every RecurrencePlanRequest, NvidiaTargetFacts and striped mode: panic-free end-to-end RecurrencePlanOk in that mode, a ChunkBwdWyKey launch's exact SMEM its striped or whole-key layout's (residentBytes), 128B-aligned, every other kind's as derive_recurrence_plan certifies it" },
+    domain := "every RecurrencePlanRequest, NvidiaTargetFacts and striped mode: panic-free end-to-end RecurrencePlanOk in that mode, ChunkBwdDqDh (1024B-aligned) and ChunkBwdWyKey (128B/1024B-aligned) exact SMEM in their striped or whole-key layout (residentBytes) across BF16/F16/TF32, every other kind as derive_recurrence_plan certifies it" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"

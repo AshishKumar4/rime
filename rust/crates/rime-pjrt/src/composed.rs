@@ -32,12 +32,12 @@ impl Maker<'_> {
         self.values[value].clone()
     }
 
-    fn value(&mut self, element: Element, dims: &[u64]) -> Value {
+    pub(crate) fn value(&mut self, element: Element, dims: &[u64]) -> Value {
         self.values.push(Shape { element, dims: dims.to_vec() });
         self.values.len() - 1
     }
 
-    fn op(&mut self, op: Op, operands: &[Value], element: Element, dims: &[u64]) -> Value {
+    pub(crate) fn op(&mut self, op: Op, operands: &[Value], element: Element, dims: &[u64]) -> Value {
         let result = self.value(element, dims);
         self.nodes.push(Node { op, operands: operands.to_vec(), results: vec![result], captures: Vec::new() });
         result
@@ -54,13 +54,13 @@ impl Maker<'_> {
     }
 
     /// The first operand and a constant like it.
-    fn by(&mut self, op: Binary, a: Value, b: i64) -> Value {
+    pub(crate) fn by(&mut self, op: Binary, a: Value, b: i64) -> Value {
         let Shape { element, dims } = self.shape(a);
         let b = self.all(element, &dims, b);
         self.binary(op, a, b)
     }
 
-    fn compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
+    pub(crate) fn compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
         let dims = self.shape(a).dims;
         self.op(Op::Compare(op), &[a, b], Element::Pred, &dims)
     }
@@ -71,7 +71,7 @@ impl Maker<'_> {
     }
 
     /// A tensor whose elements are all `val`.
-    fn all(&mut self, element: Element, dims: &[u64], val: i64) -> Value {
+    pub(crate) fn all(&mut self, element: Element, dims: &[u64], val: i64) -> Value {
         let mut bytes = vec![0; element.bytes()];
         Number::Int(val).write(element, &mut bytes);
         self.op(Op::Constant(Literal { bytes, splat: true }), &[], element, dims)
@@ -131,7 +131,7 @@ impl Maker<'_> {
     }
 
     /// Has `result`, a value there is, be what `value` is.
-    fn becomes(&mut self, value: Value, result: Value) {
+    pub(crate) fn becomes(&mut self, value: Value, result: Value) {
         self.nodes.push(Node { op: Op::Reshape, operands: vec![value], results: vec![result], captures: Vec::new() });
     }
 }
@@ -1006,7 +1006,7 @@ impl Maker<'_> {
         if self.values[value].element.bytes() < 4 { self.convert(value, Element::F32) } else { value }
     }
 
-    fn index_type(count: u64) -> Element {
+    pub(crate) fn index_type(count: u64) -> Element {
         if i32::try_from(count).is_ok() { Element::S32 } else { Element::U64 }
     }
 
@@ -1048,13 +1048,13 @@ impl Maker<'_> {
         ends[1..].to_vec()
     }
 
-    fn values_of(&mut self, shapes: &[Shape]) -> Vec<Value> {
+    pub(crate) fn values_of(&mut self, shapes: &[Shape]) -> Vec<Value> {
         shapes.iter().map(|shape| self.value(shape.element, &shape.dims)).collect()
     }
 
     /// Row or column `at` of the matrices of `value`, whose last two dimensions they are: along `dim`, which is one of
     /// those, it takes one.
-    fn line(&mut self, value: Value, dim: usize, at: Value) -> Value {
+    pub(crate) fn line(&mut self, value: Value, dim: usize, at: Value) -> Value {
         let Shape { element, mut dims } = self.shape(value);
         let zero = self.all(self.values[at].element, &[], 0);
         let starts: Vec<Value> = (0..dims.len()).map(|nth| if nth == dim { at } else { zero }).collect();
@@ -1065,7 +1065,7 @@ impl Maker<'_> {
     }
 
     /// `value` with its row or column `at` (along `dim`, as [`Self::line`] has it) being `line`.
-    fn put_line(&mut self, value: Value, dim: usize, at: Value, line: Value) -> Value {
+    pub(crate) fn put_line(&mut self, value: Value, dim: usize, at: Value, line: Value) -> Value {
         let mut dims = self.shape(value).dims;
         dims[dim] = 1;
         let line = self.reshape(line, &dims);
@@ -1449,6 +1449,42 @@ impl Maker<'_> {
             done *= 2;
         }
         sums
+    }
+
+    /// Associative 1-input/1-carry `chlo.scan` via `O(log N)` Hillis-Steele doubling.
+    /// Pads doubling rounds with `identity` so a non-identity `init` is combined exactly once.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chlo_prefix_scan(
+        &mut self,
+        x: Value,
+        init: Value,
+        dim: usize,
+        is_reverse: bool,
+        by: Binary,
+        identity: &[u8],
+        init_is_identity: bool,
+        [out, final_carry]: [Value; 2],
+    ) {
+        let Shape { element, dims } = self.shape(x);
+        let n = dims[dim];
+        let pad_identity = self.op(
+            Op::Constant(Literal { bytes: identity.to_vec(), splat: true }),
+            &[],
+            element,
+            &[],
+        );
+        let mut sums = self.scan(x, dim, !is_reverse, by, pad_identity);
+        if !init_is_identity {
+            let bcast_dims: Vec<usize> = (0..dims.len()).filter(|&d| d != dim).collect();
+            let init_bcast = self.op(Op::Broadcast { dims: bcast_dims }, &[init], element, &dims);
+            sums = self.binary(by, init_bcast, sums);
+        }
+        self.becomes(sums, out);
+        let last_idx = if is_reverse { 0 } else { n - 1 };
+        let carry_slice = self.slice(sums, dim, (last_idx, last_idx + 1));
+        let carry_dims = self.shape(final_carry).dims;
+        let carry_val = self.reshape(carry_slice, &carry_dims);
+        self.becomes(carry_val, final_carry);
     }
 
     /// What `body` combines the elements of every window of each of `inputs` to, from those of `inits` on. `by` is the
@@ -2456,6 +2492,8 @@ struct OffOrderDot<'a> {
     columns: Vec<usize>,
     over: Vec<usize>,
     by: Vec<usize>,
+    a_km_order: Vec<usize>,
+    a_k_major: bool,
     b_kn_order: Vec<usize>,
     b_k_major: bool,
 }
@@ -2472,10 +2510,13 @@ impl Maker<'_> {
             return None;
         }
         let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+        let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
         let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
-        let b_kn_order = [&by[..], &columns].concat();
-        let b_k_major =
-            dot.batch.is_empty() && !matches!(Op::transpose(b_kn_order.clone(), &y.dims), Op::Transpose { .. });
+        let a_km_order = [&a_batch[..], &over, &rows].concat();
+        let a_k_major =
+            !dot.batch.is_empty() && !matches!(Op::transpose(a_km_order.clone(), &x.dims), Op::Transpose { .. });
+        let b_kn_order = [&b_batch[..], &by, &columns].concat();
+        let b_k_major = !matches!(Op::transpose(b_kn_order.clone(), &y.dims), Op::Transpose { .. });
         Some(OffOrderDot {
             dot,
             a: *a,
@@ -2488,6 +2529,8 @@ impl Maker<'_> {
             columns,
             over,
             by,
+            a_km_order,
+            a_k_major,
             b_kn_order,
             b_k_major,
         })
@@ -2502,7 +2545,7 @@ impl Maker<'_> {
         deterministic: bool,
         origins: &mut Origins,
     ) -> Result<bool, Error> {
-        if !info.b_k_major {
+        if !info.dot.batch.is_empty() || !info.b_k_major {
             return Ok(false);
         }
         let a_kn_order = [&info.over[..], &info.rows].concat();
@@ -2556,11 +2599,13 @@ impl Maker<'_> {
         if self.try_single_group_tgmm(&info, device, deterministic, origins)? {
             return Ok(true);
         }
-        let OffOrderDot { dot, a, b, result, x, y, out, rows, columns, over, by, b_kn_order, b_k_major } = info;
+        let OffOrderDot {
+            dot, a, b, result, x, y, out, rows, columns, over, by, a_km_order, a_k_major, b_kn_order, b_k_major,
+        } = info;
         let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
         let a_order = [&a_batch[..], &rows, &over].concat();
         let b_order = [&b_batch[..], &columns, &by].concat();
-        let operand_tx_bytes = (if matches!(Op::transpose(a_order.clone(), &x.dims), Op::Transpose { .. }) {
+        let operand_tx_bytes = (if !a_k_major && matches!(Op::transpose(a_order.clone(), &x.dims), Op::Transpose { .. }) {
             x.bytes()
         } else {
             0
@@ -2604,17 +2649,18 @@ impl Maker<'_> {
             });
             return Ok(true);
         }
-        let a = self.transpose(a, a_order);
         let count = dot.batch.len();
-        let (b, contract) = if b_k_major {
-            let b = self.transpose(b, b_kn_order);
-            let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, nth)).collect();
-            (b, contract)
+        let (a, a_c0) = if a_k_major {
+            (self.transpose(a, a_km_order), count)
         } else {
-            let b = self.transpose(b, b_order);
-            let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, count + columns.len() + nth)).collect();
-            (b, contract)
+            (self.transpose(a, a_order), count + rows.len())
         };
+        let (b, b_c0) = if b_k_major {
+            (self.transpose(b, b_kn_order), count)
+        } else {
+            (self.transpose(b, b_order), count + columns.len())
+        };
+        let contract = (0..over.len()).map(|nth| (a_c0 + nth, b_c0 + nth)).collect();
         let dot = Dot { batch: (0..count).map(|nth| (nth, nth)).collect(), contract, tf32: dot.tf32, accumulator: dot.accumulator };
         self.nodes.push(Node { op: Op::Dot(dot), operands: vec![a, b], ..node.clone() });
         Ok(true)

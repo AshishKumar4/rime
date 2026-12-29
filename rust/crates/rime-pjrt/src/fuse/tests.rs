@@ -1838,6 +1838,27 @@ fn a_long_fold_of_few_rows_is_shared_by_all_the_threads_of_the_device() {
     let warps = B200.sm_count as usize * 2048 / 32;
     assert!(pieces >= warps, "{pieces} pieces, for {warps} warps");
     near(&found, &want, &compiled);
+
+    // A 32K vocabulary reduction (`[16, 32768]`) on a 132-SM H100 must also split to saturate
+    // idle SMs instead of leaving 16 warps on 2 SMs, while `[1, 4096]` stays one unsplit launch.
+    let h100_target = Target::cuda_offline("h100:1", &[]).expect("h100:1");
+    let h100 = h100_target.device.expect("h100 device");
+    let mut m32k = Maker::new(3);
+    let logits = m32k.param(Element::F32, &[16, 32768]);
+    let maxes = m32k.reduce(0, logits, &[1], Binary::Maximum, i64::from(i32::MIN));
+    let prog32k = m32k.returns(&[maxes]);
+    let (c32k, f32k, w32k) = both_on(&prog32k, &mut m32k.random, h100);
+    let first32k = c32k.steps.iter().find(launched).expect("32k split first launch");
+    let pieces32k: usize = first32k.writes.iter().map(|tensor| c32k.tensors[*tensor].shape.count()).sum();
+    assert!(pieces32k >= 16 * 128, "expected [16, 32768] H100 fold to split widely, got {pieces32k} partials");
+    near(&f32k, &w32k, &c32k);
+
+    let mut m4k = Maker::new(4);
+    let row4k = m4k.param(Element::F32, &[1, 4096]);
+    let sum4k = m4k.reduce(0, row4k, &[1], Binary::Add, 0);
+    let prog4k = m4k.returns(&[sum4k]);
+    let c4k = compile(prog4k, &Options::default(), &h100_target).expect("4k compile");
+    assert_eq!(c4k.steps.iter().filter(launched).count(), 1, "[1, 4096] fold must stay 1 launch");
 }
 
 /// A norm of each head that the queries' heads and the keys' each scale by is folded in each of the two loops that ask
@@ -7664,6 +7685,1238 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
             launch_names(&dev_pinned).len(),
             2,
             "explicit requested_splits=2 must not silently narrow to 1 split"
+        );
+    }
+}
+
+/// Verifies barrier-preserving pure forwarding and native recurrent step FLOP accounting:
+/// 1. Forwarding static `Slice` through `DynamicUpdateSlice` (contained, stacked, and disjoint) or
+///    `Concatenate` carries ordering edges of discarded operands without retaining materialized banks.
+/// 2. Native recurrent steps (`rime.recurrence_step_staged`) derive scheduler `turns` and
+///    `cost_analysis()` FLOPs (including `bounded_flops` on `has_active=true` and remat provenance)
+///    from one launch work description.
+#[test]
+fn barrier_preserving_forwarding_and_native_recurrent_step_cost() {
+    use crate::program::{Composite, Origin, Setting};
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+
+    // 1a. Return fenced `exp` separately and feed `Dot` only the overwritten bank row plus an
+    //     independent matrix. `bank` must NOT materialize, while an `Action::Barrier` must still
+    //     order `Dot` after `exp`'s barrier.
+    {
+        let mut m = Maker::new(19010);
+        let seed = m.param(Element::Bf16, &[2, 16, 16]);
+        let exp_in = m.param(Element::Bf16, &[16, 16]);
+        let upd = m.param(Element::Bf16, &[1, 16, 16]);
+        let w = m.param(Element::Bf16, &[16, 16]);
+        let e = m.op(0, Op::Unary(Unary::Exp), &[exp_in], (Element::Bf16, &[16, 16]));
+        let seed_b = m.value(Element::Bf16, &[2, 16, 16]);
+        let exp_b = m.value(Element::Bf16, &[16, 16]);
+        m.node(0, Op::Barrier, &[seed, e], vec![seed_b, exp_b]);
+        let z0 = m.op(0, Op::Constant(Literal { bytes: 0i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
+        let bank = m.op(0, Op::DynamicUpdateSlice, &[seed_b, upd, z0, z0, z0], (Element::Bf16, &[2, 16, 16]));
+        let row3 = m.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[bank], (Element::Bf16, &[1, 16, 16]));
+        let row = m.op(0, Op::Reshape, &[row3], (Element::Bf16, &[16, 16]));
+        let out = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[row, w],
+            (Element::Bf16, &[16, 16]),
+        );
+
+        let prog = m.returns(&[out, exp_b]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host dus fence");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev dus fence");
+        // No materialized `[2, 16, 16]` DUS bank buffer or DUS launch remains.
+        assert_eq!(dev.workspace, 0, "forwarded DUS bank must not allocate workspace");
+        let dot_pos = dev.steps.iter().position(|s| {
+            matches!(s.action, Action::Launch(_)) && s.writes.contains(&dev.outputs[0])
+        }).expect("dot step");
+        let dot_reads = &dev.steps[dot_pos].reads;
+        let carry_barrier = dev.steps[..dot_pos].iter().any(|s| {
+            matches!(s.action, Action::Barrier)
+                && s.reads.iter().any(|r| dot_reads.contains(r))
+                && s.reads.contains(&dev.inputs[0])
+        });
+        assert!(
+            carry_barrier,
+            "forwarded slice must retain an Action::Barrier tying Dot's operand to seed_b before Dot"
+        );
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 1b. Stacked DUS (`bank1 = DUS(seed_b, upd1, [0..]); bank2 = DUS(bank1, upd2, [1..])`) +
+    //     sibling `Concatenate(a_b, b)` forwarding both keep zero materialized bank AND preserve barrier.
+    {
+        let mut m = Maker::new(19011);
+        let seed = m.param(Element::F32, &[2, 8]);
+        let upd1 = m.param(Element::F32, &[1, 8]);
+        let upd2 = m.param(Element::F32, &[1, 8]);
+        let other = m.param(Element::F32, &[1, 8]);
+        let seed_b = m.value(Element::F32, &[2, 8]);
+        m.node(0, Op::Barrier, &[seed], vec![seed_b]);
+        let z0 = m.op(0, Op::Constant(Literal { bytes: 0i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
+        let z1 = m.op(0, Op::Constant(Literal { bytes: 1i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
+        let bank1 = m.op(0, Op::DynamicUpdateSlice, &[seed_b, upd1, z0, z0], (Element::F32, &[2, 8]));
+        let bank2 = m.op(0, Op::DynamicUpdateSlice, &[bank1, upd2, z1, z0], (Element::F32, &[2, 8]));
+        let cat = m.op(0, Op::Concatenate { dim: 0 }, &[bank2, other], (Element::F32, &[3, 8]));
+        let slice_other = m.op(0, Op::Slice { start: vec![2, 0], stride: vec![1, 1] }, &[cat], (Element::F32, &[1, 8]));
+        let scaled = m.op(0, Op::Binary(Binary::Add), &[slice_other, upd2], (Element::F32, &[1, 8]));
+
+        let prog = m.returns(&[scaled]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host stacked fence");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev stacked fence");
+        assert_eq!(dev.workspace, 0, "neither stacked DUS bank nor Concatenate may materialize");
+        assert!(
+            dev.steps.iter().any(|s| matches!(s.action, Action::Barrier) && s.reads.contains(&dev.inputs[3]) && s.reads.contains(&dev.inputs[0])),
+            "Concatenate/stacked-DUS forwarding must preserve seed_b barrier onto `other`"
+        );
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs));
+    }
+
+    // 1c. Zero-byte ordering root: `empty_b, exp_b = Barrier(empty[0, 16], exp(x))`,
+    //     `y = Dot(Concat(empty_b, a), w)`, return `(y, exp_b)`. Forwarding `Concat -> a` must
+    //     preserve the barrier edge on `exp(x)` both in `simplify` and in `placement` without
+    //     materializing `Concat`.
+    {
+        let mut m = Maker::new(19013);
+        let empty = m.param(Element::Bf16, &[0, 16]);
+        let x = m.param(Element::Bf16, &[16, 16]);
+        let a = m.param(Element::Bf16, &[16, 16]);
+        let w = m.param(Element::Bf16, &[16, 16]);
+        let ex = m.op(0, Op::Unary(Unary::Exp), &[x], (Element::Bf16, &[16, 16]));
+        let empty_b = m.value(Element::Bf16, &[0, 16]);
+        let exp_b = m.value(Element::Bf16, &[16, 16]);
+        m.node(0, Op::Barrier, &[empty, ex], vec![empty_b, exp_b]);
+        let cat = m.op(0, Op::Concatenate { dim: 0 }, &[empty_b, a], (Element::Bf16, &[16, 16]));
+        let y = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[cat, w],
+            (Element::Bf16, &[16, 16]),
+        );
+        let prog = m.returns(&[y, exp_b]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host zero-byte barrier");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev zero-byte barrier");
+        assert_eq!(dev.workspace, 0, "Concat(empty, a) must not materialize workspace");
+        let dot_pos = dev
+            .steps
+            .iter()
+            .position(|s| matches!(s.action, Action::Launch(_)) && s.writes.contains(&dev.outputs[0]))
+            .expect("dot step");
+        let dot_reads = &dev.steps[dot_pos].reads;
+        let carry_barrier = dev.steps[..dot_pos].iter().any(|s| {
+            matches!(s.action, Action::Barrier)
+                && s.reads.iter().any(|r| dot_reads.contains(r))
+                && s.reads.contains(&dev.outputs[1])
+        });
+        assert!(
+            carry_barrier,
+            "zero-byte barrier operand must still carry exp(x) ordering edge onto Dot"
+        );
+        let inputs: Held = vec![vec![
+            Vec::new(),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 2. Native `rime.recurrence_step_staged` (4-token B300 BF16 staged GatedDeltaNet verify)
+    //    reports FLOPs in `cost_analysis()` matching scheduler `turns`, distinguishes `has_active`
+    //    runtime masking (`bounded_flops`), and respects remat provenance (`model_flops == 0.0`).
+    {
+        let b300 = Target {
+            device: Some(DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 }),
+            devices: vec![0],
+            ..Target::default()
+        };
+        let (b, s, h, dk, dv) = (2u64, 4u64, 4u64, 64u64, 64u64);
+        for (has_active, remat) in [(false, false), (true, false), (false, true)] {
+            let mut m = Maker::new(19012);
+            let q = m.param(Element::Bf16, &[b, s, h, dk]);
+            let k = m.param(Element::Bf16, &[b, s, h, dk]);
+            let v = m.param(Element::Bf16, &[b, s, h, dv]);
+            let state_in = m.param(Element::F32, &[b, h, dk, dv]);
+            let log_g = m.param(Element::F32, &[b, s, h, dk]);
+            let own = m.param(Element::F32, &[h, dk]);
+            let mut ops = vec![q, k, v, state_in, log_g, own];
+            if has_active {
+                let act = m.param(Element::S32, &[b, s]);
+                ops.push(act);
+            }
+            let body = m.body(&ops);
+            let bo = m.op(body, Op::Convert, &[m.program.bodies[body].args[2]], (Element::F32, &[b, s, h, dv]));
+            let bs = m.program.bodies[body].args[3];
+            m.program.bodies[body].results = vec![bo, bs];
+            let f = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rime.recurrence_step_staged".into(),
+                body,
+                params: vec![Param::default(); ops.len()],
+                results: vec![None; 2],
+                spaces: vec![Space::Device; 2],
+            });
+            let out = m.value(Element::F32, &[b, s, h, dv]);
+            let state_out = m.value(Element::F32, &[b, h, dk, dv]);
+            let mut attrs = vec![
+                ("decay".into(), Setting::Text("per_key_dim".into())),
+                ("delta_rule".into(), Setting::Bool(false)),
+                ("readout".into(), Setting::Text("before".into())),
+                ("has_own".into(), Setting::Bool(true)),
+                ("last_only".into(), Setting::Bool(true)),
+            ];
+            if has_active {
+                attrs.push(("has_active".into(), Setting::Bool(true)));
+            }
+            m.node(
+                0,
+                Op::Composite(Composite {
+                    name: "rime.recurrence_step_staged".into(),
+                    version: 1,
+                    attrs,
+                    function: f,
+                }),
+                &ops,
+                vec![out, state_out],
+            );
+            m.program.origins.insert(
+                out,
+                Origin {
+                    name: Some(if remat { "jit(step)/rematted_computation/gdn".into() } else { "jit(step)/gdn".into() }),
+                    source: Some(("gdn.py".into(), 10)),
+                    names: Vec::new(),
+                },
+            );
+            let prog = m.returns(&[out, state_out]);
+            let dev = compile(prog, &Options::default(), &b300).expect("compile staged recurrence");
+            assert_eq!(launch_names(&dev), vec!["rime.recurrence_step_staged"]);
+            let launch_k = dev
+                .steps
+                .iter()
+                .find_map(|st| match &st.action {
+                    Action::Launch(k) if k.name == "rime.recurrence_step_staged" => Some(k),
+                    _ => None,
+                })
+                .expect("staged launch");
+            let expected_macs = (b * s * h * dk * dv) as f64 * 2.0;
+            assert_eq!(launch_k.turns, expected_macs);
+            let cost = crate::plan::cost_analysis(&dev);
+            assert_eq!(cost.hardware_flops, 2.0 * expected_macs);
+            assert_eq!(cost.unsized_launches, 0.0);
+            assert_eq!(cost.bounded_flops, if has_active { 2.0 * expected_macs } else { 0.0 });
+            assert_eq!(cost.model_flops, Some(if remat { 0.0 } else { 2.0 * expected_macs }));
+        }
+
+        // 2b. `rime.recurrence_step` delta skips `vhat` when `has_state_in=false` (`2` vs `3` MACs).
+        for has_state_in in [false, true] {
+            let mut m = Maker::new(19014);
+            let q = m.param(Element::Bf16, &[2, 4, 64]);
+            let k = m.param(Element::Bf16, &[2, 4, 64]);
+            let v = m.param(Element::Bf16, &[2, 4, 64]);
+            let mut ops = vec![q, k, v];
+            if has_state_in {
+                ops.push(m.param(Element::F32, &[2, 4, 64, 64]));
+            }
+            ops.push(m.param(Element::F32, &[2, 4])); // beta
+            let body = m.body(&ops);
+            let bo = m.program.bodies[body].args[2];
+            m.program.bodies[body].results = vec![bo];
+            let f = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rime.recurrence_step".into(),
+                body,
+                params: vec![Param::default(); ops.len()],
+                results: vec![None],
+                spaces: vec![Space::Device],
+            });
+            let out = m.op(
+                0,
+                Op::Composite(Composite {
+                    name: "rime.recurrence_step".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("decay".into(), Setting::Text("none".into())),
+                        ("delta_rule".into(), Setting::Bool(true)),
+                        ("has_state_in".into(), Setting::Bool(has_state_in)),
+                        ("has_state_out".into(), Setting::Bool(false)),
+                    ],
+                    function: f,
+                }),
+                &ops,
+                (Element::Bf16, &[2, 4, 64]),
+            );
+            m.program.origins.insert(
+                out,
+                Origin { name: Some("jit(step)/rec".into()), source: Some(("rec.py".into(), 1)), names: Vec::new() },
+            );
+            let dev = compile(m.returns(&[out]), &Options::default(), &b300).expect("compile rec step");
+            assert_eq!(launch_names(&dev), vec!["rime.recurrence_step"]);
+            let state = (2u64 * 4 * 64 * 64) as f64;
+            let expected_macs = state * if has_state_in { 3.0 } else { 2.0 };
+            let cost = crate::plan::cost_analysis(&dev);
+            assert_eq!(cost.hardware_flops, 2.0 * expected_macs);
+            assert_eq!(cost.model_flops, Some(2.0 * expected_macs));
+        }
+
+        // 2c. `rime.recurrence_bwd` (`decay="none"`) charges `H_t` and delta `vhat` recomputation
+        //     only to hardware FLOPs & scheduler turns (`5 vs 4` linear, `8 vs 6` delta).
+        for (delta_rule, want_hw, want_model) in [(false, 5.0, 4.0), (true, 8.0, 6.0)] {
+            let mut m = Maker::new(19015);
+            let q = m.param(Element::Bf16, &[8, 4, 64]);
+            let k = m.param(Element::Bf16, &[8, 4, 64]);
+            let v = m.param(Element::Bf16, &[8, 4, 64]);
+            let do_in = m.param(Element::Bf16, &[8, 4, 64]);
+            let states = m.param(Element::F32, &[8, 4, 4096]);
+            let dh_final = m.param(Element::F32, &[8, 4096]);
+            let mut ops = vec![q, k, v, do_in, states, dh_final];
+            if delta_rule {
+                ops.push(m.param(Element::F32, &[8, 4])); // beta
+            }
+            let body = m.body(&ops);
+            let args = &m.program.bodies[body].args;
+            let mut res_vals = vec![args[0], args[1], args[2], args[5]];
+            if delta_rule {
+                res_vals.push(args[6]);
+            }
+            m.program.bodies[body].results = res_vals;
+            let res_count = m.program.bodies[body].results.len();
+            let f = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rime.recurrence_bwd".into(),
+                body,
+                params: vec![Param::default(); ops.len()],
+                results: vec![None; res_count],
+                spaces: vec![Space::Device; res_count],
+            });
+            let dq = m.value(Element::Bf16, &[8, 4, 64]);
+            let dk = m.value(Element::Bf16, &[8, 4, 64]);
+            let dv = m.value(Element::Bf16, &[8, 4, 64]);
+            let dh0 = m.value(Element::F32, &[8, 4096]);
+            let mut outs = vec![dq, dk, dv, dh0];
+            if delta_rule {
+                outs.push(m.value(Element::F32, &[8, 4]));
+            }
+            m.node(
+                0,
+                Op::Composite(Composite {
+                    name: "rime.recurrence_bwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("decay".into(), Setting::Text("none".into())),
+                        ("delta_rule".into(), Setting::Bool(delta_rule)),
+                        ("has_state_out".into(), Setting::Bool(true)),
+                    ],
+                    function: f,
+                }),
+                &ops,
+                outs.clone(),
+            );
+            m.program.origins.insert(
+                dq,
+                Origin { name: Some("jit(step)/rec_bwd".into()), source: Some(("rec.py".into(), 2)), names: Vec::new() },
+            );
+            let dev = compile(m.returns(&outs), &Options::default(), &b300).expect("compile rec bwd");
+            assert_eq!(launch_names(&dev), vec!["rime.recurrence_bwd"]);
+            let launch_k = dev
+                .steps
+                .iter()
+                .find_map(|st| match &st.action {
+                    Action::Launch(k) if k.name == "rime.recurrence_bwd" => Some(k),
+                    _ => None,
+                })
+                .expect("bwd launch");
+            let base = (8u64 * 4 * 64 * 64) as f64;
+            assert_eq!(launch_k.turns, base * want_hw);
+            let cost = crate::plan::cost_analysis(&dev);
+            assert_eq!(cost.hardware_flops, 2.0 * base * want_hw);
+            assert_eq!(cost.model_flops, Some(2.0 * base * want_model));
+        }
+    }
+}
+
+/// Verifies `chlo.scan` (associative `O(log N)` prefix/suffix fast path + general multi-carry
+/// fallback + `N=0` + sharded non-scan axis), `AllocateBuffer` (non-empty, zero-sized, `Pred`,
+/// and sharded scatter), and Stage 6 preservation of non-F32 free scalar bindings (`ScalarU32`)
+/// on QSA sparse `output_only=true` backward (`rime_attn_row_support`).
+#[test]
+fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
+    use crate::program::{Composite, Program, Setting};
+
+    let b300_1 = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
+    let b300_2 = Target::cuda_offline("b300:2", &[]).expect("b300:2 target");
+
+    // 1. Associative `chlo.scan`: forward & reverse integer cumsum with non-identity tensor init
+    //    lowers to O(log N) parallel prefix/suffix (0 `Action::Loop`s) with exact Host/GPU parity.
+    for is_reverse in [false, true] {
+        let rev = if is_reverse { "true" } else { "false" };
+        let mlir = format!(
+            r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<2x3x5xi32>, tensor<2x3xi32>) -> (tensor<2x3x5xi32>, tensor<2x3xi32>)}}> ({{
+              ^bb0(%x: tensor<2x3x5xi32>, %init: tensor<2x3xi32>):
+                %res:2 = "chlo.scan"(%x, %init) <{{
+                  dimension = 2 : i64, is_associative = true, is_reverse = {rev},
+                  operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+                }}> ({{
+                ^bb0(%in0: tensor<2x3xi32>, %c0: tensor<2x3xi32>):
+                  %sum = "stablehlo.add"(%in0, %c0) : (tensor<2x3xi32>, tensor<2x3xi32>) -> tensor<2x3xi32>
+                  "stablehlo.return"(%sum, %sum) : (tensor<2x3xi32>, tensor<2x3xi32>) -> ()
+                }}) : (tensor<2x3x5xi32>, tensor<2x3xi32>) -> (tensor<2x3x5xi32>, tensor<2x3xi32>)
+                "func.return"(%res#0, %res#1) : (tensor<2x3x5xi32>, tensor<2x3xi32>) -> ()
+              }}) : () -> ()
+            }}) : () -> ()"#
+        );
+        let prog = Program::read(mlir.as_bytes()).expect("parse associative chlo.scan");
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host assoc scan");
+        let dev = compile(prog, &Options::default(), &b300_1).expect("dev assoc scan");
+        assert!(
+            !dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "associative chlo.scan must lower via O(log N) parallel doubling without Action::Loop"
+        );
+        let xs: Vec<i32> = (1..=30).collect();
+        let inits: Vec<i32> = vec![10, 20, 30, 40, 50, 60];
+        let inputs: Held = vec![vec![
+            xs.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            inits.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ]];
+        let got_dev = run(&dev, &inputs);
+        let got_host = run(&host, &inputs);
+        assert_eq!(got_dev, got_host, "reverse={is_reverse}");
+        let out: Vec<i32> = got_host[0][0].as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
+        let carry: Vec<i32> = got_host[0][1].as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
+        // Row 0 (`xs = [1, 2, 3, 4, 5]`, `init = 10`):
+        if is_reverse {
+            assert_eq!(&out[0..5], &[25, 24, 22, 19, 15]);
+            assert_eq!(carry[0], 25);
+        } else {
+            assert_eq!(&out[0..5], &[11, 13, 16, 20, 25]);
+            assert_eq!(carry[0], 25);
+        }
+    }
+
+    // 2. Float signed-zero preservation (`init = +0.0`, `x = [-0.0, -0.0]` -> `+0.0`, not `-0.0`).
+    {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> (tensor<2xf32>, tensor<f32>)}> ({
+          ^bb0(%x: tensor<2xf32>):
+            %z = "stablehlo.constant"() <{value = dense<0.000000e+00> : tensor<f32>}> : () -> tensor<f32>
+            %res:2 = "chlo.scan"(%x, %z) <{
+              dimension = 0 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<f32>, %c0: tensor<f32>):
+              %sum = "stablehlo.add"(%in0, %c0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+              "stablehlo.return"(%sum, %sum) : (tensor<f32>, tensor<f32>) -> ()
+            }) : (tensor<2xf32>, tensor<f32>) -> (tensor<2xf32>, tensor<f32>)
+            "func.return"(%res#0, %res#1) : (tensor<2xf32>, tensor<f32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let prog = Program::read(mlir.as_bytes()).expect("parse signed-zero chlo.scan");
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host f32 scan");
+        let dev = compile(prog, &Options::default(), &b300_1).expect("dev f32 scan");
+        let neg_zero = (-0.0f32).to_bits().to_le_bytes();
+        let inputs: Held = vec![vec![[neg_zero, neg_zero].concat()]];
+        let got_dev = run(&dev, &inputs);
+        let got_host = run(&host, &inputs);
+        assert_eq!(got_dev, got_host);
+        let bits0 = u32::from_le_bytes(got_host[0][0][0..4].try_into().unwrap());
+        assert_eq!(bits0, 0.0f32.to_bits(), "(-0.0) + (+0.0) must preserve +0.0 sign bit");
+    }
+
+    // 2b. Sub-byte signed `i4` Maximum `chlo.scan` uses `least(S4) = -8` (not `-128 -> 0` truncation):
+    //     `x = [-3, -2]`, `init = -8` -> `[-3, -2]` and carry `-2`.
+    {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xi4>, tensor<i4>) -> (tensor<2xi4>, tensor<i4>)}> ({
+          ^bb0(%x: tensor<2xi4>, %init: tensor<i4>):
+            %res:2 = "chlo.scan"(%x, %init) <{
+              dimension = 0 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<i4>, %c0: tensor<i4>):
+              %m = "stablehlo.maximum"(%in0, %c0) : (tensor<i4>, tensor<i4>) -> tensor<i4>
+              "stablehlo.return"(%m, %m) : (tensor<i4>, tensor<i4>) -> ()
+            }) : (tensor<2xi4>, tensor<i4>) -> (tensor<2xi4>, tensor<i4>)
+            "func.return"(%res#0, %res#1) : (tensor<2xi4>, tensor<i4>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let prog = Program::read(mlir.as_bytes()).expect("parse i4 max chlo.scan");
+        let host = compile(prog, &Options::default(), &Target::default()).expect("host i4 max scan");
+        // S4 two's complement low-4-bit encodings: -3 = 0x0d, -2 = 0x0e, -8 = 0x08.
+        let inputs: Held = vec![vec![vec![0x0du8, 0x0e], vec![0x08u8]]];
+        let got_host = run(&host, &inputs);
+        assert_eq!(got_host[0][0], vec![0x0du8, 0x0e], "i4 max scan must yield [-3, -2], not [0, -2]");
+        assert_eq!(got_host[0][1], vec![0x0eu8], "i4 max scan carry must be -2");
+
+        // Finite-only `f8E4M3FN` Maximum `chlo.scan` must pad with `-448.0` (`Format::largest(true)`),
+        // not `-inf` (which encodes as NaN in `OneNan` and poisons the first prefix element).
+        let f8_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>) -> (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>)}> ({
+          ^bb0(%x: tensor<2xf8E4M3FN>, %init: tensor<f8E4M3FN>):
+            %res:2 = "chlo.scan"(%x, %init) <{
+              dimension = 0 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<f8E4M3FN>, %c0: tensor<f8E4M3FN>):
+              %m = "stablehlo.maximum"(%in0, %c0) : (tensor<f8E4M3FN>, tensor<f8E4M3FN>) -> tensor<f8E4M3FN>
+              "stablehlo.return"(%m, %m) : (tensor<f8E4M3FN>, tensor<f8E4M3FN>) -> ()
+            }) : (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>) -> (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>)
+            "func.return"(%res#0, %res#1) : (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let f8_prog = Program::read(f8_mlir.as_bytes()).expect("parse f8E4M3FN max chlo.scan");
+        let f8_host = compile(f8_prog, &Options::default(), &Target::default()).expect("host f8 max scan");
+        // f8E4M3FN encodings: 1.0 = 0x38, 2.0 = 0x40, -448.0 = 0xfe.
+        let f8_inputs: Held = vec![vec![vec![0x38u8, 0x40], vec![0xfeu8]]];
+        let f8_got = run(&f8_host, &f8_inputs);
+        assert_eq!(f8_got[0][0], vec![0x38u8, 0x40], "f8E4M3FN max scan must yield [1.0, 2.0], not [NaN, 2.0]");
+        assert_eq!(f8_got[0][1], vec![0x40u8], "f8E4M3FN max scan carry must be 2.0");
+
+        // Token operands/results (whose `Shape::token()` aliases `pred[0]`) are rejected for both
+        // `chlo.scan` and `AllocateBuffer`.
+        let tok_scan = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xi32>, !stablehlo.token) -> (tensor<2xi32>, !stablehlo.token)}> ({
+          ^bb0(%x: tensor<2xi32>, %tok: !stablehlo.token):
+            %res:2 = "chlo.scan"(%x, %tok) <{
+              dimension = 0 : i64, is_associative = false, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<i32>, %t0: !stablehlo.token):
+              "stablehlo.return"(%in0, %t0) : (tensor<i32>, !stablehlo.token) -> ()
+            }) : (tensor<2xi32>, !stablehlo.token) -> (tensor<2xi32>, !stablehlo.token)
+            "func.return"(%res#0, %res#1) : (tensor<2xi32>, !stablehlo.token) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        assert_eq!(Program::read(tok_scan.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+
+        let tok_alloc = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = () -> !stablehlo.token}> ({
+            %t = "stablehlo.custom_call"() <{call_target_name = "AllocateBuffer", has_side_effect = false}> : () -> !stablehlo.token
+            "func.return"(%t) : (!stablehlo.token) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        assert_eq!(Program::read(tok_alloc.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+    }
+
+    // 2c. Non-scalar `sdy.sharding_constraint` inside an otherwise associative `chlo.scan` body
+    //     is retained (must not be silently dropped by the prefix-doubling fast path).
+    {
+        let mlir = r#""builtin.module"() ({
+          "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+          "func.func"() <{
+            sym_name = "main",
+            arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"d"}, {}]>}, {sdy.sharding = #sdy.sharding<@m, [{"d"}]>}],
+            res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"d"}, {}]>}, {sdy.sharding = #sdy.sharding<@m, [{"d"}]>}],
+            function_type = (tensor<2x4xi32>, tensor<2xi32>) -> (tensor<2x4xi32>, tensor<2xi32>)
+          }> ({
+          ^bb0(%x: tensor<2x4xi32>, %init: tensor<2xi32>):
+            %res:2 = "chlo.scan"(%x, %init) <{
+              dimension = 1 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<2xi32>, %c0: tensor<2xi32>):
+              %s = "stablehlo.add"(%in0, %c0) : (tensor<2xi32>, tensor<2xi32>) -> tensor<2xi32>
+              %constrained = "sdy.sharding_constraint"(%s) <{sharding = #sdy.sharding<@m, [{"d"}]>}> : (tensor<2xi32>) -> tensor<2xi32>
+              "stablehlo.return"(%constrained, %constrained) : (tensor<2xi32>, tensor<2xi32>) -> ()
+            }) : (tensor<2x4xi32>, tensor<2xi32>) -> (tensor<2x4xi32>, tensor<2xi32>)
+            "func.return"(%res#0, %res#1) : (tensor<2x4xi32>, tensor<2xi32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let prog = Program::read(mlir.as_bytes()).expect("parse constrained chlo.scan");
+        let has_constrain = prog
+            .bodies
+            .iter()
+            .flat_map(|b| &b.nodes)
+            .any(|n| matches!(n.op, Op::Constrain(_)));
+        assert!(has_constrain, "non-scalar sdy.sharding_constraint inside chlo.scan must be preserved");
+        let opts = Options { partitions: 2, ..Options::default() };
+        compile(prog, &opts, &b300_2).expect("constrained chlo.scan compiles on b300:2");
+
+        // Distinct TypeIds across `builtin.unrealized_conversion_cast` + scalar `sdy.sharding_constraint`
+        // inside a `stablehlo.all_reduce` combiner (matching VHLO <-> builtin casts emitted by Shardy).
+        let ar_mlir = r#""builtin.module"() ({
+          "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+          "func.func"() <{
+            sym_name = "main",
+            function_type = (tensor<2xf32>) -> tensor<2xf32>
+          }> ({
+          ^bb0(%x: tensor<2xf32>):
+            %y = "stablehlo.all_reduce"(%x) <{
+              channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+              replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+              use_global_device_ids
+            }> ({
+            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+              %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+              %c1 = "builtin.unrealized_conversion_cast"(%s) : (tensor<f32>) -> tensor<f32, #sdy.enc>
+              %sc = "sdy.sharding_constraint"(%c1) <{sharding = #sdy.sharding<@m, []>}> : (tensor<f32, #sdy.enc>) -> tensor<f32, #sdy.enc>
+              %c2 = "builtin.unrealized_conversion_cast"(%sc) : (tensor<f32, #sdy.enc>) -> tensor<f32>
+              "stablehlo.return"(%c2) : (tensor<f32>) -> ()
+            }) : (tensor<2xf32>) -> tensor<2xf32>
+            "func.return"(%y) : (tensor<2xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let ar_prog = Program::read(ar_mlir.as_bytes()).expect("parse all_reduce with cast+sharding combiner");
+        assert!(
+            ar_prog.bodies.iter().flat_map(|b| &b.nodes).any(|n| matches!(n.op, Op::Exchange(_))),
+            "scalar cast+sharding combiner must lower to Op::Exchange"
+        );
+    }
+
+    // 2d. `chlo.scan` validates `scan_dim_size` (accepting matching extent, rejecting mismatch)
+    //     and rejects extra regions.
+    {
+        let with_attrs = |extra_attr: &str, extra_region: &str| {
+            format!(
+                r#""builtin.module"() ({{
+                  "func.func"() <{{sym_name = "main", function_type = (tensor<4xi32>, tensor<i32>) -> (tensor<4xi32>, tensor<i32>)}}> ({{
+                  ^bb0(%x: tensor<4xi32>, %init: tensor<i32>):
+                    %res:2 = "chlo.scan"(%x, %init) <{{
+                      dimension = 0 : i64, is_associative = true, is_reverse = false,
+                      operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>{extra_attr}
+                    }}> ({{
+                    ^bb0(%in0: tensor<i32>, %c0: tensor<i32>):
+                      %s = "stablehlo.add"(%in0, %c0) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                      "stablehlo.return"(%s, %s) : (tensor<i32>, tensor<i32>) -> ()
+                    }}{extra_region}) : (tensor<4xi32>, tensor<i32>) -> (tensor<4xi32>, tensor<i32>)
+                    "func.return"(%res#0, %res#1) : (tensor<4xi32>, tensor<i32>) -> ()
+                  }}) : () -> ()
+                }}) : () -> ()"#
+            )
+        };
+        assert!(Program::read(with_attrs(", scan_dim_size = 4 : i64", "").as_bytes()).is_ok());
+        assert_eq!(
+            Program::read(with_attrs(", scan_dim_size = 3 : i64", "").as_bytes()).unwrap_err().code,
+            crate::Code::InvalidArgument
+        );
+        let extra = ", { ^bb0(%a: tensor<i32>): \"stablehlo.return\"(%a) : (tensor<i32>) -> () }";
+        let bad_regions = with_attrs("", extra);
+        assert!(
+            crate::read::module(bad_regions.as_bytes()).is_ok(),
+            "extra-region MLIR must parse cleanly before Program::read rejects chlo.scan region arity"
+        );
+        assert_eq!(
+            Program::read(bad_regions.as_bytes()).unwrap_err().code,
+            crate::Code::InvalidArgument
+        );
+    }
+
+    // 3. General multi-input / multi-carry / distinct multi-output non-associative `chlo.scan`
+    //    with outer capture (forward and reverse) plus `N=0` empty scan.
+    for is_reverse in [false, true] {
+        let rev = if is_reverse { "true" } else { "false" };
+        let mlir = format!(
+            r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>, tensor<i32>) -> (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>)}}> ({{
+              ^bb0(%x: tensor<4xi32>, %y: tensor<4xi32>, %init0: tensor<i32>, %init1: tensor<i32>, %scale: tensor<i32>):
+                %res:4 = "chlo.scan"(%x, %y, %init0, %init1) <{{
+                  dimension = 0 : i64, is_associative = false, is_reverse = {rev},
+                  operandSegmentSizes = array<i32: 2, 2>, resultSegmentSizes = array<i32: 2, 2>
+                }}> ({{
+                ^bb0(%in0: tensor<i32>, %in1: tensor<i32>, %c0: tensor<i32>, %c1: tensor<i32>):
+                  %scaled = "stablehlo.multiply"(%c0, %scale) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  %next0 = "stablehlo.add"(%scaled, %in0) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  %next1 = "stablehlo.add"(%c1, %in1) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  %out1 = "stablehlo.subtract"(%next0, %next1) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  "stablehlo.return"(%next0, %out1, %next0, %next1) : (tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> ()
+                }}) : (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>) -> (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>)
+                "func.return"(%res#0, %res#1, %res#2, %res#3) : (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>) -> ()
+              }}) : () -> ()
+            }}) : () -> ()"#
+        );
+        let prog = Program::read(mlir.as_bytes()).expect("parse multi-carry chlo.scan");
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host multi-carry scan");
+        let dev = compile(prog, &Options::default(), &b300_1).expect("dev multi-carry scan");
+        let inputs: Held = vec![vec![
+            [1i32, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            [10i32, 20, 30, 40].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            5i32.to_le_bytes().to_vec(),
+            100i32.to_le_bytes().to_vec(),
+            2i32.to_le_bytes().to_vec(),
+        ]];
+        let got_dev = run(&dev, &inputs);
+        let got_host = run(&host, &inputs);
+        assert_eq!(got_dev, got_host, "multi-carry reverse={is_reverse}");
+        let read_i32s = |bytes: &[u8]| -> Vec<i32> {
+            bytes.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect()
+        };
+        let out0 = read_i32s(&got_host[0][0]);
+        let out1 = read_i32s(&got_host[0][1]);
+        let carry0 = read_i32s(&got_host[0][2])[0];
+        let carry1 = read_i32s(&got_host[0][3])[0];
+        if is_reverse {
+            // t=0(i=3): next0=14, next1=140, out1=-126; t=1(i=2): next0=31, next1=170, out1=-139;
+            // t=2(i=1): next0=64, next1=190, out1=-126; t=3(i=0): next0=129, next1=200, out1=-71
+            assert_eq!(out0, [129, 64, 31, 14]);
+            assert_eq!(out1, [-71, -126, -139, -126]);
+            assert_eq!((carry0, carry1), (129, 200));
+        } else {
+            // t=0: next0=11, next1=110, out1=-99; t=1: next0=24, next1=130, out1=-106;
+            // t=2: next0=51, next1=160, out1=-109; t=3: next0=106, next1=200, out1=-94
+            assert_eq!(out0, [11, 24, 51, 106]);
+            assert_eq!(out1, [-99, -106, -109, -94]);
+            assert_eq!((carry0, carry1), (106, 200));
+        }
+    }
+
+    // 3b. `N=0` empty `chlo.scan` returns empty output and preserves `init` carry.
+    {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<0xi32>, tensor<i32>) -> (tensor<0xi32>, tensor<i32>)}> ({
+          ^bb0(%x: tensor<0xi32>, %init: tensor<i32>):
+            %res:2 = "chlo.scan"(%x, %init) <{
+              dimension = 0 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<i32>, %c0: tensor<i32>):
+              %sum = "stablehlo.add"(%in0, %c0) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+              "stablehlo.return"(%sum, %sum) : (tensor<i32>, tensor<i32>) -> ()
+            }) : (tensor<0xi32>, tensor<i32>) -> (tensor<0xi32>, tensor<i32>)
+            "func.return"(%res#0, %res#1) : (tensor<0xi32>, tensor<i32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let prog = Program::read(mlir.as_bytes()).expect("parse empty chlo.scan");
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host empty scan");
+        let dev = compile(prog, &Options::default(), &b300_1).expect("dev empty scan");
+        let inputs: Held = vec![vec![Vec::new(), 42i32.to_le_bytes().to_vec()]];
+        let got_dev = run(&dev, &inputs);
+        let got_host = run(&host, &inputs);
+        assert_eq!(got_dev, got_host);
+        assert!(got_host[0][0].is_empty());
+        assert_eq!(i32::from_le_bytes(got_host[0][1][0..4].try_into().unwrap()), 42);
+    }
+
+    // 4. Sharded 2-device `chlo.scan` along non-scan axis + `AllocateBuffer` (`jax.lax.empty`)
+    //    fed into bijective `Scatter` (`inv_perm`) + zero-sized `AllocateBuffer` compile with
+    //    0 cross-device exchanges on `b300:2`.
+    {
+        let mlir = r#""builtin.module"() ({
+          "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+          "func.func"() <{
+            sym_name = "main",
+            arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"d"}, {}]>}, {sdy.sharding = #sdy.sharding<@m, [{}]>}],
+            res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"d"}, {}]>}, {sdy.sharding = #sdy.sharding<@m, [{}]>}, {}],
+            function_type = (tensor<2x8xi32>, tensor<4xi32>) -> (tensor<2x8xi32>, tensor<4xi32>, tensor<0x4xf32>)
+          }> ({
+          ^bb0(%x: tensor<2x8xi32>, %perm: tensor<4xi32>):
+            %z = "stablehlo.constant"() <{value = dense<0> : tensor<i32>}> : () -> tensor<i32>
+            %init = "stablehlo.broadcast_in_dim"(%z) <{broadcast_dimensions = array<i64>}> : (tensor<i32>) -> tensor<2xi32>
+            %scan:2 = "chlo.scan"(%x, %init) <{
+              dimension = 1 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<2xi32>, %c0: tensor<2xi32>):
+              %s = "stablehlo.add"(%in0, %c0) : (tensor<2xi32>, tensor<2xi32>) -> tensor<2xi32>
+              "stablehlo.return"(%s, %s) : (tensor<2xi32>, tensor<2xi32>) -> ()
+            }) : (tensor<2x8xi32>, tensor<2xi32>) -> (tensor<2x8xi32>, tensor<2xi32>)
+            %buf = "stablehlo.custom_call"() <{call_target_name = "AllocateBuffer", has_side_effect = false}> : () -> tensor<4xi32>
+            %idx = "stablehlo.reshape"(%perm) : (tensor<4xi32>) -> tensor<4x1xi32>
+            %iota = "stablehlo.iota"() <{iota_dimension = 0 : i64}> : () -> tensor<4xi32>
+            %inv = "stablehlo.scatter"(%buf, %idx, %iota) <{
+              indices_are_sorted = false,
+              scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>,
+              unique_indices = true
+            }> ({
+            ^bb0(%old: tensor<i32>, %upd: tensor<i32>):
+              "stablehlo.return"(%upd) : (tensor<i32>) -> ()
+            }) : (tensor<4xi32>, tensor<4x1xi32>, tensor<4xi32>) -> tensor<4xi32>
+            %empty = "stablehlo.custom_call"() <{call_target_name = "AllocateBuffer", has_side_effect = false}> : () -> tensor<0x4xf32>
+            "func.return"(%scan#0, %inv, %empty) : (tensor<2x8xi32>, tensor<4xi32>, tensor<0x4xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let prog = Program::read(mlir.as_bytes()).expect("parse sharded chlo.scan + AllocateBuffer");
+        let opts = Options { partitions: 2, ..Options::default() };
+        let dev = compile(prog, &opts, &b300_2).expect("compile on b300:2");
+        assert!(
+            !dev.steps.iter().any(|s| matches!(s.action, Action::Exchange(..) | Action::Peer(..))),
+            "sharded chlo.scan on non-scan axis + AllocateBuffer must incur 0 collectives"
+        );
+    }
+
+    // 5. Stage 6 sparse `output_only=true` QSA backward (`ids=false`, `bits=true`, `runs=1`)
+    //    preserves `rime_attn_row_support`'s `ScalarU32(seq_kv)` free scalar binding end to end.
+    {
+        let mut m = Maker::new(19020);
+        let q = m.param(Element::Bf16, &[2, 64, 4, 64]);
+        let k = m.param(Element::Bf16, &[2, 64, 2, 64]);
+        let v = m.param(Element::Bf16, &[2, 64, 2, 64]);
+        let dout = m.param(Element::Bf16, &[2, 64, 4, 64]);
+        let lse = m.param(Element::F32, &[2, 4, 64]);
+        let delta = m.param(Element::F32, &[2, 4, 64]);
+        let scale = m.param(Element::F32, &[2, 4, 64]);
+        let dq_zeros = m.param(Element::F32, &[2, 64, 4, 64]);
+        let starts = m.param(Element::S32, &[2, 64]);
+        let ends = m.param(Element::S32, &[2, 64]);
+        let bits = m.param(Element::S32, &[2, 2, 64]);
+        let ops = vec![q, k, v, dout, lse, delta, scale, dq_zeros, starts, ends, bits];
+        let body = m.body(&ops);
+        let bargs = m.program.bodies[body].args.clone();
+        let bdq = m.op(body, Op::Convert, &[bargs[0]], (Element::F32, &[2, 64, 4, 64]));
+        let bdk = m.op(body, Op::Convert, &[bargs[1]], (Element::F32, &[2, 64, 2, 64]));
+        let bdv = m.op(body, Op::Convert, &[bargs[2]], (Element::F32, &[2, 64, 2, 64]));
+        m.program.bodies[body].results = vec![bdq, bdk, bdv];
+        let f = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.attention".into(),
+            body,
+            params: vec![Param::default(); ops.len()],
+            results: vec![None; 3],
+            spaces: vec![Space::Device; 3],
+        });
+        let dq = m.value(Element::F32, &[2, 64, 4, 64]);
+        let dk = m.value(Element::F32, &[2, 64, 2, 64]);
+        let dv = m.value(Element::F32, &[2, 64, 2, 64]);
+        m.node(
+            0,
+            Op::Composite(Composite {
+                name: "rime.attention".into(),
+                version: 1,
+                attrs: vec![
+                    ("direction".into(), Setting::Text("backward".into())),
+                    ("layout".into(), Setting::Text("bshd".into())),
+                    ("heads".into(), Setting::Integer(4)),
+                    ("mask".into(), Setting::Text("causal".into())),
+                    ("scale".into(), Setting::Float(0.125)),
+                    ("output_only".into(), Setting::Bool(true)),
+                    ("spans".into(), Setting::Bool(true)),
+                    ("runs".into(), Setting::Integer(1)),
+                    ("ids".into(), Setting::Bool(false)),
+                    ("bits".into(), Setting::Bool(true)),
+                ],
+                function: f,
+            }),
+            &ops,
+            vec![dq, dk, dv],
+        );
+        let dev = compile(m.returns(&[dq, dk, dv]), &Options::default(), &b300_1)
+            .expect("sparse output_only attention bwd with ScalarU32 row_support must compile in Stage 6");
+        let support_launch = dev
+            .steps
+            .iter()
+            .find_map(|st| match &st.action {
+                Action::Launch(k) if k.name == "rime.attention" => k
+                    .launches
+                    .iter()
+                    .find(|l| l.code.symbol.starts_with("rime_attn_row_support_")),
+                _ => None,
+            })
+            .expect("rime_attn_row_support launch must be emitted");
+        assert_eq!(support_launch.scalars, vec![64u64], "seq_kv=64 ScalarU32 must survive EmittedKernel -> Launch");
+    }
+}
+
+/// Batched `Op::Dot` in all four `(a_layout, b_layout)` orientations (`mk|km × nk|kn`, including
+/// Muon Newton-Schulz `X^T @ X` and `X @ B`) dispatches directly to `rime.batched_gemm` with
+/// zero transpose loops and zero workspace while matching Host execution.
+#[test]
+fn batched_dot_all_layouts_dispatch_without_transpose() {
+    for (seed, a_dims, b_dims, contract, out_dims) in [
+        // mk x kn: [4, 128, 64] @ [4, 64, 64]
+        (207401u64, vec![4u64, 128, 64], vec![4u64, 64, 64], vec![(2, 1)], vec![4u64, 128, 64]),
+        // km x kn (Muon X^T @ X): [4, 128, 64]^T @ [4, 128, 64] -> [4, 64, 64]
+        (207402u64, vec![4, 128, 64], vec![4, 128, 64], vec![(1, 1)], vec![4, 64, 64]),
+        // km x nk: [4, 64, 128]^T @ [4, 64, 64]^T -> [4, 128, 64]
+        (207403u64, vec![4, 64, 128], vec![4, 64, 64], vec![(1, 2)], vec![4, 128, 64]),
+        // Multi-dim batch km x kn: [2, 2, 128, 64]^T @ [2, 2, 128, 64] -> [2, 2, 64, 64]
+        (207404u64, vec![2, 2, 128, 64], vec![2, 2, 128, 64], vec![(2, 2)], vec![2, 2, 64, 64]),
+    ] {
+        let mut m = Maker::new(seed);
+        let a = m.param(Element::Bf16, &a_dims);
+        let b = m.param(Element::Bf16, &b_dims);
+        let batch = (0..a_dims.len() - 2).map(|i| (i, i)).collect();
+        let dot = Dot { batch, contract, ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[a, b], (Element::F32, &out_dims));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+        let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(bgemm, 1, "seed={seed}: expected 1 direct rime.batched_gemm launch");
+        assert_eq!(loops, 0, "seed={seed}: batched dot must emit 0 transpose loops");
+        assert_eq!(dev.workspace, 0, "seed={seed}: batched dot must need 0 workspace");
+    }
+
+    // Explicit `Op::Transpose` feeding a batched `Op::Dot` (e.g. `swapaxes(X, -1, -2) @ X`) folds
+    // directly into `rime.batched_gemm(a_layout="km", b_layout="kn")` with 0 transpose loops.
+    {
+        let mut m = Maker::new(207405);
+        let x = m.param(Element::Bf16, &[4, 128, 64]);
+        let xt = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[4, 64, 128]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[xt, x], (Element::F32, &[4, 64, 64]));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+        let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(bgemm, 1, "transposed batched dot must emit 1 direct rime.batched_gemm launch");
+        assert_eq!(loops, 0, "explicit Op::Transpose feeding batched Op::Dot must fold with 0 loops");
+        assert_eq!(dev.workspace, 0);
+    }
+
+    // Negative control: an `Op::Transpose` that swaps two free dimensions of `A` must NOT fold
+    // into `Op::Dot` (otherwise output free-dimension order would flip).
+    {
+        let mut m = Maker::new(207406);
+        let a = m.param(Element::Bf16, &[2, 16, 8, 64]);
+        let b = m.param(Element::Bf16, &[2, 64, 64]);
+        let at = m.op(0, Op::Transpose { dims: vec![0, 2, 1, 3] }, &[a], (Element::Bf16, &[2, 8, 16, 64]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(3, 1)], ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[at, b], (Element::F32, &[2, 8, 16, 64]));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+    }
+}
+
+/// `rime.batched_gemm` and `rime.syrk` absorb single-use `f32 -> bf16|f16` casts (including through
+/// byte-preserving reshapes), and counted loops slicing an immutable computed workspace bank into
+/// tensor-core products unroll cleanly with zero-copy workspace `within` views without extending
+/// peak memory for tiny long-lived slices.
+#[test]
+fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
+    let b300_1 = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
+    let h100_1 = Target::cuda_offline("h100:1", &[]).expect("h100:1 target");
+
+    // 1. Explicit `Op::Composite("rime.batched_gemm")` (`f32`) -> `Reshape` -> `Convert(bf16|f16)`
+    //    narrows directly into `rime.batched_gemm` with 0 `loops` launches and 0 workspace on B300
+    //    and H100, while non-plain epilogues (`silu`) retain their trailing cast.
+    let make_batched_composite = |seed: u64, epilogue: &str, dst: Element| -> Program {
+        let mut m = Maker::new(seed);
+        let a = m.param(Element::Bf16, &[4, 128, 256]);
+        let b = m.param(Element::Bf16, &[4, 128, 256]);
+        let cbody = m.body(&[a, b]);
+        let [ba, bb] = m.program.bodies[cbody].args[..] else { unreachable!() };
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let bres = m.op(cbody, Op::Dot(dot), &[ba, bb], (Element::F32, &[4, 128, 128]));
+        m.program.bodies[cbody].results = vec![bres];
+        let f = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.batched_gemm".into(),
+            body: cbody,
+            params: vec![Param::default(); 2],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let wide = m.op(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.batched_gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("epilogue".into(), crate::program::Setting::Text(epilogue.into())),
+                    ("output_dtype".into(), crate::program::Setting::Text("f32".into())),
+                ],
+                function: f,
+            }),
+            &[a, b],
+            (Element::F32, &[4, 128, 128]),
+        );
+        let rsh = m.op(0, Op::Reshape, &[wide], (Element::F32, &[2, 2, 128, 128]));
+        let narrow = m.op(0, Op::Convert, &[rsh], (dst, &[2, 2, 128, 128]));
+        m.returns(&[narrow])
+    };
+    for (target, dst) in [(&b300_1, Element::Bf16), (&h100_1, Element::F16)] {
+        let dev = compile(make_batched_composite(207324, "plain", dst), &Options::default(), target)
+            .expect("narrowed composite rime.batched_gemm compiles");
+        let loop_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        let bgemm_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        assert_eq!(bgemm_launches, 1, "expected 1 narrowed rime.batched_gemm launch for {dst:?}");
+        assert_eq!(loop_launches, 0, "f32 -> {dst:?} cast after composite rime.batched_gemm must be absorbed");
+        assert_eq!(dev.workspace, 0, "narrowed composite rime.batched_gemm must need 0 workspace");
+    }
+    {
+        let dev = compile(make_batched_composite(2073241, "silu", Element::Bf16), &Options::default(), &b300_1)
+            .expect("non-plain composite rime.batched_gemm compiles");
+        let loop_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(loop_launches, 1, "non-plain epilogue composite rime.batched_gemm must retain its cast");
+        assert!(dev.workspace > 0, "non-plain epilogue composite must materialize its f32 intermediate");
+    }
+
+    // 2. Plain `rime.syrk` (`f32`) -> `Convert(bf16)` narrows directly into `rime.syrk`.
+    {
+        let mut m = Maker::new(207325);
+        let a = m.param(Element::Bf16, &[128, 256]);
+        let sbody = m.body(&[a]);
+        let ba = m.program.bodies[sbody].args[0];
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
+        let bres = m.op(sbody, Op::Dot(dot), &[ba, ba], (Element::F32, &[128, 128]));
+        m.program.bodies[sbody].results = vec![bres];
+        let f = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.syrk".into(),
+            body: sbody,
+            params: vec![Param::default()],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let wide = m.op(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.syrk".into(),
+                version: 1,
+                attrs: vec![("output_dtype".into(), crate::program::Setting::Text("f32".into()))],
+                function: f,
+            }),
+            &[a],
+            (Element::F32, &[128, 128]),
+        );
+        let narrow = m.op(0, Op::Convert, &[wide], (Element::Bf16, &[128, 128]));
+        let dev = compile(m.returns(&[narrow]), &Options::default(), &b300_1)
+            .expect("narrowed rime.syrk compiles on b300:1");
+        let loop_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        let syrk_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.syrk"));
+        assert_eq!(syrk_launches, 1, "expected 1 narrowed rime.syrk launch");
+        assert_eq!(loop_launches, 0, "f32 -> bf16 cast after rime.syrk must be absorbed");
+        assert_eq!(dev.workspace, 0, "narrowed rime.syrk must need 0 workspace");
+    }
+
+    // 3. Counted `While(4)` slicing an immutable computed `[4, 2, 128, 128] bf16` workspace bank
+    //    (produced by a tensor-core `Op::Dot`) into a batched tensor-core `Op::Dot` (`rime.batched_gemm`)
+    //    unrolls cleanly with zero-copy workspace `within` views (0 loops, 0 DynamicSlice copies),
+    //    matching Host execution.
+    {
+        let mut m = Maker::new(207326);
+        let raw = m.param(Element::Bf16, &[4, 2, 128, 128]);
+        let prod_dot = Dot { batch: vec![(0, 0), (1, 1)], contract: vec![(3, 3)], ..Dot::default() };
+        let bank = m.op(0, Op::Dot(prod_dot), &[raw, raw], (Element::Bf16, &[4, 2, 128, 128]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let acc0 = m.splat(0, Element::F32, &[4, 2, 128, 128], 0);
+        let cond = m.body(&[z0, acc0]);
+        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 4);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[z0, acc0]);
+        let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let sl = m.op(turn, Op::DynamicSlice, &[bank, ti, zero, zero, zero], (Element::Bf16, &[1, 2, 128, 128]));
+        let sq = m.op(turn, Op::Reshape, &[sl], (Element::Bf16, &[2, 128, 128]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let prod = m.op(turn, Op::Dot(dot), &[sq, sq], (Element::F32, &[2, 128, 128]));
+        let prod4 = m.op(turn, Op::Reshape, &[prod], (Element::F32, &[1, 2, 128, 128]));
+        let upd = m.op(turn, Op::DynamicUpdateSlice, &[tacc, prod4, ti, zero, zero, zero], (Element::F32, &[4, 2, 128, 128]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, upd];
+
+        let wi = m.value(Element::S32, &[]);
+        let wacc = m.value(Element::F32, &[4, 2, 128, 128]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[z0, acc0], vec![wi, wacc]);
+        let prog = m.returns(&[wacc]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert!(
+            !dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "counted loop slicing computed workspace bank into tensor-core Dot must unroll"
+        );
+        let ws_views = dev
+            .tensors
+            .iter()
+            .filter(|t| t.within.is_some_and(|(root, _)| dev.tensors[root].in_workspace))
+            .count();
+        assert!(
+            ws_views >= 4,
+            "expected >= 4 zero-copy workspace `within` views into computed bank, got {ws_views}"
+        );
+    }
+
+    // 4. Negative memory-safety control: a tiny slice (`1/32` of a materialized workspace bank)
+    //    held across an intervening `Op::Barrier` must copy its slice rather than pinning the
+    //    whole bank via a workspace `within` view.
+    {
+        let mut m = Maker::new(207327);
+        let x = m.param(Element::F32, &[32, 256, 8]);
+        let big = m.reduce(0, x, &[2], Binary::Add, 0);
+        let tiny = m.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[big],
+            (Element::F32, &[1, 256]),
+        );
+        let fenced = m.value(Element::F32, &[1, 256]);
+        m.node(0, Op::Barrier, &[tiny], vec![fenced]);
+        let out = m.op(0, Op::Unary(Unary::Negate), &[fenced], (Element::F32, &[1, 256]));
+        let (dev, found, want) = both(&m.returns(&[out]), &mut m.random);
+        assert_eq!(found, want);
+        let ws_views = dev
+            .tensors
+            .iter()
+            .filter(|t| t.within.is_some_and(|(root, _)| dev.tensors[root].in_workspace))
+            .count();
+        assert_eq!(ws_views, 0, "tiny slice spanning Barrier must not pin the whole computed bank");
+    }
+
+    // 5. Negative mutation-safety control: a computed bank whose reshaped alias is mutated in
+    //    place by `DynamicUpdateSlice` must not admit an earlier slice as a workspace `within`
+    //    view, preserving exact post-mutation values of both the slice and the updated bank.
+    {
+        let mut m = Maker::new(207328);
+        let x = m.param(Element::F32, &[4, 256, 4]);
+        let patch = m.param(Element::F32, &[1, 256]);
+        let bank = m.reduce(0, x, &[2], Binary::Add, 0);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[bank],
+            (Element::F32, &[1, 256]),
+        );
+        let alias = m.op(0, Op::Reshape, &[bank], (Element::F32, &[2, 2, 256]));
+        let alias = m.op(0, Op::Reshape, &[alias], (Element::F32, &[4, 256]));
+        let zero = m.splat(0, Element::S32, &[], 0);
+        let upd = m.op(0, Op::DynamicUpdateSlice, &[alias, patch, zero, zero], (Element::F32, &[4, 256]));
+        let neg = m.op(0, Op::Unary(Unary::Negate), &[sl], (Element::F32, &[1, 256]));
+        let (dev, found, want) = both(&m.returns(&[upd, neg]), &mut m.random);
+        assert_eq!(found, want, "mutated bank via reshaped alias must not corrupt earlier slice");
+        let ws_views = dev
+            .tensors
+            .iter()
+            .filter(|t| t.within.is_some_and(|(root, _)| dev.tensors[root].in_workspace))
+            .count();
+        assert_eq!(ws_views, 0, "bank mutated through alias must not admit workspace within views");
+    }
+
+    // 6. Dynamic `While` condition emitted twice (pre-loop and end-of-body) whose changing
+    //    predicate reads an elided workspace `within` view of a `Dot`-produced bank into a
+    //    downstream `Dot` must rebind the view to the second emission's fresh bank tensor
+    //    instead of reading stale values forever.
+    {
+        let mut m = Maker::new(207329);
+        let init_cur = m.splat(0, Element::Bf16, &[2, 1, 128, 128], 1);
+        let eight = m.splat(0, Element::Bf16, &[2, 1, 128, 128], 8);
+        let init_cur = m.op(0, Op::Binary(Binary::Divide), &[init_cur, eight], (Element::Bf16, &[2, 1, 128, 128]));
+        let init_cnt = m.splat(0, Element::S32, &[], 0);
+
+        let cond = m.body(&[init_cur, init_cnt]);
+        let [c_cur, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let bank_dot = Dot { batch: vec![(0, 0), (1, 1)], contract: vec![(3, 3)], ..Dot::default() };
+        let bank = m.op(cond, Op::Dot(bank_dot), &[c_cur, c_cur], (Element::Bf16, &[2, 1, 128, 128]));
+        let sl = m.op(
+            cond,
+            Op::Slice { start: vec![0, 0, 0, 0], stride: vec![1, 1, 1, 1] },
+            &[bank],
+            (Element::Bf16, &[1, 1, 128, 128]),
+        );
+        let sq = m.op(cond, Op::Reshape, &[sl], (Element::Bf16, &[1, 128, 128]));
+        let prod_dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let prod = m.op(cond, Op::Dot(prod_dot), &[sq, sq], (Element::F32, &[1, 128, 128]));
+        let total = m.reduce(cond, prod, &[0, 1, 2], Binary::Add, 0);
+        let limit = m.splat(cond, Element::F32, &[], 10000);
+        let more = m.op(cond, Op::Compare(Compare::Gt), &[total, limit], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[init_cur, init_cnt]);
+        let [t_cur, t_cnt] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let two = m.splat(turn, Element::Bf16, &[2, 1, 128, 128], 2);
+        let next_cur = m.op(turn, Op::Binary(Binary::Divide), &[t_cur, two], (Element::Bf16, &[2, 1, 128, 128]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let next_cnt = m.op(turn, Op::Binary(Binary::Add), &[t_cnt, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![next_cur, next_cnt];
+
+        let w_cur = m.value(Element::Bf16, &[2, 1, 128, 128]);
+        let w_cnt = m.value(Element::S32, &[]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[init_cur, init_cnt], vec![w_cur, w_cnt]);
+        let (dev, found, want) = both(&m.returns(&[w_cnt]), &mut m.random);
+        assert_eq!(found, want, "dynamic While condition with workspace within view must match host");
+        assert_eq!(
+            i32::from_le_bytes(found[0][0].as_slice().try_into().unwrap()),
+            3,
+            "expected exactly 3 dynamic While iterations"
+        );
+        let ws_roots: std::collections::BTreeSet<usize> = dev
+            .tensors
+            .iter()
+            .filter_map(|t| t.within.and_then(|(root, _)| dev.tensors[root].in_workspace.then_some(root)))
+            .collect();
+        assert!(
+            ws_roots.len() >= 2,
+            "both condition emissions must bind distinct workspace bank roots, got {ws_roots:?}"
+        );
+    }
+
+    // 7. Negative unroll controls: a counted loop whose `DynamicSlice` (a) uses a runtime start on
+    //    the only sliced axis while an unsliced full-size axis passes `ti`, (b) takes a full-size
+    //    slice, (c) offsets `ti` by an unfoldable operand-free op (`reduce_add(iota<s32>[2])`), or
+    //    (d) reduces a multi-element splat-compressed concat (`concat(6x[1] ti) -> [3,2] -> reduce`)
+    //    must stay rolled instead of unrolling without resolvable static views.
+    for (seed, kind) in [(207330u64, 0u8), (207331u64, 1u8), (207332u64, 2u8), (207333u64, 3u8)] {
+        let mut m = Maker::new(seed);
+        let raw = m.param(Element::Bf16, &[2, 128, 128]);
+        let runtime_layer = m.param(Element::S32, &[]);
+        let bank_dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let bank = m.op(0, Op::Dot(bank_dot), &[raw, raw], (Element::Bf16, &[2, 128, 128]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let acc0 = m.splat(0, Element::F32, &[128, 128], 0);
+        let cond = m.body(&[z0, acc0]);
+        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 8);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[z0, acc0]);
+        let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let prod = match kind {
+            0 => {
+                // Sliced axis 0 uses `runtime_layer` (unresolvable); unsliced axis 1 uses `ti`.
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, runtime_layer, ti, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+            1 => {
+                // Full-size slice `[2, 128, 128]` has no sliced axis.
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, ti, zero, zero], (Element::Bf16, &[2, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                let p = m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[2, 128, 128]));
+                m.op(turn, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[p], (Element::F32, &[1, 128, 128]))
+            }
+            2 => {
+                // `j = ti + reduce_add(iota<s32>[2], 0)`: `iota` does not fold in `simplify::folded`.
+                let iota = m.op(turn, Op::Iota { dim: 0 }, &[], (Element::S32, &[2]));
+                let red = m.reduce(turn, iota, &[0], Binary::Add, 0);
+                let j = m.op(turn, Op::Binary(Binary::Add), &[ti, red], (Element::S32, &[]));
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, j, zero, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+            _ => {
+                // `concat(6x[1] ti) -> [3,2]` compresses to a 4B splat in `simplify::folded`, so
+                // reducing axis 1 (`12B > 4B+4B held`) cannot fold and `j` remains dynamic.
+                let ti1 = m.op(turn, Op::Reshape, &[ti], (Element::S32, &[1]));
+                let cat = m.op(turn, Op::Concatenate { dim: 0 }, &[ti1, ti1, ti1, ti1, ti1, ti1], (Element::S32, &[6]));
+                let mat = m.op(turn, Op::Reshape, &[cat], (Element::S32, &[3, 2]));
+                let r1 = m.reduce(turn, mat, &[1], Binary::Add, 0);
+                let j = m.reduce(turn, r1, &[0], Binary::Add, 0);
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, j, zero, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+        };
+        let prod2 = m.op(turn, Op::Reshape, &[prod], (Element::F32, &[128, 128]));
+        let next_acc = m.op(turn, Op::Binary(Binary::Add), &[tacc, prod2], (Element::F32, &[128, 128]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, next_acc];
+
+        let wi = m.value(Element::S32, &[]);
+        let wacc = m.value(Element::F32, &[128, 128]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[z0, acc0], vec![wi, wacc]);
+        let dev = compile(m.returns(&[wacc]), &Options::default(), &b300_1)
+            .expect("unresolvable-start or full-size slice loop compiles");
+        assert!(
+            dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "kind={kind}: loop without foldable sliced-axis counter must stay rolled"
         );
     }
 }

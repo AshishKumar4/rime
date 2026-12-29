@@ -115,11 +115,12 @@ pub struct ChannelWalkSpec {
 }
 
 impl ChannelWalkSpec {
-    /// A channel's states, the cells its thread walks of each channel it holds: one, or a selective scan's.
+    /// A channel's states, the cells its thread walks of each channel it holds: one, four for a
+    /// normalized walk (`wkv4::CARRY`), or a selective scan's `states`.
     pub fn width(&self) -> u32 {
         match self.kind {
             WalkKind::Diagonal => 1,
-            WalkKind::Wkv4 => 3,
+            WalkKind::Wkv4 => wkv4::CARRY.len() as u32,
             WalkKind::Selective { states, .. } => states,
         }
     }
@@ -129,12 +130,9 @@ impl ChannelWalkSpec {
     }
 
     /// The cells a turn's checkpoint holds of a channel (`entering [B, turns, cells, C]` of a normalized
-    /// walk's): its state's and, a normalized walk's, its frame's key and age (`wkv4::ENTERING`).
+    /// walk's): identical to `width()`.
     pub fn checkpoint_cells(&self) -> u32 {
-        match self.kind {
-            WalkKind::Wkv4 => wkv4::ENTERING.len() as u32,
-            _ => self.width(),
-        }
+        self.width()
     }
 
     /// A forked selective scan's table (`WalkSlots`), None elsewhere.

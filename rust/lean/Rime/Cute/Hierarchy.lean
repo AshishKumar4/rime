@@ -195,84 +195,76 @@ theorem blackwell_scale_factor_layout_128x4_spec (m_tiles k_sf_tiles : U64) :
               crd2idxPrefix (layoutFlatModes l) idx 5 =
                 blockScaleOffsetNat (m_tile * 128 + rep * 32 + lane) (k_tile * 4 + k_in) k_sf_tiles.val ⦄ := by
   unfold subbyte.blackwell_scale_factor_layout_128x4
-  by_cases hm0 : m_tiles = 0#u64
-  · rw [ite_eq_left hm0, WP.spec_ok]; left; rw [hm0]; rfl
-  · rw [ite_eq_right hm0]
-    have hm_pos : 0 < m_tiles.val := by
-      have : m_tiles.val ≠ 0 := fun h => hm0 (UScalar.eq_of_val_eq h)
-      omega
-    by_cases hk0 : k_sf_tiles = 0#u64
-    · rw [ite_eq_left hk0, WP.spec_ok]; right; rw [hk0]; rfl
-    · rw [ite_eq_right hk0]
-      have hk_pos : 0 < k_sf_tiles.val := by
-        have : k_sf_tiles.val ≠ 0 := fun h => hk0 (UScalar.eq_of_val_eq h)
-        omega
-      rw [lift, bind_ok]
-      cases hmul : U64.checked_mul k_sf_tiles 512#u64 with
-      | none =>
-        simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-        have hov := u64_checked_mul_none hmul
-        exact ⟨hm_pos, hk_pos, hov⟩
-      | some m_stride =>
-        have hstr : m_stride.val = k_sf_tiles.val * 512 := u64_checked_mul_some hmul
-        have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr]; exact u64_val_le_max m_stride
-        rw [core.option.Option.ok_or, bind_ok, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
-        have hu : 10 ≤ Usize.max := by scalar_tac
-        simp only [lift, bind_ok]
-        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨ms3, rfl, hms3, _⟩
-        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨ks2, rfl, hks2, _⟩
-        apply WP.spec_bind (int_tuple_pair_spec (layout.IntTuple.Tuple ms3) (layout.IntTuple.Tuple ks2))
-        rintro shape ⟨vsh, rfl, hvsh, _⟩
-        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨md3, rfl, hmd3, _⟩
-        apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨kd2, rfl, hkd2, _⟩
-        apply WP.spec_bind (int_tuple_pair_spec (layout.IntTuple.Tuple md3) (layout.IntTuple.Tuple kd2))
-        rintro stride ⟨vst, rfl, hvst, _⟩
-        have hms3_eq : ms3.val = [layout.IntTuple.Leaf 32#u64, layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf m_tiles] := by
-          simpa [Array.to_slice, Array.make] using hms3
-        have hks2_eq : ks2.val = [layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf k_sf_tiles] := by
-          simpa [Array.to_slice, Array.make] using hks2
-        have hmd3_eq : md3.val = [layout.IntTuple.Leaf 16#u64, layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf m_stride] := by
-          simpa [Array.to_slice, Array.make] using hmd3
-        have hkd2_eq : kd2.val = [layout.IntTuple.Leaf 1#u64, layout.IntTuple.Leaf 512#u64] := by
-          simpa [Array.to_slice, Array.make] using hkd2
-        have hsh_l := five_leaves_pair 32#u64 4#u64 m_tiles 4#u64 k_sf_tiles ms3 ks2 vsh hms3_eq hks2_eq hvsh
-        have hst_l := five_leaves_pair 16#u64 4#u64 m_stride 1#u64 512#u64 md3 kd2 vst hmd3_eq hkd2_eq hvst
-        have hcong := five_congruent_pair 32#u64 4#u64 m_tiles 4#u64 k_sf_tiles
-          16#u64 4#u64 m_stride 1#u64 512#u64 ms3 ks2 vsh md3 kd2 vst
-          hms3_eq hks2_eq hvsh hmd3_eq hkd2_eq hvst
-        have hpos_sh : ∀ x ∈ intTupleLeaves (.Tuple vsh), 0 < x.val := by
-          rw [hsh_l]; intro x hx
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-          rcases hx with rfl | rfl | rfl | rfl | rfl <;> first | exact hm_pos | exact hk_pos | decide
-        have hfit : (intTupleLeaves (.Tuple vsh)).length ≤ Usize.max := by rw [hsh_l]; simp; omega
-        apply WP.spec_mono (layout_new_spec (.Tuple vsh) (.Tuple vst) hfit)
-        intro r hr
-        cases r with
-        | Err e =>
-          cases e with
-          | CongruenceMismatch => exact False.elim (by rw [hcong] at hr; exact Bool.noConfusion hr)
-          | ZeroExtent =>
-            obtain ⟨_, x, hx, hx0⟩ := hr
-            have := hpos_sh x hx; omega
-          | _ => exact False.elim hr
-        | Ok l =>
-          obtain ⟨hlok, rfl⟩ := hr
-          have hflat_eq : layoutFlatModes { shape := .Tuple vsh, stride := .Tuple vst } =
-              blackwell128x4Modes m_tiles k_sf_tiles m_stride := by
-            unfold layoutFlatModes blackwell128x4Modes
-            dsimp only
-            rw [hsh_l, hst_l]
-            rfl
-          have hsz_eq : modeListSize (layoutFlatModes { shape := .Tuple vsh, stride := .Tuple vst }) =
-              512 * m_tiles.val * k_sf_tiles.val := by
-            rw [hflat_eq]; unfold blackwell128x4Modes
-            simp only [modeListSize, List.foldl]
-            change 1 * 32 * 4 * m_tiles.val * 4 * k_sf_tiles.val = 512 * m_tiles.val * k_sf_tiles.val
-            congr 1; omega
-          refine ⟨hm_pos, hk_pos, hstr_le, hlok, m_stride, hstr, hflat_eq, hsz_eq, fun idx hidx => ?_⟩
-          rw [hflat_eq]
-          exact blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride idx hm_pos hk_pos hstr hidx
+  apply WP.spec_bind (blackwell_scale_factor_modes_128x4_spec m_tiles k_sf_tiles)
+  intro r hr
+  cases r with
+  | Err e =>
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
+      core.convert.FromSame.from, WP.spec_ok] at hr ⊢ <;> exact hr
+  | Ok modes =>
+    obtain ⟨hm_pos, hk_pos, hstr_le, m_stride, hstr, hmodes_eq⟩ := hr
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    step with Array.index_usize_spec as ⟨m0, hm0⟩
+    step with Array.index_usize_spec as ⟨m1, hm1⟩
+    step with Array.index_usize_spec as ⟨m2, hm2⟩
+    have hu : 10 ≤ Usize.max := by scalar_tac
+    simp only [lift, bind_ok]
+    apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨ms3, rfl, hms3, _⟩
+    step with Array.index_usize_spec as ⟨m3, hm3⟩
+    step with Array.index_usize_spec as ⟨m4, hm4⟩
+    apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨ks2, rfl, hks2, _⟩
+    apply WP.spec_bind (int_tuple_pair_spec (layout.IntTuple.Tuple ms3) (layout.IntTuple.Tuple ks2))
+    rintro shape ⟨vsh, rfl, hvsh, _⟩
+    apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨md3, rfl, hmd3, _⟩
+    apply WP.spec_bind (int_tuple_leaves_spec _); rintro _ ⟨kd2, rfl, hkd2, _⟩
+    apply WP.spec_bind (int_tuple_pair_spec (layout.IntTuple.Tuple md3) (layout.IntTuple.Tuple kd2))
+    rintro stride ⟨vst, rfl, hvst, _⟩
+    have hms3_eq : ms3.val = [layout.IntTuple.Leaf 32#u64, layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf m_tiles] := by
+      simpa [Array.to_slice, Array.make, hm0, hm1, hm2, hmodes_eq, blackwell128x4Modes] using hms3
+    have hks2_eq : ks2.val = [layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf k_sf_tiles] := by
+      simpa [Array.to_slice, Array.make, hm3, hm4, hmodes_eq, blackwell128x4Modes] using hks2
+    have hmd3_eq : md3.val = [layout.IntTuple.Leaf 16#u64, layout.IntTuple.Leaf 4#u64, layout.IntTuple.Leaf m_stride] := by
+      simpa [Array.to_slice, Array.make, hm0, hm1, hm2, hmodes_eq, blackwell128x4Modes] using hmd3
+    have hkd2_eq : kd2.val = [layout.IntTuple.Leaf 1#u64, layout.IntTuple.Leaf 512#u64] := by
+      simpa [Array.to_slice, Array.make, hm3, hm4, hmodes_eq, blackwell128x4Modes] using hkd2
+    have hsh_l := five_leaves_pair 32#u64 4#u64 m_tiles 4#u64 k_sf_tiles ms3 ks2 vsh hms3_eq hks2_eq hvsh
+    have hst_l := five_leaves_pair 16#u64 4#u64 m_stride 1#u64 512#u64 md3 kd2 vst hmd3_eq hkd2_eq hvst
+    have hcong := five_congruent_pair 32#u64 4#u64 m_tiles 4#u64 k_sf_tiles
+      16#u64 4#u64 m_stride 1#u64 512#u64 ms3 ks2 vsh md3 kd2 vst
+      hms3_eq hks2_eq hvsh hmd3_eq hkd2_eq hvst
+    have hpos_sh : ∀ x ∈ intTupleLeaves (.Tuple vsh), 0 < x.val := by
+      rw [hsh_l]; intro x hx
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl | rfl | rfl | rfl <;> first | exact hm_pos | exact hk_pos | decide
+    have hfit : (intTupleLeaves (.Tuple vsh)).length ≤ Usize.max := by rw [hsh_l]; simp; omega
+    apply WP.spec_mono (layout_new_spec (.Tuple vsh) (.Tuple vst) hfit)
+    intro r hr
+    cases r with
+    | Err e =>
+      cases e with
+      | CongruenceMismatch => exact False.elim (by rw [hcong] at hr; exact Bool.noConfusion hr)
+      | ZeroExtent =>
+        obtain ⟨_, x, hx, hx0⟩ := hr
+        have := hpos_sh x hx; omega
+      | _ => exact False.elim hr
+    | Ok l =>
+      obtain ⟨hlok, rfl⟩ := hr
+      have hflat_eq : layoutFlatModes { shape := .Tuple vsh, stride := .Tuple vst } =
+          blackwell128x4Modes m_tiles k_sf_tiles m_stride := by
+        unfold layoutFlatModes blackwell128x4Modes
+        dsimp only
+        rw [hsh_l, hst_l]
+        rfl
+      have hsz_eq : modeListSize (layoutFlatModes { shape := .Tuple vsh, stride := .Tuple vst }) =
+          512 * m_tiles.val * k_sf_tiles.val := by
+        rw [hflat_eq]; unfold blackwell128x4Modes
+        simp only [modeListSize, List.foldl]
+        change 1 * 32 * 4 * m_tiles.val * 4 * k_sf_tiles.val = 512 * m_tiles.val * k_sf_tiles.val
+        congr 1; omega
+      refine ⟨hm_pos, hk_pos, hstr_le, hlok, m_stride, hstr, hflat_eq, hsz_eq, fun idx hidx => ?_⟩
+      rw [hflat_eq]
+      exact blackwell128x4_crd2idx_eq m_tiles k_sf_tiles m_stride idx hm_pos hk_pos hstr hidx
 
 /-! ## Hierarchical `Layout` constructors and algebra -/
 

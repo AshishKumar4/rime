@@ -151,6 +151,8 @@ fn a_batch_of_products_is_exact() {
         m: m as u32,
         n: n as u32,
         k: K as u32,
+        a_km: false,
+        b_kn: false,
         accumulate: false,
         uses_pdl: false,
         accurate: false,

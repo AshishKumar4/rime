@@ -677,11 +677,13 @@ fn plan_description_to_pydict<'py>(
     let d = PyDict::new(py);
     d.set_item("family", desc.family)?;
     d.set_item("arithmetic", desc.arithmetic)?;
+    d.set_item("fused", desc.fused)?;
     Ok(d)
 }
 
-/// Decodes a base64 `"__rime$kernel"` `plan_b64` payload into `{"family": str, "arithmetic": str | None}`,
-/// returning `None` for any unknown or malformed input.
+/// Decodes a base64 `"__rime$kernel"` `plan_b64` payload into `{"family": str, "arithmetic": str | None, "fused":
+/// bool | None}`, `fused` whether a GEMM's launch computes more than its product, returning `None` for any unknown or
+/// malformed input.
 #[pyfunction]
 fn describe_plan_b64<'py>(py: Python<'py>, plan_b64: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
     rime_xla::compile::describe_plan_b64(plan_b64)
@@ -690,8 +692,7 @@ fn describe_plan_b64<'py>(py: Python<'py>, plan_b64: &str) -> PyResult<Option<Bo
 }
 
 /// Extracts and decodes the `plan_b64` field from an XLA `custom_call_backend_config.attributes`
-/// MLIR dictionary string into `{"family": str, "arithmetic": str | None}`, returning `None` when
-/// absent, unknown, or malformed.
+/// MLIR dictionary string as [`describe_plan_b64`] does, returning `None` when absent, unknown, or malformed.
 #[pyfunction]
 fn describe_custom_call_attributes<'py>(
     py: Python<'py>,

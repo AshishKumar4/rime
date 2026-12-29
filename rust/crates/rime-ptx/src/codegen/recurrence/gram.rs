@@ -68,18 +68,24 @@ fn reduce(body: &mut Vec<String>) {
 /// Each tile reads contiguous groups of eight keys. The four rows never cross a core matrix,
 /// so one address per side suffices for all four loads.
 fn load_side(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, pitch: u32,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tma_g: bool, pitch: u32,
     (tile, origin, values, logs): (&str, &str, &str, &str), exponent: ChunkReadout,
 ) {
     let req = spec.req;
-    emit_tile_addr(body, core, tile, origin, "%r_dcb", pitch);
+    emit_tile_addr(body, core, tile, origin, "%r_dcb", CHUNK, pitch);
     let (shift, bits) = super::chunk_bwd::bank_bits(pitch);
+    let atom = super::chunk_bwd::tile_atom_bytes(pitch);
+    let tma_mask = super::chunk_bwd::tile_swizzle(pitch).tma_xor_mask();
     for i in 0..SIDE {
-        let offset = i * if core { 16 } else { pitch };
-        // The first row is a multiple of SIDE. Its low bits and i's are
-        // disjoint, so the sector XOR for this row differs by a constant.
-        let change = (i << shift) & bits;
-        let addr = if core || change == 0 {
+        let offset = i * if core { atom } else { pitch };
+        // The first row (`origin`) is a multiple of SIDE=4, so its low 2 bits are zero: adding `i`
+        // never carries into bit 2, and both the TMA swizzle XOR and the bank XOR change by a constant.
+        let change = if core {
+            ((i * atom) >> 3) & tma_mask
+        } else {
+            (i << shift) & bits
+        };
+        let addr = if change == 0 {
             "%r_saddr"
         } else {
             body.push(format!("xor.b32 %r_soff, %r_saddr, {change};"));
@@ -90,7 +96,7 @@ fn load_side(
     }
     for i in 0..SIDE {
         body.push(format!("add.u32 %r_lr, {origin}, {i};"));
-        emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim)),
+        emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim, tma_g)),
                             &[&format!("{logs}{i}")], "%r_saddr");
     }
 }
@@ -105,23 +111,27 @@ fn mask(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, readout: ChunkRead
     }
 }
 
-fn multiply_fragments(body: &mut Vec<String>, ty: MmaDType) {
+fn multiply_fragments_into(body: &mut Vec<String>, ty: MmaDType, first: u32) {
     let dtype = ty.ptx_elem();
     let k = if ty == MmaDType::Tf32 { 8 } else { 16 };
-    let acc = "{%f_pair0, %f_pair1, %f_pair2, %f_pair3}";
+    let acc = format!("{{%f_pair{}, %f_pair{}, %f_pair{}, %f_pair{}}}", first, first + 1, first + 2, first + 3);
     body.push(format!("mma.sync.aligned.m16n8k{k}.row.col.f32.{dtype}.{dtype}.f32 {acc}, {{%b_piece0, %b_piece1, %b_piece2, %b_piece3}}, {{%b_piece4, %b_piece5}}, {acc};"));
+}
+
+fn multiply_fragments(body: &mut Vec<String>, ty: MmaDType) {
+    multiply_fragments_into(body, ty, 0);
 }
 
 pub(super) fn pack_instruction(dtype: MmaDType) -> &'static str {
     if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" }
 }
 
-/// One warp multiplies a 16 by 8 piece outside a diagonal block. The anchor
-/// is the last log decay before its first query. Both exponents in
-/// `exp2(g_i - g_j) = exp2(g_i - anchor) exp2(anchor - g_j)` are nonpositive
-/// within a document. Only the document crossing that boundary contributes.
+/// One warp multiplies a 16 by 16 block outside a diagonal block (two adjacent 16 by 8 key panels
+/// sharing one anchor load and one scaled query fragment). The anchor is the last log decay before
+/// its first query. Both exponents in `exp2(g_i - g_j) = exp2(g_i - anchor) exp2(anchor - g_j)` are
+/// nonpositive within a document. Only the document crossing that boundary contributes.
 fn off_diagonal(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, pitch: u32, core: bool, threads: u32,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, pitch: u32, (core, tma_g): (bool, bool), threads: u32,
     product: Product, (rows, readout, exponent): (&str, ChunkReadout, ChunkReadout),
 ) {
     let req = spec.req;
@@ -134,17 +144,19 @@ fn off_diagonal(
     body.push("shr.u32 %r_bit, %r_tid, 2;".into());
     body.push("and.b32 %r_bit, %r_bit, 7;".into());
     body.push("L_OUTER_TILE:".into());
-    body.push(format!("div.u32 %r_tile_y, %r_tile, {};", CHUNK / 8));
+    body.push(format!("div.u32 %r_tile_y, %r_tile, {};", CHUNK / 16));
     body.push("shl.b32 %r_tile_y, %r_tile_y, 4;".into());
-    body.push(format!("rem.u32 %r_tile_x, %r_tile, {};", CHUNK / 8));
-    body.push("shl.b32 %r_tile_x, %r_tile_x, 3;".into());
-    body.push("and.b32 %r_idx, %r_tile_x, 0xfffffff0;".into());
-    body.push("setp.eq.u32 %p_in, %r_idx, %r_tile_y;".into());
+    body.push(format!("rem.u32 %r_tile_x, %r_tile, {};", CHUNK / 16));
+    body.push("shl.b32 %r_tile_x, %r_tile_x, 4;".into());
+    body.push("setp.eq.u32 %p_in, %r_tile_x, %r_tile_y;".into());
     body.push("@%p_in bra L_OUTER_NEXT;".into());
-    for i in 0..4 {
+    for i in 0..8 {
         body.push(format!("mov.f32 %f_pair{i}, 0f00000000;"));
     }
-    emit_readout_mask(body, readout, "%p_in", "%r_tile_x", "%r_tile_y");
+    emit_readout_mask(body, readout, "%p_pair4", "%r_tile_x", "%r_tile_y");
+    body.push("add.u32 %r_idx, %r_tile_x, 8;".into());
+    emit_readout_mask(body, readout, "%p_pair5", "%r_idx", "%r_tile_y");
+    body.push("or.pred %p_in, %p_pair4, %p_pair5;".into());
     body.push("@!%p_in bra L_OUTER_WRITE;".into());
     body.push("sub.u32 %r_anchor, %r_tile_y, 1;".into());
     body.push("add.u32 %r_quad_y, %r_tile_y, %r_bit;".into());
@@ -157,51 +169,67 @@ fn off_diagonal(
         }
         emit_document_first_row(body, "%r_dfirst", "%r_anchor");
         body.push("setp.ge.u32 %p_pair2, %r_quad_x, %r_dfirst;".into());
+        body.push("add.u32 %r_idx, %r_quad_x, 8;".into());
+        body.push("setp.ge.u32 %p_pair3, %r_idx, %r_dfirst;".into());
     }
     body.push("mov.u32 %r_d, %r_part;".into());
     if req.key_dim > 16 {
         body.push("L_OUTER_DIM:".into());
     }
+    let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
+        emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim, tma_g)),
+                            &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
+    };
+    let load_and_scale = |body: &mut Vec<String>, tile: &str, key: bool, doc_pred: &str, slot: u32| {
+        emit_tile_addr(body, core, tile, "%r_lr", "%r_dcb", CHUNK, pitch);
+        body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
+        body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
+        emit_unpack_16_to_f32(body, "%f_left0", req.dtype);
+        body.push("mov.b16 %h0, %h1;".into());
+        emit_unpack_16_to_f32(body, "%f_left1", req.dtype);
+        if !key && exponent == ChunkReadout::Before {
+            body.push("sub.u32 %r_lr, %r_lr, 1;".into());
+        }
+        logs(body, "%r_lr", "%f_lg");
+        let (high, low) = if key { ("%f_rg", "%f_lg") } else { ("%f_lg", "%f_rg") };
+        for k in 0..2 {
+            body.push(format!("sub.f32 %f_dg, {high}{k}, {low}{k};"));
+            if docs {
+                body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, {doc_pred};"));
+            }
+            body.push(format!("{pow} %f_dg, %f_dg;"));
+            body.push(format!("mul.f32 %f_left{k}, %f_left{k}, %f_dg;"));
+        }
+        body.push(format!("{pack} %b_piece{slot}, %f_left1, %f_left0;"));
+    };
+    // Load anchor + scaled Q once across both 8-column key panels of the 16x16 block.
+    // Keep both anchor pairs (`%f_rg0..3`) live across panel 0 and panel 1 so anchor isn't reloaded.
     for half in 0..2 {
         body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
         body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
-        let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
-            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim)),
-                                &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
-        };
         logs(body, "%r_anchor", "%f_rg");
-        for part in 0..3 {
-            let key = part == 2;
-            let (tile, slot) = if key {
-                body.push("mov.u32 %r_lr, %r_quad_x;".into());
-                ("%r_k_addr", 4 + half)
-            } else {
-                body.push(format!("add.u32 %r_lr, %r_quad_y, {};", part * 8));
-                (rows, 2 * half + part)
-            };
-            emit_tile_addr(body, core, tile, "%r_lr", "%r_dcb", pitch);
-            body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
-            body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
-            emit_unpack_16_to_f32(body, "%f_left0", req.dtype);
-            body.push("mov.b16 %h0, %h1;".into());
-            emit_unpack_16_to_f32(body, "%f_left1", req.dtype);
-            if !key && exponent == ChunkReadout::Before {
-                body.push("sub.u32 %r_lr, %r_lr, 1;".into());
-            }
-            logs(body, "%r_lr", "%f_lg");
-            let (high, low) = if key { ("%f_rg", "%f_lg") } else { ("%f_lg", "%f_rg") };
-            for k in 0..2 {
-                body.push(format!("sub.f32 %f_dg, {high}{k}, {low}{k};"));
-                if docs {
-                    body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_pair{part};"));
-                }
-                body.push(format!("{pow} %f_dg, %f_dg;"));
-                body.push(format!("mul.f32 %f_left{k}, %f_left{k}, %f_dg;"));
-            }
-            body.push(format!("{pack} %b_piece{slot}, %f_left1, %f_left0;"));
+        body.push(format!("mov.f32 %f_right{}, %f_rg0;", half * 2));
+        body.push(format!("mov.f32 %f_right{}, %f_rg1;", half * 2 + 1));
+        for part in 0..2 {
+            body.push(format!("add.u32 %r_lr, %r_quad_y, {};", part * 8));
+            load_and_scale(body, rows, false, &format!("%p_pair{part}"), 2 * half + part);
         }
+        body.push("mov.u32 %r_lr, %r_quad_x;".into());
+        load_and_scale(body, "%r_k_addr", true, "%p_pair2", 4 + half);
     }
-    multiply_fragments(body, req.dtype);
+    multiply_fragments_into(body, req.dtype, 0);
+    // Second 16x8 key panel reuses `%b_piece0..3` (Q) and `%f_right0..3` (anchor).
+    body.push("@!%p_pair5 bra L_OUTER_PANEL1_SKIP;".into());
+    for half in 0..2 {
+        body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
+        body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
+        body.push(format!("mov.f32 %f_rg0, %f_right{};", half * 2));
+        body.push(format!("mov.f32 %f_rg1, %f_right{};", half * 2 + 1));
+        body.push("add.u32 %r_lr, %r_quad_x, 8;".into());
+        load_and_scale(body, "%r_k_addr", true, "%p_pair3", 4 + half);
+    }
+    multiply_fragments_into(body, req.dtype, 4);
+    body.push("L_OUTER_PANEL1_SKIP:".into());
     if req.key_dim > 16 {
         body.push("add.u32 %r_d, %r_d, 16;".into());
         body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
@@ -209,19 +237,22 @@ fn off_diagonal(
     }
     body.push("L_OUTER_WRITE:".into());
     body.push("add.u32 %r_quad_y, %r_tile_y, %r_bit;".into());
-    body.push("add.u32 %r_quad_x, %r_tile_x, %r_part;".into());
-    for line in 0..2 {
-        body.push(format!("add.u32 %r_lr, %r_quad_y, {};", line * 8));
-        store_pair(body, spec, core, product, readout, "%r_quad_x", line * 2);
+    for panel in 0..2 {
+        body.push(format!("add.u32 %r_quad_x, %r_tile_x, {};", panel * 8));
+        body.push("add.u32 %r_quad_x, %r_quad_x, %r_part;".into());
+        for line in 0..2 {
+            body.push(format!("add.u32 %r_lr, %r_quad_y, {};", line * 8));
+            store_pair(body, spec, core, product, readout, "%r_quad_x", panel * 4 + line * 2);
+        }
     }
     body.push("L_OUTER_NEXT:".into());
     body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 32));
-    body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", (CHUNK / 16) * (CHUNK / 8)));
+    body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", (CHUNK / 16) * (CHUNK / 16)));
     body.push("@%p_in bra L_OUTER_TILE;".into());
 }
 
 pub(super) fn emit(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, dk_pad: u32, core: bool, threads: u32, product: Product,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, dk_pad: u32, core: bool, tma_g: bool, threads: u32, product: Product,
 ) {
     let req = spec.req;
     let (rows, mask_kind, exponent) = match product {
@@ -230,7 +261,7 @@ pub(super) fn emit(
             if spec.reads { "%r_r_addr" } else { "%r_k_addr" }, ChunkReadout::Before, ChunkReadout::After,
         ),
     };
-    off_diagonal(body, spec, dk_pad * 2, core, threads, product, (rows, mask_kind, exponent));
+    off_diagonal(body, spec, dk_pad * 2, (core, tma_g), threads, product, (rows, mask_kind, exponent));
     // Four 8 by 8 quadrants for each 16 by 16 block on the diagonal.
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     body.push("shr.u32 %r_tile, %r_tid, 5;".into());
@@ -265,8 +296,8 @@ pub(super) fn emit(
     body.push("mov.u32 %r_d, %r_part;".into());
     body.push("L_GRAM_DIM:".into());
     body.push("shl.b32 %r_dcb, %r_d, 1;".into());
-    load_side(body, spec, core, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent);
-    load_side(body, spec, core, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After);
+    load_side(body, spec, core, tma_g, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent);
+    load_side(body, spec, core, tma_g, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After);
     for i in 0..SIDE {
         for j in 0..SIDE {
             let p = i * SIDE + j;
@@ -311,7 +342,7 @@ fn store_pair(
     let narrow = |body: &mut Vec<String>, base, lo: &str, hi: &str| {
         body.push(format!("{pack} %r_pk0, {hi}, {lo};"));
         body.push(format!("shl.b32 %r_lcb, {col}, 1;"));
-        emit_tile_addr(body, core, base, "%r_lr", "%r_lcb", CHUNK * 2);
+        emit_tile_addr(body, core, base, "%r_lr", "%r_lcb", CHUNK, CHUNK * 2);
         body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
     };
     let lo = format!("%f_pair{first}");
@@ -369,6 +400,10 @@ const PART: Quad = ["%f_c24", "%f_c25", "%f_c26", "%f_c27"];
 
 /// Four contiguous token elements at the shared address, widened to fp32.
 pub(super) fn load_quad(body: &mut Vec<String>, values: Quad, dtype: MmaDType) {
+    if dtype == MmaDType::Tf32 {
+        body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", values.join(", ")));
+        return;
+    }
     body.push("ld.shared.v2.b32 {%r_pk0, %r_pk1}, [%r_saddr];".into());
     for (pair, &[low, high]) in values.as_chunks::<2>().0.iter().enumerate() {
         body.push(format!("mov.b32 {{%h0, %h1}}, %r_pk{pair};"));
@@ -378,8 +413,8 @@ pub(super) fn load_quad(body: &mut Vec<String>, values: Quad, dtype: MmaDType) {
     }
 }
 
-fn exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad, readout: ChunkReadout) {
-    emit_query_exponent(body, readout, row, Some(("%r_d", width)), &dest, "%r_saddr");
+fn exponents(body: &mut Vec<String>, row: &str, width: u32, tma_g: bool, dest: Quad, readout: ChunkReadout) {
+    emit_query_exponent(body, readout, row, Some(("%r_d", width, tma_g)), &dest, "%r_saddr");
 }
 
 /// A warp owns 16 tokens by eight keys. For the reads' gradient it
@@ -390,6 +425,7 @@ struct GradientTile<'a> {
     gradient: Gradient,
     spec: ChunkRecurrenceBwdSpec,
     core: bool,
+    tma_g: bool,
     width: u32,
     pitch: u32,
     before: bool,
@@ -399,7 +435,7 @@ struct GradientTile<'a> {
 impl GradientTile<'_> {
     fn solve_address(&self, body: &mut Vec<String>, i: &str, j: &str) {
         body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
-        emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK * 2);
+        emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK, CHUNK * 2);
     }
 
     /// The solve already masked and rounded dS when it stored the Gram.
@@ -458,8 +494,9 @@ impl GradientTile<'_> {
         }
         body.push(format!("@%p_in bra L_{tag}_ZERO;"));
         body.push("add.u32 %r_dc, %r_tile_x, %r_quad_y;".into());
+        let tma_g = self.tma_g;
         let log = |body: &mut Vec<String>, row, dst| {
-            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width)), &[dst], "%r_saddr");
+            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width, tma_g)), &[dst], "%r_saddr");
         };
         log(body, "%r_anchor", "%f_rg0");
         if docs && !column {
@@ -499,7 +536,7 @@ impl GradientTile<'_> {
                 for element in 0..elements {
                     body.push(format!("add.u32 %r_lr, %r_quad_x, {element};"));
                     body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                    emit_tile_addr(body, self.core, side, "%r_lr", "%r_lcb", self.pitch * 2);
+                    emit_tile_addr(body, self.core, side, "%r_lr", "%r_lcb", CHUNK, self.pitch * 2);
                     body.push("ld.shared.b16 %h0, [%r_saddr];".into());
                     emit_unpack_16_to_f32(body, &format!("%f_right{element}"), req.dtype);
                     if docs {
@@ -586,7 +623,7 @@ impl GradientTile<'_> {
                 body.push("setp.le.u32 %p_doc, %r_dfirst, %r_anchor;".into());
             }
         }
-        exponents(body, "%r_anchor", self.width, OTHER, ChunkReadout::After);
+        exponents(body, "%r_anchor", self.width, tma_g, OTHER, ChunkReadout::After);
         let (hi, lo) = if column { (OTHER, G) } else { (if self.before { GQ } else { G }, OTHER) };
         for ((sum, a), b) in sums.into_iter().zip(hi).zip(lo) {
             body.push(format!("sub.f32 %f_dg, {a}, {b};"));
@@ -610,7 +647,7 @@ impl GradientTile<'_> {
 /// side sums earlier writes, and the keys' side sums later reads. For the solve the
 /// diagonal is empty but both operands use their own token's exponent.
 pub(super) fn pull(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, threads: u32, gradient: Gradient,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tma_g: bool, threads: u32, gradient: Gradient,
 ) {
     let req = spec.req;
     let (tag, stripe, width, pitch, offset, left, right, readout) = match gradient {
@@ -626,10 +663,10 @@ pub(super) fn pull(
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let tile = |body: &mut Vec<String>, base: &str, row: &str, dest: Quad| {
         body.push("shl.b32 %r_lcb, %r_d, 1;".into());
-        emit_tile_addr(body, core, base, row, "%r_lcb", pitch * 2);
+        emit_tile_addr(body, core, base, row, "%r_lcb", CHUNK, pitch * 2);
         load_quad(body, dest, req.dtype);
     };
-    let block = GradientTile { tag: &tag, gradient, spec, core, width, pitch, before, readout };
+    let block = GradientTile { tag: &tag, gradient, spec, core, tma_g, width, pitch, before, readout };
     body.push("shr.u32 %r_tile, %r_tid, 5;".into());
     body.push("and.b32 %r_bit, %r_tid, 1;".into());
     body.push("and.b32 %r_part, %r_tid, 3;".into());
@@ -646,9 +683,9 @@ pub(super) fn pull(
         body.push(format!("@%p_in bra L_{tag}_NEXT;"));
     }
     block.coordinates(body);
-    exponents(body, "%r_lr", width, G, ChunkReadout::After);
+    exponents(body, "%r_lr", width, tma_g, G, ChunkReadout::After);
     if before {
-        exponents(body, "%r_lr", width, GQ, ChunkReadout::Before);
+        exponents(body, "%r_lr", width, tma_g, GQ, ChunkReadout::Before);
     }
     block.product(body, false, right);
     block.product(body, true, left);
@@ -689,7 +726,7 @@ pub(super) fn pull(
         body.push("mov.u32 %r_dc, %r_j;".into());
         body.push("@!%p_pair0 sub.u32 %r_dc, %r_j, 1;".into());
     }
-    exponents(body, if before { "%r_dc" } else { "%r_j" }, width, OTHER, ChunkReadout::After);
+    exponents(body, if before { "%r_dc" } else { "%r_j" }, width, tma_g, OTHER, ChunkReadout::After);
     let source = if left == right {
         left
     } else {

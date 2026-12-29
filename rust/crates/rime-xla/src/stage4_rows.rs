@@ -3565,7 +3565,7 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel,
     )
 }
 
-// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test`;
 // skip under Miri so `rime-xla` Miri UB checks focus on the `c_api`/`wire` boundary within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {
@@ -3612,7 +3612,7 @@ mod tests {
         };
         let plan = match plan_region(&req).expect("plan_region ok") {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(why) => panic!("expected {name} to be accepted, declined: {why}"),
+            other => panic!("expected {name} to be accepted, declined: {other:?}"),
         };
         let fin_ops = operands
             .into_iter()

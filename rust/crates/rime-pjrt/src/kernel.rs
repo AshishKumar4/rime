@@ -8,7 +8,7 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
-use rime_ptx::codegen::recurrence::RECURRENCE_CHUNK;
+use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
@@ -23,7 +23,7 @@ use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4Attenti
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite};
 use rime_xla::stage4_gemm_ext::{
-    COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
+    COMPOSITE_BATCHED_GEMM, COMPOSITE_SYRK, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
@@ -253,7 +253,19 @@ impl TryFrom<EmittedKernel> for Launch {
             turns: kernel.turns,
             repeatable,
         });
-        let scalars = scalars.into_iter().map(u64::from).collect();
+        let scalars: Vec<u64> = scalars
+            .into_iter()
+            .map(|binding| match binding {
+                KernelParamBinding::ScalarU32(v) => Ok(u64::from(v)),
+                KernelParamBinding::ScalarU64(v) => Ok(v),
+                KernelParamBinding::ScalarF32Bits(bits) => Ok(u64::from(bits)),
+                KernelParamBinding::ScalarF64Bits(bits) => Ok(bits),
+                other => Err(Error::internal(format!(
+                    "{}: unsupported free scalar binding {other:?}",
+                    code.symbol
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch })
     }
 }
@@ -367,23 +379,25 @@ pub(crate) fn matrix_product(rows: u64, columns: u64) -> bool {
 }
 
 /// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read
-/// them, each its batch, then its rows or columns, then what is summed over, or for the second where there is no batch,
-/// what is summed over first: then whether the second has its columns first.
-pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<bool> {
+/// them: each operand its batch, then `(rows, contract)` or `(contract, rows)` (K-major A supported on batched dots),
+/// and `(columns, contract)` or `(contract, columns)`. Returns `(a_km, b_kn)`.
+pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<(bool, bool)> {
     let (rows, columns) = dot.free(a, b);
     let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
     let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
     let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
-    let columns_first = order(&[&b_batch, &columns, &by]);
-    let over_first = dot.batch.is_empty() && order(&[&by, &columns]);
-    (order(&[&a_batch, &rows, &over]) && (columns_first || over_first)).then_some(columns_first)
+    let a_mk = order(&[&a_batch, &rows, &over]);
+    let a_km = !dot.batch.is_empty() && order(&[&a_batch, &over, &rows]);
+    let b_nk = order(&[&b_batch, &columns, &by]);
+    let b_kn = order(&[&b_batch, &by, &columns]);
+    ((a_mk || a_km) && (b_nk || b_kn)).then_some((a_km, b_kn))
 }
 
 /// The matrices that product `dot` of `a` and `b` into `to` is of, where tensor cores compute it and its operands are in
 /// the order their kernels read them, as the operands and the result, each with its batch first where it has one; and
-/// whether the second has its columns as rows. Neighbouring dimensions that go the same way are one.
-fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool)> {
-    let columns_first = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
+/// `(a_km, b_kn)` indicating whether A is `[..., K, M]` and/or B is `[..., K, N]`.
+fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool, bool)> {
+    let (a_km, b_kn) = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let firsts = |pairs: &[(usize, usize)]| -> Vec<usize> { pairs.iter().map(|pair| pair.0).collect() };
     let (a_batch, over) = (firsts(&dot.batch), firsts(&dot.contract));
@@ -393,8 +407,9 @@ fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], 
         let dims = if dot.batch.is_empty() { vec![first, second] } else { vec![batch, first, second] };
         Shape { element, dims }
     };
-    let second = matrix(b.element, if columns_first { [n, k] } else { [k, n] });
-    Some(([matrix(a.element, [m, k]), second, matrix(to.element, [m, n])], columns_first))
+    let first = matrix(a.element, if a_km { [k, m] } else { [m, k] });
+    let second = matrix(b.element, if b_kn { [k, n] } else { [n, k] });
+    Some(([first, second, matrix(to.element, [m, n])], a_km, b_kn))
 }
 
 /// A contraction whose layer can be read directly from an input bank.
@@ -465,13 +480,19 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
             let ([a, b], [to]) = (&operands[..], &results[..]) else {
                 return None;
             };
-            let ([a, b, to], columns_first) = matrices(dot, a, b, to)?;
-            // Batches of products take the second with its columns first, as `kernel_order` has it.
+            let ([a, b, to], a_km, b_kn) = matrices(dot, a, b, to)?;
+            let b_layout = AttrValue::Str(if b_kn { "kn" } else { "nk" }.into());
             let (name, attrs) = if dot.batch.is_empty() {
-                let layout = AttrValue::Str(if columns_first { "nk" } else { "kn" }.into());
-                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), layout)])
+                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), b_layout)])
             } else {
-                (COMPOSITE_BATCHED_GEMM, Vec::new())
+                let mut attrs = Vec::new();
+                if a_km {
+                    attrs.push(("a_layout".to_owned(), AttrValue::Str("km".into())));
+                }
+                if b_kn {
+                    attrs.push(("b_layout".to_owned(), b_layout));
+                }
+                (COMPOSITE_BATCHED_GEMM, attrs)
             };
             Some(Wanted { name: name.into(), version: 1, attrs, operands: vec![a, b], results: vec![to] })
         }
@@ -589,7 +610,11 @@ pub(crate) fn narrowed_composite_node(program: &Program, node: &Node, narrow: Va
         Op::Composite(comp) => {
             if !matches!(
                 comp.name.as_str(),
-                COMPOSITE_GROUPED_TGMM | COMPOSITE_STAGE4_GEMM | COMPOSITE_GROUPED_GMM
+                COMPOSITE_GROUPED_TGMM
+                    | COMPOSITE_STAGE4_GEMM
+                    | COMPOSITE_GROUPED_GMM
+                    | COMPOSITE_BATCHED_GEMM
+                    | COMPOSITE_SYRK
             ) {
                 return None;
             }
@@ -640,7 +665,7 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
     // Treat a plain dense composite like the bare dot in its definition. Preserve a requested launch
     // configuration and composite epilogues, which have their own kernels.
     let plain = request.attrs.iter().all(|(name, value)| match name.as_str() {
-        "b_layout" => true,
+        "a_layout" | "b_layout" => true,
         // Product recognition spells these two defaults out even on a
         // bare dot. Explicit changes to either stay with its kernel.
         "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),
@@ -866,7 +891,7 @@ impl Kernel {
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(why) => return because(&why),
+            PlanOutcome::Declined(why) | PlanOutcome::Reference(why) => return because(&why),
         };
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
@@ -1034,53 +1059,77 @@ fn work_of(
                 let stripes: f64 = launches.iter().map(|launch| f64::from(launch.grid_dims[axis])).sum();
                 stripes * c * k
             };
-            let (hw_work, model_work) = match p.kind {
+            // Single launch work description: `(hw_macs_per_row, model_macs_per_row, bounded, on_tensor_cores)`.
+            let (hw_work, model_work, bounded, tensor_cores) = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
                     return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
                 }
-                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
-                    return Ok((0.0, rows * state * (2.0 + delta), KernelCost::default())),
-                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta), KernelCost::default())),
+                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool => {
+                    // `step.rs:589` skips delta prediction `vhat = k @ H_{t-1}` when `!has_state_in`.
+                    let delta_pred = f64::from(u8::from(p.delta_rule && p.has_state_in));
+                    let w = state * (2.0 + delta_pred);
+                    (w, w, p.has_active, false)
+                }
+                Recurrence::RecurrentStepStaged => {
+                    let has_output = p.staged.is_none_or(|st| st.has_output);
+                    let readout_after =
+                        p.staged.is_some_and(|st| st.has_output && st.readout == StagedReadout::After);
+                    let model_w = state * (1.0 + delta + f64::from(u8::from(has_output)));
+                    // `step.rs:3378,3421` emits both `y0 += (q*dec)*h` and `y1 += q*wr` for `After` readout.
+                    let hw_w = model_w + if readout_after { state } else { 0.0 };
+                    let masked = p.has_active || p.staged.is_some_and(|st| st.has_active);
+                    (hw_w, model_w, masked, false)
+                }
+                Recurrence::RecurrentBackward => {
+                    // `step.rs:1595,1618` reconstructs `H_t` (`+1` state MAC) and `step.rs:1519`
+                    // recomputes `vhat` under delta rule (`+delta` state MACs); charge recomputation
+                    // only to hardware FLOPs and scheduler turns, keeping `model_flops` logical.
+                    let has_decay = f64::from(u8::from(p.decay != DecayKind::None));
+                    let model_w = state * (4.0 + 2.0 * delta + has_decay);
+                    let recompute = state * (1.0 + delta);
+                    (model_w + recompute, model_w, p.has_active, false)
+                }
                 // Per token, multiply by the state (K×V) or the chunk's
                 // rows (C×K, C×V). The WY solve also contracts across C.
                 // Recomputed QK across value stripes or without a score tape counts in hardware only.
                 Recurrence::ChunkFwdWu => {
                     let w = c * (2.0 * k + v + c);
-                    (w, w)
+                    (w, w, false, true)
                 }
                 Recurrence::ChunkWuBwd => {
                     let w = 2.0 * c * (2.0 * k + v + c);
-                    (w, w)
+                    (w, w, false, true)
                 }
                 Recurrence::ChunkFwdH => {
                     let w = (1.0 + delta) * state;
-                    (w, w)
+                    (w, w, false, true)
                 }
-                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k),
+                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k, false, true),
                 Recurrence::ChunkBwdDqDh => {
                     let low = f64::from(u8::from(p.chunk_spec().split_head_gate()));
                     let base = (2.0 + delta + low) * state + c * v;
                     let scores = if p.score_tape { 0.0 } else { grams(1) };
-                    (base + scores, base)
+                    (base + scores, base, false, true)
                 }
                 Recurrence::ChunkBwdWyKey => {
                     let w = (2.0 + delta) * state + c * (2.0 * k + v);
-                    (w, w)
+                    (w, w, false, true)
                 }
             };
-            let products = rows * hw_work;
-            (
-                products,
-                KernelCost {
-                    hardware_flops: 2.0 * products,
-                    model_flops: 2.0 * rows * model_work,
-                    bounded: false,
-                    exact_group: None,
-                    unknown_work: false,
-                    folded_provenance: None,
-                },
-            )
+            let hw_macs = rows * hw_work;
+            let cost = KernelCost {
+                hardware_flops: 2.0 * hw_macs,
+                model_flops: 2.0 * rows * model_work,
+                bounded,
+                exact_group: None,
+                unknown_work: false,
+                folded_provenance: None,
+            };
+            if !tensor_cores {
+                return Ok((0.0, hw_macs, cost));
+            }
+            (hw_macs, cost)
         }
         CompositeFamily::IndexerScores => {
             let p = IndexerPlan::decode(config)?;

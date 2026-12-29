@@ -18,6 +18,8 @@
 //! What a thread does next never depends on the elements, and every index they decide is moved to be inside, whatever a
 //! comparison says that is no order.
 
+mod bitonic;
+
 use super::math::Bank;
 use super::write::{Body, Written, moved_as, moved_in, place};
 use super::{Buffer, Loops, LoopsError, Node, Ty, malformed};
@@ -193,8 +195,15 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     if !inside && (to != 2 * from || from < largest) {
         return malformed(format!("runs of {from} cannot be merged to ones of {to} in tiles of {largest}"));
     }
+    let bitonic = bitonic::plan_bitonic(sort, inside, runs, bytes, facts);
     // Where all there is fits in a smaller tile, it is that.
-    let tile = if inside { largest.min((runs * to).next_power_of_two().max(32 * OWN)) } else { largest };
+    let (tile, threads, smem_bytes) = match bitonic {
+        Some(plan) => (plan.tile, plan.threads, plan.smem_bytes),
+        None => {
+            let tile = if inside { largest.min((runs * to).next_power_of_two().max(32 * OWN)) } else { largest };
+            (tile, tile / OWN, shared_bytes(tile, bytes))
+        }
+    };
     let tensors = sort.of.len();
     let (body, params) = Body::new(&sort.before, (tensors, tensors), &[], count > i32::MAX as u64, facts.target_sm);
     let offsets = sort.of.iter().scan(0, |next, ty| {
@@ -210,20 +219,30 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
         body,
         sort,
         tile,
-        threads: tile / OWN,
+        threads,
         block: String::new(),
         thread: String::new(),
     };
     sorter.block = sorter.v("mov.u32", &["%ctaid.x"]);
     sorter.thread = sorter.v("mov.u32", &["%tid.x"]);
-    let blocks = if inside { sorter.sorted(runs)? } else { sorter.merged()? };
+    let blocks = if let Some(plan) = bitonic {
+        if plan.keep_one {
+            sorter.bitonic_keep_one(runs, plan.rk)
+        } else {
+            sorter.bitonic_sorted(runs, plan.rk)
+        }
+    } else if inside {
+        sorter.sorted(runs)?
+    } else {
+        sorter.merged()?
+    };
     sorter.put("ret;".into());
     let threads = sorter.threads;
     let steps = blocks.checked_mul(threads).ok_or(LoopsError::TooLarge)?;
     let registers = sorter.body.out.registers();
     // Its loops walk the line in shared memory.
     let written = Written { body: sorter.body.out.text, registers, params, steps, turns: 0, fold_edges: Vec::new() };
-    Ok(Sorting { written, threads, shared_bytes: shared_bytes(tile, bytes) })
+    Ok(Sorting { written, threads, shared_bytes: smem_bytes })
 }
 
 impl Sorter<'_> {

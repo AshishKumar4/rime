@@ -6620,6 +6620,8 @@ mod tests {
             m: 128,
             n: 64,
             k: 128,
+            a_km: false,
+            b_kn: false,
             accumulate: false,
             uses_pdl: false,
             accurate: false,

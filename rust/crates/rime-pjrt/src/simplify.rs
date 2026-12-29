@@ -325,10 +325,12 @@ fn bit_observed_values(nodes: &[Node], results: &[Value]) -> HashSet<Value> {
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
-    let hosted = crate::spaces::pinned(program);
+    let mut hosted = crate::spaces::pinned(program);
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
+    let mut pure_operands: HashMap<Value, Vec<Value>> = HashMap::new();
+    let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
     for body in 0..program.bodies.len() {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         // Only resolve `Slice` through `DynamicUpdateSlice` chains whose results are exclusively
@@ -385,6 +387,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
             }
             mark_order_dependent(&node, &mut order_dependent);
+            record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
             // Cancel identity casts (`T -> T`) and widening-then-narrowing round trips
             // (`T -> Wide -> T`, e.g. `bf16 -> f32 -> bf16`) so downstream fusion never wraps
             // hardware-TMA operands in no-op software-staged prologues. For IEEE floats whose
@@ -419,19 +422,84 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 node.op = Op::transpose(composed, &program.values[orig].dims);
                 node.operands[0] = orig;
             }
+            // Fold explicit operand `Op::Transpose` directly into tensor-core `Op::Dot` when the
+            // resulting contraction preserves output free-dimension order and lands natively in
+            // `kernel_order` (avoiding materialized transpose loops before `rime.gemm` / `rime.batched_gemm`).
+            if let (Op::Dot(dot), &[a, b], &[dst]) = (&node.op, &node.operands[..], &node.results[..]) {
+                let (free_a, free_b) = dot.free(program.values[a].dims.len(), program.values[b].dims.len());
+                let preserves_free = |free: &[usize], perm: &[usize]| {
+                    free.windows(2).all(|w| perm[w[0]] < perm[w[1]])
+                };
+                let ta = transposes
+                    .get(&a)
+                    .filter(|(orig, perm)| {
+                        !hosted.contains(&a) && !hosted.contains(orig) && preserves_free(&free_a, perm)
+                    })
+                    .cloned();
+                let tb = transposes
+                    .get(&b)
+                    .filter(|(orig, perm)| {
+                        !hosted.contains(&b) && !hosted.contains(orig) && preserves_free(&free_b, perm)
+                    })
+                    .cloned();
+                if ta.is_some() || tb.is_some() {
+                    let candidates = [
+                        (ta.as_ref(), tb.as_ref()),
+                        (ta.as_ref(), None),
+                        (None, tb.as_ref()),
+                    ];
+                    for (ca, cb) in candidates {
+                        if ca.is_none() && cb.is_none() {
+                            continue;
+                        }
+                        let new_a = ca.map_or(a, |(orig, _)| *orig);
+                        let new_b = cb.map_or(b, |(orig, _)| *orig);
+                        let map_a = |d: usize| ca.map_or(d, |(_, perm)| perm[d]);
+                        let map_b = |d: usize| cb.map_or(d, |(_, perm)| perm[d]);
+                        let new_dot = crate::program::Dot {
+                            batch: dot.batch.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
+                            contract: dot.contract.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
+                            ..dot.clone()
+                        };
+                        let (sa, sb, sd) = (&program.values[new_a], &program.values[new_b], &program.values[dst]);
+                        if crate::kernel::on_tensor_cores(&new_dot, sa, sb, sd)
+                            && crate::kernel::kernel_order(&new_dot, sa.dims.len(), sb.dims.len()).is_some()
+                        {
+                            node.op = Op::Dot(new_dot);
+                            node.operands = vec![new_a, new_b];
+                            break;
+                        }
+                    }
+                }
+            }
             // An optimizer may select a whole parameter bank against its old value. A
             // uniform predicate or identical alternatives need no data from the other arm.
             // Resolve the name here, before donation and before the last-use analysis.
             if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..]) {
                 let selected = if yes == no {
-                    Some(yes)
+                    Some((*yes, vec![*predicate]))
                 } else {
                     known.get(predicate).filter(|literal| literal.splat).map(|literal| {
-                        if literal.bytes[0] == 0 { no } else { yes }
+                        if literal.bytes[0] == 0 {
+                            (*no, vec![*predicate, *yes])
+                        } else {
+                            (*yes, vec![*predicate, *no])
+                        }
                     })
                 };
-                if let Some(&value) = selected {
-                    record_same(node.results[0], value, &mut same, &mut order_dependent);
+                if let Some((value, discarded)) = selected {
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        value,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    record_same(node.results[0], fenced, &mut same, &mut order_dependent);
                     continue;
                 }
             }
@@ -470,13 +538,15 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 && node.operands.len() == 1
             {
                 let dst = node.results[0];
-                let out_dims = &program.values[dst].dims;
+                let out_dims = program.values[dst].dims.clone();
+                let mut discarded = Vec::new();
                 if !out_dims.contains(&0) {
                     loop {
                         let cur = node.operands[0];
                         if let Some((old, upd, dus_start)) = duses.get(&cur).cloned() {
                             let upd_dims = &program.values[upd].dims;
                             if upd_dims.contains(&0) {
+                                discarded.push(upd);
                                 node.operands[0] = old;
                                 continue;
                             }
@@ -504,10 +574,12 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 }
                             }
                             if disjoint {
+                                discarded.push(upd);
                                 node.operands[0] = old;
                                 continue;
                             }
                             if contained {
+                                discarded.push(old);
                                 node.operands[0] = upd;
                                 for d in 0..start.len() {
                                     start[d] -= dus_start[d];
@@ -531,6 +603,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 offset += ext;
                             }
                             if let Some((op, off)) = matched {
+                                discarded.extend(operands.iter().copied().filter(|&other| other != op));
                                 node.operands[0] = op;
                                 start[*dim] -= off;
                                 continue;
@@ -539,10 +612,24 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         break;
                     }
                 }
+                if !discarded.is_empty() {
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        node.operands[0],
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    node.operands[0] = fenced;
+                }
                 let src_after = node.operands[0];
                 if stride.iter().all(|&s| s == 1)
                     && start.iter().all(|&s| s == 0)
-                    && program.values[src_after].dims == *out_dims
+                    && program.values[src_after].dims == out_dims
                 {
                     record_same(dst, src_after, &mut same, &mut order_dependent);
                     continue;
@@ -561,7 +648,19 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let [only] = non_empty[..]
                     && program.values[only] == program.values[dst]
                 {
-                    record_same(dst, only, &mut same, &mut order_dependent);
+                    let discarded: Vec<Value> = node.operands.iter().copied().filter(|&op| op != only).collect();
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        only,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    record_same(dst, fenced, &mut same, &mut order_dependent);
                     continue;
                 }
                 if let Some(&first_op) = non_empty.first()
@@ -569,7 +668,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     && program.values[*base] == program.values[dst]
                 {
                     let base = *base;
-                    let base_dims = &program.values[base].dims;
+                    let base_dims = program.values[base].dims.clone();
                     let mut expected = 0u64;
                     let contiguous = non_empty.iter().all(|&op| {
                         let Some((op_base, op_start, op_stride)) = slices.get(&op) else {
@@ -591,7 +690,18 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         true
                     });
                     if contiguous && expected == base_dims[dim] {
-                        record_same(dst, base, &mut same, &mut order_dependent);
+                        let fenced = fence_discarded_order(
+                            program,
+                            &mut kept,
+                            base,
+                            &node.operands,
+                            &mut hosted,
+                            &mut order_dependent,
+                            &pure_operands,
+                            &mut barrier_peers,
+                            &mut gather_memo,
+                        );
+                        record_same(dst, fenced, &mut same, &mut order_dependent);
                         continue;
                     }
                 }
@@ -721,6 +831,145 @@ fn record_same(
         order_dependent.insert(to);
     }
     same.insert(from, to);
+}
+
+/// Records O(1) immediate reverse edges for pure nodes (and non-zero sibling peers for zero-byte
+/// `Op::Barrier` results) so `fence_discarded_order` can walk non-pure ordering roots lazily with
+/// a visited set only at actual discard sites (`O(|IR|)` overall instead of eager transitive sets).
+fn record_order_edges(
+    node: &Node,
+    program: &Program,
+    pure_operands: &mut HashMap<Value, Vec<Value>>,
+    barrier_peers: &mut HashMap<Value, Vec<Value>>,
+) {
+    if is_pure_value_op(&node.op) {
+        let deps: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
+        for &r in &node.results {
+            pure_operands.insert(r, deps.clone());
+        }
+    } else if matches!(node.op, Op::Barrier)
+        && node.results.iter().any(|&r| program.values[r].bytes() == 0)
+    {
+        let nonzero: Vec<Value> = node
+            .results
+            .iter()
+            .copied()
+            .filter(|&r| program.values[r].bytes() > 0)
+            .collect();
+        if !nonzero.is_empty() {
+            for &r in &node.results {
+                if program.values[r].bytes() == 0 {
+                    barrier_peers.insert(r, nonzero.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Lazily collects non-pure ordering roots reachable from `seeds` through `pure_operands` using a
+/// visited set. Zero-byte `Op::Barrier` roots also include their non-zero sibling barrier results
+/// so runtime lowering (`device.rs`, which skips 0-byte tensor handles) preserves the graph edge.
+fn collect_order_roots(
+    seeds: &[Value],
+    order_dependent: &HashSet<Value>,
+    pure_operands: &HashMap<Value, Vec<Value>>,
+    barrier_peers: &HashMap<Value, Vec<Value>>,
+) -> Vec<Value> {
+    let mut stack: Vec<Value> = seeds
+        .iter()
+        .copied()
+        .filter(|v| order_dependent.contains(v))
+        .collect();
+    let mut visited: HashSet<Value> = stack.iter().copied().collect();
+    let mut roots = Vec::new();
+    let mut seen_roots: HashSet<Value> = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if let Some(deps) = pure_operands.get(&v) {
+            for &dep in deps {
+                if order_dependent.contains(&dep) && visited.insert(dep) {
+                    stack.push(dep);
+                }
+            }
+        } else {
+            if seen_roots.insert(v) {
+                roots.push(v);
+            }
+            if let Some(peers) = barrier_peers.get(&v) {
+                for &p in peers {
+                    if seen_roots.insert(p) {
+                        roots.push(p);
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Preserves ordering edges from `discarded` operands when forwarding/canceling a pure op directly
+/// to `kept_val`: lazily resolves discarded operands to their non-pure ordering roots (including
+/// zero-byte tokens and empty tensors, plus any non-zero barrier sibling peers), excludes roots
+/// already carried by `kept_val`, and emits a zero-copy `Op::Barrier` over `(kept_val, missing...)`
+/// so discarded intermediate banks (`DUS`/`Concatenate`) can still be dead-swept cleanly.
+#[allow(clippy::too_many_arguments)]
+fn fence_discarded_order(
+    program: &mut Program,
+    kept_nodes: &mut Vec<Node>,
+    kept_val: Value,
+    discarded: &[Value],
+    hosted: &mut HashSet<Value>,
+    order_dependent: &mut HashSet<Value>,
+    pure_operands: &HashMap<Value, Vec<Value>>,
+    barrier_peers: &mut HashMap<Value, Vec<Value>>,
+    gather_memo: &mut GatherMemo,
+) -> Value {
+    if !discarded.iter().any(|d| order_dependent.contains(d)) {
+        return kept_val;
+    }
+    let kept_roots: HashSet<Value> =
+        collect_order_roots(&[kept_val], order_dependent, pure_operands, barrier_peers)
+            .into_iter()
+            .collect();
+    let discarded_roots =
+        collect_order_roots(discarded, order_dependent, pure_operands, barrier_peers);
+    let mut missing = Vec::new();
+    for r in discarded_roots {
+        if r != kept_val && !kept_roots.contains(&r) {
+            missing.push(r);
+        }
+    }
+    if missing.is_empty() {
+        return kept_val;
+    }
+    let mut operands = Vec::with_capacity(1 + missing.len());
+    let mut results = Vec::with_capacity(1 + missing.len());
+    operands.push(kept_val);
+    let fenced_kept = program.values.len();
+    program.values.push(program.values[kept_val].clone());
+    if let Some(orig) = program.origins.get(&kept_val).cloned() {
+        program.origins.insert(fenced_kept, orig);
+    }
+    if hosted.contains(&kept_val) {
+        hosted.insert(fenced_kept);
+    }
+    results.push(fenced_kept);
+    for r in missing {
+        operands.push(r);
+        let unused = program.values.len();
+        program.values.push(program.values[r].clone());
+        if hosted.contains(&r) {
+            hosted.insert(unused);
+        }
+        results.push(unused);
+    }
+    for &res in &results {
+        order_dependent.insert(res);
+    }
+    let barrier = Node { op: Op::Barrier, operands, results, captures: Vec::new() };
+    record_order_edges(&barrier, program, &mut HashMap::new(), barrier_peers);
+    kept_nodes.push(barrier);
+    gather_memo.clear();
+    fenced_kept
 }
 
 /// Records `node`'s results in `order_dependent` whenever `node` is non-pure (e.g. `Barrier`,
@@ -954,15 +1203,14 @@ const fn is_each(op: &Op) -> bool {
     is_pointwise(op) || op.is_move()
 }
 
-/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
-/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
-fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+/// Whether `node`'s op and element types are eligible for compile-time constant folding in [`folded`].
+fn can_fold_op(program: &Program, node: &Node) -> bool {
     if matches!(node.op, Op::BitcastBytes)
         || (matches!(node.op, Op::Reshape)
             && program.values[node.operands[0]].element != program.values[node.results[0]].element)
     {
         // A repeated wide element need not have identical sub-elements or lanes.
-        return Ok(None);
+        return false;
     }
     let computes = !matches!(
         node.op,
@@ -982,15 +1230,89 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::Send { .. }
             | Op::Recv { .. }
     );
+    computes
+        && node
+            .operands
+            .iter()
+            .chain(&node.captures)
+            .chain(&node.results)
+            .all(|value| program.values[*value].element.is_number())
+}
+
+#[derive(Clone, Copy)]
+enum FoldKind {
+    SplatEach,
+    WithinBudget,
+}
+
+/// Shared splat and byte-budget eligibility rule for [`folded`] and [`folds_to_literals`].
+fn fold_eligibility(op: &Op, all_splat: bool, held: usize, made: usize) -> Option<FoldKind> {
+    if all_splat && is_each(op) {
+        Some(FoldKind::SplatEach)
+    } else if made <= held {
+        Some(FoldKind::WithinBudget)
+    } else {
+        None
+    }
+}
+
+/// Abstract counterpart of [`folded`]: given `known` values with `(guaranteed_splat, min_held_bytes)`,
+/// returns the sound `(guaranteed_splat, min_held_bytes)` lower bound of `node`'s results when
+/// [`folded`] is guaranteed to fold `node` to compile-time literals (e.g. after loop-counter
+/// substitution in `apart`), accounting for [`literal`] compressing multi-element all-equal outputs
+/// to a single element.
+pub(crate) fn folds_to_literals(
+    program: &Program,
+    node: &Node,
+    known: &HashMap<Value, (bool, usize)>,
+) -> Option<Vec<(bool, usize)>> {
+    if !can_fold_op(program, node) {
+        return None;
+    }
+    let inputs: Vec<(bool, usize)> = node
+        .operands
+        .iter()
+        .chain(&node.captures)
+        .map(|value| known.get(value).copied())
+        .collect::<Option<_>>()?;
+    let all_splat = inputs.iter().all(|(splat, _)| *splat);
+    let min_held: usize = inputs.iter().map(|(_, bytes)| *bytes).sum();
+    let made: usize = node.results.iter().map(|&r| program.values[r].bytes()).sum();
+    match fold_eligibility(&node.op, all_splat, min_held, made)? {
+        FoldKind::SplatEach => Some(
+            node.results
+                .iter()
+                .map(|&r| (true, program.values[r].element.bytes()))
+                .collect(),
+        ),
+        FoldKind::WithinBudget => Some(
+            node.results
+                .iter()
+                .map(|&r| {
+                    let s = &program.values[r];
+                    (s.count() == 1, s.bytes().min(s.element.bytes()))
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
+/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
+fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+    if !can_fold_op(program, node) {
+        return Ok(None);
+    }
     let read: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
-    let numbers = read.iter().chain(&node.results).all(|value| program.values[*value].element.is_number());
-    let literals: Option<Vec<&Literal>> = read.iter().map(|value| known.get(value)).collect();
-    let (true, true, Some(literals)) = (computes, numbers, literals) else {
+    let Some(literals) = read.iter().map(|value| known.get(value)).collect::<Option<Vec<&Literal>>>() else {
         return Ok(None);
     };
     let shapes: Vec<&Shape> = read.iter().map(|value| &program.values[*value]).collect();
     let made: Vec<&Shape> = node.results.iter().map(|value| &program.values[*value]).collect();
-    if literals.iter().all(|literal| literal.splat) && is_each(&node.op) {
+    let all_splat = literals.iter().all(|literal| literal.splat);
+    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
+    let made_bytes = made.iter().map(|shape| shape.bytes()).sum::<usize>();
+    if matches!(fold_eligibility(&node.op, all_splat, held, made_bytes), Some(FoldKind::SplatEach)) {
         let one = |shape: &Shape| Shape { element: shape.element, dims: Vec::new() };
         let bytes = if node.op.is_move() {
             literals[0].bytes.clone()
@@ -1018,8 +1340,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
     {
         return Ok(Some(vec![Literal { bytes: literals[1].bytes.clone(), splat: true }]));
     }
-    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
-    if made.iter().map(|shape| shape.bytes()).sum::<usize>() > held {
+    if fold_eligibility(&node.op, false, held, made_bytes).is_none() {
         return Ok(None);
     }
     let ins: Vec<Bytes> = (literals.iter().zip(&shapes))

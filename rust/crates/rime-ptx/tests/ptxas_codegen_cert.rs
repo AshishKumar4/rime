@@ -611,6 +611,8 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 m: 256,
                 n: 256,
                 k: 256,
+                a_km: false,
+                b_kn: false,
                 accumulate,
                 uses_pdl: false,
                 accurate: false,
@@ -4980,6 +4982,15 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
         let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
+        let f32_linear = |kind, gated, dk, dv| {
+            let mut s = linear(tabled(kind, gated));
+            s.io_dtype = ReductionIoDType::F32;
+            s.req.dtype = MmaDType::Tf32;
+            s.req.key_dim = dk;
+            s.req.value_dim = dv;
+            s.requested_chunks = 0;
+            s
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -5003,6 +5014,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
             ("rec_s4_chunk_bwd_wy_key_taped_pkd",
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
+            ("rec_s4_chunk_fwd_h_f32_linear",
+             emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64))),
+            ("rec_s4_chunk_fwd_o_f32_dk256",
+             emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk256",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk64_dv128",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk256",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv32",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv128",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -5366,13 +5391,15 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         cert_indexer(&mut report, "indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
 
         // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
-        // 64-row tile, shared bytes flat in heads, and registers no higher than at 8 heads.
+        // native tensor-core tile (128 rows on Hopper/Blackwell, 64 on `mma.sync`), shared bytes flat in
+        // heads, and registers no higher than at 8 heads.
+        let want_long_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 128 } else { 64 };
         let mut h8_state: Option<(u32, u32)> = None;
         for heads in [8u32, 16, 64] {
             let lbl = format!("indexer_long_h{heads}_d128");
             let (smem, bq, _, _, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
-            if bq != 64 {
-                report.failures.push(format!("{lbl} ({sm}): expected block_q=64, got {bq}"));
+            if bq != want_long_bq {
+                report.failures.push(format!("{lbl} ({sm}): expected block_q={want_long_bq}, got {bq}"));
             }
             if let Some(r) = regs {
                 if let Some((base_smem, base_regs)) = h8_state {
@@ -5388,15 +5415,17 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             }
         }
         // Single-query decode (`S=1`, head-packed `block_q=16`) stages no more shared bytes than a 16-query tile
-        // (`S=16`), dense and paged, and strictly less than a saturated 64-row prefill tile (`H=8` long context).
+        // (`S=16`: native `block_q=64` on Hopper/Blackwell DC, `block_q=16` on `mma.sync`), dense and paged, and
+        // strictly less than a saturated long-context tile (`H=8` long context).
         let (s1_smem, s1_bq, _, s1_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
         let (s1_pg_smem, _, _, s1_pg_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
         let (s16_smem, s16_bq, _, _, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
         let (s64_smem, _, _, _, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
         let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
-        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == 16 && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
+        let want_s16_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 64 } else { 16 };
+        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == want_s16_bq && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
             report.failures.push(format!(
-                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
+                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}, bq={s16_bq} want {want_s16_bq}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
             ));
         }
         if sm == TargetSm::Sm103a {

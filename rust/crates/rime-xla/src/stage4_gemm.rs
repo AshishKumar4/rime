@@ -314,12 +314,9 @@ impl Stage4GemmPlan {
         ) && matches!(self.req.kind, GemmKernelKind::Dense)
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
-            && matches!(self.req.epilogue, GemmEpilogue::Plain)
+            && !self.computes_more_than_its_product()
             && matches!(self.req.scale_mode, GemmScaleMode::None)
-            && self.hooks.is_empty()
             && self.b_parts == 1
-            && !self.req.accumulate
-            && !self.epilogue_scales.any()
             && self.req.persistent
             && !self.req.uses_clc
             && !self.req.uses_pdl
@@ -328,6 +325,19 @@ impl Stage4GemmPlan {
             && self.req.requested_tile_k == 0
             && self.req.requested_stages == 0
             && self.req.requested_splits <= 1
+    }
+
+    /// Whether the launch computes more than its product: an epilogue, an element program of its own, a sum onto an
+    /// accumulator, its result's block scales or a head's loss, which a product launched alone leaves to other kernels.
+    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+        // A split GEMV's launch stores its partial sums: its epilogue is the merge's.
+        let partial = matches!(self.req.kind, GemmKernelKind::SplitKGemv) && self.req.requested_splits > 1;
+        (!partial && !matches!(self.req.epilogue, GemmEpilogue::Plain))
+            || !self.hooks.is_empty()
+            || self.req.accumulate
+            || self.req.output_dtype.is_block_quant()
+            || self.epilogue_scales.any()
+            || matches!(self.req.kind, GemmKernelKind::LinearCe)
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {
@@ -2142,12 +2152,25 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    if defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference() {
-        return Ok(PlanResult::declined(format!(
+    let deferred = defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference();
+    let planned = plan_gemm_launches(req, target_sm, plan, results_optional)?;
+    // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
+    if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
+        return Ok(PlanResult::reference(format!(
             "plain dense BF16 product deferred to XLA reference on {}",
             target_sm.ptx_arch_name().unwrap_or("unknown")
         )));
     }
+    Ok(planned)
+}
+
+/// The one launch of `plan` on `target_sm`, or its split pair, admitted against `req`'s own ABI and aliases.
+fn plan_gemm_launches(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    plan: Stage4GemmPlan,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let rejected = |reason: String| Ok(PlanResult::declined(format!("Stage 4 {} kernel rejected: {reason}", plan.composite_name())));
     let pair = match plan.plan_pair() {
         Ok(pair) => pair,
@@ -2370,7 +2393,7 @@ pub fn compile_stage4_gemm_kernel(
     )
 }
 
-// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test`;
 // skip under Miri so `rime-xla` Miri UB checks focus on the `c_api`/`wire` boundary within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {
