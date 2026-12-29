@@ -16522,9 +16522,6 @@ mod tests {
         let f32_bytes = |vals: &[f32]| -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         };
-        let tma_param = |kern: &GeneratedKernel, idx: usize, buf: usize, rows: u32, cols: u32, elem_bytes: u32| {
-            tma_in_bound(kern, idx, buf, rows, cols, elem_bytes)
-        };
 
         // 1. Blackwell M=128 cta_group::2 Layout B plain BF16 with 2D TmaStore (128x128x64):
         //    proves half-width TMEM (64 cols/turn -> 128 total for 2 turns), protocol certification,
@@ -16579,9 +16576,9 @@ mod tests {
             lb_kern.threads_per_block,
             lb_kern.smem_bytes,
             &[
-                ("tmap_a", tma_param(&lb_kern, 0, 0, m as u32, k as u32, 2)),
-                ("tmap_b", tma_param(&lb_kern, 1, 1, n as u32, k as u32, 2)),
-                ("tmap_out", tma_param(&lb_kern, 2, 2, m as u32, n as u32, 2)),
+                ("tmap_a", tma_in_bound(&lb_kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_in_bound(&lb_kern, 1, 1, n as u32, k as u32, 2)),
+                ("tmap_out", tma_in_bound(&lb_kern, 2, 2, m as u32, n as u32, 2)),
                 ("p_m", ParamVal::U32(m as u32)),
                 ("p_n", ParamVal::U32(n as u32)),
                 ("p_k", ParamVal::U32(k as u32)),
@@ -16619,8 +16616,8 @@ mod tests {
                 acc_kern.threads_per_block,
                 acc_kern.smem_bytes,
                 &[
-                    ("tmap_a", tma_param(&acc_kern, 0, 0, m as u32, k as u32, 2)),
-                    ("tmap_b", tma_param(&acc_kern, 1, 1, n as u32, k as u32, 2)),
+                    ("tmap_a", tma_in_bound(&acc_kern, 0, 0, m as u32, k as u32, 2)),
+                    ("tmap_b", tma_in_bound(&acc_kern, 1, 1, n as u32, k as u32, 2)),
                     ("p_acc_in", ParamVal::Buf(2)),
                     ("p_out", ParamVal::Buf(out_buf)),
                     ("p_m", ParamVal::U32(m as u32)),
@@ -16652,9 +16649,9 @@ mod tests {
             sw_kern.threads_per_block,
             sw_kern.smem_bytes,
             &[
-                ("tmap_a", tma_param(&sw_kern, 0, 0, m as u32, k as u32, 2)),
-                ("tmap_b", tma_param(&sw_kern, 1, 1, n as u32, k as u32, 2)),
-                ("tmap_out", tma_param(&sw_kern, 2, 2, m as u32, (n / 2) as u32, 2)),
+                ("tmap_a", tma_in_bound(&sw_kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_in_bound(&sw_kern, 1, 1, n as u32, k as u32, 2)),
+                ("tmap_out", tma_in_bound(&sw_kern, 2, 2, m as u32, (n / 2) as u32, 2)),
                 ("p_m", ParamVal::U32(m as u32)),
                 ("p_n", ParamVal::U32(n as u32)),
                 ("p_k", ParamVal::U32(k as u32)),
@@ -16721,8 +16718,8 @@ mod tests {
                 tg_kern.threads_per_block,
                 tg_kern.smem_bytes,
                 &[
-                    ("tmap_a", tma_param(&tg_kern, 0, 0, tm_t as u32, tn_t as u32, 2)),
-                    ("tmap_b", tma_param(&tg_kern, 1, 1, tm_t as u32, tk_t as u32, 2)),
+                    ("tmap_a", tma_in_bound(&tg_kern, 0, 0, tm_t as u32, tn_t as u32, 2)),
+                    ("tmap_b", tma_in_bound(&tg_kern, 1, 1, tm_t as u32, tk_t as u32, 2)),
                     ("p_offsets", ParamVal::Buf(2)),
                     ("p_acc_in", ParamVal::Buf(3)),
                     ("p_dw", ParamVal::Buf(out_buf)),
@@ -16885,9 +16882,9 @@ mod tests {
                 c_kern.threads_per_block,
                 c_kern.smem_bytes,
                 &[
-                    ("tmap_a", tma_param(&c_kern, 0, 0, cm as u32, ck as u32, 2)),
-                    ("tmap_b", tma_param(&c_kern, 1, 1, cn as u32, ck as u32, 2)),
-                    ("tmap_out", tma_param(&c_kern, 2, 2, cm as u32, cn as u32, 2)),
+                    ("tmap_a", tma_in_bound(&c_kern, 0, 0, cm as u32, ck as u32, 2)),
+                    ("tmap_b", tma_in_bound(&c_kern, 1, 1, cn as u32, ck as u32, 2)),
+                    ("tmap_out", tma_in_bound(&c_kern, 2, 2, cm as u32, cn as u32, 2)),
                     ("p_m", ParamVal::U32(cm as u32)),
                     ("p_n", ParamVal::U32(cn as u32)),
                     ("p_k", ParamVal::U32(ck as u32)),
@@ -16999,9 +16996,9 @@ mod tests {
                 }
             }
             let b_tmap = if b_kn {
-                tma_param(&bkern, 1, 1, bk as u32, bn as u32, 2)
+                tma_in_bound(&bkern, 1, 1, bk as u32, bn as u32, 2)
             } else {
-                tma_param(&bkern, 1, 1, bn as u32, bk as u32, 2)
+                tma_in_bound(&bkern, 1, 1, bn as u32, bk as u32, 2)
             };
             let bres = run_ptx_grid(
                 &bkern.ptx_text,
@@ -17009,9 +17006,9 @@ mod tests {
                 bkern.threads_per_block,
                 bkern.smem_bytes,
                 &[
-                    ("tmap_a", tma_param(&bkern, 0, 0, bm as u32, bk as u32, 2)),
+                    ("tmap_a", tma_in_bound(&bkern, 0, 0, bm as u32, bk as u32, 2)),
                     ("tmap_b", b_tmap),
-                    ("tmap_out", tma_param(&bkern, 2, 2, bm as u32, bn as u32, 2)),
+                    ("tmap_out", tma_in_bound(&bkern, 2, 2, bm as u32, bn as u32, 2)),
                     ("p_m", ParamVal::U32(bm as u32)),
                     ("p_n", ParamVal::U32(bn as u32)),
                     ("p_k", ParamVal::U32(bk as u32)),
