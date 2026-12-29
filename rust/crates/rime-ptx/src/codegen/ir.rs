@@ -596,6 +596,32 @@ pub(crate) fn emit_hopper_cwg_a_offset(
     }
 }
 
+/// Emits `L_PROD_EXIT: ret; L_CONSUMER: setmaxnreg.inc; sub %r_cwg, %r_wg, 1;`, optional
+/// cooperative `%r_cwg_a` stride multiply via [`emit_hopper_cwg_a_offset`], and optional WGMMA
+/// lane coordinates (`%r_w4`, `%r_ln`, `%r_grp`, `%r_lquad`, `%r_pr`).
+pub(crate) fn emit_hopper_consumer_entry(
+    body: &mut Vec<String>,
+    cons_inc_regs: u32,
+    consumer_wgs: u32,
+    cwg_a_stride_bytes: u32,
+    emit_wgmma_coords: bool,
+) -> Option<&'static str> {
+    body.push("L_PROD_EXIT:".into());
+    body.push("ret;".into());
+    body.push("L_CONSUMER:".into());
+    body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
+    body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
+    let a_cwg_reg = emit_hopper_cwg_a_offset(body, consumer_wgs, cwg_a_stride_bytes);
+    if emit_wgmma_coords {
+        body.push("shr.u32 %r_w4, %r_twg, 5;".into());
+        body.push("and.b32 %r_ln, %r_twg, 31;".into());
+        body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+        body.push("and.b32 %r_lquad, %r_ln, 3;".into());
+        body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    }
+    a_cwg_reg
+}
+
 /// Builds uniform stage-base descriptors once from `base_reg` (+ optional `a_extra`, e.g.
 /// `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)` for every `(a_off, b_off)` pair.
 /// Monotonically non-decreasing operand sequences step `%rd_da`/`%rd_db` in place (`add.u64`)
