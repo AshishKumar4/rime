@@ -2659,6 +2659,24 @@ fn product_price<E>(
             1
         };
         let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(tile_ctas);
+        let add_hopper_smem_drain = |work: &mut Work, ep: crate::codegen::gemm::persistent::HopperTmaEpilogue, atomic: bool| {
+            // Phase A (`emit_hopper_smem_store_subtile`) writes the full padded `tile_m × tile_n`
+            // tile to SMEM before Phase B predicates valid `[rows, cols]` 16B global transactions
+            // and syncs twice per subtile (`POST` + `NEXT`).
+            let padded_elems = f64::from(rows.div_ceil(plan.tile_m).saturating_mul(plan.tile_m))
+                * f64::from(cols.div_ceil(plan.tile_n).saturating_mul(plan.tile_n))
+                * f64::from(groups);
+            let write_u = (padded_elems / elements.max(1.0)) * updates;
+            let vecs = updates / 16.0;
+            work.shared_bytes += write_u + updates;
+            work.control += vecs;
+            work.integer_operations += 6.0 * vecs;
+            if atomic {
+                work.quad_reductions += updates / 512.0;
+                work.l2_bytes += 2.0 * updates - scratch;
+            }
+            (bytes / (128.0 * 16.0), 2.0 * f64::from(ep.subtiles))
+        };
         if mode == PairMode::Ordered {
             // Ordered partial-plane split-K: each split writes its disjoint `[M, N]` FP32 plane
             // with plain non-atomic stores (zero memset, zero atomic reductions), and the finish
@@ -2666,14 +2684,7 @@ fn product_price<E>(
             work.device_bytes += updates - scratch;
             work.l2_bytes += updates - scratch;
             if let Some(ep) = hopper.filter(|_| req.kind.is_dense()) {
-                let padded_rows = f64::from(rows.div_ceil(plan.tile_m).saturating_mul(plan.tile_m));
-                let write_u = (padded_rows / f64::from(rows.max(1))) * updates;
-                let vecs = updates / 16.0;
-                work.shared_bytes += write_u + updates;
-                work.control += vecs;
-                work.integer_operations += 6.0 * vecs;
-                let coal_stores = bytes / (128.0 * 16.0);
-                let wg_bars = 2.0 * f64::from(ep.subtiles);
+                let (coal_stores, wg_bars) = add_hopper_smem_drain(&mut work, ep, false);
                 for chain in work.chains.iter_mut().filter(|c| c.products > 0.0 || c.mma_products > 0.0) {
                     chain.stores = coal_stores;
                     chain.store_bytes = bytes;
@@ -2751,19 +2762,7 @@ fn product_price<E>(
                 add_direct_reduction(&mut work, updates, scratch, Some(v));
                 (bytes / (128.0 * f64::from(v)), 0.0)
             } else if let Some(ep) = hopper.filter(|_| req.kind.is_tgmm() || req.kind.is_dense()) {
-                // A Hopper scratch pointer cannot carry a TMA map; both dense `Launch::Sums` and
-                // grouped TGMM coalesce 16B `red.global.add.v4.f32` through one 64-row SMEM box per WG
-                // (`emit_hopper_smem_coalesced_subtile_stores`), writing all padded tile rows in
-                // Phase A and syncing twice per subtile (`POST` + `NEXT`).
-                let padded_rows = f64::from(rows.div_ceil(plan.tile_m).saturating_mul(plan.tile_m));
-                let write_u = (padded_rows / f64::from(rows.max(1))) * updates;
-                let vecs = updates / 16.0;
-                work.quad_reductions += updates / 512.0;
-                work.shared_bytes += write_u + updates;
-                work.control += vecs;
-                work.integer_operations += 6.0 * vecs;
-                work.l2_bytes += 2.0 * updates - scratch;
-                (bytes / (128.0 * 16.0), 2.0 * f64::from(ep.subtiles))
+                add_hopper_smem_drain(&mut work, ep, true)
             } else {
                 work.global_reductions += updates / 128.0;
                 // Each group of four lanes owns eight adjacent columns,
@@ -3137,14 +3136,19 @@ pub(crate) fn ordered_split_count(
     if k_tiles < 2 {
         return 1;
     }
-    let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(req.n.div_ceil(plan.tile_n));
+    let tiles_n = req.n.div_ceil(plan.tile_n.saturating_mul(plan.blackwell_a_mcast_peers()));
+    let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(tiles_n);
     let out_steps = crate::codegen::gemm::plan::output_steps(
         req.dtype,
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
     );
-    let wave = (facts.multiprocessors / plan.cluster_ctas.max(1)).max(1);
+    let wave = crate::codegen::gemm::plan::blackwell_max_active_clusters(
+        facts.multiprocessors,
+        plan.cluster_ctas,
+    )
+    .max(1);
     rime_facts::work::split_parts(
         outputs,
         k_tiles,
@@ -3168,10 +3172,9 @@ fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
         )
     {
         let tiles_m = req.m.div_ceil(plan.tile_m);
-        let tiles_n = req.n.div_ceil(plan.tile_n);
+        let tiles_n = req.n.div_ceil(plan.tile_n.saturating_mul(plan.blackwell_a_mcast_peers()));
         let total_work = tiles_m.saturating_mul(tiles_n).saturating_mul(splits);
-        let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
-        let active_clusters = (plan.active_ctas / cta_div).max(1);
+        let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
         let (base, rem) = (k_tiles / splits, k_tiles % splits);
         let mut best = 0u32;
         for c in 0..active_clusters.min(total_work) {

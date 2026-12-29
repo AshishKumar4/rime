@@ -2139,19 +2139,26 @@ mod tests {
         for (req, hooks) in [(narrow, Hooks::default()), (GemmPlanRequest { epilogue: GemmEpilogue::Plain, ..narrow }, hooked)] {
             let planned = plan_stage4_gemm_pair(spec(req), b300, hooks).unwrap().expect("a split pair");
             let emitted = emit_stage4_gemm_pair(spec(req), b300, hooks).unwrap().expect("a split pair");
-            assert!(planned.sums.launch_plan.is_some_and(|plan| plan.splits > 1), "{:?}", planned.sums.launch_plan);
+            let splits = planned.sums.launch_plan.unwrap().splits;
+            assert!(splits > 1, "{:?}", planned.sums.launch_plan);
             assert_planned_gemm_matches_emitted("sums", &planned.sums, &emitted.sums);
             assert_planned_gemm_matches_emitted("finish", &planned.finish, &emitted.finish);
-            assert_eq!(emitted.scratch_bytes, 64 * 2048 * 4);
+            let planes = if emitted.zero_scratch { 1 } else { u64::from(splits) };
+            assert_eq!(emitted.scratch_bytes, planes * 64 * 2048 * 4);
         }
-        let whole = [
+        for req in [
             GemmPlanRequest { m: 16384, n: 4096, ..narrow },
             GemmPlanRequest { requested_splits: 1, ..narrow },
-            GemmPlanRequest { output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain, ..narrow },
-        ];
-        for req in whole {
+        ] {
             assert!(plan_stage4_gemm_pair(spec(req), b300, Hooks::default()).unwrap().is_none(), "{req:?}");
         }
+        let plain_f32 = GemmPlanRequest { output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain, ..narrow };
+        assert!(
+            plan_stage4_gemm_pair(spec(plain_f32), b300, Hooks::default())
+                .unwrap()
+                .is_none_or(|p| p.pair_mode() == crate::codegen::cost::PairMode::Ordered),
+            "plain F32 must never emit an atomic split pair"
+        );
     }
 
     /// A split pair's two launches run (row: two-launch split-K): a bf16 product of 128 rows by 128 columns over a depth of
@@ -2617,25 +2624,9 @@ mod tests {
                     .iter()
                     .enumerate()
                     .map(|(index, p)| {
-                        let tma = |buf_idx: usize, rows: usize| {
-                            let exp = kernel
-                                .formal_abi
-                                .tma_expectations
-                                .iter()
-                                .find(|t| usize::from(t.param_index) == index)
-                                .expect("tma expectation");
-                            ParamVal::Tma2d {
-                                buf: buf_idx,
-                                rows: rows as u32,
-                                cols: k as u32,
-                                box_rows: exp.box_dim[1],
-                                box_cols: exp.box_dim[0],
-                                elem_bytes: 2,
-                            }
-                        };
                         let val = match p.name.as_str() {
-                            "tmap_a" => tma(0, m),
-                            "tmap_b" => tma(1, n),
+                            "tmap_a" => tma_in_bound(kernel, index, 0, m as u32, k as u32, 2),
+                            "tmap_b" => tma_in_bound(kernel, index, 1, n as u32, k as u32, 2),
                             "p_sums" => ParamVal::Buf(2),
                             "p_acc_in" => ParamVal::Buf(acc_idx.expect("acc_idx")),
                             "p_out" => ParamVal::Buf(out_idx),
@@ -2649,6 +2640,81 @@ mod tests {
                     .collect();
                 run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, bufs)
             };
+
+            let assert_has_v4_store = |k: &GeneratedKernel| {
+                let stmts = k.module.kernels[0].body.stmts().expect("typed sums PTX");
+                assert!(
+                    stmts.iter().any(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Store {
+                                space: crate::codegen::inst::Space::Global,
+                                src,
+                                ..
+                            },
+                            ..
+                        } if src.len() == 4
+                    )),
+                    "Hopper ordered sums must coalesce into 16B st.global.v4.b32"
+                );
+            };
+            let cancel_inputs = |m: usize, n: usize, k: usize| {
+                let mut a = vec![0.0f32; m * k];
+                let mut b = vec![0.0f32; n * k];
+                for r in 0..m {
+                    a[r * k] = 4096.0;
+                    a[r * k + 64] = 1.0;
+                    a[r * k + 128] = -4096.0;
+                    a[r * k + 192] = 1.0;
+                }
+                for c in 0..n {
+                    b[c * k] = 4096.0;
+                    b[c * k + 64] = 1.0;
+                    b[c * k + 128] = 4096.0;
+                    b[c * k + 192] = 1.0;
+                }
+                (bf16_bytes(&a), bf16_bytes(&b))
+            };
+
+            // 0. Pinned Hopper 2×1 cluster B-multicast ordered split pair (`M=512, N=64, K=256`,
+            //    `tile=256×64×64`, `S=4`, `stages=3` -> 8 work items across 2 clusters = 4 steps/cluster):
+            //    must admit `stages=3` (cluster stride = `active_ctas / cluster_ctas = 2`, not 4),
+            //    emit 16B `st.global.v4.b32` with zero atomics, and produce bit-exact `[2^24, 1, -2^24, 1] -> 1.0`.
+            if sm == TargetSm::Sm90a {
+                let (m, n, k, splits) = (512usize, 64usize, 256usize, 4u32);
+                let base_spec = make(sm, m as u32, n as u32, k as u32, GemmOutputDType::F32, GemmEpilogue::Plain, splits);
+                let mcast_spec = Stage4GemmSpec {
+                    req: GemmPlanRequest {
+                        requested_tile_m: 256,
+                        requested_tile_n: 64,
+                        requested_tile_k: 64,
+                        requested_stages: 3,
+                        ..base_spec.req
+                    },
+                    ..base_spec
+                };
+                let planned = plan_stage4_gemm_pair_for(mcast_spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("Hopper 2x1 cluster ordered pair with stages=3 must plan");
+                let lp = planned.sums.launch_plan.unwrap();
+                assert_eq!((lp.tile_m, lp.cluster_ctas, lp.stages, lp.active_ctas), (256, 2, 3, 4));
+                let pair = emit_stage4_gemm_pair_for(mcast_spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("Hopper 2x1 cluster ordered pair must emit");
+                assert_no_atomics(&pair.sums);
+                assert_has_v4_store(&pair.sums);
+                let (a_bytes, b_bytes) = cancel_inputs(m, n, k);
+                let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
+                let sums_res = run_ordered(&pair.sums, m, n, k, 2, None, vec![a_bytes.clone(), b_bytes.clone(), dirty_sums]);
+                let fin_res = run_ordered(
+                    &pair.finish, m, n, k, 3, None,
+                    vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), vec![0u8; m * n * 4]],
+                );
+                let got = read_f32s(&fin_res.buffers[3]);
+                for (idx, &val) in got.iter().enumerate() {
+                    assert_eq!(val.to_bits(), 1.0f32.to_bits(), "Hopper 2x1 ordered idx={idx}: got={val}");
+                }
+            }
 
             // 1. Order-sensitive cancellation witness across 4 splits (`K=256`, `tile_k=64`):
             //    planes hold `[2^24, 1.0, -2^24, 1.0]`. Exact ascending FP32 reduction evaluates
@@ -2676,49 +2742,22 @@ mod tests {
                 assert_eq!(pair.pair_mode(), crate::codegen::cost::PairMode::Ordered);
                 assert_no_atomics(&pair.sums);
                 if sm == TargetSm::Sm90a {
-                    let stmts = pair.sums.module.kernels[0].body.stmts().expect("typed sums PTX");
-                    assert!(
-                        stmts.iter().any(|s| matches!(
-                            s,
-                            crate::codegen::inst::PtxStmt::Op {
-                                inst: crate::codegen::inst::PtxInst::Store {
-                                    space: crate::codegen::inst::Space::Global,
-                                    src,
-                                    ..
-                                },
-                                ..
-                            } if src.len() == 4
-                        )),
-                        "Hopper ordered sums must coalesce into 16B st.global.v4.b32"
-                    );
+                    assert_has_v4_store(&pair.sums);
                 }
                 assert_eq!(pair.scratch_bytes, (splits as u64) * (m as u64) * (n as u64) * 4);
-                let mut a = vec![0.0f32; m * k];
-                let mut b = vec![0.0f32; n * k];
-                for r in 0..m {
-                    a[r * k] = 4096.0;
-                    a[r * k + 64] = 1.0;
-                    a[r * k + 128] = -4096.0;
-                    a[r * k + 192] = 1.0;
-                }
-                for c in 0..n {
-                    b[c * k] = 4096.0;
-                    b[c * k + 64] = 1.0;
-                    b[c * k + 128] = 4096.0;
-                    b[c * k + 192] = 1.0;
-                }
+                let (a_bytes, b_bytes) = cancel_inputs(m, n, k);
                 let init: Vec<f32> = (0..m * n).map(|i| if accumulate { ((i % 7) as f32) * 0.5 } else { 0.0 }).collect();
                 let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
                 let sums_res = run_ordered(
                     &pair.sums, m, n, k, 2, None,
-                    vec![bf16_bytes(&a), bf16_bytes(&b), dirty_sums],
+                    vec![a_bytes.clone(), b_bytes.clone(), dirty_sums],
                 );
                 let (fin_out_idx, acc_idx, fin_bufs) = if !accumulate {
-                    (3, None, vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), vec![0u8; m * n * 4]])
+                    (3, None, vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), vec![0u8; m * n * 4]])
                 } else if aliased {
-                    (3, Some(3), vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), f32_bytes(&init)])
+                    (3, Some(3), vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), f32_bytes(&init)])
                 } else {
-                    (4, Some(3), vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), f32_bytes(&init), vec![0u8; m * n * 4]])
+                    (4, Some(3), vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), f32_bytes(&init), vec![0u8; m * n * 4]])
                 };
                 let fin_res = run_ordered(&pair.finish, m, n, k, fin_out_idx, acc_idx, fin_bufs);
                 let got = read_f32s(&fin_res.buffers[fin_out_idx]);
