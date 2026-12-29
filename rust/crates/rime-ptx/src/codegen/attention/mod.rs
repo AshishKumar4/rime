@@ -11857,6 +11857,28 @@ pub(crate) mod tests {
     fn key_bits_word_count_and_fp8_kv_paged_decode_audit_cleanly() {
         use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
+        let base_spec = AttentionCodegenSpec {
+            symbol: String::new(),
+            target_sm: TargetSm::Sm80,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 256,
+            value_dim: 256,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 8,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
         for sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
             for dir in [AttentionDirection::Forward, AttentionDirection::BackwardDkvDq] {
                 let (block_q, block_kv) = match (sm, dir) {
@@ -11868,28 +11890,15 @@ pub(crate) mod tests {
                     symbol: format!("rime_attn_bits_any_{sm:?}_{dir:?}"),
                     target_sm: sm,
                     direction: dir,
-                    dtype: MmaDType::Bf16,
                     block_q,
                     block_kv,
-                    head_dim: 256,
-                    value_dim: 256,
-                    stages: 2,
-                    cluster_ctas: 1,
-                    allow_nonportable_cluster: false,
-                    uses_cta_group_2: false,
-                    uses_pdl: false,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    gqa_ratio: 8,
-                    swizzle: SwizzleMode::B128,
                     surface: AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
                         spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
                         ..AttentionSurface::default()
                     },
-                    kv_splits: 1,
-                    packed_heads: 1,
+                    ..base_spec.clone()
                 };
                 let emitted = emit_attention_ptx(&spec).unwrap();
                 if sm == TargetSm::Sm103a && dir == AttentionDirection::BackwardDkvDq {
@@ -11932,21 +11941,7 @@ pub(crate) mod tests {
                 let fp8_paged = AttentionCodegenSpec {
                     symbol: format!("rime_attn_fp8_kv_{sm:?}_sp{kv_splits}_st{stages}"),
                     target_sm: sm,
-                    direction: AttentionDirection::Forward,
-                    dtype: MmaDType::Bf16,
-                    block_q: 64,
-                    block_kv: 64,
-                    head_dim: 256,
-                    value_dim: 256,
                     stages,
-                    cluster_ctas: 1,
-                    allow_nonportable_cluster: false,
-                    uses_cta_group_2: false,
-                    uses_pdl: false,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    gqa_ratio: 8,
-                    swizzle: SwizzleMode::B128,
                     surface: AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
@@ -11961,6 +11956,7 @@ pub(crate) mod tests {
                     },
                     kv_splits,
                     packed_heads: 8,
+                    ..base_spec.clone()
                 };
                 emit_attention_ptx(&fp8_paged)
                     .unwrap_or_else(|e| panic!("fp8 paged {sm:?} sp={kv_splits} st={stages}: {e}"));
@@ -11972,11 +11968,26 @@ pub(crate) mod tests {
         }
 
         // `CodeScales::Block32` vectorized scale gathers (`align ∈ {2, 4, 8}`) preserve 1-byte ABI
-        // starts across Ampere/Hopper/Blackwell and match FP64 truth for both aligned and +1B-shifted
-        // scale pointers (proving both the vectorized path and byte fallback).
+        // starts across Ampere/Hopper/Blackwell and match FP64 truth bit-for-bit across aligned and
+        // +1B-shifted scale pointers (proving both the vectorized path and byte fallback).
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid_3d,
             s32_bytes,
+        };
+        let make_fwd = |symbol: String,
+                        target_sm: TargetSm,
+                        (head_dim, value_dim, stages): (u32, u32, u32),
+                        swizzle: SwizzleMode,
+                        surface: AttentionSurface| AttentionCodegenSpec {
+            symbol,
+            target_sm,
+            head_dim,
+            value_dim,
+            stages,
+            gqa_ratio: 1,
+            swizzle,
+            surface,
+            ..base_spec.clone()
         };
         let fp8_e4m3_to_f64 = |b: u8| -> f64 {
             let sign = if (b & 0x80) != 0 { -1.0 } else { 1.0 };
@@ -11990,38 +12001,19 @@ pub(crate) mod tests {
         };
         for (hd, dv) in [(128u32, 64u32), (256u32, 256u32)] {
             for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
-                let spec = AttentionCodegenSpec {
-                    symbol: format!("rime_test_block32_{hd}_{dv}_{sm:?}"),
-                    target_sm: sm,
-                    direction: AttentionDirection::Forward,
-                    dtype: MmaDType::Bf16,
-                    block_q: 64,
-                    block_kv: 64,
-                    head_dim: hd,
-                    value_dim: dv,
-                    stages: if hd == 256 && sm == TargetSm::Sm80 { 1 } else { 2 },
-                    cluster_ctas: 1,
-                    allow_nonportable_cluster: false,
-                    uses_cta_group_2: false,
-                    uses_pdl: false,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    gqa_ratio: 1,
-                    swizzle: SwizzleMode::B128,
-                    surface: AttentionSurface {
-                        layout: AttentionLayout::Bhsd,
-                        heads: 1,
-                        cache: Some(KeyCache {
-                            pages: None,
-                            sources: false,
-                            partials: false,
-                            codes: Some(Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 }),
-                        }),
-                        ..AttentionSurface::default()
-                    },
-                    kv_splits: 1,
-                    packed_heads: 1,
+                let stages = if hd == 256 && sm == TargetSm::Sm80 { 1 } else { 2 };
+                let surface = AttentionSurface {
+                    layout: AttentionLayout::Bhsd,
+                    heads: 1,
+                    cache: Some(KeyCache {
+                        pages: None,
+                        sources: false,
+                        partials: false,
+                        codes: Some(Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 }),
+                    }),
+                    ..AttentionSurface::default()
                 };
+                let spec = make_fwd(format!("rime_test_block32_{hd}_{dv}_{sm:?}"), sm, (hd, dv, stages), SwizzleMode::B128, surface);
                 let emitted = emit_attention_ptx(&spec)
                     .unwrap_or_else(|e| panic!("block32 {hd}x{dv} {sm:?}: {e}"));
                 let abi = &emitted.formal_abi;
@@ -12047,10 +12039,10 @@ pub(crate) mod tests {
                     let q_f32: Vec<f32> = (0..sq * hdu)
                         .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.08)))
                         .collect();
-                    let q_bytes: Vec<u8> = q_f32.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect();
-                    // Finite non-NaN E4M3 codes (0x20..0x5F) + E8M0 scale exponents (124..130).
-                    let k_codes: Vec<u8> = (0..cap * hdu).map(|i| (0x20 + ((i * 5 + 3) % 48) as u8) | if i % 3 == 0 { 0x80 } else { 0 }).collect();
-                    let v_codes: Vec<u8> = (0..cap * dvu).map(|i| (0x20 + ((i * 11 + 1) % 48) as u8) | if i % 2 == 0 { 0x80 } else { 0 }).collect();
+                    let q_bytes = bf16_bytes(&q_f32);
+                    // Finite non-NaN E4M3 codes (0x18..0x37, ±0.0625..1.875) + E8M0 exponents (124..129).
+                    let k_codes: Vec<u8> = (0..cap * hdu).map(|i| (0x18 + ((i * 5 + 3) % 32) as u8) | if i % 3 == 0 { 0x80 } else { 0 }).collect();
+                    let v_codes: Vec<u8> = (0..cap * dvu).map(|i| (0x18 + ((i * 11 + 1) % 32) as u8) | if i % 2 == 0 { 0x80 } else { 0 }).collect();
                     let k_exp: Vec<u8> = (0..cap * (hdu / 32)).map(|i| 124 + ((i * 3 + 1) % 6) as u8).collect();
                     let v_exp: Vec<u8> = (0..cap * (dvu / 32)).map(|i| 124 + ((i * 5 + 2) % 6) as u8).collect();
                     let decode_row = |codes: &[u8], exps: &[u8], row: usize, w: usize| -> Vec<f64> {
@@ -12103,6 +12095,7 @@ pub(crate) mod tests {
                             None,
                         )
                         .unwrap_or_else(|e| panic!("block32 {hd}x{dv} eval_launch: {e}"));
+                    let mut out_bytes: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
                     for shift in [0usize, 1usize] {
                         let mut k_exp_buf = vec![0xFFu8; shift];
                         k_exp_buf.extend_from_slice(&k_exp);
@@ -12142,13 +12135,17 @@ pub(crate) mod tests {
                         );
                         let got = read_bf16s(&res.buffers[3]);
                         assert_eq!(got.len(), ref_o.len());
-                        let mut max_err = 0.0f64;
                         for (i, (&g, &r)) in got.iter().zip(&ref_o).enumerate() {
                             assert!(g.is_finite(), "block32 {hd}x{dv} shift={shift} O[{i}] non-finite: {g}");
-                            max_err = max_err.max((f64::from(g) - r).abs());
+                            let tol = 2e-2 * r.abs().max(1.0);
+                            assert!(
+                                (f64::from(g) - r).abs() < tol,
+                                "block32 {hd}x{dv} shift={shift} O[{i}] got={g} ref={r} tol={tol}"
+                            );
                         }
-                        assert!(max_err < 2e-2, "block32 {hd}x{dv} shift={shift} max_err={max_err}");
+                        out_bytes[shift] = res.buffers[3];
                     }
+                    assert_eq!(out_bytes[0], out_bytes[1], "block32 {hd}x{dv}: aligned and +1B-shifted outputs must match bit-for-bit");
                 }
             }
         }
@@ -12161,38 +12158,18 @@ pub(crate) mod tests {
             let (sq, d, rot, half) = (4usize, 96usize, 64usize, 32usize);
             let eps = 1e-5f32;
             let scale_log2e = (1.0 / (d as f64).sqrt() * std::f64::consts::LOG2_E) as f32;
-            let spec = AttentionCodegenSpec {
-                symbol: "rime_test_sm120a_d96_unswizzled_prologue".into(),
-                target_sm: TargetSm::Sm120a,
-                direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
-                block_q: 64,
-                block_kv: 64,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: 1,
-                swizzle: SwizzleMode::None,
-                surface: AttentionSurface {
-                    layout: AttentionLayout::Bhsd,
-                    heads: 1,
-                    query_prologue: Some(QueryPrologue {
-                        norm_eps: Some(eps.to_bits()),
-                        rope: Some(Rope { rotary_dim: rot as u32, interleaved: false, trailing: false, rows: false }),
-                        rope_first: false,
-                        keeps: true,
-                    }),
-                    ..AttentionSurface::default()
-                },
-                kv_splits: 1,
-                packed_heads: 1,
+            let surface = AttentionSurface {
+                layout: AttentionLayout::Bhsd,
+                heads: 1,
+                query_prologue: Some(QueryPrologue {
+                    norm_eps: Some(eps.to_bits()),
+                    rope: Some(Rope { rotary_dim: rot as u32, interleaved: false, trailing: false, rows: false }),
+                    rope_first: false,
+                    keeps: true,
+                }),
+                ..AttentionSurface::default()
             };
+            let spec = make_fwd("rime_test_sm120a_d96_unswizzled_prologue".into(), TargetSm::Sm120a, (d as u32, d as u32, 2), SwizzleMode::None, surface);
             let emitted = emit_attention_ptx(&spec).expect("sm120a d96 unswizzled prologue must emit");
             let q_host: Vec<f32> = (0..sq * d)
                 .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 5) % 19) as f32 - 9.0) * 0.1)))

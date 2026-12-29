@@ -747,14 +747,9 @@ fn emit_d_row_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
 /// `lse_tail`) shared by Hopper WGMMA and Ampere/Ada/SM120 `mma.sync` backward: computes `%rd_off` once,
 /// issues all 4–6 predicated global loads back-to-back (`[%rd_ptr]` and `[%rd_ptr + 32]`), and normalizes
 /// absent `-inf` LSE only after every load is in flight (or defers normalization when `!normalize_now`).
+/// When `load_bases` is true (Hopper), reloads each pointer sequentially into `%rd_ptr` so only one 64-bit
+/// base register is live at a time under tight `setmaxnreg` budgets.
 fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, load_bases: bool, normalize_now: bool) {
-    if load_bases {
-        body.extend([
-            "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
-            "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
-        ]);
-        emit_d_rows_base(body, spec);
-    }
     body.extend([
         "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
@@ -770,26 +765,27 @@ fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
         "setp.lt.u32 %p_m2, %r_q_tok1, %r_seq_q;".into(),
     ]);
     surface::emit_stats_row_offset(body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
-    body.extend([
-        "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-        "@%p_in_row ld.global.f32 %f_lse0, [%rd_ptr];".into(),
-        "@%p_m2 ld.global.f32 %f_lse1, [%rd_ptr + 32];".into(),
-    ]);
-    if !spec.delta_walks() {
+    let load_pair = |body: &mut Vec<String>, param: Option<&str>, base_reg: &str, (dst0, dst1): (&str, &str)| {
+        if let Some(param) = param {
+            body.extend([
+                format!("ld.param.u64 %rd_ptr, [{param}];"),
+                "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into(),
+                "add.u64 %rd_ptr, %rd_ptr, %rd_off;".into(),
+            ]);
+        } else {
+            body.push(format!("add.u64 %rd_ptr, {base_reg}, %rd_off;"));
+        }
         body.extend([
-            "add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(),
-            "@%p_in_row ld.global.f32 %f_drow0, [%rd_ptr];".into(),
-            "@%p_m2 ld.global.f32 %f_drow1, [%rd_ptr + 32];".into(),
+            format!("@%p_in_row ld.global.f32 {dst0}, [%rd_ptr];"),
+            format!("@%p_m2 ld.global.f32 {dst1}, [%rd_ptr + 32];"),
         ]);
+    };
+    load_pair(body, load_bases.then_some("ptr_lse"), "%rd_lse_base", ("%f_lse0", "%f_lse1"));
+    if !spec.delta_walks() {
+        load_pair(body, load_bases.then_some("ptr_d_row"), "%rd_drow_base", ("%f_drow0", "%f_drow1"));
     }
     if spec.keeps_tail() {
-        body.extend([
-            "ld.param.u64 %rd_lse_tail, [ptr_lse_tail];".into(),
-            "cvta.to.global.u64 %rd_lse_tail, %rd_lse_tail;".into(),
-            "add.u64 %rd_lse_tail, %rd_lse_tail, %rd_off;".into(),
-            "@%p_in_row ld.global.f32 %f_lse_tail0, [%rd_lse_tail];".into(),
-            "@%p_m2 ld.global.f32 %f_lse_tail1, [%rd_lse_tail + 32];".into(),
-        ]);
+        load_pair(body, Some("ptr_lse_tail"), "", ("%f_lse_tail0", "%f_lse_tail1"));
     }
     if normalize_now {
         emit_normalize_lse(body, "%f_lse0", "%p_in_row");
@@ -8780,7 +8776,7 @@ fn emit_hopper_bwd_phase1_p(
     tile_kv: u32,
     kv_base_reg: &str,
     cached_key_ids_off: Option<u32>,
-    normalize_lse: bool,
+    negate_lse_in_place: bool,
 ) {
     let part = tile_kv / grid.cols;
     let s_groups = part / 8;
@@ -8797,12 +8793,9 @@ fn emit_hopper_bwd_phase1_p(
         surface::emit_row_terms(body, spec, slot);
         surface::emit_span_bits(body, spec, slot, "%r_kv_w", Some("%r_kv_col"));
     }
-    if normalize_lse {
-        emit_normalize_lse(body, "%f_lse0", "%p_in_row");
-        emit_normalize_lse(body, "%f_lse1", "%p_m2");
-    }
-    if fuse_lse {
-        body.extend(["neg.f32 %f_neg_lse0, %f_lse0;".into(), "neg.f32 %f_neg_lse1, %f_lse1;".into()]);
+    if fuse_lse && negate_lse_in_place {
+        // Negate `%f_lse0/1` in place so `fma.rn` needs zero extra live FP32 registers under 232-reg Hopper caps.
+        body.extend(["neg.f32 %f_lse0, %f_lse0;".into(), "neg.f32 %f_lse1, %f_lse1;".into()]);
     }
     let emit_probs = |body: &mut Vec<String>, cut: bool| {
         for g in 0..s_groups {
@@ -8819,14 +8812,14 @@ fn emit_hopper_bwd_phase1_p(
                         emit_bwd_key_id(body, spec, "%r_kv_tok", cached_key_ids_off);
                     }
                 }
-                for (q_reg, slot, idx, lse_reg, neg_lse_reg) in [
-                    ("%r_q_tok", "0", top_r, "%f_lse0", "%f_neg_lse0"),
-                    ("%r_q_tok1", "1", bot_r, "%f_lse1", "%f_neg_lse1"),
+                for (q_reg, slot, idx, lse_reg) in [
+                    ("%r_q_tok", "0", top_r, "%f_lse0"),
+                    ("%r_q_tok1", "1", bot_r, "%f_lse1"),
                 ] {
                     if !cut {
                         let dst = format!("%f_s{idx}");
                         if fuse_lse {
-                            body.push(format!("fma.rn.f32 {dst}, {dst}, %f_scale, {neg_lse_reg};"));
+                            body.push(format!("fma.rn.f32 {dst}, {dst}, %f_scale, {lse_reg};"));
                         } else {
                             body.push(format!("mul.rn.f32 {dst}, {dst}, %f_scale;"));
                             surface::emit_bias(body, spec, slot, "%r_kv_tok", &dst);
@@ -8836,15 +8829,17 @@ fn emit_hopper_bwd_phase1_p(
                         body.push(format!("{ex2} {dst}, {dst};"));
                         continue;
                     }
-                    if fuse_lse {
-                        body.push(format!("fma.rn.f32 %f_p_val, %f_s{idx}, %f_scale, {neg_lse_reg};"));
-                    } else {
+                    if !fuse_lse {
                         body.push(format!("mul.rn.f32 %f_s{idx}, %f_s{idx}, %f_scale;"));
                         surface::emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{idx}"));
-                        body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
                     }
                     emit_score_mask_pred(body, spec, (q_reg, q_reg), "%r_kv_tok");
                     surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
+                    if fuse_lse {
+                        body.push(format!("fma.rn.f32 %f_p_val, %f_s{idx}, %f_scale, {lse_reg};"));
+                    } else {
+                        body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
+                    }
                     surface::emit_lse_tail(body, spec, slot, "%f_p_val");
                     body.push(format!("{ex2} %f_p_val, %f_p_val;"));
                     body.push(format!("selp.f32 %f_s{idx}, %f_p_val, 0f00000000, %p_mask;"));
@@ -9583,6 +9578,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     };
     if keys_walk {
         load_stats(&mut body, true);
+        if fast_softmax && spec.surface.bias.is_none() {
+            body.extend(["neg.f32 %f_lse0, %f_lse0;".into(), "neg.f32 %f_lse1, %f_lse1;".into()]);
+        }
         convert_halves(&mut body, "HELD");
         for slot in ["0", "1"] {
             surface::emit_row_terms(&mut body, spec, slot);
@@ -10152,7 +10150,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 "wgmma.wait_group.sync.aligned 1;".into()
             });
             if !keys_walk {
-                load_stats(body, false);
+                load_stats(body, true);
             }
             body.extend([
                 "ld.param.f32 %f_scale, [scale_log2e];".into(),
