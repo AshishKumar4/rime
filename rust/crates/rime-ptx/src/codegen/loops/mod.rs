@@ -967,7 +967,7 @@ pub fn emit_planned(
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
-    let written = write::write(&loops, facts.target_sm, parallel)?;
+    let written = write::write(&loops, &facts, parallel)?;
     let threads = threads(written.steps);
     let buffers = Buffers {
         inputs: &loops.inputs,
@@ -1147,7 +1147,7 @@ pub fn emit_phases_planned(
     if inputs.len() + outputs.len() + scalars.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
-    let written = write::write_phases(&simple, facts.target_sm, parallel)?;
+    let written = write::write_phases(&simple, &facts, parallel)?;
     // One block, so that a barrier is all a phase waits at.
     let threads = threads(written.steps);
     if written.steps > threads {

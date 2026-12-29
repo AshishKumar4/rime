@@ -7380,54 +7380,54 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
         let keep_bc = la.beside(lb_bc, &[0]);
         assert_eq!(keep_bc.parts.len(), 2, "Bitcast(Load) pure copy part must stay separate for assembly elision");
 
-        // Alignment-sensitive mixed-width pairs on `[1024, 12]`:
-        // - F32 (`lanes = 4`, 16B `v4.b32`) + BF16 (`lanes = 4`, 8B `v2.b32`) NOW merge into 1 part
-        //   without degrading F32 vectorization;
-        // - F32 (`lanes = 4`, 16B `v4.b32`) + F64 (`lanes = 2`, 16B `v2.b64`) must stay separate so
-        //   F32 does not drop from 4-wide to 2-wide.
-        let mdims = vec![1024, 12];
-        let mat = rime_xla::loops::Index::ravel(&[rime_xla::loops::Index::dim(0), rime_xla::loops::Index::dim(1)], &mdims);
-        let bias_at = rime_xla::loops::Index::dim(1);
-        let bx = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 1024 * 12 };
-        let bbias = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 12 };
-        let lf32 = rime_xla::loops::Loops {
-            inputs: vec![bx, bbias],
-            outputs: vec![bx],
-            parts: vec![rime_xla::loops::Part {
-                dims: mdims.clone(),
-                nodes: vec![
-                    rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
-                    rime_xla::loops::Node::Load { input: 1, at: bias_at.clone() },
-                    rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Add, 0, 1),
-                ],
-                fold: None,
-                stores: vec![rime_xla::loops::Store { output: 0, at: mat.clone(), of: 2, when: None, by: None, unique: false }],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
+        // Alignment-sensitive mixed-width pairs:
+        // - `[1024, 12]` F32 (`lanes = 4`, 16B `v4.b32`) + BF16 (`lanes = 4`, 8B `v2.b32`) NOW
+        //   merge into 1 part without degrading F32 vectorization;
+        // - `[1024, 6]` F32 (`lanes = 2`, 8B `v2.b32`) + U8 (`6 % 4 != 0`, cannot store even 4B
+        //   `b32`) must stay separate so F32 does not drop to scalar.
+        let make_pair = |cols: u64, out_ty: rime_xla::loops::Ty| {
+            let mdims = vec![1024, cols];
+            let mat = rime_xla::loops::Index::ravel(&[rime_xla::loops::Index::dim(0), rime_xla::loops::Index::dim(1)], &mdims);
+            let bias_at = rime_xla::loops::Index::dim(1);
+            let bx = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 1024 * cols };
+            let bbias = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: cols };
+            let lf32 = rime_xla::loops::Loops {
+                inputs: vec![bx, bbias],
+                outputs: vec![bx],
+                parts: vec![rime_xla::loops::Part {
+                    dims: mdims.clone(),
+                    nodes: vec![
+                        rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
+                        rime_xla::loops::Node::Load { input: 1, at: bias_at.clone() },
+                        rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Add, 0, 1),
+                    ],
+                    fold: None,
+                    stores: vec![rime_xla::loops::Store { output: 0, at: mat.clone(), of: 2, when: None, by: None, unique: false }],
+                }],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            };
+            let lother = rime_xla::loops::Loops {
+                inputs: vec![bx, bbias],
+                outputs: vec![rime_xla::loops::Buffer { ty: out_ty, count: 1024 * cols }],
+                parts: vec![rime_xla::loops::Part {
+                    dims: mdims,
+                    nodes: vec![
+                        rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
+                        rime_xla::loops::Node::Load { input: 1, at: bias_at },
+                        rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Subtract, 0, 1),
+                        rime_xla::loops::Node::Convert(out_ty, 2),
+                    ],
+                    fold: None,
+                    stores: vec![rime_xla::loops::Store { output: 0, at: mat, of: 3, when: None, by: None, unique: false }],
+                }],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            };
+            lf32.beside(lother, &[0, 1])
         };
-        let make_cast_sub = |out_ty: rime_xla::loops::Ty| rime_xla::loops::Loops {
-            inputs: vec![bx, bbias],
-            outputs: vec![rime_xla::loops::Buffer { ty: out_ty, count: 1024 * 12 }],
-            parts: vec![rime_xla::loops::Part {
-                dims: mdims.clone(),
-                nodes: vec![
-                    rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
-                    rime_xla::loops::Node::Load { input: 1, at: bias_at.clone() },
-                    rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Subtract, 0, 1),
-                    rime_xla::loops::Node::Convert(out_ty, 2),
-                ],
-                fold: None,
-                stores: vec![rime_xla::loops::Store { output: 0, at: mat.clone(), of: 3, when: None, by: None, unique: false }],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        };
-        let merged_vec = lf32.clone().beside(make_cast_sub(rime_xla::loops::Ty::Bf16), &[0, 1]);
-        assert_eq!(merged_vec.parts.len(), 1, "[1024,12] F32+BF16 both vectorize at lanes=4 (16B+8B) and merge");
-
-        let keep_vec = lf32.beside(make_cast_sub(rime_xla::loops::Ty::F64), &[0, 1]);
-        assert_eq!(keep_vec.parts.len(), 2, "[1024,12] F32+F64 with broadcast bias must stay separate to keep F32 lanes=4");
+        assert_eq!(make_pair(12, rime_xla::loops::Ty::Bf16).parts.len(), 1, "[1024,12] F32+BF16 both vectorize at lanes=4 (16B+8B) and merge");
+        assert_eq!(make_pair(6, rime_xla::loops::Ty::U8).parts.len(), 2, "[1024,6] F32+U8 with broadcast bias must stay separate to keep F32 lanes=2");
     }
 
     // 1b. Broadcast SFU gates (`F32 Logistic` and `Bf16 Exp` on `[128, 32]` expanded to

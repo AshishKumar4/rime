@@ -2097,7 +2097,7 @@ fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
 /// non-coalescable `[16, 17, 4]` / `[16, 17, 12]` BF16 loops.
 #[test]
 fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parity() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp, Space};
     use crate::codegen::ir::PtxType;
 
     let count_global_mem = |loops: &Loops, target: TargetSm| -> (Vec<usize>, Vec<usize>) {
@@ -2716,8 +2716,9 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
     );
 
     // 8. Unrelated fold input pushing `fold_preissue_regs > reg_budget` (`BF16` `x` = 8 regs +
-    //    unrelated `F32` `u` = 16 regs = 24 > 16/21 across 4 turns at `lanes = 4`) disables fold
-    //    pre-issue while still keeping `FoldCache` for `x` (`8 <= 16`) with exact raw-byte parity.
+    //    unrelated `F32` `u` = 16 regs = 24 > 16/21 across 2 turns at `lanes = max(8, 4) = 8`)
+    //    disables fold pre-issue (first `mul.f32` appears before turn 1's loads) while still
+    //    keeping `FoldCache` for `x` (`8 <= 16`) with exact raw-byte parity.
     let mix_rows = 4u64;
     let mix_cols = 512u64;
     let mix_fold_at = Index::ravel(&[Index::dim(0), Index::dim(1)], &[mix_rows, mix_cols]);
@@ -2756,22 +2757,45 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
     };
     for target in TARGETS {
         let (loads, stores) = count_global_mem(&mix_loops, target);
-        // `lanes = 4`, 4 turns: `x` emits 4 `v2.b32` (width 2) loads in `fold` (0 in `then` via
-        // `FoldCache`), `u` emits 4 `v4.b32` (width 4) loads, and `y` emits 4 `v4.b32` stores.
-        assert_eq!(
-            loads.iter().filter(|&&w| w == 2).count(),
-            4,
-            "{target:?}: BF16+F32 D=512 must keep FoldCache for x (4 v2.b32 loads total), got {loads:?}"
-        );
+        // `lanes = 8`, 2 turns: `x` emits 2 `v4.b32` loads in `fold` (0 in `then` via `FoldCache`),
+        // `u` emits 4 `v4.b32` loads (2 per turn), zero `v2.b32` loads, and `y` emits 4 `v4.b32` stores.
         assert_eq!(
             loads.iter().filter(|&&w| w == 4).count(),
-            4,
-            "{target:?}: BF16+F32 D=512 must emit 4 v4.b32 loads for u, got {loads:?}"
+            6,
+            "{target:?}: BF16+F32 D=512 must keep FoldCache for x (6 v4.b32 loads total), got {loads:?}"
+        );
+        assert!(
+            !loads.contains(&2),
+            "{target:?}: BF16+F32 D=512 must vectorize at 16B v4.b32 (no v2.b32), got {loads:?}"
         );
         assert_eq!(
             stores.iter().filter(|&&w| w == 4).count(),
             4,
             "{target:?}: BF16+F32 D=512 must emit 4 v4.b32 stores, got {stores:?}"
+        );
+        // With `preissue_fold == false`, turn 0's arithmetic (`mul.f32`) begins before turn 1's
+        // `v4.b32` loads (<= 3 loads before first `mul.f32`, vs all 6 if pre-issued).
+        let k = emit(&mix_loops, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed PTX statements");
+        let mut v4_before_mul = 0usize;
+        let mut saw_mul = false;
+        for stmt in stmts {
+            if let PtxStmt::Op { inst, .. } = stmt {
+                match inst {
+                    PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. } if dst.len() == 4 => {
+                        v4_before_mul += 1;
+                    }
+                    PtxInst::Scalar { op: ScalarOp::MulF32, .. } => {
+                        saw_mul = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_mul && v4_before_mul <= 3,
+            "{target:?}: over-budget fold must disable preissue (first mul.f32 after <=3 v4 loads, got {v4_before_mul})"
         );
     }
     let mix_x_f: Vec<f32> = (0..(mix_rows * mix_cols) as usize)

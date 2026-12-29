@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
-use super::{Parallelism, StreamGrid, TargetSm};
+use super::{Parallelism, StreamGrid};
 use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -430,10 +430,9 @@ pub(super) struct Needs {
 }
 
 /// Per-thread 32-bit register budget reserved for register-resident warp-fold caching/preissue,
-/// derived from the target SM's full-occupancy register file (`(block_registers / resident_threads) / 2`).
-fn target_fold_reg_budget(target: TargetSm) -> u64 {
-    NvidiaTargetFacts::for_sm(target)
-        .map_or(16, |facts| u64::from(facts.block_registers / facts.resident_threads.max(1)) / 2)
+/// derived from the caller's target SM facts (`(block_registers / resident_threads) / 2`).
+fn fold_reg_budget(facts: &NvidiaTargetFacts) -> u64 {
+    u64::from(facts.block_registers / facts.resident_threads.max(1)) / 2
 }
 
 /// Live 16-bit half-register equivalents occupied by one loaded element of `ty` in `Body::load`:
@@ -496,7 +495,7 @@ struct FoldCache {
 
 pub(super) struct Body<'a> {
     pub(super) out: Writer,
-    target: TargetSm,
+    fold_reg_budget: u64,
     loops: &'a Loops,
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
@@ -648,7 +647,7 @@ fn part_counters_exceed_u32(part: &Part) -> bool {
         })
 }
 
-pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Result<Written, LoopsError> {
+pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
     let shares = distribution(loops, device);
     let (starts, steps) = laid_out(&shares)?;
     let threads = super::threads(steps);
@@ -660,7 +659,7 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
         (loops.inputs.len(), loops.outputs.len()),
         &loops.scalars,
         wide,
-        target,
+        facts,
     );
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -722,7 +721,7 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
 /// laid out from its first thread on, as `write` lays out those of one.
-pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelism) -> Result<Written, LoopsError> {
+pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
     let shares: Vec<_> = phases.phases.iter().map(|loops| distribution(loops, device)).collect();
     // Where each part's threads start in its phase, and how many the most of any phase takes.
     let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
@@ -741,7 +740,7 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
         (given.len(), stored.len()),
         &all_scalars,
         wide,
-        target,
+        facts,
     );
     let (kernel_inputs, kernel_outputs, kernel_scalars) = (body.inputs.clone(), body.outputs.clone(), body.scalars.clone());
     let thread = body.out.reg(Bank::B32);
@@ -809,9 +808,9 @@ impl<'a> Body<'a> {
         (inputs, outputs): (usize, usize),
         scalar_tys: &[Ty],
         wide: bool,
-        target: TargetSm,
+        facts: &NvidiaTargetFacts,
     ) -> (Self, Vec<String>) {
-        let mut out = Writer::new(target);
+        let mut out = Writer::new(facts.target_sm);
         let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
         let (inputs, outputs) = (named("in", inputs), named("out", outputs));
         let scalar_names = named("s", scalar_tys.len());
@@ -840,7 +839,7 @@ impl<'a> Body<'a> {
             .collect();
         let body = Self {
             out,
-            target,
+            fold_reg_budget: fold_reg_budget(facts),
             loops,
             inputs,
             outputs,
@@ -1125,7 +1124,7 @@ impl<'a> Body<'a> {
         if unrolled_turns > AHEAD {
             return None;
         }
-        let reg_budget = target_fold_reg_budget(self.target);
+        let reg_budget = self.fold_reg_budget;
         let fold_axis = part.dims.len();
         let fold_needs = needs_of(part, Some(fold_axis), true, lanes);
         let then_needs = needs_of(part, Some(then_first), false, then_lanes);
