@@ -1899,6 +1899,71 @@ pub(crate) fn finalize_stage4_plan_abi(
     )
 }
 
+fn evaluated_launches_seconds(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    launch_plans: &[Stage4LaunchPlan<'_>],
+    evaluated: &[XlaLaunch],
+    overrides: &[Option<f64>],
+) -> Option<u64> {
+    let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok()?;
+    let priced = rime_ptx::codegen::cost::priced_target(&facts).ok()?;
+    let mut total = 0.0f64;
+    for (idx, (stage, ev)) in launch_plans.iter().zip(evaluated).enumerate() {
+        for zr in stage.zeroed_scratch_regions {
+            total += rime_ptx::codegen::cost::zero_fill_seconds(zr.size_bytes, &facts, &priced);
+        }
+        if let Some(secs) = overrides.get(idx).copied().flatten().filter(|s| s.is_finite() && *s >= 0.0) {
+            total += secs;
+            continue;
+        }
+        for &ret_idx in &stage.formal_abi.zeroed_ret_indices {
+            let clear_bytes = ev.rets.get(usize::from(ret_idx))?.checked_byte_len()?;
+            total += rime_ptx::codegen::cost::zero_fill_seconds(clear_bytes, &facts, &priced);
+        }
+        let mut io_bytes = 0u64;
+        for buf in ev.args.iter().chain(&ev.rets) {
+            io_bytes = io_bytes.saturating_add(buf.checked_byte_len()?);
+        }
+        for span in &ev.scratch_spans {
+            let touches = u64::from(span.needs_initialized) + u64::from(span.writes_output);
+            io_bytes = io_bytes.saturating_add(span.size_bytes.saturating_mul(touches.max(1)));
+        }
+        let threads = stage
+            .formal_abi
+            .required_block
+            .iter()
+            .copied()
+            .fold(1u32, u32::saturating_mul)
+            .clamp(32, facts.max_threads_per_block);
+        let smem = stage.formal_abi.smem_bytes;
+        let programs = ev
+            .grid_dims
+            .iter()
+            .fold(1i64, |acc, &d| acc.saturating_mul(i64::from(d.max(1))));
+        let resident = rime_ptx::codegen::cost::attention_cta_resident(threads, smem, 0, &facts)
+            .min(facts.resident_blocks)
+            .max(1);
+        let bytes_f = io_bytes as f64;
+        let work = rime_facts::work::Work {
+            device_bytes: bytes_f,
+            l2_bytes: bytes_f,
+            shared_bytes: (programs as f64) * f64::from(smem),
+            kernels: 1.0,
+            ..rime_facts::work::Work::default()
+        };
+        total += rime_facts::work::launch_seconds(
+            &work,
+            programs,
+            &priced,
+            i64::from(resident),
+            f64::from(threads) / 32.0,
+            None,
+        );
+    }
+    crate::plan::canonical_seconds_bits(total)
+}
+
 /// General plan finalizer supporting declared scratch buffers and ordered multi-launch sequences,
 /// sharing the exact same per-launch ABI, scratch-span, alignment, and handoff validator as compile.
 #[allow(clippy::too_many_arguments)]
@@ -1908,6 +1973,36 @@ pub(crate) fn finalize_stage4_plan_launches(
     output_aliases: Vec<OutputAlias>,
     scratch_buffers: Vec<ScratchBufferSpec>,
     launch_plans: &[Stage4LaunchPlan<'_>],
+    backend_config: Vec<u8>,
+    digest_domain: &[u8],
+    composite_name: &str,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    finalize_stage4_plan_launches_with_prices(
+        req,
+        target_sm,
+        output_aliases,
+        scratch_buffers,
+        launch_plans,
+        &[],
+        backend_config,
+        digest_domain,
+        composite_name,
+        results_optional,
+    )
+}
+
+/// [`finalize_stage4_plan_launches`] with optional per-launch cost-model overrides: launches with
+/// `Some(seconds)` contribute their specialized quote (plus any `zeroed_scratch_regions` clear),
+/// while `None` launches price directly from `validate_stage4_launch_sequence`'s certified [`XlaLaunch`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_stage4_plan_launches_with_prices(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    output_aliases: Vec<OutputAlias>,
+    scratch_buffers: Vec<ScratchBufferSpec>,
+    launch_plans: &[Stage4LaunchPlan<'_>],
+    launch_price_overrides: &[Option<f64>],
     backend_config: Vec<u8>,
     digest_domain: &[u8],
     composite_name: &str,
@@ -1932,6 +2027,28 @@ pub(crate) fn finalize_stage4_plan_launches(
             .map_or(0, |m| m as usize + 1);
         let output_dims =
             derive_output_dims_from_launches(launch_plans, num_results, &req.operands);
+        // When results are omitted, never invent unknown output extents: price only if every launch
+        // supplies its own operand-determined quote (plus any declared scratch clear).
+        let seconds_bits = if launch_price_overrides.len() == launch_plans.len()
+            && launch_price_overrides.iter().all(|p| p.is_some_and(|s| s.is_finite() && s >= 0.0))
+        {
+            let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok();
+            let priced = facts.as_ref().and_then(|f| rime_ptx::codegen::cost::priced_target(f).ok());
+            let mut total = 0.0f64;
+            let mut ok = true;
+            for (stage, secs) in launch_plans.iter().zip(launch_price_overrides) {
+                for zr in stage.zeroed_scratch_regions {
+                    match (&facts, &priced) {
+                        (Some(f), Some(p)) => total += rime_ptx::codegen::cost::zero_fill_seconds(zr.size_bytes, f, p),
+                        _ => ok = false,
+                    }
+                }
+                total += secs.unwrap_or(0.0);
+            }
+            ok.then(|| crate::plan::canonical_seconds_bits(total)).flatten()
+        } else {
+            None
+        };
         let output_dims_json = Some(crate::plan::output_dims_to_json(&output_dims));
         return Ok(PlanResult {
             outcome: PlanOutcome::Accepted(RegionPlanResponse {
@@ -1948,10 +2065,11 @@ pub(crate) fn finalize_stage4_plan_launches(
             output_dims: Some(output_dims),
             gemm_launch: None,
             gemm_price: None,
+            seconds_bits,
         });
     }
 
-    if let Err(err) = validate_stage4_launch_sequence(
+    let evaluated = match validate_stage4_launch_sequence(
         target_sm,
         req.target.smem_per_block_optin,
         Some((req.target.driver_ptx_major, req.target.driver_ptx_minor)),
@@ -1963,13 +2081,17 @@ pub(crate) fn finalize_stage4_plan_launches(
         false,
         composite_name,
     ) {
-        return Ok(PlanResult::declined(format!(
-            "Stage 4 {composite_name} plan check declined: {err}"
-        )));
-    }
+        Ok(evaluated) => evaluated,
+        Err(err) => {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {composite_name} plan check declined: {err}"
+            )));
+        }
+    };
 
     let output_dims =
         derive_output_dims_from_launches(launch_plans, req.results.len(), &req.operands);
+    let seconds_bits = evaluated_launches_seconds(req, target_sm, launch_plans, &evaluated, launch_price_overrides);
 
     let backend_config = if scratch_buffers.is_empty() {
         backend_config
@@ -2032,6 +2154,7 @@ pub(crate) fn finalize_stage4_plan_launches(
         splits: None,
         gemm_launch: None,
         gemm_price: None,
+        seconds_bits,
     })
 }
 

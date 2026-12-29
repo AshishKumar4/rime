@@ -1448,14 +1448,34 @@ fn what_a_program_offloads_is_in_the_hosts_memory() {
     let (kept, on_device, _) = both(&program, &mut Random(5));
     near(&found, &on_device, &kept);
     assert!(offloaded.bytes() < kept.bytes(), "{} {}", offloaded.bytes(), kept.bytes());
-    // Writing out a scan can turn the stores into a chain of updates.
-    // Its pinned backing still stays outside the device arena.
+    // Writing out a scan can turn the stores into a chain of updates or forward
+    // each device slice directly to its producer, eliminating the `[4, 8, 16]`
+    // device stack. The offloaded `[4, 8, 16]` pinned backing stays outside the
+    // device workspace, while non-constant device temporaries stay inside it.
     for (compiled, on_host) in [(&offloaded, 1), (&kept, 0)] {
         let plan = crate::plan::of(compiled);
-        let roots = plan.tensors.iter().enumerate().filter(|(i,t)| t.storage == *i && t.used.is_some() && t.shape == [4, 8, 16]);
-        assert_eq!(roots.clone().filter(|(_, t)| t.memory_space == Space::PinnedHost).count(), on_host);
-        assert!(roots.clone().any(|(_, t)| t.in_workspace));
-        for (_, t) in roots { assert_eq!(t.in_workspace, t.memory_space == Space::Device); }
+        let temps = plan.tensors.iter().enumerate().filter(|&(i, t)| {
+            t.storage == i
+                && t.used.is_some()
+                && t.kind == "temporary"
+                && t.bytes > 0
+                && compiled.tensors[i].constant.is_none()
+        });
+        assert_eq!(
+            temps
+                .clone()
+                .filter(|(_, t)| t.memory_space == Space::PinnedHost && t.shape == [4, 8, 16])
+                .count(),
+            on_host,
+        );
+        assert_eq!(temps.clone().filter(|(_, t)| t.memory_space == Space::PinnedHost).count(), on_host);
+        if on_host == 0 {
+            assert_eq!(temps.clone().filter(|(_, t)| t.shape == [4, 8, 16]).count(), 0);
+        }
+        assert!(temps.clone().any(|(_, t)| t.in_workspace && t.shape == [8, 16]));
+        for (_, t) in temps {
+            assert_eq!(t.in_workspace, t.memory_space == Space::Device);
+        }
     }
 }
 
@@ -2157,18 +2177,12 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         let program = maker.returns(&[y]);
         let (compiled, found, want) = both_on(&program, &mut maker.random, b200_148);
         near(&found, &want, &compiled);
-        let names: BTreeSet<String> = compiled
-            .steps
-            .iter()
-            .filter_map(|step| match &step.action {
-                Action::Launch(kernel) => Some(kernel.name.clone()),
-                _ => None,
-            })
-            .collect();
+        let expected = if expect_loops { vec!["loops"] } else { vec!["rime.gemm"] };
         assert_eq!(
-            names == loops,
-            expect_loops,
-            "explicit={explicit:?} expected loops={expect_loops}, got {names:?}"
+            launch_names(&compiled),
+            expected,
+            "explicit={explicit:?} expected {expected:?}, got {:?}",
+            launch_names(&compiled)
         );
     }
 }
@@ -5151,9 +5165,9 @@ fn narrowed_composite_epilogue_and_split_guard() {
         assert_eq!(compiled.workspace, 0);
     }
 
-    // 3. Split-eligible deep-K `[8192, 128]^T × [8192, 128] -> f32 -> bf16`: auto mode preserves
-    // split-K wide TGMM + standalone cast (`2` launches), while `deterministic = true` (`splits == 1`)
-    // narrows into 1 `bf16` TGMM launch.
+    // 3. Split-eligible deep-K `[8192, 128]^T × [8192, 128] -> f32 -> bf16`: auto mode narrows
+    // directly into native 2-launch BF16 TGMM Split-K (`Sums` + `Finish`, zero standalone `loops`
+    // cast), while `deterministic = true` (`splits == 1`) narrows into 1 `bf16` TGMM launch.
     {
         let mut maker = Maker::new(207351);
         let a = maker.param(Element::Bf16, &[8192, 128]);
@@ -5165,7 +5179,7 @@ fn narrowed_composite_epilogue_and_split_guard() {
         let auto = compile(prog.clone(), &Options::default(), &h100).expect("auto deep-K");
         let det = compile(prog, &Options { deterministic: true, ..Options::default() }, &h100)
             .expect("det deep-K");
-        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM, "loops"]);
+        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM, COMPOSITE_GROUPED_TGMM]);
         assert_eq!(launch_names(&det), vec![COMPOSITE_GROUPED_TGMM]);
         assert_eq!(det.workspace, 0);
     }
@@ -6788,11 +6802,14 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+MoE SwiGLU");
     }
 
-    // 1e. End-to-end B200 execution witness for Dew-style MoE `rime.row_norm_fwd` split directly
-    //     into BOTH a router `Op::Dot` AND a pre-existing `gather_mode="gathered_rows", b_parts=2,
-    //     epilogue="swiglu", hook=...` `rime.grouped_gmm` over non-identity duplicate gather rows:
-    //     verifies `[rime.row_norm_fwd, rime.gemm, rime.grouped_gmm]`, minimal workspace, and
-    //     1-ULP BF16 parity against Host (which runs the portable Gather + Grouped + SwiGLU body).
+    // 1e. End-to-end execution witness for Dew-style MoE `rime.row_norm_fwd` feeding BOTH a router
+    //     `Op::Dot` AND a pre-existing `gather_mode="gathered_rows", b_parts=2, epilogue="swiglu",
+    //     hook=...` `rime.grouped_gmm` over non-identity duplicate gather rows:
+    //     - on H100 (`sm_90a`, no hardware `TMA gather4`), splits cleanly into
+    //       `[rime.row_norm_fwd, rime.gemm, rime.grouped_gmm]` with minimal `inv`-only workspace;
+    //     - on B200 (`sm_100a`), CM02 retains hardware `TMA gather4` on `rime.grouped_gmm` (verified
+    //       on typed PTX statements) without materializing `[512, 256]` gathered rows;
+    //     both match Host to 1 ULP BF16.
     {
         let mut m = Maker::new(207402);
         let x = m.param(Element::Bf16, &[256, 256]);
@@ -6850,14 +6867,46 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
 
         let prog = m.returns(&[router, moe_out, msq_out]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host rms+gathered moe");
-        let dev = compile(prog, &Options::default(), &full_b200).expect("dev rms+gathered moe");
+        let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+        let dev = compile(prog.clone(), &Options::default(), &h100).expect("h100 rms+gathered moe");
         assert_eq!(
             launch_names(&dev),
             vec!["rime.row_norm_fwd", "rime.gemm", "rime.grouped_gmm"],
-            "RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
+            "H100 RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
             launch_names(&dev)
         );
         assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [256,256]/[512,256] intermediates, got {}", dev.workspace);
+        // On B200, bare `gathered_rows` grouped_gmm emits hardware `TMA gather4`, so CM02 keeps
+        // the hardware TMA gather4 path instead of downgrading 512 gathered rows to software
+        // `StagedRows` for a 128 KiB L2 norm write.
+        let dev_b200 = compile(prog, &Options::default(), &full_b200).expect("b200 rms+gathered moe");
+        assert_eq!(
+            launch_names(&dev_b200),
+            vec!["rime.row_norm_fwd", "loops", "rime.grouped_gmm"],
+            "B200 must retain hardware TMA gather4 on gathered MoE rather than splitting 128 KiB norm, got {:?}",
+            launch_names(&dev_b200)
+        );
+        let gmm_b200 = dev_b200
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Launch(k) if k.name == "rime.grouped_gmm" => k.launches.first(),
+                _ => None,
+            })
+            .expect("b200 grouped_gmm launch");
+        let (_, _, gmm_stmts) = entry(&gmm_b200.code);
+        assert!(
+            gmm_stmts.iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: rime_ptx::codegen::inst::PtxInst::TmaLoad { gather4: true, .. }, .. }
+            )),
+            "B200 bare gathered_rows grouped_gmm must emit hardware TMA gather4"
+        );
+        assert!(
+            dev_b200.workspace <= 256 * 256 * 2 + 1024,
+            "B200 must materialize at most [256,256] y_norm (never [512,256] gathered rows), got {}",
+            dev_b200.workspace
+        );
         let offsets_512: Vec<u8> = [0i32, 256, 512].into_iter().flat_map(i32::to_le_bytes).collect();
         let gather_bytes: Vec<u8> = (0..512i32)
             .map(|r| (r * 7 + 3) % 256)
@@ -6880,10 +6929,13 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             offsets_512,
             gather_bytes,
         ]];
-        let found = run(&dev, &inputs);
         let want = run(&host, &inputs);
-        assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+router");
-        assert_bf16_1ulp(&found[0][1], &want[0][1], "RMSNorm+gathered MoE SwiGLU");
+        let found = run(&dev, &inputs);
+        assert_bf16_1ulp(&found[0][0], &want[0][0], "H100 RMSNorm+router");
+        assert_bf16_1ulp(&found[0][1], &want[0][1], "H100 RMSNorm+gathered MoE SwiGLU");
+        let found_b200 = run(&dev_b200, &inputs);
+        assert_bf16_1ulp(&found_b200[0][0], &want[0][0], "B200 RMSNorm+router");
+        assert_bf16_1ulp(&found_b200[0][1], &want[0][1], "B200 RMSNorm+gathered MoE SwiGLU");
     }
 
     let widened_swiglu = |m: &mut Maker, gate: Value, up: Value| {
@@ -9135,6 +9187,17 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         id
     };
 
+    let push_gemm_dot_fn = |m: &mut Maker, m_dim: u64, n_dim: u64, k_dim: u64| -> usize {
+        let fx = m.value(Element::Bf16, &[m_dim, k_dim]);
+        let fw = m.value(Element::Bf16, &[n_dim, k_dim]);
+        let fbody = m.body(&[fx, fw]);
+        let [bx, bw] = m.program.bodies[fbody].args[..] else { unreachable!() };
+        let fdot = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
+        let fout = m.op(fbody, Op::Dot(fdot), &[bx, bw], (Element::Bf16, &[m_dim, n_dim]));
+        m.program.bodies[fbody].results = vec![fout];
+        push_gemm_fn(m, fbody)
+    };
+
     // 9. `Program::untried_loop` and `flat::Copier` skip `rime.*` composite portable fallback
     //    bodies: an outer counted `While(3)` slicing a parameter into `rime.gemm` unrolls cleanly
     //    without unrolling a 128-turn `While` inside `rime.gemm`'s fallback function or cloning
@@ -9227,15 +9290,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let mut m = Maker::new(207332);
         let xs = m.param(Element::Bf16, &[2, 64, 64]);
         let w = m.param(Element::Bf16, &[64, 64]);
-
-        let fx = m.value(Element::Bf16, &[64, 64]);
-        let fw = m.value(Element::Bf16, &[64, 64]);
-        let fbody = m.body(&[fx, fw]);
-        let [bx, bw] = m.program.bodies[fbody].args[..] else { unreachable!() };
-        let fdot = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
-        let fout = m.op(fbody, Op::Dot(fdot), &[bx, bw], (Element::Bf16, &[64, 64]));
-        m.program.bodies[fbody].results = vec![fout];
-        let gemm_fn = push_gemm_fn(&mut m, fbody);
+        let gemm_fn = push_gemm_dot_fn(&mut m, 64, 64, 64);
 
         let z0 = m.splat(0, Element::S32, &[], 0);
         let init0 = m.splat(0, Element::Bf16, &[64, 64], 0);
@@ -9385,6 +9440,639 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         assert_eq!(after_out, run(&before, &inputs), "spliced unrolled row_norm_fwd definitions must match Host");
         assert_ne!(after_out[0][0], after_out[0][1], "turn 0 and turn 1 outputs must stay distinct");
         assert_ne!(after_out[0][2], after_out[0][3], "turn 0 and turn 1 saved msq must stay distinct");
+    }
+
+    // 12. Stage 6 stack-elision & DUS-bank forwarding waterfall:
+    //     (a) Rolled `While(4)` scan with an `Op::Barrier` on its `DynamicUpdateSlice` inside the
+    //         loop body elides the full-bank `Action::Zero` seed via `stacks::barrier_forward`.
+    //     (b) Unrolled 3-layer DUS bank separated by unrelated `Op::Barrier`s -> `Op::Reverse` ->
+    //         prefix-preserving `Op::Reshape` -> 3 computed-constant `DynamicSlice`s forwards all
+    //         slices directly to per-layer tensors with zero `[3, ...]` bank surviving.
+    //     (c) `Op::Barrier`-fenced full-coverage DUS bank decomposes into per-slice barrier
+    //         operands preserving full fence ordering, checkpoint labels, and zero `[3, ...]` bank,
+    //         while negative controls (partial multi-slice read, zero-sized slice, order-dependent
+    //         seed) preserve exact semantics without dangling values.
+    {
+        // (a) Rolled While(4) with DUS -> Op::Barrier inside body.
+        let mut m = Maker::new(207401);
+        let x = m.param(Element::F32, &[16, 16]);
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let bank0 = m.splat(0, Element::F32, &[4, 16, 16], 0);
+        let cond = m.body(&[z0, bank0]);
+        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 4);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+        let turn = m.body(&[z0, bank0]);
+        let [ti, tbank] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let ti_f = m.op(turn, Op::Convert, &[ti], (Element::F32, &[]));
+        let ti_b = m.op(turn, Op::Broadcast { dims: Vec::new() }, &[ti_f], (Element::F32, &[16, 16]));
+        let row = m.op(turn, Op::Binary(Binary::Add), &[x, ti_b], (Element::F32, &[16, 16]));
+        let row3 = m.op(turn, Op::Reshape, &[row], (Element::F32, &[1, 16, 16]));
+        let upd = m.op(turn, Op::DynamicUpdateSlice, &[tbank, row3, ti, zero, zero], (Element::F32, &[4, 16, 16]));
+        let upd_bar = m.value(Element::F32, &[4, 16, 16]);
+        m.node(turn, Op::Barrier, &[upd], vec![upd_bar]);
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, upd_bar];
+        let wi = m.value(Element::S32, &[]);
+        let wbank = m.value(Element::F32, &[4, 16, 16]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[z0, bank0], vec![wi, wbank]);
+        let out = m.op(0, Op::Unary(Unary::Negate), &[wbank], (Element::F32, &[4, 16, 16]));
+        let prog = m.returns(&[out]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        assert_eq!(found, want, "rolled While with Barrier on DUS must match Host");
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "full-coverage rolled While DUS with Barrier must elide its Action::Zero seed"
+        );
+    }
+    {
+        // (b) Unrolled 3-layer DUS bank across unrelated barriers + Reverse + prefix-Reshape +
+        //     computed-constant DynamicSlice.
+        let mut m = Maker::new(207402);
+        let a0 = m.param(Element::F32, &[2, 16, 16]);
+        let a1 = m.param(Element::F32, &[2, 16, 16]);
+        let a2 = m.param(Element::F32, &[2, 16, 16]);
+        let aux = m.param(Element::F32, &[16]);
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let c2 = m.splat(0, Element::S32, &[], 2);
+        let bank0 = m.splat(0, Element::F32, &[3, 2, 16, 16], 0);
+        let r0 = m.op(0, Op::Reshape, &[a0], (Element::F32, &[1, 2, 16, 16]));
+        let b1 = m.op(0, Op::DynamicUpdateSlice, &[bank0, r0, z0, z0, z0, z0], (Element::F32, &[3, 2, 16, 16]));
+        let aux_b1 = m.value(Element::F32, &[16]);
+        m.node(0, Op::Barrier, &[aux], vec![aux_b1]);
+        let r1 = m.op(0, Op::Reshape, &[a1], (Element::F32, &[1, 2, 16, 16]));
+        let b2 = m.op(0, Op::DynamicUpdateSlice, &[b1, r1, c1, z0, z0, z0], (Element::F32, &[3, 2, 16, 16]));
+        let aux_b2 = m.value(Element::F32, &[16]);
+        m.node(0, Op::Barrier, &[aux_b1], vec![aux_b2]);
+        let r2 = m.op(0, Op::Reshape, &[a2], (Element::F32, &[1, 2, 16, 16]));
+        let b3 = m.op(0, Op::DynamicUpdateSlice, &[b2, r2, c2, z0, z0, z0], (Element::F32, &[3, 2, 16, 16]));
+        let rev = m.op(0, Op::Reverse { dims: vec![0] }, &[b3], (Element::F32, &[3, 2, 16, 16]));
+        let flat = m.op(0, Op::Reshape, &[rev], (Element::F32, &[3, 32, 16]));
+        // Computed constant indices including `select(i < 0, i + 3, i)` negative-index
+        // normalization (exercising Pred pre-folding in `simplify`) across an unrelated barrier.
+        let c3 = m.splat(0, Element::S32, &[], 3);
+        let neg2 = m.splat(0, Element::S32, &[], -2);
+        let is_neg = m.op(0, Op::Compare(Compare::Lt), &[neg2, z0], (Element::Pred, &[]));
+        let wrapped = m.op(0, Op::Binary(Binary::Add), &[neg2, c3], (Element::S32, &[]));
+        let i0 = m.op(0, Op::Binary(Binary::Subtract), &[c2, c2], (Element::S32, &[]));
+        let i1 = m.op(0, Op::Select, &[is_neg, wrapped, neg2], (Element::S32, &[]));
+        let i2 = m.op(0, Op::Binary(Binary::Subtract), &[c2, z0], (Element::S32, &[]));
+        let s0 = m.op(0, Op::DynamicSlice, &[flat, i0, z0, z0], (Element::F32, &[1, 32, 16]));
+        let aux_b3 = m.value(Element::F32, &[16]);
+        m.node(0, Op::Barrier, &[aux_b2], vec![aux_b3]);
+        let s1 = m.op(0, Op::DynamicSlice, &[flat, i1, z0, z0], (Element::F32, &[1, 32, 16]));
+        let s2 = m.op(0, Op::DynamicSlice, &[flat, i2, z0, z0], (Element::F32, &[1, 32, 16]));
+        // Return the ordered layers directly (not a commutative sum) so any wrong reversal or
+        // permutation immediately fails parity against Host.
+        let prog = m.returns(&[s0, s1, s2, aux_b3]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        assert_eq!(found, want, "DUS -> Reverse -> prefix-Reshape -> DynamicSlice must match Host");
+        assert_ne!(found[0][0], found[0][1], "ordered slice 0 (a2) and slice 1 (a1) must differ");
+        assert_ne!(found[0][1], found[0][2], "ordered slice 1 (a1) and slice 2 (a0) must differ");
+        assert!(
+            !dev.tensors.iter().any(|t| t.shape.dims.first() == Some(&3)),
+            "monolithic 3-layer DUS/Reverse/Reshape bank must be completely eliminated"
+        );
+    }
+    {
+        // (c) Op::Barrier-fenced full-coverage DUS bank decomposition + checkpoint Origin label
+        //     retention, plus negative controls (partial multi-slice, zero-sized slice, ordered seed).
+        let mut m = Maker::new(207403);
+        let a0 = m.param(Element::F32, &[16, 16]);
+        let a1 = m.param(Element::F32, &[16, 16]);
+        let a2 = m.param(Element::F32, &[16, 16]);
+        let z = m.param(Element::F32, &[16, 16]);
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let c2 = m.splat(0, Element::S32, &[], 2);
+        let bank0 = m.splat(0, Element::F32, &[3, 16, 16], 0);
+        let p0 = m.op(0, Op::Unary(Unary::Negate), &[a0], (Element::F32, &[16, 16]));
+        let p1 = m.op(0, Op::Unary(Unary::Negate), &[a1], (Element::F32, &[16, 16]));
+        let p2 = m.op(0, Op::Unary(Unary::Negate), &[a2], (Element::F32, &[16, 16]));
+        let r0 = m.op(0, Op::Reshape, &[p0], (Element::F32, &[1, 16, 16]));
+        let r1 = m.op(0, Op::Reshape, &[p1], (Element::F32, &[1, 16, 16]));
+        let r2 = m.op(0, Op::Reshape, &[p2], (Element::F32, &[1, 16, 16]));
+        let b1 = m.op(0, Op::DynamicUpdateSlice, &[bank0, r0, z0, z0, z0], (Element::F32, &[3, 16, 16]));
+        let b2 = m.op(0, Op::DynamicUpdateSlice, &[b1, r1, c1, z0, z0], (Element::F32, &[3, 16, 16]));
+        let b3 = m.op(0, Op::DynamicUpdateSlice, &[b2, r2, c2, z0, z0], (Element::F32, &[3, 16, 16]));
+        let ez = m.op(0, Op::Unary(Unary::Exp), &[z], (Element::F32, &[16, 16]));
+        let b3_bar = m.value(Element::F32, &[3, 16, 16]);
+        let ez_bar = m.value(Element::F32, &[16, 16]);
+        m.node(0, Op::Barrier, &[b3, ez], vec![b3_bar, ez_bar]);
+        m.program.origins.insert(
+            b3_bar,
+            crate::program::Origin { names: vec!["scan_stack".into()], ..Default::default() },
+        );
+        let rev = m.op(0, Op::Reverse { dims: vec![0] }, &[b3_bar], (Element::F32, &[3, 16, 16]));
+        let s0 = m.op(0, Op::DynamicSlice, &[rev, z0, z0, z0], (Element::F32, &[1, 16, 16]));
+        let s1 = m.op(0, Op::DynamicSlice, &[rev, c1, z0, z0], (Element::F32, &[1, 16, 16]));
+        let s2 = m.op(0, Op::DynamicSlice, &[rev, c2, z0, z0], (Element::F32, &[1, 16, 16]));
+        // Return the ordered post-barrier slices directly to verify exact reversed order.
+        let prog = m.returns(&[s0, s1, s2, ez_bar]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        assert_eq!(
+            &found[0][..3],
+            &want[0][..3],
+            "decomposed Op::Barrier full-coverage DUS bank slices must match Host"
+        );
+        near(&found, &want, &dev);
+        assert_ne!(found[0][0], found[0][1], "decomposed reversed slice 0 and slice 1 must differ");
+        assert_ne!(found[0][1], found[0][2], "decomposed reversed slice 1 and slice 2 must differ");
+        assert!(
+            !dev.tensors.iter().any(|t| t.shape.dims.first() == Some(&3)),
+            "fenced full-coverage 3-layer bank must decompose across Op::Barrier"
+        );
+        let live_nodes = &dev.program.body_of(dev.program.main).nodes;
+        let bar_node = live_nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Barrier))
+            .expect("live main must retain Op::Barrier after bank decomposition");
+        assert_eq!(
+            (bar_node.operands.len(), bar_node.results.len()),
+            (4, 4),
+            "decomposed Op::Barrier must fence all 3 slices plus ez (4 operands/results)"
+        );
+        let slice_results: Vec<Value> = bar_node
+            .results
+            .iter()
+            .copied()
+            .filter(|&v| dev.program.values[v].dims == [1, 16, 16])
+            .collect();
+        assert_eq!(slice_results.len(), 3, "live Op::Barrier must expose all 3 decomposed slice outputs");
+        for &v in &slice_results {
+            assert!(
+                dev.program
+                    .origins
+                    .get(&v)
+                    .is_some_and(|o| o.names.iter().any(|n| n == "scan_stack")),
+                "live decomposed barrier slice {v} must carry transferred checkpoint label"
+            );
+        }
+        // Each decomposed slice operand must still originate from a live pre-barrier producer.
+        let bar_pos = live_nodes.iter().position(|n| matches!(n.op, Op::Barrier)).unwrap();
+        let pre_defs: HashSet<Value> = live_nodes[..bar_pos].iter().flat_map(|n| &n.results).copied().collect();
+        assert!(
+            bar_node.operands.iter().all(|op| pre_defs.contains(op)),
+            "every decomposed Op::Barrier operand must be defined strictly before the barrier"
+        );
+
+        // Negative controls: partial multi-slice read (`[2, 16, 16]`), zero-sized slice (`[0, 16, 16]`),
+        // and barrier-ordered seed must stay sound without decomposing or dangling.
+        for neg_kind in 0u8..3 {
+            let mut mn = Maker::new(207410 + u64::from(neg_kind));
+            let u0 = mn.param(Element::F32, &[1, 16, 16]);
+            let u1 = mn.param(Element::F32, &[1, 16, 16]);
+            let zz = mn.splat(0, Element::S32, &[], 0);
+            let o1 = mn.splat(0, Element::S32, &[], 1);
+            let raw_seed = mn.splat(0, Element::F32, &[2, 16, 16], 0);
+            let seed = if neg_kind == 2 {
+                let s_bar = mn.value(Element::F32, &[2, 16, 16]);
+                mn.node(0, Op::Barrier, &[raw_seed], vec![s_bar]);
+                s_bar
+            } else {
+                raw_seed
+            };
+            let d1 = mn.op(0, Op::DynamicUpdateSlice, &[seed, u0, zz, zz, zz], (Element::F32, &[2, 16, 16]));
+            let d2 = mn.op(0, Op::DynamicUpdateSlice, &[d1, u1, o1, zz, zz], (Element::F32, &[2, 16, 16]));
+            let d2_bar = mn.value(Element::F32, &[2, 16, 16]);
+            mn.node(0, Op::Barrier, &[d2], vec![d2_bar]);
+            let out = match neg_kind {
+                0 => mn.op(
+                    0,
+                    Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+                    &[d2_bar],
+                    (Element::F32, &[2, 16, 16]),
+                ),
+                1 => mn.op(
+                    0,
+                    Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+                    &[d2_bar],
+                    (Element::F32, &[0, 16, 16]),
+                ),
+                _ => mn.op(
+                    0,
+                    Op::Slice { start: vec![1, 0, 0], stride: vec![1, 1, 1] },
+                    &[d2_bar],
+                    (Element::F32, &[1, 16, 16]),
+                ),
+            };
+            let (dev_n, found_n, want_n) = both(&mn.returns(&[out]), &mut mn.random);
+            dev_n.program.clone().checked().expect("negative barrier bank control must stay well-typed");
+            assert_eq!(found_n, want_n, "neg_kind={neg_kind} must match Host");
+        }
+    }
+    {
+        // (d) Multi-launch `Doing::Kernel` (2-launch split-K `rime.gemm` writing scratch + merge
+        //     into `results[0]` with zero `cleared_results`) writing directly into `within` slice
+        //     views of a returned 2-slice DUS bank: 0 `Action::Zero`, 0 DUS copy loops.
+        let mut m = Maker::new(207420);
+        let a0 = m.param(Element::Bf16, &[128, 512]);
+        let a1 = m.param(Element::Bf16, &[128, 512]);
+        let w = m.param(Element::Bf16, &[128, 512]);
+        let gemm_fn = push_gemm_dot_fn(&mut m, 128, 128, 512);
+        let split_gemm = |m: &mut Maker, a: Value| {
+            m.op(
+                0,
+                Op::Composite(crate::program::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), crate::program::Setting::Text("nk".into())),
+                        ("output_dtype".into(), crate::program::Setting::Text("bf16".into())),
+                        ("requested_splits".into(), crate::program::Setting::Integer(2)),
+                    ],
+                    function: gemm_fn,
+                }),
+                &[a, w],
+                (Element::Bf16, &[128, 128]),
+            )
+        };
+        let p0 = split_gemm(&mut m, a0);
+        let p1 = split_gemm(&mut m, a1);
+        let r0 = m.op(0, Op::Reshape, &[p0], (Element::Bf16, &[1, 128, 128]));
+        let r1 = m.op(0, Op::Reshape, &[p1], (Element::Bf16, &[1, 128, 128]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let bank0 = m.splat(0, Element::Bf16, &[2, 128, 128], 0);
+        let b1 = m.op(0, Op::DynamicUpdateSlice, &[bank0, r0, z0, z0, z0], (Element::Bf16, &[2, 128, 128]));
+        let b2 = m.op(0, Op::DynamicUpdateSlice, &[b1, r1, c1, z0, z0], (Element::Bf16, &[2, 128, 128]));
+        let prog = m.returns(&[b2]);
+        let dev = compile(prog.clone(), &Options::default(), &b300_1)
+            .expect("multi-launch split-K rime.gemm direct bank compiles");
+        let host = compile(prog, &Options::default(), &Target::default()).expect("host compiles");
+        let gemms: Vec<&Step> = dev
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+            .collect();
+        assert_eq!(gemms.len(), 2, "expected 2 split-K rime.gemm launches");
+        assert!(
+            gemms.iter().all(|s| matches!(&s.action, Action::Launch(k) if k.launches.len() == 2)),
+            "split-K bf16 rime.gemm must exercise the 2-launch (split + merge) kernel path"
+        );
+        let out_tensor = dev.outputs[0];
+        let mut slice_offsets: Vec<u64> = gemms
+            .iter()
+            .map(|s| {
+                let (root, off) = dev.tensors[s.writes[0]]
+                    .within
+                    .expect("split-K rime.gemm must write directly into a within view of output bank");
+                assert_eq!(root, out_tensor);
+                off
+            })
+            .collect();
+        slice_offsets.sort_unstable();
+        assert_eq!(
+            slice_offsets,
+            vec![0, 128 * 128 * 2],
+            "split-K rime.gemm direct bank views must land at distinct slice offsets [0, 32768]"
+        );
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "direct 2-launch split-K bank assembly must elide Action::Zero seed"
+        );
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")),
+            0,
+            "direct 2-launch split-K bank assembly must emit zero DUS copy loops"
+        );
+        // Verify numerical data at both slices (distinct non-zero rows in a0 vs a1) against Host.
+        let bf16_fill = |val: f64, elems: usize| -> Vec<u8> {
+            let mut b = [0u8; 2];
+            Number::Float(val).write(Element::Bf16, &mut b);
+            b.repeat(elems)
+        };
+        let inputs = vec![vec![
+            bf16_fill(0.25, 128 * 512),
+            bf16_fill(0.5, 128 * 512),
+            bf16_fill(0.125, 128 * 512),
+        ]];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_eq!(found, want, "direct 2-launch split-K bank assembly must match Host");
+        let half = 128 * 128 * 2;
+        assert_ne!(
+            found[0][0][..half], found[0][0][half..],
+            "bank slice 0 and slice 1 must contain distinct GEMM results"
+        );
+    }
+
+    // 13. Widening `Op::Convert(bf16 -> f32)` inlines into `loops` consumers even when a
+    //     tensor-core kernel forces the `f32` tensor to materialize, strictly when the narrow
+    //     `bf16` source is already live at or past that `loops` consumer (zero lifetime extension;
+    //     negative control leaves the `loops` consumer on `f32` when `bf16` dies at the convert).
+    for keep_bf16_live in [true, false] {
+        let mut m = Maker::new(207430 + u64::from(keep_bf16_live));
+        let x_in = m.param(Element::Bf16, &[128, 128]);
+        let w_f32 = m.param(Element::F32, &[128, 128]);
+        let x_bf16 = m.op(0, Op::Unary(Unary::Sine), &[x_in], (Element::Bf16, &[128, 128]));
+        let x_bar = m.value(Element::Bf16, &[128, 128]);
+        m.node(0, Op::Barrier, &[x_bf16], vec![x_bar]);
+        let x_f32 = m.op(0, Op::Convert, &[x_bar], (Element::F32, &[128, 128]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: true, ..Dot::default() };
+        let prod = m.op(0, Op::Dot(dot), &[x_f32, w_f32], (Element::F32, &[128, 128]));
+        let prod_bar = m.value(Element::F32, &[128, 128]);
+        m.node(0, Op::Barrier, &[prod], vec![prod_bar]);
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[x_f32, x_f32], (Element::F32, &[128, 128]));
+        let zero = m.splat(0, Element::F32, &[], 0);
+        let add = m.body(&[zero, zero]);
+        let [ra, rb] = m.program.bodies[add].args[..] else { unreachable!() };
+        let rsum = m.op(add, Op::Binary(Binary::Add), &[ra, rb], (Element::F32, &[]));
+        m.program.bodies[add].results = vec![rsum];
+        let red = m.op(0, Op::Reduce { dims: vec![1], body: add }, &[sq, zero], (Element::F32, &[128]));
+        let red_bar = m.value(Element::F32, &[128]);
+        m.node(0, Op::Barrier, &[red], vec![red_bar]);
+        let prog = if keep_bf16_live {
+            let x_late = m.op(0, Op::Unary(Unary::Abs), &[x_bar], (Element::Bf16, &[128, 128]));
+            m.returns(&[prod_bar, red_bar, x_late])
+        } else {
+            m.returns(&[prod_bar, red_bar])
+        };
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        let gemm_step = dev
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+            .expect("expected TF32 rime.gemm requiring materialized f32 convert");
+        let wide_tensor = *gemm_step
+            .reads
+            .iter()
+            .find(|&&r| {
+                dev.tensors[r].in_workspace
+                    && dev.tensors[r].shape == Shape { element: Element::F32, dims: vec![128, 128] }
+            })
+            .expect("rime.gemm must read materialized f32 workspace convert");
+        let red_step = dev
+            .steps
+            .iter()
+            .find(|s| {
+                matches!(&s.action, Action::Launch(k) if k.name == "loops")
+                    && s.writes.iter().any(|&w| dev.tensors[w].shape.dims == [128])
+            })
+            .expect("expected loops step writing [128] reduction");
+        let reads_bf16 = red_step
+            .reads
+            .iter()
+            .any(|&r| dev.tensors[r].shape == Shape { element: Element::Bf16, dims: vec![128, 128] });
+        let reads_f32 = red_step.reads.contains(&wide_tensor);
+        if keep_bf16_live {
+            assert!(
+                reads_bf16 && !reads_f32,
+                "live bf16 source must inline widening Convert into loops consumer (reads={:?})",
+                red_step.reads.iter().map(|&r| &dev.tensors[r].shape).collect::<Vec<_>>()
+            );
+            let wide_readers = dev
+                .steps
+                .iter()
+                .filter(|s| !matches!(s.action, Action::Barrier) && s.reads.contains(&wide_tensor))
+                .count();
+            assert_eq!(wide_readers, 1, "materialized f32 convert must only be read by rime.gemm");
+        } else {
+            assert!(
+                reads_f32 && !reads_bf16,
+                "dead bf16 source must not extend lifetime into loops consumer (reads={:?})",
+                red_step.reads.iter().map(|&r| &dev.tensors[r].shape).collect::<Vec<_>>()
+            );
+        }
+    }
+    {
+        // (13c) Donated shifted DUS reading the widened `f32` conversion back into donated `x`
+        //       must NOT inline `Convert(x)` into its own update (which would fail `can_update`,
+        //       drop the donor alias, and emit a whole-bank copy).
+        let mut m = Maker::new(207435);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let w_f32 = m.param(Element::F32, &[128, 128]);
+        let wide = m.op(0, Op::Convert, &[x], (Element::F32, &[128, 128]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: true, ..Dot::default() };
+        let prod = m.op(0, Op::Dot(dot), &[wide, w_f32], (Element::F32, &[128, 128]));
+        let shifted = m.op(
+            0,
+            Op::Slice { start: vec![1, 0], stride: vec![1, 1] },
+            &[wide],
+            (Element::F32, &[64, 128]),
+        );
+        let narrowed = m.op(0, Op::Convert, &[shifted], (Element::Bf16, &[64, 128]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let x_updated = m.op(0, Op::DynamicUpdateSlice, &[x, narrowed, z0, z0], (Element::Bf16, &[128, 128]));
+        let mut prog = m.returns(&[x_updated, prod]);
+        let main_idx = prog.main;
+        prog.functions[main_idx].params[0].alias = Some(0);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert_eq!(dev.aliases[0], Some(0), "donated shifted DUS must keep in-place alias on x");
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Copy)),
+            0,
+            "donated shifted DUS reading materialized f32 convert must emit zero whole-bank copies"
+        );
+    }
+
+    // 14. (a) `Concatenate` bank forwarding across unrelated `Op::Barrier`s (unrolled layer weight
+    //         stack) + `Op::Barrier`-fenced full-coverage dim-0 `Concatenate` decomposition, plus
+    //         negative control with an order-dependent empty operand.
+    {
+        let mut m = Maker::new(207440);
+        let a0 = m.param(Element::F32, &[1, 16, 16]);
+        let a1 = m.param(Element::F32, &[1, 16, 16]);
+        let a2 = m.param(Element::F32, &[1, 16, 16]);
+        let aux = m.param(Element::F32, &[16]);
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let c2 = m.splat(0, Element::S32, &[], 2);
+        let cat = m.op(0, Op::Concatenate { dim: 0 }, &[a0, a1, a2], (Element::F32, &[3, 16, 16]));
+        let s0 = m.op(0, Op::DynamicSlice, &[cat, z0, z0, z0], (Element::F32, &[1, 16, 16]));
+        let aux_b1 = m.value(Element::F32, &[16]);
+        m.node(0, Op::Barrier, &[aux], vec![aux_b1]);
+        let s1 = m.op(0, Op::DynamicSlice, &[cat, c1, z0, z0], (Element::F32, &[1, 16, 16]));
+        let aux_b2 = m.value(Element::F32, &[16]);
+        m.node(0, Op::Barrier, &[aux_b1], vec![aux_b2]);
+        let s2 = m.op(0, Op::DynamicSlice, &[cat, c2, z0, z0], (Element::F32, &[1, 16, 16]));
+        // Second concat bank directly fenced by `Op::Barrier`, including a nested pre-barrier
+        // alias (`p0 -> p0_bar -> fcat -> fcat_bar -> f0`) so label propagation must follow
+        // `views.same` all the way to the canonical producer root in `plan::of`.
+        let p0 = m.op(0, Op::Unary(Unary::Negate), &[a0], (Element::F32, &[1, 16, 16]));
+        let p0_bar = m.value(Element::F32, &[1, 16, 16]);
+        m.node(0, Op::Barrier, &[p0], vec![p0_bar]);
+        let p1 = m.op(0, Op::Unary(Unary::Negate), &[a1], (Element::F32, &[1, 16, 16]));
+        let fcat = m.op(0, Op::Concatenate { dim: 0 }, &[p0_bar, p1], (Element::F32, &[2, 16, 16]));
+        m.program.origins.insert(
+            fcat,
+            crate::program::Origin { names: vec!["concat_own".into()], ..Default::default() },
+        );
+        let fcat_bar = m.value(Element::F32, &[2, 16, 16]);
+        m.node(0, Op::Barrier, &[fcat], vec![fcat_bar]);
+        m.program.origins.insert(
+            fcat_bar,
+            crate::program::Origin { names: vec!["concat_bank".into()], ..Default::default() },
+        );
+        let f0 = m.op(0, Op::DynamicSlice, &[fcat_bar, z0, z0, z0], (Element::F32, &[1, 16, 16]));
+        let f1 = m.op(0, Op::DynamicSlice, &[fcat_bar, c1, z0, z0], (Element::F32, &[1, 16, 16]));
+        let prog = m.returns(&[s0, s1, s2, f0, f1, aux_b2]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        assert_eq!(found, want, "Concatenate bank forwarding across barriers must match Host");
+        assert!(
+            !dev.tensors.iter().any(|t| matches!(t.shape.dims.first(), Some(&2 | &3))),
+            "monolithic Concatenate banks must be completely eliminated across barriers"
+        );
+        assert_eq!(dev.workspace, 0, "eliminated Concatenate banks must allocate 0 workspace");
+        let plan = crate::plan::of(&dev);
+        for out_idx in [3usize, 4] {
+            let names = &plan.tensors[dev.outputs[out_idx]].origin.names;
+            assert!(
+                names.iter().any(|n| n == "concat_own") && names.iter().any(|n| n == "concat_bank"),
+                "placed output {out_idx} must carry both eliminated concat and barrier labels, got {names:?}"
+            );
+        }
+        // Negative control: order-dependent empty `[0, 16, 16]` operand inside a barrier-fenced
+        // Concatenate must not be dropped during barrier decomposition.
+        let mut mn = Maker::new(207441);
+        let u0 = mn.param(Element::F32, &[1, 16, 16]);
+        let u1 = mn.param(Element::F32, &[1, 16, 16]);
+        let empty = mn.splat(0, Element::F32, &[0, 16, 16], 0);
+        let empty_bar = mn.value(Element::F32, &[0, 16, 16]);
+        mn.node(0, Op::Barrier, &[empty], vec![empty_bar]);
+        let cat_e = mn.op(0, Op::Concatenate { dim: 0 }, &[u0, empty_bar, u1], (Element::F32, &[2, 16, 16]));
+        let cat_e_bar = mn.value(Element::F32, &[2, 16, 16]);
+        mn.node(0, Op::Barrier, &[cat_e], vec![cat_e_bar]);
+        let zz = mn.splat(0, Element::S32, &[], 0);
+        let o1 = mn.splat(0, Element::S32, &[], 1);
+        let e0 = mn.op(0, Op::DynamicSlice, &[cat_e_bar, zz, zz, zz], (Element::F32, &[1, 16, 16]));
+        let e1 = mn.op(0, Op::DynamicSlice, &[cat_e_bar, o1, zz, zz], (Element::F32, &[1, 16, 16]));
+        let (dev_e, found_e, want_e) = both(&mn.returns(&[e0, e1]), &mut mn.random);
+        dev_e.program.clone().checked().expect("negative concat barrier control stays well-typed");
+        assert_eq!(found_e, want_e, "order-dependent empty concat operand control must match Host");
+        assert!(
+            dev_e.tensors.iter().any(|t| t.shape.dims == [2, 16, 16]),
+            "order-dependent empty concat operand must prevent barrier bank decomposition"
+        );
+    }
+    // (b) Non-expanding light `Op::Gather` over padded `bf16 -> f32` `Concatenate(2)` feeding both
+    //     a scaled `bf16` cast and a row `reduce_sum` (MoE backward pattern) fuses into both
+    //     consumers with zero materialized `f32` gather buffer, while an expanding consumer stays
+    //     materialized.
+    {
+        let mut m = Maker::new(207445);
+        let x_bf16 = m.param(Element::Bf16, &[64, 128]);
+        let act_bf16 = m.param(Element::Bf16, &[70, 128]);
+        let weights = m.param(Element::F32, &[70]);
+        let raw_idx = m.param(Element::S32, &[70]);
+        let x_f32 = m.op(0, Op::Convert, &[x_bf16], (Element::F32, &[64, 128]));
+        let pad_zero = m.splat(0, Element::F32, &[1, 128], 0);
+        let padded = m.op(0, Op::Concatenate { dim: 0 }, &[x_f32, pad_zero], (Element::F32, &[65, 128]));
+        let c65 = m.splat(0, Element::S32, &[70], 65);
+        let z0 = m.splat(0, Element::S32, &[70], 0);
+        let is_neg = m.op(0, Op::Compare(Compare::Lt), &[raw_idx, z0], (Element::Pred, &[70]));
+        let wrapped = m.op(0, Op::Binary(Binary::Add), &[raw_idx, c65], (Element::S32, &[70]));
+        let idx = m.op(0, Op::Select, &[is_neg, wrapped, raw_idx], (Element::S32, &[70]));
+        let idx2d = m.op(0, Op::Broadcast { dims: vec![0] }, &[idx], (Element::S32, &[70, 1]));
+        let gather = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 128 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let gathered = m.op(0, Op::Gather(gather), &[padded, idx2d], (Element::F32, &[70, 128]));
+        let w2d = m.op(0, Op::Broadcast { dims: vec![0] }, &[weights], (Element::F32, &[70, 128]));
+        let scaled = m.op(0, Op::Binary(Binary::Multiply), &[gathered, w2d], (Element::F32, &[70, 128]));
+        let out_bf16 = m.op(0, Op::Convert, &[scaled], (Element::Bf16, &[70, 128]));
+        let act_f32 = m.op(0, Op::Convert, &[act_bf16], (Element::F32, &[70, 128]));
+        let prod = m.op(0, Op::Binary(Binary::Multiply), &[act_f32, gathered], (Element::F32, &[70, 128]));
+        let zero = m.splat(0, Element::F32, &[], 0);
+        let add = m.body(&[zero, zero]);
+        let [ra, rb] = m.program.bodies[add].args[..] else { unreachable!() };
+        let rsum = m.op(add, Op::Binary(Binary::Add), &[ra, rb], (Element::F32, &[]));
+        m.program.bodies[add].results = vec![rsum];
+        let red = m.op(0, Op::Reduce { dims: vec![1], body: add }, &[prod, zero], (Element::F32, &[70]));
+        let prog = m.returns(&[out_bf16, red]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert!(
+            !dev.tensors.iter().any(|t| {
+                t.in_workspace && t.shape == Shape { element: Element::F32, dims: vec![70, 128] }
+            }),
+            "non-expanding light Gather over padded bf16->f32 must fuse into both consumers with 0 f32 workspace"
+        );
+        assert_eq!(dev.workspace, 0, "fused dual-consumer MoE backward gather must allocate 0 workspace");
+
+        // Negative control 1: non-bijective slice-and-broadcast of a [70, 128] Gather
+        // (`Slice([0,0], [1,128]) -> Broadcast([70,128])`, same step count 70*128!) across 2
+        // consumers must stay materialized rather than repeating the same indirect row read 70x.
+        let mut me = Maker::new(207446);
+        let table = me.param(Element::F32, &[64, 128]);
+        let eidx = me.param(Element::S32, &[70]);
+        let mat0 = me.param(Element::F32, &[70, 128]);
+        let mat1 = me.param(Element::F32, &[70, 128]);
+        let c64 = me.splat(0, Element::S32, &[70], 64);
+        let ez0 = me.splat(0, Element::S32, &[70], 0);
+        let eneg = me.op(0, Op::Compare(Compare::Lt), &[eidx, ez0], (Element::Pred, &[70]));
+        let ewrap = me.op(0, Op::Binary(Binary::Add), &[eidx, c64], (Element::S32, &[70]));
+        let epos = me.op(0, Op::Select, &[eneg, ewrap, eidx], (Element::S32, &[70]));
+        let eidx2d = me.op(0, Op::Broadcast { dims: vec![0] }, &[epos], (Element::S32, &[70, 1]));
+        let g2d = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 128 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let picked = me.op(0, Op::Gather(g2d.clone()), &[table, eidx2d], (Element::F32, &[70, 128]));
+        let row0 = me.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[picked],
+            (Element::F32, &[1, 128]),
+        );
+        let sq0 = me.op(0, Op::Reshape, &[row0], (Element::F32, &[128]));
+        let bcast = me.op(0, Op::Broadcast { dims: vec![1] }, &[sq0], (Element::F32, &[70, 128]));
+        let o0 = me.op(0, Op::Binary(Binary::Add), &[mat0, bcast], (Element::F32, &[70, 128]));
+        let o1 = me.op(0, Op::Binary(Binary::Multiply), &[mat1, bcast], (Element::F32, &[70, 128]));
+        let (dev_e, found_e, want_e) = both(&me.returns(&[o0, o1]), &mut me.random);
+        near(&found_e, &want_e, &dev_e);
+        assert!(
+            dev_e.tensors.iter().any(|t| {
+                t.in_workspace && t.shape == Shape { element: Element::F32, dims: vec![70, 128] }
+            }),
+            "slice+broadcast of [70, 128] Gather must stay materialized instead of repeating row 0 70x"
+        );
+
+        // Negative control 2: `Gather(x) -> Barrier(x)=b -> DUS(b)` followed by two consumers of
+        // the gather must propagate `updated_in_frame` across `Op::Barrier` so `Gather` stays
+        // materialized before the in-place update and `b`/`x` keeps its in-place update without copy.
+        let mut mb = Maker::new(207447);
+        let x_in = mb.param(Element::F32, &[64, 128]);
+        let upd = mb.param(Element::F32, &[1, 128]);
+        let bidx = mb.param(Element::S32, &[64]);
+        let m0 = mb.param(Element::F32, &[64, 128]);
+        let m1 = mb.param(Element::F32, &[64, 128]);
+        let x = mb.op(0, Op::Unary(Unary::Negate), &[x_in], (Element::F32, &[64, 128]));
+        let bc64 = mb.splat(0, Element::S32, &[64], 64);
+        let bz0 = mb.splat(0, Element::S32, &[64], 0);
+        let bneg = mb.op(0, Op::Compare(Compare::Lt), &[bidx, bz0], (Element::Pred, &[64]));
+        let bwrap = mb.op(0, Op::Binary(Binary::Add), &[bidx, bc64], (Element::S32, &[64]));
+        let bpos = mb.op(0, Op::Select, &[bneg, bwrap, bidx], (Element::S32, &[64]));
+        let bidx2d = mb.op(0, Op::Broadcast { dims: vec![0] }, &[bpos], (Element::S32, &[64, 1]));
+        let g = mb.op(0, Op::Gather(g2d), &[x, bidx2d], (Element::F32, &[64, 128]));
+        let b = mb.value(Element::F32, &[64, 128]);
+        mb.node(0, Op::Barrier, &[x], vec![b]);
+        let sz0 = mb.splat(0, Element::S32, &[], 0);
+        let x_upd = mb.op(0, Op::DynamicUpdateSlice, &[b, upd, sz0, sz0], (Element::F32, &[64, 128]));
+        let c0 = mb.op(0, Op::Binary(Binary::Add), &[g, m0], (Element::F32, &[64, 128]));
+        let c1 = mb.op(0, Op::Binary(Binary::Multiply), &[g, m1], (Element::F32, &[64, 128]));
+        let (dev_b, found_b, want_b) = both(&mb.returns(&[x_upd, c0, c1]), &mut mb.random);
+        near(&found_b, &want_b, &dev_b);
+        assert_eq!(
+            count(&dev_b.steps, &|s| matches!(s.action, Action::Copy)),
+            0,
+            "Barrier-aliased DUS after Gather must keep Gather materialized so DUS updates x in place"
+        );
     }
 }
 

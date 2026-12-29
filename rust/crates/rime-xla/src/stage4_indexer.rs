@@ -4,14 +4,14 @@
 //! Computes `scale * sum_{h=0..H-1} relu(query[:, :, h] @ keys^T)` `[B, S, chunk]` in FP32 from
 //! 16-bit (`bf16`/`f16`) `query [B, S, H, D]` and either dense `keys [B, T, D]` (`paged = false`)
 //! or paged `pool [P, page_size, D]` + `table [B, max_pages]` (`paged = true`), with optional
-//! `live [B]` (`has_live`) and `offset [1]` (`has_offset`) S32/U32 operands.
+//! `live [B]` (`has_live`) and `offset [1]` or `[B]` (`has_offset`) S32/U32 operands.
 
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::indexer::{
-    IndexerBackend, IndexerIntKind, IndexerPages, IndexerScoresSpec, IndexerSelectedLayout,
-    emit_indexer_scores_ptx_for_selection, plan_indexer_scores_with_selection,
+    IndexerBackend, IndexerIntKind, IndexerOffset, IndexerPages, IndexerScoresSpec,
+    IndexerSelectedLayout, emit_indexer_scores_ptx_for_selection, plan_indexer_scores_with_selection,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::MmaDType;
@@ -57,6 +57,13 @@ impl IndexerPlan {
             Some(IndexerIntKind::S32) => 1u8,
             Some(IndexerIntKind::U32) => 2u8,
         };
+        let offset_byte = match s.offset {
+            None => 0u8,
+            Some(IndexerOffset { kind: IndexerIntKind::S32, per_row: false }) => 1u8,
+            Some(IndexerOffset { kind: IndexerIntKind::U32, per_row: false }) => 2u8,
+            Some(IndexerOffset { kind: IndexerIntKind::S32, per_row: true }) => 3u8,
+            Some(IndexerOffset { kind: IndexerIntKind::U32, per_row: true }) => 4u8,
+        };
         let backend_byte = match sel.backend {
             IndexerBackend::MmaSync => 0u8,
             IndexerBackend::HopperWgmma => 1u8,
@@ -69,7 +76,7 @@ impl IndexerPlan {
         out.push(u8::from(s.dtype == MmaDType::F16));
         out.push(kind_byte(s.paged.map(|p| p.table_kind)));
         out.push(kind_byte(s.live));
-        out.push(kind_byte(s.offset));
+        out.push(offset_byte);
         out.push(u8::from(s.uses_pdl));
         out.push(backend_byte);
         out.push(u8::from(sel.k_resident));
@@ -113,7 +120,14 @@ impl IndexerPlan {
         };
         let table_kind = decode_kind(cur.read_u8()?, "table")?;
         let live = decode_kind(cur.read_u8()?, "live")?;
-        let offset = decode_kind(cur.read_u8()?, "offset")?;
+        let offset = match cur.read_u8()? {
+            0 => None,
+            1 => Some(IndexerOffset::broadcast(IndexerIntKind::S32)),
+            2 => Some(IndexerOffset::broadcast(IndexerIntKind::U32)),
+            3 => Some(IndexerOffset::per_row(IndexerIntKind::S32)),
+            4 => Some(IndexerOffset::per_row(IndexerIntKind::U32)),
+            other => return Err(XlaError::Wire(format!("unknown Stage4IndexerPlan offset kind {other}"))),
+        };
         let uses_pdl = cur.read_bool()?;
         let backend = match cur.read_u8()? {
             0 => IndexerBackend::MmaSync,
@@ -307,12 +321,13 @@ fn parse_indexer_request(
     let offset = if has_offset {
         let off = &req.operands[op_idx];
         let Some(kind) = int_kind(off.dtype) else {
-            return Ok(Err(format!("{name}: offset must be [1] s32/u32")));
+            return Ok(Err(format!("{name}: offset must be [1] or [{rows}] s32/u32")));
         };
-        if off.dims.as_slice() != [1] {
-            return Ok(Err(format!("{name}: offset must be [1] s32/u32")));
+        match off.dims.as_slice() {
+            [1] => Some(IndexerOffset::broadcast(kind)),
+            [n] if *n == u64::from(rows) => Some(IndexerOffset::per_row(kind)),
+            _ => return Ok(Err(format!("{name}: offset must be [1] or [{rows}] s32/u32"))),
         }
-        Some(kind)
     } else {
         None
     };
@@ -366,29 +381,30 @@ pub(crate) fn plan_stage4_indexer_composite_detailed(
         Ok(facts) => facts,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let (planned, selection) = match plan_indexer_scores_with_selection(parsed.spec, facts) {
+    let sel = match plan_indexer_scores_with_selection(parsed.spec, facts) {
         Ok(res) => res,
         Err(reason) => return Ok(PlanResult::declined(format!("Stage 4 {COMPOSITE_INDEXER_SCORES} rejected: {reason:?}"))),
     };
     let plan = IndexerPlan {
         spec: parsed.spec,
-        selection,
+        selection: sel.selection,
         scale_bits: parsed.scale_bits,
         max_smem_bytes: parsed.max_smem_bytes,
         sm_count: parsed.sm_count,
     };
-    finalize_stage4_plan_abi(
+    Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
-        &planned.formal_abi,
-        planned.isa_plan.ptx_version,
+        &sel.planned.formal_abi,
+        sel.planned.isa_plan.ptx_version,
         Vec::new(),
         &[plan.scale_bits],
         plan.encode(),
         b"rime.xla.plan.stage4_indexer.v1",
         COMPOSITE_INDEXER_SCORES,
         results_optional,
-    )
+    )?
+    .with_seconds(sel.seconds))
 }
 
 /// Compiles a planned `rime.indexer_scores` custom call directly from its carried layout selection.
@@ -406,7 +422,7 @@ pub fn compile_stage4_indexer_kernel(req: &CompileKernelRequest) -> Result<Compi
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
-    use crate::plan::{PlanOutcome, plan_region};
+    use crate::plan::{PlanOutcome, plan_region, plan_region_standalone_with_output_dims};
     use crate::wire::{AttrValue, DeviceTarget, TensorDesc};
 
     fn td(dtype: Dtype, dims: &[u64]) -> TensorDesc {
@@ -593,9 +609,86 @@ mod tests {
         };
         let big_dec = IndexerPlan::decode(&big_plan.backend_config).unwrap();
         assert_eq!(big_dec.spec.live, Some(IndexerIntKind::U32));
-        assert_eq!(big_dec.spec.offset, Some(IndexerIntKind::U32));
+        assert_eq!(big_dec.spec.offset, Some(IndexerOffset::broadcast(IndexerIntKind::U32)));
         let big_compiled = compile_kernel(&with_layouts(&big_req, &big_plan)).unwrap();
         assert_eq!(big_compiled.launches[0].grid_dims, [65_536, 1, 1]);
+
+        // 3b. Per-row `[B]` S32/U32 offsets on dense and paged calls under existing `has_offset=true`,
+        // plus hardware cost-model `plan_seconds()` monotonicity across pass chunk widths.
+        let dense_row_off = RegionPlanRequest {
+            operands: vec![
+                td(Dtype::Bf16, &[2, 64, 8, 64]),
+                td(Dtype::Bf16, &[2, 256, 64]),
+                td(Dtype::S32, &[2]),
+                td(Dtype::S32, &[2]),
+            ],
+            ..dense_req.clone()
+        };
+        let dense_row_res = plan_region_standalone_with_output_dims(&dense_row_off).unwrap();
+        let dense_row_secs = dense_row_res.plan_seconds().unwrap().expect("admitted indexer_scores must quote seconds");
+        assert!(dense_row_secs.is_finite() && dense_row_secs > 0.0);
+        let PlanOutcome::Accepted(dense_row_plan) = dense_row_res.outcome else {
+            panic!("dense per-row offset indexer_scores must be accepted");
+        };
+        let dense_row_dec = IndexerPlan::decode(&dense_row_plan.backend_config).unwrap();
+        assert_eq!(dense_row_dec.encode(), dense_row_plan.backend_config);
+        assert_eq!(dense_row_dec.spec.offset, Some(IndexerOffset::per_row(IndexerIntKind::S32)));
+        assert_eq!(compile_kernel(&with_layouts(&dense_row_off, &dense_row_plan)).unwrap().launches.len(), 1);
+
+        let wide_chunk = RegionPlanRequest {
+            operands: vec![
+                td(Dtype::Bf16, &[2, 2048, 8, 64]),
+                td(Dtype::Bf16, &[2, 4096, 64]),
+                td(Dtype::S32, &[2]),
+                td(Dtype::S32, &[2]),
+            ],
+            results: vec![td(Dtype::F32, &[2, 2048, 4096])],
+            ..dense_row_off.clone()
+        };
+        let narrow_chunk = RegionPlanRequest {
+            results: vec![td(Dtype::F32, &[2, 2048, 512])],
+            ..wide_chunk.clone()
+        };
+        let wide_secs = plan_region_standalone_with_output_dims(&wide_chunk).unwrap().plan_seconds().unwrap().unwrap();
+        let narrow_secs = plan_region_standalone_with_output_dims(&narrow_chunk).unwrap().plan_seconds().unwrap().unwrap();
+        assert!(wide_secs > narrow_secs, "wider chunk ({wide_secs}) must price higher than narrower ({narrow_secs})");
+
+        let paged_row_off = RegionPlanRequest {
+            operands: vec![
+                td(Dtype::Bf16, &[4, 1, 8, 64]),
+                td(Dtype::Bf16, &[32, 6, 64]),
+                td(Dtype::U32, &[4, 8]),
+                td(Dtype::U32, &[4]),
+                td(Dtype::U32, &[4]),
+            ],
+            results: vec![td(Dtype::F32, &[4, 1, 40])],
+            attrs: vec![
+                ("scale".into(), AttrValue::F64(0.25)),
+                ("paged".into(), AttrValue::Bool(true)),
+                ("per".into(), AttrValue::I64(6)),
+                ("size".into(), AttrValue::I64(32)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("has_offset".into(), AttrValue::Bool(true)),
+            ],
+            ..paged_req.clone()
+        };
+        let paged_row_res = plan_region_standalone_with_output_dims(&paged_row_off).unwrap();
+        assert!(paged_row_res.plan_seconds().unwrap().is_some_and(|s| s.is_finite() && s > 0.0));
+        let PlanOutcome::Accepted(paged_row_plan) = paged_row_res.outcome else {
+            panic!("paged per-row offset indexer_scores must be accepted");
+        };
+        let paged_row_dec = IndexerPlan::decode(&paged_row_plan.backend_config).unwrap();
+        assert_eq!(paged_row_dec.encode(), paged_row_plan.backend_config);
+        assert_eq!(paged_row_dec.spec.offset, Some(IndexerOffset::per_row(IndexerIntKind::U32)));
+        assert_eq!(compile_kernel(&with_layouts(&paged_row_off, &paged_row_plan)).unwrap().launches.len(), 1);
+
+        for bad_dims in [&[3u64][..], &[4, 1]] {
+            let mut bad_off = paged_row_off.clone();
+            bad_off.operands[4] = td(Dtype::U32, bad_dims);
+            let declined = plan_region_standalone_with_output_dims(&bad_off).unwrap();
+            assert!(matches!(declined.outcome, PlanOutcome::Declined(_)));
+            assert_eq!(declined.plan_seconds().unwrap(), None);
+        }
 
         // 4. Invalid contracts decline cleanly: FP32 input, mismatched dtypes, missing/invalid per/size, total_keys > capacity.
         let fp32_req = RegionPlanRequest {

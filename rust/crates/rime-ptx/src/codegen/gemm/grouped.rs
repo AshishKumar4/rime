@@ -27,7 +27,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
+    GemmEpilogueScales, PlannedGemmKernel, TmaLoadCluster, TileRowSource,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
@@ -51,8 +51,7 @@ use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, check_gemm_grouped_caps, copy_bytes, derive_gemm_box_mn,
-    derive_gemm_tma_box_mn, gemm_n_minor_swizzle, gemm_row_stride_tma_aligned,
-    gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
+    derive_gemm_tma_box_mn, gemm_row_stride_tma_aligned, tgmm_gathers, weight_only_codes,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -223,7 +222,9 @@ pub(crate) fn emit_gmm_tma_atoms(
     a_bytes: u32,
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
+    cluster: TmaLoadCluster<'_>,
 ) {
+    let (scope, tail) = cluster.scope_tail();
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
     let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
@@ -251,7 +252,7 @@ pub(crate) fn emit_gmm_tma_atoms(
             (up_map, up_rows),
             bar_reg,
             swiglu_b_segments == 2,
-            None,
+            cluster,
         );
     } else if swiglu_b_segments == 2 {
         body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
@@ -273,7 +274,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                 format!("[{a_base_reg} + {a_off}]")
             };
             body.push(format!(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.2d.{scope} {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}]{tail};"
             ));
         }
         if b_kn_swz.is_some() || !load_b {
@@ -289,10 +290,10 @@ pub(crate) fn emit_gmm_tma_atoms(
             };
             let dst1 = format!("[{b_base_reg} + {}]", b_off + seg_bytes);
             body.push(format!(
-                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst0}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.3d.{scope} {dst0}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
             ));
             body.push(format!(
-                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u, {g_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.3d.{scope} {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u, {g_reg}}}], [{bar_reg}]{tail};"
             ));
         } else if swiglu_b_segments == 4 {
             let q_bytes = (rows_b / 4) * atom_bytes;
@@ -309,7 +310,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                     format!("[{b_base_reg} + {off}]")
                 };
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{{k_reg}, {row_r}, {g_reg}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.3d.{scope} {dst}, [{map}, {{{k_reg}, {row_r}, {g_reg}}}], [{bar_reg}]{tail};"
                 ));
             }
         } else {
@@ -319,7 +320,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                 format!("[{b_base_reg} + {b_off}]")
             };
             body.push(format!(
-                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {b_dst}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.3d.{scope} {b_dst}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
             ));
         }
     }
@@ -329,6 +330,7 @@ pub(crate) fn emit_gmm_tma_atoms(
 fn build_gmm_abi_and_params(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
     b_kn_swz: Option<SwizzleMode>,
     call: GroupedCall<'_>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
@@ -337,7 +339,8 @@ fn build_gmm_abi_and_params(
     let w_n_dim: u8 = if spec.b_kn { 2 } else { 1 };
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
-    let a_uses_tma = plan.uses_tma && !has_gather;
+    let a_gather4 = super::plan::blackwell_gmm_a_gather4(req, plan);
+    let a_uses_tma = plan.uses_tma && (!has_gather || a_gather4);
     let w_uses_tma = plan.b_uses_tma;
     // W's second part where it lies in two (`b_parts == 2`, a gated pair's values apart): the next argument,
     // its offsets past it.
@@ -379,8 +382,12 @@ fn build_gmm_abi_and_params(
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
     // A packed operand's K is the planned one (`Hooks::packed_depth`).
+    let (_, wo_packed_stages) = super::plan::weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
     let k_rule = match (hooks.packed_depth(req), req.scale_mode) {
         (Some(planned), _) => planned,
+        (None, GemmScaleMode::WeightOnlyNvFp4) if wo_packed_stages >= 2 => {
+            DimConstraint::LogicalMultipleOf(64)
+        }
         (
             None,
             GemmScaleMode::BlockScaledMxFp8
@@ -410,8 +417,9 @@ fn build_gmm_abi_and_params(
     if a_uses_tma {
         params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
         param_roles.push(FormalParamRole::TmaInput(0));
+        let a_outer = if a_gather4 { 1 } else { tma_box_m };
         tma_expectations.push(
-            derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
+            derive_expected_tma_spec(0, 2, a_outer, plan.tile_k, req.dtype, plan.swizzle)
                 .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
     } else {
@@ -511,15 +519,22 @@ fn build_gmm_abi_and_params(
             dim: 1,
             div: if is_weight_only_nvfp4 { 16 } else { 32 },
         };
+        let sfb_n = if parted {
+            DimConstraint::EqArgDim { arg: 1, dim: w_n_dim }
+        } else {
+            eq_n
+        };
+        let sfb_mask = if is_weight_only_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
+        let sfb0_idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(sfb0_idx));
         arg_specs.push(FormalBufferSpec {
             // Its block scales: E8M0 (MXFP8's), or E4M3 (NVFP4's).
-            dtype_mask: if is_weight_only_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask },
+            dtype_mask: sfb_mask,
             rank: Some(3),
             dims: [
                 DimConstraint::EqArgDim { arg: 1, dim: 0 },
-                eq_n,
+                sfb_n,
                 k_blocks,
                 d_any,
                 d_any,
@@ -527,6 +542,23 @@ fn build_gmm_abi_and_params(
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
+        if parted {
+            params.push(PtxParam { name: "p_sfb1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            arg_specs.push(FormalBufferSpec {
+                dtype_mask: sfb_mask,
+                rank: Some(3),
+                dims: [
+                    DimConstraint::EqArgDim { arg: 1, dim: 0 },
+                    DimConstraint::EqArgDim { arg: 1, dim: w_n_dim },
+                    k_blocks,
+                    d_any,
+                    d_any,
+                ],
+                same_dtype_as_arg: Some(sfb0_idx),
+            });
+            scalar_rules.push(ScalarParamRule::Any);
+        }
     } else if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
         // Each 128-deep step's scale of each of A's rows (`[K / 128, M_src]`, a gathered row's its source row's) and
         // of each of each matrix's columns (`[G, K / 128, N]`), as the dense GEMM's (`persistent::StepScales1x128`).
@@ -1290,6 +1322,7 @@ fn build_gmm_hopper(
             a_bytes,
             if is_gated { 2 } else { 0 },
             b_kn_swz,
+            TmaLoadCluster::Local,
         );
     };
     // A staged operand's rows come through raw slots beside the stages: the fetching lanes fill them (lane 0 having
@@ -2767,6 +2800,7 @@ fn build_gmm_mma_sync(
                 a_region,
                 if is_gated { 4 } else { 0 },
                 None,
+                TmaLoadCluster::Local,
             );
         };
         rings.push(ws_ring.produce(&mut body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
@@ -3088,7 +3122,7 @@ fn build_gmm_weight_only(
     let n_atoms = warp_n / 8; // 1, 2, or 4
     let n_acc_regs = m_atoms * n_atoms * 4;
     let ctas_per_sm =
-        super::plan::weight_only_ctas_per_sm(facts.max_smem_bytes, plan.smem_bytes, threads_per_block);
+        super::plan::weight_only_cta_occupancy(facts, plan.smem_bytes, threads_per_block);
     let k_subtiles = tile_k / 16; // 2 or 4
     // The weights' codes and the depths a scale covers (`weight_only_codes`), as the plan budgets their stages.
     let (code_bits, block) = weight_only_codes(req.scale_mode);
@@ -3201,15 +3235,20 @@ fn build_gmm_weight_only(
     body.push("and.b32 %r_pr_half, %r_ln, 3;".into());
     body.push("shl.b32 %r_pr, %r_pr_half, 1;".into());
     body.push(format!("mul.lo.u32 %r_wn, %r_wn_idx, {warp_n};"));
-    let a_swz_mask = a_row_bytes / 16 - 1;
+    let a_layout = StageLayout::swizzled(a_row_bytes);
     body.push("and.b32 %r_l0, %r_ln, 15;".into());
     body.push("and.b32 %r_l1, %r_ln, 16;".into());
     body.push(format!("mad.lo.u32 %r_la, %r_l0, {a_row_bytes}, %r_l1;"));
     if warps_m == 2 {
         body.push(format!("mad.lo.u32 %r_la, %r_wm_off, {a_row_bytes}, %r_la;"));
     }
-    body.push(format!("and.b32 %r_l1, %r_l0, {a_swz_mask};"));
-    body.push("shl.b32 %r_l1, %r_l1, 4;".into());
+    match a_layout {
+        StageLayout::Swizzled { row_shl, byte_mask } => {
+            body.push(format!("shl.b32 %r_l1, %r_l0, {row_shl};"));
+            body.push(format!("and.b32 %r_l1, %r_l1, {byte_mask};"));
+        }
+        _ => body.push("mov.u32 %r_l1, 0;".into()),
+    }
     if async_scales {
         // 8B `cp.async.ca` async scale staging is legal whenever `k_blks` and `sfb_all` are 8-byte
         // aligned (`K % 128 == 0` for NVFP4; `K % 256 == 0` for MXFP8).
@@ -3351,7 +3390,7 @@ fn build_gmm_weight_only(
                 "%r_kbytes",
                 "%r_koff",
                 a_src,
-                StageLayout::Swizzled { mask: a_swz_mask },
+                a_layout,
                 &format!("WMA_{itag}"),
             );
             // 2. Stage `W_codes[tile_n, w_row_tile_bytes]` (`u8`) via 16B `cp.async.cg`.
@@ -4053,13 +4092,21 @@ pub fn plan_grouped_gmm_called(
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let req = spec.req;
-    let admit_gmm = |plan: &GemmLaunchPlan, b_kn_swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let admit_plan = |plan: &GemmLaunchPlan, b_kn_swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
         let ef = if is_weight_only && plan.tmem_columns == 0 {
             NvidiaIsaFamily::AmpereAdaMmaSync
         } else {
             plan.exec_family()
         };
-        hooks.sums_on(ef, plan.tile_n, req)?;
+        if is_weight_only
+            && spec.b_parts == 2
+            && (!req.epilogue.is_gated_packed() || !super::plan::is_weight_only_tcgen05(req, *plan))
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        hooks.sums_on(ef, plan, req)?;
         hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
         // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
         // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
@@ -4073,38 +4120,36 @@ pub fn plan_grouped_gmm_called(
         if own_ring && matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
+        let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(*plan, req.epilogue);
+        if plan.uses_tma && !has_gather {
+            derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
+                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+        }
+        if plan.b_uses_tma {
+            let tma_w = if let Some(b_swz) = b_kn_swz {
+                derive_expected_tma_spec(1, 3, plan.tile_k, tma_box_n, req.dtype, b_swz)
+            } else {
+                derive_expected_tma_spec(1, 3, tma_box_n, plan.tile_k, req.dtype, plan.swizzle)
+            };
+            tma_w.map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+        }
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
-    let default_pair = if is_weight_only {
-        let pair = derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
-        admit_gmm(&pair.0, pair.1)?;
-        Some(pair)
-    } else {
-        let n_cap = crate::codegen::cost::narrow_n_fit_cap(&req);
-        derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())
-            .ok()
-            .filter(|(plan, swz)| {
-                !(matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && plan.tile_n > n_cap)
-                    && admit_gmm(plan, *swz).is_ok()
-            })
-    };
-    let (plan, b_kn_swz) = match default_pair {
-        Some(pair) => pair,
-        None => {
-            let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
-                req,
-                &facts,
-                (spec.b_kn, spec.b_parts),
-                hooks.reads(),
-                crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-                admit_gmm,
-            )?;
-            (plan, b_kn_swz)
-        }
-    };
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
+        req,
+        &facts,
+        (spec.b_kn, spec.b_parts),
+        hooks.reads(),
+        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        crate::codegen::cost::DrainMode {
+            elem_ops: spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+            scratch: false,
+            inline_stores: hooks.epilogue_has_inline_stores(),
+        },
+        None,
+        admit_plan,
+    )?;
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
@@ -4130,9 +4175,27 @@ pub fn plan_grouped_gmm_called(
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
     let fixed_groups = is_tcgen05_wo || super::plan::blackwell_gmm_uses_prefix(req, plan);
-    let grp_tag = if fixed_groups { format!("_g{}", req.groups) } else { String::new() };
+    let (wo_ep_rows, wo_packed_stages) =
+        super::plan::weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
+    let fast_wo_k32 = is_tcgen05_wo
+        && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
+        && (plan.tile_k == 128 || (plan.tile_k == 64 && plan.tile_n == 128))
+        && req.k.is_multiple_of(32);
+    let grp_tag = if is_tcgen05_wo {
+        let ep_tag = if wo_ep_rows < plan.tile_m { format!("_ep{wo_ep_rows}") } else { String::new() };
+        if wo_packed_stages >= 2 {
+            format!("_g{}{}_ap{}", req.groups, ep_tag, wo_packed_stages)
+        } else {
+            format!("_g{}{}{}", req.groups, ep_tag, if fast_wo_k32 { "_k32" } else { "" })
+        }
+    } else if fixed_groups {
+        format!("_g{}", req.groups)
+    } else {
+        String::new()
+    };
+    let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4140,6 +4203,7 @@ pub fn plan_grouped_gmm_called(
         bs_tag,
         if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
+        cl_tag,
         if spec.b_kn { "_kn" } else { "" },
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
@@ -4158,19 +4222,10 @@ pub fn plan_grouped_gmm_called(
         &spec_key,
     );
 
-    let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, b_kn_swz, call)?;
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family,
-        b_kn_swz,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    let abi = build_gmm_abi_and_params(spec, plan, facts, b_kn_swz, call)?;
+    Ok(PlannedGemmKernel::for_plan(
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
+    ))
 }
 
 /// Emits a Stage 4 MoE ragged grouped GEMM (`gmm`) kernel under explicit [`NvidiaTargetFacts`].
@@ -4643,6 +4698,7 @@ pub(crate) enum TgmmLoads {
 pub(crate) struct MnRows {
     pub(crate) swizzle: SwizzleMode,
     pub(crate) tma: bool,
+    pub(crate) gather4: bool,
 }
 
 impl TgmmLoads {
@@ -4663,15 +4719,17 @@ impl TgmmLoads {
             return if plan.uses_tma { Self::KMajor } else { Self::Transposed };
         }
         let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
-        let atoms = |columns: u32| {
-            gemm_n_minor_swizzle(plan.family, req.dtype, columns, SwizzleMode::B128)
-                .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
-        };
+        let gathers = tgmm_gathers(req.gather_mode);
         let reads_ok = super::plan::tgmm_mn_reads_supported(reads);
-        match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
-            (Some(a), Some(b)) if reads_ok => Self::MnMajor {
-                a: MnRows { swizzle: a, tma: plan.uses_tma },
-                b: MnRows { swizzle: b, tma: plan.b_uses_tma },
+        match super::plan::tgmm_mn_atom_swizzles(
+            plan.family,
+            req.dtype,
+            plan.tile_m / cta_group,
+            plan.tile_n / cta_group,
+        ) {
+            Some((a, b)) if reads_ok => Self::MnMajor {
+                a: MnRows { swizzle: a, tma: plan.uses_tma, gather4: plan.uses_tma && gathers[0] },
+                b: MnRows { swizzle: b, tma: plan.b_uses_tma, gather4: plan.b_uses_tma && gathers[1] },
             },
             _ => Self::Transposed,
         }
@@ -5504,14 +5562,14 @@ fn build_tgmm_hopper(
                 if a.tma {
                     emit_tma_kn_b_atoms(
                         body, req.dtype, a.swizzle, tile_k, tile_m, "%rd_tmap_a", sbase, "%r_nbase", "%r_tld", None,
-                        ("%rd_tmap_a", "%r_nbase"), bar, false, None,
+                        ("%rd_tmap_a", "%r_nbase"), bar, false, TmaLoadCluster::Local,
                     );
                 }
                 if b.tma {
                     body.push(format!("add.u32 %r_bbase, {sbase}, {a_bytes};"));
                     emit_tma_kn_b_atoms(
                         body, req.dtype, b.swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld", None,
-                        ("%rd_tmap_b", "%r_kbase"), bar, false, None,
+                        ("%rd_tmap_b", "%r_kbase"), bar, false, TmaLoadCluster::Local,
                     );
                 }
             };
@@ -6355,6 +6413,22 @@ pub fn plan_grouped_tgmm_called(
     plan_grouped_tgmm_internal(spec, facts, hooks, false)
 }
 
+fn tgmm_operand_tma_boxes(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    loads: TgmmLoads,
+) -> [Option<(u32, u32, SwizzleMode)>; 2] {
+    let (box_a, box_b) = derive_gemm_box_mn(plan, req.epilogue);
+    match loads {
+        TgmmLoads::KMajor => [Some((box_a, plan.tile_k, plan.swizzle)), Some((box_b, plan.tile_k, plan.swizzle))],
+        TgmmLoads::MnMajor { a, b } => [
+            a.tma.then_some((if a.gather4 { 1 } else { plan.tile_k }, box_a, a.swizzle)),
+            b.tma.then_some((if b.gather4 { 1 } else { plan.tile_k }, box_b, b.swizzle)),
+        ],
+        TgmmLoads::Transposed => [None, None],
+    }
+}
+
 fn plan_grouped_tgmm_internal(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
@@ -6383,21 +6457,44 @@ fn plan_grouped_tgmm_internal(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), hooks.reads())?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let gathers = tgmm_gathers(req.gather_mode);
+    let admit_plan = |plan: &GemmLaunchPlan, _swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+        let loads = TgmmLoads::planned(req, *plan, hooks.reads());
+        // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
+        if is_block_scaled_in
+            && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                || loads != TgmmLoads::KMajor
+                || gathers != [false, false])
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        for (arg, box_dims) in tgmm_operand_tma_boxes(req, *plan, loads).into_iter().enumerate() {
+            if let Some((outer, inner, swizzle)) = box_dims {
+                derive_expected_tma_spec(arg as u8, 2, outer, inner, req.dtype, swizzle)
+                    .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+            }
+        }
+        legalize_gemm_isa_request(spec.target_sm, req, *plan, plan.family, facts)?;
+        Ok(())
+    };
+    let (_, plan, _) = crate::codegen::cost::cheapest_gemm_launch(
+        req,
+        &facts,
+        (false, 1),
+        hooks.reads(),
+        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        crate::codegen::cost::DrainMode {
+            elem_ops: !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+            scratch: false,
+            inline_stores: !is_sums && hooks.epilogue_has_inline_stores(),
+        },
+        None,
+        admit_plan,
+    )?;
     let splits = plan.splits.max(1);
     let loads = TgmmLoads::planned(req, plan, hooks.reads());
-    // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
-    if is_block_scaled_in
-        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            || loads != TgmmLoads::KMajor
-            || gathers != [false, false])
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
-
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, req, plan, plan.family, facts)?;
 
@@ -6430,8 +6527,9 @@ fn plan_grouped_tgmm_internal(
         }
         _ => String::new(),
     };
+    let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6446,6 +6544,7 @@ fn plan_grouped_tgmm_internal(
         bs_tag,
         if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
+        cl_tag,
         sc_tag,
         if req.uses_pdl { "_pdl" } else { "" },
         hooks.tag(),
@@ -6481,15 +6580,7 @@ fn plan_grouped_tgmm_internal(
     // Each operand's tensor map where TMA loads it, a box of its rows: `[columns, tile_k]` K-major, or `[tile_k, columns]`
     // MN-major (each CTA's columns of the pair's tile), a box an atom wide where the columns span several; its address
     // where the staging threads copy it.
-    let (box_a, box_b) = derive_gemm_box_mn(plan, req.epilogue);
-    let operands = match loads {
-        TgmmLoads::KMajor => [Some((box_a, plan.tile_k, plan.swizzle)), Some((box_b, plan.tile_k, plan.swizzle))],
-        TgmmLoads::MnMajor { a, b } => [
-            a.tma.then_some((plan.tile_k, box_a, a.swizzle)),
-            b.tma.then_some((plan.tile_k, box_b, b.swizzle)),
-        ],
-        TgmmLoads::Transposed => [None, None],
-    };
+    let operands = tgmm_operand_tma_boxes(req, plan, loads);
     for (arg, (box_dims, (map, pointer))) in operands.into_iter().zip([("tmap_a", "p_dy"), ("tmap_b", "p_x")]).enumerate() {
         let arg = arg as u8;
         if let Some((outer, inner, swizzle)) = box_dims {
@@ -6918,18 +7009,28 @@ fn plan_tgmm_pair<'a>(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'a>,
 ) -> Result<Option<(SplitPair<PlannedGemmKernel>, GroupedGemmSpec, Hooks<'a>)>, EmitError<GemmPlanError>> {
-    let Some(epilogue_prog) = hooks.epilogue else {
-        return Ok(None);
-    };
-    if spec.req.requested_splits == 1 {
+    check_gemm_grouped_caps(spec.req)?;
+    let splits_itself = spec.req.output_dtype == GemmOutputDType::F32
+        && !spec.epilogue_scales.any()
+        && hooks.epilogue.is_none();
+    if splits_itself
+        || spec.req.requested_splits == 1
+        || spec.req.scale_mode.is_per_step()
+    {
         return Ok(None);
     }
     let packed = [hooks.a, hooks.b]
         .into_iter()
         .flatten()
         .any(|read| matches!(read.stored, Stored::Packed(_)));
-    if packed || epilogue_prog.outputs().len() > 1 || epilogue_prog.sums_rows() {
-        return Err(GemmPlanError::ProgramUnfit.into());
+    let bad_ep = hooks
+        .epilogue
+        .is_some_and(|p| p.outputs().len() > 1 || p.sums_rows());
+    if packed || bad_ep {
+        if hooks.epilogue.is_some() {
+            return Err(GemmPlanError::ProgramUnfit.into());
+        }
+        return Ok(None);
     }
     hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     let is_block_scaled_in = matches!(
@@ -6946,20 +7047,43 @@ fn plan_tgmm_pair<'a>(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    check_gemm_grouped_caps(spec.req)?;
     let sums_spec = GroupedGemmSpec {
         req: spec.req.fp32_sums(),
         epilogue_scales: GemmEpilogueScales::default(),
         ..spec
     };
     let sums_hooks = Hooks { epilogue: None, ..hooks };
-    let sums = plan_grouped_tgmm_internal(sums_spec, facts, sums_hooks, true)?;
+    let sums = match plan_grouped_tgmm_internal(sums_spec, facts, sums_hooks, true) {
+        Err(EmitError::Plan(_)) if hooks.epilogue.is_none() && spec.req.requested_splits == 0 => {
+            return Ok(None);
+        }
+        other => other?,
+    };
     let Some(sums_plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         if spec.req.requested_splits > 1 {
             return Err(GemmPlanError::TileUnsupportedOnFamily.into());
         }
         return Ok(None);
     };
+    if hooks.epilogue.is_none() && spec.req.requested_splits == 0 {
+        // For unhooked non-FP32 TGMM, only take the 2-launch split pair when CM02 confirms it beats
+        // the single-launch whole kernel (matching `persistent.rs::plan_pair`).
+        if let Ok(whole) = plan_grouped_tgmm_internal(spec, facts, hooks, false)
+            && let Some(whole_plan) = whole.launch_plan
+        {
+            let single = crate::codegen::cost::gemm_product_seconds(
+                &spec.req, &whole_plan, &facts, false, hooks, false,
+            )?;
+            let split = crate::codegen::cost::gemm_product_seconds(
+                &spec.req, &sums_plan, &facts, false, hooks, true,
+            )?;
+            if let (Some(single_s), Some(split_s)) = (single, split)
+                && split_s >= single_s
+            {
+                return Ok(None);
+            }
+        }
+    }
     let req = spec.req;
     let threads = finish_threads(req.k, facts);
     let isa_plan = legalize_gemm_aux_request(
@@ -7139,9 +7263,10 @@ fn plan_tgmm_pair<'a>(
 
     let sc_tag = if scales.any() { format!("_sc{:x}", scales.to_mask()) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_finish_{}_sp{}{}{}{}{}_{}",
+        "rime_tgmm_finish_{}_sp{}_t{}{}{}{}{}_{}",
         req.output_dtype.tag(),
         sums_plan.splits,
+        threads,
         sc_tag,
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_accurate" } else { "" },

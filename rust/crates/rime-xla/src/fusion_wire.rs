@@ -785,6 +785,40 @@ mod tests {
         }
     }
 
+    fn a100_target() -> DeviceTarget {
+        DeviceTarget {
+            sm_major: 8,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Base,
+            sm_count: 108,
+            smem_per_block_optin: 163 * 1024,
+            l2_bytes: 40 * 1024 * 1024,
+            clock_mhz: 1410,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 7,
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn compile_admitted(
+        dev: DeviceTarget,
+        rep: &rime_fusion::ir::Replacement,
+    ) -> (RegionPlanRequest, crate::wire::RegionPlanResponse, crate::wire::CompileKernelResponse) {
+        let plan_req = replacement_request(dev, rep).unwrap();
+        let planned = plan_replacement_for(dev, rep, false).unwrap().unwrap();
+        let compiled = compile_kernel(&CompileKernelRequest {
+            target: dev,
+            backend_config: planned.backend_config.clone(),
+            operands: plan_req.operands.clone(),
+            results: plan_req.results.clone(),
+            output_aliases: planned.output_aliases.clone(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("admitted replacement must compile");
+        (plan_req, planned, compiled)
+    }
+
     #[test]
     fn wire_roundtrip_and_ssa_validation() {
         let target = sm103_target();
@@ -1729,14 +1763,12 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])],
                     );
                     g.outputs = vec![out[0]];
-                    // Without CM02 tile search on `grouped_gmm`, fixed `256x128` staged-prologue
-                    // settle costs more than standalone `row_norm_fwd` + TMA `grouped_gmm`, so the
-                    // default cost gate declines while structural rewrite + compilation stay valid.
-                    let p = assert_all_plan_and_compile_declined(
+                    // With CM02 tile search on `grouped_gmm`, single-N-tile `[16384, 1024] @ [4, 1024, 128]`
+                    // beats standalone `row_norm_fwd` + TMA `grouped_gmm` and fuses cleanly under the cost gate.
+                    let p = assert_all_plan_and_compile(
                         "experts",
                         &g,
                         &["rime.row_norm_fwd", "rime.grouped_gmm"],
-                        &[],
                     );
                     assert_eq!(p.replacements.len(), 2);
                     let _ = rep_by_anchor(&p, norm_id, "rime.row_norm_fwd");
@@ -1795,58 +1827,64 @@ mod tests {
 
         // (ii) HC `GatedResidual` fan-out: `row_norm_fwd(residual="injected", weight_offset=true,
         // weight_period=4)` -> shared reshape `[2048, 2048] -> [512, 8192]` feeding BOTH
-        // `down+inject` `rime.gemm` (`N=260`, 2 N-tiles) AND `rime.gated_read`: splitting the
-        // `[2048, 2048]` BF16 norm write out of HBM beats the split-K bare GEMM + replay cost.
-        let mut hcg = Graph::default();
-        let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
-        let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
-        let (_, hc_br) = hcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
-        let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
-        let (_, hc_dw) = hcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, 260])]);
-        let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
-        let (hc_norm_id, hc_norm) = hcg.push_node(
-            Op::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                    ("residual".into(), AttrVal::Str("injected".into())),
-                    ("weight_offset".into(), AttrVal::Bool(true)),
-                    ("weight_period".into(), AttrVal::I64(4)),
-                    ("inject_group_size".into(), AttrVal::I64(4)),
-                    ("eps".into(), AttrVal::F64(1e-6)),
+        // `down+inject` `rime.gemm` AND `rime.gated_read`:
+        // - Single-N-tile `N=128` wins the cost gate (2x total norm replay beats writing `[2048, 2048]`).
+        // - Two-N-tile `N=260` replays the norm 3x and drops `down` off B300 2-CTA Layout B, so the
+        //   cost gate declines while `use_cost_gate=false` still plans and compiles all 3 kernels.
+        let build_hc_fwd = |down_n: u64| {
+            let mut hcg = Graph::default();
+            let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
+            let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
+            let (_, hc_br) = hcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
+            let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
+            let (_, hc_dw) = hcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, down_n])]);
+            let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+            let (hc_norm_id, hc_norm) = hcg.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("residual".into(), AttrVal::Str("injected".into())),
+                        ("weight_offset".into(), AttrVal::Bool(true)),
+                        ("weight_period".into(), AttrVal::I64(4)),
+                        ("inject_group_size".into(), AttrVal::I64(4)),
+                        ("eps".into(), AttrVal::F64(1e-6)),
+                    ],
+                },
+                vec![hc_x[0], hc_w[0], hc_br[0], hc_inj[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                    Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                    Shape::new(FusionDtype::F32, [2048]),
                 ],
-            },
-            vec![hc_x[0], hc_w[0], hc_br[0], hc_inj[0]],
-            vec![
-                Shape::new(FusionDtype::Bf16, [2048, 2048]),
-                Shape::new(FusionDtype::Bf16, [2048, 2048]),
-                Shape::new(FusionDtype::F32, [2048]),
-            ],
-        );
-        let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
-        let (hc_down_id, hc_down) = hcg.push_node(
-            Op::Composite {
-                name: "rime.gemm".into(),
-                version: 1,
-                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-            },
-            vec![hc_flat[0], hc_dw[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 260])],
-        );
-        let (hc_read_id, hc_read) = hcg.push_node(
-            Op::Composite {
-                name: "rime.gated_read".into(),
-                version: 1,
-                attrs: vec![
-                    ("ways".into(), AttrVal::I64(4)),
-                    ("backward".into(), AttrVal::Bool(false)),
-                ],
-            },
-            vec![hc_up[0], hc_flat[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
-        );
-        hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
+            );
+            let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+            let (hc_down_id, hc_down) = hcg.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                },
+                vec![hc_flat[0], hc_dw[0]],
+                vec![Shape::new(FusionDtype::Bf16, [512, down_n])],
+            );
+            let (hc_read_id, hc_read) = hcg.push_node(
+                Op::Composite {
+                    name: "rime.gated_read".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("ways".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(false)),
+                    ],
+                },
+                vec![hc_up[0], hc_flat[0]],
+                vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
+            );
+            hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
+            (hcg, hc_norm_id, hc_down_id, hc_read_id)
+        };
+        let (hcg, hc_norm_id, hc_down_id, hc_read_id) = build_hc_fwd(128);
         let hc_plan = assert_all_plan_and_compile(
             "hc_fwd",
             &hcg,
@@ -1861,6 +1899,14 @@ mod tests {
         assert!(hc_read_rep.attrs.iter().any(|(k, _)| k == "streams_prologue"));
         assert!(hc_down_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
         assert!(hc_read_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
+        let (hcg_wide, _, _, _) = build_hc_fwd(260);
+        let hc_wide_plan = assert_all_plan_and_compile_declined(
+            "hc_fwd_2ntile",
+            &hcg_wide,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
+            &[],
+        );
+        assert_eq!(hc_wide_plan.replacements.len(), 3);
 
         // (iib) Training HC fan-out (real `[2048, 2048] -> [512, 8192]` width matching `hc_fwd`
         // above) with backward `rime.gated_read` and weight-gradient `rime.grouped_tgmm`
@@ -1987,7 +2033,13 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
+        // Single-M-tile (`M=128`) `[512, 128]^T @ [512, 1024]` reads `[512, 1024]` once with zero
+        // replay, so absorbing `row_norm_fwd` into `grouped_tgmm` `prologue_b` wins the cost gate.
+        let tb_plan = assert_all_plan_and_compile(
+            "tgmm_prologue_b",
+            &tbg,
+            &["rime.row_norm_fwd", "rime.grouped_tgmm"],
+        );
         assert_eq!(tb_plan.replacements.len(), 2);
         let _ = rep_by_anchor(&tb_plan, tb_norm_id, "rime.row_norm_fwd");
         assert!(rep_by_anchor(&tb_plan, tb_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_b"));
@@ -2013,11 +2065,10 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 1024, split_n])],
         );
         wg.outputs = vec![wfwd_vals[0], wtgmm[0], wnorm[1]];
-        let w_plan = assert_all_plan_and_compile_declined(
+        let w_plan = assert_all_plan_and_compile(
             "weights_gemm_tgmm",
             &wg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
-            &[],
         );
         assert_eq!(w_plan.replacements.len(), 3);
         let _ = rep_by_anchor(&w_plan, wnorm_id, "rime.row_norm_fwd");
@@ -2432,16 +2483,17 @@ mod tests {
             assert!(db_g1 > 0.0 && db_g64 > 0.0 && db_g64 <= db_g1 * 2.0,
                 "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
 
-            // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
-            let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
+            // Split-K pair sums with hooked A and gathered B (`GatheredSteps`) keep hooked A off
+            // TMA (`uses_tma == false`) while unhooked gathered B uses hardware `TMA gather4` (`b_uses_tma == true`).
+            let req_pair = GemmPlanRequest { groups: 1, ..make_req(128, GemmGatherMode::GatheredSteps) };
             let pair = plan_grouped_tgmm_pair(
                 make_spec(req_pair),
                 facts,
                 Hooks { epilogue: Some(&ep), a: Some(read_a), b: None },
             )
             .unwrap()
-            .expect("GatheredSteps M=4096 N=K=128 G=4 epilogue auto-splits into pair");
-            assert!(!pair.sums.launch_plan.unwrap().uses_tma && !pair.sums.launch_plan.unwrap().b_uses_tma);
+            .expect("GatheredSteps M=4096 N=K=128 G=1 epilogue auto-splits into pair");
+            assert!(!pair.sums.launch_plan.unwrap().uses_tma && pair.sums.launch_plan.unwrap().b_uses_tma);
 
             // Deterministic split pinning must pin BOTH bare and fused (no fictitious bare pair):
             // an omitted `requested_splits` under `deterministic=true` must produce the exact same
@@ -2918,73 +2970,101 @@ mod tests {
 
         // BF16 cancellation witness: `bf16(dot) + dead_bf16_residual` must NEVER erase the
         // pre-add BF16 `Round(Lane(0))` into native FP32 `accumulate=true` in either mode.
-        for accurate in [false, true] {
-            let mut gb = Graph::default();
-            let (_, a) = gb.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
-            let (_, b) = gb.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
-            let (_, res) = gb.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
-            let (_, dot) = gb.push_node(
-                Op::Dot(DotDims {
-                    lhs_batch: vec![],
-                    rhs_batch: vec![],
-                    lhs_contract: vec![1],
-                    rhs_contract: vec![1],
-                }),
-                vec![a[0], b[0]],
-                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
-            );
-            let (_, sum) = gb.push_node(
-                Op::Binary(BinaryOp::Add),
-                vec![dot[0], res[0]],
-                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
-            );
-            gb.outputs = vec![sum[0]];
-            let p = rewrite_graph_admitted(
-                &gb,
-                target,
-                &RewriteOptions { accurate, ..RewriteOptions::default() },
-            )
-            .unwrap();
-            assert_eq!(p.replacements.len(), 1, "accurate={accurate}");
-            let r = &p.replacements[0];
-            assert!(
-                !r.attrs.iter().any(|(k, v)| matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))),
-                "accurate={accurate}: BF16 dot+residual must preserve pre-add BF16 rounding, got {:?}",
-                r.attrs
-            );
-            let hook_str = r
-                .attrs
-                .iter()
-                .find_map(|(k, v)| match (k.as_str(), v) {
-                    ("hook", AttrVal::Str(s)) => Some(s.as_str()),
-                    _ => None,
-                })
-                .expect("BF16 dot+residual must emit epilogue hook");
-            let prog = rime_ptx::codegen::hooks::Program::parse(hook_str)
-                .expect("emitted hook must parse");
-            let nodes = prog.nodes();
-            let has_rounded_lane = nodes.iter().any(|n| {
-                matches!(
-                    *n,
-                    rime_ptx::codegen::hooks::Node::Round(rime_ptx::codegen::hooks::Dtype::Bf16, inner)
-                        if matches!(nodes[inner.index()], rime_ptx::codegen::hooks::Node::Lane(0))
+        // Exercise both `DeviceRet(0)` (`sm80` `[256, 256]` and `sm103a` unaligned `[256, 260]`,
+        // which emit `inplace_side=0` + `output_alias 0 -> 2`) and `TmaOutput(0)` (`sm103a`
+        // `[256, 256]`, which upgrades to 2D TMA store and cleanly omits `inplace_side`).
+        let a100 = a100_target();
+        for (label, dev, n_cols, expect_alias) in [
+            ("sm80_raw", a100, 256u64, true),
+            ("sm103a_raw_unaligned", target, 260u64, true),
+            ("sm103a_tma", target, 256u64, false),
+        ] {
+            for accurate in [false, true] {
+                let mut gb = Graph::default();
+                let (_, a) = gb.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+                let (_, b) = gb.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [n_cols, 256])]);
+                let (_, res) = gb.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, n_cols])]);
+                let (_, dot) = gb.push_node(
+                    Op::Dot(DotDims {
+                        lhs_batch: vec![],
+                        rhs_batch: vec![],
+                        lhs_contract: vec![1],
+                        rhs_contract: vec![1],
+                    }),
+                    vec![a[0], b[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [256, n_cols])],
+                );
+                let (_, sum) = gb.push_node(
+                    Op::Binary(BinaryOp::Add),
+                    vec![dot[0], res[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [256, n_cols])],
+                );
+                gb.outputs = vec![sum[0]];
+                let p = rewrite_graph_admitted(
+                    &gb,
+                    dev,
+                    &RewriteOptions { accurate, ..RewriteOptions::default() },
                 )
-            });
-            assert!(
-                has_rounded_lane,
-                "accurate={accurate}: BF16 residual hook must explicitly preserve Round(Bf16, Lane(0)): {hook_str}"
-            );
-            assert!(
-                r.attrs.iter().any(|(k, v)| k == "inplace_side" && *v == AttrVal::I64(0)),
-                "accurate={accurate}: dead BF16 residual hook must alias side 0 in place: {:?}",
-                r.attrs
-            );
-            let planned_bf16 = plan_replacement_for(target, r, false).unwrap().unwrap();
-            assert_eq!(
-                planned_bf16.output_aliases,
-                vec![crate::wire::OutputAlias { result_index: 0, operand_index: 2 }],
-                "accurate={accurate}: hooked BF16 dot+residual must emit output_alias 0 -> 2"
-            );
+                .unwrap();
+                assert_eq!(p.replacements.len(), 1, "{label} accurate={accurate}");
+                let r = &p.replacements[0];
+                assert!(
+                    !r.attrs.iter().any(|(k, v)| matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))),
+                    "{label} accurate={accurate}: BF16 dot+residual must preserve pre-add BF16 rounding, got {:?}",
+                    r.attrs
+                );
+                let hook_str = r
+                    .attrs
+                    .iter()
+                    .find_map(|(k, v)| match (k.as_str(), v) {
+                        ("hook", AttrVal::Str(s)) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .expect("BF16 dot+residual must emit epilogue hook");
+                let prog = rime_ptx::codegen::hooks::Program::parse(hook_str)
+                    .expect("emitted hook must parse");
+                let nodes = prog.nodes();
+                let has_rounded_lane = nodes.iter().any(|n| {
+                    matches!(
+                        *n,
+                        rime_ptx::codegen::hooks::Node::Round(rime_ptx::codegen::hooks::Dtype::Bf16, inner)
+                            if matches!(nodes[inner.index()], rime_ptx::codegen::hooks::Node::Lane(0))
+                    )
+                });
+                assert!(
+                    has_rounded_lane,
+                    "{label} accurate={accurate}: BF16 residual hook must explicitly preserve Round(Bf16, Lane(0)): {hook_str}"
+                );
+                let has_inplace = r.attrs.iter().any(|(k, v)| k == "inplace_side" && *v == AttrVal::I64(0));
+                assert_eq!(
+                    has_inplace, expect_alias,
+                    "{label} accurate={accurate}: unexpected inplace_side: {:?}",
+                    r.attrs
+                );
+                let planned_bf16 = plan_replacement_for(dev, r, false).unwrap().unwrap();
+                let want_aliases = if expect_alias {
+                    vec![crate::wire::OutputAlias { result_index: 0, operand_index: 2 }]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    planned_bf16.output_aliases, want_aliases,
+                    "{label} accurate={accurate}: unexpected output_aliases"
+                );
+                #[cfg(not(miri))]
+                {
+                    let (_, _, compiled_bf16) = compile_admitted(dev, r);
+                    let has_tma_output = compiled_bf16.launches[0]
+                        .tma_descriptors
+                        .iter()
+                        .any(|d| d.is_result);
+                    assert_eq!(
+                        has_tma_output, !expect_alias,
+                        "{label} accurate={accurate}: expected TmaOutput(0)={}",
+                        !expect_alias
+                    );
+                }
+            }
         }
     }
 
@@ -2992,24 +3072,11 @@ mod tests {
     #[test]
     fn hooked_inplace_side_selects_dead_element_side_and_declines_unsafe_cases() {
         let target = sm103_target();
-        let compile_admitted = |dev: DeviceTarget, rep: &rime_fusion::ir::Replacement| {
-            let plan_req = replacement_request(dev, rep).unwrap();
-            let planned = plan_replacement_for(dev, rep, false).unwrap().unwrap();
-            let compiled = compile_kernel(&CompileKernelRequest {
-                target: dev,
-                backend_config: planned.backend_config.clone(),
-                operands: plan_req.operands.clone(),
-                results: plan_req.results.clone(),
-                output_aliases: planned.output_aliases.clone(),
-                ptxas_path: None,
-                scratch_dir: None,
-            })
-            .expect("admitted hooked GEMM must compile");
-            (plan_req, planned, compiled)
-        };
+        let a100 = a100_target();
 
-        // 1. Multi-side hook: side 0 is `Index::COL` bias `[N]`, side 1 is dead `Index::ELEMENT`
-        //    residual `[M, N]` -> must select `inplace_side = 1`, alias `0 -> 3`, and decline `0`.
+        // 1. Multi-side hook on `DeviceRet(0)` (`sm80` `[256, 256]`): side 0 is `Index::COL` bias
+        //    `[N]`, side 1 is dead `Index::ELEMENT` residual `[M, N]` -> must select
+        //    `inplace_side = 1`, alias `0 -> 3`, and decline `0`.
         let mut g = Graph::default();
         let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
         let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
@@ -3036,7 +3103,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [256, 256])],
         );
         g.outputs = vec![sum[0]];
-        let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+        let plan = rewrite_graph_admitted(&g, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert!(
@@ -3044,10 +3111,10 @@ mod tests {
             "must skip COL side 0 and select ELEMENT side 1: {:?}",
             rep.attrs
         );
-        let (_, planned, _) = compile_admitted(target, rep);
+        let (_, planned, _) = compile_admitted(a100, rep);
         assert_eq!(planned.output_aliases, vec![crate::wire::OutputAlias { result_index: 0, operand_index: 3 }]);
 
-        let mut bad_col_req = replacement_request(target, rep).unwrap();
+        let mut bad_col_req = replacement_request(a100, rep).unwrap();
         for (k, v) in &mut bad_col_req.attrs {
             if k == "inplace_side" {
                 *v = AttrValue::I64(0);
@@ -3062,7 +3129,7 @@ mod tests {
         // 2. Live escaping residual (`res` also returned) must NOT emit `inplace_side`.
         let mut g_live = g.clone();
         g_live.outputs = vec![sum[0], res[0]];
-        let live_plan = rewrite_graph_admitted(&g_live, target, &RewriteOptions::default()).unwrap();
+        let live_plan = rewrite_graph_admitted(&g_live, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(live_plan.replacements.len(), 1);
         assert!(
             !live_plan.replacements[0].attrs.iter().any(|(k, _)| k == "inplace_side"),
@@ -3085,7 +3152,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [256, 256])],
         );
         g_self.outputs = vec![ssum[0]];
-        let self_plan = rewrite_graph_admitted(&g_self, target, &RewriteOptions::default()).unwrap();
+        let self_plan = rewrite_graph_admitted(&g_self, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(self_plan.replacements.len(), 1);
         assert!(
             !self_plan.replacements[0].attrs.iter().any(|(k, _)| k == "inplace_side"),
@@ -3201,7 +3268,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [256, 256])],
         );
         g_tr.outputs = vec![tgm[0]];
-        let tr_plan = rewrite_graph_admitted(&g_tr, target, &RewriteOptions::default()).unwrap();
+        let tr_plan = rewrite_graph_admitted(&g_tr, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(tr_plan.replacements.len(), 1);
         let tr_rep = &tr_plan.replacements[0];
         assert!(tr_rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())));
@@ -3213,7 +3280,6 @@ mod tests {
 
         // 7. `rms_split_fusion` on existing hooked GEMM carrying `inplace_side=0`: preserves
         //    `inplace_side=0` when side != norm_input, and strips it when side == norm_input.
-        let a100 = DeviceTarget { sm_major: 8, sm_minor: 0, arch_suffix: ArchSuffix::Base, sm_count: 108, smem_per_block_optin: 163 * 1024, ..target };
         for self_residual in [false, true] {
             let mut g_rms = Graph::default();
             let (_, rx) = g_rms.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
@@ -3327,17 +3393,7 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn grouped_tgmm_epilogue_pins_single_split_across_stage4_planning() {
-        let sm80 = DeviceTarget {
-            sm_major: 8,
-            sm_minor: 0,
-            arch_suffix: ArchSuffix::Base,
-            sm_count: 108,
-            smem_per_block_optin: 163 * 1024,
-            l2_bytes: 40 * 1024 * 1024,
-            clock_mhz: 1410,
-            driver_ptx_major: 8,
-            driver_ptx_minor: 7,
-        };
+        let sm80 = a100_target();
         let build_tgmm_graph = |out_dt: FusionDtype, req_splits: Option<i64>| {
             let mut g = Graph::default();
             let (_, dy) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 128])]);

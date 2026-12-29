@@ -559,15 +559,17 @@ fn a_whole_step_in_one_graph_computes_what_its_launches_do() {
     let finish = load(&gpu, &epilogue(target, n as u32));
     // A row of X has one magnitude and either sign, which its norm turns into ones. Times BF16 values
     // from 1 to 4 they add up exactly, in whatever order the blocks of a split K add their parts.
-    let bits = |i: u64, seed: u64| ((i * 40503 + seed * 977) >> 4) as u16;
+    // Mix the row index and distinct `(x_seed, w_seed)` phase offsets so `K = 8192` (a multiple of the
+    // 4096-element LCG period) still produces distinct row sums across rows and branches.
+    let bits = |i: u64, seed: u64| ((i * 40503 + (i / k) * 131 + seed * 977) >> 4) as u16;
     let mut matrix = |rows: u64, value: &dyn Fn(u64) -> u16| {
         let values: Vec<u16> = (0..rows * k).map(value).collect();
         gpu.from_host(&mut stream, BufferDType::Bf16, &[rows, k], &values)
             .unwrap()
     };
-    let inputs = [1, 3].map(|seed| {
-        let x = matrix(m, &|i| 0x4000 | ((bits(i, seed) % 2) << 15));
-        (x, matrix(n, &|i| 0x3f80 + bits(i, seed + 1) % 256))
+    let inputs = [(1, 2), (3, 5)].map(|(xs, ws)| {
+        let x = matrix(m, &|i| 0x4000 | ((bits(i, xs) % 2) << 15));
+        (x, matrix(n, &|i| 0x3f80 + bits(i, ws) % 256))
     });
     let eps = [Scalar::F32(1e-6)];
 

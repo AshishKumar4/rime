@@ -651,22 +651,13 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 ("epilogue".into(), AttrValue::Str("bias".into())),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 1,
+            expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Res(0),
-                ScalarU32(8),
-                ScalarU32(256),
-                ScalarU32(256),
-                ScalarU32(512),
-                ScalarU32(384),
-            ],
+            expect_bindings: [0u32, 1, 2, 3, 4].into_iter().map(Operand)
+                .chain([Res(0)])
+                .chain([8u32, 256, 256, 512, 384].into_iter().map(ScalarU32))
+                .collect(),
         },
         // 4. Stage 4 MoE grouped TGMM (split along its tokens; pins groups=4, m_tok=16384, m_src=8192).
         CertCase {
@@ -682,22 +673,14 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             results: vec![tensor(Dtype::F32, &[4, 128, 128])],
             attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             has_inplace_accumulator: false,
-            // `dY`'s rows load as an MN-major TMA tile; the threads copy the gathered `X`'s a piece at a time.
-            expect_tma: 1,
+            // `dY`'s rows load as a 2D MN-major TMA tile; gathered `X` loads via 2D `tile::gather4` TMA.
+            expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(4),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarU32(16_384),
-                ScalarU32(8_192),
-            ],
+            expect_bindings: [0u32, 1, 2, 3].into_iter().map(Operand)
+                .chain([Res(0)])
+                .chain([4u32, 128, 128, 16_384, 8_192].into_iter().map(ScalarU32))
+                .collect(),
         },
         // 5. Stage 4 attention (B300 fwd 3-TMA + H100 bwd 4-TMA with required dQ alias).
         CertCase {
@@ -2320,7 +2303,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             ],
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("relu_sq".into()))],
-            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
@@ -2335,7 +2318,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             ],
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("bias_residual_add".into()))],
-            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
@@ -3489,7 +3472,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
                 ("tiled_scales".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
             expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {

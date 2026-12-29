@@ -12,11 +12,13 @@
 //! and keys' ids share no id (by the bounds of the ids that are not 0) stores zeros without reading the selection.
 
 use rime_facts::TargetSm;
+use rime_facts::work::{Work, launch_seconds};
 
 use crate::codegen::abi::{DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, dtype_bit};
 use crate::codegen::attention::decode::{PlannedAttentionKernel, legalize_attention_request};
 use crate::codegen::attention::plan::{AttentionLaunchPlan, AttentionPlanError, CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ};
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cost;
 use crate::codegen::ir::{GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode};
 use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
@@ -70,6 +72,101 @@ impl PackedBitsSpec {
     fn smem_bytes(self) -> u32 {
         self.chosen_off() + BITS_QUERIES * CHOSEN_STRIDE
     }
+}
+
+fn bits_launch_seconds(
+    work: &Work,
+    (rows, queries, words): (u32, u32, u32),
+    smem_bytes: u32,
+    live_regs: u32,
+    facts: NvidiaTargetFacts,
+) -> Option<f64> {
+    let priced = cost::priced_target(&facts).ok()?;
+    let q_tiles = queries.div_ceil(BITS_QUERIES);
+    let w_tiles = words.div_ceil(BITS_WORDS);
+    let programs = i64::from(rows)
+        .saturating_mul(i64::from(q_tiles))
+        .saturating_mul(i64::from(w_tiles))
+        .max(1);
+    let cta_regs = u64::from(THREADS).saturating_mul(u64::from(live_regs.min(facts.thread_registers)));
+    let by_regs = u64::from(facts.block_registers)
+        .checked_div(cta_regs)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
+    let resident = cost::attention_cta_resident(THREADS, smem_bytes, 0, &facts)
+        .min(facts.resident_blocks)
+        .min(by_regs)
+        .max(1);
+    let sec = launch_seconds(work, programs, &priced, i64::from(resident), f64::from(THREADS) / 32.0, None);
+    (sec.is_finite() && sec >= 0.0).then_some(sec)
+}
+
+/// Hardware physics runtime quote in seconds for one [`PackedBitsSpec`] launch on `facts`.
+pub fn packed_bits_seconds(spec: PackedBitsSpec, facts: NvidiaTargetFacts) -> Option<f64> {
+    let r = f64::from(spec.rows);
+    let q = f64::from(spec.queries);
+    let e = f64::from(spec.entries);
+    let w = f64::from(spec.words);
+    let k = f64::from(spec.keys());
+    let q_tiles = f64::from(spec.queries.div_ceil(BITS_QUERIES));
+    let w_tiles = f64::from(spec.words.div_ceil(BITS_WORDS));
+    let ctas = r * q_tiles * w_tiles;
+    let chosen_bytes = r * q * e;
+    let entry_bytes = r * k * 4.0;
+    let own_bytes = if spec.own { r * q * 8.0 } else { 0.0 };
+    let qid_bytes = if spec.documents { r * q * 4.0 } else { 0.0 };
+    let kid_bytes = if spec.documents { r * k * 4.0 } else { 0.0 };
+    let out_bytes = r * w * q * 4.0;
+    let staged_chosen = f64::from(spec.entries.min(CHOSEN_SPAN));
+    let work = Work {
+        device_bytes: chosen_bytes + entry_bytes + own_bytes + qid_bytes + kid_bytes + out_bytes,
+        l2_bytes: (ctas * f64::from(BITS_QUERIES) * staged_chosen).max(chosen_bytes)
+            + entry_bytes * q_tiles
+            + own_bytes * w_tiles
+            + qid_bytes * w_tiles
+            + kid_bytes * q_tiles
+            + out_bytes,
+        shared_bytes: ctas
+            * (f64::from(BLOCK_KEYS) * if spec.documents { 8.0 } else { 4.0 }
+                + f64::from(BITS_QUERIES) * staged_chosen
+                + f64::from(THREADS * THREAD_WORDS * 32) * if spec.documents { 9.0 } else { 5.0 }),
+        operations: r * q * k * (8.0 + if spec.documents { 4.0 } else { 0.0 } + if spec.own { 4.0 } else { 0.0 }),
+        control: ctas * f64::from(THREADS) * if spec.documents { 4.0 } else { 3.0 },
+        kernels: 1.0,
+        ..Work::default()
+    };
+    bits_launch_seconds(&work, (spec.rows, spec.queries, spec.words), spec.smem_bytes(), 64, facts)
+}
+
+/// Hardware physics runtime quote in seconds for one [`PackedSlotBitsSpec`] launch on `facts`.
+pub fn packed_slot_bits_seconds(spec: PackedSlotBitsSpec, facts: NvidiaTargetFacts) -> Option<f64> {
+    let words = spec.words();
+    let r = f64::from(spec.rows);
+    let q = f64::from(spec.queries);
+    let kept = f64::from(spec.kept);
+    let k = f64::from(spec.keys);
+    let w = f64::from(words);
+    let q_tiles = f64::from(spec.queries.div_ceil(BITS_QUERIES));
+    let w_tiles = f64::from(words.div_ceil(BITS_WORDS));
+    let ctas = r * q_tiles * w_tiles;
+    let steps = f64::from(u32::BITS - spec.kept.leading_zeros());
+    let slots_bytes = r * q * kept * 4.0;
+    let meta_q_bytes = r * q * 8.0;
+    let kid_bytes = r * k * 4.0;
+    let out_bytes = r * w * q * 4.0;
+    let bsearch_bytes = ctas * f64::from(THREADS) * (2.0 * steps) * 4.0;
+    let work = Work {
+        device_bytes: slots_bytes + meta_q_bytes + kid_bytes + out_bytes,
+        l2_bytes: slots_bytes
+            + bsearch_bytes
+            + meta_q_bytes * 2.0 * w_tiles
+            + (slots_bytes + kid_bytes * q_tiles).min(slots_bytes * 2.0)
+            + out_bytes,
+        operations: ctas * f64::from(THREADS) * (20.0 * steps) + r * q * kept * 18.0,
+        control: ctas * f64::from(THREADS),
+        kernels: 1.0,
+        ..Work::default()
+    };
+    bits_launch_seconds(&work, (spec.rows, spec.queries, words), 0, 48, facts)
 }
 
 /// An S32 or U8 buffer of fixed `dims`.

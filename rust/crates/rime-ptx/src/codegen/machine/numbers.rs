@@ -443,17 +443,25 @@ impl Numbers {
                     results.shared.push((c, machine.shared_addr((c, w, lane), dst)?, moved));
                 }
             }
-            PtxInst::TmaLoad { dst, map, coords, peers, .. } => {
+            PtxInst::TmaLoad { dst, map, coords, peers, gather4, .. } => {
                 for lane in lanes(mask) {
                     let map = &self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];
                     let from: Vec<i64> =
                         coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
                     let to = machine.shared_addr((c, w, lane), dst)?;
-                    let copied = map.read(&self.buffers[map.buffer], &from, to)?;
+                    let (copied, eff_shape) = if *gather4 {
+                        let [x, y0, y1, y2, y3] = from.as_slice() else {
+                            return Err(format!("TMA gather4 requires 5 coordinates, got {}", from.len()));
+                        };
+                        let cpy = map.read_gather4(&self.buffers[map.buffer], *x, &[*y0, *y1, *y2, *y3], to)?;
+                        (cpy, BoxShape { rows: 4, ..map.shape() })
+                    } else {
+                        (map.read(&self.buffers[map.buffer], &from, to)?, map.shape())
+                    };
                     let targets = machine.cta_mask((c, w, lane), peers.as_ref())?;
                     // Only what the copy writes: rows may lie further apart than they are long.
                     for target in (0..machine.ctas.len()).filter(|t| targets >> t & 1 == 1) {
-                        for (at, bytes) in map.shape().pieces(to) {
+                        for (at, bytes) in eff_shape.pieces(to) {
                             results.shared.push((target, at, copied[(at - to) as usize..][..bytes as usize].to_vec()));
                         }
                     }
@@ -614,7 +622,7 @@ impl Numbers {
         let bit = |at: u32| idesc >> at & 1 == 1;
         let Product { rows: m, columns: n, k, by_row, .. } = Product::of(*kind, idesc)?;
         let ctas = machine.product_ctas(c, *group)?;
-        if ctas.len() > 1 && m != 256 {
+        if ctas.len() > 1 && m != 256 && m != 128 {
             return Err(format!("{m} rows of two CTAs are not worked out"));
         }
         if scales.is_none() && idesc >> 4 & 3 != 1 {
@@ -695,10 +703,22 @@ impl Numbers {
         }
         let accumulates = machine.known_operand(place, accumulate, "whether a product is added")? != 0;
         let to = machine.shared_addr(place, dst)?;
+        let layout_b = ctas.len() == 2 && m == 128;
+        let half_n = n / 2;
+        let first_lane = semantics::tmem_lane(to);
+        let first_col = semantics::tmem_column(to);
         for (nth, row) in rows.iter().enumerate() {
-            let (c, lane, first) = row_at(to, nth as u32);
-            for (column, vals) in (first..).zip(&warps[if scales.is_some() { nth / 32 } else { 0 }]) {
-                let cell = self.cell(c, (lane, column))?;
+            let row_i = nth as u32;
+            let cta = ctas.start + (row_i / share) as usize;
+            let local_row = row_i % share;
+            for (col_idx, vals) in warps[if scales.is_some() { nth / 32 } else { 0 }].iter().enumerate() {
+                let col_i = col_idx as u32;
+                let (lane, column) = if layout_b {
+                    (first_lane + 64 * (col_i / half_n) + local_row, first_col + (col_i % half_n))
+                } else {
+                    (semantics::product_lane(share, first_lane, local_row), first_col + col_i)
+                };
+                let cell = self.cell(cta, (lane, column))?;
                 *cell = dot(if accumulates { f32::from_bits(*cell) } else { 0.0 }, row, vals).to_bits();
             }
         }
@@ -808,6 +828,35 @@ impl TensorMap {
                         out[first as usize..][..own.len()].copy_from_slice(own);
                     }
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `.tile::gather4` (PTX ISA §5.5.3.4): four rows `ys[0..4]` from column `x` on a rank-2 map
+    /// with `box_dims[1] == 1`, laid out contiguously from `to` at the swizzled row pitch.
+    fn read_gather4(&self, buffer: &[u8], x: i64, ys: &[i64], to: u32) -> Step<Vec<u8>> {
+        if self.rank != 2 || self.box_dims[1] != 1 || ys.len() != 4 {
+            return Err(format!(
+                "TMA gather4 requires rank-2 box_dims[1]==1 and 4 rows, got rank={}, box_rows={}, ys={}",
+                self.rank,
+                self.box_dims[1],
+                ys.len()
+            ));
+        }
+        let bytes = self.element_bytes;
+        let box_cols = self.box_dims[0];
+        let pitch = (box_cols * bytes).max(self.swizzle.span());
+        let mut out = vec![0; (4 * pitch) as usize];
+        for (row, &y) in ys.iter().enumerate() {
+            let row = row as u32;
+            for b0 in 0..box_cols {
+                let Some(byte_off) = self.box_coords(&[x, y], [b0, 0, 0, 0]) else {
+                    continue;
+                };
+                let own = &buffer[byte_off..][..bytes as usize];
+                let first = semantics::box_address(self.swizzle, to, row, box_cols * bytes, b0 * bytes) - to;
+                out[first as usize..][..own.len()].copy_from_slice(own);
             }
         }
         Ok(out)

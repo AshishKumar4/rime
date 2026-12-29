@@ -1002,15 +1002,23 @@ pub enum PtxInst<R = Reg> {
     ProxyFence { cluster: bool },
     /// `fence.mbarrier_init.release.cluster`: initialized barriers become visible to peer CTAs.
     MbarInitFence,
-    /// `mapa`: this CTA's shared address as seen in cluster peer `cta`.
-    MapaCluster { dst: R, addr: Operand<R>, cta: Operand<R> },
+    /// `mapa.shared::cluster.{u64,u32}`: this CTA's shared address as seen in cluster peer `cta`.
+    MapaCluster { dst: R, addr: Operand<R>, cta: Operand<R>, bits64: bool },
     ClusterArrive,
     ClusterWait,
     // --- asynchronous copies ------------------------------------------------------------------
     /// Tiled TMA load of the copy box at `coords` (innermost first) into the shared memory at `dst` and onto the
     /// barrier at `bar` of its own CTA, or of every CTA of its cluster that `peers` names (`.multicast::cluster`, a mask
-    /// of ranks), each at those offsets.
-    TmaLoad { dst: Addr<R>, map: R, coords: Vec<Operand<R>>, bar: Addr<R>, peers: Option<Operand<R>> },
+    /// of ranks), or onto partner-leader `bar` when `cta_group_2` holds (`.cta_group::2.shared::cluster`).
+    TmaLoad {
+        dst: Addr<R>,
+        map: R,
+        coords: Vec<Operand<R>>,
+        bar: Addr<R>,
+        peers: Option<Operand<R>>,
+        cta_group_2: bool,
+        gather4: bool,
+    },
     /// Tiled TMA store of the copy box at `coords` (innermost first) from shared memory at `src`
     /// into the global tensor of `map`, tracked by the bulk async-group (`.bulk_group`).
     TmaStore { map: R, coords: Vec<Operand<R>>, src: Addr<R> },
@@ -1234,18 +1242,20 @@ impl<R> PtxInst<R> {
             }
             Self::ProxyFence { cluster } => PtxInst::ProxyFence { cluster: *cluster },
             Self::MbarInitFence => PtxInst::MbarInitFence,
-            Self::MapaCluster { dst, addr, cta } => {
+            Self::MapaCluster { dst, addr, cta, bits64 } => {
                 let (addr, cta) = (addr.map(f), cta.map(f));
-                PtxInst::MapaCluster { dst: f(Def, dst), addr, cta }
+                PtxInst::MapaCluster { dst: f(Def, dst), addr, cta, bits64: *bits64 }
             }
             Self::ClusterArrive => PtxInst::ClusterArrive,
             Self::ClusterWait => PtxInst::ClusterWait,
-            Self::TmaLoad { dst, map, coords, bar, peers } => PtxInst::TmaLoad {
+            Self::TmaLoad { dst, map, coords, bar, peers, cta_group_2, gather4 } => PtxInst::TmaLoad {
                 dst: dst.map(f),
                 map: f(Use, map),
                 coords: map_operands(coords, f),
                 bar: bar.map(f),
                 peers: peers.as_ref().map(|p| p.map(f)),
+                cta_group_2: *cta_group_2,
+                gather4: *gather4,
             },
             Self::TmaStore { map, coords, src } => PtxInst::TmaStore {
                 map: f(Use, map),
@@ -1582,17 +1592,36 @@ impl<R> PtxInst<R> {
             Self::ProxyFence { cluster: false } => "fence.proxy.async.shared::cta".into(),
             Self::ProxyFence { cluster: true } => "fence.proxy.async.shared::cluster".into(),
             Self::MbarInitFence => "fence.mbarrier_init.release.cluster".into(),
-            Self::MapaCluster { .. } => "mapa.shared::cluster.u64".into(),
+            Self::MapaCluster { bits64: true, .. } => "mapa.shared::cluster.u64".into(),
+            Self::MapaCluster { bits64: false, .. } => "mapa.shared::cluster.u32".into(),
             Self::ClusterArrive => "barrier.cluster.arrive.release.aligned".into(),
             Self::ClusterWait => "barrier.cluster.wait.acquire.aligned".into(),
-            Self::TmaLoad { coords, peers: None, .. } => format!(
-                "cp.async.bulk.tensor.{}d.shared::cta.global.tile.mbarrier::complete_tx::bytes",
-                coords.len()
-            ),
-            Self::TmaLoad { coords, peers: Some(_), .. } => format!(
-                "cp.async.bulk.tensor.{}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
-                coords.len()
-            ),
+            Self::TmaLoad { coords, peers, cta_group_2, gather4, .. } => {
+                let dim = if *gather4 { 2 } else { coords.len() };
+                let mcast = if peers.is_some() { ".multicast::cluster" } else { "" };
+                match (*cta_group_2, *gather4, peers.is_some()) {
+                    (false, false, false) => format!(
+                        "cp.async.bulk.tensor.{dim}d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
+                    ),
+                    (false, false, true) => format!(
+                        "cp.async.bulk.tensor.{dim}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster"
+                    ),
+                    (false, true, false) => {
+                        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes"
+                            .to_string()
+                    }
+                    (false, true, true) => {
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.multicast::cluster"
+                            .to_string()
+                    }
+                    (true, false, _) => format!(
+                        "cp.async.bulk.tensor.{dim}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes{mcast}"
+                    ),
+                    (true, true, _) => format!(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes{mcast}.cta_group::2"
+                    ),
+                }
+            }
             Self::TmaStore { coords, .. } => format!(
                 "cp.async.bulk.tensor.{}d.global.shared::cta.bulk_group",
                 coords.len()
@@ -1730,11 +1759,11 @@ impl<R: Display> Display for PtxInst<R> {
             Self::MbarTryWait { pred, addr, parity, .. } => {
                 write!(f, " {pred}, {addr}, {parity}")
             }
-            Self::MapaCluster { dst, addr, cta } => write!(f, " {dst}, {addr}, {cta}"),
-            Self::TmaLoad { dst, map, coords, bar, peers: None } => {
+            Self::MapaCluster { dst, addr, cta, .. } => write!(f, " {dst}, {addr}, {cta}"),
+            Self::TmaLoad { dst, map, coords, bar, peers: None, .. } => {
                 write!(f, " {dst}, [{map}, {}], {bar}", Tuple(coords))
             }
-            Self::TmaLoad { dst, map, coords, bar, peers: Some(peers) } => {
+            Self::TmaLoad { dst, map, coords, bar, peers: Some(peers), .. } => {
                 write!(f, " {dst}, [{map}, {}], {bar}, {peers}", Tuple(coords))
             }
             Self::TmaStore { map, coords, src } => {
@@ -2310,6 +2339,13 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             dst: args.reg()?,
             addr: args.operand()?,
             cta: args.operand()?,
+            bits64: true,
+        }),
+        (_, "mapa.shared::cluster.u32") => Some(PtxInst::MapaCluster {
+            dst: args.reg()?,
+            addr: args.operand()?,
+            cta: args.operand()?,
+            bits64: false,
         }),
         (_, "barrier.cluster.arrive.release.aligned") => Some(PtxInst::ClusterArrive),
         (_, "barrier.cluster.wait.acquire.aligned") => Some(PtxInst::ClusterWait),
@@ -2361,7 +2397,9 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             };
             let bar = args.addr()?;
             let peers = if opcode.contains(".multicast::cluster") { Some(args.operand()?) } else { None };
-            Some(PtxInst::TmaLoad { dst, map, coords, bar, peers })
+            let cta_group_2 = opcode.contains(".cta_group::2");
+            let gather4 = opcode.contains(".tile::gather4");
+            Some(PtxInst::TmaLoad { dst, map, coords, bar, peers, cta_group_2, gather4 })
         }
         (_, "griddepcontrol.wait") => Some(PtxInst::DependencyWait),
         (_, "griddepcontrol.launch_dependents") => Some(PtxInst::LaunchDependents),
