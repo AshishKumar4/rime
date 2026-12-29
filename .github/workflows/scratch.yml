@@ -9,6 +9,7 @@ on:
     branches: ["scratch/*"]
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -78,12 +79,10 @@ jobs:
 
       - name: Restore Lean and Mathlib
         if: ${{ hashFiles('.scratch/lean') != '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/dew/verify/elan
-            ~/.cache/dew/verify/lake-packages
-          key: rime-lean-${{ hashFiles('rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEPT: rime-lean-${{ hashFiles('rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain') }}
+        run: bash tools/ci/lean_toolchain.sh restore "$KEPT"
 
       - name: Restore main's extractions
         if: ${{ hashFiles('.scratch/lean') != '' }}
