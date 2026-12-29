@@ -240,21 +240,34 @@ fn check_clean_cubin(
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
         let mut diag = String::new();
-        let nvdisasm = ptxas.with_file_name("nvdisasm");
-        if nvdisasm.is_file()
-            && let Ok(li) = assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &["-lineinfo".into()])
-        {
-            let cubin_path = scratch.join(format!("{expected_symbol}_spill.cubin"));
-            if std::fs::write(&cubin_path, &li.cubin).is_ok()
-                && let Ok(out) = std::process::Command::new(&nvdisasm)
-                    .args(["-gp", "-lrm", "count"])
-                    .arg(&cubin_path)
-                    .output()
+        let real_ptxas = std::env::var_os("KEPT_PTXAS")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| ptxas.to_path_buf());
+        let nvdisasm = real_ptxas.with_file_name("nvdisasm");
+        let ptx_path = scratch.join(format!("{expected_symbol}_spill.ptx"));
+        let cubin_path = scratch.join(format!("{expected_symbol}_spill.cubin"));
+        let arch = sm.ptx_arch_name().unwrap_or("sm_100a");
+        let run_ptxas = |src: &str, extra: &[&str]| {
+            std::fs::write(&ptx_path, src.as_bytes()).ok()?;
+            let mut cmd = std::process::Command::new(&real_ptxas);
+            cmd.args(["--gpu-name", arch, "-O3", "-v"]).args(extra).arg(&ptx_path).arg("-o").arg(&cubin_path);
+            cmd.output().ok()
+        };
+        if let Some(pout) = run_ptxas(&kernel.ptx_text, &["-lineinfo"]) {
+            let v_err = String::from_utf8_lossy(&pout.stderr);
+            let mut hits: Vec<String> = v_err.lines().map(|l| format!("[ptxas -v] {}", l.trim())).collect();
+            if !nvdisasm.is_file() {
+                hits.push(format!("[nvdisasm missing: {}]", nvdisasm.display()));
+            } else if let Ok(out) = std::process::Command::new(&nvdisasm)
+                .args(["-gp", "-lrm", "count"])
+                .arg(&cubin_path)
+                .output()
             {
                 let sass = String::from_utf8_lossy(&out.stdout);
                 let ptx_lines: Vec<&str> = kernel.ptx_text.lines().collect();
-                let mut hits = Vec::new();
                 let mut last_ptx = String::new();
+                let mut sass_hits = 0usize;
                 for l in sass.lines() {
                     if let Some(pos) = l.find(", line ")
                         && let Ok(ln) = l[pos + 7..].trim().parse::<usize>()
@@ -263,17 +276,49 @@ fn check_clean_cubin(
                         last_ptx = format!("L{ln}: {}", src.trim());
                     } else if l.contains("SETMAXNREG") || l.contains("STL") || l.contains("LDL") {
                         hits.push(format!("{}  [{}]", l.trim(), last_ptx));
-                        if hits.len() >= 32 {
+                        sass_hits += 1;
+                        if sass_hits >= 48 {
                             break;
                         }
                     }
                 }
-                if !hits.is_empty() {
-                    diag = format!("\n  {}", hits.join("\n  "));
+                if sass_hits == 0 {
+                    hits.push(format!(
+                        "[nvdisasm status={} stderr={}]",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
                 }
             }
-            let _ = std::fs::remove_file(&cubin_path);
+            for (tag, pat, rep) in [
+                ("no_setmaxnreg", "setmaxnreg.", "// setmaxnreg."),
+                ("dec_128", "setmaxnreg.dec.sync.aligned.u32 96;", "setmaxnreg.dec.sync.aligned.u32 128;"),
+                ("inc_255", "setmaxnreg.inc.sync.aligned.u32 232;", "setmaxnreg.inc.sync.aligned.u32 255;"),
+                ("skip_sm_loop", "L_SM_LOOP:\n", "L_SM_LOOP:\n    bra L_SM_EPILOGUE;\n"),
+                ("skip_load", "L_LOAD:\n", "L_LOAD:\n    bra L_ROLE_EXIT;\n"),
+                ("skip_load_k", "L_LOAD_K_START:\n", "L_LOAD_K_START:\n    bra L_ROLE_EXIT;\n"),
+                ("skip_load_v", "L_LOAD_V_START:\n", "L_LOAD_V_START:\n    bra L_ROLE_EXIT;\n"),
+                ("skip_mma", "L_MMA_BATCH:\n", "L_MMA_BATCH:\n    bra L_ROLE_EXIT;\n"),
+            ] {
+                if !kernel.ptx_text.contains(pat) {
+                    continue;
+                }
+                if let Some(po) = run_ptxas(&kernel.ptx_text.replace(pat, rep), &[]) {
+                    let info: Vec<&str> = std::str::from_utf8(&po.stderr)
+                        .unwrap_or("")
+                        .lines()
+                        .filter(|l| l.contains("Used ") || l.contains("spill") || l.contains("stack") || l.contains("error"))
+                        .map(str::trim)
+                        .collect();
+                    hits.push(format!("[probe {tag}] {}", info.join(" | ")));
+                }
+            }
+            if !hits.is_empty() {
+                diag = format!("\n  {}", hits.join("\n  "));
+            }
         }
+        let _ = std::fs::remove_file(&ptx_path);
+        let _ = std::fs::remove_file(&cubin_path);
         let msg = format!(
             "{label} ({sm}): register spill frame_bytes={} min_stack_bytes={} (regs={}) notes={:?}",
             entry.frame_bytes, entry.min_stack_bytes, entry.registers, assembled.notes
