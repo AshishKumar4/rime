@@ -42,7 +42,7 @@ use crate::codegen::gemm::hooked::{
     Declared, Element, Extents, Hooked, Hooks, Role, Stored, element_type, epilogue_element,
 };
 use crate::codegen::gemm::persistent::{
-    HopperTmaEpilogue, SplitPair, b_rows, emit_gated_rows, emit_load_b_part,
+    SplitPair, b_rows, emit_gated_rows, emit_load_b_part,
     finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
 };
 use crate::codegen::legalize::IsaRequest;

@@ -18115,7 +18115,6 @@ mod tests {
 
     #[test]
     fn hopper_dense_sums_coalesced_v4_pingpong_pairing_and_scaled_pair_acc_behavioral() {
-        use crate::codegen::cost::cheapest_gemm_request_for_layout;
         use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
@@ -18289,22 +18288,6 @@ mod tests {
                 }
             }
         }
-
-        // 4. Hopper 2x1 cluster B-multicast (`tile_m = 256`) stays deferred on `M = 128 < 256`
-        //    (no dead Rank-1 CTA) while remaining directly admissible when `M >= 256`.
-        let m128_req = GemmPlanRequest {
-            m: 128, n: 4096, k: 4096, persistent: true,
-            requested_tile_n: 128, requested_tile_k: 64,
-            ..base_stage4_req()
-        };
-        let (_, p_m128, _) = cheapest_gemm_request_for_layout(m128_req, &h100, (false, 1), crate::codegen::gemm::plan::GemmReads::NONE, |_, _| Ok(())).unwrap();
-        assert!(p_m128.tile_m <= 128, "M=128 Hopper must not pick dead-Rank-1 tile_m=256: {p_m128:?}");
-        let m256_req = GemmPlanRequest { m: 16448, n: 4096, k: 24576, ..m128_req };
-        let (_, p_m256, _) = cheapest_gemm_request_for_layout(
-            m256_req, &h100, (false, 1), crate::codegen::gemm::plan::GemmReads::NONE,
-            |p, _| if p.cluster_ctas == 2 { Ok(()) } else { Err(crate::codegen::gemm::plan::GemmPlanError::TileUnsupportedOnFamily) },
-        ).unwrap();
-        assert_eq!((p_m256.tile_m, p_m256.cluster_ctas), (256, 2));
     }
 
     #[test]

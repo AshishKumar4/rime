@@ -2684,28 +2684,32 @@ fn product_price<E>(
         } else if let Some(BlackwellDrainKind::DirectVector(v)) = bw_drain {
             add_direct_reduction(&mut work, updates, scratch, Some(v));
             (bytes / (128.0 * f64::from(v)), 0.0)
-        } else {
+        } else if let Some(ep) = hopper.filter(|_| req.kind.is_tgmm() || req.kind.is_dense()) {
             // A Hopper scratch pointer cannot carry a TMA map; both dense `Launch::Sums` and
-            // grouped TGMM coalesce 16B `red.global.add.v4.f32` through the reserved SMEM box.
-            let vector = (req.kind.is_tgmm() || req.kind.is_dense()) && hopper.is_some();
-            if vector {
-                work.quad_reductions += updates / 512.0;
-                work.shared_bytes += 2.0 * updates;
-                work.control += updates / 16.0;
-                work.l2_bytes += 2.0 * updates - scratch;
-            } else {
-                work.global_reductions += updates / 128.0;
-                // Each group of four lanes owns eight adjacent columns,
-                // one pair per lane. Its two scalar reductions visit
-                // alternate words of the same sector. Charge both
-                // read-modify-write transactions.
-                work.l2_bytes += 4.0 * updates - scratch;
-                work.partial_reductions += updates / 128.0;
-                // Row/column bounds, the address and the reduction.
-                work.control += updates / 4.0;
-                work.integer_operations += 8.0 * updates / 4.0;
-            }
-            (bytes / (128.0 * if vector { 16.0 } else { 4.0 }), 0.0)
+            // grouped TGMM coalesce 16B `red.global.add.v4.f32` through one 64-row SMEM box per WG
+            // (`emit_hopper_smem_coalesced_subtile_stores`), writing all padded tile rows in
+            // Phase A and syncing twice per subtile (`POST` + `NEXT`).
+            let padded_rows = f64::from(rows.div_ceil(plan.tile_m).saturating_mul(plan.tile_m));
+            let write_u = (padded_rows / f64::from(rows.max(1))) * updates;
+            let vecs = updates / 16.0;
+            work.quad_reductions += updates / 512.0;
+            work.shared_bytes += write_u + updates;
+            work.control += vecs;
+            work.integer_operations += 6.0 * vecs;
+            work.l2_bytes += 2.0 * updates - scratch;
+            (bytes / (128.0 * 16.0), 2.0 * f64::from(ep.subtiles))
+        } else {
+            work.global_reductions += updates / 128.0;
+            // Each group of four lanes owns eight adjacent columns,
+            // one pair per lane. Its two scalar reductions visit
+            // alternate words of the same sector. Charge both
+            // read-modify-write transactions.
+            work.l2_bytes += 4.0 * updates - scratch;
+            work.partial_reductions += updates / 128.0;
+            // Row/column bounds, the address and the reduction.
+            work.control += updates / 4.0;
+            work.integer_operations += 8.0 * updates / 4.0;
+            (bytes / (128.0 * 4.0), 0.0)
         };
         for chain in work.chains.iter_mut().filter(|c| c.products > 0.0 || c.mma_products > 0.0) {
             chain.stores = 0.0;
@@ -2972,10 +2976,29 @@ fn gemm_tile(
     if req.kind.is_dense() {
         let family = plan.exec_family();
         match family {
-            NvidiaIsaFamily::HopperWgmmaTma if drain.scratch
-                || crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family).is_none() =>
-            {
-                plan.smem_bytes = plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
+            NvidiaIsaFamily::HopperWgmmaTma => {
+                let base_smem =
+                    plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
+                let eligible_sums = drain.scratch
+                    && !drain.elem_ops
+                    && matches!(req.output_dtype, GemmOutputDType::F32)
+                    && matches!(req.epilogue, GemmEpilogue::Plain)
+                    && !req.accumulate;
+                if let Some(ep) =
+                    crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family)
+                {
+                    if drain.scratch {
+                        // Scratch reductions coalesce through SMEM one subtile at a time (no TMA
+                        // double buffering), so retain one 64-row box per consumer warpgroup.
+                        plan.smem_bytes = if eligible_sums {
+                            base_smem.saturating_add(plan.warpgroups.saturating_mul(ep.sub_bytes))
+                        } else {
+                            base_smem
+                        };
+                    }
+                } else {
+                    plan.smem_bytes = base_smem;
+                }
             }
             NvidiaIsaFamily::BlackwellTcgen05Tmem
                 if (drain.scratch || drain.inline_stores)
@@ -9837,6 +9860,30 @@ mod tests {
             .expect("deferred Hopper 2x1 mcast must stay admissible when admit requires cluster_ctas == 2");
             assert_eq!((cl2_plan.tile_m, cl2_plan.cluster_ctas), (256, 2));
         }
+        // Hopper 2x1 cluster B-multicast (`tile_m = 256`) competes directly in pass 1 for `M >= 256`
+        // while staying deferred out of pass 1 on `M = 128 < 256` (no dead Rank-1 CTA).
+        let (_, pass1_128, _) = rank_dense_gemm_tiles_pass(
+            GemmPlanRequest {
+                persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
+                ..request(128, 4096, 4096)
+            },
+            &h100, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE), DrainMode::default(), None, false,
+        ).unwrap();
+        assert!(
+            !pass1_128.iter().any(|c| matches!(c, Some((256, ..)))),
+            "M=128 Hopper must defer dead-Rank-1 tile_m=256 out of pass 1: {pass1_128:?}"
+        );
+        let (_, pass1_256, _) = rank_dense_gemm_tiles_pass(
+            GemmPlanRequest {
+                persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
+                ..request(16448, 4096, 24576)
+            },
+            &h100, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE), DrainMode::default(), None, false,
+        ).unwrap();
+        assert!(
+            pass1_256.iter().any(|c| matches!(c, Some((256, ..)))),
+            "M>=256 Hopper must include 2x1 mcast tile_m=256 in pass 1 competition: {pass1_256:?}"
+        );
         // Unpinned Blackwell TM=256 on M<=128 Dense stays reachable via deferred fallback when
         // `admit` requires `tile_m == 256 && uses_cta_group_2`, while unrestricted ranking skips
         // dead Rank-1 CTAs (`tile_m <= 128`, including live Layout B `128xN cta_group::2`).
@@ -9948,11 +9995,36 @@ mod tests {
             requested_splits: 4, ..request(128, 128, 8192)
         };
         for sm_facts in [b300, h100] {
-            let pair_plan = crate::codegen::gemm::plan::derive_gemm_plan(pair_req.fp32_sums(), sm_facts).unwrap();
-            let c = priced_work(&pair_req, &pair_plan, &sm_facts, true).chains[0];
+            let (pair_plan, _) = gemm_tile(
+                pair_req.fp32_sums(),
+                sm_facts,
+                (false, 1),
+                GemmReads::NONE,
+                DrainMode { scratch: true, ..DrainMode::default() },
+                0,
+            )
+            .unwrap();
+            let w = priced_work(&pair_req, &pair_plan, &sm_facts, true);
+            let c = w.chains[0];
+            let expected_barriers = if sm_facts.target_sm == TargetSm::Sm90a {
+                let ep = crate::codegen::gemm::persistent::hopper_smem_epilogue(
+                    pair_req.fp32_sums(),
+                    pair_plan,
+                    sm_facts.family,
+                )
+                .expect("gemm_tile must retain a single-buffered Hopper sums SMEM box");
+                assert_eq!(ep.bufs, 1, "Hopper sums SMEM box must be single-buffered: {ep:?}");
+                assert!(w.quad_reductions > 0.0 && w.global_reductions == 0.0);
+                2.0 * f64::from(ep.subtiles)
+            } else {
+                0.0
+            };
             assert!(
-                c.fences == 0.0 && c.fence_bytes == 0.0 && c.barriers == 0.0 && c.reduced_stores > 0.0,
-                "split-pair scratch must not carry TMA fences/barriers on {:?}: {c:?}",
+                c.fences == 0.0
+                    && c.fence_bytes == 0.0
+                    && (c.barriers - expected_barriers).abs() < 1e-9
+                    && c.reduced_stores > 0.0,
+                "split-pair scratch must carry zero TMA fences and exact WG sync barriers ({expected_barriers}) on {:?}: {c:?}",
                 sm_facts.target_sm,
             );
         }
