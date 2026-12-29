@@ -1500,13 +1500,16 @@ ptxas: &Path, version: Version) -> Report {
                     check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
                 }
             }
-            // Default zero-SMEM coalesced subwarp-per-row gated `attention_delta` across `row_lanes ∈ {4, 16, 32}`
-            // (`D=32`, `D=72` predicated per-head, `D=256` BF16/FP32) + Hopper `128x64 st=2` packed-document forward.
-            for (delta_tag, dv, split_grads, per_head) in [
-                ("bf16_d32", 32u32, false, false),
-                ("bf16_d72_ph", 72, false, true),
-                ("bf16_d256", 256, false, false),
-                ("f32_d256", 256, true, false),
+            // Default zero-SMEM coalesced subwarp-per-row gated `attention_delta` across `vec_w = 8` (`narrow_output=true`,
+            // `row_lanes ∈ {4, 16, 32}` for `D=32`, `D=72` predicated per-head, `D=256`), `vec_w = 4` (mixed BF16/FP32 `O`
+            // and FP32 `dO` at `D=256`), and `accurate=true` gated `narrow_output=true` at `D=64`.
+            for (delta_tag, dv, split_grads, narrow_output, per_head, accurate) in [
+                ("bf16_narrow_d32", 32u32, false, true, false, false),
+                ("bf16_narrow_d64_acc", 64, false, true, false, true),
+                ("bf16_narrow_d72_ph", 72, false, true, true, false),
+                ("bf16_narrow_d256", 256, false, true, false, false),
+                ("bf16_mixed_d256", 256, false, false, false, false),
+                ("f32_d256", 256, true, false, false, false),
             ] {
                 let label = format!("attn_delta_vec_gated_{delta_tag}_{sm_tag}");
                 let spec = AttentionCodegenSpec {
@@ -1535,14 +1538,18 @@ ptxas: &Path, version: Version) -> Report {
                         delta_products: false,
                         dq_only: true,
                         split_grads,
+                        narrow_output,
+                        accurate,
                         ..AttentionSurface::default()
                     },
                     kv_splits: 1,
                     packed_heads: 1,
                 };
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-                assert_eq!(generated.smem_bytes, 0, "{label} must use zero SMEM");
-                assert_eq!(generated.tmem_columns, 0, "{label} must use zero TMEM");
+                if !accurate {
+                    assert_eq!(generated.smem_bytes, 0, "{label} must use zero SMEM");
+                    assert_eq!(generated.tmem_columns, 0, "{label} must use zero TMEM");
+                }
                 check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
             if sm == TargetSm::Sm90a {

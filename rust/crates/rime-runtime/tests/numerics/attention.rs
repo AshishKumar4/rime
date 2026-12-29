@@ -506,13 +506,16 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
             assert_near(&format!("{dtype:?} delta, products {products}, fp32 gradient {split_grads}"), &values(&mut stream, &terms), &along, 0.01);
         }
     }
-    // Coalesced subwarp-per-row gated output delta (`LDG.E.128`/`STG.E.128`) across `row_lanes = 4` (`Dv = 32`),
-    // `row_lanes = 16` with column predication + per-head gate (`Dv = 72`), and `row_lanes = 32` (`Dv = 256`, BF16/FP32 `dO`).
-    for (dv, split_grads, per_head) in [
-        (32usize, false, false),
-        (72, false, true),
-        (256, false, false),
-        (256, true, false),
+    // Coalesced subwarp-per-row gated output delta (`LDG.E.128`/`STG.E.128`): `vec_w = 8` (`narrow_output = true`,
+    // `row_lanes = 4` at `Dv = 32`, `row_lanes = 16` predicated + per-head gate at `Dv = 72`, `row_lanes = 32` at `Dv = 256`),
+    // `accurate = true` gated `narrow_output = true` at `Dv = 64`, plus `vec_w = 4` mixed/FP32 `O` at `Dv = 256`.
+    for (dv, split_grads, narrow_output, per_head, accurate) in [
+        (32usize, false, true, false, false),
+        (64, false, true, false, true),
+        (72, false, true, true, false),
+        (256, false, true, false, false),
+        (256, false, false, false, false),
+        (256, true, false, false, false),
     ] {
         let (h, sq) = (2usize, 64usize);
         let gate_scale = 1.25f32;
@@ -521,7 +524,12 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
         let o_h = filled(h * sq * dv, 11);
         let do_h = filled(h * sq * dv, 17);
         let g_h = filled(h * sq * g_width, 23);
-        let o_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq, dv]), &o_h).unwrap();
+        let qkv_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, dv]), &o_h, MmaDType::Bf16);
+        let o_buf = if narrow_output {
+            upload_as(&gpu, &mut stream, &sizes(&[h, sq, dv]), &o_h, MmaDType::Bf16)
+        } else {
+            gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq, dv]), &o_h).unwrap()
+        };
         let g_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, g_width]), &g_h, MmaDType::Bf16);
         let dummy = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
         let do_dt = if split_grads { MmaDType::Tf32 } else { MmaDType::Bf16 };
@@ -536,7 +544,11 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
                 for ci in 0..dv {
                     let idx = (hi * sq + qi) * dv + ci;
                     let g_idx = if per_head { hi * sq + qi } else { idx };
-                    let o = f64::from(o_h[idx]);
+                    let o = if narrow_output {
+                        f64::from(f32::from_bits(o_h[idx].to_bits() & 0xFFFF_0000))
+                    } else {
+                        f64::from(o_h[idx])
+                    };
                     let d_o = if split_grads { f64::from(do_h[idx]) } else { f64::from(f32::from_bits(do_h[idx].to_bits() & 0xFFFF_0000)) };
                     let g = f64::from(f32::from_bits(g_h[g_idx].to_bits() & 0xFFFF_0000));
                     let (sig, dsig) = act_of(GateAct::Sigmoid, g);
@@ -563,7 +575,13 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
             64
         };
         let spec = AttentionCodegenSpec {
-            symbol: format!("delta_d{dv}_sg{}_ph{}", usize::from(split_grads), usize::from(per_head)),
+            symbol: format!(
+                "delta_d{dv}_sg{}_no{}_ph{}_acc{}",
+                usize::from(split_grads),
+                usize::from(narrow_output),
+                usize::from(per_head),
+                usize::from(accurate)
+            ),
             target_sm: target,
             direction: AttentionDirection::BackwardDkvDq,
             dtype: MmaDType::Bf16,
@@ -585,6 +603,8 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
                 delta_products: false,
                 dq_only: true,
                 split_grads,
+                narrow_output,
+                accurate,
                 gate: Some(gate),
                 ..AttentionSurface::default()
             },
@@ -595,10 +615,10 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
         let d_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
         let de_buf = gpu.zeros(&mut stream, if split_grads { BufferDType::F32 } else { BufferDType::Bf16 }, &sizes(&[h, sq, dv])).unwrap();
         let dg_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[h, sq, g_width])).unwrap();
-        stream.run(kernel.launch(&[&g_buf, &g_buf, &g_buf, &g_buf, &do_buf, &dummy, &dummy, &o_buf, &d_buf], &[&d_buf, &de_buf, &dg_buf], &[scale_log2e()]).unwrap()).unwrap();
-        assert_near(&format!("Dv={dv} gated delta D sg={split_grads} ph={per_head}"), &values(&mut stream, &d_buf), &want_d, 1e-2);
-        assert_near(&format!("Dv={dv} gated delta dO_eff sg={split_grads} ph={per_head}"), &values(&mut stream, &de_buf), &want_de, 2e-2);
-        assert_near(&format!("Dv={dv} gated delta dgate sg={split_grads} ph={per_head}"), &values(&mut stream, &dg_buf), &want_dg, 2e-2);
+        stream.run(kernel.launch(&[&qkv_buf, &qkv_buf, &qkv_buf, &g_buf, &do_buf, &dummy, &dummy, &o_buf, &d_buf], &[&d_buf, &de_buf, &dg_buf], &[scale_log2e()]).unwrap()).unwrap();
+        assert_near(&format!("Dv={dv} gated delta D sg={split_grads} no={narrow_output} ph={per_head} acc={accurate}"), &values(&mut stream, &d_buf), &want_d, 1e-2);
+        assert_near(&format!("Dv={dv} gated delta dO_eff sg={split_grads} no={narrow_output} ph={per_head} acc={accurate}"), &values(&mut stream, &de_buf), &want_de, 2e-2);
+        assert_near(&format!("Dv={dv} gated delta dgate sg={split_grads} no={narrow_output} ph={per_head} acc={accurate}"), &values(&mut stream, &dg_buf), &want_dg, 2e-2);
     }
 }
 
