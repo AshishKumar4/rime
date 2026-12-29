@@ -1918,22 +1918,18 @@ fn gemm_work(
                 0.0,
                 l2_miss_frac,
             );
-            let (load_int, load_fp, load_conv) = if let Some(sc) = scaled_e2m1 {
+            let (load_int, load_fp, load_conv, load_ctrl) = if let Some(sc) = scaled_e2m1 {
                 copier_ilp = 1.0;
-                let planes = match stored {
-                    Some(Stored::Packed(packing)) => f64::from(packing.planes().count() as u32),
-                    _ => 1.0,
-                };
-                // `emit_read_fragment` (`staging.rs:1864-1915`) emits per-fragment-row setup
-                // (`add` + `mad.lo` + `add` + `setp` + `selp` + `setp` = `6 / (2 * per_reg)`),
-                // per-held-group coord/bounds (`5 / hold_piece`), and per-half-step plane
-                // load+shift (`ld.shared.b32` + `shr.u32` = `2 * planes / per_reg`) around
-                // `emit_scaled_e2m1_scale` + `emit_scaled_e2m1_codes`.
+                // `emit_read_fragment` (`grouped.rs:2527`, `staging.rs:1864-1915`, `epilogue.rs:1551`)
+                // emits per-fragment-row setup (`mad.lo` + `add` + `mad.lo` + `Direct` `add`/`setp`/`selp`
+                // + `selp`/`setp` = `8 / (2 * per_reg)`), per-held-group coord/bounds (`5 / hold_piece`),
+                // and for its single plane (`staging.rs:1448`) one `shr.u32` (`1 / per_reg`) on the
+                // integer pipe plus one `ld.shared.b32` (`1 / per_reg`) on issue via `control`.
                 let (si, sf, sc_c) = scaled_e2m1_elem_work(sc, hold_piece, false);
-                let frag_overhead = 6.0 / f64::from(2 * per_reg)
+                let frag_int = 8.0 / f64::from(2 * per_reg)
                     + 5.0 / f64::from(hold_piece)
-                    + 2.0 * planes / f64::from(per_reg);
-                (si + frag_overhead, sf, sc_c)
+                    + 1.0 / f64::from(per_reg);
+                (si + frag_int, sf, sc_c, 1.0 / f64::from(per_reg))
             } else {
                 copier_ilp = copier_ilp.min(f64::from(per_piece));
                 match (stored, raw_op) {
@@ -1946,23 +1942,24 @@ fn gemm_work(
                             _ => (0.0, 0.0, 0.0),
                         };
                         // Loop coords + `mad.lo.u32` + `selp.f32` (`emit_read_fragment` scalar path).
-                        (wi + 7.0, wf, wc + narrow_conv)
+                        (wi + 7.0, wf, wc + narrow_conv, 0.0)
                     }
                     (Some(Stored::Packed(packing)), _) => {
                         let planes = f64::from(packing.planes().count() as u32);
                         if fixed {
-                            (5.0 / f64::from(per_reg) + 2.0 * planes + 1.0, 0.0, narrow_conv)
+                            (5.0 / f64::from(per_reg) + 2.0 * planes + 1.0, 0.0, narrow_conv, 0.0)
                         } else {
-                            (11.0 + 3.0 * planes, 0.0, narrow_conv)
+                            (11.0 + 3.0 * planes, 0.0, narrow_conv, 0.0)
                         }
                     }
-                    (None, RawOperand::Packed { .. }) => (14.0, 0.0, narrow_conv),
+                    (None, RawOperand::Packed { .. }) => (14.0, 0.0, narrow_conv, 0.0),
                 }
             };
             producer_work.integer_operations += (load_int + prof.int_ops) * decoded_elems;
             producer_work.operations += (load_fp + prof.fp_ops) * decoded_elems;
             producer_work.exponentials += prof.special_ops * decoded_elems;
             producer_work.conversions += (load_conv + prof.convs) * decoded_elems;
+            producer_work.control += load_ctrl * decoded_elems;
             let sb = prof.side_bytes * raw_elems;
             extra_l2_bytes += sb;
             let raw_elem_bytes = f64::from(raw_op.row_bytes(plan.tile_k)?) / f64::from(plan.tile_k);
@@ -2242,6 +2239,7 @@ fn gemm_work(
         operations: tensor.operations + producer_work.operations,
         exponentials: tensor.exponentials + producer_work.exponentials,
         conversions: tensor.conversions + producer_work.conversions,
+        control: tensor.control + producer_work.control,
         kernels: 1.0,
         chains,
         ..tensor
@@ -10283,14 +10281,14 @@ mod tests {
         ] {
             let spec_b = Stage4GemmSpec { b_kn, ..make_spec(TargetSm::Sm103a, m, k, n) };
             let maybe_pair = plan_stage4_gemm_pair(spec_b, b300, Hooks::default()).unwrap();
-            if (m, k, n, b_kn) == (256, 4096, 6144, true) && maybe_pair.is_none() {
+            if matches!((m, k, n, b_kn), (256 | 128, 4096, 6144, true)) && maybe_pair.is_none() {
                 let p = plan_stage4_gemm_hooked(spec_b, b300, Hooks::default())
                     .unwrap()
                     .launch_plan
                     .unwrap();
                 assert!(
-                    p.uses_cta_group_2 && p.tile_m == 128,
-                    "B300 256x4096x6144 kn without SplitPair must pick whole 2-CTA Layout B, got {p:?}",
+                    p.stages >= 3 && p.tile_m == 128 && (m == 128 || p.uses_cta_group_2),
+                    "B300 {m}x{k}x{n} kn without SplitPair must pick whole pipelined >=3-stage 128-row tile, got {p:?}",
                 );
                 continue;
             }
@@ -10988,8 +10986,8 @@ mod tests {
         //     before Hopper's 96-thread `simd_pad`, `-0.5` conv/elem).
         let nv_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm, groups: 4, persistent: true, uses_pdl: false,
-            requested_tile_m: 64, requested_tile_n: 128, requested_tile_k: 96,
-            ..request(24, 512, 1152)
+            requested_tile_m: 64, requested_tile_n: 192, requested_tile_k: 96,
+            ..request(24, 576, 1152)
         };
         let nv_ops_per_elem = |facts: NvidiaTargetFacts, group: u16, spec: &str| {
             let prog = build_nvfp4_prog(group);
@@ -11002,7 +11000,7 @@ mod tests {
             let (base, _) = gemm_launch_geometry_with_hooks(
                 &nv_req, &plan, &facts, (GemmReads { a: None, b: None }, OperandReadHooks::NONE), false, DrainMode::default(),
             ).unwrap();
-            let elems = f64::from(4 * 512u32.div_ceil(plan.tile_n) * plan.tile_n * 1152);
+            let elems = f64::from(4 * 576u32.div_ceil(plan.tile_n) * plan.tile_n * 1152);
             ((work.integer_operations - base.integer_operations) / elems, (work.conversions - base.conversions) / elems)
         };
         let (b_g16_i, b_g16_c) = nv_ops_per_elem(b300, 16, "g16 w2 p4.1.0");
@@ -11252,7 +11250,7 @@ mod tests {
         }
 
         // (8) Small-M Hopper dense NVFP4 activates Split-K both unpinned (`64x768x6144`) and
-        //     below `k_tiles = 8` (`64x2048x1536` at `tile_n=128, tile_k=256` -> `k_tiles=6`),
+        //     below `k_tiles = 8` (`64x1792x1792` at `tile_n=112, tile_k=256` -> `k_tiles=7`),
         //     while plain dense BF16 at `k_tiles = 2` (`128x4096x256`) keeps `splits == 1` via
         //     CM02 split-vs-unsplit competition; 1-WG Ampere dense packed-B (`32x64`, 128 threads)
         //     does not double-count inline decode execution in `walked`, while `copies_beside`
@@ -11261,7 +11259,7 @@ mod tests {
         let dense_nv_prog = crate::codegen::gemm::staging::test_nvfp4_read_program(16, false, None, Some(1.0 / 256.0));
         let dense_nv_read = Read { stored: Stored::Packed(nvfp4_packing), program: &dense_nv_prog };
         let dense_nv_hooks = Hooks { b: Some(dense_nv_read), ..Hooks::default() };
-        for (m, n, k, tn, tk) in [(64u32, 768u32, 6144u32, 0u32, 0u32), (64, 2048, 1536, 128, 256)] {
+        for (m, n, k, tn, tk) in [(64u32, 768u32, 6144u32, 0u32, 0u32), (64, 1792, 1792, 112, 256)] {
             let dreq = GemmPlanRequest {
                 kind: GemmKernelKind::Dense,
                 output_dtype: GemmOutputDType::F32,
