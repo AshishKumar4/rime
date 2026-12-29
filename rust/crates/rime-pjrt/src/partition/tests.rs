@@ -3101,7 +3101,8 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         // Epoch 1 consumes `big0` and collapses it to a 4-byte scalar, then fences via `Op::Barrier`.
         let red0 = m.reduce(0, big0, &[0, 1], Binary::Add, 0);
         let y0 = m.op(0, Op::Binary(Binary::Add), &[red0, sc0_r], (Element::S32, &[]));
-        let [y0_bar] = m.bar(0, &[y0])[..] else { unreachable!() };
+        let y0_bar = m.value(Element::S32, &[]);
+        m.node(0, Op::Barrier, &[y0], vec![y0_bar]);
         // Epoch 2 consumes `big1` only AFTER the `y0_bar` fence.
         let b_y0 = m.op(0, Op::Broadcast { dims: Vec::new() }, &[y0_bar], (Element::S32, &[512, 512]));
         let mix1 = m.op(0, Op::Binary(Binary::Add), &[big1, b_y0], (Element::S32, &[512, 512]));
