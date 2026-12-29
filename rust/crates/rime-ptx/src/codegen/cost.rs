@@ -8294,14 +8294,22 @@ fn row_launch_work(
                 row_width_hint,
                 ..Default::default()
             };
-            let pr_cached = per_row_46_mae && pr_opts.per_row_46_cache_cols(threads, *facts) >= cols;
-            let read_passes = if per_row_46_mae && !pr_cached { 2.0 } else { 1.0 };
+            let pr_reg = per_row_46_mae
+                && cols <= threads.saturating_mul(16)
+                && cols.is_multiple_of(16);
+            let pr_cached =
+                per_row_46_mae && !pr_reg && pr_opts.per_row_46_cache_cols(threads, *facts) >= cols;
+            let read_passes = if per_row_46_mae && !pr_reg && !pr_cached { 2.0 } else { 1.0 };
             let device_bytes =
                 parts * elems * elem + out_bytes + kept_bytes + prologue.prologue_side_bytes as f64;
             let l2_bytes = device_bytes
                 + (read_passes - 1.0) * (parts * elems * elem + prologue.prologue_side_bytes as f64);
             let (programs, shared, shared_traffic) = if per_row_46_mae {
-                let sh = pr_opts.per_row_46_smem_bytes(threads, *facts);
+                let sh = if pr_reg {
+                    crate::codegen::ir::align_up((threads / 32) * 4, 16)
+                } else {
+                    pr_opts.per_row_46_smem_bytes(threads, *facts)
+                };
                 let traf = if pr_cached { elems * 8.0 } else { 0.0 } + r * f64::from(threads / 32) * 8.0;
                 (i64::from(rows), sh, traf)
             } else if spec.dual_orientation {
@@ -8315,13 +8323,26 @@ fn row_launch_work(
                 (i64::from(rows) * i64::from(cols.div_ceil(threads)), sh, if group_blocks > 1 { elems / 8.0 } else { 0.0 })
             };
             let cand_mult = if per_row_46_mae { 2.0 } else { 1.0 };
+            let pr_ops = if pr_reg {
+                3.0 * cand_mult + 2.0
+            } else if per_row_46_mae {
+                5.0 * cand_mult + 8.0
+            } else {
+                5.0 * copies
+            };
+            let pr_shuffles = if pr_reg {
+                r * f64::from(threads / 32) * 5.0
+            } else if per_row_46_mae {
+                elems * 14.0
+            } else {
+                elems * 4.0 * copies
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes,
                 shared_bytes: shared_traffic,
                 operations: elems
-                    * (5.0 * copies * cand_mult
-                        + if per_row_46_mae { 8.0 } else { 0.0 }
+                    * (pr_ops
                         + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 * read_passes } else { 0.0 }
                         + f64::from(prologue.prologue_fp_ops) * read_passes),
                 exponentials: elems
@@ -8330,14 +8351,14 @@ fn row_launch_work(
                 integer_operations: elems * f64::from(prologue.prologue_int_ops) * read_passes,
                 conversions: elems
                     * (2.0 * copies * cand_mult
-                        + if per_row_46_mae { 4.0 } else { 0.0 }
+                        + if per_row_46_mae { if pr_reg { 2.0 } else { 4.0 } } else { 0.0 }
                         + if elem < 4.0 { parts * read_passes } else { 0.0 }
                         + f64::from(prologue.prologue_convs) * read_passes),
-                shuffles: elems * (if per_row_46_mae { 14.0 } else { 4.0 * copies }),
+                shuffles: pr_shuffles,
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.dual_orientation { 64 } else if per_row_46_mae { 52 } else { 40 };
+            let live_regs = if spec.dual_orientation || pr_reg { 64 } else if per_row_46_mae { 52 } else { 40 };
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {

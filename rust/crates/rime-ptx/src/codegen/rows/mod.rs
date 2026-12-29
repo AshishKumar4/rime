@@ -6010,6 +6010,80 @@ mod tests {
                 assert_eq!(got2_r, want2_r, "per_row_46_mae prologue row_scales mismatch");
                 assert_eq!(pr2_res.buffers[3], want2_s, "per_row_46_mae prologue scales mismatch");
                 assert_eq!(pr2_res.buffers[2], want2_c, "per_row_46_mae prologue codes mismatch");
+
+                // Wide production-width (`D=1152`, 72 NVFP4 blocks, 128 threads -> 0 SMEM cache,
+                // register-resident 1-thread-per-block fast path) with 2-part prologue + `keep_activation`
+                // + bit-exact parity vs unaligned scalar fallback.
+                let (w_rows, w_cols) = (2usize, 1152usize);
+                let w_gammas = vec![0.875f32, 1.125f32];
+                let mut w_in = vec![0f32; w_rows * 2 * w_cols];
+                let mut w_exp = vec![0f32; w_rows * w_cols];
+                for r in 0..w_rows {
+                    for c in 0..w_cols {
+                        let g = bf16_to_f32(f32_to_bf16((((r * 31 + c * 13 + 5) % 29) as f32 - 14.0) * 0.2));
+                        let u = bf16_to_f32(f32_to_bf16((((r * 17 + c * 7 + 3) % 23) as f32 - 11.0) * 0.2));
+                        w_in[r * 2 * w_cols + c] = g;
+                        w_in[r * 2 * w_cols + w_cols + c] = u;
+                        w_exp[r * w_cols + c] = bf16_to_f32(f32_to_bf16((g * u) * w_gammas[r]));
+                    }
+                }
+                let (want_wc, want_ws, want_wr) = pr46_ref(&w_exp, w_rows, w_cols);
+                let k_prw = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        format: BlockQuantFormat::NvFp4,
+                        io_dtype: ReductionIoDType::Bf16,
+                        keep_activation: true,
+                        accurate: false,
+                        threads_per_block: 128,
+                        ..base_bq
+                    },
+                    BlockQuantizeOptions {
+                        prologue: Some(&mul_gamma_pro),
+                        input_parts: 2,
+                        per_row_46_mae: true,
+                        row_width_hint: w_cols as u32,
+                        ..Default::default()
+                    },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_prw.module.kernels[0]).unwrap();
+                assert_eq!(k_prw.smem_bytes, 16, "register-resident D=1152 per_row_46_mae must use 0 cache SMEM");
+                assert!(k_prw.ptx_text.contains("st.global.v2.u32"));
+                let prw_res = run_ptx_grid(
+                    &k_prw.ptx_text,
+                    [w_rows as u32, 1],
+                    k_prw.threads_per_block,
+                    k_prw.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_hook_a0", ParamVal::Buf(1)),
+                        ("p_codes", ParamVal::Buf(2)),
+                        ("p_scales", ParamVal::Buf(3)),
+                        ("p_row_scales", ParamVal::Buf(4)),
+                        ("p_kept", ParamVal::Buf(5)),
+                        ("p_rows", ParamVal::U32(w_rows as u32)),
+                        ("p_cols", ParamVal::U32(w_cols as u32)),
+                    ],
+                    vec![
+                        bf16_bytes(&w_in),
+                        w_gammas.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        vec![0u8; w_rows * (w_cols / 2)],
+                        vec![0u8; w_rows * (w_cols / 16)],
+                        vec![0u8; w_rows * 4],
+                        vec![0u8; w_rows * w_cols * 2],
+                    ],
+                );
+                let got_wr: Vec<f32> = prw_res.buffers[4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
+                    .collect();
+                assert_eq!(got_wr, want_wr, "fast D=1152 per_row_46_mae row_scales mismatch");
+                assert_eq!(prw_res.buffers[3], want_ws, "fast D=1152 per_row_46_mae scales mismatch");
+                assert_eq!(prw_res.buffers[2], want_wc, "fast D=1152 per_row_46_mae codes mismatch");
+                assert_eq!(prw_res.buffers[5], bf16_bytes(&w_exp), "fast D=1152 per_row_46_mae kept mismatch");
             }
         }
 
