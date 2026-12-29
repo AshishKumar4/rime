@@ -57,9 +57,16 @@ pub(crate) fn share(
         Some(own) => own.contains(tensor),
         None => matches!(memory[*tensor], Memory::Workspace { .. }),
     };
-    order_exchanges(steps, &is_own, tensors, speeds);
-    let uses = Uses::of(steps, tensors);
-    let times = Times::of(steps, &is_own, &uses, speeds);
+    let mut uses = Uses::build(steps, tensors, false);
+    let mut takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
+    if let Some(order) = order_for_memory(steps, &is_own, &uses) {
+        apply_order(steps, &mut takes, &mut uses, &order);
+    }
+    if let Some(order) = order_exchanges(steps, &is_own, &uses, &takes) {
+        apply_order(steps, &mut takes, &mut uses, &order);
+    }
+    uses.add_link_edges();
+    let times = Times::of(steps, &is_own, &uses, &takes);
     let mut order = times.order();
     let mut places = vec![0; order.len()];
     order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
@@ -143,7 +150,8 @@ pub(crate) fn cuts(all: &[Made]) -> Vec<f64> {
 pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds: &Speeds) -> Vec<Made> {
     let is_own = |tensor: &usize| matches!(memory[*tensor], Memory::Workspace { .. });
     let accesses = Uses::of(steps, tensors);
-    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, speeds);
+    let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
+    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, &takes);
     let wrote = |tensor: &usize| accesses.wrote(*tensor);
     let mut all = Vec::new();
     for made in (0..steps.len()).filter(|nth| early[*nth]) {
@@ -338,6 +346,191 @@ impl<'a> Uses<'a> {
     fn read(&self, id: usize) -> &[usize] {
         self.readers.get(&Tensor::root(self.tensors, id)).map_or(&[], Vec::as_slice)
     }
+
+    /// Adds rank-order edges between collectives sharing a rank onto the existing data/transfer graph.
+    fn add_link_edges(&mut self) {
+        let mut previous = HashMap::new();
+        for (nth, ranks) in self.links.iter().enumerate() {
+            if ranks.is_empty() {
+                continue;
+            }
+            let before = &mut self.waits[nth];
+            let prior_len = before.len();
+            before.extend(ranks.iter().filter_map(|&rank| previous.insert(rank, nth)));
+            if before.len() != prior_len {
+                before.sort_unstable();
+                before.dedup();
+            }
+        }
+    }
+
+    /// Remaps all stored step indices according to `order` (`order[new] == old`), keeping one
+    /// graph across memory ordering, EDF collective ordering, and lifetime placement.
+    fn reorder(&mut self, order: &[usize]) {
+        let n = order.len();
+        let mut pos = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            pos[old] = new;
+        }
+        for list in self.writers.values_mut().chain(self.readers.values_mut()) {
+            for idx in list.iter_mut() {
+                *idx = pos[*idx];
+            }
+            list.sort_unstable();
+        }
+        let mut new_waits = vec![Vec::new(); n];
+        let mut new_links = vec![Vec::new(); n];
+        for (new, &old) in order.iter().enumerate() {
+            let mut w = std::mem::take(&mut self.waits[old]);
+            for dep in &mut w {
+                *dep = pos[*dep];
+            }
+            w.sort_unstable();
+            new_waits[new] = w;
+            new_links[new] = std::mem::take(&mut self.links[old]);
+        }
+        self.waits = new_waits;
+        self.links = new_links;
+    }
+}
+
+fn apply_order(steps: &mut Vec<Step>, takes: &mut Vec<f64>, accesses: &mut Uses<'_>, order: &[usize]) {
+    let mut old_steps: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
+    steps.extend(order.iter().filter_map(|&nth| old_steps[nth].take()));
+    let old_takes = std::mem::take(takes);
+    takes.extend(order.iter().map(|&nth| old_takes[nth]));
+    accesses.reorder(order);
+}
+
+/// Orders independent steps in one frame to minimize peak live workspace memory:
+/// - Ready steps that strictly release workspace (`alloc < freed`) run immediately (largest release first).
+/// - Memory-expanding producers (`alloc > freed`) inherit the earliest consumer demand so premature
+///   setup kernels stay adjacent to their consuming layer instead of piling up across layers.
+fn order_for_memory(
+    steps: &[Step],
+    is_own: &dyn Fn(&usize) -> bool,
+    accesses: &Uses<'_>,
+) -> Option<Vec<usize>> {
+    let n = steps.len();
+    if n < 2 {
+        return None;
+    }
+    let tensors = accesses.tensors;
+    let root = |id: usize| Tensor::root(tensors, id);
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (nth, before) in accesses.waits.iter().enumerate() {
+        for &b in before {
+            succs[b].push(nth);
+        }
+    }
+
+    // Track every frame-owned workspace root's allocation step, user set, and static last use.
+    struct RootTrack {
+        bytes: u64,
+        remaining: usize,
+        xor_users: usize,
+    }
+    let mut tracks: Vec<RootTrack> = Vec::new();
+    let mut step_roots: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut alloc: Vec<u64> = vec![0; n];
+    let mut freed_static: Vec<u64> = vec![0; n];
+    let mut freed: Vec<u64> = vec![0; n];
+
+    for (&r, writers) in &accesses.writers {
+        if !is_own(&r) {
+            continue;
+        }
+        let bytes = tensors[r].shape.bytes() as u64;
+        if bytes == 0 || writers.is_empty() {
+            continue;
+        }
+        let mut users: Vec<usize> = writers.clone();
+        users.extend_from_slice(accesses.read(r));
+        users.sort_unstable();
+        users.dedup();
+        let first = writers[0];
+        let last_static = *users.last().expect("non-empty users");
+        alloc[first] = alloc[first].saturating_add(bytes);
+        freed_static[last_static] = freed_static[last_static].saturating_add(bytes);
+        if users.len() == 1 {
+            freed[first] = freed[first].saturating_add(bytes);
+            continue;
+        }
+        let track_id = tracks.len();
+        let xor_users = users.iter().fold(0usize, |acc, &u| acc ^ u);
+        tracks.push(RootTrack { bytes, remaining: users.len(), xor_users });
+        for u in users {
+            step_roots[u].push(track_id);
+        }
+    }
+    if tracks.is_empty() {
+        return None;
+    }
+
+    // Propagate earliest anchored consumer demand backward through memory-expanding compute steps.
+    let mut demand: Vec<usize> = (0..n).collect();
+    for nth in (0..n).rev() {
+        let is_exchange = !accesses.links[nth].is_empty();
+        let expanding = alloc[nth] > freed_static[nth]
+            && !is_exchange
+            && !matches!(steps[nth].action, Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier)
+            && steps[nth].writes.iter().all(|&t| is_own(&root(t)));
+        if expanding
+            && let Some(earliest) = succs[nth].iter().map(|&s| demand[s]).min()
+        {
+            demand[nth] = earliest;
+        }
+    }
+
+    let mut indeg: Vec<usize> = accesses.waits.iter().map(Vec::len).collect();
+    let mut scheduled = vec![false; n];
+    // Min-heap key:
+    // - bucket 0 (`delta < 0`): strictly frees workspace -> largest release first (`delta` ascending).
+    // - bucket 1 (`delta >= 0`): ordered by earliest consumer `demand`, then smallest `delta`, then `nth`.
+    type MemKey = (u8, usize, i128, usize);
+    let key_of = |nth: usize, freed: &[u64]| -> MemKey {
+        let delta = i128::from(alloc[nth]) - i128::from(freed[nth]);
+        if delta < 0 {
+            (0, 0, delta, nth)
+        } else {
+            (1, demand[nth], delta, nth)
+        }
+    };
+    let mut ready: BinaryHeap<Reverse<(MemKey, usize)>> = BinaryHeap::new();
+    for (nth, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse((key_of(nth, &freed), nth)));
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse((_, nth))) = ready.pop() {
+        if scheduled[nth] {
+            continue;
+        }
+        scheduled[nth] = true;
+        order.push(nth);
+        for &tid in &step_roots[nth] {
+            let track = &mut tracks[tid];
+            track.remaining -= 1;
+            track.xor_users ^= nth;
+            if track.remaining == 1 {
+                let last = track.xor_users;
+                freed[last] = freed[last].saturating_add(track.bytes);
+                if indeg[last] == 0 && !scheduled[last] {
+                    ready.push(Reverse((key_of(last, &freed), last)));
+                }
+            }
+        }
+        for &s in &succs[nth] {
+            indeg[s] -= 1;
+            if indeg[s] == 0 {
+                ready.push(Reverse((key_of(s, &freed), s)));
+            }
+        }
+    }
+    debug_assert_eq!(order.len(), n);
+    (order.len() == n && order.iter().enumerate().any(|(i, &o)| i != o)).then_some(order)
 }
 
 fn has_transfer(step: &Step) -> bool {
@@ -368,21 +561,19 @@ fn loop_ranks(step: &Step, out: &mut BTreeSet<u32>) {
 /// Every rank compiles the same `steps` with the same deterministic key, so the resulting global
 /// collective order stays identical and deadlock-free across all ranks.
 fn order_exchanges(
-    steps: &mut Vec<Step>,
+    steps: &[Step],
     is_own: &dyn Fn(&usize) -> bool,
-    tensors: &[Tensor],
-    speeds: &Speeds,
-) {
+    accesses: &Uses<'_>,
+    takes: &[f64],
+) -> Option<Vec<usize>> {
     let n = steps.len();
     if n < 2 {
-        return;
+        return None;
     }
-    let accesses = Uses::build(steps, tensors, false);
     let is_exchange: Vec<bool> = accesses.links.iter().map(|ranks| !ranks.is_empty()).collect();
     if is_exchange.iter().filter(|&&e| e).count() < 2 {
-        return;
+        return None;
     }
-    let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (nth, before) in accesses.waits.iter().enumerate() {
         for &b in before {
@@ -549,7 +740,21 @@ fn order_exchanges(
             self.0.total_cmp(&other.0)
         }
     }
+    // Preserve non-prefetch compute order so independent future-layer work never jumps ahead of
+    // an earlier compute step waiting on a collective and bloats live activation memory.
     let mut indeg: Vec<usize> = accesses.waits.iter().map(Vec::len).collect();
+    let mut prev_compute: Option<usize> = None;
+    for nth in 0..n {
+        if !is_exchange[nth] && !prefetch_only[nth] {
+            if let Some(prev) = prev_compute
+                && !accesses.waits[nth].contains(&prev)
+            {
+                succs[prev].push(nth);
+                indeg[nth] += 1;
+            }
+            prev_compute = Some(nth);
+        }
+    }
     // Break equal-timestamp ties by emitting collectives and their prefetch producers BEFORE
     // non-prefetch compute steps (matching `Times::order`), so a turn's next-iteration gather
     // launches ahead of the compute it overlaps with.
@@ -580,25 +785,20 @@ fn order_exchanges(
         }
     }
     debug_assert_eq!(order.len(), n);
-    if order.len() == n {
-        let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
-        steps.extend(order.into_iter().filter_map(|nth| old[nth].take()));
-    }
+    (order.len() == n && order.iter().enumerate().any(|(i, &o)| i != o)).then_some(order)
 }
 
 impl Times {
-    fn of(steps: &[Step], is_own: &dyn Fn(&usize) -> bool, accesses: &Uses<'_>, speeds: &Speeds) -> Self {
-        let tensors = accesses.tensors;
+    fn of(steps: &[Step], is_own: &dyn Fn(&usize) -> bool, accesses: &Uses<'_>, takes: &[f64]) -> Self {
         let waits = &accesses.waits;
         let wrote = |tensor: &usize| accesses.wrote(*tensor);
         // How much later each could begin than what it waits for lets it, if all that waits for nothing went on at once, and
         // still hold nothing up. Of the steps that take the longest one after the other, that is none.
-        let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
         let mut soonest = vec![0.0f64; steps.len()];
         for nth in 0..steps.len() {
             soonest[nth] = waits[nth].iter().map(|by| soonest[*by] + takes[*by]).fold(0.0, f64::max);
         }
-        let all = soonest.iter().zip(&takes).map(|(begin, takes)| begin + takes).fold(0.0, f64::max);
+        let all = soonest.iter().zip(takes).map(|(begin, takes)| begin + takes).fold(0.0, f64::max);
         let mut latest: Vec<f64> = takes.iter().map(|takes| all - takes).collect();
         for nth in (0..steps.len()).rev() {
             waits[nth].iter().for_each(|by| latest[*by] = latest[*by].min(latest[nth] - takes[*by]));
@@ -748,7 +948,9 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
         exchange(4, vec![(0, 2), (1, 3)]),
     ];
     let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
-    let times = Times::of(&steps, &|_| false, &Uses::of(&steps, &tensors), &speeds);
+    let uses = Uses::of(&steps, &tensors);
+    let takes: Vec<f64> = steps.iter().map(|step| seconds(step, &tensors, &speeds)).collect();
+    let times = Times::of(&steps, &|_| false, &uses, &takes);
     assert_eq!(times.begins[0], times.begins[1]);
     assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);
     assert_eq!(exposed(&steps, &tensors, &speeds).0, times.ends[2]);

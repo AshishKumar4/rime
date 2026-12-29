@@ -9003,4 +9003,94 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "kind={kind}: loop without foldable sliced-axis counter must stay rolled"
         );
     }
+
+    // 8. `Program::untried_loop` and `flat::Copier` skip `rime.*` composite portable fallback
+    //    bodies: an outer counted `While(3)` slicing a parameter into `rime.gemm` unrolls cleanly
+    //    without unrolling a 128-turn `While` inside `rime.gemm`'s fallback function or cloning
+    //    that fallback function per turn.
+    {
+        let mut m = Maker::new(207331);
+        let xs = m.param(Element::Bf16, &[3, 128, 256]);
+        let w = m.param(Element::Bf16, &[128, 256]);
+        // Build `rime.gemm`'s portable fallback containing a 128-turn `While` slicing its operand.
+        let fx = m.value(Element::Bf16, &[128, 256]);
+        let fw = m.value(Element::Bf16, &[128, 256]);
+        let fbody = m.body(&[fx, fw]);
+        let [bx, bw] = m.program.bodies[fbody].args[..] else { unreachable!() };
+        let fz = m.splat(fbody, Element::S32, &[], 0);
+        let facc = m.splat(fbody, Element::F32, &[128, 128], 0);
+        let fcond = m.body(&[fz, facc]);
+        let [fci, _] = m.program.bodies[fcond].args[..] else { unreachable!() };
+        let flim = m.splat(fcond, Element::S32, &[], 128);
+        let fmore = m.op(fcond, Op::Compare(Compare::Lt), &[fci, flim], (Element::Pred, &[]));
+        m.program.bodies[fcond].results = vec![fmore];
+        let fturn = m.body(&[fz, facc]);
+        let [fti, ftacc] = m.program.bodies[fturn].args[..] else { unreachable!() };
+        let fzero = m.splat(fturn, Element::S32, &[], 0);
+        let fsl = m.op(fturn, Op::DynamicSlice, &[bx, fti, fzero], (Element::Bf16, &[1, 256]));
+        let fdot = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
+        let fp = m.op(fturn, Op::Dot(fdot), &[fsl, bw], (Element::F32, &[1, 128]));
+        let fupd = m.op(fturn, Op::DynamicUpdateSlice, &[ftacc, fp, fti, fzero], (Element::F32, &[128, 128]));
+        let fone = m.splat(fturn, Element::S32, &[], 1);
+        let fni = m.op(fturn, Op::Binary(Binary::Add), &[fti, fone], (Element::S32, &[]));
+        m.program.bodies[fturn].results = vec![fni, fupd];
+        let fwi = m.value(Element::S32, &[]);
+        let fwacc = m.value(Element::F32, &[128, 128]);
+        m.node(fbody, Op::While { condition: fcond, body: fturn }, &[fz, facc], vec![fwi, fwacc]);
+        m.program.bodies[fbody].results = vec![fwacc];
+        let gemm_fn = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.gemm".into(),
+            body: fbody,
+            params: vec![Param::default(), Param::default()],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+
+        // Outer counted `While(3)` slices `xs` at `ti` and calls `rime.gemm`.
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let acc0 = m.splat(0, Element::F32, &[128, 128], 0);
+        let cond = m.body(&[z0, acc0]);
+        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 3);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+        let turn = m.body(&[z0, acc0]);
+        let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let sl = m.op(turn, Op::DynamicSlice, &[xs, ti, zero, zero], (Element::Bf16, &[1, 128, 256]));
+        let x2 = m.op(turn, Op::Reshape, &[sl], (Element::Bf16, &[128, 256]));
+        let prod = m.op(
+            turn,
+            Op::Composite(crate::program::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), crate::program::Setting::Text("nk".into())),
+                    ("output_dtype".into(), crate::program::Setting::Text("f32".into())),
+                ],
+                function: gemm_fn,
+            }),
+            &[x2, w],
+            (Element::F32, &[128, 128]),
+        );
+        let next_acc = m.op(turn, Op::Binary(Binary::Add), &[tacc, prod], (Element::F32, &[128, 128]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, next_acc];
+        let wi = m.value(Element::S32, &[]);
+        let wacc = m.value(Element::F32, &[128, 128]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[z0, acc0], vec![wi, wacc]);
+
+        let dev = compile(m.returns(&[wacc]), &Options::default(), &b300_1)
+            .expect("outer While(3) calling rime.gemm with looped fallback compiles cleanly");
+        assert_eq!(count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm")), 3);
+        assert_eq!(count(&dev.steps, &|s| matches!(s.action, Action::Loop { .. })), 0);
+        // The fallback function and its 128-turn loop must neither be unrolled nor duplicated 3x.
+        assert!(
+            dev.program.bodies.len() <= 10,
+            "rime.* fallback loop/function must not be unrolled or cloned per turn, got {} bodies",
+            dev.program.bodies.len()
+        );
+    }
 }

@@ -14,14 +14,14 @@ pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
     let main = program.main();
     let mut to = program.empty_like();
     let from_ordered = crate::simplify::order_dependent_values(program);
+    let mut order_dependent = HashSet::new();
     let mut writer = Writer {
-        from: program,
+        from: Some(program),
         to: &mut to,
         names: HashMap::new(),
-        within: false,
         bodies: Vec::new(),
-        from_ordered,
-        order_dependent: HashSet::new(),
+        from_ordered: Some(&from_ordered),
+        order_dependent: &mut order_dependent,
     };
     // The function comes first, and its body once it is written.
     writer.to.functions.push(Function { body: 0, ..main.clone() });
@@ -37,56 +37,88 @@ pub(crate) struct Copied {
     pub(crate) bodies: Vec<(usize, usize)>,
 }
 
-/// `nodes` of `from` written again into `to`, which is `from` with more in it, each value of them a new one: those that
-/// `names` has are called so, and the others that they use from around them are themselves.
-pub(crate) fn copy(from: &Program, to: &mut Program, nodes: &[Node], names: HashMap<Value, Value>) -> Copied {
-    let from_ordered = crate::simplify::order_dependent_values(from);
-    let mut order_dependent = crate::simplify::order_dependent_values(to);
-    for (&old, &mapped) in &names {
-        if from_ordered.contains(&old) {
-            order_dependent.insert(mapped);
-        }
-    }
-    let mut writer = Writer { from, to, names, within: true, bodies: Vec::new(), from_ordered, order_dependent };
-    let mut copied = Vec::with_capacity(nodes.len());
-    writer.write(nodes, &mut copied);
-    Copied { nodes: copied, names: writer.names, bodies: writer.bodies }
-}
-
-struct Writer<'p> {
-    from: &'p Program,
-    to: &'p mut Program,
-    /// What the values of the program as it was are called now. Those of a function are others for each call.
-    names: HashMap<Value, Value>,
-    /// Whether `to` is `from` with more in it, so that a value with no other name is itself.
-    within: bool,
-    /// Each body written so far, with the body it was written of.
-    bodies: Vec<(usize, usize)>,
-    /// Values in `from` carrying a non-pure ordering dependency across all bodies and captures.
-    from_ordered: HashSet<Value>,
-    /// Output values in `to` that carry a non-pure ordering dependency (e.g. `Barrier`), so
-    /// whole-slice `Gather` projection never drops an order-dependent `starts` edge.
+/// Copies nodes within one `Program` without cloning the whole program or re-scanning
+/// `order_dependent_values` on every unrolled turn. Used only on device paths (`next::ahead`,
+/// `apart::write_out`), where `frames()` never inlines `rime.*` composite fallback bodies.
+pub(crate) struct Copier {
     order_dependent: HashSet<Value>,
 }
 
+impl Copier {
+    pub(crate) fn new(program: &Program) -> Self {
+        Self { order_dependent: crate::simplify::order_dependent_values(program) }
+    }
+
+    pub(crate) fn copy(
+        &mut self,
+        program: &mut Program,
+        nodes: &[Node],
+        names: HashMap<Value, Value>,
+    ) -> Copied {
+        let mapped_ordered: Vec<Value> = names
+            .iter()
+            .filter_map(|(&old, &mapped)| self.order_dependent.contains(&old).then_some(mapped))
+            .collect();
+        self.order_dependent.extend(mapped_ordered);
+        let mut writer = Writer {
+            from: None,
+            to: program,
+            names,
+            bodies: Vec::new(),
+            from_ordered: None,
+            order_dependent: &mut self.order_dependent,
+        };
+        let mut copied = Vec::with_capacity(nodes.len());
+        writer.write(nodes, &mut copied);
+        Copied { nodes: copied, names: writer.names, bodies: writer.bodies }
+    }
+}
+
+struct Writer<'p> {
+    /// Source program when writing into a fresh `Program` (`flat`), or `None` when copying
+    /// in-place within `to` (`Copier`).
+    from: Option<&'p Program>,
+    to: &'p mut Program,
+    /// What the values of the program as it was are called now. Those of a function are others for each call.
+    names: HashMap<Value, Value>,
+    /// Each body written so far, with the body it was written of.
+    bodies: Vec<(usize, usize)>,
+    /// Values in `from` carrying a non-pure ordering dependency when `from` is a distinct `Program`.
+    from_ordered: Option<&'p HashSet<Value>>,
+    /// Output values in `to` that carry a non-pure ordering dependency (e.g. `Barrier`), so
+    /// whole-slice `Gather` projection never drops an order-dependent `starts` edge.
+    order_dependent: &'p mut HashSet<Value>,
+}
+
 impl Writer<'_> {
+    fn source(&self) -> &Program {
+        self.from.unwrap_or(self.to)
+    }
+
     fn define(&mut self, value: Value) -> Value {
-        self.to.values.push(self.from.values[value].clone());
+        let shape = self.source().values[value].clone();
+        let origin = self.source().origins.get(&value).cloned();
+        let was_ordered = match self.from_ordered {
+            Some(ordered) => ordered.contains(&value),
+            None => self.order_dependent.contains(&value),
+        };
+        self.to.values.push(shape);
         let new = self.to.values.len() - 1;
         self.names.insert(value, new);
-        if self.from_ordered.contains(&value) {
+        if was_ordered {
             self.order_dependent.insert(new);
         }
-        if let Some(origin) = self.from.origins.get(&value) {
-            self.to.origins.insert(new, origin.clone());
+        if let Some(origin) = origin {
+            self.to.origins.insert(new, origin);
         }
         new
     }
 
     fn named(&self, values: &[Value]) -> Vec<Value> {
+        let within = self.from.is_none();
         let name = |value: &Value| match self.names.get(value) {
             Some(name) => *name,
-            None if self.within => *value,
+            None if within => *value,
             None => panic!("value {value} is used before it is defined"),
         };
         values.iter().map(name).collect()
@@ -94,25 +126,22 @@ impl Writer<'_> {
 
     /// Writes body `of` with values of its own, and says which it is.
     fn body(&mut self, of: usize) -> usize {
-        let args = self.from.bodies[of].args.iter().map(|arg| self.define(*arg)).collect();
-        let mut nodes = Vec::with_capacity(self.from.bodies[of].nodes.len());
-        self.nodes(of, &mut nodes);
-        let results = self.named(&self.from.bodies[of].results);
+        let (src_args, src_nodes, src_results) = {
+            let body = &self.source().bodies[of];
+            (body.args.clone(), body.nodes.clone(), body.results.clone())
+        };
+        let args = src_args.into_iter().map(|arg| self.define(arg)).collect();
+        let mut nodes = Vec::with_capacity(src_nodes.len());
+        self.write(&src_nodes, &mut nodes);
+        let results = self.named(&src_results);
         self.to.bodies.push(Body { args, nodes, results });
         let new = self.to.bodies.len() - 1;
         self.bodies.push((of, new));
         new
     }
 
-    /// Adds the operations of body `of`, whose arguments have names, to `nodes`.
-    fn nodes(&mut self, of: usize, nodes: &mut Vec<Node>) {
-        let from = self.from;
-        self.write(&from.bodies[of].nodes, nodes);
-    }
-
     /// Adds `these`, whose operands have names, to `nodes`.
     fn write(&mut self, these: &[Node], nodes: &mut Vec<Node>) {
-        let from = self.from;
         for node in these {
             let mut operands = self.named(&node.operands);
             if matches!(node.op, Op::Same) || matches!(&node.op, Op::Exchange(what) if what.identity()) {
@@ -121,36 +150,45 @@ impl Writer<'_> {
             }
             let op = match &node.op {
                 Op::Unary(part @ (Unary::Real | Unary::Imag))
-                    if from.values[node.operands[0]].element.class() == Class::Float =>
+                    if self.source().values[node.operands[0]].element.class() == Class::Float =>
                 {
                     if *part == Unary::Real {
                         self.names.insert(node.results[0], operands[0]);
                         continue;
                     }
                     operands.clear();
-                    splat(from.values[node.results[0]].element, 0)
+                    splat(self.source().values[node.results[0]].element, 0)
                 }
                 Op::Call { function } => {
-                    let body = &from.bodies[from.functions[*function].body];
-                    self.names.extend(body.args.iter().copied().zip(operands));
-                    self.nodes(from.functions[*function].body, nodes);
-                    let results = self.named(&body.results);
+                    let (src_args, src_nodes, src_results) = {
+                        let body = &self.source().bodies[self.source().functions[*function].body];
+                        (body.args.clone(), body.nodes.clone(), body.results.clone())
+                    };
+                    self.names.extend(src_args.into_iter().zip(operands));
+                    self.write(&src_nodes, nodes);
+                    let results = self.named(&src_results);
                     self.names.extend(node.results.iter().copied().zip(results));
                     continue;
                 }
                 Op::Gather(gather) if !self.order_dependent.contains(&operands[1]) => {
-                    let (source, target) = (&from.values[node.operands[0]], &from.values[node.results[0]]);
-                    if let Some(dims) = crate::simplify::projection(gather, source, target) {
+                    let (source, target) = (
+                        self.source().values[node.operands[0]].clone(),
+                        self.source().values[node.results[0]].clone(),
+                    );
+                    if let Some(dims) = crate::simplify::projection(gather, &source, &target) {
                         let (op, operand) =
                             crate::simplify::project_gather(&mut self.to.values, operands[0], &target.dims, dims, nodes);
                         operands = vec![operand];
                         op
                     } else { node.op.clone() }
                 }
+                Op::Composite(composite) if self.from.is_none() && composite.name.starts_with("rime.") => {
+                    Op::Composite(composite.clone())
+                }
                 Op::Composite(composite) => {
-                    let function = &from.functions[composite.function];
+                    let function = self.source().functions[composite.function].clone();
                     let body = self.body(function.body);
-                    self.to.functions.push(Function { body, ..function.clone() });
+                    self.to.functions.push(Function { body, ..function });
                     Op::Composite(Composite { function: self.to.functions.len() - 1, ..composite.clone() })
                 }
                 Op::While { condition, body } => {

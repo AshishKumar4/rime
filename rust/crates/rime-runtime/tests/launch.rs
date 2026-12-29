@@ -608,17 +608,22 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &[128, 128])
         .unwrap();
-    let mut step = Step::new();
-    let [from, to] = [&x, &y].map(|tensor| step.tensor(tensor));
-    let mut normed = || {
-        let rows = step.workspace(BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
-        let scale = step.workspace(BufferDType::F32, &[128]).unwrap();
-        step.launch(&normalize, &[from], &[rows, scale], &[EPS])
-            .unwrap();
-        rows
+    let build = |mut step: Step, x: &Tensor, y: &Tensor, normalize: &Kernel, gemm: &Kernel, with_transfer: bool| {
+        let [from, to] = [x, y].map(|tensor| step.tensor(tensor));
+        let mut normed = || {
+            let rows = step.workspace(BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
+            let scale = step.workspace(BufferDType::F32, &[128]).unwrap();
+            step.launch(normalize, &[from], &[rows, scale], &[EPS]).unwrap();
+            rows
+        };
+        let (left, right) = (normed(), normed());
+        step.launch(gemm, &[left, right], &[to], &[]).unwrap();
+        if with_transfer {
+            step.transfer(1, Some(from), true).unwrap();
+        }
+        step
     };
-    let (left, right) = (normed(), normed());
-    step.launch(&gemm, &[left, right], &[to], &[]).unwrap();
+    let step = build(Step::new(), &x, &y, &normalize, &gemm, false);
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let handle = driver.last("create-graph ");
     let bytes = graph.plan().plan.bytes;
@@ -665,6 +670,19 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     driver.wait_for(&format!("destroy-graph {handle}"));
     let mut stream = gpu.stream().unwrap();
     had_again(&gpu, &mut stream, bytes as usize, workspace.parse().unwrap());
+
+    // With `serial_compute()`, independent compute launches share a zero-byte compute token so
+    // the second norm reuses the first norm's scale buffer, while an independent host transfer
+    // remains completely concurrent with compute (`waits == []`).
+    let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, SPLIT_K[2] as u32));
+    let gemm = load(&gpu, &gemm(TARGET, SPLIT_K));
+    let x = gpu.zeros(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
+    let serial = build(Step::new().serial_compute(), &x, &y, &normalize, &gemm, true);
+    let serial_graph = gpu.compile(&mut stream, serial).unwrap();
+    let serial_plan = &serial_graph.plan().plan;
+    assert_eq!(serial_plan.waits, [vec![], vec![0], vec![1], vec![2], vec![]]);
+    assert_eq!((serial_plan.bytes, serial_plan.bound.bytes), (2 * rows + 512, 2 * rows + 512));
+    drop((serial_graph, normalize, gemm, x, y, stream));
     driver.assert_no_misuse();
 }
 

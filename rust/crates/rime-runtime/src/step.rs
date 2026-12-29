@@ -40,6 +40,10 @@ pub struct Step {
     pub(crate) slots: Vec<Slot>,
     /// What every collective writes, which keeps them in order: see [`rime_graph::Schedule`]. No memory.
     network: Option<usize>,
+    /// What compute operations write when [`Self::serial_compute`] is enabled, allowing linear workspace
+    /// reuse across data-independent compute launches while keeping collectives and transfers concurrent.
+    compute: Option<usize>,
+    serial_compute: bool,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
 }
@@ -316,8 +320,17 @@ impl Step {
             slots: Vec::new(),
             placement: None,
             network: None,
+            compute: None,
+            serial_compute: false,
             frames: vec![Frame::new()],
         }
+    }
+
+    /// Serialize compute launches, fills, copies, and local row lands on a zero-byte compute stream
+    /// token while leaving collectives, host transfers, and barriers concurrent.
+    pub fn serial_compute(mut self) -> Self {
+        self.serial_compute = true;
+        self
     }
 
     /// Reuse placements from a compile-only recording, in postorder.
@@ -632,21 +645,34 @@ impl Step {
     /// Adds a collective, which also waits for the operations before it that have the accesses `after`.
     /// What every collective writes, to keep them in order: devices that wait in each for the others must all come to
     /// them in one order.
-    fn network(&mut self) -> usize {
-        match self.network {
-            Some(network) => network,
-            None => {
-                self.slots.push(Slot {
-                    bytes: 0,
-                    least: 0,
-                    tensor: None,
-                    argument: None,
-                    frame: self.id(),
-                    within: None,
-                });
-                *self.network.insert(self.slots.len() - 1)
-            }
+    fn stream_token(&mut self, is_network: bool) -> usize {
+        let existing = if is_network { self.network } else { self.compute };
+        if let Some(id) = existing {
+            return id;
         }
+        self.slots.push(Slot {
+            bytes: 0,
+            least: 0,
+            tensor: None,
+            argument: None,
+            frame: self.id(),
+            within: None,
+        });
+        let id = self.slots.len() - 1;
+        if is_network {
+            self.network = Some(id);
+        } else {
+            self.compute = Some(id);
+        }
+        id
+    }
+
+    fn network(&mut self) -> usize {
+        self.stream_token(true)
+    }
+
+    fn compute(&mut self) -> usize {
+        self.stream_token(false)
     }
 
     fn exchange(
@@ -1125,6 +1151,17 @@ impl Step {
     }
 
     fn push(&mut self, mut accesses: Vec<Access>, action: Action) {
+        if self.serial_compute
+            && matches!(
+                action,
+                Action::Launch { .. }
+                    | Action::Fill { .. }
+                    | Action::Copy { .. }
+                    | Action::Send { among: None, .. }
+            )
+        {
+            accesses.push(write(self.compute()));
+        }
         let frame = self.frames.last().expect("a step has a frame");
         if !frame.barriers.is_empty() {
             let tokens = accesses.iter().filter_map(|access| {

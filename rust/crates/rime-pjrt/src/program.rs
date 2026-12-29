@@ -501,9 +501,14 @@ impl Program {
     }
 
     /// Itself, once calls and bodies are known to fit, and what each operation's bodies use from around it.
+    pub(crate) fn check_in_place(&mut self) -> Result<(), Error> {
+        let order = check_calls(self)?;
+        find_captures(self, &order)
+    }
+
+    /// Itself, once calls and bodies are known to fit, and what each operation's bodies use from around it.
     pub(crate) fn checked(mut self) -> Result<Self, Error> {
-        let order = check_calls(&self)?;
-        find_captures(&mut self, &order)?;
+        self.check_in_place()?;
         Ok(self)
     }
 
@@ -545,7 +550,9 @@ impl Program {
                     return Some((body, nth));
                 }
                 open.extend(node.op.bodies());
-                if let Op::Composite(composite) = &node.op {
+                if let Op::Composite(composite) = &node.op
+                    && !composite.name.starts_with("rime.")
+                {
                     open.push(self.functions[composite.function].body);
                 }
             }
