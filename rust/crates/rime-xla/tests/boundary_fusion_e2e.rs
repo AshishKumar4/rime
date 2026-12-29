@@ -885,5 +885,90 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         assert!(fplan.replacements[0].attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())));
         assert!(fplan.replacements[0].attrs.iter().any(|(k, _)| k == "prologue_b"));
         compile_admitted_replacement(target, &fplan.replacements[0]);
+
+        // 4e. Invalid explicit `inplace_side=99` must NOT be stripped when flipping `b_layout`;
+        //     the transpose unwrap declines so contract validation still rejects `inplace_side=99`.
+        let mut hb = HookBuilder::new(1);
+        let l0 = hb.lane(0).unwrap();
+        let s0 = hb.side(HookDt::Bf16, rime_ptx::codegen::hooks::Index::ELEMENT).unwrap();
+        let added = hb.binary(HookBin::Add, l0, s0).unwrap();
+        hb.output(added, HookDt::Bf16).unwrap();
+        let add_hook = hb.finish().unwrap().canonical();
+        let mut g_bad_side = Graph::default();
+        let ba = add_param(&mut g_bad_side, 0, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let bw = add_param(&mut g_bad_side, 1, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let bres = add_param(&mut g_bad_side, 2, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let bwt = add_node(&mut g_bad_side, Op::Transpose { perm: vec![1, 0] }, vec![bw], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let bg = add_node(
+            &mut g_bad_side,
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("nk".into())),
+                    ("hook".into(), AttrVal::Str(add_hook)),
+                    ("inplace_side".into(), AttrVal::I64(99)),
+                ],
+            },
+            vec![ba, bwt, bres],
+            vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+        )[0];
+        g_bad_side.outputs = vec![bg];
+        let bad_side_plan = rewrite_graph_admitted(&g_bad_side, target, &opts)
+            .expect("invalid inplace_side=99 must decline transpose rewrite");
+        assert!(bad_side_plan.replacements.is_empty());
+
+        // 4f. Conflicting native accumulator alias: `gemm(A, transpose(W), W, accumulate=true,
+        //     inplace=true)` (single and `b_parts=2` dual-transpose) must decline so `W` is never
+        //     overwritten in place as both B and output accumulator.
+        let mut g_acc_alias = Graph::default();
+        let aa = add_param(&mut g_acc_alias, 0, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let aw = add_param(&mut g_acc_alias, 1, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let awt = add_node(&mut g_acc_alias, Op::Transpose { perm: vec![1, 0] }, vec![aw], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let ag = add_node(
+            &mut g_acc_alias,
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("nk".into())),
+                    ("accumulate".into(), AttrVal::Bool(true)),
+                    ("inplace".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![aa, awt, aw],
+            vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+        )[0];
+        g_acc_alias.outputs = vec![ag];
+        let acc_alias_plan = rewrite_graph_admitted(&g_acc_alias, target, &opts)
+            .expect("conflicting native accumulator alias must decline");
+        assert!(acc_alias_plan.replacements.is_empty());
+
+        let mut g_dual_acc = Graph::default();
+        let da = add_param(&mut g_dual_acc, 0, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let dw0 = add_param(&mut g_dual_acc, 1, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let dw1 = add_param(&mut g_dual_acc, 2, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let dw0t = add_node(&mut g_dual_acc, Op::Transpose { perm: vec![1, 0] }, vec![dw0], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let dw1t = add_node(&mut g_dual_acc, Op::Transpose { perm: vec![1, 0] }, vec![dw1], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let dg = add_node(
+            &mut g_dual_acc,
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("epilogue".into(), AttrVal::Str("swiglu_packed".into())),
+                    ("b_parts".into(), AttrVal::I64(2)),
+                    ("b_layout".into(), AttrVal::Str("nk".into())),
+                    ("accumulate".into(), AttrVal::Bool(true)),
+                    ("inplace".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![da, dw0t, dw1t, dw0],
+            vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+        )[0];
+        g_dual_acc.outputs = vec![dg];
+        let dual_acc_plan = rewrite_graph_admitted(&g_dual_acc, target, &opts)
+            .expect("conflicting b_parts=2 native accumulator alias must decline");
+        assert!(dual_acc_plan.replacements.is_empty());
     }
 }

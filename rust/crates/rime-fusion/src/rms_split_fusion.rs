@@ -749,6 +749,7 @@ fn try_split_row_norm(
                     if let Some(tid) = ub_tid {
                         let check_set: HashSet<NodeId> = [consumer.node_id, tid].into_iter().collect();
                         let aliased = b_val == source_val
+                            || (prod.accumulate && node.operands.contains(&ub_val))
                             || node.operands.iter().enumerate().any(|(i, &v)| i != 1 && v == b_val)
                             || hook.sides.iter().any(|s| s.value == Some(b_val));
                         if !aliased && !index.escapes(b_val, &check_set) {

@@ -1920,17 +1920,14 @@ pub(crate) fn unwrap_gemm_b_transpose(
 pub(crate) type TransposeGroupCommitFn<'a> =
     dyn Fn(&[(NodeId, ValueId, ValueId)], &[(NodeId, ValueId, ValueId)], &[Replacement]) -> bool + 'a;
 
+/// Flips `"b_layout"` to `new_b_kn`, rechecks epilogue `inplace_side` uniqueness, and rejects the
+/// rewrite (`None`) if any native `accumulate`/`inplace` accumulator operand would alias another
+/// operand (such as `gemm(A, transpose(W), W)` becoming `gemm(A, W, W)` and overwriting `W`).
 fn flip_gemm_b_layout_attrs(
     orig_attrs: &[(String, AttrVal)],
     new_b_kn: bool,
     operands: &[SlotShape],
-) -> Vec<(String, AttrVal)> {
-    let mut attrs = orig_attrs.to_vec();
-    set_attr(
-        &mut attrs,
-        "b_layout",
-        AttrVal::Str(if new_b_kn { "kn" } else { "nk" }.to_owned()),
-    );
+) -> Option<Vec<(String, AttrVal)>> {
     let hook_sides = |key: &str| {
         orig_attrs
             .iter()
@@ -1943,37 +1940,32 @@ fn flip_gemm_b_layout_attrs(
             .unwrap_or(0)
     };
     let flag = |key: &str| orig_attrs.iter().any(|(k, v)| k == key && *v == AttrVal::Bool(true));
+    let ep_sides = hook_sides("hook");
     let trailing = hook_sides("prologue_a")
         + hook_sides("prologue_b")
         + usize::from(flag("first"))
         + usize::from(flag("scatter"));
+    if flag("accumulate") || flag("inplace") {
+        let acc_idx = operands.len().checked_sub(1 + ep_sides + trailing)?;
+        let acc_val = operands[acc_idx].value?;
+        if operands.iter().filter(|s| s.value == Some(acc_val)).count() != 1 {
+            return None;
+        }
+    }
+    let mut attrs = orig_attrs.to_vec();
+    set_attr(
+        &mut attrs,
+        "b_layout",
+        AttrVal::Str(if new_b_kn { "kn" } else { "nk" }.to_owned()),
+    );
     crate::product_fusion::retain_unique_inplace_side(
         &mut attrs,
         operands,
-        hook_sides("hook"),
+        ep_sides,
         trailing,
         true,
     );
-    attrs
-}
-
-/// Admits a weight-transpose-flipped replacement, retrying once without `"inplace_side"` if
-/// flipping `b_layout` switched the target plan onto a TMA output descriptor incompatible with
-/// raw epilogue side aliasing.
-fn admit_flipped_candidate(
-    admit: &dyn Fn(&Replacement) -> bool,
-    mut cand: Replacement,
-) -> Option<Replacement> {
-    if admit(&cand) {
-        return Some(cand);
-    }
-    if cand.attrs.iter().any(|(k, _)| k == "inplace_side") {
-        cand.attrs.retain(|(k, _)| k != "inplace_side");
-        if admit(&cand) {
-            return Some(cand);
-        }
-    }
-    None
+    Some(attrs)
 }
 
 /// Unwraps single- and multi-consumer weight `Op::Transpose` ops across both already-committed
@@ -2063,18 +2055,21 @@ pub(crate) fn fuse_gemm_weight_transposes(
         let mut updated = replacements[ri].clone();
         updated.operands[1] = bound_slot(graph, w0);
         updated.operands[2] = bound_slot(graph, w1);
-        updated.attrs = flip_gemm_b_layout_attrs(&updated.attrs, new_b_kn, &updated.operands);
-        updated.estimated_saved_seconds +=
-            saved_kernel_dram_seconds(target, total_bytes.saturating_mul(2), 2);
-        let Some(admitted) = admit_flipped_candidate(admit, updated) else {
+        let Some(new_attrs) = flip_gemm_b_layout_attrs(&updated.attrs, new_b_kn, &updated.operands) else {
             continue;
         };
+        updated.attrs = new_attrs;
+        updated.estimated_saved_seconds +=
+            saved_kernel_dram_seconds(target, total_bytes.saturating_mul(2), 2);
+        if !admit(&updated) {
+            continue;
+        }
         let erased = [(tid0, b0, w0), (tid1, b1, w1)];
-        let rebinds = [(admitted.anchor, b0, w0), (admitted.anchor, b1, w1)];
+        let rebinds = [(updated.anchor, b0, w0), (updated.anchor, b1, w1)];
         if commit_group(&erased, &rebinds, &[]) {
             claimed.insert(tid0);
             claimed.insert(tid1);
-            replacements[ri] = admitted;
+            replacements[ri] = updated;
         }
     }
 
@@ -2114,7 +2109,9 @@ pub(crate) fn fuse_gemm_weight_transposes(
         let mut operands = bound_slots(graph, &node.operands);
         operands[1] = bound_slot(graph, w0);
         operands[2] = bound_slot(graph, w1);
-        let new_attrs = flip_gemm_b_layout_attrs(attrs, new_b_kn, &operands);
+        let Some(new_attrs) = flip_gemm_b_layout_attrs(attrs, new_b_kn, &operands) else {
+            continue;
+        };
         let mut replaced_nodes = vec![tid0, tid1, node.id];
         replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
         let cand = Replacement {
@@ -2132,13 +2129,13 @@ pub(crate) fn fuse_gemm_weight_transposes(
             model_flops: 0.0,
             hardware_flops: 0.0,
         };
-        let Some(admitted) = admit_flipped_candidate(admit, cand) else {
+        if !admit(&cand) {
             continue;
-        };
+        }
         let erased = [(tid0, b0, w0), (tid1, b1, w1)];
-        if commit_group(&erased, &[], std::slice::from_ref(&admitted)) {
-            claimed.extend(admitted.replaced_nodes.iter().copied());
-            replacements.push(admitted);
+        if commit_group(&erased, &[], std::slice::from_ref(&cand)) {
+            claimed.extend(cand.replaced_nodes.iter().copied());
+            replacements.push(cand);
         }
     }
 
@@ -2240,17 +2237,23 @@ pub(crate) fn fuse_gemm_weight_transposes(
             if b_parts == 2 {
                 updated.operands[2] = w_slot.clone();
             }
-            updated.attrs = flip_gemm_b_layout_attrs(&updated.attrs, !b_kn, &updated.operands);
+            let Some(new_attrs) =
+                flip_gemm_b_layout_attrs(&updated.attrs, !b_kn, &updated.operands)
+            else {
+                all_ok = false;
+                break;
+            };
+            updated.attrs = new_attrs;
             if !credited {
                 updated.estimated_saved_seconds += saved_seconds;
                 credited = true;
             }
-            let Some(admitted) = admit_flipped_candidate(admit, updated) else {
+            if !admit(&updated) {
                 all_ok = false;
                 break;
-            };
-            rebinds.push((admitted.anchor, t_val, w_val));
-            existing_updates.push((ri, admitted));
+            }
+            rebinds.push((updated.anchor, t_val, w_val));
+            existing_updates.push((ri, updated));
         }
         if !all_ok {
             continue;
@@ -2301,7 +2304,10 @@ pub(crate) fn fuse_gemm_weight_transposes(
             if b_parts == 2 {
                 operands[2] = w_slot.clone();
             }
-            let new_attrs = flip_gemm_b_layout_attrs(attrs, !b_kn, &operands);
+            let Some(new_attrs) = flip_gemm_b_layout_attrs(attrs, !b_kn, &operands) else {
+                all_ok = false;
+                break;
+            };
             let replaced_nodes = if single_unclaimed {
                 let mut nodes = vec![tid, uid];
                 nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
@@ -2326,11 +2332,11 @@ pub(crate) fn fuse_gemm_weight_transposes(
                 model_flops: 0.0,
                 hardware_flops: 0.0,
             };
-            let Some(admitted) = admit_flipped_candidate(admit, cand) else {
+            if !admit(&cand) {
                 all_ok = false;
                 break;
-            };
-            new_reps.push(admitted);
+            }
+            new_reps.push(cand);
         }
         if !all_ok {
             continue;

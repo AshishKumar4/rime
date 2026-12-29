@@ -1165,6 +1165,7 @@ fn try_fuse_matmul_inner(
                 check_set.insert(tid);
                 let a_root = ca.map_or(mm.a_val, |a| a.root_val);
                 let aliased = b_root == a_root
+                    || inplace_acc_slot.as_ref().is_some_and(|s| s.value == Some(ub_val))
                     || mm.grouped.is_some_and(|(off, _)| off == b_root)
                     || ce.is_some_and(|e| e.hook.sides.iter().any(|s| s.value == Some(b_root)))
                     || ca.is_some_and(|a| a.hook.sides.iter().any(|s| s.value == Some(b_root)));
