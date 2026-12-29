@@ -2026,6 +2026,9 @@ mod tests {
                     assert_eq!(r1_wide.buffers[7], r1.buffers[7], "ChunkBwdDqDh wide ({sm:?}, {layout}) dH0");
                     let dv_wide = read_f32s(&r1_wide.buffers[8]);
                     near(&format!("ChunkBwdDqDh wide ({sm:?}, {layout}) dV_new"), &dv_wide, &ref_dv_new, 2e-2);
+                    for (i, (&w, &n)) in dv_wide.iter().zip(&dv_new).enumerate() {
+                        assert_eq!(rbf16(w), n, "ChunkBwdDqDh wide ({sm:?}, {layout}) dV_new[{i}] bf16 round mismatch");
+                    }
                     assert!(
                         dv_wide.iter().zip(&dv_new).any(|(w, n)| (w - n).abs() > 1e-6),
                         "ChunkBwdDqDh wide ({sm:?}, {layout}) must preserve sub-bf16 precision in dV_new",
