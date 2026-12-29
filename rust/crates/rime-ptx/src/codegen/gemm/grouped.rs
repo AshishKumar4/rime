@@ -794,7 +794,12 @@ fn build_gmm_abi_and_params(
         // The element program's sides and further outputs over the output's `[M_out, N_out]` and the groups.
         let rows = Extent::of(if has_gather { gather_arg_idx } else { 0 }, 0);
         let cols = Extent { arg: 1, dim: w_n_dim, div: halved };
-        hooked.declare(&mut declared, Extents { rows, cols, groups })?;
+        hooked.declare_epilogue(
+            &mut declared,
+            Extents { rows, cols, groups },
+            &mut allowed_aliases,
+            call.scatter,
+        )?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`), K
     // A's, however W lies (packed words, or as [K, N]).
@@ -4137,7 +4142,11 @@ pub fn plan_grouped_gmm_called(
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+        crate::codegen::cost::DrainMode {
+            elem_ops: spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+            pair: crate::codegen::cost::PairMode::Whole,
+            inline_stores: hooks.epilogue_has_inline_stores(),
+        },
         None,
         admit_plan,
     )?;
@@ -4255,14 +4264,33 @@ pub fn emit_grouped_gmm_ptx_called(
             }
         }
     };
-    certify_kernel(
+    let mut generated = certify_kernel(
         Emitter::GroupedGmm,
         facts,
         planned.isa_plan,
         planned.tmem_columns,
         kernel,
         planned.formal_abi,
-    )
+    )?;
+    // Cycle-validated on Blackwell (`sm_100a` / `sm_103a`): `.pragma "mma_throughput";` removes
+    // epilogue dependency barriers on unscaled BF16->BF16 hooked GeGLU-packed grouped GEMMs with
+    // side-reading multi-output epilogue hooks (non-scattered, non-accumulating, `b_parts == 1`).
+    generated.prefers_mma_throughput = matches!(spec.target_sm, TargetSm::Sm100a | TargetSm::Sm103a)
+        && spec.req.dtype == MmaDType::Bf16
+        && spec.req.output_dtype == GemmOutputDType::Bf16
+        && spec.req.scale_mode == GemmScaleMode::None
+        && spec.req.epilogue == GemmEpilogue::GegluPacked
+        && !spec.req.accumulate
+        && !spec.b_kn
+        && spec.b_parts == 1
+        && !call.scatter
+        && call.hooks.a.is_none()
+        && call.hooks.b.is_none()
+        && call
+            .hooks
+            .epilogue
+            .is_some_and(|p| !p.sides().is_empty() && p.outputs().len() > 1);
+    Ok(generated)
 }
 
 /// Loads a `tgmm`'s operands as `loads` reads them: the tensor map of each TMA loads (`tmap_a` of `dY` to
@@ -6457,7 +6485,11 @@ fn plan_grouped_tgmm_internal(
         (false, 1),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+        crate::codegen::cost::DrainMode {
+            elem_ops: !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+            pair: crate::codegen::cost::PairMode::Whole,
+            inline_stores: !is_sums && hooks.epilogue_has_inline_stores(),
+        },
         None,
         admit_plan,
     )?;
@@ -6850,15 +6882,9 @@ fn plan_grouped_tgmm_internal(
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[G, N, K]`: its rows A's columns,
         // its columns B's, its groups the offsets' count less one.
-        let mut declared = Declared {
-            params: &mut params,
-            param_roles: &mut param_roles,
-            scalar_rules: &mut scalar_rules,
-            arg_specs: &mut arg_specs,
-            ret_specs: &mut ret_specs,
-        };
+        let mut declared = Declared { params: &mut params, param_roles: &mut param_roles, scalar_rules: &mut scalar_rules, arg_specs: &mut arg_specs, ret_specs: &mut ret_specs };
         let groups = DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 };
-        hooked.declare(&mut declared, Extents { rows, cols, groups })?;
+        hooked.declare_epilogue(&mut declared, Extents { rows, cols, groups }, &mut allowed_aliases, false)?;
     }
     // An operand's program's sides over its own rows and columns: dY's `[M, N]` (its own rows where a table
     // gathers them), X's `[M_src, K]`, each by its group (`tgmm_reads`).
@@ -7183,14 +7209,8 @@ fn plan_tgmm_pair<'a>(
         ScalarParamRule::Fixed(req.k),
     ]);
     if let Some(hooked) = hooks.epilogue() {
-        let mut declared = Declared {
-            params: &mut params,
-            param_roles: &mut param_roles,
-            scalar_rules: &mut scalar_rules,
-            arg_specs: &mut arg_specs,
-            ret_specs: &mut ret_specs,
-        };
-        hooked.declare(&mut declared, Extents { rows, cols, groups: groups_dim })?;
+        let mut declared = Declared { params: &mut params, param_roles: &mut param_roles, scalar_rules: &mut scalar_rules, arg_specs: &mut arg_specs, ret_specs: &mut ret_specs };
+        hooked.declare_epilogue(&mut declared, Extents { rows, cols, groups: groups_dim }, &mut allowed_aliases, false)?;
     }
 
     let scratch_specs = vec![FormalScratchSpec {

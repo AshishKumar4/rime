@@ -3942,10 +3942,6 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
         simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
       intro valid_lm hvalid_lm
-      apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
-      · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
-      intro n_align hn_align
-      subst hn_align
       cases valid_lm
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
@@ -3976,10 +3972,6 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
         simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
       intro valid_lm hvalid_lm
-      apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
-      · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
-      intro n_align hn_align
-      subst hn_align
       cases valid_lm
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
@@ -4007,10 +3999,6 @@ private theorem derive_blackwell_dc_tile_cluster_spec
           · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
           simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
         intro valid_lm hvalid_lm
-        apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
-        · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
-        intro n_align hn_align
-        subst hn_align
         cases valid_lm
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]

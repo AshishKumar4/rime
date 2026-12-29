@@ -69,6 +69,24 @@ impl Swizzle {
         }
     }
 
+    /// Number of XORed swizzle bits (`0` for [`Swizzle::NONE`]).
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.bits
+    }
+
+    /// Log2 atom width in bytes (`base` in `Swizzle<bits, base, shift>`).
+    #[inline]
+    pub const fn base(self) -> u8 {
+        self.base
+    }
+
+    /// Bit shift distance between destination and source fields (`shift` in `Swizzle<bits, base, shift>`).
+    #[inline]
+    pub const fn shift(self) -> u8 {
+        self.shift
+    }
+
     /// Atom width in bytes (`1 << base`).
     #[inline]
     pub const fn atom_bytes(self) -> u64 {

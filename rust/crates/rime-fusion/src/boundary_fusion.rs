@@ -612,7 +612,8 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             | "accurate" | "uses_pdl" => {
                 let AttrVal::Bool(_) = v else { return None };
             }
-            "requested_tile_m" | "requested_tile_n" | "requested_tile_k" | "requested_stages" => {
+            "requested_tile_m" | "requested_tile_n" | "requested_tile_k" | "requested_stages"
+            | "inplace_side" => {
                 let AttrVal::I64(_) = v else { return None };
             }
             "requested_splits" if !grouped => {
@@ -1961,6 +1962,31 @@ fn try_fuse_gemm_weight_transpose(
         &mut attrs,
         "b_layout",
         AttrVal::Str(if new_b_kn { "kn" } else { "nk" }.to_owned()),
+    );
+    let hook_sides = |key: &str| {
+        orig_attrs
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                (name, AttrVal::Str(text)) if name == key => {
+                    rime_ptx::codegen::hooks::Program::parse(text).ok().map(|p| p.sides().len())
+                }
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    let flag = |key: &str| {
+        orig_attrs.iter().any(|(k, v)| k == key && *v == AttrVal::Bool(true))
+    };
+    let trailing = hook_sides("prologue_a")
+        + hook_sides("prologue_b")
+        + usize::from(flag("first"))
+        + usize::from(flag("scatter"));
+    crate::product_fusion::retain_unique_inplace_side(
+        &mut attrs,
+        &operands,
+        hook_sides("hook"),
+        trailing,
+        true,
     );
     let saved_seconds = saved_kernel_dram_seconds(target, bytes.saturating_mul(2), 1);
     Some(Replacement {

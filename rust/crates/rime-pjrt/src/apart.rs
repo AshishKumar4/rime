@@ -13,9 +13,74 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::Error;
 use crate::fuse::view_bytes;
 use rime_cute::FlatLayout;
-use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename};
+use crate::flat::{Copied, Copier, Counted, constant, constants, counted, counted_on, rename};
 use crate::partition::Local;
 use crate::program::{Body, Node, Op, Program, Shape, Value};
+
+struct ApartState {
+    fixed: HashMap<Value, i128>,
+    hosted: HashSet<Value>,
+    constants: HashSet<Value>,
+    known: HashMap<Value, (bool, usize)>,
+}
+
+impl ApartState {
+    fn new(program: &Program) -> Self {
+        let fixed = constants(program);
+        let hosted = crate::spaces::pinned(program);
+        let const_roots: HashSet<Value> = program
+            .bodies
+            .iter()
+            .flat_map(|b| &b.nodes)
+            .filter(|n| matches!(n.op, Op::Constant(_) | Op::PartitionId))
+            .flat_map(|n| n.results.iter().copied())
+            .collect();
+        let constants = named(program, &const_roots);
+        let known = program
+            .bodies
+            .iter()
+            .flat_map(|b| &b.nodes)
+            .filter_map(|n| match (&n.op, &n.results[..]) {
+                (Op::Constant(lit), &[v]) => Some((v, (lit.splat, lit.bytes.len()))),
+                _ => None,
+            })
+            .collect();
+        Self { fixed, hosted, constants, known }
+    }
+
+    fn ingest(&mut self, program: &Program, nodes: &[Node], new_bodies: std::ops::Range<usize>) {
+        let mut scan_node = |n: &Node| {
+            match (&n.op, &n.results[..]) {
+                (Op::Constant(lit), &[v]) => {
+                    self.known.insert(v, (lit.splat, lit.bytes.len()));
+                    self.constants.insert(v);
+                    if lit.splat && program.values[v].element.is_integer() {
+                        let element = program.values[v].element;
+                        let val = crate::number::Number::read(element, &lit.bytes).integer(element);
+                        self.fixed.insert(v, val);
+                    }
+                }
+                (Op::PartitionId, &[v]) => {
+                    self.constants.insert(v);
+                }
+                _ => {
+                    propagate_named(program, n, &mut self.constants);
+                }
+            }
+        };
+        for n in nodes {
+            scan_node(n);
+        }
+        for b in new_bodies {
+            for n in &program.bodies[b].nodes {
+                scan_node(n);
+            }
+        }
+        if !self.hosted.is_empty() {
+            self.hosted = crate::spaces::pinned(program);
+        }
+    }
+}
 
 /// Has each loop of `local` that takes its products' operands from slices, at its count, of one of `viewable` (the
 /// arguments in the device's memory) or a loop-invariant device tensor feeding a tensor-core/composite product
@@ -23,13 +88,15 @@ use crate::program::{Body, Node, Op, Program, Shape, Value};
 pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<(), Error> {
     let viewable = &named(&local.program, viewable);
     let mut tried = BTreeSet::new();
+    let mut copier = Copier::new(&local.program);
+    let mut state = ApartState::new(&local.program);
     while let Some((at, nth)) = local.program.untried_loop(&tried) {
         let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
             return Err(Error::internal("an untried loop is no loop"));
         };
         tried.insert(body);
-        if written(local, (at, nth), viewable) {
-            local.program = local.program.clone().checked()?;
+        if written(local, (at, nth), viewable, &mut copier, &mut state) {
+            local.program.check_in_place()?;
         }
     }
     Ok(())
@@ -46,6 +113,21 @@ pub(crate) fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
     }
 }
 
+fn propagate_named(program: &Program, node: &Node, set: &mut HashSet<Value>) -> bool {
+    if renamed(node, &program.values).is_some_and(|of| set.contains(&of)) {
+        return set.insert(node.results[0]);
+    }
+    let mut grew = false;
+    if matches!(node.op, Op::Barrier) {
+        for (&of, &to) in node.operands.iter().zip(&node.results) {
+            if set.contains(&of) {
+                grew |= set.insert(to);
+            }
+        }
+    }
+    grew
+}
+
 /// `viewable` and what anywhere in `program` only names one of them otherwise ([`renamed`] or
 /// through `Op::Barrier` for provenance only), as the stack a scan takes is often its argument
 /// without the leading dimension of one that the argument has.
@@ -55,15 +137,7 @@ fn named(program: &Program, viewable: &HashSet<Value>) -> HashSet<Value> {
     while grew {
         grew = false;
         for node in program.bodies.iter().flat_map(|body| &body.nodes) {
-            if renamed(node, &program.values).is_some_and(|of| named.contains(&of)) {
-                grew |= named.insert(node.results[0]);
-            } else if matches!(node.op, Op::Barrier) {
-                for (&of, &to) in node.operands.iter().zip(&node.results) {
-                    if named.contains(&of) {
-                        grew |= named.insert(to);
-                    }
-                }
-            }
+            grew |= propagate_named(program, node, &mut named);
         }
     }
     named
@@ -79,7 +153,11 @@ fn takes_layers(
     turn: &Body,
     counter: usize,
     viewable: &HashSet<Value>,
+    state: &ApartState,
 ) -> bool {
+    if !turn.nodes.iter().any(|n| matches!(n.op, Op::DynamicSlice)) {
+        return false;
+    }
     let values = &program.values;
     let counted_on = counted_on(turn, counter);
     let gathers = |node: &Node| matches!(node.op, Op::Exchange(_)) && node.results.iter().all(|at| counted_on.contains(at));
@@ -87,27 +165,17 @@ fn takes_layers(
         return false;
     }
     let made: HashMap<Value, &Node> = turn.nodes.iter().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
-    let hosted = crate::spaces::pinned(program);
-    let constants: HashSet<Value> = program
-        .bodies
-        .iter()
-        .flat_map(|b| &b.nodes)
-        .filter(|n| matches!(n.op, Op::Constant(_) | Op::PartitionId))
-        .flat_map(|n| n.results.iter().copied())
-        .collect();
-    let constants = named(program, &constants);
     // Values in `turn` guaranteed to fold to compile-time literals under `simplify::folded` once
     // `turn.args[counter]` is substituted with each iteration's scalar literal, plus the subset
-    // that actually varies with the loop counter.
-    let mut known: HashMap<Value, (bool, usize)> = program
-        .bodies
-        .iter()
-        .flat_map(|b| &b.nodes)
-        .filter_map(|n| match (&n.op, &n.results[..]) {
-            (Op::Constant(lit), &[v]) => Some((v, (lit.splat, lit.bytes.len()))),
-            _ => None,
-        })
-        .collect();
+    // that actually varies with the loop counter. Only seed constants actually referenced by `turn`.
+    let mut known: HashMap<Value, (bool, usize)> = HashMap::new();
+    for n in &turn.nodes {
+        for &v in n.operands.iter().chain(&n.captures) {
+            if let Some(&info) = state.known.get(&v) {
+                known.insert(v, info);
+            }
+        }
+    }
     let counter_val = turn.args[counter];
     known.insert(counter_val, (true, values[counter_val].element.bytes()));
     let mut varies: HashSet<Value> = HashSet::from([counter_val]);
@@ -181,7 +249,7 @@ fn takes_layers(
             }
             hw_prod
                 && outer_invariant(of)
-                    .is_some_and(|outer| !hosted.contains(&outer) && !constants.contains(&outer))
+                    .is_some_and(|outer| !state.hosted.contains(&outer) && !state.constants.contains(&outer))
         }
         _ => false,
     };
@@ -290,43 +358,52 @@ fn builds_sliced_stacks(
 /// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`
 /// or build stacks that the parent unpacks statically; and says whether it did. The bodies within copies of its
 /// turn are as those they are copies of in whether all devices agree on them.
-fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Value>) -> bool {
+fn written(
+    local: &mut Local,
+    (at, nth): (usize, usize),
+    viewable: &HashSet<Value>,
+    copier: &mut Copier,
+    state: &mut ApartState,
+) -> bool {
     let program = &local.program;
     let node = program.bodies[at].nodes[nth].clone();
     let Op::While { condition, body } = node.op else {
         return false;
     };
-    let fixed = constants(program);
-    let Some(Counted { nth: slot, first, step, turns }) = counted(program, (condition, body), &node.operands, &fixed)
+    let Some(Counted { nth: slot, first, step, turns }) = counted(program, (condition, body), &node.operands, &state.fixed)
     else {
         return false;
     };
     let turn = &program.bodies[body];
     if turns != 1
-        && !takes_layers(program, &node, turn, slot, viewable)
+        && !takes_layers(program, &node, turn, slot, viewable, state)
         && !builds_sliced_stacks(program, at, &node, turn, slot, u64::from(turns))
     {
         return false;
     }
     let (args, nodes, results) = (turn.args.clone(), turn.nodes.clone(), turn.results.clone());
-    let from = local.program.clone();
     let program = &mut local.program;
+    let prev_bodies = program.bodies.len();
     let mut shared = Vec::new();
     let mut written = Vec::new();
-    let mut state = node.operands.clone();
+    let mut state_vals = node.operands.clone();
     for nth in 0..turns {
         let (count, made) = constant(program, args[slot], first + i128::from(nth) * step);
         written.push(made);
-        let mut names: HashMap<Value, Value> = args.iter().copied().zip(state.iter().copied()).collect();
+        let mut names: HashMap<Value, Value> = args.iter().copied().zip(state_vals.iter().copied()).collect();
         names.insert(args[slot], count);
-        let Copied { nodes: copied, names, bodies } = copy(&from, program, &nodes, names);
+        let Copied { nodes: copied, names, bodies } = copier.copy(program, &nodes, names);
         shared.extend(bodies.into_iter().filter(|(of, _)| local.shared.contains(of)).map(|(_, new)| new));
         written.extend(copied);
-        state = results.iter().map(|of| names.get(of).copied().unwrap_or(*of)).collect();
+        state_vals = results.iter().map(|of| names.get(of).copied().unwrap_or(*of)).collect();
     }
-    let same: HashMap<Value, Value> = node.results.iter().copied().zip(state).collect();
+    let same: HashMap<Value, Value> = node.results.iter().copied().zip(state_vals).collect();
+    let added_len = written.len();
     program.bodies[at].nodes.splice(nth..=nth, written).for_each(drop);
     rename(program, &[at], &same);
+    let new_bodies = prev_bodies..program.bodies.len();
+    let spliced: Vec<Node> = program.bodies[at].nodes[nth..nth + added_len].to_vec();
+    state.ingest(program, &spliced, new_bodies);
     local.shared.extend(shared);
     true
 }

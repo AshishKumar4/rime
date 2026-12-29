@@ -115,11 +115,22 @@ pub struct Kernel {
     pub turns: f64,
     /// Per-launch FLOP accounting reported through `PJRT_Executable_GetCostAnalysis`.
     pub cost: KernelCost,
-    /// Results that it adds into, each with the operand that holds what it adds to.
+    /// Results that it MUST update in place (required ABI aliases), each with its source operand.
     pub updates: Vec<(usize, usize)>,
+    /// Results that MAY share storage with an operand (`AliasRule::required == false`): placement
+    /// reuses storage when the operand is dead/donated, and keeps separate buffers with zero copy
+    /// otherwise.
+    pub optional_updates: Vec<(usize, usize)>,
     /// Aliased inputs that provide storage without contributing data.
     /// A partial row store still needs this alias in the launch ABI.
     pub(crate) fill_inputs: Vec<usize>,
+}
+
+impl Kernel {
+    /// Whether this kernel's ABI permits result `write` to share storage with operand `read`.
+    pub fn allows_alias(&self, write: usize, read: usize) -> bool {
+        self.updates.contains(&(write, read)) || self.optional_updates.contains(&(write, read))
+    }
 }
 
 /// A kernel's code as a device loads it: the PTX of one entry, which the driver compiles for the device it finds, and the
@@ -391,6 +402,37 @@ pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<(bool, bool)
     let b_nk = order(&[&b_batch, &columns, &by]);
     let b_kn = order(&[&b_batch, &by, &columns]);
     ((a_mk || a_km) && (b_nk || b_kn)).then_some((a_km, b_kn))
+}
+
+/// Whether `dot` is an unbatched K-major `[K, M] × [K, N]` contraction that `composed.rs`
+/// promotes directly to 1-group `Grouped::Weight` (`rime.grouped_tgmm`) without transposing `A`.
+pub(crate) fn unbatched_k_major_dot(dot: &Dot, a: &Shape, b: &Shape) -> bool {
+    if !dot.batch.is_empty() {
+        return false;
+    }
+    let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
+    let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
+    let a_order = [&over[..], &rows].concat();
+    let b_order = [&by[..], &columns].concat();
+    !matches!(Op::transpose(a_order, &a.dims), Op::Transpose { .. })
+        && !matches!(Op::transpose(b_order, &b.dims), Op::Transpose { .. })
+}
+
+/// Whether `dot` on `(a, b) -> to` maps directly to a tensor-core kernel (`rime.gemm`,
+/// `rime.batched_gemm`, `rime.syrk`, or 1-group `rime.grouped_tgmm`) without materializing
+/// operand transposes.
+pub(crate) fn direct_dot_order(
+    dot: &Dot,
+    a_val: Value,
+    b_val: Value,
+    a: &Shape,
+    b: &Shape,
+    to: &Shape,
+) -> bool {
+    on_tensor_cores(dot, a, b, to)
+        && (kernel_order(dot, a.dims.len(), b.dims.len()).is_some()
+            || symmetric_dot_layout(dot, a_val, b_val, a.dims.len()).is_some()
+            || unbatched_k_major_dot(dot, a, b))
 }
 
 /// The matrices that product `dot` of `a` and `b` into `to` is of, where tensor cores compute it and its operands are in
@@ -823,6 +865,7 @@ impl Kernel {
             turns,
             cost: KernelCost::default(),
             updates,
+            optional_updates: Vec::new(),
             fill_inputs,
         })
     }
@@ -1008,25 +1051,51 @@ impl Kernel {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
-        let updates = plan.output_aliases.iter();
-        let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
+        let output_aliases = plan.output_aliases;
         let request = CompileKernelRequest {
             backend_config: plan.backend_config,
             target,
             operands,
             results,
-            output_aliases: plan.output_aliases,
+            output_aliases: output_aliases.clone(),
             // The driver assembles kernels for the device it finds.
             ptxas_path: None,
             scratch_dir: None,
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
+        let mut updates = Vec::new();
+        let mut optional_updates = Vec::new();
+        for alias in &output_aliases {
+            let pair = (alias.result_index as usize, alias.operand_index as usize);
+            let required = compiled.emitted.iter().any(|emitted| {
+                emitted.kernel.formal_abi.allowed_aliases.iter().any(|rule| {
+                    rule.required
+                        && emitted.results.get(usize::from(rule.ret_index)) == Some(&alias.result_index)
+                        && emitted.operands.get(usize::from(rule.arg_index)) == Some(&alias.operand_index)
+                })
+            });
+            if required {
+                updates.push(pair);
+            } else {
+                optional_updates.push(pair);
+            }
+        }
         let (products, turns, cost) =
             work_of(&name, &request.backend_config, &request.operands, &compiled.response.launches)
                 .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::try_from).collect::<Result<_, _>>()?;
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, cost, updates, fill_inputs: Vec::new() })))
+        Ok(Found::Kernel(Arc::new(Self {
+            name,
+            launches,
+            scratch,
+            products,
+            turns,
+            cost,
+            updates,
+            optional_updates,
+            fill_inputs: Vec::new(),
+        })))
     }
 }
 

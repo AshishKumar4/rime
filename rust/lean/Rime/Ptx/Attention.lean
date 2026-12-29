@@ -318,10 +318,11 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : co
     (block_q = 64 ∨ block_q = 128 ∨ (block_q = 256 ∧ is_bwd = false)) ∧
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
   (family ≠ .BlackwellTcgen05Tmem →
-    (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false) ∨
+    (block_q = 64 ∨
+      (block_q = 128 ∧ (is_bwd = false ∨ (family ≠ .HopperWgmmaTma ∧ head_dim ≤ (wideLimit dtype).val ∧ value_dim ≤ (wideLimit dtype).val))) ∨
       (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
     (is_bwd = true → block_kv = block_q ∨
-      (family = .HopperWgmmaTma ∧ block_kv = 128 ∧ head_dim ≤ (wideLimit dtype).val ∧ value_dim ≤ (wideLimit dtype).val)) ∧
+      (block_q = 64 ∧ block_kv = 128 ∧ head_dim ≤ (wideLimit dtype).val ∧ value_dim ≤ (wideLimit dtype).val)) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
     (is_bwd = true → (wideLimit dtype).val < head_dim ∨ (wideLimit dtype).val < value_dim →
       block_q = 32 ∨ family = .HopperWgmmaTma))
@@ -2088,7 +2089,7 @@ private theorem hopper_fitted_dq_buf_bytes_spec (base_bytes dq_buf max_smem_byte
 private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
     codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide rows ⦃ r =>
       r = true → (rows.val = 64 ∧ (is_bwd = true → wide = true → is_hopper = true)) ∨
-        (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
+        (rows.val = 128 ∧ (is_bwd = false ∨ (is_hopper = false ∧ wide = false))) ∨
         (rows.val = 32 ∧ is_bwd = true ∧ is_hopper = false) ⦄ := by
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
@@ -2098,12 +2099,8 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.
   · simp only [h64, ↓reduceIte]
     by_cases h128 : rows = 128#u32
     · simp only [h128, ↓reduceIte]
-      cases is_hopper
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
-      · simp only [↓reduceIte, WP.spec_ok]
-        cases is_bwd
-        · intro _; right; left; refine ⟨rfl, ?_, ?_⟩ <;> simp
-        · intro h; exact absurd h (by decide)
+      cases is_bwd <;> cases is_hopper <;> cases wide <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;>
+        decide
     · simp only [h128, ↓reduceIte]
       by_cases h32 : rows = 32#u32
       · simp only [h32, ↓reduceIte]
@@ -2452,13 +2449,21 @@ private theorem warp_mma_takes_spec (is_hopper : Bool) (dtype : codegen.ir.MmaDT
 private theorem backward_kv_ok_spec (is_hopper wide : Bool) (local_q block_kv : Std.U32) :
     codegen.attention.plan.backward_kv_ok is_hopper wide local_q block_kv ⦃ b =>
       b = true → (is_hopper = true ∧ (block_kv.val = 64 ∨ (block_kv.val = 128 ∧ wide = false))) ∨
-        (is_hopper = false ∧ block_kv.val = local_q.val) ⦄ := by
+        (is_hopper = false ∧ (block_kv.val = local_q.val ∨ (wide = false ∧ local_q.val = 64 ∧ block_kv.val = 128))) ⦄ := by
   unfold codegen.attention.plan.backward_kv_ok
   cases is_hopper
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    intro h
-    have heq : block_kv = local_q := by simpa [decide_eq_true_eq] using h
-    exact Or.inr ⟨trivial, by rw [heq]⟩
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    by_cases heq : block_kv = local_q
+    · simp only [heq, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inr ⟨trivial, Or.inl trivial⟩
+    · simp only [heq, ↓reduceIte]
+      cases wide
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        by_cases hq64 : local_q = 64#u32
+        · simp only [hq64, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
+          intro hk128
+          exact Or.inr ⟨trivial, Or.inr ⟨trivial, by decide, by rw [hk128]; decide⟩⟩
+        · simp only [hq64, ↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
+      · simp only [↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
   · simp only [↓reduceIte]
     by_cases h64 : block_kv = 64#u32
     · simp only [h64, ↓reduceIte, WP.spec_ok]
@@ -2713,9 +2718,9 @@ private theorem validate_prefill_tiles_spec
                         obtain ⟨hv16, hvp, hvm⟩ := hr
                         refine ⟨by scalar_tac, by scalar_tac, hkv_mod, by scalar_tac, fun h => absurd h (by decide), hd_mod,
                           hv16, hvp, hvm, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_, (fun h => by cases h)⟩⟩
-                        · rcases hq_ok with ⟨h, _⟩ | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
+                        · rcases hq_ok with ⟨h, _⟩ | ⟨h, _⟩ | ⟨_, hb, _⟩
                           · exact Or.inl h
-                          · first | exact absurd hh (by decide) | exact Or.inr (Or.inl ⟨h, rfl, hb⟩)
+                          · exact Or.inr (Or.inl ⟨h, Or.inl rfl⟩)
                           · exact absurd hb (by decide)
                         intro hnhop
                         first | (exact absurd rfl hnhop) | scalar_tac
@@ -2742,8 +2747,8 @@ private theorem validate_prefill_tiles_spec
                     | Err _ => trivial
                     | Ok _ =>
                       obtain ⟨hv16, hvp, hvm⟩ := hr
-                      rcases hq_ok with ⟨h, hnw⟩ | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
-                      · rcases hkv with ⟨hhop, h64 | ⟨h128, hnw0⟩⟩ | ⟨hnhop, hkv_eq⟩
+                      rcases hq_ok with ⟨h, hnw⟩ | ⟨h, hb_or⟩ | ⟨h, _, hh⟩
+                      · rcases hkv with ⟨hhop, h64 | ⟨h128, hnw0⟩⟩ | ⟨hnhop, hkv_eq | ⟨hnw0, hq64, h128⟩⟩
                         · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
                             (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inl (by omega), fun hnh => ?_, fun _ hw => ?_⟩⟩
                           · first | exact absurd rfl hnh | omega
@@ -2753,21 +2758,39 @@ private theorem validate_prefill_tiles_spec
                               intro hor; exact absurd (hwide.mpr hor) (by simp [hnw0])
                             omega
                           refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
-                            (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inr ⟨?_, h128, hle.1, hle.2⟩, fun hnh => ?_, fun _ hw => ?_⟩⟩
-                          · first | rfl | exact absurd hhop (by decide)
+                            (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inr ⟨h, h128, hle.1, hle.2⟩, fun hnh => ?_, fun _ hw => ?_⟩⟩
                           · first | exact absurd rfl hnh | exact absurd hhop (by decide)
                           · first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
                         · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
                             (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inl hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
                           first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
-                      · exact absurd hb (by decide)
-                      · rcases hkv with ⟨hhop, _⟩ | ⟨_, hkv_eq⟩
+                        · have hle : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
+                            have hnot : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
+                              intro hor; exact absurd (hwide.mpr hor) (by simp [hnw0])
+                            omega
+                          refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                            (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inr ⟨hq64, h128, hle.1, hle.2⟩, fun _ => by omega, fun _ hw => ?_⟩⟩
+                          first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
+                      · rcases hb_or with hb | ⟨hnhop, hnw0⟩
+                        · exact absurd hb (by decide)
+                        · have hle : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
+                            have hnot : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
+                              intro hor; exact absurd (hwide.mpr hor) (by simp [hnw0])
+                            omega
+                          rcases hkv with ⟨hhop, _⟩ | ⟨_, hkv_eq | ⟨_, hq64, _⟩⟩
+                          · simp at hnhop hhop
+                          · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                              (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inl ⟨h, Or.inr ⟨?_, hle.1, hle.2⟩⟩), fun _ => Or.inl hkv_eq, fun _ => by omega, fun _ hw => by omega⟩⟩
+                            intro hhop; simp at hnhop hhop
+                          · omega
+                      · rcases hkv with ⟨hhop, _⟩ | ⟨_, hkv_eq | ⟨_, hq64, _⟩⟩
                         · simp at hh hhop
                         · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
                             (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => Or.inl hkv_eq, fun _ => by omega,
                               fun _ _ => Or.inl h⟩⟩
                           intro hhop
                           simp at hh hhop
+                        · omega
       · simp only [↓reduceIte, WP.spec_ok]
 
 /-- Whether a backward CTA holds a third tile of probabilities (`ownsProbTile`). -/
@@ -3722,8 +3745,8 @@ private theorem derive_prefill_resources_spec
               · cases is_hopper
                 · simp only [Bool.false_eq_true, ↓reduceIte]
                   cases is_blackwell_dc
-                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                    exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
+                  · simp only [Bool.false_eq_true, ↓reduceIte]
+                    split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
                   · simp only [↓reduceIte]
                     step as ⟨consumers, _⟩
                     split
