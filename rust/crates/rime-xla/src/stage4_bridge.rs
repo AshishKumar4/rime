@@ -1929,6 +1929,10 @@ fn evaluated_launches_seconds(
             total += secs;
             continue;
         }
+        for &ret_idx in &stage.formal_abi.zeroed_ret_indices {
+            let clear_bytes = ev.rets.get(usize::from(ret_idx))?.checked_byte_len()?;
+            total += clear_region_seconds(clear_bytes, &facts, &priced);
+        }
         let mut io_bytes = 0u64;
         for buf in ev.args.iter().chain(&ev.rets) {
             io_bytes = io_bytes.saturating_add(buf.checked_byte_len()?);
