@@ -2711,6 +2711,139 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blackwell_hooked_grouped_gates_mma_throughput_by_driver_ptx() {
+        use rime_ptx::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index, Unary};
+
+        let mut b = Builder::new(2);
+        let (gate, up) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+        let gate = b.round(HookDtype::Bf16, gate).unwrap();
+        let up = b.round(HookDtype::Bf16, up).unwrap();
+        let act = b.unary(Unary::GeluTanh, gate).unwrap();
+        let prod = b.binary(Binary::Mul, act, up).unwrap();
+        let bias = b.side(HookDtype::F32, Index::COL).unwrap();
+        let sum = b.binary(Binary::Add, prod, bias).unwrap();
+        let half = b.constant(0.5).unwrap();
+        let out = b.binary(Binary::Mul, sum, half).unwrap();
+        b.output(out, HookDtype::Bf16).unwrap();
+        b.output(sum, HookDtype::F32).unwrap();
+        let hook = b.finish().unwrap().canonical();
+
+        let hooked_ops = vec![
+            tensor(Dtype::Bf16, &[128, 128], false),
+            tensor(Dtype::Bf16, &[4, 256, 128], false),
+            tensor(Dtype::S32, &[5], false),
+            tensor(Dtype::F32, &[128], false),
+        ];
+        let hooked_res = vec![
+            tensor(Dtype::Bf16, &[128, 128], false),
+            tensor(Dtype::F32, &[128, 128], false),
+        ];
+        let hooked_attrs = vec![
+            ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+            ("hook".into(), AttrValue::Str(hook.clone())),
+        ];
+        for (sm_minor, driver_ptx, expect_pragma) in [
+            (3u16, (8u16, 8u16), false),
+            (3, (9, 4), true),
+            (0, (9, 3), true),
+        ] {
+            let dev = DeviceTarget {
+                driver_ptx_major: driver_ptx.0,
+                driver_ptx_minor: driver_ptx.1,
+                ..target(10, sm_minor, true, 232_448, 148, 8)
+            };
+            let (_, compiled) = plan_and_compile_emitted(
+                COMPOSITE_GROUPED_GMM,
+                dev,
+                hooked_ops.clone(),
+                hooked_res.clone(),
+                hooked_attrs.clone(),
+                false,
+            );
+            let crate::wire::CompiledKernelPayload::Ptx(ref ptx) = compiled.response.launches[0].payload else {
+                panic!("expected PTX payload");
+            };
+            assert_eq!(ptx.contains("    .pragma \"mma_throughput\";\n"), expect_pragma, "sm10.{sm_minor} {driver_ptx:?}");
+            assert_eq!(compiled.emitted[0].kernel.module.ptx_version == (9, 3), expect_pragma, "sm10.{sm_minor} {driver_ptx:?}");
+        }
+        // Negative scope witnesses on PTX 9.4: unhooked SwiGLU, hooked SwiGLU, scattered hooked
+        // GeGLU, and block-scaled NVFP4 hooked SwiGLU must all stay plain (no extrapolation).
+        let b300_94 = DeviceTarget {
+            driver_ptx_major: 9,
+            driver_ptx_minor: 4,
+            ..target(10, 3, true, 232_448, 148, 8)
+        };
+        let neg_cases = [
+            (
+                "unhooked_swiglu",
+                vec![
+                    tensor(Dtype::Bf16, &[128, 128], false),
+                    tensor(Dtype::Bf16, &[4, 256, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                ],
+                vec![tensor(Dtype::Bf16, &[128, 128], false)],
+                vec![("epilogue".into(), AttrValue::Str("swiglu_packed".into()))],
+            ),
+            (
+                "hooked_swiglu",
+                hooked_ops.clone(),
+                hooked_res.clone(),
+                vec![
+                    ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                    ("hook".into(), AttrValue::Str(hook.clone())),
+                ],
+            ),
+            (
+                "hooked_geglu_scattered",
+                vec![
+                    tensor(Dtype::Bf16, &[128, 128], false),
+                    tensor(Dtype::Bf16, &[4, 256, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                    tensor(Dtype::F32, &[128], false),
+                    tensor(Dtype::S32, &[128], false),
+                ],
+                hooked_res.clone(),
+                vec![
+                    ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+                    ("scatter".into(), AttrValue::Bool(true)),
+                    ("hook".into(), AttrValue::Str(hook.clone())),
+                ],
+            ),
+            (
+                "hooked_nvfp4_block_scaled",
+                vec![
+                    tensor(Dtype::F4E2M1Fn, &[128, 128], false),
+                    tensor(Dtype::F4E2M1Fn, &[4, 256, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                    tensor(Dtype::F8E4M3Fn, &[128, 8], false),
+                    tensor(Dtype::F8E4M3Fn, &[4, 256, 8], false),
+                    tensor(Dtype::F32, &[128], false),
+                ],
+                hooked_res.clone(),
+                vec![
+                    ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+                    ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                    ("hook".into(), AttrValue::Str(hook)),
+                ],
+            ),
+        ];
+        for (name, ops, res, attrs) in neg_cases {
+            let (_, compiled) = plan_and_compile_emitted(
+                COMPOSITE_GROUPED_GMM,
+                b300_94,
+                ops,
+                res,
+                attrs,
+                false,
+            );
+            let crate::wire::CompiledKernelPayload::Ptx(ref ptx) = compiled.response.launches[0].payload else {
+                panic!("expected PTX payload for {name}");
+            };
+            assert!(!ptx.contains("mma_throughput"), "{name} must stay plain: {ptx}");
+        }
+    }
+
     /// A bf16 product of 64 rows by 2048 columns over a depth of 4096, accumulating into its output in place, is 16 tiles
     /// on a B300's 148 processors: it is planned as two launches, its depth's parts adding their FP32 sums into a scratch
     /// buffer the first zeroes, then their finish reading them and the output it accumulates into, writing the output.

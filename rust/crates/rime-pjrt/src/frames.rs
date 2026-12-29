@@ -14,7 +14,7 @@ use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
 use crate::compile::Target;
 use crate::kernel::{Found, Kernel, KernelCost, Kernels};
-use crate::flat::{constants, definition, turns};
+use crate::flat::{Copier, constants, definition, record_constants, turns};
 use crate::number::{Element, Number};
 use crate::partition::Local;
 use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Shape, Value};
@@ -178,6 +178,8 @@ pub(crate) fn frames(
         fixed,
         shared,
         narrowed_casts,
+        inlined: HashSet::new(),
+        copier: None,
     };
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, local_inputs, refused);
@@ -426,9 +428,12 @@ struct Writer<'p> {
     /// Integers that are the same in every run.
     fixed: HashMap<Value, i128>,
     /// Loops and branches whose condition the program says is the same on all devices.
-    shared: &'p BTreeSet<usize>,
+    shared: &'p mut BTreeSet<usize>,
     /// Single-use `f32` composite/product outputs eligible for direct epilogue narrowing into their sole `Convert`.
     narrowed_casts: HashMap<Value, NarrowTarget>,
+    /// Composite functions already inlined once; any further inline freshens internal IDs lazily.
+    inlined: HashSet<usize>,
+    copier: Option<Copier>,
 }
 
 impl Writer<'_> {
@@ -551,9 +556,23 @@ impl Writer<'_> {
             }
             match node.op {
                 Op::Composite(Composite { function, .. }) => {
-                    let (nodes, same) = definition(&node, self.program.body_of(function));
-                    self.same.extend(same);
-                    left.extend(nodes.into_iter().rev());
+                    if self.inlined.insert(function) {
+                        let (nodes, same) = definition(&node, self.program.body_of(function));
+                        self.same.extend(same);
+                        left.extend(nodes.into_iter().rev());
+                    } else {
+                        let copier = self.copier.get_or_insert_with(|| Copier::new(self.program));
+                        let inlined = copier.inline_body(self.program, &node, function);
+                        record_constants(self.program, &inlined.nodes, &mut self.fixed);
+                        for (old, new) in inlined.bodies {
+                            if self.shared.contains(&old) {
+                                self.shared.insert(new);
+                            }
+                            record_constants(self.program, &self.program.bodies[new].nodes, &mut self.fixed);
+                        }
+                        self.same.extend(inlined.results);
+                        left.extend(inlined.nodes.into_iter().rev());
+                    }
                 }
                 Op::Exchange(what) if self.device.is_some() => {
                     self.exchange(&what, &node.operands, node.results, &mut work);

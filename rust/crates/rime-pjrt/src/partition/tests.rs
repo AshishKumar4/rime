@@ -2888,6 +2888,26 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
             waits < 0.25 * longest,
             "urgent tiny AllGather must not be head-of-line blocked by late huge AllGather: exposed={waits:.6}s vs longest={longest:.6}s"
         );
+        // `serial_compute` must keep collectives concurrent with compute: the two initial
+        // AllGathers wait only on each other (network link), never on unrelated compute GEMMs.
+        let root_plan = compiled.schedule.for_rank(0).unwrap().last().unwrap();
+        let exch_ops: Vec<usize> = compiled
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s.action, Action::Exchange(..) | Action::Peer(..)).then_some(i))
+            .collect();
+        assert_eq!(exch_ops.len(), 2, "expected both AllGathers in EDF test");
+        assert!(
+            root_plan.local.waits[exch_ops[0]].is_empty(),
+            "first AllGather must not wait on compute under serial_compute: {:?}",
+            root_plan.local.waits[exch_ops[0]]
+        );
+        assert_eq!(
+            root_plan.local.waits[exch_ops[1]],
+            vec![exch_ops[0]],
+            "second AllGather must wait only on the first AllGather, not on intervening compute GEMMs"
+        );
     }
 
     let build_ragged_manual = |seed_rng: u64,
@@ -3228,5 +3248,71 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
             ],
         ];
         assert_eq!(run(&dev, &inputs), run(&host, &inputs), "cross-host Action::Land must match Host");
+    }
+
+    // 7. Cross-epoch `beside` separation + `order_for_memory` + `serial_compute`:
+    //    Two large (`1 MiB`) 4-operand `Concatenate` roots (`big0` for epoch 1, `big1` for epoch 2;
+    //    nonempty=4 bypasses 2-way `side_by_side` so both materialize as 1 MiB `Doing::Loops` roots)
+    //    are declared before two tiny `s32` scalars that coalesce into an early `AllReduce(Max)`
+    //    (epoch 0). `consumer_fence_epoch` keeps `big1` out of epoch 0, `order_for_memory` delays
+    //    `big1` until after `big0` dies at `y0_bar`, and `serial_compute` reuses the 1 MiB buffer
+    //    across both epochs while preserving bit-exact 2-device execution against Host.
+    {
+        let mut m = Maker::new(207332);
+        let x = m.param(Element::S32, &[128, 512]);
+        let s0_in = m.param(Element::S32, &[2, 1]);
+        let s1_in = m.param(Element::S32, &[2, 1]);
+        let c1 = m.splat(0, Element::S32, &[128, 512], 1);
+        let c2 = m.splat(0, Element::S32, &[128, 512], 2);
+        let c3 = m.splat(0, Element::S32, &[128, 512], 3);
+        let c4 = m.splat(0, Element::S32, &[128, 512], 4);
+        let x1 = m.op(0, Op::Binary(Binary::Add), &[x, c1], (Element::S32, &[128, 512]));
+        let x2 = m.op(0, Op::Binary(Binary::Add), &[x, c2], (Element::S32, &[128, 512]));
+        let x3 = m.op(0, Op::Binary(Binary::Add), &[x, c3], (Element::S32, &[128, 512]));
+        let x4 = m.op(0, Op::Binary(Binary::Add), &[x, c4], (Element::S32, &[128, 512]));
+        let big0 = m.op(0, Op::Concatenate { dim: 0 }, &[x1, x2, x1, x2], (Element::S32, &[512, 512]));
+        let big1 = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4, x3, x4], (Element::S32, &[512, 512]));
+        // Two 4-byte scalar reductions over sharded inputs -> two small AllReduce(Max) coalesced early.
+        let scalar_rep = over2(vec![]);
+        let sc0 = m.reduce(0, s0_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+        let sc1 = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+        let sc0_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc0], (Element::S32, &[]));
+        let sc1_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc1], (Element::S32, &[]));
+        // Epoch 1 consumes `big0` and collapses it to a scalar, then fences via `Op::Barrier`.
+        let red0 = m.reduce(0, big0, &[0, 1], Binary::Add, 0);
+        let y0 = m.op(0, Op::Binary(Binary::Add), &[red0, sc0_r], (Element::S32, &[]));
+        let y0_bar = m.value(Element::S32, &[]);
+        m.node(0, Op::Barrier, &[y0], vec![y0_bar]);
+        // Epoch 2 consumes `big1` only AFTER the `y0_bar` fence (reusing `big0`'s 1 MiB buffer).
+        let b_y0 = m.op(0, Op::Broadcast { dims: Vec::new() }, &[y0_bar], (Element::S32, &[512, 512]));
+        let mix1 = m.op(0, Op::Binary(Binary::Add), &[big1, b_y0], (Element::S32, &[512, 512]));
+        let red1 = m.reduce(0, mix1, &[0, 1], Binary::Add, 0);
+        let y1 = m.op(0, Op::Binary(Binary::Add), &[red1, sc1_r], (Element::S32, &[]));
+
+        let mut prog = m.returns(&[y0_bar, y1]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(rep.clone());
+        prog.functions[0].params[1].sharding = Some(sh0.clone());
+        prog.functions[0].params[2].sharding = Some(sh0.clone());
+        prog.functions[0].results[0] = Some(scalar_rep.clone());
+        prog.functions[0].results[1] = Some(scalar_rep);
+
+        let opts = Options { partitions: 2, ..Options::default() };
+        let dev = compile(prog.clone(), &opts, &dev2).expect("compile cross-epoch peak-memory test");
+        let host = compile(prog, &opts, &Target::default()).expect("compile host reference");
+        let one_mib = 512u64 * 512 * 4;
+        assert!(
+            dev.workspace >= one_mib && dev.workspace < 2 * one_mib,
+            "expected big0 and big1 (1 MiB each) to materialize and share workspace across fence epochs, got ws={} B",
+            dev.workspace
+        );
+
+        let words = |v: Vec<i32>| -> Vec<u8> { v.into_iter().flat_map(i32::to_le_bytes).collect() };
+        let x_bytes = words((0i32..128 * 512).map(|i| i % 7).collect());
+        let inputs = vec![
+            vec![x_bytes.clone(), words(vec![3]), words(vec![5])],
+            vec![x_bytes, words(vec![9]), words(vec![1])],
+        ];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "cross-epoch scheduled execution must match host");
     }
 }
