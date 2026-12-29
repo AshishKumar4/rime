@@ -2735,13 +2735,14 @@ pub fn emit_gather_row_ptx_with_facts(
         String::new()
     };
     let spec_key = format!(
-        "rime_rows_{}_{}{}_k{}_w{}_i{}{}_{}",
+        "rime_rows_{}_{}{}_k{}_w{}_i{}_t{}{}_{}",
         if is_dot { "gather_dot" } else { "gather_sum" },
         spec.io_dtype.tag(),
         out_tag,
         routes,
         u8::from(spec.has_weights),
         u8::from(spec.has_initial),
+        stride,
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
@@ -2797,21 +2798,29 @@ pub fn emit_gather_row_ptx_with_facts(
     body.push("mul.wide.u32 %rd_row_off, %r_t, %r_cols;".into());
     body.push(format!("mul.lo.u64 %rd_row_off, %rd_row_off, {elem_bytes};"));
 
-    let fused_dot = is_dot
-        && routes <= 8
-        && plan.warps_per_block.saturating_mul(routes).saturating_mul(4)
-            <= plan.reduce_scratch_bytes;
-    // At >256 threads (`min_cta_per_sm = 2` -> 64 reg cap), keep hoisted route banks to `<= 4`
-    // so 128-bit vector loads stay zero-spill across `sm_80..sm_120a`.
-    let max_hoist_routes = if plan.threads_per_block <= 256 { 8 } else { 4 };
-    let unrolled_sum = !is_dot && routes <= max_hoist_routes;
-    let hoisted_routes = unrolled_sum || fused_dot;
-
     let vlen = (16 / elem_bytes) as usize;
-    let vstride_bytes = stride * 16;
+    let vstride_bytes = u64::from(stride) * 16;
     let vec_align = |elems: usize, bytes: u32| ((elems as u32) * bytes).min(16);
     let acc_vec = ["%f_a0", "%f_a1", "%f_a2", "%f_a3", "%f_a4", "%f_a5", "%f_a6", "%f_a7"];
     let v_vec = ["%f_v0", "%f_v1", "%f_v2", "%f_v3", "%f_v4", "%f_v5", "%f_v6", "%f_v7"];
+
+    // Derive hoisted-route eligibility from the launch's actual register budget (8-reg granularity)
+    // so multi-CTA launches never spill on any warp multiple or `min_cta_per_sm`.
+    let launch_reg_budget = (facts.block_registers
+        / plan.threads_per_block.saturating_mul(plan.min_cta_per_sm).max(1))
+    .min(facts.thread_registers)
+        & !7;
+    let hoist_base_regs = 32 + 2 * (vlen as u32) + 2 * u32::from(!is_dot && spec.has_initial);
+    let hoist_per_route_regs = 2 + u32::from(is_dot || spec.has_weights);
+    let hoist_fits = routes <= 8
+        && hoist_base_regs.saturating_add(routes.saturating_mul(hoist_per_route_regs))
+            <= launch_reg_budget;
+    let fused_dot = is_dot
+        && hoist_fits
+        && plan.warps_per_block.saturating_mul(routes).saturating_mul(4)
+            <= plan.reduce_scratch_bytes;
+    let unrolled_sum = !is_dot && hoist_fits;
+    let hoisted_routes = unrolled_sum || fused_dot;
 
     // Hoist route bounds checks, source row pointers, and optional weights ONCE per CTA
     // (eliminating repeated SMEM loads and 64-bit multiplies inside the column loop).
@@ -2933,11 +2942,13 @@ pub fn emit_gather_row_ptx_with_facts(
         );
         body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_gc_vec;"));
 
-        // Scalar fallback for unaligned pointers or non-multiple-of-16B row strides.
-        body.push("L_gc_init: mov.u32 %r_col, %r_tid;".into());
-        body.push("L_gc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
-        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-        body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
+        // Scalar fallback for unaligned pointers or non-multiple-of-16B row strides (`u64` byte
+        // offsets avoid `u32` wrap near `u32::MAX` widths).
+        let stride_in_bytes = u64::from(stride) * u64::from(elem_bytes);
+        let stride_out_bytes = u64::from(stride) * u64::from(out_elem_bytes);
+        body.push(format!("L_gc_init: mul.wide.u32 %rd_coff, %r_tid, {elem_bytes};"));
+        body.push(format!("mul.wide.u32 %rd_out_coff, %r_tid, {out_elem_bytes};"));
+        body.push("L_gc: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_exit;".into());
         body.push("mov.f32 %f_acc, 0f00000000;".into());
         if unrolled_sum {
             for k in 0..routes {
@@ -2972,7 +2983,9 @@ pub fn emit_gather_row_ptx_with_facts(
         }
         body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
-        body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_gc;"));
+        body.push(format!(
+            "add.u64 %rd_coff, %rd_coff, {stride_in_bytes}; add.u64 %rd_out_coff, %rd_out_coff, {stride_out_bytes}; bra L_gc;"
+        ));
     } else {
         body.push("add.u64 %rd_ag_row, %rd_ag, %rd_row_off;".into());
         emit_vec_align_guard(&mut body, &[("%rd_ag_row", 16)]);
@@ -2982,8 +2995,8 @@ pub fn emit_gather_row_ptx_with_facts(
             for k in 0..routes {
                 body.push(format!("mov.f32 %f_acc{k}, 0f00000000;"));
             }
-            body.push("@!%p_vec bra L_dc_init;".into());
             body.push("mul.wide.u32 %rd_coff, %r_tid, 16;".into());
+            body.push("@!%p_vec bra L_dc;".into());
             body.push("L_dc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
             emit_vec_global_load_matching(
                 &mut body,
@@ -3012,19 +3025,23 @@ pub fn emit_gather_row_ptx_with_facts(
             }
             body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc_vec;"));
 
-            body.push("L_dc_init: mov.u32 %r_col, %r_tid;".into());
-            body.push("L_dc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_dce;".into());
-            body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_coff;".into());
+            // Scalar fallback walks the exact same 16B per-thread chunks so reduction grouping is
+            // alignment-invariant and `u64` byte offsets never wrap near `u32::MAX` widths.
+            body.push("L_dc: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
+            body.push("add.u64 %rd_chunk_end, %rd_coff, 16; mov.u64 %rd_eoff, %rd_coff;".into());
+            body.push("L_dc_e: setp.ge.u64 %p_done, %rd_eoff, %rd_d_bytes; @%p_done bra L_dce;".into());
+            body.push("setp.ge.u64 %p_done, %rd_eoff, %rd_chunk_end; @%p_done bra L_dc_next;".into());
+            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_eoff;".into());
             emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
             for k in 0..routes {
                 body.push(format!("@%p_inv{k} bra L_dc_sk_{k};"));
-                body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
+                body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_eoff;"));
                 emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
                 body.push(format!("fma.rn.f32 %f_acc{k}, %f_v, %f_w, %f_acc{k};"));
                 body.push(format!("L_dc_sk_{k}:"));
             }
-            body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_dc; L_dce:"));
+            body.push(format!("add.u64 %rd_eoff, %rd_eoff, {elem_bytes}; bra L_dc_e;"));
+            body.push(format!("L_dc_next: add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc; L_dce:"));
 
             let warps = plan.warps_per_block;
             body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
@@ -3053,8 +3070,8 @@ pub fn emit_gather_row_ptx_with_facts(
             // All threads have read the route before its slot changes: a reduction over several warps synchronizes them.
             body.push("mov.f32 %f_sum, 0f00000000; @!%p_inv bra L_dk_sum; bar.sync 0; bra L_dk_store; L_dk_sum:".into());
             body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes; add.u64 %rd_src_row, %rd_src, %rd_tmp;".into());
-            body.push("mov.f32 %f_acc, 0f00000000; @!%p_vec bra L_dc_init;".into());
-            body.push("mul.wide.u32 %rd_coff, %r_tid, 16;".into());
+            body.push("mov.f32 %f_acc, 0f00000000; mul.wide.u32 %rd_coff, %r_tid, 16;".into());
+            body.push("@!%p_vec bra L_dc;".into());
             body.push("L_dc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
             emit_vec_global_load_matching(
                 &mut body,
@@ -3078,15 +3095,17 @@ pub fn emit_gather_row_ptx_with_facts(
                 body.push(format!("fma.rn.f32 %f_acc, {vr}, {ag_r}, %f_acc;"));
             }
             body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc_vec;"));
-            body.push("L_dc_init: mov.u32 %r_col, %r_tid;".into());
-            body.push("L_dc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_dce;".into());
-            body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-            body.push("add.u64 %rd_ptr, %rd_src_row, %rd_coff;".into());
+            body.push("L_dc: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
+            body.push("add.u64 %rd_chunk_end, %rd_coff, 16; mov.u64 %rd_eoff, %rd_coff;".into());
+            body.push("L_dc_e: setp.ge.u64 %p_done, %rd_eoff, %rd_d_bytes; @%p_done bra L_dce;".into());
+            body.push("setp.ge.u64 %p_done, %rd_eoff, %rd_chunk_end; @%p_done bra L_dc_next;".into());
+            body.push("add.u64 %rd_ptr, %rd_src_row, %rd_eoff;".into());
             emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_coff;".into());
+            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_eoff;".into());
             emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
             body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
-            body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_dc; L_dce:"));
+            body.push(format!("add.u64 %rd_eoff, %rd_eoff, {elem_bytes}; bra L_dc_e;"));
+            body.push(format!("L_dc_next: add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc; L_dce:"));
             emit_block_reduce_f32(&mut body, "%f_acc", "%f_sum", ReduceOp::Sum, plan.warps_per_block, 0, "gd_sum");
             if plan.warps_per_block == 1 {
                 body.push("bar.sync 0;".into());
@@ -3123,8 +3142,8 @@ pub fn emit_gather_row_ptx_with_facts(
         PtxRegDecl::named(PtxType::F32, &RESULTS[..4]),
         PtxRegDecl::named(PtxType::F32, &acc_vec[..vlen]),
         PtxRegDecl::named(PtxType::F32, &v_vec[..vlen]),
-        PtxRegDecl::named(PtxType::U32, &["%r_src_rows", "%r_T", "%r_cols", "%r_t", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_tbl_base", "%r_wgt_base", "%r_soff", "%r_saddr", "%r_idx", "%r_col", "%r_k", "%r_cvt", "%r_align"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_src", "%rd_tbl", "%rd_ag", "%rd_w", "%rd_init", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_off", "%rd_out_row_off", "%rd_out_row", "%rd_init_row", "%rd_ag_row", "%rd_src_row", "%rd_coff", "%rd_out_coff", "%rd_tmp", "%rd_ptr", "%rd_ptr2", "%rd_or_ptrs"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_src_rows", "%r_T", "%r_cols", "%r_t", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_tbl_base", "%r_wgt_base", "%r_soff", "%r_saddr", "%r_idx", "%r_k", "%r_cvt", "%r_align"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_src", "%rd_tbl", "%rd_ag", "%rd_w", "%rd_init", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_off", "%rd_out_row_off", "%rd_out_row", "%rd_init_row", "%rd_ag_row", "%rd_src_row", "%rd_coff", "%rd_out_coff", "%rd_chunk_end", "%rd_eoff", "%rd_tmp", "%rd_ptr", "%rd_ptr2", "%rd_or_ptrs"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3", "%b_cvt"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),

@@ -8058,6 +8058,64 @@ mod tests {
             );
         }
 
+        let run_gather_dot = |k: &crate::codegen::ir::GeneratedKernel,
+                              src_b: &[u8],
+                              tbl_b: &[u8],
+                              ag_b: &[u8],
+                              src_rows: usize,
+                              tokens: usize,
+                              cols: usize,
+                              routes: usize,
+                              misalign_pad: usize|
+         -> Vec<u8> {
+            let (ag_param, ag_buf) = if misalign_pad > 0 {
+                let mut padded = vec![0u8; misalign_pad];
+                padded.extend_from_slice(ag_b);
+                (ParamVal::BufFrom(2, misalign_pad), padded)
+            } else {
+                (ParamVal::Buf(2), ag_b.to_vec())
+            };
+            run_ptx_grid(
+                &k.ptx_text,
+                [tokens as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_rows", ParamVal::Buf(0)),
+                    ("p_table", ParamVal::Buf(1)),
+                    ("p_against", ag_param),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_src_rows", ParamVal::U32(src_rows as u32)),
+                    ("p_tokens", ParamVal::U32(tokens as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![src_b.to_vec(), tbl_b.to_vec(), ag_buf, vec![0u8; tokens * routes * 4]],
+            )
+            .buffers[3]
+                .clone()
+        };
+
+        // Distinct thread counts emit distinct symbols (stride & hoisting differ).
+        let emit_sum_tpb = |threads_per_block| {
+            emit_gather_row_ptx_with_facts(
+                GatherRowSpec {
+                    target_sm: TargetSm::Sm100a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    out_dtype: ReductionIoDType::F32,
+                    kind: GatherRowKind::GatherSum,
+                    routes: 8,
+                    has_weights: true,
+                    has_initial: true,
+                    uses_pdl: false,
+                    threads_per_block,
+                    row_width_hint: 4096,
+                },
+                b200,
+            )
+            .unwrap()
+        };
+        assert_ne!(emit_sum_tpb(256).module.kernels[0].name, emit_sum_tpb(512).module.kernels[0].name);
+
         // 2. `GatherDot`: vectorized `fused_dot` (`routes=8`) and unfused loop (`routes=12`)
         //    across BF16/F16/F32, aligned vs misaligned-`p_against` scalar fallback, and non-16B stride.
         for &(io_dt, routes, cols) in &[
@@ -8098,49 +8156,59 @@ mod tests {
             let tbl_b = s32_bytes(&tbl);
             let ag_b = encode_io(&ag_f32, io_dt);
             let pad = io_dt.element_bytes() as usize;
-            for misalign_ag in [false, true] {
-                let mut ag_padded = vec![0u8; pad];
-                ag_padded.extend_from_slice(&ag_b);
-                let (ag_param, ag_buf) = if misalign_ag {
-                    (ParamVal::BufFrom(2, pad), ag_padded)
-                } else {
-                    (ParamVal::Buf(2), ag_b.clone())
-                };
-                let res = run_ptx_grid(
-                    &k.ptx_text,
-                    [tokens as u32, 1],
-                    k.threads_per_block,
-                    k.smem_bytes,
-                    &[
-                        ("p_rows", ParamVal::Buf(0)),
-                        ("p_table", ParamVal::Buf(1)),
-                        ("p_against", ag_param),
-                        ("p_out", ParamVal::Buf(3)),
-                        ("p_src_rows", ParamVal::U32(src_rows as u32)),
-                        ("p_tokens", ParamVal::U32(tokens as u32)),
-                        ("p_cols", ParamVal::U32(cols as u32)),
-                    ],
-                    vec![src_b.clone(), tbl_b.clone(), ag_buf, vec![0u8; tokens * routes * 4]],
-                );
-                let got = read_f32s(&res.buffers[3]);
-                for t in 0..tokens {
-                    for r in 0..routes {
-                        let idx = tbl[t * routes + r];
-                        let exp = if idx >= 0 && (idx as usize) < src_rows {
-                            (0..cols)
-                                .map(|c| (src_f32[(idx as usize) * cols + c] as f64) * (ag_f32[t * cols + c] as f64))
-                                .sum::<f64>()
-                        } else {
-                            0.0
-                        };
-                        let actual = got[t * routes + r] as f64;
-                        assert!(
-                            (actual - exp).abs() <= 1e-4,
-                            "gather_dot mismatch (io={io_dt:?}, routes={routes}, cols={cols}, misalign={misalign_ag}) at ({t},{r}): {actual} vs {exp}"
-                        );
-                    }
+            let vec_out = run_gather_dot(&k, &src_b, &tbl_b, &ag_b, src_rows, tokens, cols, routes, 0);
+            let sca_out = run_gather_dot(&k, &src_b, &tbl_b, &ag_b, src_rows, tokens, cols, routes, pad);
+            assert_eq!(
+                vec_out, sca_out,
+                "gather_dot aligned vs misaligned grouping mismatch (io={io_dt:?}, routes={routes}, cols={cols})"
+            );
+            let got = read_f32s(&vec_out);
+            for t in 0..tokens {
+                for r in 0..routes {
+                    let idx = tbl[t * routes + r];
+                    let exp = if idx >= 0 && (idx as usize) < src_rows {
+                        (0..cols)
+                            .map(|c| (src_f32[(idx as usize) * cols + c] as f64) * (ag_f32[t * cols + c] as f64))
+                            .sum::<f64>()
+                    } else {
+                        0.0
+                    };
+                    let actual = got[t * routes + r] as f64;
+                    assert!(
+                        (actual - exp).abs() <= 1e-4,
+                        "gather_dot mismatch (io={io_dt:?}, routes={routes}, cols={cols}) at ({t},{r}): {actual} vs {exp}"
+                    );
                 }
             }
+        }
+
+        // 3. `GatherDot` alignment-invariant cancellation witness for both fused (`routes=4`) and
+        //    looped (`routes=12`) paths: `row=[64, 1, -64, 0]`, `against=[64, 2^-12, 64, 0]` must
+        //    preserve exact 16B per-thread grouping across aligned `v4` and misaligned `BufFrom(4)`.
+        let cancel_row = f32_bytes(&[64.0, 1.0, -64.0, 0.0]);
+        let cancel_ag = f32_bytes(&[64.0, 2.0f32.powi(-12), 64.0, 0.0]);
+        for routes in [4usize, 12] {
+            let tbl = s32_bytes(&vec![0i32; routes]);
+            let k = emit_gather_row_ptx_with_facts(
+                GatherRowSpec {
+                    target_sm: TargetSm::Sm100a,
+                    io_dtype: ReductionIoDType::F32,
+                    out_dtype: ReductionIoDType::F32,
+                    kind: GatherRowKind::GatherDot,
+                    routes: routes as u32,
+                    has_weights: false,
+                    has_initial: false,
+                    uses_pdl: false,
+                    threads_per_block: 64,
+                    row_width_hint: 4,
+                },
+                b200,
+            )
+            .unwrap();
+            let aligned = run_gather_dot(&k, &cancel_row, &tbl, &cancel_ag, 1, 1, 4, routes, 0);
+            let misaligned = run_gather_dot(&k, &cancel_row, &tbl, &cancel_ag, 1, 1, 4, routes, 4);
+            assert_eq!(aligned, misaligned, "gather_dot cancellation alignment drift (routes={routes})");
+            assert_eq!(read_f32s(&aligned), vec![0.0f32; routes]);
         }
     }
 }
