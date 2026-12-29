@@ -11658,22 +11658,42 @@ fn sm86_wide_payload_radix_sort_uses_direct_zero_smem_warp_bitonic() {
     );
     assert_eq!(f_u64, w_u64);
 
-    // 3. Comparator with non-scalar `[1]` intermediates (reshape `[] -> [1]`, compare `[1]`,
-    //    reshape `[1] -> []`) must refuse cleanly with `Unimplemented` instead of panicking.
+    // 3a. Valid scalar comparator wrapped in singleton `[1]` reshapes (`[] -> [1]`, compare `[1]`,
+    //     `[1] -> []`) normalizes to the same scalar lookup key, hits zero-SMEM warp bitonic, and
+    //     matches Host output parity.
+    let mut m_s1 = Maker::new(863);
+    let x_s1 = m_s1.param(Element::U32, &[3, 256]);
+    let s_s1 = m_s1.value(Element::U32, &[]);
+    let less_s1 = m_s1.body(&[s_s1, s_s1]);
+    let [sa0, sa1] = m_s1.program.bodies[less_s1].args[..] else { unreachable!() };
+    let r0 = m_s1.op(less_s1, Op::Reshape, &[sa0], (Element::U32, &[1]));
+    let r1 = m_s1.op(less_s1, Op::Reshape, &[sa1], (Element::U32, &[1]));
+    let rc = m_s1.op(less_s1, Op::Compare(Compare::Lt), &[r0, r1], (Element::Pred, &[1]));
+    let rb = m_s1.op(less_s1, Op::Reshape, &[rc], (Element::Pred, &[]));
+    m_s1.program.bodies[less_s1].results = vec![rb];
+    let sorted_s1 = m_s1.value(Element::U32, &[3, 256]);
+    m_s1.node(0, Op::Sort { dim: 1, body: less_s1 }, &[x_s1], vec![sorted_s1]);
+    let (c_s1, f_s1, w_s1) = both_on(&m_s1.returns(&[sorted_s1]), &mut m_s1.random, sm86);
+    assert_eq!(launch_names(&c_s1), vec!["sort"]);
+    assert_eq!(f_s1, w_s1, "singleton-reshaped comparator must sort with exact Host parity");
+
+    // 3b. Genuinely unsupported multi-element `[2]` comparator intermediate refuses cleanly with
+    //     `Unimplemented` instead of panicking.
     let sm86_target = Target::cuda_offline("sm86:1", &[]).expect("sm86 target");
-    let mut m_ns = Maker::new(863);
-    let x_ns = m_ns.param(Element::U32, &[3, 256]);
-    let s_ns = m_ns.value(Element::U32, &[]);
-    let less_ns = m_ns.body(&[s_ns, s_ns]);
-    let [na0, na1] = m_ns.program.bodies[less_ns].args[..] else { unreachable!() };
-    let r0 = m_ns.op(less_ns, Op::Reshape, &[na0], (Element::U32, &[1]));
-    let r1 = m_ns.op(less_ns, Op::Reshape, &[na1], (Element::U32, &[1]));
-    let rc = m_ns.op(less_ns, Op::Compare(Compare::Lt), &[r0, r1], (Element::Pred, &[1]));
-    let rb = m_ns.op(less_ns, Op::Reshape, &[rc], (Element::Pred, &[]));
-    m_ns.program.bodies[less_ns].results = vec![rb];
-    let sorted_ns = m_ns.value(Element::U32, &[3, 256]);
-    m_ns.node(0, Op::Sort { dim: 1, body: less_ns }, &[x_ns], vec![sorted_ns]);
-    let err = compile(m_ns.returns(&[sorted_ns]), &Options::default(), &sm86_target)
-        .expect_err("non-scalar comparator intermediates must be refused cleanly");
+    let mut m_multi = Maker::new(864);
+    let x_m = m_multi.param(Element::U32, &[3, 256]);
+    let s_m = m_multi.value(Element::U32, &[]);
+    let less_m = m_multi.body(&[s_m, s_m]);
+    let [ma0, ma1] = m_multi.program.bodies[less_m].args[..] else { unreachable!() };
+    let b0 = m_multi.op(less_m, Op::Broadcast { dims: vec![] }, &[ma0], (Element::U32, &[2]));
+    let b1 = m_multi.op(less_m, Op::Broadcast { dims: vec![] }, &[ma1], (Element::U32, &[2]));
+    let mc = m_multi.op(less_m, Op::Compare(Compare::Lt), &[b0, b1], (Element::Pred, &[2]));
+    let ms = m_multi.op(less_m, Op::Slice { start: vec![0], stride: vec![1] }, &[mc], (Element::Pred, &[1]));
+    let mr = m_multi.op(less_m, Op::Reshape, &[ms], (Element::Pred, &[]));
+    m_multi.program.bodies[less_m].results = vec![mr];
+    let sorted_m = m_multi.value(Element::U32, &[3, 256]);
+    m_multi.node(0, Op::Sort { dim: 1, body: less_m }, &[x_m], vec![sorted_m]);
+    let err = compile(m_multi.returns(&[sorted_m]), &Options::default(), &sm86_target)
+        .expect_err("multi-element comparator intermediates must be refused cleanly");
     assert_eq!(err.code, crate::Code::Unimplemented, "unexpected error: {err:?}");
 }

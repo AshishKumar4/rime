@@ -305,8 +305,10 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> 
         }
 }
 
-/// Admission predicate shared between `Fuser::fits` (`Op::Merge`) and `sort_comparator`: every
-/// argument, result, and intermediate operation must be a supported 0-D scalar loop op.
+/// Admission predicate shared between `Fuser::fits` (`Op::Merge`) and `sort_comparator`:
+/// comparator arguments and result are 0-D scalars, and every intermediate is a supported
+/// single-element (`count == 1`) op or singleton view (`Reshape`/`Broadcast`/`Transpose`/`Slice`/
+/// `Reverse`/`Place`). Multi-element intermediates are refused cleanly.
 fn scalar_comparator_fits(
     values: &[Shape],
     bodies: &[crate::program::Body],
@@ -316,7 +318,7 @@ fn scalar_comparator_fits(
 ) -> bool {
     let is_scalar = |n: &Node| {
         n.captures.is_empty()
-            && n.operands.iter().chain(&n.results).all(|&v| values[v].dims.is_empty())
+            && n.operands.iter().chain(&n.results).all(|&v| values[v].count() == 1)
             && !matches!(
                 n.op,
                 Op::Iota { .. }
@@ -348,6 +350,25 @@ fn scalars_into(values: &[Shape], part: &mut Open, nodes: &[Node]) {
             for (&operand, &result) in node.operands.iter().zip(&node.results) {
                 part.known.insert((result, Vec::new()), Made::Same((operand, Vec::new())));
             }
+            continue;
+        }
+        // Normalize one-element shape/view wrappers (e.g. `[] -> [1]` reshape/broadcast/slice)
+        // to the same scalar lookup key `Vec::new()` before lowering.
+        if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
+            && matches!(
+                node.op,
+                Op::Reshape
+                    | Op::Broadcast { .. }
+                    | Op::Transpose { .. }
+                    | Op::Slice { .. }
+                    | Op::Reverse { .. }
+                    | Op::Place(_)
+            )
+            && values[src].count() == 1
+            && values[dst].count() == 1
+            && values[src].element == values[dst].element
+        {
+            part.known.insert((dst, Vec::new()), Made::Same((src, Vec::new())));
             continue;
         }
         let operands: Vec<Shape> = node.operands.iter().map(|&v| values[v].clone()).collect();
