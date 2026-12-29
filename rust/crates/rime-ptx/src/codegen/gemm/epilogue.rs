@@ -2585,6 +2585,42 @@ pub(crate) fn emit_plain_pair_acc_store(
     );
 }
 
+/// Shared vectorized pair accumulate (optional `acc_in_ptr`) + store (`out_ptr`) for both
+/// accumulator rows (`%r_gr0` / `%r_gr1`, registers `base_reg..base_reg + 4`) of one 8-column
+/// WGMMA / `mma.sync` atom (`Bf16`/`F16`/`F32`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_plain_pair_acc_store_rows(
+    body: &mut Vec<String>,
+    base_reg: u32,
+    out_dtype: GemmOutputDType,
+    out_ptr: &str,
+    acc_in_ptr: Option<&str>,
+    col0_u32: &str,
+    ld_out_u32: &str,
+    regs: PairRegs<'_>,
+    tag_prefix: &str,
+) {
+    for (rreg, rok, r0, r1, rsub) in [
+        ("%r_gr0", "%p_r0_ok", base_reg, base_reg + 1, 0u32),
+        ("%r_gr1", "%p_r1_ok", base_reg + 2, base_reg + 3, 1u32),
+    ] {
+        let tag = format!("{tag_prefix}_{rsub}");
+        emit_plain_pair_acc_store(
+            body,
+            (&format!("%f{r0}"), &format!("%f{r1}")),
+            out_dtype,
+            out_ptr,
+            acc_in_ptr,
+            rreg,
+            rok,
+            col0_u32,
+            ld_out_u32,
+            regs,
+            &tag,
+        );
+    }
+}
+
 /// Whether Hopper's epilogue can emit paired global accumulate directly without per-element
 /// hook/scale/bias/residual dispatch (shared across `grouped.rs`, `persistent.rs`, and `cost.rs`).
 pub(crate) fn hopper_plain_acc_pair_eligible(

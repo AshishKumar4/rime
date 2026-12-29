@@ -8445,9 +8445,9 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                   let bw_total ← codegen.gemm.plan.blackwell_epilogue_and_prefix_smem req f tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma ep_slack
                   let ep_smem ← if hop_ep > 0#u32 then ok hop_ep else ok bw_total
                   let smem_bytes ← base_smem + ep_smem
-                  let active_ctas1 ←
+                  let (facts1, active_ctas1) ←
                     if persistent = true then
-                      if req.uses_clc = true then ok active_ctas
+                      if req.uses_clc = true then ok (facts, active_ctas)
                       else do
                         let i ← core.num.U32.saturating_mul stages stage_stride_bytes
                         let b5 ← codegen.gemm.plan.ampere_2cta_per_sm req f facts tile_m tile_n warpgroups loaded.a_tma i
@@ -8463,11 +8463,12 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                           let double_ctas ← codegen.gemm.plan.derive_gemm_active_ctas true i5 cluster_ctas i6 tiles_n
                           let i7 ← lift (UScalar.cast .U64 double_ctas)
                           let b6 ← codegen.gemm.plan.can_launch i7 1#u32 1#u32
-                          if b6 = true then ok double_ctas else ok active_ctas
-                        else ok active_ctas
-                    else ok active_ctas
+                          let i8 ← if b6 = true then ok double_ctas else ok active_ctas
+                          ok (facts, i8)
+                        else ok (facts, active_ctas)
+                    else ok (facts, active_ctas)
                   ok (core.result.Result.Ok ({
-                    family := facts.family, tile_m, tile_n, tile_k, stages, cluster_ctas,
+                    family := facts1.family, tile_m, tile_n, tile_k, stages, cluster_ctas,
                     uses_cta_group_2 := decide (cta_group = 2#u32), warpgroups, threads_per_block := val4,
                     stage_stride_bytes, smem_bytes, tmem_columns, tmem_turns, grid_block_n, pingpong, persistent,
                     uses_clc := req.uses_clc, uses_tma := loaded.a_tma, b_uses_tma := loaded.b_tma, splits, swizzle,
@@ -8584,7 +8585,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
     step as ⟨smem_bytes, hsm_eq⟩
     have hact_sel :
         (if persistent = true then
-           if req.uses_clc = true then ok active_ctas
+           if req.uses_clc = true then ok (facts, active_ctas)
            else do
              let i ← core.num.U32.saturating_mul stages stage_bytes
              let b5 ← codegen.gemm.plan.ampere_2cta_per_sm req f facts tile_m tile_n warpgroups loaded.a_tma i
@@ -8600,19 +8601,20 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                let double_ctas ← codegen.gemm.plan.derive_gemm_active_ctas true i5 cluster_ctas i6 tiles_n
                let i7 ← lift (UScalar.cast .U64 double_ctas)
                let b6 ← codegen.gemm.plan.can_launch i7 1#u32 1#u32
-               if b6 = true then ok double_ctas else ok active_ctas
-             else ok active_ctas
-         else ok active_ctas) ⦃ a =>
-          1 ≤ a.val ∧ (a = active_ctas ∨ f = .AmpereAdaMmaSync) ⦄ := by
+               let i8 ← if b6 = true then ok double_ctas else ok active_ctas
+               ok (facts, i8)
+             else ok (facts, active_ctas)
+         else ok (facts, active_ctas)) ⦃ p =>
+          p.1 = facts ∧ 1 ≤ p.2.val ∧ (p.2 = active_ctas ∨ f = .AmpereAdaMmaSync) ⦄ := by
       cases persistent
-      · simp only [Bool.false_eq_true, ↓reduceIte]; exact (WP.spec_ok _).mpr ⟨hact, Or.inl rfl⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact (WP.spec_ok _).mpr ⟨rfl, hact, Or.inl rfl⟩
       · simp only [↓reduceIte]
         cases req.uses_clc
         · simp only [Bool.false_eq_true, ↓reduceIte]
           step as ⟨i, _⟩
           step as ⟨b5, hb5⟩
           cases b5
-          · simp only [Bool.false_eq_true, ↓reduceIte]; exact (WP.spec_ok _).mpr ⟨hact, Or.inl rfl⟩
+          · simp only [Bool.false_eq_true, ↓reduceIte]; exact (WP.spec_ok _).mpr ⟨rfl, hact, Or.inl rfl⟩
           · simp only [↓reduceIte]
             have hf_amp : f = .AmpereAdaMmaSync := hb5 rfl
             have hm1 : 1 ≤ req.m.val := by omega
@@ -8648,11 +8650,13 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
             simp only [lift, bind_ok]
             step as ⟨b6, _⟩
             cases b6
-            · simp only [Bool.false_eq_true, ↓reduceIte]; exact (WP.spec_ok _).mpr ⟨hact, Or.inl rfl⟩
-            · simp only [↓reduceIte]; exact (WP.spec_ok _).mpr ⟨hdc1, Or.inr hf_amp⟩
-        · simp only [↓reduceIte]; exact (WP.spec_ok _).mpr ⟨hact, Or.inl rfl⟩
+            · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; exact (WP.spec_ok _).mpr ⟨rfl, hact, Or.inl rfl⟩
+            · simp only [↓reduceIte, bind_ok]; exact (WP.spec_ok _).mpr ⟨rfl, hdc1, Or.inr hf_amp⟩
+        · simp only [↓reduceIte]; exact (WP.spec_ok _).mpr ⟨rfl, hact, Or.inl rfl⟩
     apply WP.spec_bind hact_sel
-    intro active_ctas1 ⟨hact1, hact_eq_or_amp⟩
+    rintro ⟨facts1, active_ctas1⟩ ⟨hf1, hact1, hact_eq_or_amp⟩
+    dsimp only at hf1 hact1 hact_eq_or_amp ⊢
+    subst hf1
     have hexact' : req.kind ≠ .LinearCe →
         ((facts.family ≠ .HopperWgmmaTma ∧ facts.family ≠ .BlackwellTcgen05Tmem) ∨
           (req.kind ≠ .Dense ∧ req.kind ≠ .GroupedGmm ∧ req.kind ≠ .GroupedTgmm)) →
@@ -8800,9 +8804,9 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                         let bw_total ← codegen.gemm.plan.blackwell_epilogue_and_prefix_smem req f tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma ep_slack
                         let ep_smem ← if hop_ep > 0#u32 then ok hop_ep else ok bw_total
                         let smem_bytes ← base_smem + ep_smem
-                        let active_ctas1 ←
+                        let (facts1, active_ctas1) ←
                           if persistent = true then
-                            if req.uses_clc = true then ok active_ctas
+                            if req.uses_clc = true then ok (facts, active_ctas)
                             else do
                               let i ← core.num.U32.saturating_mul stages stage_stride_bytes
                               let b5 ← codegen.gemm.plan.ampere_2cta_per_sm req f facts tile_m tile_n warpgroups loaded.a_tma i
@@ -8818,11 +8822,12 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                                 let double_ctas ← codegen.gemm.plan.derive_gemm_active_ctas true i5 cluster_ctas i6 tiles_n
                                 let i7 ← lift (UScalar.cast .U64 double_ctas)
                                 let b6 ← codegen.gemm.plan.can_launch i7 1#u32 1#u32
-                                if b6 = true then ok double_ctas else ok active_ctas
-                              else ok active_ctas
-                          else ok active_ctas
+                                let i8 ← if b6 = true then ok double_ctas else ok active_ctas
+                                ok (facts, i8)
+                              else ok (facts, active_ctas)
+                          else ok (facts, active_ctas)
                         ok (core.result.Result.Ok ({
-                          family := facts.family, tile_m, tile_n, tile_k, stages, cluster_ctas,
+                          family := facts1.family, tile_m, tile_n, tile_k, stages, cluster_ctas,
                           uses_cta_group_2 := decide (cta_group = 2#u32), warpgroups, threads_per_block := val4,
                           stage_stride_bytes, smem_bytes, tmem_columns, tmem_turns, grid_block_n, pingpong, persistent,
                           uses_clc := req.uses_clc, uses_tma := loaded.a_tma, b_uses_tma := loaded.b_tma, splits, swizzle,
@@ -8880,9 +8885,9 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                     let bw_total ← codegen.gemm.plan.blackwell_epilogue_and_prefix_smem req f tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma ep_slack
                     let ep_smem ← if hop_ep > 0#u32 then ok hop_ep else ok bw_total
                     let smem_bytes ← base_smem + ep_smem
-                    let active_ctas1 ←
+                    let (facts1, active_ctas1) ←
                       if persistent = true then
-                        if req.uses_clc = true then ok active_ctas
+                        if req.uses_clc = true then ok (facts, active_ctas)
                         else do
                           let i ← core.num.U32.saturating_mul stages stage_stride_bytes
                           let b5 ← codegen.gemm.plan.ampere_2cta_per_sm req f facts tile_m tile_n warpgroups loaded.a_tma i
@@ -8898,11 +8903,12 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                             let double_ctas ← codegen.gemm.plan.derive_gemm_active_ctas true i5 cluster_ctas i6 tiles_n
                             let i7 ← lift (UScalar.cast .U64 double_ctas)
                             let b6 ← codegen.gemm.plan.can_launch i7 1#u32 1#u32
-                            if b6 = true then ok double_ctas else ok active_ctas
-                          else ok active_ctas
-                      else ok active_ctas
+                            let i8 ← if b6 = true then ok double_ctas else ok active_ctas
+                            ok (facts, i8)
+                          else ok (facts, active_ctas)
+                      else ok (facts, active_ctas)
                     ok (core.result.Result.Ok ({
-                      family := facts.family, tile_m, tile_n, tile_k, stages, cluster_ctas,
+                      family := facts1.family, tile_m, tile_n, tile_k, stages, cluster_ctas,
                       uses_cta_group_2 := decide (cta_group = 2#u32), warpgroups, threads_per_block := val4,
                       stage_stride_bytes, smem_bytes, tmem_columns, tmem_turns, grid_block_n, pingpong, persistent,
                       uses_clc := req.uses_clc, uses_tma := loaded.a_tma, b_uses_tma := loaded.b_tma, splits, swizzle,

@@ -17098,54 +17098,32 @@ mod tests {
             let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
             let b: Vec<f32> = (0..k * n).map(|i| (((i * 11 + 3) % 7) as f32 - 3.0) * 0.25).collect();
             let req = GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
                 m: m as u32,
                 n: n as u32,
                 k: k as u32,
-                persistent: true,
+                uses_pdl: false,
                 requested_stages: 2,
                 requested_splits: 1,
                 ..base_stage4_req()
             };
             let plan = derive_gemm_plan_for_b(req, sm103_4, true, GemmReads::NONE).unwrap();
             assert_eq!((plan.tile_m, plan.tile_n, plan.cluster_ctas), (128, 16, 1));
-            let kern = emit_stage4_gemm_ptx_with_facts(
-                Stage4GemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req,
-                    b_kn: true,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                sm103_4,
-            )
-            .expect("sm103 skinny-N 128x16 b_kn=true must certify");
-            let has_tmap_out = kern.formal_abi.tma_expectations.iter().any(|t| t.param_index == 2);
-            let out_param = if has_tmap_out {
-                ("tmap_out", tma_in_bound(&kern, 2, 2, m as u32, n as u32, 2))
-            } else {
-                ("p_out", ParamVal::Buf(2))
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a, req, b_kn: true, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
             };
+            let kern = emit_stage4_gemm_ptx_with_facts(spec, sm103_4)
+                .expect("sm103 skinny-N 128x16 b_kn=true must certify");
+            let params = [
+                ("tmap_a", tma_in_bound(&kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_in_bound(&kern, 1, 1, k as u32, n as u32, 2)),
+                out_bound(&kern, 2, m as u32, n as u32, 2),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+            ];
             let res = run_ptx_grid(
-                &kern.ptx_text,
-                [plan.active_ctas, 1],
-                kern.threads_per_block,
-                kern.smem_bytes,
-                &[
-                    ("tmap_a", tma_in_bound(&kern, 0, 0, m as u32, k as u32, 2)),
-                    ("tmap_b", tma_in_bound(&kern, 1, 1, k as u32, n as u32, 2)),
-                    out_param,
-                    ("p_m", ParamVal::U32(m as u32)),
-                    ("p_n", ParamVal::U32(n as u32)),
-                    ("p_k", ParamVal::U32(k as u32)),
-                ],
-                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+                &kern.ptx_text, [plan.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
+                &params, vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
             );
             let got = read_bf16s(&res.buffers[2]);
             for r in 0..m {
@@ -17540,28 +17518,17 @@ mod tests {
             let b: Vec<f32> = (0..k * n).map(|i| (((i * 11 + 1) % 9) as f32 - 4.0) * 0.25).collect();
             let prior: Vec<f32> = (0..m * n).map(|i| (((i * 7 + 2) % 13) as f32 - 6.0) * 0.125).collect();
             let hreq = GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
                 m: m as u32,
                 n: n as u32,
                 k: k as u32,
-                persistent: true,
-                uses_pdl: true,
                 requested_stages: 2,
                 requested_splits: 1,
                 ..base_stage4_req()
             };
             let hspec = Stage4GemmSpec {
-                target_sm: target,
-                req: hreq,
-                b_kn: true,
-                b_parts: 1,
+                target_sm: target, req: hreq, b_kn: true, b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
+                input_tiled_scales: false, round_pre_act: false,
             };
             let hooks = Hooks { epilogue: Some(&wide_add_hook), ..Hooks::default() };
             let planned = super::persistent::plan_stage4_gemm_hooked(hspec, facts, hooks)
@@ -17572,21 +17539,16 @@ mod tests {
             }
             let kern = super::persistent::emit_stage4_gemm_ptx_hooked(hspec, facts, hooks)
                 .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
+            let hparams = [
+                ("tmap_a", tma_in_bound(&kern, 0, 0, m as u32, k as u32, 2)),
+                ("tmap_b", tma_in_bound(&kern, 1, 1, k as u32, n as u32, 2)),
+                out_bound(&kern, 2, m as u32, n as u32, 2),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+                ("p_hook_s0", ParamVal::Buf(3)),
+            ];
             let res = run_ptx_grid(
-                &kern.ptx_text,
-                [plan.active_ctas, 1],
-                kern.threads_per_block,
-                kern.smem_bytes,
-                &[
-                    ("tmap_a", tma_in_bound(&kern, 0, 0, m as u32, k as u32, 2)),
-                    ("tmap_b", tma_in_bound(&kern, 1, 1, k as u32, n as u32, 2)),
-                    out_bound(&kern, 2, m as u32, n as u32, 2),
-                    ("p_m", ParamVal::U32(m as u32)),
-                    ("p_n", ParamVal::U32(n as u32)),
-                    ("p_k", ParamVal::U32(k as u32)),
-                    ("p_hook_s0", ParamVal::Buf(3)),
-                ],
-                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2], f32_bytes(&prior)],
+                &kern.ptx_text, [plan.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
+                &hparams, vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2], f32_bytes(&prior)],
             );
             let got = read_bf16s(&res.buffers[2]);
             for r in 0..m {

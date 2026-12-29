@@ -3607,6 +3607,7 @@ pub fn blackwell_epilogue_smem_box(
 }
 
 /// Free SMEM per CTA within the same resident-CTA occupancy tier as `base_smem` on `max_smem_bytes`.
+#[allow(clippy::manual_checked_ops)]
 pub fn hopper_epilogue_slack_smem(
     facts: NvidiaTargetFacts,
     base_smem: u32,

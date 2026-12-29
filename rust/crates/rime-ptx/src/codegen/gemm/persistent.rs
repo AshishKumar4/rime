@@ -2345,26 +2345,11 @@ fn build_stage4_hopper_wgmma(
             packed_b32: "%b_stm0",
         };
         for g in 0..eff_groups {
-            let br = g * 4;
             body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
-            for (rreg, rok, r0, r1, ptag) in [
-                ("%r_gr0", "%p_r0_ok", br, br + 1, format!("HDPA0_{g}")),
-                ("%r_gr1", "%p_r1_ok", br + 2, br + 3, format!("HDPA1_{g}")),
-            ] {
-                crate::codegen::gemm::epilogue::emit_plain_pair_acc_store(
-                    &mut body,
-                    (&format!("%f{r0}"), &format!("%f{r1}")),
-                    req.output_dtype,
-                    "%rd_out",
-                    acc_in_ptr,
-                    rreg,
-                    rok,
-                    "%r_gcol",
-                    "%r_ldo",
-                    regs,
-                    &ptag,
-                );
-            }
+            crate::codegen::gemm::epilogue::emit_plain_pair_acc_store_rows(
+                &mut body, g * 4, req.output_dtype, "%rd_out", acc_in_ptr, "%r_gcol", "%r_ldo",
+                regs, &format!("HDPA_{g}"),
+            );
         }
     } else {
         for g in 0..eff_groups {
@@ -3419,26 +3404,11 @@ fn build_stage4_mma_sync(
                 packed_b32: "%b_qpair",
             };
             for ni in 0..eff_atoms {
-                let fb = (mi * n_atoms + ni) * 4;
                 body.push(format!("add.u32 %r_gcol, %r_cbase, {};", ni * 8));
-                for (rreg, rok, r0, r1, rtag) in [
-                    ("%r_gr0", "%p_r0_ok", fb, fb + 1, format!("MPR0_{mi}_{ni}")),
-                    ("%r_gr1", "%p_r1_ok", fb + 2, fb + 3, format!("MPR1_{mi}_{ni}")),
-                ] {
-                    crate::codegen::gemm::epilogue::emit_plain_pair_acc_store(
-                        &mut body,
-                        (&format!("%f{r0}"), &format!("%f{r1}")),
-                        req.output_dtype,
-                        "%rd_out",
-                        acc_in_ptr,
-                        rreg,
-                        rok,
-                        "%r_gcol",
-                        "%r_ldo",
-                        regs,
-                        &rtag,
-                    );
-                }
+                crate::codegen::gemm::epilogue::emit_plain_pair_acc_store_rows(
+                    &mut body, (mi * n_atoms + ni) * 4, req.output_dtype, "%rd_out", acc_in_ptr,
+                    "%r_gcol", "%r_ldo", regs, &format!("MPR_{mi}_{ni}"),
+                );
             }
             continue;
         }
