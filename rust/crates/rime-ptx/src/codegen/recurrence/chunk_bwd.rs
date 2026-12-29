@@ -2237,7 +2237,6 @@ pub(super) fn derive_dq_dh_layout(
         plan.smem_bytes = layout.total_bytes;
     }
     let score_tape = spec.is_some_and(|s| s.score_tape);
-    let uses_tma = spec.is_some_and(|s| uses_chunk_tma(facts.family, s));
     let split_head_gate = ChunkRecurrenceBwdSpec::split_head_gate_req(req);
     let mut staged_w = !striped && layout.w_off != layout.s_off;
     let mut staged_s = false;
@@ -2518,21 +2517,21 @@ fn plan_chunk_bwd_dq_dh_internal(
     tma_expectations,
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let planned = finalize_chunk_bwd_plan(
+    let planned = finalize_chunk_plan(
         spec,
         plan,
         facts,
-        (bv.min(64), plan.stages, smem_bytes, uses_tma),
+        (bv.min(64), plan.stages, smem_bytes, plan.tmem_columns, threads, uses_tma),
         (kernel_name, params, formal_abi),
     )?;
     Ok((planned, layout, DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped }))
 }
 
-fn finalize_chunk_bwd_plan(
+pub(super) fn finalize_chunk_plan(
     spec: ChunkRecurrenceBwdSpec,
     plan: RecurrenceLaunchPlan,
     facts: NvidiaTargetFacts,
-    (tile_n, stages, smem_bytes, uses_tma): (u32, u32, u32, bool),
+    (tile_n, stages, smem_bytes, tmem_columns, threads_per_block, uses_tma): (u32, u32, u32, u32, u32, bool),
     (kernel_name, params, formal_abi): (String, Vec<PtxParam>, crate::codegen::abi::FormalKernelAbi),
 ) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
     let req = spec.req;
@@ -2545,8 +2544,8 @@ fn finalize_chunk_bwd_plan(
             tile_k: req.dtype.mma_sync_k(),
             stages,
             smem_bytes,
-            tmem_columns: plan.tmem_columns,
-            threads_per_block: plan.threads_per_block,
+            tmem_columns,
+            threads_per_block,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_tma,
@@ -2561,8 +2560,8 @@ fn finalize_chunk_bwd_plan(
         target_sm: spec.target_sm,
         isa_plan,
         launch_plan: Some(plan),
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
+        tmem_columns,
+        threads_per_block,
         formal_abi,
         kernel_name,
         params,
@@ -3715,11 +3714,11 @@ fn plan_chunk_bwd_wy_key_internal(
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let planned = finalize_chunk_bwd_plan(
+    let planned = finalize_chunk_plan(
         spec,
         plan,
         facts,
-        (product_columns(plan.family, req.dtype, c.max(stripe)), 1, smem_bytes, false),
+        (product_columns(plan.family, req.dtype, c.max(stripe)), 1, smem_bytes, plan.tmem_columns, threads, false),
         (kernel_name, params, formal_abi),
     )?;
     Ok((planned, layout))

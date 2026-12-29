@@ -2925,18 +2925,7 @@ mod tests {
                     .collect(),
             }
         };
-        let decode_io = |bytes: &[u8], dt: ReductionIoDType| -> Vec<f32> {
-            match dt {
-                ReductionIoDType::F32 => read_f32s(bytes),
-                ReductionIoDType::Bf16 => read_bf16s(bytes),
-                ReductionIoDType::F16 => bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-                    .collect(),
-            }
-        };
+        let decode_io = decode_row_io;
         let to_buf_dt = crate::codegen::rows::primitives::io_to_buffer_dtype;
 
         assert_eq!(
@@ -8110,6 +8099,19 @@ mod tests {
         }
     }
 
+    fn decode_row_io(bytes: &[u8], dt: ReductionIoDType) -> Vec<f32> {
+        match dt {
+            ReductionIoDType::F32 => read_f32s(bytes),
+            ReductionIoDType::Bf16 => read_bf16s(bytes),
+            ReductionIoDType::F16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+                .collect(),
+        }
+    }
+
     fn encode_row_io(vals: &[f32], dt: ReductionIoDType) -> Vec<u8> {
         match dt {
             ReductionIoDType::F32 => f32_bytes(vals),
@@ -8814,20 +8816,9 @@ mod tests {
 
     #[test]
     fn row_chain_vectorized_matches_scalar_and_cancellation() {
-        use crate::codegen::machine::launch::{
-            ParamVal, f16_to_f32, f32_bytes, read_bf16s, read_f32s, run_ptx_grid,
-        };
+        use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
 
-        let decode = |bytes: &[u8], dt: ReductionIoDType| match dt {
-            ReductionIoDType::F32 => read_f32s(bytes),
-            ReductionIoDType::Bf16 => read_bf16s(bytes),
-            ReductionIoDType::F16 => bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-                .collect(),
-        };
+        let decode = decode_row_io;
 
         // 1. Mixed-width & streaming/staged parity across all reductions + ops (aligned vs misaligned scalar fallback):
         //    includes F32->BF16 at cols=132 (264 B stride = 8 mod 16 -> vectorized v2.b32), BF16->F32 (2x v4.f32)

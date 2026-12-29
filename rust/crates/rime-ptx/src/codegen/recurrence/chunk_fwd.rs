@@ -28,7 +28,7 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up, checked_align_up,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
@@ -58,7 +58,7 @@ use crate::codegen::recurrence::plan::{
     RecurrencePlanRequest, carry_register_bytes, chunk_elem_bytes, gate_columns,
 };
 use crate::codegen::recurrence::{
-    DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram, inverse, legalize_recurrence_request,
+    DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram, inverse,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::io_to_buffer_dtype;
@@ -541,37 +541,13 @@ fn planned_chunk_launch(
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
-    let isa_plan = legalize_recurrence_request(
-        IsaRequest {
-            target_sm: spec.target_sm,
-            mma_dtype: req.dtype,
-            tile_m: 64,
-            tile_n,
-            tile_k: req.dtype.mma_sync_k(),
-            stages,
-            smem_bytes,
-            tmem_columns,
-            threads_per_block: THREADS,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_tma,
-            uses_mma: spec.uses_tensor_cores(),
-            uses_cta_group_2: false,
-            uses_clc: false,
-            uses_pdl: req.uses_pdl,
-        },
+    super::chunk_bwd::finalize_chunk_plan(
+        spec,
+        plan,
         facts,
-    )?;
-    Ok(PlannedRecurrenceKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        tmem_columns,
-        threads_per_block: THREADS,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+        (tile_n, stages, smem_bytes, tmem_columns, THREADS, uses_tma),
+        (kernel_name, params, formal_abi),
+    )
 }
 
 /// A launch's exit, its dependents launched where it `uses_pdl`.
