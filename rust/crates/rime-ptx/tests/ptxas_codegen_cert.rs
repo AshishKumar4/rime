@@ -2829,6 +2829,26 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            for (tag, threads) in [
+                ("rows_mxfp8_transposed_tiled_128t", 128u32),
+                ("rows_mxfp8_transposed_tiled_256t", 256u32),
+            ] {
+                let mx_tr = emit_block_quantize_ptx(BlockQuantizeSpec {
+                    transpose: true,
+                    threads_per_block: threads,
+                    ..bq_base
+                })
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &mx_tr,
+                    sm,
+                    &mx_tr.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
             for (tag, io_dt, tiled_r, tiled_c, has_live) in [
                 ("rows_mxfp8_dual_bf16_tiled", ReductionIoDType::Bf16, true, true, false),
                 ("rows_mxfp8_dual_f32_linear", ReductionIoDType::F32, false, false, false),

@@ -2405,7 +2405,7 @@ mod tests {
         .unwrap();
         let sc_res = run_ptx_grid_3d(
             &single_c.ptx_text,
-            [d as u32, (r / 128) as u32, b as u32],
+            [d.div_ceil(32) as u32, r.div_ceil(32) as u32, b as u32],
             single_c.threads_per_block,
             single_c.smem_bytes,
             &[
@@ -2531,7 +2531,7 @@ mod tests {
             );
             let c_outs = run_2d(
                 &kc,
-                [cols as u32, rows.div_ceil(128) as u32],
+                [cols.div_ceil(32) as u32, rows.div_ceil(32) as u32],
                 &[("p_codes", cols * rows), ("p_scales", cols * (rows / 32))],
             );
             assert_eq!(d_outs[0], r_outs[0], "dual {io_dt:?} codes_r mismatch");
@@ -9351,6 +9351,199 @@ mod tests {
             emit_sinkhorn_ptx(sk_base).unwrap().module.kernels[0].name,
             emit_sinkhorn_ptx(SinkhornSpec { threads_per_block: 128, ..sk_base }).unwrap().module.kernels[0].name,
             "threads_per_block must disambiguate sinkhorn symbol"
+        );
+    }
+
+    #[test]
+    fn block_quantize_tiled_transpose_matches_scalar_across_geometries_and_symbol_keys() {
+        use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_f32s, run_ptx_grid, s32_bytes};
+
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. Transposed NVFP4 with odd-16 rows (48 = 3*16) and non-32 cols (40), `has_live=true`
+        //    (live=37), `accurate=true`: tiled SMEM transpose at 64t (2 warps looped), 96t (3 warps
+        //    non-pow2 looped), 128t (4 warps unrolled), and 256t (8 warps unrolled) must all match
+        //    32t non-tiled bit-for-bit across codes and scales, including grid.y=1 persistent loop.
+        let (rows, cols, live_val, tscale) = (48usize, 40usize, 37i32, 0.43f32);
+        let vals: Vec<f32> = (0..rows * cols)
+            .map(|i| {
+                let r = i / cols;
+                let c = i % cols;
+                let s = 2.0f32.powi((((r / 16) * 5 + (c / 8)) % 5) as i32 - 2);
+                bf16_to_f32(f32_to_bf16((((i * 37 + 11) % 73) as f32 - 36.0) * 0.09 * s))
+            })
+            .collect();
+        let x_bf16 = bf16_bytes(&vals);
+        let nv_base = BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::NvFp4,
+            transpose: true,
+            tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: true,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+        };
+        let run_nv = |threads: u32, grid: [u32; 2], slices: &[u8]| {
+            let k = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { threads_per_block: threads, ..nv_base },
+                BlockQuantizeOptions { slices, ..Default::default() },
+                facts,
+            )
+            .unwrap();
+            let copies = if slices.is_empty() { 1 } else { slices.len() };
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                grid,
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_live", ParamVal::Buf(1)),
+                    ("p_codes", ParamVal::Buf(2)),
+                    ("p_scales", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_tensor_scale", ParamVal::F32(tscale)),
+                ],
+                vec![
+                    x_bf16.clone(),
+                    s32_bytes(&[live_val]),
+                    vec![0u8; cols * (rows / 2) * copies],
+                    vec![0u8; cols * (rows / 16) * copies],
+                ],
+            );
+            (k.module.kernels[0].name.clone(), k.smem_bytes, res.buffers[2].clone(), res.buffers[3].clone())
+        };
+        let (sym_32, smem_32, ref_c, ref_s) = run_nv(32, [cols as u32, rows.div_ceil(32) as u32], &[]);
+        assert_eq!(smem_32, 0, "32t fallback must use zero SMEM");
+        assert!(ref_c.iter().any(|&b| b != 0), "NVFP4 reference must produce non-zero codes");
+        let mut syms = std::collections::HashSet::from([sym_32]);
+        for &(threads, gy) in &[(64u32, 2u32), (96, 1), (128, 1), (256, 2)] {
+            let (sym, smem, got_c, got_s) = run_nv(threads, [cols.div_ceil(32) as u32, gy], &[]);
+            assert_eq!(smem, BLOCK_QUANT_DUAL_SMEM_BYTES, "tiled transpose {threads}t must use padded SMEM");
+            assert!(syms.insert(sym), "BlockQuantize {threads}t must produce a distinct symbol");
+            assert_eq!(got_c, ref_c, "NVFP4 tiled transpose {threads}t gy={gy} codes mismatch");
+            assert_eq!(got_s, ref_s, "NVFP4 tiled transpose {threads}t gy={gy} scales mismatch");
+        }
+
+        // 2. Transposed NVFP4 multi-slice (`&[0, 1, 0]`) matches 32t non-tiled bit-for-bit.
+        let (_, _, sl_ref_c, sl_ref_s) = run_nv(32, [cols as u32, rows.div_ceil(32) as u32], &[0, 1, 0]);
+        let (_, sl_smem, sl_got_c, sl_got_s) = run_nv(128, [cols.div_ceil(32) as u32, 1], &[0, 1, 0]);
+        assert_eq!(sl_smem, BLOCK_QUANT_DUAL_SMEM_BYTES);
+        assert_eq!(sl_got_c, sl_ref_c, "NVFP4 multi-slice tiled transpose codes mismatch");
+        assert_eq!(sl_got_s, sl_ref_s, "NVFP4 multi-slice tiled transpose scales mismatch");
+
+        // 3. Transposed MXFP8 with 2-part prologue + `kept_dtype=F32` + `has_live=true` (64x40):
+        //    tiled transpose (128t) matches 32t non-tiled across codes, scales, AND kept buffer.
+        let bq_pro = {
+            let mut b = Builder::new(2);
+            let l0 = b.lane(0).unwrap();
+            let l1 = b.lane(1).unwrap();
+            let y = b.binary(Binary::Add, l0, l1).unwrap();
+            let c1 = b.constant(0.25f32.to_bits());
+            let out = b.binary(Binary::Add, y, c1).unwrap();
+            b.output(out, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let (pro_rows, pro_cols, pro_live) = (64usize, 40usize, 51i32);
+        let pro_x: Vec<f32> = (0..pro_rows * 2 * pro_cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 19 + 3) % 53) as f32 - 26.0) * 0.125)))
+            .collect();
+        let pro_x_b = bf16_bytes(&pro_x);
+        let run_pro = |threads: u32, grid: [u32; 2]| {
+            let k = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec {
+                    format: BlockQuantFormat::MxFp8,
+                    accurate: false,
+                    threads_per_block: threads,
+                    ..nv_base
+                },
+                BlockQuantizeOptions {
+                    prologue: Some(&bq_pro),
+                    input_parts: 2,
+                    decoded_dtype: None,
+                    kept_dtype: Some(ReductionIoDType::F32),
+                    scale_group_blocks: 1,
+                    slices: &[],
+                },
+                facts,
+            )
+            .unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                grid,
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_live", ParamVal::Buf(1)),
+                    ("p_codes", ParamVal::Buf(2)),
+                    ("p_scales", ParamVal::Buf(3)),
+                    ("p_kept", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(pro_rows as u32)),
+                    ("p_cols", ParamVal::U32(pro_cols as u32)),
+                ],
+                vec![
+                    pro_x_b.clone(),
+                    s32_bytes(&[pro_live]),
+                    vec![0u8; pro_cols * pro_rows],
+                    vec![0u8; pro_cols * (pro_rows / 32)],
+                    vec![0u8; pro_rows * pro_cols * 4],
+                ],
+            );
+            (res.buffers[2].clone(), res.buffers[3].clone(), read_f32s(&res.buffers[4]))
+        };
+        let (pr_c, pr_s, pr_k) = run_pro(32, [pro_cols as u32, pro_rows.div_ceil(32) as u32]);
+        let (pt_c, pt_s, pt_k) = run_pro(128, [pro_cols.div_ceil(32) as u32, 1]);
+        assert_eq!(pt_c, pr_c, "prologue tiled transpose codes mismatch");
+        assert_eq!(pt_s, pr_s, "prologue tiled transpose scales mismatch");
+        assert_eq!(pt_k, pr_k, "prologue tiled transpose kept mismatch");
+        // Verify past-live row 51 ran `prologue(0, 0) = 0.25`.
+        assert_eq!(pt_k[51 * pro_cols], 0.25f32);
+
+        // 4. Router symbol disambiguation across `threads_per_block` (32t warp-grouped vs 128t).
+        let rt_opts = RouterOptions { expert_groups: 4, groups_per_token: 2, ..RouterOptions::default() };
+        let rt_32 = emit_router_ptx_with_options(
+            RouterSpec {
+                target_sm: TargetSm::Sm103a,
+                top_k: 4,
+                renormalize: true,
+                emit_counts: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+            },
+            rt_opts,
+            facts,
+        )
+        .unwrap();
+        let rt_128 = emit_router_ptx_with_options(
+            RouterSpec {
+                target_sm: TargetSm::Sm103a,
+                top_k: 4,
+                renormalize: true,
+                emit_counts: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+            },
+            rt_opts,
+            facts,
+        )
+        .unwrap();
+        assert_ne!(
+            rt_32.module.kernels[0].name, rt_128.module.kernels[0].name,
+            "threads_per_block must disambiguate router symbol"
         );
     }
 }

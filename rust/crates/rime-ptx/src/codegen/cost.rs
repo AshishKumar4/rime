@@ -72,8 +72,8 @@ use crate::codegen::rows::pointwise::{
     mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::quantize::{
-    RouterGroupScore, RouterOptions, RouterScore, router_warp_grouped,
-    validate_router_plan_with_options,
+    RouterGroupScore, RouterOptions, RouterScore, block_quantize_uses_tiled_transpose_params,
+    router_warp_grouped, validate_router_plan_with_options,
 };
 use crate::codegen::rows::row_map::{RowMapSpec, row_map_smem_bytes};
 
@@ -6660,7 +6660,14 @@ fn row_launch_work(
             };
             let device_bytes =
                 parts * elems * elem + out_bytes + kept_bytes + prologue.prologue_side_bytes as f64;
-            let (programs, shared, shared_traffic) = if spec.dual_orientation {
+            let tiled_tr = block_quantize_uses_tiled_transpose_params(
+                spec,
+                group_blocks,
+                decoded_dtype.is_some(),
+                1,
+                threads,
+            );
+            let (programs, shared, shared_traffic) = if spec.dual_orientation || tiled_tr {
                 let p = i64::from(rows.div_ceil(32)) * i64::from(cols.div_ceil(32));
                 (p, BLOCK_QUANT_DUAL_SMEM_BYTES, elems * 8.0)
             } else if spec.transpose {
@@ -6690,7 +6697,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.dual_orientation { 64 } else { 40 };
+            let live_regs = if spec.dual_orientation || tiled_tr { 64 } else { 40 };
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {
@@ -7039,6 +7046,14 @@ fn row_candidate_warps(
             .into_iter()
             .filter(|w| *w <= max_warps)
             .collect(),
+        RowPriceSpec::BlockQuantize { spec: bq, scale_group_blocks, decoded_dtype: None, .. }
+            if bq.transpose && scale_group_blocks <= 1 =>
+        {
+            [2u32, 4, 8, 16, 32]
+                .into_iter()
+                .filter(|&w| w <= max_warps)
+                .collect()
+        }
         // `ChunkedPrefixScan` restarts its prefix every `4 * threads_per_block`, so changing
         // `threads_per_block` alters the mathematical chunk boundaries; keep its planned tile.
         RowPriceSpec::ChunkedPrefixScan(_) | RowPriceSpec::ChannelScan { .. } => Vec::new(),
@@ -7098,7 +7113,9 @@ fn row_candidate_warps(
             let width = if cols.is_multiple_of(vlen) { vlen } else { 1 };
             pow2(cols.div_ceil(width * 32))
         }
-        RowPriceSpec::BlockQuantize { .. } => pow2(cols.div_ceil(16)),
+        RowPriceSpec::BlockQuantize { spec: bq, .. } => {
+            pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
+        }
         RowPriceSpec::MixedSources(..)
         | RowPriceSpec::Router(..)
         | RowPriceSpec::GatherRow(_)
@@ -8373,6 +8390,36 @@ mod tests {
         )
         .unwrap();
         assert!(bq_g4.requested_threads() >= 128 && bq_g4.requested_threads().is_multiple_of(128));
+        let bq_tr_narrow = RowPriceSpec::BlockQuantize {
+            spec: BlockQuantizeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::NvFp4,
+                transpose: true,
+                tiled_scales: false,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
+                fused_gated_swiglu: false,
+                keep_activation: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+            },
+            input_parts: 1,
+            decoded_dtype: None,
+            kept_dtype: None,
+            scale_group_blocks: 1,
+            prologue: BlockQuantizePriceOpts::default(),
+        };
+        let chosen_tr = cheapest_row_spec(bq_tr_narrow, 64, 16, &sm103).unwrap();
+        assert!(chosen_tr.requested_threads() >= 64, "tiled transpose must not fall back to 32t");
+        let (_, tr_progs, _, tr_smem, _) = row_launch_work(chosen_tr, 64, 16, &sm103).unwrap();
+        assert_eq!(tr_progs, 2, "64x16 tiled transpose launches 2x1 [32x32] CTAs");
+        assert_eq!(tr_smem, BLOCK_QUANT_DUAL_SMEM_BYTES);
         // Direct witness that `block_quantize_price_opts` bills side bytes, per-element hook work
         // (`rsqrt`, 2x `mul`), narrow side loads, and final narrow BF16 output rounding.
         {
