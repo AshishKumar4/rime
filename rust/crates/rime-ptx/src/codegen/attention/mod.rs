@@ -7082,7 +7082,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {meta_full_off};"),
             ]);
             wait(&mut body, "%r_bar", "%r_sm_phase", "SM_META", false);
-        } else {
+        } else if in_regs {
             surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
             surface::emit_key_terms_ahead(&mut body, spec, "%r_kv");
         }
@@ -7098,9 +7098,11 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mad.lo.u32 %r_bar, %r_b, 8, %r_sbar;".into(),
         ]);
         // A row's ids of the tile's keys and its keys' terms, while its scores are still made: the loads of each key would
-        // otherwise meet the row's every score.
-        surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
-        surface::emit_key_terms_ahead(&mut body, spec, "%r_kv");
+        // otherwise meet the row's every score. Rolled `!in_regs` tiles load per 16-key chunk inside `L_SM_P1_LOOP`.
+        if in_regs {
+            surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
+            surface::emit_key_terms_ahead(&mut body, spec, "%r_kv");
+        }
         wait(&mut body, "%r_bar", "%r_round", "SM_S", false);
     }
     if skip_dead_warps {
@@ -7117,11 +7119,11 @@ fn build_blackwell_tcgen05_attn_kernel(
     let rmax_lanes = ["%f_row_max", "%f_rmax1", "%f_rmax2", "%f_rmax3"];
     let rsum_lanes = ["%f_row_sum", "%f_rsum1", "%f_rsum2", "%f_rsum3"];
     let vec_band = in_regs && matches!(spec.surface.bias, Some(Bias::Band { .. }));
-    // Scales, caps and masks score `sr` of key column `col`, and takes it into 4-way independent row-max accumulators
-    // (P1-11: breaks the 128-deep serial `max.f32` chain on Blackwell).
-    let score = |body: &mut Vec<String>, sr: &str, col: u32, masked: bool| {
+    // Scales, caps and masks score `sr` of key column `col` relative to `kv_base`, and takes it into 4-way independent
+    // row-max accumulators (P1-11: breaks the 128-deep serial `max.f32` chain on Blackwell).
+    let score = |body: &mut Vec<String>, sr: &str, kv_base: &str, col: u32, masked: bool, id_bits: bool| {
         if masked || (!vec_band && spec.surface.bias.is_some()) || spec.surface.key_scales {
-            body.push(format!("add.u32 %r_kv_tok, %r_kv, {col};"));
+            body.push(format!("add.u32 %r_kv_tok, {kv_base}, {col};"));
         }
         if !vec_band {
             surface::emit_key_scale(body, spec, "%r_kv_tok");
@@ -7139,7 +7141,10 @@ fn build_blackwell_tcgen05_attn_kernel(
         if masked {
             let row = surface::query_row(spec, "0");
             emit_score_mask_pred(body, spec, (&row.tok, &row.pos), "%r_kv_tok");
-            surface::emit_span_pred(body, spec, ("0", true), "%r_kv_tok", (col / 32, col % 32));
+            if !id_bits {
+                surface::emit_key_id(body, spec, "0", "%r_kv_tok");
+            }
+            surface::emit_span_pred(body, spec, ("0", id_bits), "%r_kv_tok", (col / 32, col % 32));
             surface::emit_hide(body, spec, sr, ("%r_q_tok", "%r_kv_tok"));
         }
         let acc = rmax_lanes[(col & 3) as usize];
@@ -7258,9 +7263,8 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("max.f32 {acc}, {acc}, {sr};"),
             ]);
         }
-    } else {
-    surface::emit_span_bits(&mut body, spec, "0", "%r_kv", None);
-    if in_regs {
+    } else if in_regs {
+        surface::emit_span_bits(&mut body, spec, "0", "%r_kv", None);
         for chunk in 0..chunks {
             body.extend([
                 format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16),
@@ -7292,33 +7296,42 @@ fn build_blackwell_tcgen05_attn_kernel(
             let row = surface::query_row(spec, "0");
             emit_tile_cut_check(&mut body, spec, (&row, &row), &["0"], "L_SM_MASKED");
             for col in 0..spec.block_kv {
-                score(&mut body, &format!("%f_s{col}"), col, false);
+                score(&mut body, &format!("%f_s{col}"), "%r_kv", col, false, true);
             }
             body.extend(["bra L_SM_SCORED;".into(), "L_SM_MASKED:".into()]);
         }
         for col in 0..spec.block_kv {
-            score(&mut body, &format!("%f_s{col}"), col, true);
+            score(&mut body, &format!("%f_s{col}"), "%r_kv", col, true, true);
         }
         body.push("L_SM_SCORED:".into());
     } else {
-        // Wider tiles: scale and mask a chunk at a time, keeping the scaled scores in tensor memory for the second pass.
-        for chunk in 0..chunks {
-            // The chunk before stored from these registers.
-            body.extend([
-                "tcgen05.wait::st.sync.aligned;".into(),
-                format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16),
-                format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_s")),
-                "tcgen05.wait::ld.sync.aligned;".into(),
-            ]);
-            for c in 0..16 {
-                score(&mut body, &format!("%f_s{c}"), chunk * 16 + c, true);
-            }
-            body.push(format!(
-                "tcgen05.st.sync.aligned.32x32b.x16.b32 [%r_tmem_col], {{{}}};",
-                regs_of(0, 16, "%f_s")
-            ));
+        // Wider or key-scaled tiles: roll 16-column chunks in a `.pragma "nounroll"` loop, keeping
+        // scaled scores in tensor memory for Pass 2 without hoisting 16 unrolled chunks in one block.
+        body.extend([
+            "mov.u32 %r_tmem_col, %r_scol;".into(),
+            "mov.u32 %r_chunk_kv, %r_kv;".into(),
+            "mov.u32 %r_chunk_i, 0;".into(),
+            "L_SM_P1_LOOP:".into(),
+            ".pragma \"nounroll\";".into(),
+        ]);
+        surface::emit_key_terms_ahead_words(&mut body, spec, "%r_chunk_kv", 1);
+        surface::emit_span_bits_words(&mut body, spec, "0", "%r_chunk_kv", None, 1);
+        body.extend([
+            "tcgen05.wait::st.sync.aligned;".into(),
+            format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_s")),
+            "tcgen05.wait::ld.sync.aligned;".into(),
+        ]);
+        for c in 0..16 {
+            score(&mut body, &format!("%f_s{c}"), "%r_chunk_kv", c, true, false);
         }
-    }
+        body.extend([
+            format!("tcgen05.st.sync.aligned.32x32b.x16.b32 [%r_tmem_col], {{{}}};", regs_of(0, 16, "%f_s")),
+            "add.u32 %r_tmem_col, %r_tmem_col, 16;".into(),
+            "add.u32 %r_chunk_kv, %r_chunk_kv, 16;".into(),
+            "add.u32 %r_chunk_i, %r_chunk_i, 1;".into(),
+            format!("setp.lt.u32 %p_chunk, %r_chunk_i, {chunks};"),
+            "@%p_chunk bra L_SM_P1_LOOP;".into(),
+        ]);
     }
     // Balanced 4-way max reduction.
     body.extend([
@@ -7374,16 +7387,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     } else {
         body.push("selp.f32 %f_tmp, 0f00000000, %f_m, %p_all_masked;".into());
     }
-    for chunk in 0..chunks {
-        let base = if in_regs { chunk * 16 } else { 0 };
-        if !in_regs {
-            body.extend([
-                "tcgen05.wait::st.sync.aligned;".into(),
-                format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16),
-                format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_s")),
-                "tcgen05.wait::ld.sync.aligned;".into(),
-            ]);
-        }
+    let emit_p_chunk = |body: &mut Vec<String>, base: u32, p_word: u32, kv_base: &str, kv_off: u32, dst_col: &str| {
         for c in 0..16 {
             let sr = format!("%f_s{}", base + c);
             let sacc = rsum_lanes[(c & 3) as usize];
@@ -7396,24 +7400,54 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("{ex2} {sr}, {sr};"),
                 format!("add.f32 {sacc}, {sacc}, {sr};"),
             ]);
-            surface::emit_round_codes(&mut body, spec, &sr);
+            surface::emit_round_codes(body, spec, &sr);
             // The values take what the dropout keeps; the sum, every probability.
             if spec.surface.dropout.is_some() {
-                body.push(format!("add.u32 %r_kv_tok, %r_kv, {};", chunk * 16 + c));
-                surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
+                body.push(format!("add.u32 %r_kv_tok, {kv_base}, {};", kv_off + c));
+                surface::emit_drop(body, spec, "0", "%r_kv_tok");
                 body.push(format!("mul.f32 {sr}, {sr}, %f_drop;"));
             }
         }
-        // A `tcgen05.st` holds its registers until `tcgen05.wait::st`: `in_regs` overlaps all chunk stores into
-        // distinct `%r_p` slices, while `!in_regs` already waits on `tcgen05.wait::st` each chunk and reuses `%r_p0..`.
-        let p_word = if in_regs { chunk * p_chunk_cols } else { 0 };
-        let words = emit_pack_p(&mut body, spec.dtype, base, p_word);
+        let words = emit_pack_p(body, spec.dtype, base, p_word);
+        body.push(format!(
+            "tcgen05.st.sync.aligned.32x32b.x{words}.b32 [{dst_col}], {{{}}};",
+            regs_of(p_word, words, "%r_p")
+        ));
+    };
+    if in_regs {
+        for chunk in 0..chunks {
+            body.push(format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * p_chunk_cols));
+            emit_p_chunk(&mut body, chunk * 16, chunk * p_chunk_cols, "%r_kv", chunk * 16, "%r_tmem_col");
+        }
+    } else {
+        // Rolled Pass 2 keeps live score/pack state bounded to one 16-column chunk across wide tiles.
         body.extend([
-            format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * p_chunk_cols),
-            format!(
-                "tcgen05.st.sync.aligned.32x32b.x{words}.b32 [%r_tmem_col], {{{}}};",
-                regs_of(p_word, words, "%r_p")
-            ),
+            "mov.u32 %r_tmem_col, %r_scol;".into(),
+            "mov.u32 %r_p_tmem_col, %r_scol;".into(),
+            "mov.u32 %r_chunk_i, 0;".into(),
+        ]);
+        if spec.surface.dropout.is_some() {
+            body.push("mov.u32 %r_chunk_kv, %r_kv;".into());
+        }
+        body.extend([
+            "L_SM_P2_LOOP:".into(),
+            ".pragma \"nounroll\";".into(),
+            "tcgen05.wait::st.sync.aligned;".into(),
+            format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_s")),
+            "tcgen05.wait::ld.sync.aligned;".into(),
+        ]);
+        emit_p_chunk(&mut body, 0, 0, "%r_chunk_kv", 0, "%r_p_tmem_col");
+        body.extend([
+            "add.u32 %r_tmem_col, %r_tmem_col, 16;".into(),
+            format!("add.u32 %r_p_tmem_col, %r_p_tmem_col, {p_chunk_cols};"),
+        ]);
+        if spec.surface.dropout.is_some() {
+            body.push("add.u32 %r_chunk_kv, %r_chunk_kv, 16;".into());
+        }
+        body.extend([
+            "add.u32 %r_chunk_i, %r_chunk_i, 1;".into(),
+            format!("setp.lt.u32 %p_chunk, %r_chunk_i, {chunks};"),
+            "@%p_chunk bra L_SM_P2_LOOP;".into(),
         ]);
     }
     body.extend([
@@ -7716,6 +7750,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     if persistent {
         preds.extend(["%p_batch_done", "%p_item_empty", "%p_has_o", "%p_q_done", "%p_q_sent", "%p_pf_batch"]);
     }
+    if !in_regs {
+        preds.push("%p_chunk");
+    }
     let mut u32s = vec![
         "%r_tid",
         "%r_warp",
@@ -7795,6 +7832,9 @@ fn build_blackwell_tcgen05_attn_kernel(
             u32s.push("%r_pf_src");
         }
     }
+    if !in_regs {
+        u32s.extend(["%r_chunk_i", "%r_chunk_kv", "%r_p_tmem_col"]);
+    }
     if split_kv_d256 {
         u32s.extend(["%r_v_stage", "%r_v_phase"]);
     }
@@ -7848,7 +7888,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
     let mut reg_decls = surface::surface_registers(spec, &["0"]);
     if surface::key_terms_ahead(spec) {
-        let terms: Vec<String> = ["%r_kb_at".to_string(), "%r_kb_col".into()].into_iter().chain((0..spec.bit_words()).map(|w| format!("%r_kb{w}"))).collect();
+        let words = if in_regs { spec.bit_words() } else { 1 };
+        let terms: Vec<String> = ["%r_kb_at".to_string(), "%r_kb_col".into()].into_iter().chain((0..words).map(|w| format!("%r_kb{w}"))).collect();
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &terms.iter().map(String::as_str).collect::<Vec<_>>()));
     }
     reg_decls.extend(key_load_registers(

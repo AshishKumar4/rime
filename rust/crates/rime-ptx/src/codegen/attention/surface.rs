@@ -1835,17 +1835,22 @@ pub(super) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     body.push(format!("L_SF_ROW_{tag}:"));
 }
 
-/// Emits the bits of slot `slot`'s row over the tile of keys from `kv0` on, as `bit_words` masks
-/// `%r_sf_m{slot}_{j}` of 32 keys from `kv0 + 32 j` on, shifted right by `col` where a thread's columns start there. A
-/// word past the row's holds no key.
-pub(super) fn emit_span_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, col: Option<&str>) {
+/// Emits the bits of slot `slot`'s row over `words` 32-key words from `kv0` on, as `%r_sf_m{slot}_{j}`,
+/// shifted right by `col` where a thread's columns start there. A word past the row's holds no key.
+pub(super) fn emit_span_bits_words(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    slot: &str,
+    kv0: &str,
+    col: Option<&str>,
+    words: u32,
+) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
     if !spans.bits {
         return;
     }
-    let words = spec.bit_words();
     body.extend([
         format!("shr.u32 %r_sf_word0, {kv0}, 5;"),
         format!("and.b32 %r_sf_shift, {kv0}, 31;"),
@@ -1869,6 +1874,13 @@ pub(super) fn emit_span_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             body.push(format!("shr.u32 %r_sf_m{slot}_{j}, %r_sf_m{slot}_{j}, {col};"));
         }
     }
+}
+
+/// Emits the bits of slot `slot`'s row over the tile of keys from `kv0` on, as `bit_words` masks
+/// `%r_sf_m{slot}_{j}` of 32 keys from `kv0 + 32 j` on, shifted right by `col` where a thread's columns start there. A
+/// word past the row's holds no key.
+pub(super) fn emit_span_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, col: Option<&str>) {
+    emit_span_bits_words(body, spec, slot, kv0, col, spec.bit_words());
 }
 
 /// `dst = rb * Hb + hb`, the bias operand's row of batch row `%r_batch` and query head `head`: each its own where the
@@ -2398,13 +2410,13 @@ pub(super) fn key_terms_ahead(spec: &AttentionCodegenSpec) -> bool {
     matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable)) && spec.packed_heads <= 1
 }
 
-/// Emits the terms of the tile's keys from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s in `%r_kb{w}` (none
-/// past the keys), loads that meet no score: `emit_key_bias_ahead` hands each row its key's by shuffle.
-pub(super) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str) {
+/// Emits `words` 32-key blocks of bias terms from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s
+/// in `%r_kb{w}` (none past the keys): `emit_key_bias_ahead` hands each row its key's by shuffle.
+pub(super) fn emit_key_terms_ahead_words(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str, words: u32) {
     if !key_terms_ahead(spec) {
         return;
     }
-    for word in 0..spec.bit_words() {
+    for word in 0..words {
         body.extend([
             format!("add.u32 %r_kb_at, %r_lane, {};", 32 * word),
             format!("add.u32 %r_kb_at, %r_kb_at, {kv0};"),
@@ -2415,6 +2427,12 @@ pub(super) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodeg
             format!("@%p_bias ld.global.b32 %r_kb{word}, [%rd_sf_ptr];"),
         ]);
     }
+}
+
+/// Emits the terms of the tile's keys from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s in `%r_kb{w}` (none
+/// past the keys), loads that meet no score: `emit_key_bias_ahead` hands each row its key's by shuffle.
+pub(super) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str) {
+    emit_key_terms_ahead_words(body, spec, kv0, spec.bit_words());
 }
 
 /// `emit_bias` of key column `col` of a tile whose terms `emit_key_terms_ahead` loaded, into score `s` of row slot `slot`:
