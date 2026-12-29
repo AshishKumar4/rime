@@ -652,8 +652,17 @@ fn plan_request(
     Wanted { name, version, mut attrs, operands, results }: Wanted,
     (target, deterministic): (&DeviceTarget, bool),
 ) -> Result<Result<RegionPlanRequest, String>, Error> {
-    if deterministic && SUMMED_IN_PARTS.contains(&name.as_str()) {
-        in_one_part(&name, &mut attrs)?;
+    if deterministic {
+        if name == COMPOSITE_STAGE4_GEMM {
+            let det = ("deterministic".to_owned(), AttrValue::Bool(true));
+            if let Some(at) = attrs.iter().position(|(attr, _)| attr == "deterministic") {
+                attrs[at] = det;
+            } else {
+                attrs.push(det);
+            }
+        } else if SUMMED_IN_PARTS.contains(&name.as_str()) {
+            in_one_part(&name, &mut attrs)?;
+        }
     }
     let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
         return Ok(Err(format!("{name}, of types no kernel takes")));

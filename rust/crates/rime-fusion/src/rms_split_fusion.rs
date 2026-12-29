@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
     BlockQuantizePriceOpts, RowPriceSpec, block_quantize_price_opts, gated_read_price_opts,
-    gemm_product_seconds_for, resolve_row_plan_seconds,
+    gemm_product_seconds_mode, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::hooked::{
@@ -660,11 +660,11 @@ fn try_split_row_norm(
                     out_dtype, out_hdt, weight_dtype, weight_hdt,
                 )?;
                 let fused_accurate = options.accurate || norm.accurate || prod.accurate;
-                // Pin deterministic split count identically for bare and fused plans (matching
-                // `product_fusion.rs` and PJRT) so neither side prices a fictitious split pair.
+                // Under determinism, clamp `GroupedTgmm` (which has only atomic split-K) while
+                // letting `Dense` keep its pin for ordered partial-plane split-K.
                 let requested_splits = if matches!(prod.kind, GemmKernelKind::GroupedGmm) {
                     0
-                } else if options.deterministic {
+                } else if options.deterministic && matches!(prod.kind, GemmKernelKind::GroupedTgmm) {
                     crate::deterministic_splits(prod.requested_splits)?
                 } else {
                     prod.requested_splits
@@ -730,6 +730,7 @@ fn try_split_row_norm(
                     round_pre_act: prod.round_pre_act,
                     first: prod.first,
                     scatter: prod.scatter,
+                    deterministic: options.deterministic,
                 };
                 let fused_opts = GemmLaunchOptions { b_kn: eff_b_kn, ..bare_opts };
                 let read = Read { stored: Stored::Elements(source_mma), program: &hook.program };
@@ -747,15 +748,15 @@ fn try_split_row_norm(
                     a: if prod.is_a { None } else { other_read },
                     b: if prod.is_a { other_read } else { None },
                 };
-                let (fused_k, fused_split) = plan_gemm_launch(target, fused_req, fused_opts, hooks_fused)?;
-                let (bare_k, bare_split) = plan_gemm_launch(target, bare_req, bare_opts, hooks_bare)?;
-                let fused_secs = gemm_product_seconds_for(
+                let (fused_k, fused_mode) = plan_gemm_launch(target, fused_req, fused_opts, hooks_fused)?;
+                let (bare_k, bare_mode) = plan_gemm_launch(target, bare_req, bare_opts, hooks_bare)?;
+                let fused_secs = gemm_product_seconds_mode(
                     &fused_req, fused_k.launch_plan.as_ref()?, &target,
-                    eff_b_kn, hooks_fused, prod.epilogue_scales.has_b_column_scales, fused_split,
+                    eff_b_kn, hooks_fused, prod.epilogue_scales.has_b_column_scales, fused_mode,
                 ).ok()?;
-                let bare_secs = gemm_product_seconds_for(
+                let bare_secs = gemm_product_seconds_mode(
                     &bare_req, bare_k.launch_plan.as_ref()?, &target,
-                    prod.b_kn, hooks_bare, prod.epilogue_scales.has_b_column_scales, bare_split,
+                    prod.b_kn, hooks_bare, prod.epilogue_scales.has_b_column_scales, bare_mode,
                 ).ok()?;
                 let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node
@@ -791,6 +792,7 @@ fn try_split_row_norm(
                     .filter(|(k, _)| {
                         k != "accurate"
                             && k != "requested_splits"
+                            && k != "deterministic"
                             && (b_tr_node.is_none() || k != "b_layout")
                     })
                     .cloned()
@@ -802,6 +804,9 @@ fn try_split_row_norm(
                     ));
                 }
                 attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
+                if options.deterministic && matches!(prod.kind, GemmKernelKind::Dense) {
+                    attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+                }
                 if !matches!(prod.kind, GemmKernelKind::GroupedGmm) && fused_req.requested_splits > 0 {
                     attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(fused_req.requested_splits))));
                 }
@@ -814,7 +819,7 @@ fn try_split_row_norm(
                     + prod.other_prologue.as_ref().map_or(0, |(_, p)| p.sides().len())
                     + usize::from(prod.first)
                     + usize::from(prod.scatter);
-                let allows_raw_alias = fused_split
+                let allows_raw_alias = fused_mode.is_pair()
                     || fused_k
                         .formal_abi
                         .param_roles

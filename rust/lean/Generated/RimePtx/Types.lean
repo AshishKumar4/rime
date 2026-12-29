@@ -315,6 +315,7 @@ structure codegen.abi.FormalScratchSpec where
   size_factors : Array codegen.abi.ScratchFactor 4#usize
   needs_initialized : Bool
   writes_output : Bool
+  unique_writes : Bool
 
 /-- [rime_ptx::codegen::abi::DimConstraint]
     Source: 'crates/rime-ptx/src/codegen/abi.rs'

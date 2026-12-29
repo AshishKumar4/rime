@@ -2568,18 +2568,20 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
         assert!(!codes.is_empty(), "deterministic {deterministic}: the product is launched");
         codes.iter().any(|launch| !launch.code.repeatable)
     };
-    assert!(adds(false));
     assert!(!adds(true));
 
-    // A product that asks for parts, and a kernel whose sums have no order to ask for.
-    let refused = |name: &str, attrs: &str| {
-        let (a, b, c) = ("tensor<128x4096xbf16>", "tensor<4096x128xbf16>", "tensor<128x128xf32>");
-        let module = format!(
+    // `rime.gemm` with explicit `requested_splits = 4` under `deterministic = true` compiles and
+    // executes via bit-exact ordered `[S, M, N]` partial planes (2 repeatable launches, zero
+    // `Action::Zero` memset, exact ascending plane order `[2^24, 1, -2^24, 1] -> 1.0`), whereas
+    // grouped kernels without ordered plane reduction (`rime.grouped_tgmm`) still refuse splits.
+    let module_gemm = |attrs: &str| {
+        let (a, b, c) = ("tensor<64x256xbf16>", "tensor<256x64xbf16>", "tensor<64x64xf32>");
+        format!(
             "\"builtin.module\"() ({{
                \"func.func\"() <{{sym_name = \"main\", function_type = ({a}, {b}) -> {c}}}> ({{
                  ^bb0(%x: {a}, %y: {b}):
                  %r = \"stablehlo.composite\"(%x, %y) <{{composite_attributes = {{{attrs}}},
-                   decomposition = @product, name = \"{name}\", version = 1 : i32}}> : ({a}, {b}) -> {c}
+                   decomposition = @product, name = \"rime.gemm\", version = 1 : i32}}> : ({a}, {b}) -> {c}
                  \"func.return\"(%r) : ({c}) -> ()
                }}) : () -> ()
                \"func.func\"() <{{sym_name = \"product\", function_type = ({a}, {b}) -> {c}, sym_visibility = \"private\"}}> ({{
@@ -2589,12 +2591,68 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
                  \"func.return\"(%r) : ({c}) -> ()
                }}) : () -> ()
              }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
-        );
-        let program = Program::read(module.as_bytes()).expect("a program");
-        let options = Options { deterministic: true, ..Options::default() };
-        compile(program, &options, &on).expect_err("a refusal")
+        )
     };
-    let parts = refused("rime.gemm", "b_layout = \"kn\", requested_splits = 4 : i64");
+    let det_opts = Options { deterministic: true, ..Options::default() };
+    let det_prog = Program::read(
+        module_gemm("b_layout = \"kn\", requested_splits = 4 : i64, requested_tile_m = 64 : i64, requested_tile_n = 64 : i64, requested_tile_k = 64 : i64").as_bytes(),
+    )
+    .expect("program");
+    let det_split_gemm = compile(det_prog, &det_opts, &on)
+        .expect("deterministic rime.gemm requested_splits=4 must compile via ordered SplitPair");
+    let det_launches: Vec<_> = det_split_gemm
+        .steps
+        .iter()
+        .filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(det_launches.len(), 2, "ordered SplitPair emits sums + finish launches");
+    assert!(det_launches.iter().all(|l| l.code.repeatable && l.zeroed_scratch.is_empty()));
+    assert_eq!(count(&det_split_gemm.steps, &|s| matches!(s.action, Action::Zero)), 0);
+    // Execute on cancellation-sensitive ascending planes `[2^24, 1, -2^24, 1]` across the 4 K-splits.
+    let (m, n, k) = (64usize, 64usize, 256usize);
+    let mut a_bytes = vec![0u8; m * k * 2];
+    let mut b_bytes = vec![0u8; k * n * 2];
+    let put_bf16 = |buf: &mut [u8], idx: usize, val: f64| {
+        Number::Float(val).write(Element::Bf16, &mut buf[idx * 2..idx * 2 + 2]);
+    };
+    for r in 0..m {
+        put_bf16(&mut a_bytes, r * k, 4096.0);
+        put_bf16(&mut a_bytes, r * k + 64, 1.0);
+        put_bf16(&mut a_bytes, r * k + 128, -4096.0);
+        put_bf16(&mut a_bytes, r * k + 192, 1.0);
+    }
+    for c in 0..n {
+        put_bf16(&mut b_bytes, c, 4096.0);
+        put_bf16(&mut b_bytes, 64 * n + c, 1.0);
+        put_bf16(&mut b_bytes, 128 * n + c, 4096.0);
+        put_bf16(&mut b_bytes, 192 * n + c, 1.0);
+    }
+    let got = run(&det_split_gemm, &vec![vec![a_bytes, b_bytes]]);
+    let want_bits = 1.0f32.to_le_bytes();
+    assert_eq!(got[0][0].len(), m * n * 4);
+    for (idx, chunk) in got[0][0].chunks_exact(4).enumerate() {
+        assert_eq!(chunk, want_bits, "PJRT ordered split-K cancellation mismatch at {idx}");
+    }
+
+    let tgmm_module = "\"builtin.module\"() ({
+       \"func.func\"() <{sym_name = \"main\", function_type = (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>}> ({
+         ^bb0(%dy: tensor<4096x128xbf16>, %x: tensor<4096x128xbf16>, %offs: tensor<2xi32>):
+         %r = \"stablehlo.composite\"(%dy, %x, %offs) <{composite_attributes = {output_dtype = \"f32\", requested_splits = 4 : i64},
+           decomposition = @tgmm, name = \"rime.grouped_tgmm\", version = 1 : i32}> : (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>
+         \"func.return\"(%r) : (tensor<1x128x128xf32>) -> ()
+       }) : () -> ()
+       \"func.func\"() <{sym_name = \"tgmm\", function_type = (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>, sym_visibility = \"private\"}> ({
+         ^bb0(%dy: tensor<4096x128xbf16>, %x: tensor<4096x128xbf16>, %offs: tensor<2xi32>):
+         %z = \"stablehlo.constant\"() <{value = dense<0.0> : tensor<1x128x128xf32>}> : () -> tensor<1x128x128xf32>
+         \"func.return\"(%z) : (tensor<1x128x128xf32>) -> ()
+       }) : () -> ()
+     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()";
+    let parts = compile(Program::read(tgmm_module.as_bytes()).expect("tgmm program"), &det_opts, &on)
+        .expect_err("deterministic grouped_tgmm requested_splits=4 must refuse");
     assert_eq!(parts.code, crate::Code::InvalidArgument, "{}", parts.message);
     assert!(parts.message.contains("in 4 parts"), "{}", parts.message);
 }

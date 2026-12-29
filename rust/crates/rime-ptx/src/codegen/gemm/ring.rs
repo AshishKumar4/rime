@@ -2018,6 +2018,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     local_m: u32,
     local_n: u32,
     dense_split_k: bool,
+    out_ptr: &str,
     from_step_acc: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     smem_ep: Option<BlackwellWarpSmem>,
@@ -2073,7 +2074,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 req.output_dtype,
                 dense_split_k,
                 vec_red,
-                "%rd_out",
+                out_ptr,
                 acc_ptr,
                 element.stored,
                 "%r_arow",
@@ -2937,6 +2938,7 @@ struct WsTcgen05Config {
     b_kn_swz: Option<SwizzleMode>,
     is_gmm: bool,
     dense_split_k: bool,
+    ordered_planes: bool,
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
 }
@@ -3624,7 +3626,9 @@ fn build_ws_tcgen05_kernel(
                 body.push("add.u32 %r_kend, %r_kend, %r_kper;".into());
                 body.push("add.u32 %r_kend, %r_kend, %r_kstart;".into());
                 body.push("setp.ge.u32 %p_kempty, %r_kstart, %r_kend;".into());
-                body.push(format!("@%p_kempty bra L_{role}_NEXT;"));
+                if !(cfg.ordered_planes && role == "EP") {
+                    body.push(format!("@%p_kempty bra L_{role}_NEXT;"));
+                }
             } else {
                 body.push("mov.u32 %r_kstart, 0;".into());
                 body.push("mov.u32 %r_kend, %r_kt;".into());
@@ -4299,6 +4303,48 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("{done_lbl}:"));
     };
 
+    let ep_out_ptr = if cfg.ordered_planes {
+        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_sp;".into());
+        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("add.u64 %rd_plane_out, %rd_out, %rd_ep_off;".into());
+        "%rd_plane_out"
+    } else {
+        "%rd_out"
+    };
+    let ep_reduce = cfg.dense_split_k && !cfg.ordered_planes;
+    if cfg.ordered_planes {
+        // Empty split on ordered partial planes (`S > k_tiles` or dynamic `K`): directly store
+        // exact `0.0` into plane `%r_sp` without waiting on TMEM, so scratch requires no memset.
+        body.push("@!%p_kempty bra L_EP_NONEMPTY;".into());
+        body.push("@!%p_row_ok bra L_EP_NEXT;".into());
+        let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+        let z_chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16);
+        let z_regs: Vec<String> = (0..z_chunk).map(|c| format!("%f{c}")).collect();
+        for r in &z_regs {
+            body.push(format!("mov.f32 {r}, 0f00000000;"));
+        }
+        let z_chunks = ep_tile_n / z_chunk;
+        for ch in 0..z_chunks {
+            body.push(format!("add.u32 %r_gcol, %r_dcol, {};", ch * z_chunk));
+            emit_coalesced_row_stores(
+                &mut body,
+                &z_regs,
+                req.output_dtype,
+                false,
+                false,
+                ep_out_ptr,
+                element.stored,
+                "%r_gcol",
+                "%r_ldo",
+                &format!("OZ_{ch}"),
+            );
+        }
+        body.push("bra L_EP_NEXT;".into());
+        body.push("L_EP_NONEMPTY:".into());
+    }
+
     if has_step_scales {
         for c in 0..plan.tile_n {
             body.push(format!("mov.f32 %f_acc{c}, 0f00000000;"));
@@ -4445,7 +4491,8 @@ fn build_ws_tcgen05_kernel(
             cta_group,
             local_m,
             local_n,
-            cfg.dense_split_k,
+            ep_reduce,
+            ep_out_ptr,
             true,
             None,
             smem_ep,
@@ -4485,7 +4532,8 @@ fn build_ws_tcgen05_kernel(
             cta_group,
             local_m,
             local_n,
-            cfg.dense_split_k,
+            ep_reduce,
+            ep_out_ptr,
             false,
             cfg.tma_ep,
             smem_ep,
@@ -4598,7 +4646,7 @@ fn build_ws_tcgen05_kernel(
                 "%rd_tmap_b1", "%rd_tmap_w1", "%rd_b1", "%rd_w1", "%rd_wg1",
                 "%rd_w_stride", "%rd_off", "%rd_gath", "%rd_sfa", "%rd_sfb", "%rd_sfb_all",
                 "%rd_bias", "%rd_bias_all", "%rd_res", "%rd_acc_in", "%rd_b_col_s",
-                "%rd_b_col_all", "%rd_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
+                "%rd_b_col_all", "%rd_out", "%rd_plane_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
                 "%rd_ep_ptr", "%rd_ep_ptr0", "%rd_ep_ptr1", "%rd_ep_ptr2", "%rd_ep_ptr3",
                 "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_acc_ptr2", "%rd_acc_ptr3", "%rd_red_ptr", "%rd_st_tmp",
             ],
@@ -4677,6 +4725,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
     dense_split_k: bool,
+    ordered_planes: bool,
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     kernel_name: String,
@@ -4695,6 +4744,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
             b_kn_swz,
             is_gmm: false,
             dense_split_k,
+            ordered_planes,
             legacy_params,
             tma_ep,
         },
@@ -4798,6 +4848,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             b_kn_swz,
             is_gmm: true,
             dense_split_k: false,
+            ordered_planes: false,
             legacy_params: false,
             tma_ep: None,
         },

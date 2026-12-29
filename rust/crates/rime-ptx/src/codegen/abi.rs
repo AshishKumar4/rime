@@ -252,6 +252,10 @@ pub struct FormalScratchSpec {
     /// Whether this launch writes this scratch view. When `writes_output && !needs_initialized`,
     /// `protocol.rs` proves every byte in `[0, span)` is written.
     pub writes_output: bool,
+    /// Whether every byte in `[0, span)` is written at most once across all threads and clusters
+    /// (disjoint producer planes such as ordered Split-K). Requires `writes_output && !needs_initialized`;
+    /// `protocol.rs` proves neither cross-cluster nor intra-cluster writes overlap any byte.
+    pub unique_writes: bool,
 }
 
 impl FormalScratchSpec {
@@ -272,7 +276,14 @@ impl FormalScratchSpec {
             ],
             needs_initialized,
             writes_output,
+            unique_writes: false,
         }
+    }
+
+    /// Marks this uninitialized producer scratch as write-once across all threads and clusters.
+    pub const fn unique_writes(mut self) -> Self {
+        self.unique_writes = true;
+        self
     }
 
     /// Evaluates the exact required byte span of this scratch view for concrete launch operands,
@@ -545,6 +556,11 @@ impl FormalKernelAbi {
             if !s.needs_initialized && !s.writes_output {
                 return Err(format!(
                     "FormalKernelAbi scratch_specs[{i}] neither reads nor writes"
+                ));
+            }
+            if s.unique_writes && (!s.writes_output || s.needs_initialized) {
+                return Err(format!(
+                    "FormalKernelAbi scratch_specs[{i}].unique_writes requires writes_output && !needs_initialized"
                 ));
             }
             for factor in s.size_factors {
@@ -1140,7 +1156,9 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
         out.push(abi.scratch_specs.len() as u8);
         for s in &abi.scratch_specs {
             out.extend_from_slice(&s.min_align.to_le_bytes());
-            let flags = u8::from(s.needs_initialized) | (u8::from(s.writes_output) << 1);
+            let flags = u8::from(s.needs_initialized)
+                | (u8::from(s.writes_output) << 1)
+                | (u8::from(s.unique_writes) << 2);
             out.push(flags);
             for factor in s.size_factors {
                 match factor {
@@ -1588,7 +1606,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
                 for _ in 0..n_scratch {
                     let min_align = cur.read_u32()?;
                     let flags = cur.read_u8()?;
-                    if (flags >> 2) != 0 {
+                    if (flags >> 3) != 0 {
                         return Err(format!("unknown FormalScratchSpec flags {flags:#x}"));
                     }
                     let size_factors = [
@@ -1602,6 +1620,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
                         size_factors,
                         needs_initialized: (flags & 1) != 0,
                         writes_output: (flags & 2) != 0,
+                        unique_writes: (flags & 4) != 0,
                     });
                 }
                 scratches_starts.reserve(n_scratch);

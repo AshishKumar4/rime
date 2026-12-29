@@ -3089,6 +3089,7 @@ mod tests {
                 ],
                 needs_initialized: false,
                 writes_output: true,
+                unique_writes: false,
             }],
             allowed_aliases: Vec::new(),
             zeroed_ret_indices: Vec::new(),

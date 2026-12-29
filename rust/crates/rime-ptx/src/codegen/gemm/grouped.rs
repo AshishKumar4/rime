@@ -4122,7 +4122,7 @@ pub fn plan_grouped_gmm_called(
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
         crate::codegen::cost::DrainMode {
             elem_ops: spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
-            scratch: false,
+            pair: crate::codegen::cost::PairMode::Whole,
             inline_stores: hooks.epilogue_has_inline_stores(),
         },
         None,
@@ -4135,7 +4135,7 @@ pub fn plan_grouped_gmm_called(
     };
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
-    let bs_tag = if is_block_scaled_in || is_weight_only {
+    let bs_tag = if !matches!(req.scale_mode, GemmScaleMode::None) {
         format!("_{}", req.scale_mode.tag())
     } else {
         String::new()
@@ -4173,7 +4173,7 @@ pub fn plan_grouped_gmm_called(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4194,6 +4194,7 @@ pub fn plan_grouped_gmm_called(
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol(
@@ -6482,7 +6483,7 @@ fn plan_grouped_tgmm_internal(
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
         crate::codegen::cost::DrainMode {
             elem_ops: !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
-            scratch: false,
+            pair: crate::codegen::cost::PairMode::Whole,
             inline_stores: !is_sums && hooks.epilogue_has_inline_stores(),
         },
         None,
@@ -6524,7 +6525,7 @@ fn plan_grouped_tgmm_internal(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6548,6 +6549,7 @@ fn plan_grouped_tgmm_internal(
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol(
@@ -6810,6 +6812,7 @@ fn plan_grouped_tgmm_internal(
             ],
             needs_initialized: true,
             writes_output: true,
+            unique_writes: false,
         });
         Vec::new()
     } else {
@@ -7220,6 +7223,7 @@ fn plan_tgmm_pair<'a>(
         ],
         needs_initialized: true,
         writes_output: false,
+        unique_writes: false,
     }];
     let formal_abi = FormalKernelAbi {
         param_roles,
@@ -7292,6 +7296,7 @@ fn plan_tgmm_pair<'a>(
         sums_operands,
         finish_operands,
         scratch_bytes: tgmm_sums_bytes(req)?,
+        zero_scratch: true,
     };
     Ok(Some((pair, sums_spec, sums_hooks)))
 }
@@ -7315,12 +7320,12 @@ pub fn emit_grouped_tgmm_pair(
     let Some((pair, sums_spec, sums_hooks)) = plan_tgmm_pair(spec, facts, hooks)? else {
         return Ok(None);
     };
-    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
+    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, zero_scratch } = pair;
     let sums = emit_tgmm_from_planned(sums_spec, facts, sums_hooks, sums)?;
     let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
     let kernel = build_tgmm_finish(spec, hooks, threads_per_block, kernel_name, params);
     let finish = certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, 0, kernel, formal_abi)?;
-    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
+    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, zero_scratch }))
 }
 
 fn build_tgmm_finish(

@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::gemm_product_seconds;
+use rime_ptx::codegen::cost::{PairMode, gemm_product_seconds, gemm_product_seconds_mode};
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called, plan_grouped_tgmm_called,
@@ -21,7 +21,7 @@ use rime_ptx::codegen::gemm::grouped::{
 };
 use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
 use rime_ptx::codegen::gemm::persistent::{
-    Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
+    Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair_for,
 };
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -326,7 +326,7 @@ pub fn fuse_products(
             out.push(rep);
             continue;
         }
-        let (mut mm, require_hook) = match &node.op {
+        let (mm, require_hook) = match &node.op {
             Op::Dot(dims) => match match_dense_matmul(graph, node.id, dims) {
                 Some(mm) => (mm, false),
                 None => continue,
@@ -354,11 +354,6 @@ pub fn fuse_products(
             }
             _ => continue,
         };
-        // Where runs are to agree, a dense product sums its depth in one part; one that asks for more stays as it is.
-        if options.deterministic && mm.grouped.is_none() {
-            let Some(splits) = deterministic_splits(mm.controls.requested_splits) else { continue };
-            mm.controls.requested_splits = splits;
-        }
         if let Some(found) = try_fuse_matmul_inner(
             graph,
             index,
@@ -909,10 +904,7 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
     mm: &DenseMatmul,
     synthetic_a: PrologueCapture,
 ) -> Option<SyntheticGemmCandidate> {
-    let mut mm_adj = mm.clone();
-    if options.deterministic && mm_adj.grouped.is_none() {
-        mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
-    }
+    let mm_adj = mm.clone();
     try_fuse_matmul_inner(
         graph,
         index,
@@ -1051,7 +1043,6 @@ fn try_fuse_matmul_inner(
         let read_b = cb
             .filter(|_| !b_is_identity)
             .map(|b| Read { stored: b.root_stored, program: &b.hook.program });
-
         // When B has no prologue, absorb a private 2D `[1, 0]` or grouped 3D `[0, 2, 1]` weight
         // `Op::Transpose` by flipping `b_layout`, so post-product boundary fusion does not miss
         // transposed weights on GEMMs claimed by `rms_split_fusion` or `product_fusion`.
@@ -1083,7 +1074,11 @@ fn try_fuse_matmul_inner(
         };
 
         let try_plan = |plan_req: GemmPlanRequest, plan_b_kn: bool, plan_hooks: Hooks<'_>| {
-            plan_gemm_launch(target, plan_req, GemmLaunchOptions::plain(plan_b_kn), plan_hooks)
+            let opts = GemmLaunchOptions {
+                deterministic: options.deterministic,
+                ..GemmLaunchOptions::plain(plan_b_kn)
+            };
+            plan_gemm_launch(target, plan_req, opts, plan_hooks)
         };
 
         let acc_attempt = inplace_acc_slot.as_ref().and_then(|_| {
@@ -1091,7 +1086,7 @@ fn try_fuse_matmul_inner(
             let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
             try_plan(acc_req, eff_b_kn, acc_hooks).map(|planned| (acc_req, acc_hooks, planned, true))
         });
-        let Some((req, hooks, (fused_planned, fused_is_split), use_inplace_acc)) =
+        let Some((req, hooks, (fused_planned, fused_mode), use_inplace_acc)) =
             acc_attempt.or_else(|| {
                 let hook_hooks = Hooks {
                     epilogue: ce.map(|e| &e.hook.program),
@@ -1334,12 +1329,12 @@ fn try_fuse_matmul_inner(
 
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
-            let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, split)| {
-                let fused_s = gemm_product_seconds(
-                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, fused_is_split,
+            let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, bare_mode)| {
+                let fused_s = gemm_product_seconds_mode(
+                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, false, fused_mode,
                 ).ok()??;
-                let bare_s = gemm_product_seconds(
-                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), split,
+                let bare_s = gemm_product_seconds_mode(
+                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), false, bare_mode,
                 ).ok()??;
                 Some((fused_s - bare_s) - unfused_extra_s)
             });
@@ -1374,12 +1369,15 @@ fn try_fuse_matmul_inner(
             ("b_layout".to_owned(), AttrVal::Str(if eff_b_kn { "kn" } else { "nk" }.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
         ];
+        if options.deterministic && mm.grouped.is_none() {
+            attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+        }
         mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
         if use_inplace_acc {
             accumulate_in_place(&mut attrs);
         } else if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
-            let allows_raw_alias = fused_is_split
+            let allows_raw_alias = fused_mode.is_pair()
                 || fused_planned
                     .formal_abi
                     .param_roles
@@ -1766,7 +1764,6 @@ fn reuse_add_operand(
     let mut kept = Vec::with_capacity(attrs.len() + 2);
     let mut trailing = 0;
     let deterministic = name == "rime.gemm" && options.deterministic;
-    let mut splits = 0;
     for (key, value) in attrs {
         match (key.as_str(), value) {
             ("hook", _)
@@ -1780,10 +1777,7 @@ fn reuse_add_operand(
             ("prologue_a" | "prologue_b", AttrVal::Str(text)) => {
                 trailing += HookProgram::parse(text).ok()?.sides().len();
             }
-            ("requested_splits", AttrVal::I64(n)) if deterministic => {
-                splits = u32::try_from(*n).ok()?;
-                continue;
-            }
+            ("deterministic", _) if deterministic => continue,
             ("accurate", _) if options.accurate => continue,
             _ => {}
         }
@@ -1797,10 +1791,8 @@ fn reuse_add_operand(
     {
         return None;
     }
-    // Either representation can finish split FP32 sums by adding
-    // the operand. Keep the caller's split policy in both cases.
     if deterministic {
-        kept.push(("requested_splits".to_owned(), AttrVal::I64(deterministic_splits(splits)?.into())));
+        kept.push(("deterministic".to_owned(), AttrVal::Bool(true)));
     }
     if options.accurate {
         kept.push(("accurate".to_owned(), AttrVal::Bool(true)));
@@ -2192,6 +2184,7 @@ pub(crate) struct GemmLaunchOptions {
     pub(crate) round_pre_act: bool,
     pub(crate) first: bool,
     pub(crate) scatter: bool,
+    pub(crate) deterministic: bool,
 }
 
 impl GemmLaunchOptions {
@@ -2203,6 +2196,7 @@ impl GemmLaunchOptions {
             round_pre_act: false,
             first: false,
             scatter: false,
+            deterministic: false,
         }
     }
 }
@@ -2215,7 +2209,7 @@ pub(crate) fn plan_gemm_launch(
     req: GemmPlanRequest,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
-) -> Option<(PlannedGemmKernel, bool)> {
+) -> Option<(PlannedGemmKernel, PairMode)> {
     if hooks.lies(opts.b_kn).is_err() {
         return None;
     }
@@ -2230,7 +2224,7 @@ pub(crate) fn plan_gemm_launch(
                 gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
             )
             .ok()
-            .map(|p| (p, false))
+            .map(|p| (p, PairMode::Whole))
         }
         GemmKernelKind::GroupedTgmm => {
             let gspec = GroupedGemmSpec {
@@ -2239,20 +2233,33 @@ pub(crate) fn plan_gemm_launch(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_grouped_tgmm_pair(gspec, target, hooks) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
-                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, false)),
+                Ok(Some(pair)) => Some((pair.sums, PairMode::Atomic)),
+                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, PairMode::Whole)),
                 Err(_) => None,
             }
         }
         GemmKernelKind::Dense => {
-            let dense_spec = Stage4GemmSpec {
+            let mut dense_spec = Stage4GemmSpec {
                 target_sm: target.target_sm, req, b_kn: opts.b_kn, b_parts: opts.b_parts,
                 epilogue_scales: opts.epilogue_scales, input_tiled_scales: false,
                 round_pre_act: opts.round_pre_act,
             };
-            match plan_stage4_gemm_pair(dense_spec, target, hooks) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
-                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(|p| (p, false)),
+            match plan_stage4_gemm_pair_for(dense_spec, target, hooks, opts.deterministic) {
+                Ok(Some(pair)) => {
+                    let mode = pair.pair_mode();
+                    Some((pair.sums, mode))
+                }
+                Ok(None) => {
+                    if opts.deterministic {
+                        if dense_spec.req.requested_splits > 1 {
+                            return None;
+                        }
+                        dense_spec.req.requested_splits = 1;
+                    }
+                    plan_stage4_gemm_hooked(dense_spec, target, hooks)
+                        .ok()
+                        .map(|p| (p, PairMode::Whole))
+                }
                 Err(_) => None,
             }
         }
