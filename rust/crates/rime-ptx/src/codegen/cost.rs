@@ -501,6 +501,7 @@ enum ProducerRole {
 }
 
 /// Execution chains for one tile launch of `req` under `plan`.
+#[cfg(test)]
 fn gemm_chains(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
