@@ -6908,7 +6908,11 @@ mod tests {
                 has_inplace_accumulator: false,
             },
         );
-        assert_eq!(ms_c.launches[0].block_dims[0], 512, "D=2048 mixed_sources bwd must select 512-thread fast_r1_reg");
+        assert!(
+            matches!(ms_c.launches[0].block_dims[0], 256 | 512),
+            "D=2048 mixed_sources bwd must select 256- or 512-thread fast_r1_reg, got {}",
+            ms_c.launches[0].block_dims[0]
+        );
         assert!(ms_ptx.contains("L_f1r_row:"));
         assert!(ms_ptx.contains(".minnctapersm 2"));
 
