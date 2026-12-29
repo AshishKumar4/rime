@@ -2535,9 +2535,17 @@ fn gemm_work(
             0.0
         };
         // At 1 CTA/SM (`resident == 1`) on a DRAM-streaming kernel (`operands > l2_bytes`),
-        // each tile switch exposes cold-start DRAM latency without a peer CTA to overlap it.
+        // non-TMA, single-stage, or software-staged (`a_copied` / block-scaled) tiles expose
+        // cold-start DRAM latency on tile switches without a peer CTA or continuous TMA ring
+        // prefetch to overlap it.
+        let continuous_tma_ring = plan.persistent
+            && plan.uses_tma
+            && !a_copied
+            && !req.scale_mode.is_block_scaled()
+            && plan.stages >= 2;
         let cold_dram = if resident == 1
             && !reduced
+            && !continuous_tma_ring
             && let (Some(l2_cyc), Some(dram_cyc), Some(l2_b)) = (
                 pf.l2_near_hit_latency,
                 pf.dram_latency,
@@ -3813,7 +3821,9 @@ fn rank_dense_gemm_tiles_pass(
                 && plan.tile_m > tile_rows)
             || (req.requested_stages == 0 && bw_c1_ring_starved(plan))
             || (req.requested_tile_n == 0
-                && ((out_n >= 32 && plan.tile_n < 32) || (out_n >= 16 && plan.tile_n < 16)))
+                && ((out_n >= 64 && !req.scale_mode.is_weight_only() && plan.tile_n < 64)
+                    || (out_n >= 32 && plan.tile_n < 32)
+                    || (out_n >= 16 && plan.tile_n < 16)))
             || plan.tile_n > n_fit_cap
             || plan.tile_k > k_fit_cap
         {

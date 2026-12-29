@@ -14673,7 +14673,12 @@ mod tests {
         let (_, searched_h, _) =
             cheapest_gemm_request_for_layout(moe_req, &h100, (false, 1), GemmReads::NONE, |_, _| Ok(()))
                 .unwrap();
-        assert!(searched_h.tile_m == 64 && searched_h.tile_n >= 128);
+        assert!(
+            searched_h.tile_m == 64 && searched_h.tile_n >= 128,
+            "expected H100 MoE search tile_m==64, tile_n>=128, got ({}, {})",
+            searched_h.tile_m,
+            searched_h.tile_n
+        );
 
         // 3. Blackwell `local_m=64` and `local_m=128` Dense BF16 GEMMs use the warp-local
         // coalesced SMEM store path (`smem_bytes >= base + local_m * 32`) and match exact math.
