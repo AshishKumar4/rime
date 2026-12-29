@@ -3038,8 +3038,10 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         // Directly confirm untouched row 0 on rank 0 still equals `-seed_acc[0]` (never clobbered)
         // while landed row 5 on rank 0 reflects the double-hopped value (non-zero, != `-seed_acc[5]`).
         let r0: Vec<i32> = got_dev[0][0]
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect();
         for c in 0..cols {
             assert_eq!(r0[c], -seed_vals[c], "untouched row 0 col {c} must preserve negated seed_acc");

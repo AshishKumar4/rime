@@ -8535,7 +8535,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
 
     // 1. Explicit `Op::Composite("rime.batched_gemm")` (`f32`) -> `Reshape` -> `Convert(bf16|f16)`
     //    narrows directly into `rime.batched_gemm` with 0 `loops` launches and 0 workspace on B300
-    //    and H100, while non-plain epilogues (`relu`) retain their trailing cast.
+    //    and H100, while non-plain epilogues (`silu`) retain their trailing cast.
     let make_batched_composite = |seed: u64, epilogue: &str, dst: Element| -> Program {
         let mut m = Maker::new(seed);
         let a = m.param(Element::Bf16, &[4, 128, 256]);
@@ -8581,7 +8581,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         assert_eq!(dev.workspace, 0, "narrowed composite rime.batched_gemm must need 0 workspace");
     }
     {
-        let dev = compile(make_batched_composite(2073241, "relu", Element::Bf16), &Options::default(), &b300_1)
+        let dev = compile(make_batched_composite(2073241, "silu", Element::Bf16), &Options::default(), &b300_1)
             .expect("non-plain composite rime.batched_gemm compiles");
         let loop_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
         assert_eq!(loop_launches, 1, "non-plain epilogue composite rime.batched_gemm must retain its cast");
