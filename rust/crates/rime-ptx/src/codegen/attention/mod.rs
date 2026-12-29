@@ -7759,16 +7759,24 @@ fn build_blackwell_tcgen05_attn_kernel(
             }
         }
     } else {
+        let gate_mutates = spec.surface.gate.is_some() && !spec.writes_partials();
         for chunk in 0..o_chunks {
+            let need_zero_skip = (!carried || skip_dead_warps)
+                && ((gate_mutates && chunk > 0) || (persistent && skip_dead_warps && chunk == 0));
+            let skip_lbl = if need_zero_skip {
+                format!("L_SM_ZERO_O_{chunk}")
+            } else {
+                format!("L_SM_STORE_O_{chunk}")
+            };
             // Without a tile of keys the output holds nothing, unless a carried sum of values is there.
             if !carried {
-                body.push(format!("@%p_first_kv bra L_SM_STORE_O_{chunk};"));
+                body.push(format!("@%p_first_kv bra {skip_lbl};"));
             }
             if skip_dead_warps {
                 if persistent && chunk + 1 == o_chunks {
                     body.push(format!("@!%p_warp_active bra L_SM_O_REL_{chunk};"));
                 } else {
-                    body.push(format!("@!%p_warp_active bra L_SM_STORE_O_{chunk};"));
+                    body.push(format!("@!%p_warp_active bra {skip_lbl};"));
                 }
             }
             body.extend([
@@ -7783,9 +7791,14 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "bar.warp.sync 0xffffffff;".into(),
                     format!("@%p_l0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {o_empty_off}];"),
                 ]);
-                if skip_dead_warps {
-                    body.push(format!("@!%p_warp_active bra L_SM_STORE_O_{chunk};"));
+                if skip_dead_warps && need_zero_skip {
+                    body.push(format!("@!%p_warp_active bra {skip_lbl};"));
                 }
+            }
+            if need_zero_skip {
+                body.push(format!("bra L_SM_STORE_O_{chunk};"));
+                body.push(format!("{skip_lbl}:"));
+                body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
             }
             body.push(format!("L_SM_STORE_O_{chunk}:"));
             for i in 0..16 {
