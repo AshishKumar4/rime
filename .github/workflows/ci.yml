@@ -202,6 +202,7 @@ jobs:
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
+          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_processes.py "$target/release/librime_pjrt_host.so"
 
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
