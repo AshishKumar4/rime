@@ -74,14 +74,24 @@ pub(crate) fn blackwell_dense_a_zero_bytes_per_cta(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
 ) -> u32 {
-    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        || !req.kind.is_dense()
-        || !plan.uses_tma
-    {
+    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) || !plan.uses_tma {
         return 0;
     }
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let local_m = plan.tile_m / cta_div;
+    let a_copied = matches!(req.kind, GemmKernelKind::GroupedGmm)
+        && matches!(req.gather_mode, GemmGatherMode::GatheredRows)
+        && !super::plan::blackwell_gmm_a_gather4(*req, *plan);
+    if a_copied {
+        return req
+            .dtype
+            .checked_tile_bytes(local_m.saturating_mul(plan.tile_k))
+            .unwrap_or(0)
+            .saturating_mul(plan.stages);
+    }
+    if !req.kind.is_dense() {
+        return 0;
+    }
     let a_box_rows = dense_a_box_rows(req, plan);
     if a_box_rows >= local_m {
         return 0;
