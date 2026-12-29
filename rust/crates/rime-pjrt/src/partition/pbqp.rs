@@ -194,13 +194,14 @@ impl Choices {
         (taken, certain)
     }
 
-    /// Takes out the pairs whose cost is a sum of what each costs, as it is where one has no other choice.
+    /// Takes out the pairs whose cost is a sum of what each costs. Every stored pair has at least
+    /// two choices on both sides (`pair` folds singleton endpoints directly into `own`).
     fn part(&mut self) {
         for ((a, b), costs) in std::mem::take(&mut self.pairs) {
             let first = costs.at(0, 0);
             let sum = |row: usize, column: usize| costs.at(row, 0) + (costs.at(0, column) - first);
-            let apart = (0..costs.rows).all(|row| {
-                (0..costs.cols).all(|column| costs.cols == 1 || row == 0 || costs.at(row, column) == sum(row, column))
+            let apart = (1..costs.rows).all(|row| {
+                (0..costs.cols).all(|column| costs.at(row, column) == sum(row, column))
             });
             if apart {
                 self.cost(a, |row| costs.at(row, 0));
@@ -213,7 +214,10 @@ impl Choices {
 
     /// Takes out what `one` and `other` cost together, by the choice of `one` first.
     fn take(&mut self, one: usize, other: usize) -> Costs {
-        let mut costs = self.pairs.remove(&(one.min(other), one.max(other))).unwrap_or_default();
+        let mut costs = self
+            .pairs
+            .remove(&(one.min(other), one.max(other)))
+            .expect("neighbor edge present in pairs");
         if one > other {
             costs.transposed = true;
         }
@@ -257,26 +261,41 @@ mod tests {
             let count = 1 + below(6);
             let mut choices = Choices::default();
             let sizes: Vec<usize> = (0..count).map(|_| 1 + below(3)).collect();
-            for size in &sizes {
-                let own = (0..*size).map(|nth| if nth > 0 && below(5) == 0 { f64::INFINITY } else { below(9) as f64 });
-                choices.add(own);
+            let mut orig_own: Vec<Vec<f64>> = Vec::with_capacity(count);
+            for &size in &sizes {
+                let own: Vec<f64> =
+                    (0..size).map(|nth| if nth > 0 && below(5) == 0 { f64::INFINITY } else { below(9) as f64 }).collect();
+                choices.add(own.iter().copied());
+                orig_own.push(own);
             }
+            let mut orig_pairs: Vec<(usize, usize, Vec<f64>)> = Vec::new();
             for _ in 0..below(2 * count) {
                 let (a, b) = (below(count), below(count));
                 if a != b {
-                    let costs: Vec<f64> = (0..9).map(|_| below(9) as f64).collect();
-                    choices.pair(a, b, |a, b| costs[3 * a + b]);
+                    let (rows, cols) = (sizes[a], sizes[b]);
+                    let matrix: Vec<f64> = (0..rows * cols).map(|_| below(9) as f64).collect();
+                    choices.pair(a, b, |ra, cb| matrix[ra * cols + cb]);
+                    orig_pairs.push((a, b, matrix));
                 }
             }
+            let oracle_total = |taken: &[usize]| -> f64 {
+                let own: f64 = orig_own.iter().zip(taken).map(|(o, &c)| o[c]).sum();
+                let pairs: f64 = orig_pairs
+                    .iter()
+                    .map(|(a, b, m)| m[taken[*a] * sizes[*b] + taken[*b]])
+                    .sum();
+                own + pairs
+            };
             let mut every = vec![Vec::new()];
             for size in &sizes {
                 every = every.iter().flat_map(|taken: &Vec<usize>| {
                     (0..*size).map(|choice| [&taken[..], &[choice]].concat()).collect::<Vec<_>>()
                 }).collect();
             }
-            let least = every.iter().map(|taken| choices.total(taken)).fold(f64::INFINITY, f64::min);
+            let least = every.iter().map(|taken| oracle_total(taken)).fold(f64::INFINITY, f64::min);
             let (taken, is_certain) = choices.clone().solve();
-            let cost = choices.total(&taken);
+            let cost = oracle_total(&taken);
+            assert_eq!(choices.total(&taken), cost, "Choices::total diverged from independent oracle");
             assert_eq!(choices.solve_and_total(), (taken.clone(), cost));
             assert!(cost.is_finite() && cost >= least && (!is_certain || cost == least), "{cost} {least} {choices:?}");
             certain += usize::from(is_certain);
@@ -285,12 +304,24 @@ mod tests {
         // It is no use if it seldom is sure, or seldom right where it is not.
         assert!(certain > 1500 && best > 1900, "{certain} {best}");
 
-        // Singleton endpoint paired with an infinite option on choice 0 must fold directly without
-        // producing `INFINITY - INFINITY = NaN` and pick the finite option cleanly.
-        let mut single = Choices::default();
-        let a = single.add([0.0]);
-        let b = single.add([1.0, 2.0]);
-        single.pair(a, b, |_, col| if col == 0 { f64::INFINITY } else { 3.0 });
-        assert_eq!(single.solve_and_total(), (vec![0, 1], 5.0));
+        // Explicit asymmetric reversed-endpoint (`a > b`, `len_a != len_b`), repeated singleton
+        // edges, and singleton + `INFINITY` witnesses checked against independent hand totals.
+        let mut asym = Choices::default();
+        let n0 = asym.add([0.0, 0.0]); // 2 choices
+        let n1 = asym.add([0.0, 0.0, 0.0]); // 3 choices
+        let n2 = asym.add([1.0]); // singleton
+        // Reversed asymmetric pair (n1=3 > n0=2): minimum is (n1=2, n0=1) -> cost 1.0.
+        let m10 = [
+            10.0, 9.0, // n1 = 0, n0 = 0..2
+            8.0, 7.0,  // n1 = 1, n0 = 0..2
+            6.0, 1.0,  // n1 = 2, n0 = 0..2
+        ];
+        asym.pair(n1, n0, |r1, c0| m10[r1 * 2 + c0]);
+        // Repeated singleton edges on n2 (both directions) plus INFINITY on n0=0.
+        asym.pair(n2, n0, |_, c0| if c0 == 0 { f64::INFINITY } else { 2.0 });
+        asym.pair(n0, n2, |c0, _| if c0 == 1 { 3.0 } else { 0.0 });
+        asym.pair(n1, n2, |r1, _| [5.0, 4.0, 0.5][r1]);
+        // Expected optimum: n0=1, n1=2, n2=0 => own(1.0) + m10(1.0) + 2.0 + 3.0 + 0.5 = 7.5.
+        assert_eq!(asym.solve_and_total(), (vec![1, 2, 0], 7.5));
     }
 }

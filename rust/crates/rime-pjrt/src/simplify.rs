@@ -10,14 +10,26 @@ use std::rc::Rc;
 
 use crate::Error;
 use crate::eval::{self, Alone, Bytes};
+use crate::exchange::Exchange;
 use crate::flat::rename;
 use crate::number::{Element, Number};
 use crate::program::{
     Along, Binary, Compare, Dot, Gather, Grouped, Literal, Node, Op, Program, Scatter, Setting, Shape, Space, Unary,
     Value,
 };
-use crate::sharding::Sharding;
+use crate::sharding::{Axis, Sharding};
 use rime_xla::loops::Pass;
+
+/// Compact structural ID for an interned [`BodyKey`] (avoids re-hashing/comparing sub-bodies on
+/// every CSE table lookup and prevents exponential blowup on multi-level call DAGs).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BodyKeyId(usize);
+
+#[derive(Default)]
+struct BodyInterner {
+    by_body: HashMap<usize, BodyKeyId>,
+    interned: HashMap<BodyKey, BodyKeyId>,
+}
 
 /// Structured CSE key replacing `format!("{op:?}")` string allocations.
 #[derive(PartialEq, Eq, Hash)]
@@ -61,48 +73,56 @@ struct BodyKey {
     results: Vec<BodyVal>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum UnitOp {
+    Select, Clamp, Fma, Convert, Bitcast, BitcastBytes, Reshape,
+    DynamicSlice, DynamicUpdateSlice, PartitionId, Same, Barrier, After,
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum OpKey {
+    Unit(UnitOp),
     Constant(Literal),
     Iota(usize),
     Unary(Unary),
     Binary(Binary),
     Compare(Compare),
     Order(Compare),
-    Select,
-    Clamp,
-    Fma,
-    Convert,
-    Bitcast,
-    BitcastBytes,
     Broadcast(Vec<usize>),
-    Reshape,
     Transpose(Vec<usize>),
     Slice(Vec<u64>, Vec<u64>),
     Concatenate(usize),
     Pad(Vec<i64>, Vec<u64>),
     Reverse(Vec<usize>),
-    DynamicSlice,
-    DynamicUpdateSlice,
     Gather(Gather),
     Scatter(Scatter),
-    Sort(usize, Rc<BodyKey>),
-    Merge(Pass, Rc<BodyKey>),
+    Sort(usize, BodyKeyId),
+    Merge(Pass, BodyKeyId),
     Dot(Dot),
     Grouped(Grouped),
-    Reduce(Vec<usize>, Rc<BodyKey>),
+    Reduce(Vec<usize>, BodyKeyId),
     Composite {
         name: String,
         version: u32,
         attrs: Vec<(String, SettingKey)>,
-        body: Rc<BodyKey>,
+        body: BodyKeyId,
     },
+    While(usize, usize, BodyKeyId, BodyKeyId),
+    Case(Vec<usize>, Vec<BodyKeyId>),
+    Manual {
+        body_id: usize,
+        body: BodyKeyId,
+        inputs: Vec<Sharding>,
+        outputs: Vec<Sharding>,
+        manual: Vec<Axis>,
+    },
+    Exchange(Exchange),
     Place(Space),
     Constrain(Sharding),
-    PartitionId,
-    Same,
     Call(usize),
-    Opaque(String, Vec<Rc<BodyKey>>),
+    Send(i64),
+    Recv(i64),
+    Unknown(String),
 }
 
 /// What makes two nodes of one body alike: what they do, their bodies by what those compute, of
@@ -778,7 +798,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let bit_observed = bit_observed_values(&nodes, &program.bodies[body].results);
         let mut kept = Vec::with_capacity(nodes.len());
         let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
-        let mut body_cache: HashMap<usize, Rc<BodyKey>> = HashMap::new();
+        let mut bodies = BodyInterner::default();
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut converts: HashMap<Value, Value> = HashMap::new();
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
@@ -1306,7 +1326,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     }
                     known.insert(v, literal.clone());
                 }
-                if let Some(key) = key(program, &node, &mut body_cache, &mut transfers_cache) {
+                if let Some(key) = key(program, &node, &mut bodies, &mut transfers_cache) {
                     if let Some(first) = seen.get(&key) {
                         for (&from, &to) in node.results.iter().zip(first.iter()) {
                             record_same(from, to, &mut same, &mut order_dependent);
@@ -1705,7 +1725,7 @@ pub(crate) fn is_same_bytes(op: &Op, src: &Shape, dst: &Shape) -> bool {
 fn key(
     program: &Program,
     node: &Node,
-    body_cache: &mut HashMap<usize, Rc<BodyKey>>,
+    bodies: &mut BodyInterner,
     transfers_cache: &mut HashMap<usize, bool>,
 ) -> Option<Key> {
     let own = matches!(
@@ -1733,13 +1753,13 @@ fn key(
         }
     }
     let results = node.results.iter().map(|value| program.values[*value].clone()).collect();
-    let op = op_key(program, &node.op, body_cache);
+    let op = op_key(program, &node.op, bodies);
     Some(Key { op, operands: node.operands.clone(), captures: node.captures.clone(), results })
 }
 
-/// Structured, allocation-minimal op key matching `what`/`body_text` equivalence while memoizing
-/// sub-body structure per `body` within the current enclosing body.
-fn op_key(program: &Program, op: &Op, body_cache: &mut HashMap<usize, Rc<BodyKey>>) -> OpKey {
+/// Exhaustive, `format!`-free op key matching `what`/`body_text` equivalence while interning
+/// sub-body structure into compact `BodyKeyId`s.
+fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
     match op {
         Op::Constant(literal) => OpKey::Constant(literal.clone()),
         Op::Iota { dim } => OpKey::Iota(*dim),
@@ -1747,50 +1767,70 @@ fn op_key(program: &Program, op: &Op, body_cache: &mut HashMap<usize, Rc<BodyKey
         Op::Binary(b) => OpKey::Binary(*b),
         Op::Compare(c) => OpKey::Compare(*c),
         Op::Order(c) => OpKey::Order(*c),
-        Op::Select => OpKey::Select,
-        Op::Clamp => OpKey::Clamp,
-        Op::Fma => OpKey::Fma,
-        Op::Convert => OpKey::Convert,
-        Op::Bitcast => OpKey::Bitcast,
-        Op::BitcastBytes => OpKey::BitcastBytes,
+        Op::Select => OpKey::Unit(UnitOp::Select),
+        Op::Clamp => OpKey::Unit(UnitOp::Clamp),
+        Op::Fma => OpKey::Unit(UnitOp::Fma),
+        Op::Convert => OpKey::Unit(UnitOp::Convert),
+        Op::Bitcast => OpKey::Unit(UnitOp::Bitcast),
+        Op::BitcastBytes => OpKey::Unit(UnitOp::BitcastBytes),
         Op::Broadcast { dims } => OpKey::Broadcast(dims.clone()),
-        Op::Reshape => OpKey::Reshape,
+        Op::Reshape => OpKey::Unit(UnitOp::Reshape),
         Op::Transpose { dims } => OpKey::Transpose(dims.clone()),
         Op::Slice { start, stride } => OpKey::Slice(start.clone(), stride.clone()),
         Op::Concatenate { dim } => OpKey::Concatenate(*dim),
         Op::Pad { low, interior } => OpKey::Pad(low.clone(), interior.clone()),
         Op::Reverse { dims } => OpKey::Reverse(dims.clone()),
-        Op::DynamicSlice => OpKey::DynamicSlice,
-        Op::DynamicUpdateSlice => OpKey::DynamicUpdateSlice,
+        Op::DynamicSlice => OpKey::Unit(UnitOp::DynamicSlice),
+        Op::DynamicUpdateSlice => OpKey::Unit(UnitOp::DynamicUpdateSlice),
         Op::Gather(g) => OpKey::Gather(g.clone()),
         Op::Scatter(s) => OpKey::Scatter(s.clone()),
-        Op::Sort { dim, body } => OpKey::Sort(*dim, body_key(program, *body, body_cache)),
-        Op::Merge { body, pass } => OpKey::Merge(*pass, body_key(program, *body, body_cache)),
+        Op::Sort { dim, body } => OpKey::Sort(*dim, body_key(program, *body, bodies)),
+        Op::Merge { body, pass } => OpKey::Merge(*pass, body_key(program, *body, bodies)),
         Op::Dot(d) => OpKey::Dot(d.clone()),
         Op::Grouped(g) => OpKey::Grouped(*g),
-        Op::Reduce { dims, body } => OpKey::Reduce(dims.clone(), body_key(program, *body, body_cache)),
+        Op::Reduce { dims, body } => OpKey::Reduce(dims.clone(), body_key(program, *body, bodies)),
+        Op::While { condition, body } => OpKey::While(
+            *condition,
+            *body,
+            body_key(program, *condition, bodies),
+            body_key(program, *body, bodies),
+        ),
+        Op::Case { bodies: arms } => {
+            let ids = arms.iter().map(|&b| body_key(program, b, bodies)).collect();
+            OpKey::Case(arms.clone(), ids)
+        }
+        Op::Call { function } => OpKey::Call(*function),
         Op::Composite(c) => OpKey::Composite {
             name: c.name.clone(),
             version: c.version,
             attrs: c.attrs.iter().map(|(k, v)| (k.clone(), SettingKey::from(v))).collect(),
-            body: body_key(program, program.functions[c.function].body, body_cache),
+            body: body_key(program, program.functions[c.function].body, bodies),
         },
+        Op::Same => OpKey::Unit(UnitOp::Same),
+        Op::Barrier => OpKey::Unit(UnitOp::Barrier),
         Op::Place(space) => OpKey::Place(*space),
         Op::Constrain(sharding) => OpKey::Constrain(sharding.clone()),
-        Op::PartitionId => OpKey::PartitionId,
-        Op::Same => OpKey::Same,
-        Op::Call { function } => OpKey::Call(*function),
-        other => {
-            let sub = other.bodies().into_iter().map(|b| body_key(program, b, body_cache)).collect();
-            OpKey::Opaque(format!("{other:?}"), sub)
-        }
+        Op::Manual { body, inputs, outputs, manual } => OpKey::Manual {
+            body_id: *body,
+            body: body_key(program, *body, bodies),
+            inputs: inputs.clone(),
+            outputs: outputs.clone(),
+            manual: manual.clone(),
+        },
+        Op::Exchange(ex) => OpKey::Exchange(ex.clone()),
+        Op::PartitionId => OpKey::Unit(UnitOp::PartitionId),
+        Op::After => OpKey::Unit(UnitOp::After),
+        Op::Send { channel } => OpKey::Send(*channel),
+        Op::Recv { channel } => OpKey::Recv(*channel),
+        Op::Unknown(name) => OpKey::Unknown(name.clone()),
     }
 }
 
-/// Structural key of `body`: its values by where they are defined in it, captured values by ID.
-fn body_key(program: &Program, body_id: usize, body_cache: &mut HashMap<usize, Rc<BodyKey>>) -> Rc<BodyKey> {
-    if let Some(cached) = body_cache.get(&body_id) {
-        return Rc::clone(cached);
+/// Interns the structural key of `body_id` (values by local definition order, captured values by
+/// ID) into a compact collision-checked [`BodyKeyId`].
+fn body_key(program: &Program, body_id: usize, bodies: &mut BodyInterner) -> BodyKeyId {
+    if let Some(&id) = bodies.by_body.get(&body_id) {
+        return id;
     }
     let body = &program.bodies[body_id];
     let mut names: HashMap<Value, usize> = HashMap::with_capacity(body.args.len() + body.nodes.len());
@@ -1807,7 +1847,7 @@ fn body_key(program: &Program, body_id: usize, body_cache: &mut HashMap<usize, R
             .chain(&node.captures)
             .map(|&v| names.get(&v).copied().map_or(BodyVal::Around(v), BodyVal::Local))
             .collect();
-        let op = op_key(program, &node.op, body_cache);
+        let op = op_key(program, &node.op, bodies);
         let mut result_shapes = Vec::with_capacity(node.results.len());
         for &result in &node.results {
             names.insert(result, names.len());
@@ -1820,9 +1860,11 @@ fn body_key(program: &Program, body_id: usize, body_cache: &mut HashMap<usize, R
         .iter()
         .map(|&v| names.get(&v).copied().map_or(BodyVal::Around(v), BodyVal::Local))
         .collect();
-    let built = Rc::new(BodyKey { arg_shapes, nodes, results });
-    body_cache.insert(body_id, Rc::clone(&built));
-    built
+    let built = BodyKey { arg_shapes, nodes, results };
+    let next_id = BodyKeyId(bodies.interned.len());
+    let id = *bodies.interned.entry(built).or_insert(next_id);
+    bodies.by_body.insert(body_id, id);
+    id
 }
 
 /// Whether `op` computes each output element purely from the same-coordinate elements of its operands.
