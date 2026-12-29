@@ -10948,7 +10948,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
         by: None,
         unique: true,
     });
-    let kv_out = m.op(0, scatter_op, &[kv_in, kv_idx, k_rot], (Element::Bf16, &[2, hk, 4, 8, d]));
+    let kv_out = m.op(0, scatter_op.clone(), &[kv_in, kv_idx, k_rot], (Element::Bf16, &[2, hk, 4, 8, d]));
 
     // 3. Donated in-place residual add `res_in + Concat(q_hi, q_lo)` (tests disjoint 2-part `can_update`).
     let r_lo = m.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[q_in], (Element::Bf16, &[t, hq, half]));
@@ -11272,23 +11272,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let dk_hi = md.op(0, Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] }, &[dk], (Element::Bf16, &[t, hk, half]));
     let dk_neg = md.op(0, Op::Unary(Unary::Negate), &[dk_hi], (Element::Bf16, &[t, hk, half]));
     let dk_cat = md.op(0, Op::Concatenate { dim: 2 }, &[dk_neg, dk_lo], (Element::Bf16, &[t, hk, d]));
-    let dkv_out = md.op(
-        0,
-        Op::Scatter(Scatter {
-            to: vec![
-                Along { size: 1, at: None, start: Some(0) },
-                Along { size: hk, at: Some(1), start: None },
-                Along { size: 1, at: None, start: Some(1) },
-                Along { size: 1, at: None, start: Some(2) },
-                Along { size: d, at: Some(2), start: None },
-            ],
-            starts: vec![Some(0), None],
-            by: None,
-            unique: true,
-        }),
-        &[dkv, dstarts, dk_cat],
-        (Element::Bf16, &[2, hk, 4, 8, d]),
-    );
+    let dkv_out = md.op(0, scatter_op, &[dkv, dstarts, dk_cat], (Element::Bf16, &[2, hk, 4, 8, d]));
     let dprog = md.returns(&[dq_out, dkv_out]);
     let dcompiled = compile(dprog.clone(), &opts, &b300).expect("compile decode 3-way concat scatter");
     dcompiled.program.clone().checked().expect("decode prog checked");
@@ -11332,15 +11316,16 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
 
     // 5-operand aligned innermost Concat -> Convert splits directly into 5 select-free parts,
     // whereas 3-operand unaligned Concat([3, 5, 120]) -> Negate stays a 3-part root + consumer.
+    // Use `64` / `32` rows so vectorized step counts exceed `BLOCK` (256) and stay `Doing::Loops`.
     let mut mn = Maker::new(42103);
-    let p5: Vec<Value> = (0..5).map(|_| mn.param(Element::Bf16, &[8, 8])).collect();
-    let c5 = mn.op(0, Op::Concatenate { dim: 1 }, &p5, (Element::Bf16, &[8, 40]));
-    let o5 = mn.op(0, Op::Convert, &[c5], (Element::F32, &[8, 40]));
-    let u0 = mn.param(Element::Bf16, &[4, 3]);
-    let u1 = mn.param(Element::Bf16, &[4, 5]);
-    let u2 = mn.param(Element::Bf16, &[4, 120]);
-    let c3_unaligned = mn.op(0, Op::Concatenate { dim: 1 }, &[u0, u1, u2], (Element::Bf16, &[4, 128]));
-    let o3_unaligned = mn.op(0, Op::Unary(Unary::Negate), &[c3_unaligned], (Element::Bf16, &[4, 128]));
+    let p5: Vec<Value> = (0..5).map(|_| mn.param(Element::Bf16, &[64, 8])).collect();
+    let c5 = mn.op(0, Op::Concatenate { dim: 1 }, &p5, (Element::Bf16, &[64, 40]));
+    let o5 = mn.op(0, Op::Convert, &[c5], (Element::F32, &[64, 40]));
+    let u0 = mn.param(Element::Bf16, &[32, 3]);
+    let u1 = mn.param(Element::Bf16, &[32, 5]);
+    let u2 = mn.param(Element::Bf16, &[32, 120]);
+    let c3_unaligned = mn.op(0, Op::Concatenate { dim: 1 }, &[u0, u1, u2], (Element::Bf16, &[32, 128]));
+    let o3_unaligned = mn.op(0, Op::Unary(Unary::Negate), &[c3_unaligned], (Element::Bf16, &[32, 128]));
     let nprog = mn.returns(&[o5, o3_unaligned]);
     let ncompiled = compile(nprog.clone(), &opts, &b300).expect("compile n-way concat prog");
     ncompiled.program.clone().checked().expect("n-way prog checked");
@@ -11356,12 +11341,12 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
                     .filter(|n| matches!(n, rime_xla::loops::Node::Select(..)))
                     .count();
                 assert_eq!(selects, 0, "neither aligned 5-way split nor unaligned 3-way root may emit Select");
-                if part.dims.as_slice() == [8, 8]
+                if part.dims.as_slice() == [64, 8]
                     && part.stores.iter().any(|s| loops.outputs[s.output].ty == rime_xla::loops::Ty::F32)
                 {
                     split5_f32_parts += 1;
                 }
-                if matches!(part.dims.as_slice(), [4, 3] | [4, 5] | [4, 120]) {
+                if matches!(part.dims.as_slice(), [32, 3] | [32, 5] | [32, 120]) {
                     unaligned_root_parts += 1;
                 }
             }
@@ -11370,11 +11355,11 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     assert_eq!(split5_f32_parts, 5, "5-operand aligned innermost Concat must split into 5 select-free F32 parts");
     assert_eq!(unaligned_root_parts, 3, "3-operand unaligned Concat must materialize cleanly as a 3-part root");
     let ninputs: Vec<Vec<u8>> = (0..5)
-        .map(|k| pack_bf16(&(0..64).map(|i| (k * 64 + i) as f32 * 0.25).collect::<Vec<_>>()))
+        .map(|k| pack_bf16(&(0..512).map(|i| ((k * 512 + i) % 37) as f32 * 0.25).collect::<Vec<_>>()))
         .chain([
-            pack_bf16(&(0..12).map(|i| i as f32 + 1.0).collect::<Vec<_>>()),
-            pack_bf16(&(0..20).map(|i| -(i as f32) * 0.5).collect::<Vec<_>>()),
-            pack_bf16(&(0..480).map(|i| ((i % 19) as f32) * 0.125).collect::<Vec<_>>()),
+            pack_bf16(&(0..96).map(|i| (i % 17) as f32 + 1.0).collect::<Vec<_>>()),
+            pack_bf16(&(0..160).map(|i| -((i % 23) as f32) * 0.5).collect::<Vec<_>>()),
+            pack_bf16(&(0..3840).map(|i| ((i % 19) as f32) * 0.125).collect::<Vec<_>>()),
         ])
         .collect();
     let nhost = compile(nprog, &opts, &Target::default()).expect("compile n-way host");

@@ -704,10 +704,16 @@ pub struct PoolHeld {
     pub reserved_most: u64,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub(crate) struct EventPool {
     blocking: Mutex<Vec<Owned<Event>>>,
     non_blocking: Mutex<Vec<Owned<Event>>>,
+}
+
+impl std::fmt::Debug for EventPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventPool").finish_non_exhaustive()
+    }
 }
 
 impl EventPool {
