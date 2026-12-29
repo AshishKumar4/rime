@@ -4098,7 +4098,7 @@ mod tests {
                         has_inplace_accumulator: false,
                     };
                     assert!(
-                        matches!(plan_region(&standalone_req(false)).unwrap(), PlanOutcome::Declined(_)),
+                        matches!(plan_region(&standalone_req(false)).unwrap(), PlanOutcome::Reference(_)),
                         "standalone plain BF16 rime.gemm must defer to XLA on sm_103a"
                     );
                     assert!(
