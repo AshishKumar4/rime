@@ -2022,8 +2022,8 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         compile_admitted_replacement(target, rep);
     }
 
-    // 3. `StepScales1x128` (`scale_mode="1x128"`) `rime.grouped_tgmm` + dead F32 `dW_acc += dW` ->
-    //    native in-place `accumulate=true` preserving `scale_mode="1x128"` and `[dY, X, off, sfa, sfb, acc]`.
+    // 3. `StepScales1x128` (`scale_mode="step128"`) `rime.grouped_tgmm` + dead F32 `dW_acc += dW` ->
+    //    native in-place `accumulate=true` preserving `scale_mode="step128"` and `[dY, X, off, sfa, sfb, acc]`.
     {
         let mut g = Graph::default();
         let dy = add_param(&mut g, 0, Shape::new(FusionDtype::F8E4M3Fn, [256, 256]));
@@ -2034,7 +2034,7 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         let acc = add_param(&mut g, 5, Shape::new(FusionDtype::F32, [4, 256, 512]));
         let dw = add_tgmm(
             &mut g,
-            vec![("scale_mode".into(), AttrVal::Str("1x128".into()))],
+            vec![("scale_mode".into(), AttrVal::Str("step128".into()))],
             vec![dy, x, off, sfa, sfb],
             FusionDtype::F32,
             [4, 256, 512],
@@ -2043,10 +2043,10 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         g.outputs = vec![sum];
 
         let plan = rewrite_graph_admitted(&g, target, &no_cost)
-            .expect("tgmm 1x128 + inplace accumulate");
+            .expect("tgmm step128 + inplace accumulate");
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
-        assert!(rep.attrs.iter().any(|(k, v)| k == "scale_mode" && *v == AttrVal::Str("1x128".into())));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "scale_mode" && *v == AttrVal::Str("step128".into())));
         assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
         assert!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
         assert_eq!(

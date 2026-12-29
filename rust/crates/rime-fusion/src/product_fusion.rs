@@ -389,31 +389,6 @@ fn epilogue_standalone_cost(
     (boundary_saved_bytes, severed_bytes, net_eliminated_kernels)
 }
 
-/// Returns unfused standalone epilogue time (seconds) saved by absorbing `epi` into its producer.
-fn epilogue_unfused_extra_seconds(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    out_val: ValueId,
-    epi: &EpilogueCapture,
-    replaced_set: &HashSet<NodeId>,
-) -> f64 {
-    let mut seen_severed = HashSet::new();
-    let mut only_region_memo = HashMap::new();
-    let (boundary_saved_bytes, severed_bytes, net_eliminated_kernels) = epilogue_standalone_cost(
-        graph,
-        index,
-        out_val,
-        epi,
-        replaced_set,
-        &mut seen_severed,
-        &mut only_region_memo,
-    );
-    let bw = crate::dram_bytes_per_sec(target);
-    let launch_s = crate::kernel_launch_seconds(target);
-    net_eliminated_kernels * launch_s + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw
-}
-
 /// Appends `"hook"` and optional `"inplace_side"` attributes for an epilogue hook onto `attrs`.
 #[allow(clippy::too_many_arguments)]
 fn push_epilogue_hook_attrs(
@@ -2493,22 +2468,96 @@ fn score_hooked_unfused_extra_seconds(
 
 type OwnedPrologue = (Stored, HookProgram);
 
-/// Parses pre-existing `prologue_a`/`prologue_b` hook programs and checks their multiplied dtypes.
-fn parse_existing_prologues(
+/// Common attributes shared by `try_fuse_existing_product` and `try_fuse_grouped_tgmm`.
+struct ExistingCommonAttrs<'a> {
     prologue_a: Option<HookProgram>,
     prologue_b: Option<HookProgram>,
-    prologue_b_packing: Option<&str>,
+    prologue_b_packing: Option<&'a str>,
+    scale_mode: GemmScaleMode,
+    explicit_input_dtype: Option<MmaDType>,
+    explicit_output_dtype: Option<GemmOutputDType>,
+    tiled_scales_attr: bool,
+}
+
+impl<'a> ExistingCommonAttrs<'a> {
+    fn new() -> Self {
+        Self {
+            prologue_a: None,
+            prologue_b: None,
+            prologue_b_packing: None,
+            scale_mode: GemmScaleMode::None,
+            explicit_input_dtype: None,
+            explicit_output_dtype: None,
+            tiled_scales_attr: false,
+        }
+    }
+
+    /// Consumes one common attribute, returning `Some(true)` if handled, `Some(false)` if
+    /// unrecognized here, or `None` on invalid value or disallowed mode.
+    fn parse_attr(
+        &mut self,
+        k: &str,
+        v: &'a AttrVal,
+        allow_weight_only: bool,
+        allow_b_packing: bool,
+    ) -> Option<bool> {
+        match k {
+            "prologue_a" => {
+                let AttrVal::Str(s) = v else { return None };
+                self.prologue_a = Some(HookProgram::parse(s).ok()?);
+            }
+            "prologue_b" => {
+                let AttrVal::Str(s) = v else { return None };
+                self.prologue_b = Some(HookProgram::parse(s).ok()?);
+            }
+            "prologue_b_packing" if allow_b_packing => {
+                let AttrVal::Str(s) = v else { return None };
+                self.prologue_b_packing = Some(s.as_str());
+            }
+            "scale_mode" => {
+                let AttrVal::Str(s) = v else { return None };
+                self.scale_mode = GemmScaleMode::from_str_name(s).ok()?;
+                if !allow_weight_only && self.scale_mode.is_weight_only() {
+                    return None;
+                }
+            }
+            "input_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                self.explicit_input_dtype = Some(match s.as_str() {
+                    "nvfp4" => MmaDType::NvFp4,
+                    "mxfp4" => MmaDType::MxFp4,
+                    _ => return None,
+                });
+            }
+            "output_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                self.explicit_output_dtype = Some(GemmOutputDType::from_str_name(s).ok()?);
+            }
+            "tiled_scales" => {
+                let AttrVal::Bool(b) = v else { return None };
+                self.tiled_scales_attr = *b;
+            }
+            _ => return Some(false),
+        }
+        Some(true)
+    }
+}
+
+/// Parses pre-existing `prologue_a`/`prologue_b` hooks and resolves the multiplied `MmaDType`,
+/// verifying unprologued operands on unscaled composites match the multiplied type.
+fn resolve_existing_prologues_and_dtype(
+    common: ExistingCommonAttrs<'_>,
     a_dt: Dtype,
     b_dt: Dtype,
-) -> Option<(Option<OwnedPrologue>, Option<OwnedPrologue>)> {
-    let read_a = match prologue_a {
+) -> Option<(Option<OwnedPrologue>, Option<OwnedPrologue>, MmaDType)> {
+    let read_a = match common.prologue_a {
         None => None,
         Some(prog) => {
             multiplied_as(&prog)?;
             Some((Stored::Elements(a_dt.to_stored_mma_dtype()?), prog))
         }
     };
-    let read_b = match (prologue_b, prologue_b_packing) {
+    let read_b = match (common.prologue_b, common.prologue_b_packing) {
         (None, Some(_)) => return None,
         (None, None) => None,
         (Some(prog), packing) => {
@@ -2526,33 +2575,20 @@ fn parse_existing_prologues(
     {
         return None;
     }
-    Some((read_a, read_b))
-}
-
-/// Resolves the multiplied `MmaDType` of an existing composite from its prologues or operand types,
-/// verifying unprologued operands on unscaled composites match the multiplied type.
-fn resolve_existing_mma_dtype(
-    read_a: Option<&OwnedPrologue>,
-    read_b: Option<&OwnedPrologue>,
-    a_dt: Dtype,
-    b_dt: Dtype,
-    explicit_input_dtype: Option<MmaDType>,
-    scale_mode: GemmScaleMode,
-) -> Option<MmaDType> {
     let mma_dtype = match read_a
         .iter()
         .chain(read_b.iter())
         .find_map(|(_, prog)| multiplied_as(prog))
     {
         Some(dt) => dt,
-        None => match (a_dt, explicit_input_dtype, scale_mode) {
+        None => match (a_dt, common.explicit_input_dtype, common.scale_mode) {
             (Dtype::U8, Some(fp4), _) => fp4,
             (Dtype::U8, None, GemmScaleMode::BlockScaledNvFp4) => MmaDType::NvFp4,
             (op_dt, None, _) => op_dt.to_mma_dtype()?,
             _ => return None,
         },
     };
-    if scale_mode == GemmScaleMode::None {
+    if common.scale_mode == GemmScaleMode::None {
         if read_a.is_none() && a_dt.to_mma_dtype() != Some(mma_dtype) {
             return None;
         }
@@ -2560,7 +2596,42 @@ fn resolve_existing_mma_dtype(
             return None;
         }
     }
-    Some(mma_dtype)
+    Some((read_a, read_b, mma_dtype))
+}
+
+fn owned_prologue_reads<'a>(
+    read_a: &'a Option<OwnedPrologue>,
+    read_b: &'a Option<OwnedPrologue>,
+) -> ([Option<Read<'a>>; 2], Hooks<'a>) {
+    let ra = read_a.as_ref().map(|(stored, prog)| Read { stored: *stored, program: prog });
+    let rb = read_b.as_ref().map(|(stored, prog)| Read { stored: *stored, program: prog });
+    ([ra, rb], Hooks { epilogue: None, a: ra, b: rb })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_existing_unfused_extra_seconds(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    a_val: ValueId,
+    b_val: ValueId,
+    out_val: ValueId,
+    cand: &ExistingHookCandidate<'_>,
+) -> Option<f64> {
+    score_hooked_unfused_extra_seconds(
+        graph,
+        index,
+        target,
+        options,
+        false,
+        out_val,
+        cand.ce,
+        [(true, cand.ca, a_val), (false, cand.cb, b_val)],
+        None,
+        &cand.keep,
+        &cand.replaced_set,
+    )
 }
 
 /// Validates block-scaled `(sfa, sfb)` operands at `operands[idx..idx+2]`, returning
@@ -2823,21 +2894,16 @@ fn try_fuse_existing_product(
         return None;
     }
 
-    let mut prologue_a: Option<HookProgram> = None;
-    let mut prologue_b: Option<HookProgram> = None;
-    let mut prologue_b_packing: Option<&str> = None;
+    let mut common = ExistingCommonAttrs::new();
     let mut epilogue = GemmEpilogue::Plain;
-    let mut scale_mode = GemmScaleMode::None;
-    let mut explicit_input_dtype: Option<MmaDType> = None;
-    let mut explicit_output_dtype: Option<GemmOutputDType> = None;
     let mut gather_mode = GemmGatherMode::None;
     let mut launch_opts = GemmLaunchOptions::plain(DEFAULT_B_LAYOUT_KN);
-    let mut tiled_scales_attr = false;
     let mut controls = GemmControls::default();
 
     for (k, v) in orig_attrs {
         if controls.parse_attr(k.as_str(), v, !grouped, !grouped)?
             || parse_epilogue_scale_attr(&mut launch_opts.epilogue_scales, k.as_str(), v)?
+            || common.parse_attr(k.as_str(), v, true, true)?
         {
             continue;
         }
@@ -2877,34 +2943,6 @@ fn try_fuse_existing_product(
                 let AttrVal::Bool(b) = v else { return None };
                 launch_opts.round_pre_act = *b;
             }
-            "prologue_a" => {
-                let AttrVal::Str(s) = v else { return None };
-                prologue_a = Some(HookProgram::parse(s).ok()?);
-            }
-            "prologue_b" => {
-                let AttrVal::Str(s) = v else { return None };
-                prologue_b = Some(HookProgram::parse(s).ok()?);
-            }
-            "prologue_b_packing" => {
-                let AttrVal::Str(s) = v else { return None };
-                prologue_b_packing = Some(s.as_str());
-            }
-            "scale_mode" => {
-                let AttrVal::Str(s) = v else { return None };
-                scale_mode = GemmScaleMode::from_str_name(s).ok()?;
-            }
-            "input_dtype" => {
-                let AttrVal::Str(s) = v else { return None };
-                explicit_input_dtype = Some(match s.as_str() {
-                    "nvfp4" => MmaDType::NvFp4,
-                    "mxfp4" => MmaDType::MxFp4,
-                    _ => return None,
-                });
-            }
-            "output_dtype" => {
-                let AttrVal::Str(s) = v else { return None };
-                explicit_output_dtype = Some(GemmOutputDType::from_str_name(s).ok()?);
-            }
             "gather_mode" => {
                 let AttrVal::Str(s) = v else { return None };
                 gather_mode = GemmGatherMode::from_str_name(s).ok()?;
@@ -2925,13 +2963,11 @@ fn try_fuse_existing_product(
                 }
                 launch_opts.first = *b;
             }
-            "tiled_scales" => {
-                let AttrVal::Bool(b) = v else { return None };
-                tiled_scales_attr = *b;
-            }
             _ => return None,
         }
     }
+    let scale_mode = common.scale_mode;
+    let tiled_scales_attr = common.tiled_scales_attr;
     if launch_opts.b_parts == 2 && !epilogue.is_gated_packed() {
         return None;
     }
@@ -2951,18 +2987,9 @@ fn try_fuse_existing_product(
     let b_sh = graph.value_shape(node.operands[1]);
     let out_val = node.results[0];
     let out_sh = graph.value_shape(out_val);
-    let bare_out_dtype = validate_explicit_output_dtype(explicit_output_dtype, out_sh.dtype)?;
-
-    let (read_a_owned, read_b_owned) =
-        parse_existing_prologues(prologue_a, prologue_b, prologue_b_packing, a_sh.dtype, b_sh.dtype)?;
-    let mma_dtype = resolve_existing_mma_dtype(
-        read_a_owned.as_ref(),
-        read_b_owned.as_ref(),
-        a_sh.dtype,
-        b_sh.dtype,
-        explicit_input_dtype,
-        scale_mode,
-    )?;
+    let bare_out_dtype = validate_explicit_output_dtype(common.explicit_output_dtype, out_sh.dtype)?;
+    let (read_a_owned, read_b_owned, mma_dtype) =
+        resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
 
     let is_bs_in = matches!(
         scale_mode,
@@ -3098,14 +3125,7 @@ fn try_fuse_existing_product(
     if pro_a.is_none() && pro_b.is_none() && epi.is_none() {
         return None;
     }
-
-    let orig_read_a = read_a_owned
-        .as_ref()
-        .map(|(stored, prog)| Read { stored: *stored, program: prog });
-    let orig_read_b = read_b_owned
-        .as_ref()
-        .map(|(stored, prog)| Read { stored: *stored, program: prog });
-    let bare_hooks = Hooks { epilogue: None, a: orig_read_a, b: orig_read_b };
+    let (orig_reads, bare_hooks) = owned_prologue_reads(&read_a_owned, &read_b_owned);
     let bare_req = controls.build_request(
         kind,
         mma_dtype,
@@ -3122,10 +3142,7 @@ fn try_fuse_existing_product(
 
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
-        let Some(ExistingHookCandidate {
-            ca, cb, ce, a_is_identity, b_is_identity, read_a, read_b, primary_out_dtype,
-            base_operands, keep, replaced_set, replaced_nodes, inplace_acc_slot, ..
-        }) = prepare_existing_hook_candidate(
+        let Some(cand) = prepare_existing_hook_candidate(
             graph,
             index,
             node_id,
@@ -3134,15 +3151,14 @@ fn try_fuse_existing_product(
             HookIndex::ELEMENT,
             mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],
-            [orig_read_a, orig_read_b],
+            orig_reads,
             (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()),
             use_flags,
-        )
-        else {
+        ) else {
             continue;
         };
 
-        let base_req = GemmPlanRequest { output_dtype: primary_out_dtype, ..bare_req };
+        let base_req = GemmPlanRequest { output_dtype: cand.primary_out_dtype, ..bare_req };
         let Some(PlannedHookedGemm {
             req: fused_req,
             hooks: fused_hooks,
@@ -3153,27 +3169,17 @@ fn try_fuse_existing_product(
             target,
             base_req,
             launch_opts,
-            read_a,
-            read_b,
-            ce,
-            inplace_acc_slot.is_some(),
+            cand.read_a,
+            cand.read_b,
+            cand.ce,
+            cand.inplace_acc_slot.is_some(),
         )
         else {
             continue;
         };
 
-        let Some(unfused_extra_s) = score_hooked_unfused_extra_seconds(
-            graph,
-            index,
-            target,
-            options,
-            false,
-            out_val,
-            ce,
-            [(true, ca, node.operands[0]), (false, cb, node.operands[1])],
-            None,
-            &keep,
-            &replaced_set,
+        let Some(unfused_extra_s) = score_existing_unfused_extra_seconds(
+            graph, index, target, options, node.operands[0], node.operands[1], out_val, &cand,
         ) else {
             continue;
         };
@@ -3215,27 +3221,29 @@ fn try_fuse_existing_product(
         }
 
         let operands = splice_existing_epilogue_operands(
-            base_operands, epilogue_insert_at, inplace_acc_slot, use_inplace_acc, ce,
+            cand.base_operands, epilogue_insert_at, cand.inplace_acc_slot, use_inplace_acc, cand.ce,
         );
-        let results = ce
+        let results = cand
+            .ce
             .map(|e| e.hook.outputs.clone())
             .unwrap_or_else(|| graph.bound_slots(&node.results));
 
         let mut attrs = filter_existing_base_attrs(
             orig_attrs,
-            ce.is_some(),
-            primary_out_dtype.tag(),
+            cand.ce.is_some(),
+            cand.primary_out_dtype.tag(),
             options.accurate || controls.accurate,
             if grouped { 0 } else { controls.requested_splits },
         );
         push_product_hook_attrs(
-            &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,
-            &[m_raw, n_raw], primary_out_dtype, &fused_planned, fused_is_split, &operands, &replaced_set,
+            &mut attrs, index, use_inplace_acc, cand.ce, cand.ca, cand.a_is_identity,
+            cand.cb, cand.b_is_identity, &[m_raw, n_raw], cand.primary_out_dtype,
+            &fused_planned, fused_is_split, &operands, &cand.replaced_set,
         );
         record_existing_candidate(
             &mut candidates,
             node_id,
-            replaced_nodes,
+            cand.replaced_nodes,
             if grouped { "rime.grouped_gmm" } else { "rime.gemm" },
             attrs,
             operands,
@@ -3269,19 +3277,15 @@ fn try_fuse_grouped_tgmm(
         return None;
     }
 
-    let mut prologue_a: Option<HookProgram> = None;
-    let mut prologue_b: Option<HookProgram> = None;
-    let mut scale_mode = GemmScaleMode::None;
-    let mut explicit_input_dtype: Option<MmaDType> = None;
-    let mut explicit_output_dtype: Option<GemmOutputDType> = None;
+    let mut common = ExistingCommonAttrs::new();
     let mut gather_mode = GemmGatherMode::None;
     let mut epilogue_scales = GemmEpilogueScales::default();
-    let mut tiled_scales_attr = false;
     let mut controls = GemmControls::default();
 
     for (k, v) in orig_attrs {
         if controls.parse_attr(k.as_str(), v, true, false)?
             || parse_epilogue_scale_attr(&mut epilogue_scales, k.as_str(), v)?
+            || common.parse_attr(k.as_str(), v, false, false)?
         {
             continue;
         }
@@ -3309,44 +3313,15 @@ fn try_fuse_grouped_tgmm(
                     return None;
                 }
             }
-            "prologue_a" => {
-                let AttrVal::Str(s) = v else { return None };
-                prologue_a = Some(HookProgram::parse(s).ok()?);
-            }
-            "prologue_b" => {
-                let AttrVal::Str(s) = v else { return None };
-                prologue_b = Some(HookProgram::parse(s).ok()?);
-            }
-            "scale_mode" => {
-                let AttrVal::Str(s) = v else { return None };
-                scale_mode = GemmScaleMode::from_str_name(s).ok()?;
-                if scale_mode.is_weight_only() {
-                    return None;
-                }
-            }
-            "input_dtype" => {
-                let AttrVal::Str(s) = v else { return None };
-                explicit_input_dtype = Some(match s.as_str() {
-                    "nvfp4" => MmaDType::NvFp4,
-                    "mxfp4" => MmaDType::MxFp4,
-                    _ => return None,
-                });
-            }
-            "output_dtype" => {
-                let AttrVal::Str(s) = v else { return None };
-                explicit_output_dtype = Some(GemmOutputDType::from_str_name(s).ok()?);
-            }
             "gather_mode" => {
                 let AttrVal::Str(s) = v else { return None };
                 gather_mode = GemmGatherMode::from_str_name(s).ok()?;
             }
-            "tiled_scales" => {
-                let AttrVal::Bool(b) = v else { return None };
-                tiled_scales_attr = *b;
-            }
             _ => return None,
         }
     }
+    let scale_mode = common.scale_mode;
+    let tiled_scales_attr = common.tiled_scales_attr;
     if scale_mode != GemmScaleMode::None && gather_mode != GemmGatherMode::None {
         return None;
     }
@@ -3365,17 +3340,9 @@ fn try_fuse_grouped_tgmm(
         return None;
     }
     let groups_u64 = validated_group_count(graph, offsets_val, None)?;
-    let bare_out_dtype = validate_explicit_output_dtype(explicit_output_dtype, out_sh.dtype)?;
-    let (read_a_owned, read_b_owned) =
-        parse_existing_prologues(prologue_a, prologue_b, None, a_sh.dtype, b_sh.dtype)?;
-    let mma_dtype = resolve_existing_mma_dtype(
-        read_a_owned.as_ref(),
-        read_b_owned.as_ref(),
-        a_sh.dtype,
-        b_sh.dtype,
-        explicit_input_dtype,
-        scale_mode,
-    )?;
+    let bare_out_dtype = validate_explicit_output_dtype(common.explicit_output_dtype, out_sh.dtype)?;
+    let (read_a_owned, read_b_owned, mma_dtype) =
+        resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
 
     let is_bs_in = matches!(
         scale_mode,
@@ -3504,14 +3471,7 @@ fn try_fuse_grouped_tgmm(
     if pro_a.is_none() && pro_b.is_none() && epi.is_none() {
         return None;
     }
-
-    let orig_read_a = read_a_owned
-        .as_ref()
-        .map(|(stored, prog)| Read { stored: *stored, program: prog });
-    let orig_read_b = read_b_owned
-        .as_ref()
-        .map(|(stored, prog)| Read { stored: *stored, program: prog });
-    let bare_hooks = Hooks { epilogue: None, a: orig_read_a, b: orig_read_b };
+    let (orig_reads, bare_hooks) = owned_prologue_reads(&read_a_owned, &read_b_owned);
     let make_req = |output_dtype, accumulate, requested_splits| {
         controls.build_request(
             GemmKernelKind::GroupedTgmm,
@@ -3559,10 +3519,7 @@ fn try_fuse_grouped_tgmm(
 
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
-        let Some(ExistingHookCandidate {
-            ca, cb, ce, a_is_identity, b_is_identity, read_a, read_b, primary_out_val,
-            primary_out_dtype, base_operands, keep, replaced_set, replaced_nodes, inplace_acc_slot,
-        }) = prepare_existing_hook_candidate(
+        let Some(cand) = prepare_existing_hook_candidate(
             graph,
             index,
             node_id,
@@ -3571,26 +3528,25 @@ fn try_fuse_grouped_tgmm(
             elem_idx,
             mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],
-            [orig_read_a, orig_read_b],
+            orig_reads,
             (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()),
             use_flags,
-        )
-        else {
+        ) else {
             continue;
         };
 
         let (fused_req, fused_planned, fused_hooks, fused_is_split, use_inplace_acc, pin_single_split) =
-            if inplace_acc_slot.is_some() {
-                let acc_req = make_req(primary_out_dtype, true, controls.requested_splits);
-                let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
+            if cand.inplace_acc_slot.is_some() {
+                let acc_req = make_req(cand.primary_out_dtype, true, controls.requested_splits);
+                let acc_hooks = Hooks { epilogue: None, a: cand.read_a, b: cand.read_b };
                 let Ok(acc_planned) = plan_grouped_tgmm_called(make_spec(acc_req), target, acc_hooks) else {
                     continue;
                 };
                 (acc_req, acc_planned, acc_hooks, false, true, false)
-            } else if let Some(e) = ce {
-                let hooks = Hooks { epilogue: Some(&e.hook.program), a: read_a, b: read_b };
+            } else if let Some(e) = cand.ce {
+                let hooks = Hooks { epilogue: Some(&e.hook.program), a: cand.read_a, b: cand.read_b };
                 let single_cand = if controls.requested_splits <= 1 && (bare_splits == 1 || options.use_cost_gate) {
-                    let single_req = make_req(primary_out_dtype, false, 1);
+                    let single_req = make_req(cand.primary_out_dtype, false, 1);
                     plan_grouped_tgmm_called(make_spec(single_req), target, hooks)
                         .ok()
                         .filter(|p| p.launch_plan.as_ref().is_some_and(|lp| lp.splits == 1))
@@ -3602,7 +3558,7 @@ fn try_fuse_grouped_tgmm(
                     && !options.deterministic
                     && (bare_splits > 1 || controls.requested_splits > 1 || options.use_cost_gate)
                 {
-                    let pair_req = make_req(primary_out_dtype, false, controls.requested_splits);
+                    let pair_req = make_req(cand.primary_out_dtype, false, controls.requested_splits);
                     plan_grouped_tgmm_pair(make_spec(pair_req), target, hooks)
                         .ok()
                         .flatten()
@@ -3626,26 +3582,16 @@ fn try_fuse_grouped_tgmm(
                 };
                 (chosen.0, chosen.1, hooks, chosen.2, false, chosen.3)
             } else {
-                let pro_req = make_req(primary_out_dtype, false, controls.requested_splits);
-                let pro_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
+                let pro_req = make_req(cand.primary_out_dtype, false, controls.requested_splits);
+                let pro_hooks = Hooks { epilogue: None, a: cand.read_a, b: cand.read_b };
                 let Ok(pro_planned) = plan_grouped_tgmm_called(make_spec(pro_req), target, pro_hooks) else {
                     continue;
                 };
                 (pro_req, pro_planned, pro_hooks, false, false, false)
             };
 
-        let Some(unfused_extra_s) = score_hooked_unfused_extra_seconds(
-            graph,
-            index,
-            target,
-            options,
-            false,
-            out_val,
-            ce,
-            [(true, ca, a_val), (false, cb, b_val)],
-            None,
-            &keep,
-            &replaced_set,
+        let Some(unfused_extra_s) = score_existing_unfused_extra_seconds(
+            graph, index, target, options, a_val, b_val, out_val, &cand,
         ) else {
             continue;
         };
@@ -3664,24 +3610,24 @@ fn try_fuse_grouped_tgmm(
         }
 
         let operands = splice_existing_epilogue_operands(
-            base_operands, epilogue_insert_at, inplace_acc_slot, use_inplace_acc, ce,
+            cand.base_operands, epilogue_insert_at, cand.inplace_acc_slot, use_inplace_acc, cand.ce,
         );
         let results = vec![SlotShape::bound(
-            primary_out_val,
-            graph.value_shape(primary_out_val).dtype,
+            cand.primary_out_val,
+            graph.value_shape(cand.primary_out_val).dtype,
             vec![groups_u64, n_raw, k_raw],
         )];
         let eff_splits = if pin_single_split { 1 } else { controls.requested_splits };
         let mut out_attrs = filter_existing_base_attrs(
             orig_attrs,
-            ce.is_some(),
-            graph.value_shape(primary_out_val).dtype.wire_tag(),
+            cand.ce.is_some(),
+            graph.value_shape(cand.primary_out_val).dtype.wire_tag(),
             options.accurate || controls.accurate,
             eff_splits,
         );
         if use_inplace_acc {
             accumulate_in_place(&mut out_attrs);
-        } else if let Some(e) = ce {
+        } else if let Some(e) = cand.ce {
             out_attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
             if groups_u64 > 1
                 && let Some(side) = match_inplace_hook_side(
@@ -3689,19 +3635,19 @@ fn try_fuse_grouped_tgmm(
                     e,
                     elem_idx,
                     &[groups_u64, n_raw, k_raw],
-                    primary_out_dtype,
+                    cand.primary_out_dtype,
                     &operands,
-                    &replaced_set,
+                    &cand.replaced_set,
                 )
             {
                 out_attrs.push(("inplace_side".to_owned(), AttrVal::I64(i64::from(side))));
             }
         }
-        push_prologue_attrs(&mut out_attrs, ca, a_is_identity, cb, b_is_identity);
+        push_prologue_attrs(&mut out_attrs, cand.ca, cand.a_is_identity, cand.cb, cand.b_is_identity);
         record_existing_candidate(
             &mut candidates,
             node_id,
-            replaced_nodes,
+            cand.replaced_nodes,
             "rime.grouped_tgmm",
             out_attrs,
             operands,
