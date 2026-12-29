@@ -12408,7 +12408,7 @@ mod tests {
         // must use halved `b_seg_n` and admit fitting tiles without false `<64B` deferral.
         let h100_swiglu48_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::Bf16,
-            epilogue: GemmEpilogue::Swiglu,
+            epilogue: GemmEpilogue::SwigluPacked,
             persistent: true,
             uses_pdl: false,
             ..request(128, 48, 256)
