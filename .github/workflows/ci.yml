@@ -94,10 +94,14 @@ jobs:
       packages_matrix: ${{ steps.plan.outputs.packages_matrix }}
       run_verus: ${{ steps.plan.outputs.run_verus }}
       run_miri: ${{ steps.plan.outputs.run_miri }}
+      miri_matrix: ${{ steps.plan.outputs.miri_matrix }}
       run_kani: ${{ steps.plan.outputs.run_kani }}
       kani_matrix: ${{ steps.plan.outputs.kani_matrix }}
-      run_lean: ${{ steps.plan.outputs.run_lean }}
+      run_extraction: ${{ steps.plan.outputs.run_extraction }}
+      run_proofs: ${{ steps.plan.outputs.run_proofs }}
       run_runtime: ${{ steps.plan.outputs.run_runtime }}
+      runtime_tests: ${{ steps.plan.outputs.runtime_tests }}
+      emulated_shares: ${{ steps.plan.outputs.emulated_shares }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,7 +124,7 @@ jobs:
           INPUT_CANDIDATE: ${{ inputs.candidate }}
         run: python3 tools/ci/plan.py --write-github-output
 
-  # Isolated Clippy, doc tests, and JAX host PJRT plugin check.
+  # Clippy alone, which compiles nothing: what runs is of the test build's one compile.
   clippy:
     name: Build, test & package (linux-x86_64, clippy)
     needs: passed
@@ -165,14 +169,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target
-          key: rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
-          restore-keys: rime-x86_64-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
+          key: rime-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: rime-clippy-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
 
       - name: Give unchanged sources the times they were built with
         run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
 
-      - name: Set up Python 3.12 and ptxas environment
-        run: python3 tools/ci/setup_env.py --mode clippy
+      - name: Set up Python 3.12 environment
+        run: python3 tools/ci/setup_env.py --mode test-build
 
       - name: Install pinned Rust toolchain and clippy
         run: |
@@ -180,30 +184,16 @@ jobs:
           # All the lock names, for the cache this job may be the one to leave.
           sh tools/rust_toolchain.sh cargo fetch --manifest-path rust/Cargo.toml --locked
 
-      - name: Clippy and doc tests
+      - name: Clippy
         run: |
-          set -euo pipefail
           # Every crate's findings in one run: `-- -D warnings` stopped at the first crate that had one.
           CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --all-targets --release --locked --keep-going
-          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --doc --release --locked --no-fail-fast
 
       # The digest that names the audits the test shards keep leaves the emitters out. This builds the auditor without them.
       - name: Build the auditor without the emitters
         run: |
           sh tools/rust_toolchain.sh cargo rustc --manifest-path rust/Cargo.toml -p rime-ptx --lib --profile check --locked -- \
             --cfg rime_auditor -A warnings
-
-      - name: Run JAX on the PJRT plugin for the host
-        run: |
-          set -euo pipefail
-          sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release --locked
-          uv venv -p 3.12 "$RUNNER_TEMP/jax"
-          uv pip install --python "$RUNNER_TEMP/jax/bin/python" --extra-index-url https://pypi.dewml.dev/simple -r tools/jax_pin.txt
-          target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-          PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
-            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
-          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
-          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_processes.py "$target/release/librime_pjrt_host.so"
 
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
@@ -288,7 +278,9 @@ jobs:
           python3 tools/ci/test_bundle.py build \
             --manifest-path rust/Cargo.toml \
             --target-dir "$CARGO_TARGET_DIR" \
+            --library release/librime_pjrt_host.so \
             --out "$RUNNER_TEMP/rust-tests.tar.zst"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --doc --release --locked --no-fail-fast
 
       - name: Upload prebuilt test bundle
         uses: actions/upload-artifact@v4
@@ -384,6 +376,19 @@ jobs:
             --share "${{ matrix.share }}" \
             -- --nocapture
 
+      # Beside the share of the shortest tests.
+      - name: Run JAX on the PJRT plugin for the host
+        if: ${{ !cancelled() && matrix.share == '3/5' }}
+        run: |
+          set -euo pipefail
+          plugin="$RUNNER_TEMP/rust-tests/release/librime_pjrt_host.so"
+          uv venv -p 3.12 "$RUNNER_TEMP/jax"
+          uv pip install --python "$RUNNER_TEMP/jax/bin/python" --extra-index-url https://pypi.dewml.dev/simple -r tools/jax_pin.txt
+          PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$plugin" \
+            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
+          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$plugin"
+          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_processes.py "$plugin"
+
       # A module that no run of a week asked for is assembled again if one does.
       - name: Count the audits and CUBINs it added
         id: added
@@ -474,7 +479,7 @@ jobs:
           print(wheels[0])
           PY
           )
-          uv pip install --python "$smoke_py" --extra-index-url https://pypi.dewml.dev/simple "$whl" -r tools/jax_pin.txt pytest pytest-xdist z3-solver numpy
+          uv pip install --python "$smoke_py" --extra-index-url https://pypi.dewml.dev/simple "$whl" -r tools/jax_pin.txt pytest pytest-xdist z3-solver numpy protobuf
           "$smoke_py" -I - <<'PY'
           import os
           import pickle
@@ -551,6 +556,26 @@ jobs:
           ).compile()
           mp = rime.memory_plan(compiled)
           assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
+
+          # Offline OOM refusal must carry XLA's MemoryAllocationFailure payload through JaxRuntimeError.payloads.
+          import jaxlib._jax as jx
+          from google.protobuf import descriptor_pool, message_factory
+          tiny_topo = topologies.get_topology_desc("h100:1", platform="rime_cuda", memory_bytes=64)
+          tiny_d = tiny_topo.devices[0]
+          try:
+              jax.jit(lambda x: x + 1.0).lower(
+                  jax.ShapeDtypeStruct((256,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(tiny_d))
+              ).compile()
+              raise AssertionError("expected RESOURCE_EXHAUSTED on 64 B offline topology")
+          except jax.errors.JaxRuntimeError as exc:
+              assert exc.error_code_string == "RESOURCE_EXHAUSTED", exc.error_code_string
+              key = "tf-allocator-allocation-error"
+              assert key in jx.error_payload_messages and key in exc.payloads, exc.payloads
+              pool = descriptor_pool.DescriptorPool()
+              pool.AddSerializedFile(jx.error_payloads_descriptor())
+              cls = message_factory.GetMessageClass(pool.FindMessageTypeByName(jx.error_payload_messages[key]))
+              msg = cls.FromString(exc.payloads[key])
+              assert msg.host is False and msg.device_ordinal == 0 and msg.requested_bytes >= 2048 and msg.allocator == "rime", msg
           print("PJRT_UNSET_SMOKE_OK", d.device_kind)
           PY
           # 2. JAX_PLATFORMS=cpu: offline topology + compile succeed without loading librime_pjrt_cuda.so first.
@@ -663,10 +688,15 @@ jobs:
           path: *verus-toolchain-paths
           key: *verus-toolchain-key
 
+  # rime-pjrt's tests apart from the others': each process of either interprets the catalog's facts again, for a minute.
   miri:
-    name: Miri UB checks
+    name: Miri UB checks (${{ matrix.crates }})
     needs: passed
     if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_miri == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.passed.outputs.miri_matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -693,19 +723,19 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/miri-passed
-          key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
+          key: rime-miri-passed-${{ matrix.crates }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            rime-miri-passed-
+            rime-miri-passed-${{ matrix.crates }}-
 
-      - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        run: DEW_MIRI_PASSED="$HOME/.cache/dew/miri-passed" bash tools/miri_checks.sh
+      - name: Run Miri
+        run: DEW_MIRI_PASSED="$HOME/.cache/dew/miri-passed" bash tools/miri_checks.sh ${{ matrix.crates }}
 
       - name: Keep crates that passed Miri
         if: always()
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/miri-passed
-          key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
+          key: rime-miri-passed-${{ matrix.crates }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Keep main's Miri toolchain and Cargo registry for every branch
         if: github.ref == 'refs/heads/main' && steps.miri-toolchain.outputs.cache-hit != 'true'
@@ -714,7 +744,7 @@ jobs:
           path: *miri-toolchain-paths
           key: *miri-toolchain-key
 
-  # rime-algebra's harnesses take most of all crates' checking, 40 minutes of a checker's time: they run in shares
+  # rime-algebra's harnesses take most of all crates' checking, 25 minutes of a checker's time: they run in shares
   # (tools/ci/plan.py's ALGEBRA_KANI_SHARES) beside the others'.
   kani:
     name: Kani harnesses (${{ matrix.part }})
@@ -761,9 +791,9 @@ jobs:
             rime-kani-passed-
 
       - name: Run every harness of every crate that moved
-        # Four at a time, one a core: the four dearest of rime-algebra's together take 8 of the runner's 16 GB. One past
-        # ten minutes fails by name. A share builds the crate first, to read which harnesses are its own
-        # (tools/ci/kani_share.py).
+        # Four at a time, one a core, those of every crate together: the four dearest of rime-algebra's take 8 of the
+        # runner's 16 GB. One past ten minutes fails by name. A share builds the crate first, to read which harnesses are
+        # its own (tools/ci/kani_share.py).
         env:
           CRATES: ${{ matrix.crates }}
           SHARE: ${{ matrix.share }}
@@ -771,26 +801,31 @@ jobs:
           set -euo pipefail
           passed=~/.cache/dew/kani-passed
           mkdir -p "$passed"
+          # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
+          features=""
+          [ "$CRATES" != rime-algebra ] || features="--features kani-pure"
+          moved=() kept=() chosen=()
           for crate in $CRATES; do
-            features=""
-            # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
-            [ "$crate" = rime-algebra ] && features="--features kani-pure"
-            kept="$passed/$crate-$(python3 tools/rust_inputs.py crate-digest "$crate" tools/kani.sh tools/ci/kani_share.py | tr -d '\n')-${features#--features }${SHARE:+-${SHARE/\//of}}"
-            if [ -e "$kept" ]; then
+            digest=$(python3 tools/rust_inputs.py crate-digest "$crate" tools/kani.sh tools/ci/kani_share.py | tr -d '\n')
+            pass="$passed/$crate-$digest-${features#--features }${SHARE:+-${SHARE/\//of}}"
+            if [ -e "$pass" ]; then
               echo "$crate: its harnesses passed on this build already"
-              continue
+            else
+              moved+=(-p "$crate") kept+=("$pass")
             fi
-            chosen=()
-            if [ -n "$SHARE" ]; then
-              sh tools/kani.sh --manifest-path rust/Cargo.toml -p "$crate" $features -Z unstable-options --only-codegen
-              mapfile -t chosen < <(python3 tools/ci/kani_share.py rust/target/kani "$crate" "$SHARE")
-            fi
-            sh tools/kani.sh --manifest-path rust/Cargo.toml -p "$crate" $features \
-              -j 4 --output-format=terse -Z unstable-options --harness-timeout 10m "${chosen[@]}"
-            touch "$kept"
           done
+          [ "${#moved[@]}" -gt 0 ] || exit 0
+          if [ -n "$SHARE" ]; then
+            sh tools/kani.sh --manifest-path rust/Cargo.toml "${moved[@]}" $features -Z unstable-options --only-codegen
+            # Named first: a process substitution's failure stops nothing, and a part of the share would pass for all of it.
+            names=$(python3 tools/ci/kani_share.py rust/target/kani "$CRATES" "$SHARE")
+            mapfile -t chosen <<< "$names"
+          fi
+          sh tools/kani.sh --manifest-path rust/Cargo.toml "${moved[@]}" $features \
+            -j 4 --output-format=terse -Z unstable-options --harness-timeout 10m "${chosen[@]}"
+          touch "${kept[@]}"
 
-      # A red run's passed crates too, and those of one a newer push ended.
+      # What an earlier run left there too, where this one is red.
       - name: Keep the crates whose harnesses passed
         if: always()
         uses: actions/cache/save@v4
@@ -805,12 +840,15 @@ jobs:
           path: *kani-toolchain-paths
           key: *kani-toolchain-key
 
-  lean:
-    name: Aeneas Lean 4 proofs & audit
+  # The extraction checked in is what the crates give, and the proofs are of the extraction checked in: two jobs at once,
+  # each with its own half of the toolchains (tools/aeneas_lean.sh). Main alone keeps those: a copy of each branch's put
+  # every other out of the repository's 10 GB, and each run built all of it again, 25 to 31 minutes.
+  extraction:
+    name: Aeneas extraction
     needs: passed
-    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_lean == 'true' }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_extraction == 'true' }}
     concurrency:
-      group: lean-${{ needs.passed.outputs.lane || github.run_id }}
+      group: extraction-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -819,37 +857,29 @@ jobs:
         with:
           persist-credentials: false
 
-      # The toolchains, Lake's packages and Mathlib's build, 4 GB, which main alone keeps: a copy of each branch's put
-      # every other out of the repository's 10 GB, and each run built all of it again, 25 to 31 minutes. A script or a lock
-      # of other bytes starts from the last under the same pins, and installs what that lacks.
-      - name: Restore Charon, Aeneas, Lean 4, and Mathlib
+      # A script or a lock of other bytes starts from the last under the same pins, and installs what that lacks.
+      - name: Restore Charon and Aeneas
         id: toolchains
         uses: actions/cache/restore@v4
         with:
-          path: &lean-toolchains |
+          path: &aeneas-toolchains |
             ~/.cache/dew/verify/aeneas-*
-            ~/.cache/dew/verify/elan
-            ~/.cache/dew/verify/lake-packages
             ~/.cache/dew/rust/rustup
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
+          key: rime-aeneas-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/aeneas-ieee754.patch') }}-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
           restore-keys: |
-            rime-lean-toolchains-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch') }}-
+            rime-aeneas-${{ hashFiles('rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/aeneas-ieee754.patch') }}-
 
-      # What each run adds: the crates' extractions and the proofs' builds, restored from main or an exact match
-      # and saved on main only so branch runs never duplicate 175 MB copies against the repo's 10 GB cache cap.
-      - name: Restore the extractions and the proofs built
-        id: lean-built
+      # Each kept by what it is made of, so a run makes again those of the crates that moved.
+      - name: Restore the extractions
+        id: extracted
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/.cache/dew/verify/extracted
-            rust/lean/.lake/build
-          key: rime-lean-built-${{ hashFiles('rust/lean/**', 'rust/crates/rime-algebra/src/**', 'rust/crates/rime-algebra/Cargo.toml', 'rust/crates/rime-canon/src/**', 'rust/crates/rime-canon/Cargo.toml', 'rust/crates/rime-cute/src/**', 'rust/crates/rime-cute/Cargo.toml', 'rust/crates/rime-facts/src/**', 'rust/crates/rime-facts/Cargo.toml', 'rust/crates/rime-graph/src/**', 'rust/crates/rime-graph/Cargo.toml', 'rust/crates/rime-ptx/src/**', 'rust/crates/rime-ptx/Cargo.toml', 'rust/crates/rime-schedule/src/**', 'rust/crates/rime-schedule/Cargo.toml', 'rust/crates/rime-xla/src/**', 'rust/crates/rime-xla/Cargo.toml', 'rust/Cargo.lock', 'tools/aeneas_lean.sh') }}
-          restore-keys: |
-            rime-lean-built-
+          path: ~/.cache/dew/verify/extracted
+          key: rime-lean-extracted-${{ hashFiles('rust/lean/Generated/*/charon-args', 'rust/lean/aeneas-ieee754.patch', 'rust/crates/*/src/**', 'rust/crates/*/Cargo.toml', 'rust/Cargo.toml', 'rust/Cargo.lock', 'tools/aeneas_lean.sh') }}
+          restore-keys: rime-lean-extracted-
 
       - name: Install OCaml build dependencies when Aeneas is not cached
         if: steps.toolchains.outputs.cache-hit != 'true'
@@ -857,30 +887,73 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
 
-      - name: Run Charon/Aeneas extraction diff, Lean build, and Rime.Audit
+      - name: Compare what Charon and Aeneas extract with what is checked in
         run: |
-          if [ "${{ steps.toolchains.outputs.cache-hit }}" = "true" ]; then
-            sh tools/aeneas_lean.sh --check
-          else
-            sh tools/aeneas_lean.sh
-          fi
+          sh tools/aeneas_lean.sh --extraction ${{ steps.toolchains.outputs.cache-hit == 'true' && '--check' || '' }}
           # An extraction a week old is made again where it is still asked for, so the cache keeps no crate's every past.
           find ~/.cache/dew/verify/extracted -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} +
 
-      - name: Keep Charon, Aeneas, Lean 4, and Mathlib
+      - name: Keep Charon and Aeneas
+        if: github.ref == 'refs/heads/main' && steps.toolchains.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *aeneas-toolchains
+          key: ${{ steps.toolchains.outputs.cache-primary-key }}
+
+      - name: Keep main's extractions
+        if: github.ref == 'refs/heads/main' && steps.extracted.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/verify/extracted
+          key: ${{ steps.extracted.outputs.cache-primary-key }}
+
+  proofs:
+    name: Lean 4 proofs & audit
+    needs: passed
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_proofs == 'true' }}
+    concurrency:
+      group: proofs-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore Lean and Mathlib
+        id: toolchains
+        uses: actions/cache/restore@v4
+        with:
+          path: &lean-toolchains |
+            ~/.cache/dew/verify/elan
+            ~/.cache/dew/verify/lake-packages
+          key: rime-lean-${{ hashFiles('rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain') }}
+
+      # Saved on main only, so branch runs never duplicate 175 MB copies against the repo's 10 GB cache cap.
+      - name: Restore the proofs built
+        id: lean-built
+        uses: actions/cache/restore@v4
+        with:
+          path: rust/lean/.lake/build
+          key: rime-lean-built-${{ hashFiles('rust/lean/**') }}
+          restore-keys: rime-lean-built-
+
+      - name: Build every proof and Rime.Audit
+        run: sh tools/aeneas_lean.sh --proofs ${{ steps.toolchains.outputs.cache-hit == 'true' && '--check' || '' }}
+
+      - name: Keep Lean and Mathlib
         if: github.ref == 'refs/heads/main' && steps.toolchains.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *lean-toolchains
           key: ${{ steps.toolchains.outputs.cache-primary-key }}
 
-      - name: Keep the extractions and the proofs built on main
+      - name: Keep the proofs built on main
         if: github.ref == 'refs/heads/main' && steps.lean-built.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/.cache/dew/verify/extracted
-            rust/lean/.lake/build
+          path: rust/lean/.lake/build
           key: ${{ steps.lean-built.outputs.cache-primary-key }}
 
   # The checks of rime-runtime and rime-pjrt-cuda, which need CUDA's headers, on main where neither the commit nor the branch
@@ -894,25 +967,6 @@ jobs:
       group: runtime-lane-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     uses: ./.github/workflows/runtime.yml
-
-  # Main keeps the newest entry of each cache it rolls forward, a key a commit or a run (tools/ci/kept_newest.sh).
-  kept:
-    name: Main's newest rolled caches kept
-    needs: [clippy, rust-test-build, lean, runtime]
-    if: ${{ always() && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          sparse-checkout: tools/ci
-
-      - name: Let main's older rolled caches go
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          bash tools/ci/kept_newest.sh rime-x86_64-clippy-target- rime-x86_64-tests-target- runtime-target-
-          runtime-nvgpu-launches- rime-lean-built-
+    with:
+      tests: ${{ needs.passed.outputs.runtime_tests == 'true' }}
+      emulated: ${{ needs.passed.outputs.emulated_shares }}

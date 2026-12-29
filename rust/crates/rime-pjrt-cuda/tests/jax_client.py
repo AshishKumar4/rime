@@ -1,8 +1,8 @@
 """Runs JAX programs on a GPU through the plugin, and compares with the same computed by NumPy, or by JAX on the CPU.
 
-    PJRT_NAMES_AND_LIBRARY_PATHS=rime_cuda:target/release/librime_pjrt_cuda.so python jax_client.py [CHECK ...]
+    PJRT_NAMES_AND_LIBRARY_PATHS=rime_cuda:target/release/librime_pjrt_cuda.so python jax_client.py [CHECK ... | --share I/N]
 
-Each check, all of them where none is named, runs in a process and on a core of its own, as many at once as there are
+Each check, all of them where none is named or every Nth from the Ith, runs in a process and on a core of its own, as many at once as there are
 cores. A process loads its kernels in one order there, and nvgpu-lean finds a launch it has recorded
 (`NVGPU_LEAN_LAUNCH_CACHE`) only where the launches before it in its process are the same: a kernel that changes has its
 own check's launches run again and no other's.
@@ -147,9 +147,8 @@ def exact_f16():
 
 @check
 def precisions():
-    # Products of floats of 16 bits are summed in floats of 32, and those of 32 bits in TF32 where their precision is no more
-    # than HIGH or their algorithm says so: of these integers, exactly. Batches of products are exact too, whichever way the
-    # second has its columns.
+    # Products of floats of 16 bits are summed in floats of 32: of these integers, exactly. Batches of products are exact
+    # too, whichever way the second has its columns.
     sixteen = integers(10, 2, M, K), integers(11, 2, K, N)
     wanted = sixteen[0].astype(np.float64) @ sixteen[1].astype(np.float64)
     for precision in None, DOTS.BF16_BF16_F32:
@@ -160,10 +159,17 @@ def precisions():
         second = sixteen[1] if spelled == "bmk,bkn->bmn" else sixteen[1].transpose(0, 2, 1).copy()
         found = jax.jit(lambda a, b: jnp.einsum(spelled, a, b, preferred_element_type=jnp.float32))(sixteen[0], second)
         np.testing.assert_array_equal(np.asarray(found), wanted)
-    whole = [part.astype(np.float32) for part in sixteen]
+
+
+@check
+def precisions_of_32():
+    # Products of floats of 32 bits are summed in TF32 where their precision is no more than HIGH or their algorithm says
+    # so: of these integers, exactly.
+    whole = integers(10, 2, M, K).astype(np.float32), integers(11, 2, K, N).astype(np.float32)
+    wanted = whole[0][1].astype(np.float64) @ whole[1][1].astype(np.float64)
     for precision in None, lax.Precision.HIGH, DOTS.TF32_TF32_F32:
         found = jax.jit(lambda a, b: jnp.dot(a[1], b[1], precision=precision))(*whole)
-        np.testing.assert_array_equal(np.asarray(found), wanted[1])
+        np.testing.assert_array_equal(np.asarray(found), wanted)
 
 
 @check
@@ -587,7 +593,11 @@ def run(cores, name):
 
 
 if __name__ == "__main__":
-    if len(names := sys.argv[1:]) == 1:
+    names = sys.argv[1:]
+    if names[:1] == ["--share"]:
+        index, count = map(int, names[1].split("/"))
+        names = list(CHECKS)[index - 1::count]
+    if len(names) == 1:
         CHECKS[names[0]]()
     else:
         cores = SimpleQueue()

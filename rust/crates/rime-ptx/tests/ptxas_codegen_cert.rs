@@ -49,6 +49,7 @@ use rime_ptx::codegen::recurrence::{
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
+use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
@@ -5072,6 +5073,39 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 &sc_k,
                 sm,
                 &sc_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
+
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let paired_terms = ScanTerms::new(std::f32::consts::LOG2_E, true, true).unwrap();
+        for (tag, op, rev, chunked, terms) in [
+            ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default()),
+            ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms),
+            ("rows_s4_channel_scan_affine_rev_terms", PrefixScanOp::Affine, true, true, paired_terms),
+        ] {
+            let cs_k = emit_channel_scan_with_terms(
+                ChunkedPrefixScanSpec {
+                    target_sm: sm,
+                    op,
+                    exclusive: false,
+                    reverse: rev,
+                    emit_chunk_totals: chunked,
+                    has_carry_in: chunked,
+                    uses_pdl: pdl,
+                    threads_per_block: 32,
+                },
+                facts,
+                terms,
+            )
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &cs_k,
+                sm,
+                &cs_k.module.kernels[0].name,
                 ptxas,
                 &scratch,
                 &mut report,

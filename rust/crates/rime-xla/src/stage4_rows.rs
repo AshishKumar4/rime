@@ -4462,7 +4462,7 @@ mod tests {
                  ("input_scale", AttrValue::F64(0.5)), ("has_addend", AttrValue::Bool(true)),
                  ("has_zero_mask", AttrValue::Bool(true))],
         );
-        assert_eq!(channels.grid_dims, [64, 1, 3]);
+        assert_eq!(channels.grid_dims, [1, 1, 64]);
 
         // 3. Composable row chain: residual add + tee aux out -> RMSNorm -> SiLU + scale + clamp.
         let chain_req = RegionPlanRequest {

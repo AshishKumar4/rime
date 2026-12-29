@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import TestCase
 
 from tools.ci.plan import (
+    ALGEBRA_KANI_SHARES,
     JOB_NAME_TO_CELL,
     RUST_SHARD_COUNT,
     compute_ci_plan,
@@ -89,13 +90,15 @@ class MergeCreditTests(TestCase):
         # In the first, main changes a method and the branch calls it from a file of another crate: each compiles alone and
         # the merge, which is clean, does not.
         for changed, readers in (
-            ("rust/crates/rime-pjrt/src/client.rs", self.CELLS),
+            ("rust/crates/rime-pjrt/src/client.rs", self.CELLS - {"proofs"}),
             ("tools/unknown.sh", self.CELLS),
             ("docs/index.md", set()),
-            ("rust/lean/Rime.lean", {"lean"}),
+            ("rust/lean/Rime/Ptx/Tma.lean", {"proofs"}),
+            ("rust/lean/Generated/RimePtx/Funs.lean", {"extraction", "proofs"}),
             ("rust/verus/rime_fs_abi.rs", {"verus", "packages-x86_64", "packages-aarch64"}),
             ("tools/kani.shared.py", self.CELLS),
-            (".github/workflows/runtime.yml", {"runtime"}),
+            (".github/workflows/runtime.yml", {"runtime", "emulated-1", "emulated-2"}),
+            ("tools/miri_checks.sh", {"miri-pjrt", "miri-boundaries"}),
             ("tests/test_calibrator.py", {"packages-x86_64", "packages-aarch64"}),
         ):
             with tempfile.TemporaryDirectory() as tmp:
@@ -115,8 +118,8 @@ class MergeCreditTests(TestCase):
                 self.assertEqual(self.credited(repo, topic=topic, main=main, amend=amend) & {"rust-1", "rust-clippy"}, set())
 
     def test_a_branch_runs_again_only_the_cells_that_read_what_it_changed_since_each_passed(self):
-        jobs = {"1": ["Miri UB checks", "Verus SMT verification", "Build, test & package (linux-x86_64, packages)"],
-                "2": ["Aeneas Lean 4 proofs & audit"]}
+        jobs = {"1": ["Miri UB checks (rime-pjrt)", "Verus SMT verification", "Build, test & package (linux-x86_64, packages)"],
+                "2": ["Lean 4 proofs & audit"]}
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             first = _init_repo(repo, {"rust/lib.rs": "a\n", "rust/lean/Rime.lean": "a\n", "tests/test_calibrator.py": "a\n"})
@@ -125,7 +128,7 @@ class MergeCreditTests(TestCase):
                 _git(repo, "commit", "-qam", path)
             second = _git(repo, "rev-parse", "HEAD~1")
             runs = [("2", second), ("1", first)]
-            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), {"lean", "miri", "verus"})
+            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), {"proofs", "miri-pjrt", "verus"})
             (repo / "rust/lib.rs").write_text("b\n")
             _git(repo, "commit", "-qam", "lib")
             self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), set())
@@ -142,11 +145,10 @@ class MergeCreditTests(TestCase):
         shares = [kani_share.share(found, f"{i}/3") for i in (1, 2, 3)]
         self.assertEqual(sorted(sum(shares, [])), sorted(names))
 
-    def test_main_builds_what_a_new_lock_leaves_no_branch_to_start_from(self):
-        self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "docs/a.md"}), set())
-        for changed in ({"rust/Cargo.lock"}, {"rust/Cargo.toml"}, {"rust-toolchain.toml"}, None):
-            self.assertEqual(seeds(changed), {"rust-1", "rust-2", "rust-3", "rust-4", "rust-5", "rust-clippy", "runtime"},
-                             changed)
+    def test_a_push_that_moves_no_kept_key_runs_nothing_a_branch_passed(self):
+        self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "rust/lean/Rime.lean", "docs/a.md"}), set())
+        self.assertEqual(seeds({"rust/lean/lake-manifest.json"}), {"proofs"})
+        self.assertEqual(seeds(None), self.CELLS - {"packages-x86_64", "packages-aarch64"})
 
 
 class CiMatrixDerivationTests(TestCase):
@@ -177,8 +179,8 @@ class CiMatrixDerivationTests(TestCase):
         self.assertTrue(plan["run_verus"])
         self.assertTrue(plan["run_miri"])
         self.assertTrue(plan["run_kani"])
-        self.assertEqual(len(plan["kani_matrix"]), 4)
-        self.assertTrue(plan["run_lean"])
+        self.assertEqual(len(plan["kani_matrix"]), ALGEBRA_KANI_SHARES + 2)
+        self.assertTrue(plan["run_extraction"] and plan["run_proofs"])
         self.assertTrue(plan["run_runtime"])
 
     def test_partial_credit_schedules_only_missing_test_and_kani_cells(self):
@@ -190,12 +192,14 @@ class CiMatrixDerivationTests(TestCase):
             "rust-4",
             "packages-x86_64",
             "verus",
-            "miri",
-            "algebra-proofs-1",
-            "algebra-proofs-2",
+            "miri-pjrt",
+            "miri-boundaries",
+            *(f"algebra-proofs-{i}" for i in range(1, ALGEBRA_KANI_SHARES + 1)),
             "ptx-proofs",
-            "lean",
+            "extraction",
+            "proofs",
             "runtime",
+            "emulated-2",
         }
         plan = compute_ci_plan(
             ref="refs/heads/main",
@@ -214,8 +218,10 @@ class CiMatrixDerivationTests(TestCase):
         self.assertFalse(plan["run_miri"])
         self.assertTrue(plan["run_kani"])
         self.assertEqual([e["part"] for e in plan["kani_matrix"]], ["the other crates"])
-        self.assertFalse(plan["run_lean"])
-        self.assertFalse(plan["run_runtime"])
+        self.assertFalse(plan["run_extraction"] or plan["run_proofs"])
+        self.assertTrue(plan["run_runtime"])
+        self.assertFalse(plan["runtime_tests"])
+        self.assertEqual(plan["emulated_shares"], ["1/2"])
 
     def test_release_keeps_both_linux_arches_and_clippy_isolated(self):
         rc_plan = compute_ci_plan(
@@ -292,13 +298,16 @@ class CiMatrixDerivationTests(TestCase):
             *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1)),
             "packages-x86_64",
             "verus",
-            "miri",
-            "algebra-proofs-1",
-            "algebra-proofs-2",
+            "miri-pjrt",
+            "miri-boundaries",
+            *(f"algebra-proofs-{i}" for i in range(1, ALGEBRA_KANI_SHARES + 1)),
             "ptx-proofs",
             "crate-proofs",
-            "lean",
+            "extraction",
+            "proofs",
             "runtime",
+            "emulated-1",
+            "emulated-2",
         }
         fully_credited = compute_ci_plan(
             ref="refs/heads/main",
@@ -316,7 +325,8 @@ class CiMatrixDerivationTests(TestCase):
             "run_verus",
             "run_miri",
             "run_kani",
-            "run_lean",
+            "run_extraction",
+            "run_proofs",
             "run_runtime",
         ):
             self.assertFalse(fully_credited[flag], flag)
@@ -610,7 +620,7 @@ raise SystemExit(1 if failed else 0)
             )
             self.assertEqual(rc, 1)
             executed = [json.loads(line)["test"] for line in log_path.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(executed, ["boom", "still_runs"])
+            self.assertEqual(sorted(executed), ["boom", "still_runs"])
 
     def test_rejects_malformed_cargo_json_unrecognized_list_and_empty_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -10,7 +10,7 @@ use cuda_core::{
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::communicator::Network;
-use crate::error::INVALID_CONTEXT;
+use crate::error::{INVALID_CONTEXT, oom};
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::tensor::contract;
@@ -502,7 +502,9 @@ impl Gpu {
         let mut memory = PinnedMemory { host: std::ptr::null_mut(), address: 0, bytes, context: context.clone(), pool: Weak::new() };
         let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
         // SAFETY: the context is current, and the driver writes one pointer.
-        unsafe { sys::cuMemHostAlloc(&mut memory.host, bytes, flags) }.result()?;
+        unsafe { sys::cuMemHostAlloc(&mut memory.host, bytes, flags) }
+            .result()
+            .map_err(|err| oom(err, context.cu_device(), bytes as u64, true))?;
         // SAFETY: the driver gave `bytes` bytes there, mapped, which nothing else has yet.
         unsafe {
             if pool.strong_count() == 0 {
@@ -541,7 +543,8 @@ impl Gpu {
                     // Reclaim both deferred pool frees and idle workspace pages before failing OOM.
                     Err(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)) if reclaim()? => asked(),
                     asked => asked,
-                }?
+                }
+                .map_err(|err| oom(err, self.context.cu_device(), bytes as u64, false))?
             }
         };
         self.tracker.add_pool(bytes as u64);
