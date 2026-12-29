@@ -5413,87 +5413,65 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
         }
 
-        let rch_k = emit_row_chain_ptx(
-            RowChainSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                out_dtype: ReductionIoDType::Bf16,
-                reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
-                num_sides: 2,
-                num_aux_outs: 1,
-                eps_bits: 1e-6f32.to_bits(),
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: 0,
-                row_width_hint: 2560,
-            },
-            &[RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)],
-            &[RowChainOp::Silu, RowChainOp::MulSide(1)],
-        )
-        .unwrap();
-        check_clean_cubin(
-            "rows_s4_chain_rmsnorm_silu_mul",
-            &rch_k,
-            sm,
-            &rch_k.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        let rch_ln_k = emit_row_chain_ptx(
-            RowChainSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::F32,
-                out_dtype: ReductionIoDType::Bf16,
-                reduce: RowChainReduce::LayerNorm { has_weight: true, has_bias: true },
-                num_sides: 1,
-                num_aux_outs: 0,
-                eps_bits: 1e-5f32.to_bits(),
-                accurate: true,
-                uses_pdl: pdl,
-                threads_per_block: 256,
-                row_width_hint: 0,
-            },
-            &[RowChainOp::SubSide(0)],
-            &[RowChainOp::PreSubRed, RowChainOp::Gelu],
-        )
-        .unwrap();
-        check_clean_cubin(
-            "rows_s4_chain_ln_f32_bf16_stream",
-            &rch_ln_k,
-            sm,
-            &rch_ln_k.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        let rch_sm_k = emit_row_chain_ptx(
-            RowChainSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                out_dtype: ReductionIoDType::F32,
-                reduce: RowChainReduce::Softmax,
-                num_sides: 0,
-                num_aux_outs: 0,
-                eps_bits: 1e-6f32.to_bits(),
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: 512,
-                row_width_hint: 4096,
-            },
-            &[],
-            &[],
-        )
-        .unwrap();
-        check_clean_cubin(
-            "rows_s4_chain_softmax_bf16_f32_512t",
-            &rch_sm_k,
-            sm,
-            &rch_sm_k.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+        let rch_base = RowChainSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16,
+            reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
+            num_sides: 0,
+            num_aux_outs: 0,
+            eps_bits: 1e-6f32.to_bits(),
+            accurate: false,
+            uses_pdl: pdl,
+            threads_per_block: 0,
+            row_width_hint: 2560,
+        };
+        for (tag, spec, pre, post) in [
+            (
+                "rows_s4_chain_rmsnorm_silu_mul",
+                RowChainSpec { num_sides: 2, num_aux_outs: 1, ..rch_base },
+                &[RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)][..],
+                &[RowChainOp::Silu, RowChainOp::MulSide(1)][..],
+            ),
+            (
+                "rows_s4_chain_ln_f32_bf16_stream",
+                RowChainSpec {
+                    io_dtype: ReductionIoDType::F32,
+                    reduce: RowChainReduce::LayerNorm { has_weight: true, has_bias: true },
+                    num_sides: 1,
+                    eps_bits: 1e-5f32.to_bits(),
+                    accurate: true,
+                    threads_per_block: 256,
+                    row_width_hint: 0,
+                    ..rch_base
+                },
+                &[RowChainOp::SubSide(0)][..],
+                &[RowChainOp::PreSubRed, RowChainOp::Gelu][..],
+            ),
+            (
+                "rows_s4_chain_softmax_bf16_f32_512t",
+                RowChainSpec {
+                    out_dtype: ReductionIoDType::F32,
+                    reduce: RowChainReduce::Softmax,
+                    threads_per_block: 512,
+                    row_width_hint: 4096,
+                    ..rch_base
+                },
+                &[][..],
+                &[][..],
+            ),
+        ] {
+            let rch_k = emit_row_chain_ptx(spec, pre, post).unwrap();
+            check_clean_cubin(
+                tag,
+                &rch_k,
+                sm,
+                &rch_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
             target_sm: sm,
