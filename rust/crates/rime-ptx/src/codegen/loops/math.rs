@@ -366,6 +366,7 @@ impl Writer {
     }
 
     fn unary_f32(&mut self, op: Unary, ty: Ty, a: &str) -> String {
+        let half = matches!(ty, Ty::Bf16 | Ty::F16);
         match op {
             Unary::Abs => self.v("abs.f32", &[a]),
             Unary::Negate => self.v("neg.f32", &[a]),
@@ -392,19 +393,25 @@ impl Writer {
                 let size = self.v("abs.f32", &[a]);
                 self.p("setp.lt.f32", &[&size, &f32_bits(f32::INFINITY)])
             }
-            Unary::Sqrt => self.v("sqrt.rn.f32", &[a]),
+            Unary::Sqrt => self.v(if half { "sqrt.approx.f32" } else { "sqrt.rn.f32" }, &[a]),
             Unary::Rsqrt => self.v("rsqrt.approx.f32", &[a]),
-            Unary::Exp => self.exp(a),
+            Unary::Exp => self.exp_for(ty, a),
+            Unary::Exp2 if half => self.v("ex2.approx.f32", &[a]),
             Unary::Exp2 => self.exp2(a),
             Unary::Logistic => {
                 let minus = self.v("neg.f32", &[a]);
-                let exp = self.exp(&minus);
+                let exp = self.exp_for(ty, &minus);
                 let sum = self.v("add.f32", &[&exp, &f32_bits(1.0)]);
                 self.v("rcp.approx.f32", &[&sum])
             }
             Unary::Tanh if ty == Ty::Bf16 => self.v("tanh.approx.f32", &[a]),
             Unary::Tanh => self.tanh(a),
+            Unary::Log if half => {
+                let lg2 = self.v("lg2.approx.f32", &[a]);
+                self.v("mul.f32", &[&lg2, &f32_bits(std::f32::consts::LN_2)])
+            }
             Unary::Log => self.log(false, a),
+            Unary::Log2 if half => self.v("lg2.approx.f32", &[a]),
             Unary::Log2 => {
                 let log = self.log(false, a);
                 self.v("mul.f32", &[&log, &f32_bits(std::f32::consts::LOG2_E)])
@@ -462,15 +469,8 @@ impl Writer {
 
         // Path 2 (`25 <= n <= 128`): split `2^n = 2^half * 2^other` so `n = 128` never overflows
         // before multiplying by `e^r < 1`, then subtract 1.0 (exact at `n = 25`).
-        let half = self.v("shr.s32", &[&n, "1"]);
-        let other = self.v("sub.u32", &[&n, &half]);
-        let h_bits = self.v("add.u32", &[&half, "127"]);
-        let o_bits = self.v("add.u32", &[&other, "127"]);
-        let s1 = self.v("shl.b32", &[&h_bits, "23"]);
-        let s2 = self.v("shl.b32", &[&o_bits, "23"]);
         let e_r = self.v("add.f32", &[&em1_r, &f32_bits(1.0)]);
-        let big = self.v("mul.f32", &[&e_r, &s1]);
-        let big = self.v("mul.f32", &[&big, &s2]);
+        let big = self.scale_pow2_split(&e_r, &n);
         let big = self.v("sub.f32", &[&big, &f32_bits(1.0)]);
 
         let is_big = self.p("setp.ge.s32", &[&n, "25"]);
@@ -559,6 +559,17 @@ impl Writer {
         self.v("or.b32", &[&sign, "0x3f800000"])
     }
 
+    /// `e^a` for `ty`: direct `ex2.approx.f32(a * log2(e))` for 16-bit floats (whose ULP is
+    /// `>= 2^-10`, hundreds of times coarser than F32 `mul` + `ex2` error), and Cody-Waite
+    /// reduction for F32.
+    fn exp_for(&mut self, ty: Ty, a: &str) -> String {
+        if matches!(ty, Ty::Bf16 | Ty::F16) {
+            let scaled = self.v("mul.f32", &[a, &f32_bits(std::f32::consts::LOG2_E)]);
+            return self.v("ex2.approx.f32", &[&scaled]);
+        }
+        self.exp(a)
+    }
+
     /// `2^x`'s approximation is within 2 units in the last place, but `x log2(e)` would lose what a large `x` has
     /// after its point. So `x` is `n ln(2)` and a rest of less than 1, whose power is right, and `2^n` is exact.
     fn exp(&mut self, a: &str) -> String {
@@ -586,16 +597,26 @@ impl Writer {
         self.power_of_two(&rest, &count)
     }
 
-    /// `2^(rest + count)`, of a whole `count`: `2^rest`'s approximation times `2^count` in two halves, as one alone may
-    /// be no number where the product is.
+    /// Multiplies `base` by `2^n` (`-160 <= n <= 144`) via two exact normal IEEE-754 F32 bit-shift
+    /// powers (`2^half * 2^other`), avoiding single-step exponent overflow/subnormal loss and SFU
+    /// `ex2.approx.f32` instructions.
+    fn scale_pow2_split(&mut self, base: &str, n: &str) -> String {
+        let half = self.v("shr.s32", &[n, "1"]);
+        let other = self.v("sub.u32", &[n, &half]);
+        let h_bits = self.v("add.u32", &[&half, "127"]);
+        let o_bits = self.v("add.u32", &[&other, "127"]);
+        let s1 = self.v("shl.b32", &[&h_bits, "23"]);
+        let s2 = self.v("shl.b32", &[&o_bits, "23"]);
+        let scaled = self.v("mul.f32", &[base, &s1]);
+        self.v("mul.f32", &[&scaled, &s2])
+    }
+
+    /// `2^(rest + count)`, of a whole `count` (`-160 <= count <= 144`): one `ex2.approx.f32` on
+    /// `rest` scaled by exact bit-shifted `2^half * 2^other` (NaN propagates through `power`).
     fn power_of_two(&mut self, rest: &str, count: &str) -> String {
         let power = self.v("ex2.approx.f32", &[rest]);
-        let half = self.v("mul.f32", &[count, &f32_bits(0.5)]);
-        let half = self.v("cvt.rmi.f32.f32", &[&half]);
-        let other = self.v("sub.f32", &[count, &half]);
-        let (half, other) = (self.v("ex2.approx.f32", &[&half]), self.v("ex2.approx.f32", &[&other]));
-        let power = self.v("mul.f32", &[&power, &half]);
-        self.v("mul.f32", &[&power, &other])
+        let n = self.v("cvt.rzi.s32.f32", &[count]);
+        self.scale_pow2_split(&power, &n)
     }
 
     /// `a[0] x^n + a[1] x^(n-1) + ...`.
