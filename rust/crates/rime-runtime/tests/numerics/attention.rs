@@ -5345,4 +5345,287 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
             assert_near(&format!("{tag}{vtag} bwd dV"), &values(&mut stream, &dv_buf), &want_grads[2], 0.03);
         }
     }
+
+    // Regression witness 1: `split_sdp` with finite `fill = 0.0` on `sm_80` `128x128` BF16 causal backward.
+    // Hidden key `k1` keeps probability mass `0.5` for `dV[1, 0] = 0.5`, while its constant logit must yield
+    // exact zero `dS[0, 1] = 0`, `dK[1, 0] = 0`, `dQ[0, 2] = 0` (and visible `k0` gives `dQ[0, 1] = dK[0, 0] = -0.25`).
+    {
+        let (sq, skv, d) = (2usize, 2usize, 64usize);
+        let q_dims = sizes(&[1, sq, d]);
+        let lse_dims = sizes(&[1, sq]);
+        let mut q_h = vec![0.0f32; sq * d];
+        let mut k_h = vec![0.0f32; skv * d];
+        let mut v_h = vec![0.0f32; skv * d];
+        let mut do_h = vec![0.0f32; sq * d];
+        q_h[0] = 1.0;
+        k_h[1] = 1.0;
+        k_h[d + 2] = 1.0;
+        v_h[d] = 1.0;
+        do_h[0] = 1.0;
+        let lse_h = vec![1.0f32, 1.0f32];
+        let tail_h = vec![0.0f32, 0.0f32];
+        let d_row_h = vec![0.5f32, 0.0f32];
+        let q_buf = upload(&gpu, &mut stream, &q_dims, &q_h);
+        let k_buf = upload(&gpu, &mut stream, &q_dims, &k_h);
+        let v_buf = upload(&gpu, &mut stream, &q_dims, &v_h);
+        let do_buf = upload(&gpu, &mut stream, &q_dims, &do_h);
+        let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &lse_h).unwrap();
+        let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &tail_h).unwrap();
+        let d_row_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &d_row_h).unwrap();
+        let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+        let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+        let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+        let fill_spec = AttentionCodegenSpec {
+            symbol: "mma_fa2_bwd_fill_mask_128x128".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 128,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::None,
+            surface: AttentionSurface { fill: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let fill_em = emit_attention_ptx(&fill_spec).unwrap();
+        let fill_scalars = [Scalar::F32(std::f32::consts::LOG2_E), Scalar::F32(0.0)];
+        stream
+            .run(
+                load(&gpu, &fill_em)
+                    .launch(
+                        &[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &d_row_buf, &dq_buf],
+                        &[&dq_buf, &dk_buf, &dv_buf],
+                        &fill_scalars,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let got_dq = values(&mut stream, &dq_buf);
+        let got_dk = values(&mut stream, &dk_buf);
+        let got_dv = values(&mut stream, &dv_buf);
+        assert!((got_dv[d] - 0.5).abs() < 1e-3, "fill dV[1, 0] must be 0.5, got {}", got_dv[d]);
+        assert!(got_dk[d].abs() < 1e-6, "hidden fill key must give dK[1, 0] = 0, got {}", got_dk[d]);
+        assert!(got_dq[2].abs() < 1e-6, "hidden fill key must give dQ[0, 2] = 0, got {}", got_dq[2]);
+        assert!((got_dq[1] + 0.25).abs() < 1e-3, "visible key must give dQ[0, 1] = -0.25, got {}", got_dq[1]);
+        assert!((got_dk[0] + 0.25).abs() < 1e-3, "visible key must give dK[0, 0] = -0.25, got {}", got_dk[0]);
+    }
+
+    // Regression witness 2: `F16 BackwardDq` `128x128` D=64 `softcap + Separable bias_grads` (`split_keys_halves`)
+    // where Half 0 (`keys 0..64`, `K` on cols `0..32`) keeps `%f_ds_scale == 1.0` while Half 1 (`keys 64..128`,
+    // `K` on cols `32..64`) overflows FP16 `dS` (`> 65504`), triggering dynamic scale growth on Half 1 and
+    // in-place rescaling of Half 0's stored `dS` in SMEM.
+    {
+        let (sq, skv, d) = (128usize, 128usize, 64usize);
+        let call = Call {
+            layout: AttentionLayout::Bhsd,
+            batch: 1,
+            heads: 1,
+            kv_heads: 1,
+            queries: sq,
+            keys: skv,
+            width: d,
+            value_width: d,
+        };
+        let mut q_h = vec![0.0f32; sq * d];
+        let mut k_h = vec![0.0f32; skv * d];
+        let mut v_h = vec![0.0f32; skv * d];
+        let mut do_h = vec![0.0f32; sq * d];
+        for i in 0..sq {
+            for c in 0..d {
+                q_h[i * d + c] = if ((i + c) & 1) == 0 { 0.125 } else { -0.125 };
+                do_h[i * d + c] = 1024.0;
+            }
+        }
+        for k_idx in 0..skv {
+            let sign = if (k_idx & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            let v_mag = if k_idx < 64 { 0.5f32 } else { 4096.0f32 };
+            for c in 0..d {
+                v_h[k_idx * d + c] = sign * v_mag;
+            }
+            let col_range = if k_idx < 64 { 0..32 } else { 32..64 };
+            for c in col_range {
+                k_h[k_idx * d + c] = if ((k_idx + c) & 1) == 0 { 0.25 } else { -0.25 };
+            }
+        }
+        let bias = BiasCase::new(Bias::Separable, call);
+        let (q64, k64, v64, do64) = (wide(&q_h), wide(&k_h), wide(&v_h), wide(&do_h));
+        let sees = |_: usize, qi: usize, ki: usize| ki <= qi;
+        let bias_of = |row: usize, head: usize, qi: usize, ki: usize| bias.of(row, head, qi, ki);
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &|_, _, _| None,
+            values: &v64,
+            value_heads_width: d,
+            bias: &bias_of,
+            fill: None,
+            cap: Some(30.0f64),
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (weights, want_o, want_lse) = reference.forward(&q64, &k64);
+        let (want_d, want_grads, want_dlogit) = reference.backward([&q64, &k64], (&weights, &want_o), &do64);
+        let q_dims = sizes(&[1, sq, d]);
+        let lse_dims = sizes(&[1, sq]);
+        let q_buf = upload_as(&gpu, &mut stream, &q_dims, &q_h, MmaDType::F16);
+        let k_buf = upload_as(&gpu, &mut stream, &q_dims, &k_h, MmaDType::F16);
+        let v_buf = upload_as(&gpu, &mut stream, &q_dims, &v_h, MmaDType::F16);
+        let do_buf = upload_as(&gpu, &mut stream, &q_dims, &do_h, MmaDType::F16);
+        let lse_f32: Vec<f32> = want_lse.iter().map(|&x| x as f32).collect();
+        let tail_f32: Vec<f32> = want_lse.iter().zip(&lse_f32).map(|(&w, &f)| (w - f64::from(f)) as f32).collect();
+        let d_f32: Vec<f32> = want_d.iter().map(|&x| x as f32).collect();
+        let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &lse_f32).unwrap();
+        let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &tail_f32).unwrap();
+        let d_row_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &d_f32).unwrap();
+        let bias_ops = bias.operands(&gpu, &mut stream);
+        let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| gpu.zeros(&mut stream, BufferDType::F32, &sizes(dims)).unwrap()).collect();
+        let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+        let f16_dq_spec = AttentionCodegenSpec {
+            symbol: "mma_fa2_bwd_dq_f16_split_halves".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDq,
+            dtype: MmaDType::F16,
+            block_q: 128,
+            block_kv: 128,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::None,
+            surface: AttentionSurface {
+                deterministic: true,
+                bias: Some(Bias::Separable),
+                bias_grads: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let f16_dq_em = emit_attention_ptx(&f16_dq_spec).unwrap();
+        let mut args: Vec<&Tensor> = vec![&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &d_row_buf];
+        args.extend(bias_ops.iter());
+        args.extend(dbias.iter());
+        let rets: Vec<&Tensor> = std::iter::once(&dq_buf).chain(dbias.iter()).collect();
+        let scalars = [Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32), Scalar::F32(30.0)];
+        stream.run(load(&gpu, &f16_dq_em).launch(&args, &rets, &scalars).unwrap()).unwrap();
+        let got_dq = values(&mut stream, &dq_buf);
+        // Check BOTH Half-0-dependent columns (`0..32`, rescaled in SMEM) and Half-1-dependent columns (`32..64`).
+        let got_dq_h0: Vec<f32> = (64..sq).flat_map(|q| got_dq[q * d..q * d + 32].iter().copied()).collect();
+        let want_dq_h0: Vec<f64> = (64..sq).flat_map(|q| want_grads[0][q * d..q * d + 32].iter().copied()).collect();
+        assert_near("f16 split_keys_halves dQ half0 (rescaled)", &got_dq_h0, &want_dq_h0, 0.05);
+        assert_near("f16 split_keys_halves dQ full", &got_dq, &want_grads[0], 0.05);
+        // Softmax shift-invariance makes exact `dbias_row[q] = sum_k dS[q, k] == 0` with large `|dS|`
+        // terms cancelling; verify each row's residual stays within `1e-4` of `sum_k |dS[q, k]|`.
+        let want_dbias = bias.grads(call, &want_dlogit);
+        let got_dbias = values(&mut stream, &dbias[0]);
+        for q in 0..sq {
+            let row_l1: f64 = (0..skv).map(|k| want_dlogit[q * skv + k].abs()).sum();
+            let err = (f64::from(got_dbias[q]) - want_dbias[0][q]).abs();
+            assert!(
+                got_dbias[q].is_finite() && err <= 1e-4 * row_l1.max(1.0),
+                "f16 split_keys_halves dbias_row[{q}]={} want={} row_l1={row_l1}",
+                got_dbias[q],
+                want_dbias[0][q]
+            );
+        }
+    }
+
+    // Regression witness 3: `spans` interval-only partial run `[0, 1)` on a geometrically full tile
+    // (`Sm80 BF16 64x64 D=64 st=2 Full`, `Sq=Skv=64`, `split_sdp=false`, `Q=K=0`, `dO=e0`, `LSE=0`).
+    // Whole-tile fast path in `emit_two_row_bwd_ds_stage` must fold span run containment (`emit_span_cut`)
+    // into its ballot so hidden keys `j >= 1` get `dV[j, 0] == 0` and visible `j == 0` gets `dV[0, 0] == 64`.
+    {
+        let (sq, skv, d) = (64usize, 64usize, 64usize);
+        let q_dims = sizes(&[1, sq, d]);
+        let lse_dims = sizes(&[1, sq]);
+        let span_dims = sizes(&[1, sq]);
+        let q_h = vec![0.0f32; sq * d];
+        let k_h = vec![0.0f32; skv * d];
+        let v_h = vec![0.0f32; skv * d];
+        let mut do_h = vec![0.0f32; sq * d];
+        for i in 0..sq {
+            do_h[i * d] = 1.0;
+        }
+        let lse_h = vec![0.0f32; sq];
+        let tail_h = vec![0.0f32; sq];
+        let d_row_h = vec![0.0f32; sq];
+        let span_start_h = vec![0i32; sq];
+        let span_end_h = vec![1i32; sq];
+        let q_buf = upload(&gpu, &mut stream, &q_dims, &q_h);
+        let k_buf = upload(&gpu, &mut stream, &q_dims, &k_h);
+        let v_buf = upload(&gpu, &mut stream, &q_dims, &v_h);
+        let do_buf = upload(&gpu, &mut stream, &q_dims, &do_h);
+        let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &lse_h).unwrap();
+        let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &tail_h).unwrap();
+        let d_row_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &d_row_h).unwrap();
+        let start_buf = gpu.from_host(&mut stream, BufferDType::S32, &span_dims, &span_start_h).unwrap();
+        let end_buf = gpu.from_host(&mut stream, BufferDType::S32, &span_dims, &span_end_h).unwrap();
+        let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+        let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+        let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+        let span_spec = AttentionCodegenSpec {
+            symbol: "mma_fa2_bwd_span_cut_64x64".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::None,
+            surface: AttentionSurface {
+                spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let span_em = emit_attention_ptx(&span_spec).unwrap();
+        let scalars = [Scalar::F32(std::f32::consts::LOG2_E)];
+        stream
+            .run(
+                load(&gpu, &span_em)
+                    .launch(
+                        &[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &d_row_buf, &dq_buf, &start_buf, &end_buf],
+                        &[&dq_buf, &dk_buf, &dv_buf],
+                        &scalars,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let got_dv = values(&mut stream, &dv_buf);
+        assert!((got_dv[0] - 64.0).abs() < 1e-2, "span [0,1) visible key dV[0,0] must be 64, got {}", got_dv[0]);
+        for j in 1..skv {
+            assert!(
+                got_dv[j * d].abs() < 1e-6,
+                "span [0,1) hidden key dV[{j},0] must be 0, got {}",
+                got_dv[j * d]
+            );
+        }
+    }
 }

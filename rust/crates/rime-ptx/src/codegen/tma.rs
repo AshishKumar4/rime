@@ -1012,20 +1012,57 @@ pub(crate) fn emit_row_bank_swizzle(
     }
 }
 
+/// Exact CuTe `Swizzle<bits, 4, shift>` for non-TMA row-major shared-memory tiles: permutes 16-byte
+/// sectors strictly within each aligned `1 << (4 + bits)` block of a row so 8 consecutive rows hit
+/// 8 distinct bank groups (zero bank conflicts on `ldmatrix`) while agreeing bit-for-bit with
+/// `ComposedLayout::crd2idx`.
+#[inline]
+pub(crate) const fn row_bank_swizzle(row_bytes: u32) -> rime_cute::Swizzle {
+    if row_bytes == 0 || !row_bytes.is_multiple_of(16) {
+        return rime_cute::Swizzle::NONE;
+    }
+    let tz = (row_bytes / 16).trailing_zeros();
+    if tz == 0 {
+        return rime_cute::Swizzle::NONE;
+    }
+    let bits = if tz < 3 { tz } else { 3 };
+    let shift = if tz > 3 { tz } else { 3 };
+    match rime_cute::Swizzle::new(bits as u8, 4, shift as u8) {
+        Some(swz) => swz,
+        None => rime_cute::Swizzle::NONE,
+    }
+}
+
+/// Applies any CuTe `Swizzle<bits, base, shift>` (`off ^ ((off >> shift) & mask)`) to tile-relative
+/// byte offset `offset`. `tmp` is overwritten.
+pub(crate) fn emit_swizzle(
+    body: &mut Vec<String>,
+    offset: &str,
+    tmp: &str,
+    swizzle: rime_cute::Swizzle,
+) {
+    let bits = swizzle.bits();
+    if bits == 0 {
+        return;
+    }
+    let shift = swizzle.shift();
+    let mask = ((1u32 << bits) - 1) << swizzle.base();
+    body.extend([
+        format!("shr.u32 {tmp}, {offset}, {shift};"),
+        format!("and.b32 {tmp}, {tmp}, {mask};"),
+        format!("xor.b32 {offset}, {offset}, {tmp};"),
+    ]);
+}
+
 /// Swizzles `offset`, a register with the byte of a tile that starts at a multiple of 1024, as TMA does when it writes the
 /// tile. `tmp` is overwritten.
 pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, swizzle: crate::codegen::ir::SwizzleMode) {
-    let mask = swizzle.tma_xor_mask();
-    if mask != 0 {
-        body.push(format!("shr.u32 {tmp}, {offset}, 3;"));
-        body.push(format!("and.b32 {tmp}, {tmp}, {mask};"));
-        body.push(format!("xor.b32 {offset}, {offset}, {tmp};"));
-    }
+    emit_swizzle(body, offset, tmp, swizzle.swizzle());
 }
 
 /// Emits SMEM address calculation for `ldmatrix`, automatically handling multi-atom TMA layout
 /// (`atom_bytes` stride + `atom_blk` offset) with `Swizzle<B, 4, 3>` when `uses_tma`, and
-/// bank-conflict-free row-major XOR swizzle (`emit_row_bank_swizzle`) when `!uses_tma`.
+/// bank-conflict-free row-major CuTe swizzle (`row_bank_swizzle`) when `!uses_tma`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_smem_ld_addr(
     body: &mut Vec<String>,
@@ -1056,7 +1093,7 @@ pub(crate) fn emit_smem_ld_addr(
     if uses_tma {
         emit_tma_swizzle(body, dst_reg, tmp_swz_reg, swizzle);
     } else {
-        emit_row_bank_swizzle(body, dst_reg, row_reg, tmp_swz_reg, row_bytes);
+        emit_swizzle(body, dst_reg, tmp_swz_reg, row_bank_swizzle(row_bytes));
     }
     if atom_blk > 0 {
         body.push(format!("add.u32 {dst_reg}, {dst_reg}, {atom_blk};"));

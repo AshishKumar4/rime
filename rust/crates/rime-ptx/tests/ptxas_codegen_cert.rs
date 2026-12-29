@@ -1305,6 +1305,17 @@ ptxas: &Path, version: Version) -> Report {
                 let queries = AttentionCodegenSpec { symbol: format!("rime_{label}"), direction: AttentionDirection::BackwardDq, ..spec.clone() };
                 let generated = emit_attention_ptx(&queries).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
+                if sm == TargetSm::Sm80 && bq == 128 && bkv == 128 && spec.surface.bias_grads {
+                    let f16_label = format!("{label}_f16");
+                    let f16_queries = AttentionCodegenSpec {
+                        symbol: format!("rime_{f16_label}"),
+                        dtype: MmaDType::F16,
+                        value_dim: hd,
+                        ..queries
+                    };
+                    let generated = emit_attention_ptx(&f16_queries).unwrap_or_else(|e| panic!("emit {f16_label}: {e}"));
+                    check_clean_cubin(&f16_label, &generated, sm, &f16_queries.symbol, ptxas, &scratch, &mut report);
+                }
             }
         }
         report

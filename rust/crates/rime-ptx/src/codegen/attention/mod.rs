@@ -1341,7 +1341,7 @@ pub fn plan_attention_with_facts(
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
         normalized_spec.to_isa_request_with_facts(facts).map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
-    if !bwd::supports_gqa_splits_geometry(&normalized_spec, plan.family, threads_per_block) {
+    if !bwd::supports_gqa_splits_geometry(&normalized_spec, plan.family, threads_per_block, uses_tma) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
     if !forward
@@ -3087,7 +3087,7 @@ fn emit_tile_cut_check_cached(
         ]);
     }
     for slot in slots {
-        surface::emit_span_cut(body, spec, slot, "%r_kv");
+        surface::emit_span_cut(body, spec, slot, "%r_kv", spec.block_kv);
     }
     if cached_doc_ids {
         // Uniform-document tile fast path: if all keys in `[kv..kv+block_kv)` share `%r_kid_doc`
@@ -4292,8 +4292,8 @@ fn emit_key_tile(
 /// Builds a `rime_cute::ComposedLayout` for a shared-memory matrix tile:
 /// - `atoms = true`: 3-mode TMA atom layout `(atom_bytes, num_atoms, pitch) : (1, pitch * atom_bytes, atom_bytes)`
 ///   composed with `swizzle.swizzle()` (`Swizzle<B, 4, 3>`);
-/// - `atoms = false`: 2-mode row-major layout `(row_bytes, pitch) : (1, row_bytes)` with bank-conflict-free
-///   16B-sector row XOR swizzle (`tma::row_bank_bits`).
+/// - `atoms = false`: 2-mode row-major layout `(row_bytes, pitch) : (1, row_bytes)` composed with
+///   `tma::row_bank_swizzle(row_bytes)` (`Swizzle<B, 4, S>`).
 pub(super) fn cute_tile_layout(
     row_bytes: u32,
     swizzle: SwizzleMode,
@@ -4318,12 +4318,7 @@ pub(super) fn cute_tile_layout(
             IntTuple::tuple(vec![IntTuple::leaf(1), IntTuple::leaf(cols)]),
         )
         .expect("valid row-major CuTe layout");
-        let row_swz = if crate::codegen::tma::row_bank_bits(row_bytes).1 != 0 {
-            Swizzle::B128
-        } else {
-            Swizzle::NONE
-        };
-        ComposedLayout::new(row_swz, 0, layout)
+        ComposedLayout::new(crate::codegen::tma::row_bank_swizzle(row_bytes), 0, layout)
     }
 }
 
@@ -4368,15 +4363,6 @@ pub(super) fn composed_atom_bytes(composed: &ComposedLayout) -> u32 {
     flat.modes[0].shape as u32
 }
 
-fn swizzle_mode_of(swizzle: Swizzle) -> SwizzleMode {
-    match swizzle {
-        Swizzle::B32 => SwizzleMode::B32,
-        Swizzle::B64 => SwizzleMode::B64,
-        Swizzle::B128 => SwizzleMode::B128,
-        _ => SwizzleMode::None,
-    }
-}
-
 /// Emits `dst = base +` the swizzled shared-memory byte offset of `(row, col)` under `composed`
 /// (`col` and `tmp` overwritten), matching `ComposedLayout::crd2idx(row * row_bytes + col)` bit-for-bit.
 pub(super) fn emit_composed_place(
@@ -4394,14 +4380,12 @@ pub(super) fn emit_composed_place(
             format!("rem.u32 {col}, {col}, {atom_bytes};"),
             format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {col};"),
         ]);
-        crate::codegen::tma::emit_tma_swizzle(body, dst, col, swizzle_mode_of(composed.swizzle));
+        crate::codegen::tma::emit_swizzle(body, dst, col, composed.swizzle);
         body.push(format!("mad.lo.u32 {dst}, {tmp}, {atom_stride}, {dst};"));
     } else {
         let row_bytes = flat.modes[0].shape as u32;
         body.push(format!("mad.lo.u32 {dst}, {row}, {row_bytes}, {col};"));
-        if composed.swizzle != Swizzle::NONE {
-            crate::codegen::tma::emit_row_bank_swizzle(body, dst, row, tmp, row_bytes);
-        }
+        crate::codegen::tma::emit_swizzle(body, dst, tmp, composed.swizzle);
     }
     body.push(format!("add.u32 {dst}, {dst}, {base};"));
 }
@@ -9095,7 +9079,12 @@ fn build_mma_sync_attn_kernel(
             ("%r_bid_bh", q_head),
             head_bytes,
         );
-        crate::codegen::tma::emit_row_bank_swizzle(&mut body, "%r_cp_bytes", "%r_cp_row", "%r_swz", q_row_bytes);
+        crate::codegen::tma::emit_swizzle(
+            &mut body,
+            "%r_cp_bytes",
+            "%r_swz",
+            crate::codegen::tma::row_bank_swizzle(q_row_bytes),
+        );
         body.extend([
             "cvt.u64.u32 %rd_tmp, %r_cp_col;".into(),
             "add.u64 %rd_ptr, %rd_ptr, %rd_tmp;".into(),
@@ -10020,9 +10009,97 @@ fn build_mma_sync_attn_kernel(
     }
 }
 
-/// Unrolled dense 16-byte `cp.async.cg` tile loader for 128-thread `sm_80` FA2 forward:
-/// uses precomputed head base pointer `%rd_base0`, compile-time wave strides, and bank-conflict-free
-/// XOR swizzled SMEM offsets (`row_bank_bits`) with zero `div`/`rem` on power-of-2 row widths.
+/// Whether a dense `[tile_rows, row_bytes]` 16-byte `cp.async.cg` tile load can use the unrolled
+/// branch-free wave schedule (`emit_dense_cp_async_waves`), shared by `sm_80` forward and backward.
+const fn can_emit_dense_cp_async(row_bytes: u32, tile_rows: u32, threads_per_block: u32) -> bool {
+    if row_bytes == 0 || !row_bytes.is_multiple_of(16) {
+        return false;
+    }
+    let chunks_per_row = row_bytes / 16;
+    chunks_per_row.is_power_of_two()
+        && chunks_per_row <= threads_per_block
+        && tile_rows.is_multiple_of(threads_per_block / chunks_per_row)
+}
+
+/// Shared unrolled branch-free dense 16-byte `cp.async.cg` tile loader for `sm_80` forward and backward:
+/// computes the head-0 base pointer and CuTe-swizzled (`row_bank_swizzle`) SMEM offset once, then unrolls
+/// constant-stride waves with immediate SMEM offsets whenever `rows_per_wave % 8 == 0`.
+#[allow(clippy::too_many_arguments)]
+fn emit_dense_cp_async_waves(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    side: Side,
+    (tile_rows, row_bytes, threads_per_block): (u32, u32, u32),
+    (src_base0, row_start, seq_reg, smem_base): (&str, &str, &str, &str),
+    (col, row, g_row, bytes, dst, src_size, pred_in): (&str, &str, &str, &str, &str, &str, &str),
+) {
+    let chunks_per_row = row_bytes / 16;
+    let rows_per_wave = threads_per_block / chunks_per_row;
+    let waves = tile_rows / rows_per_wave;
+    let c_mask = chunks_per_row - 1;
+    let r_shift = chunks_per_row.trailing_zeros();
+    let global_row_stride = match spec.surface.layout {
+        AttentionLayout::Bhsd => u64::from(row_bytes),
+        AttentionLayout::Bshd => {
+            let heads = match side {
+                Side::Query => spec.surface.heads.max(1),
+                Side::Key => spec.kv_heads(),
+            };
+            u64::from(heads) * u64::from(row_bytes)
+        }
+    };
+    let row_swz = crate::codegen::tma::row_bank_swizzle(row_bytes);
+    body.extend([
+        format!("and.b32 {col}, %r_tid, {c_mask};"),
+        format!("shl.b32 {col}, {col}, 4;"),
+        format!("shr.u32 {row}, %r_tid, {r_shift};"),
+        format!("add.u32 {g_row}, {row_start}, {row};"),
+        format!("mul.wide.u32 %rd_ptr, {g_row}, {global_row_stride};"),
+        format!("cvt.u64.u32 %rd_tmp, {col};"),
+        format!("add.u64 %rd_safe, {src_base0}, %rd_tmp;"),
+        "add.u64 %rd_ptr, %rd_ptr, %rd_safe;".into(),
+        format!("mad.lo.u32 {bytes}, {row}, {row_bytes}, {col};"),
+    ]);
+    if rows_per_wave.is_multiple_of(8) {
+        crate::codegen::tma::emit_swizzle(body, bytes, "%r_swz", row_swz);
+        body.push(format!("add.u32 {dst}, {smem_base}, {bytes};"));
+    }
+    let wave_g_bytes = u64::from(rows_per_wave) * global_row_stride;
+    let wave_s_bytes = rows_per_wave * row_bytes;
+    for w in 0..waves {
+        if w > 0 {
+            body.extend([
+                format!("add.u32 {g_row}, {g_row}, {rows_per_wave};"),
+                format!("add.u64 %rd_ptr, %rd_ptr, {wave_g_bytes};"),
+            ]);
+        }
+        body.extend([
+            format!("setp.lt.u32 {pred_in}, {g_row}, {seq_reg};"),
+            format!("selp.b64 %rd_use, %rd_ptr, %rd_safe, {pred_in};"),
+            format!("selp.u32 {src_size}, 16, 0, {pred_in};"),
+        ]);
+        if rows_per_wave.is_multiple_of(8) {
+            let imm = w * wave_s_bytes;
+            if imm == 0 {
+                body.push(format!("cp.async.cg.shared.global [{dst}], [%rd_use], 16, {src_size};"));
+            } else {
+                body.push(format!("cp.async.cg.shared.global [{dst} + {imm}], [%rd_use], 16, {src_size};"));
+            }
+        } else {
+            let imm = w * wave_s_bytes;
+            if imm == 0 {
+                body.push(format!("mov.u32 {dst}, {bytes};"));
+            } else {
+                body.push(format!("add.u32 {dst}, {bytes}, {imm};"));
+            }
+            crate::codegen::tma::emit_swizzle(body, dst, "%r_swz", row_swz);
+            body.push(format!("add.u32 {dst}, {smem_base}, {dst};"));
+            body.push(format!("cp.async.cg.shared.global [{dst}], [%rd_use], 16, {src_size};"));
+        }
+    }
+}
+
+/// Unrolled dense 16-byte `cp.async.cg` tile loader for 128-thread `sm_80` FA2 forward.
 #[allow(clippy::too_many_arguments)]
 fn emit_fa2_dense_cp_async(
     body: &mut Vec<String>,
@@ -10035,81 +10112,27 @@ fn emit_fa2_dense_cp_async(
     smem_base: &str,
     tag: &str,
 ) {
-    let chunks_per_row = row_bytes / 16;
-    let global_row_stride = match spec.surface.layout {
-        AttentionLayout::Bhsd => u64::from(row_bytes),
-        AttentionLayout::Bshd => {
-            let heads = match side {
-                Side::Query => spec.surface.heads.max(1),
-                Side::Key => spec.kv_heads(),
-            };
-            u64::from(heads) * u64::from(row_bytes)
-        }
-    };
-    if chunks_per_row.is_power_of_two() && chunks_per_row <= 128 && tile_rows.is_multiple_of(128 / chunks_per_row) {
-        let rows_per_wave = 128 / chunks_per_row;
-        let waves = tile_rows / rows_per_wave;
-        let c_mask = chunks_per_row - 1;
-        let r_shift = chunks_per_row.trailing_zeros();
-        let (swz_shift, swz_mask) = crate::codegen::tma::row_bank_bits(row_bytes);
-        body.extend([
-            format!("and.b32 %r_cp_col, %r_tid, {c_mask};"),
-            "shl.b32 %r_cp_col, %r_cp_col, 4;".into(),
-            format!("shr.u32 %r_cp_row, %r_tid, {r_shift};"),
-            format!("add.u32 %r_g_row, {row_start}, %r_cp_row;"),
-            format!("mul.wide.u32 %rd_ptr, %r_g_row, {global_row_stride};"),
-            "cvt.u64.u32 %rd_tmp, %r_cp_col;".into(),
-            "add.u64 %rd_ptr, %rd_ptr, %rd_tmp;".into(),
-            format!("add.u64 %rd_ptr, %rd_ptr, {src_base0};"),
-            format!("add.u64 %rd_safe, {src_base0}, %rd_tmp;"),
-            format!("mad.lo.u32 %r_cp_bytes, %r_cp_row, {row_bytes}, %r_cp_col;"),
-        ]);
-        if rows_per_wave.is_multiple_of(8) {
-            crate::codegen::tma::emit_row_bank_swizzle(body, "%r_cp_bytes", "%r_cp_row", "%r_swz", row_bytes);
-            body.push(format!("add.u32 %r_dst, {smem_base}, %r_cp_bytes;"));
-        }
-        let wave_g_bytes = u64::from(rows_per_wave) * global_row_stride;
-        let wave_s_bytes = rows_per_wave * row_bytes;
-        for w in 0..waves {
-            if w > 0 {
-                body.extend([
-                    format!("add.u32 %r_g_row, %r_g_row, {rows_per_wave};"),
-                    format!("add.u64 %rd_ptr, %rd_ptr, {wave_g_bytes};"),
-                ]);
-            }
-            body.extend([
-                format!("setp.lt.u32 %p_cp_in, %r_g_row, {seq_reg};"),
-                "selp.b64 %rd_use, %rd_ptr, %rd_safe, %p_cp_in;".into(),
-                "selp.u32 %r_src_size, 16, 0, %p_cp_in;".into(),
-            ]);
-            if rows_per_wave.is_multiple_of(8) {
-                let imm = w * wave_s_bytes;
-                if imm == 0 {
-                    body.push("cp.async.cg.shared.global [%r_dst], [%rd_use], 16, %r_src_size;".into());
-                } else {
-                    body.push(format!("cp.async.cg.shared.global [%r_dst + {imm}], [%rd_use], 16, %r_src_size;"));
-                }
-            } else {
-                let w_row_off = w * rows_per_wave;
-                if w_row_off == 0 {
-                    body.push("mov.u32 %r_dst, %r_cp_bytes;".into());
-                    body.push("mov.u32 %r_swz, %r_cp_row;".into());
-                } else {
-                    body.push(format!("add.u32 %r_dst, %r_cp_bytes, {};", w * wave_s_bytes));
-                    body.push(format!("add.u32 %r_swz, %r_cp_row, {w_row_off};"));
-                }
-                if swz_mask != 0 {
-                    body.extend([
-                        format!("shl.b32 %r_swz, %r_swz, {swz_shift};"),
-                        format!("and.b32 %r_swz, %r_swz, {swz_mask};"),
-                        "xor.b32 %r_dst, %r_dst, %r_swz;".into(),
-                    ]);
-                }
-                body.push(format!("add.u32 %r_dst, {smem_base}, %r_dst;"));
-                body.push("cp.async.cg.shared.global [%r_dst], [%rd_use], 16, %r_src_size;".into());
-            }
-        }
+    if can_emit_dense_cp_async(row_bytes, tile_rows, 128) {
+        emit_dense_cp_async_waves(
+            body,
+            spec,
+            side,
+            (tile_rows, row_bytes, 128),
+            (src_base0, row_start, seq_reg, smem_base),
+            ("%r_cp_col", "%r_cp_row", "%r_g_row", "%r_cp_bytes", "%r_dst", "%r_src_size", "%p_cp_in"),
+        );
     } else {
+        let chunks_per_row = row_bytes / 16;
+        let global_row_stride = match spec.surface.layout {
+            AttentionLayout::Bhsd => u64::from(row_bytes),
+            AttentionLayout::Bshd => {
+                let heads = match side {
+                    Side::Query => spec.surface.heads.max(1),
+                    Side::Key => spec.kv_heads(),
+                };
+                u64::from(heads) * u64::from(row_bytes)
+            }
+        };
         let total_chunks = tile_rows * chunks_per_row;
         body.extend([
             "mov.u32 %r_cp, %r_tid;".into(),
@@ -10129,7 +10152,7 @@ fn emit_fa2_dense_cp_async(
             format!("add.u64 %rd_ptr, %rd_ptr, {src_base0};"),
             format!("mad.lo.u32 %r_cp_bytes, %r_cp_row, {row_bytes}, %r_cp_col;"),
         ]);
-        crate::codegen::tma::emit_row_bank_swizzle(body, "%r_cp_bytes", "%r_cp_row", "%r_swz", row_bytes);
+        crate::codegen::tma::emit_swizzle(body, "%r_cp_bytes", "%r_swz", crate::codegen::tma::row_bank_swizzle(row_bytes));
         body.extend([
             format!("add.u32 %r_dst, {smem_base}, %r_cp_bytes;"),
             "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16, %r_src_size;".into(),
@@ -10783,7 +10806,12 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
             "add.u64 %rd_ptr, %rd_ptr, %rd_bh_off;".into(),
             format!("mad.lo.u32 %r_cp_bytes, %r_cp_row, {v_row_bytes}, %r_cp_col;"),
         ]);
-        crate::codegen::tma::emit_row_bank_swizzle(&mut body, "%r_cp_bytes", "%r_cp_row", "%r_swz", v_row_bytes);
+        crate::codegen::tma::emit_swizzle(
+            &mut body,
+            "%r_cp_bytes",
+            "%r_swz",
+            crate::codegen::tma::row_bank_swizzle(v_row_bytes),
+        );
         body.push("add.u32 %r_dst, %r_q_addr, %r_cp_bytes;".into());
         for w in 0..waves {
             if w > 0 {
@@ -14590,6 +14618,46 @@ pub(crate) mod tests {
                 "sm_80 cross-part key RoPE unsplit (swizzle={swizzle:?}) must remain accepted"
             );
         }
+        // On rectangular `64x128` `sm_80` backward (256 threads), Q grid is `4x2` (two 32-col parts)
+        // whereas key RoPE disables `kv_2frag` so KV grid is `8x1` (full 64-col part); admission must
+        // check KV ownership and accept `gqa_splits=2` with key-only non-interleaved `rotary_dim=64`.
+        let rect_kv_rope = AttentionCodegenSpec {
+            symbol: "rime_test_sm80_rect_kv_rope_split2".into(),
+            target_sm: TargetSm::Sm80,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 128,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::None,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 8,
+                rope_pullback: Some(RopePullback {
+                    rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false },
+                    query: false,
+                    key: true,
+                }),
+                gqa_splits: 2,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        assert!(
+            plan_attention_with_facts(&rect_kv_rope, sm80).is_ok(),
+            "sm_80 64x128 key-only RoPE with gqa_splits=2 fits KV 8x1 grid and must be accepted"
+        );
+        emit_attention_ptx(&rect_kv_rope).expect("sm_80 64x128 key-only RoPE split2 must emit cleanly");
         // Sliding-window `window=1` with `gqa_ratio=4, gqa_splits=4` walks only 1 tile per CTA (not 4),
         // so `most_tiles()` and `plan_attention_with_facts` must cap stages to 1.
         let win1_split = AttentionCodegenSpec {
@@ -14689,6 +14757,67 @@ pub(crate) mod tests {
                     let want = atom * pitch * atom_bytes + swz.apply(row * atom_bytes + inner);
                     assert_eq!(got, want, "swz={swz:?} row={row} col={col}");
                 }
+            }
+        }
+        // Non-TMA row-major `cute_tile_layout(..., false)` uses exact `Swizzle<B, 4, S>` (`row_bank_swizzle`)
+        // so `ComposedLayout::crd2idx` and `emit_composed_place` agree bit-for-bit across all row widths
+        // (including pitch=256, row=1, col=0 -> 272) with zero 8-row bank conflicts and per-row bijectivity.
+        for row_bytes in [32u32, 48, 64, 96, 128, 192, 256, 384, 512] {
+            let lay = cute_tile_layout(row_bytes, SwizzleMode::None, row_bytes, 64, false);
+            assert_eq!(composed_row_bytes(&lay), row_bytes);
+            if row_bytes == 256 {
+                assert_eq!(lay.crd2idx(256).unwrap(), 272, "pitch=256 row=1 col=0 must swizzle to 272");
+            }
+            for row in [0u32, 1, 3, 7, 15, 63] {
+                let mut seen = std::collections::BTreeSet::new();
+                for col in (0..row_bytes).step_by(16) {
+                    let off = lay.crd2idx(u64::from(row * row_bytes + col)).unwrap() as u32;
+                    assert!(
+                        off >= row * row_bytes && off < (row + 1) * row_bytes,
+                        "row_bytes={row_bytes} row={row} col={col} escaped row: {off}"
+                    );
+                    assert!(seen.insert(off), "row_bytes={row_bytes} row={row} duplicate offset {off}");
+                }
+            }
+            if row_bytes.is_multiple_of(32) {
+                for col in (0..row_bytes).step_by(16) {
+                    let mut banks = 0u8;
+                    for row in 0..8u32 {
+                        let off = lay.crd2idx(u64::from(row * row_bytes + col)).unwrap() as u32;
+                        banks |= 1u8 << ((off / 16) % 8);
+                    }
+                    assert_eq!(banks, 0xFF, "row_bytes={row_bytes} col={col} must hit all 8 bank groups");
+                }
+            }
+            // Verify emitted PTX from `emit_composed_place` matches `ComposedLayout::crd2idx` at runtime.
+            let mut probe_body = vec![
+                "ld.param.u64 %rd_out, [ptr_out];".into(),
+                "mov.u32 %r_base, 1024;".into(),
+            ];
+            let pairs = [(0u32, 0u32), (1, 0), (1, 16), (3, row_bytes - 16), (7, 16)];
+            for (i, &(r, c)) in pairs.iter().enumerate() {
+                probe_body.push(format!("mov.u32 %r_row, {r};"));
+                probe_body.push(format!("mov.u32 %r_col, {c};"));
+                emit_composed_place(&mut probe_body, &lay, ("%r_dst", "%r_base"), ("%r_row", "%r_col", "%r_tmp"));
+                probe_body.push(format!("st.global.u32 [%rd_out + {}], %r_dst;", i * 4));
+            }
+            probe_body.push("ret;".into());
+            let probe_body: crate::codegen::inst::PtxBody = probe_body.into();
+            let run = crate::codegen::numbers::run(
+                probe_body.stmts().unwrap(),
+                None,
+                crate::codegen::numbers::Shape { grid: [1, 1, 1], block: [1, 1, 1], cluster: [1, 1, 1], shared_bytes: 0, turns: 0 },
+                &[("ptr_out", crate::codegen::numbers::Argument::Buffer { buffer: 0, first: 0 })],
+                vec![vec![0u8; pairs.len() * 4]],
+            )
+            .unwrap();
+            let got: Vec<u32> = run.buffers[0]
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            for (i, &(r, c)) in pairs.iter().enumerate() {
+                let want = 1024 + lay.crd2idx(u64::from(r * row_bytes + c)).unwrap() as u32;
+                assert_eq!(got[i], want, "emit_composed_place mismatch row_bytes={row_bytes} row={r} col={c}");
             }
         }
         // Blackwell decode with `seq_q * gqa_ratio = 4 <= 64` picks 64 rows; `seq_q * gqa_ratio = 128 > 64` picks 128.
@@ -15269,15 +15398,12 @@ mod kani_proofs {
         kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
     };
 
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn verify_attention_spec_to_isa_request_and_legalizer_no_panic_or_overflow() {
+    fn check_attention_spec_to_isa_request_and_legalizer(
+        direction: AttentionDirection,
+        blackwell_dc: bool,
+    ) {
         let (target_sm, dtype, swizzle, facts) = kani_any_nvidia_target_and_facts();
-        let direction = if kani::any::<bool>() {
-            AttentionDirection::Forward
-        } else {
-            AttentionDirection::BackwardDkvDq
-        };
+        kani::assume(matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) == blackwell_dc);
         let mask = match kani::any::<u8>() % 3 {
             0 => AttentionMask::Full,
             1 => AttentionMask::Causal,
@@ -15383,6 +15509,45 @@ mod kani_proofs {
             && !spec.surface.split_grads
         {
             panic!("valid Blackwell 1-CTA BF16 FlashAttention backward spec must legalize (non-vacuity witness)");
+        } else if target_sm == TargetSm::Sm80
+            && dtype == MmaDType::Bf16
+            && spec.block_q == 64
+            && spec.block_kv == 128
+            && spec.head_dim == 128
+            && spec.value_dim == 128
+            && spec.stages == 2
+            && spec.cluster_ctas == 1
+            && !spec.allow_nonportable_cluster
+            && !spec.uses_cta_group_2
+            && !spec.uses_pdl
+            && swizzle == SwizzleMode::None
+            && !spec.surface.split_grads
+        {
+            panic!("valid Ampere 64x128 BF16 FlashAttention spec must legalize (non-vacuity witness)");
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_attention_fwd_mma_and_hopper_to_isa_request_and_legalizer() {
+        check_attention_spec_to_isa_request_and_legalizer(AttentionDirection::Forward, false);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_attention_fwd_blackwell_to_isa_request_and_legalizer() {
+        check_attention_spec_to_isa_request_and_legalizer(AttentionDirection::Forward, true);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_attention_bwd_mma_and_hopper_to_isa_request_and_legalizer() {
+        check_attention_spec_to_isa_request_and_legalizer(AttentionDirection::BackwardDkvDq, false);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_attention_bwd_blackwell_to_isa_request_and_legalizer() {
+        check_attention_spec_to_isa_request_and_legalizer(AttentionDirection::BackwardDkvDq, true);
     }
 }

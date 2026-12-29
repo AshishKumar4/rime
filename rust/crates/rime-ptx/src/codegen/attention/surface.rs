@@ -2617,13 +2617,13 @@ pub(super) fn emit_span_pred(
     }
 }
 
-/// Ors into `%p_mask` whether slot `slot`'s row misses some key of the tile `[kv0, kv0 + block_kv)` by its runs: none of
-/// them holds the whole tile. Ids and bits cut every tile (`tiles_may_be_whole`).
-pub(super) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
+/// Ors into `%p_mask` whether slot `slot`'s row misses some key of `[kv0, kv0 + width)` by its runs: none of
+/// them holds the whole range. Ids and bits cut every tile (`tiles_may_be_whole`).
+pub(super) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, width: u32) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
-    body.push(format!("add.u32 %r_sf_t, {kv0}, {};", spec.block_kv));
+    body.push(format!("add.u32 %r_sf_t, {kv0}, {width};"));
     for r in 0..spans.runs {
         body.extend([
             format!("setp.le.u32 %p_sf, %r_sf_lo{slot}_{r}, {kv0};"),
@@ -3220,7 +3220,12 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
         QueryTile::Rows => {
             let row_bytes = elem * spec.head_cols();
             body.push(format!("mad.lo.u32 {dst}, {local}, {row_bytes}, %r_pl_bytes;"));
-            crate::codegen::tma::emit_row_bank_swizzle(body, dst, local, "%r_pl_bytes", row_bytes);
+            crate::codegen::tma::emit_swizzle(
+                body,
+                dst,
+                "%r_pl_bytes",
+                crate::codegen::tma::row_bank_swizzle(row_bytes),
+            );
         }
     }
     body.push(format!("add.u32 {dst}, {dst}, {tile};"));
