@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 
 use rime_ptx::codegen::cost::{gemm_product_seconds, gemm_product_seconds_for};
-use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType};
+use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode};
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -36,8 +36,9 @@ use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
-    match_plain_gemm_composite, parse_b_layout_str, plan_gemm_launch, wire_to_gemm_out_dtype,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, gather_mode_wire_name,
+    match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str,
+    plan_gemm_launch, wire_to_gemm_out_dtype,
 };
 use crate::{RewriteOptions, deterministic_splits, saved_kernel_dram_seconds};
 
@@ -52,15 +53,6 @@ fn record_admitted(
         claimed.extend(rep.replaced_nodes.iter().copied());
         out.push(rep);
     }
-}
-
-fn bound_slot(graph: &Graph, v: ValueId) -> SlotShape {
-    let sh = graph.value_shape(v);
-    SlotShape::bound(v, sh.dtype, sh.dims.clone())
-}
-
-fn bound_slots(graph: &Graph, vals: &[ValueId]) -> Vec<SlotShape> {
-    vals.iter().map(|&v| bound_slot(graph, v)).collect()
 }
 
 fn single_unclaimed_composite<'a>(
@@ -135,8 +127,8 @@ impl BoundaryBuilder {
         let node = graph.node(anchor);
         Self {
             anchor,
-            operands: bound_slots(graph, &node.operands),
-            results: bound_slots(graph, &node.results),
+            operands: graph.bound_slots(&node.operands),
+            results: graph.bound_slots(&node.results),
             attrs: orig_attrs.to_vec(),
             replaced_nodes: vec![anchor],
             saved_bytes: 0,
@@ -245,17 +237,13 @@ pub fn fuse_product_boundaries(
 }
 
 /// Runs post-product cross-template boundary fusions on remaining unclaimed composites:
-/// 1. `rime.gemm` / `rime.grouped_gmm` weight `Op::Transpose` flip (`b_layout`),
-/// 2. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
-/// 3. Private elementwise prologue (with optional `prologue_sides`) -> `rime.block_quantize(prologue=...)`.
+/// 1. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
+/// 2. Private elementwise prologue (with optional `prologue_sides`) -> `rime.block_quantize(prologue=...)`.
 pub fn fuse_post_boundaries(
     graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
     admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     run_composite_boundary_pass(graph, admit, claimed, |node_id, name, attrs, claimed| match name {
-        "rime.gemm" | "rime.grouped_gmm" => {
-            try_fuse_gemm_weight_transpose(graph, index, target, claimed, node_id, name, attrs)
-        }
         "rime.block_quantize" => {
             try_fuse_swiglu_into_block_quantize(graph, index, target, claimed, node_id, attrs)
                 .or_else(|| try_fuse_block_quantize_prologue(graph, index, target, claimed, node_id, attrs))
@@ -578,9 +566,13 @@ fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) ->
 }
 
 /// Strict allow-list parser for `rime.gemm` / `rime.grouped_gmm` eligible to flip `b_layout`
-/// (`schema.rs`: default `"nk"` -> `false`). Declines any B-axis-dependent or unknown attribute.
-fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Option<bool> {
+/// (`schema.rs`: default `"nk"` -> `false`), returning `(b_kn, b_parts)`. Allows `b_parts` in
+/// `{1, 2}` and coordinate-free elementwise `prologue_b` (without `prologue_b_packing`), while
+/// declining any B-axis-dependent, scaled, or unknown attribute.
+fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Option<(bool, u8)> {
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
+    let mut b_parts = 1u8;
+    let mut has_prologue_b = false;
     for (k, v) in attrs {
         match k.as_str() {
             "b_layout" => {
@@ -594,9 +586,20 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
                 }
             }
             "b_parts" => {
-                if *v != AttrVal::I64(1) {
+                let AttrVal::I64(p) = v else { return None };
+                b_parts = match *p {
+                    1 => 1,
+                    2 => 2,
+                    _ => return None,
+                };
+            }
+            "prologue_b" => {
+                let AttrVal::Str(s) = v else { return None };
+                let prog = HookProgram::parse(s).ok()?;
+                if !crate::product_fusion::is_coordinate_free_elementwise(&prog) {
                     return None;
                 }
+                has_prologue_b = true;
             }
             "has_b_tensor_scale" | "has_b_column_scales" => {
                 if *v != AttrVal::Bool(false) {
@@ -625,11 +628,14 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             "out_tensor_scale" if !grouped => {
                 let AttrVal::F64(_) = v else { return None };
             }
-            // Decline `prologue_b`, `prologue_b_packing`, `input_dtype`, and any unknown attr.
+            // Decline `prologue_b_packing`, `input_dtype`, and any unknown attr.
             _ => return None,
         }
     }
-    Some(b_kn)
+    if b_parts == 2 && has_prologue_b {
+        return None;
+    }
+    Some((b_kn, b_parts))
 }
 
 #[derive(Clone, Copy)]
@@ -867,7 +873,7 @@ fn match_plain_product(graph: &Graph, node_id: NodeId) -> Option<DenseMatmul> {
             match_plain_gemm_composite(graph, node_id, attrs, false)
         }
         Op::Composite { name, version: 1, attrs } if name == "rime.grouped_gmm" => {
-            match_plain_gemm_composite(graph, node_id, attrs, true)
+            match_swiglu_grouped_gmm(graph, node_id, attrs)
         }
         _ => None,
     }
@@ -1007,8 +1013,9 @@ impl SwigluQuantFusion {
                 has_out_tensor_scale_buf: self.has_out_tensor_scale_buf,
                 ..GemmEpilogueScales::default()
             },
+            input_tiled_scales: false,
             round_pre_act: self.round_pre_act,
-            first: false,
+            first: self.mm.grouped_extras.first_val.is_some(),
             scatter: false,
         };
         let (planned, is_split) = plan_gemm_launch(target, req, launch_opts, hooks)?;
@@ -1029,15 +1036,9 @@ impl SwigluQuantFusion {
         let bare_out_dtype = wire_to_gemm_out_dtype(graph.value_shape(self.mm.out_val).dtype)?;
         let bare_acc = options.accurate || self.mm.controls.accurate;
         let bare_req = self.mm.plan_request(bare_out_dtype, GemmEpilogue::Plain, 1, false, bare_acc)?;
+        let first = self.mm.grouped_extras.first_val.is_some();
         let quote_one = |b_kn: bool| -> Option<f64> {
-            let opts = GemmLaunchOptions {
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                round_pre_act: false,
-                first: false,
-                scatter: false,
-            };
+            let opts = GemmLaunchOptions { first, ..GemmLaunchOptions::plain(b_kn) };
             let (planned, is_split) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
             gemm_product_seconds(&bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), is_split)
                 .ok()?
@@ -1116,6 +1117,7 @@ fn finalize_gemm_swiglu_and_quant(
     mm_adj: &DenseMatmul,
     matmul_nodes: Vec<NodeId>,
     b_parts: &[ValueId],
+    sfb_parts: &[ValueId],
     bare_b_kns: [bool; 2],
     b_kn: bool,
     swiglu_fused: bool,
@@ -1131,14 +1133,22 @@ fn finalize_gemm_swiglu_and_quant(
     b_transposes: &[Option<(NodeId, u64)>],
     prologue_a: Option<NormPrologueA<'_>>,
 ) -> Option<SwigluQuantFusion> {
+    let extras = mm_adj.grouped_extras;
+    if prologue_a.is_some() && extras.scale_mode != GemmScaleMode::None {
+        return None;
+    }
     let mut mm_fused = mm_adj.clone();
     let a_val = prologue_a.as_ref().map_or(mm_fused.a_val, |p| p.capture.root_val);
+    let a_rows = if extras.gather_mode == GemmGatherMode::GatheredRows {
+        *graph.value_shape(a_val).dims.first()?
+    } else {
+        mm_fused.m
+    };
     let mut operands = vec![
-        SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![mm_fused.m, mm_fused.k]),
+        SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![a_rows, mm_fused.k]),
     ];
-    let b_dims = gemm_b_dims(mm_fused.grouped.map(|(_, g)| g), b_kn, mm_fused.k, mm_fused.n);
     for &bv in b_parts {
-        operands.push(SlotShape::bound(bv, graph.value_shape(bv).dtype, b_dims.clone()));
+        operands.push(graph.bound_slot(bv));
     }
     if let Some((offsets_val, g)) = mm_fused.grouped {
         operands.push(SlotShape::bound(
@@ -1146,6 +1156,12 @@ fn finalize_gemm_swiglu_and_quant(
             graph.value_shape(offsets_val).dtype,
             vec![u64::from(g) + 1],
         ));
+    }
+    for &sfb in sfb_parts {
+        operands.push(graph.bound_slot(sfb));
+    }
+    if let Some(gv) = extras.gather_val {
+        operands.push(graph.bound_slot(gv));
     }
 
     let post_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
@@ -1213,6 +1229,9 @@ fn finalize_gemm_swiglu_and_quant(
     if let Some(pro_a) = &prologue_a {
         operands.extend(pro_a.capture.hook.sides.iter().cloned());
     }
+    if let Some(fv) = extras.first_val {
+        operands.push(graph.bound_slot(fv));
+    }
 
     // Include each unwrapped B transpose only when it has no surviving external user.
     for &(tid, tbytes) in b_transposes.iter().flatten() {
@@ -1242,6 +1261,18 @@ fn finalize_gemm_swiglu_and_quant(
     ];
     if b_parts.len() == 2 {
         attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
+    }
+    if extras.scale_mode != GemmScaleMode::None {
+        attrs.push(("scale_mode".to_owned(), AttrVal::Str(extras.scale_mode.tag().to_owned())));
+    }
+    if extras.gather_mode != GemmGatherMode::None {
+        attrs.push((
+            "gather_mode".to_owned(),
+            AttrVal::Str(gather_mode_wire_name(extras.gather_mode).to_owned()),
+        ));
+    }
+    if extras.first_val.is_some() {
+        attrs.push(("first".to_owned(), AttrVal::Bool(true)));
     }
     mm_fused.controls.push_attrs(&mut attrs, mm_fused.grouped.is_some());
     let mut round_pre_act = false;
@@ -1385,12 +1416,13 @@ fn try_fuse_gemm_swiglu_and_quant(
         return None;
     }
 
-    // Also absorb a private/shared weight transpose on B (`[K, N] <-> [N, K]` or `[G, K, N] <-> [G, N, K]`).
+    // Also absorb a private/shared weight transpose on unscaled B (`[K, N] <-> [N, K]` or `[G, K, N] <-> [G, N, K]`).
     let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, mm_adj.b_val, mm_adj.b_kn, mm_adj.grouped.is_some());
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_adj);
+    let sfb_parts: Vec<ValueId> = mm_adj.grouped_extras.sfb_val.into_iter().collect();
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, anchor_id, &mm_adj, vec![anchor_id],
-        &[b_val], [mm_adj.b_kn, mm_adj.b_kn], b_kn, swiglu_id.is_some(), swiglu_accurate, swiglu_uses_pdl, None,
+        &[b_val], &sfb_parts, [mm_adj.b_kn, mm_adj.b_kn], b_kn, swiglu_id.is_some(), swiglu_accurate, swiglu_uses_pdl, None,
         post_val, post_cols, replaced_nodes, saved_bytes, saved_launches,
         quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
@@ -1731,17 +1763,12 @@ fn try_fuse_packed_raw_swiglu_gemm(
         None
     };
     let inter_bytes = graph.value_shape(mm_adj.out_val).byte_size().unwrap_or(0);
-    let (b_val, b_kn, b_transpose_node, b_transpose_bytes) = unwrap_gemm_b_transpose(
-        graph,
-        index,
-        claimed,
-        mm_adj.b_val,
-        mm_adj.b_kn,
-        mm_adj.grouped.is_some(),
-    );
+    let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_adj);
+    let sfb_parts: Vec<ValueId> = mm_adj.grouped_extras.sfb_val.into_iter().collect();
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, raw.anchor, &mm_adj, vec![dot_id],
-        &[b_val], [mm_adj.b_kn, mm_adj.b_kn], b_kn, true, options.accurate, false, Some(hook_prog),
+        &[b_val], &sfb_parts, [mm_adj.b_kn, mm_adj.b_kn], b_kn, true, options.accurate, false, Some(hook_prog),
         raw.out_val, post_cols, replaced_nodes, inter_bytes.saturating_mul(2), 1,
         quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
@@ -1784,6 +1811,10 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     };
     if !same_a
         || mm_gate.grouped != mm_up.grouped
+        || mm_gate.grouped_extras.scale_mode != mm_up.grouped_extras.scale_mode
+        || mm_gate.grouped_extras.gather_mode != mm_up.grouped_extras.gather_mode
+        || mm_gate.grouped_extras.gather_val != mm_up.grouped_extras.gather_val
+        || mm_gate.grouped_extras.first_val != mm_up.grouped_extras.first_val
         || mm_gate.m != mm_up.m
         || mm_gate.n != mm_up.n
         || mm_gate.k != mm_up.k
@@ -1832,10 +1863,21 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     };
 
     let grouped = mm_gate.grouped.is_some();
+    let is_weight_only = mm_gate.grouped_extras.scale_mode.is_weight_only();
+    let sfb_parts: Vec<ValueId> = if is_weight_only {
+        let sg = mm_gate.grouped_extras.sfb_val?;
+        let su = mm_up.grouped_extras.sfb_val?;
+        if graph.value_shape(sg) != graph.value_shape(su) {
+            return None;
+        }
+        vec![sg, su]
+    } else {
+        Vec::new()
+    };
     let (bg_u, bg_kn_u, bg_tr, bg_bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, mm_gate.b_val, mm_gate.b_kn, grouped);
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_gate);
     let (bu_u, bu_kn_u, bu_tr, bu_bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, mm_up.b_val, mm_up.b_kn, grouped);
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_up);
     let (b_gate, b_up, b_kn, tr_g, tr_u) = if bg_kn_u == bu_kn_u {
         (bg_u, bu_u, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), bu_tr.map(|t| (t, bu_bytes)))
     } else if mm_gate.b_kn == bu_kn_u {
@@ -1861,22 +1903,30 @@ fn try_fuse_apart_gemm_swiglu_candidate(
 
     // Merging 2 matmuls + SwiGLU eliminates reading A a second time, writing+reading both pre-act
     // matrices, and 2 kernel launches.
-    let a_bytes = graph.value_shape(mm_gate.a_val).byte_size().unwrap_or(0);
+    let a_bytes = mm_gate
+        .m
+        .saturating_mul(mm_gate.k)
+        .saturating_mul(graph.value_shape(mm_gate.a_val).dtype.byte_width() as u64);
     let pre_bytes = graph.value_shape(mm_gate.out_val).byte_size().unwrap_or(0);
     let saved_bytes = a_bytes.saturating_add(pre_bytes.saturating_mul(4));
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, cand.anchor, &mm_gate, vec![dot_gate, dot_up],
-        &[b_gate, b_up], [mm_gate.b_kn, mm_up.b_kn], b_kn, true, cand.accurate, cand.uses_pdl, hook_program,
+        &[b_gate, b_up], &sfb_parts, [mm_gate.b_kn, mm_up.b_kn], b_kn, true, cand.accurate, cand.uses_pdl, hook_program,
         sw_res, mm_gate.n, replaced_nodes, saved_bytes, 2,
         quant_match, &[tr_g, tr_u], prologue_a,
     )
 }
 
-fn gemm_b_dims(grouped: Option<u32>, b_kn: bool, k: u64, n: u64) -> Vec<u64> {
-    let (d0, d1) = if b_kn { (k, n) } else { (n, k) };
-    match grouped {
-        Some(g) => vec![u64::from(g), d0, d1],
-        None => vec![d0, d1],
+fn unwrap_unscaled_gemm_b_transpose(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    mm: &DenseMatmul,
+) -> (ValueId, bool, Option<NodeId>, u64) {
+    if mm.grouped_extras.scale_mode == GemmScaleMode::None {
+        unwrap_gemm_b_transpose(graph, index, claimed, mm.b_val, mm.b_kn, mm.grouped.is_some())
+    } else {
+        (mm.b_val, mm.b_kn, None, 0)
     }
 }
 
@@ -1909,96 +1959,364 @@ pub(crate) fn unwrap_gemm_b_transpose(
     (src, !b_kn, Some(pid), bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_fuse_gemm_weight_transpose(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    claimed: &HashSet<NodeId>,
-    anchor_id: NodeId,
-    composite_name: &str,
-    orig_attrs: &[(String, AttrVal)],
-) -> Option<Replacement> {
-    let grouped = composite_name == "rime.grouped_gmm";
-    let b_kn = parse_gemm_transpose_attrs(orig_attrs, grouped)?;
-    let node = graph.node(anchor_id);
-    if node.operands.len() < 2 {
-        return None;
-    }
-    let b_val = node.operands[1];
-    let (new_b, new_b_kn, Some(tid), bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, b_val, b_kn, grouped)
-    else {
-        return None;
-    };
-    let anchor_set: HashSet<NodeId> = [anchor_id].into_iter().collect();
-    if index.escapes(b_val, &anchor_set) {
-        // Shared transpose still has to run for another reader; skipping it saves zero DRAM traffic.
-        return None;
-    }
-    let replaced_nodes = vec![anchor_id, tid];
+pub(crate) type TransposeGroupCommitFn<'a> =
+    dyn Fn(&[(NodeId, ValueId, ValueId)], &[(NodeId, ValueId, ValueId)], &[Replacement]) -> bool + 'a;
 
-    let operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let bound_v = if i == 1 { new_b } else { v };
-            let sh = graph.value_shape(bound_v);
-            SlotShape::bound(bound_v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    let results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+/// Flips `"b_layout"` to `new_b_kn`, rechecks epilogue `inplace_side` uniqueness, and rejects the
+/// rewrite (`None`) if any native `accumulate`/`inplace` accumulator operand would alias another
+/// operand (such as `gemm(A, transpose(W), W)` becoming `gemm(A, W, W)` and overwriting `W`).
+fn flip_gemm_b_layout_attrs(
+    orig_attrs: &[(String, AttrVal)],
+    new_b_kn: bool,
+    operands: &[SlotShape],
+) -> Option<Vec<(String, AttrVal)>> {
+    let hook_sides = |key: &str| {
+        orig_attrs
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                (name, AttrVal::Str(text)) if name == key => {
+                    HookProgram::parse(text).ok().map(|p| p.sides().len())
+                }
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    let flag = |key: &str| orig_attrs.iter().any(|(k, v)| k == key && *v == AttrVal::Bool(true));
+    let ep_sides = hook_sides("hook");
+    let trailing = hook_sides("prologue_a")
+        + hook_sides("prologue_b")
+        + usize::from(flag("first"))
+        + usize::from(flag("scatter"));
+    if flag("accumulate") || flag("inplace") {
+        let acc_idx = operands.len().checked_sub(1 + ep_sides + trailing)?;
+        let acc_val = operands[acc_idx].value?;
+        if operands.iter().filter(|s| s.value == Some(acc_val)).count() != 1 {
+            return None;
+        }
+    }
     let mut attrs = orig_attrs.to_vec();
     set_attr(
         &mut attrs,
         "b_layout",
         AttrVal::Str(if new_b_kn { "kn" } else { "nk" }.to_owned()),
     );
-    let hook_sides = |key: &str| {
-        orig_attrs
-            .iter()
-            .find_map(|(k, v)| match (k.as_str(), v) {
-                (name, AttrVal::Str(text)) if name == key => {
-                    rime_ptx::codegen::hooks::Program::parse(text).ok().map(|p| p.sides().len())
-                }
-                _ => None,
-            })
-            .unwrap_or(0)
-    };
-    let flag = |key: &str| {
-        orig_attrs.iter().any(|(k, v)| k == key && *v == AttrVal::Bool(true))
-    };
-    let trailing = hook_sides("prologue_a")
-        + hook_sides("prologue_b")
-        + usize::from(flag("first"))
-        + usize::from(flag("scatter"));
     crate::product_fusion::retain_unique_inplace_side(
         &mut attrs,
-        &operands,
-        hook_sides("hook"),
+        operands,
+        ep_sides,
         trailing,
         true,
     );
-    let saved_seconds = saved_kernel_dram_seconds(target, bytes.saturating_mul(2), 1);
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: composite_name.to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    Some(attrs)
+}
+
+#[derive(Clone, Copy)]
+enum TransposeReader {
+    Committed(usize),
+    Unclaimed(NodeId),
+}
+
+fn lift_transpose_reader(
+    graph: &Graph,
+    replacements: &[Replacement],
+    reader: TransposeReader,
+) -> Option<Replacement> {
+    match reader {
+        TransposeReader::Committed(ri) => Some(replacements[ri].clone()),
+        TransposeReader::Unclaimed(uid) => {
+            let node = graph.node(uid);
+            let Op::Composite { name, version: 1, attrs } = &node.op else {
+                return None;
+            };
+            Some(Replacement::new(
+                uid,
+                vec![uid],
+                name.clone(),
+                attrs.clone(),
+                graph.bound_slots(&node.operands),
+                graph.bound_slots(&node.results),
+                0.0,
+            ))
+        }
+    }
+}
+
+/// Validates and rewrites B-weight operand slots (`b_pairs`: `(old_t, new_w)` per part) on a
+/// normalized `rime.gemm` / `rime.grouped_gmm` replacement, flipping `"b_layout"`, rechecking
+/// native accumulator & `inplace_side` aliasing, and gating through `admit`.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_gemm_b_slots(
+    graph: &Graph,
+    index: &GraphIndex,
+    mut rep: Replacement,
+    expected_name: &str,
+    grouped: bool,
+    b_pairs: &[(ValueId, ValueId)],
+    extra_replaced: &[NodeId],
+    saved_seconds: f64,
+    admit: &dyn Fn(&Replacement) -> bool,
+) -> Option<Replacement> {
+    if rep.composite_name != expected_name {
+        return None;
+    }
+    let (b_kn, b_parts) = parse_gemm_transpose_attrs(&rep.attrs, grouped)?;
+    let n_parts = usize::from(b_parts);
+    if b_pairs.len() != n_parts || rep.operands.len() < 1 + n_parts {
+        return None;
+    }
+    if (0..n_parts).any(|k| rep.operands[1 + k].value != Some(b_pairs[k].0))
+        || rep.operands.iter().enumerate().any(|(i, s)| {
+            !(1..=n_parts).contains(&i)
+                && s.value.is_some_and(|v| b_pairs.iter().any(|&(old, _)| old == v))
+        })
+    {
+        return None;
+    }
+    for (k, &(_, new_w)) in b_pairs.iter().enumerate() {
+        rep.operands[1 + k] = graph.bound_slot(new_w);
+    }
+    rep.attrs = flip_gemm_b_layout_attrs(&rep.attrs, !b_kn, &rep.operands)?;
+    if !extra_replaced.is_empty() {
+        rep.replaced_nodes.extend_from_slice(extra_replaced);
+        rep.replaced_nodes
+            .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        rep.replaced_nodes.dedup();
+    }
+    rep.estimated_saved_seconds += saved_seconds;
+    admit(&rep).then_some(rep)
+}
+
+/// Unwraps single- and multi-consumer weight `Op::Transpose` ops across both already-committed
+/// `rime.gemm` / `rime.grouped_gmm` `Replacement`s and remaining unclaimed composites (including
+/// `b_parts=2` pairs and coordinate-free `prologue_b` weights), committing each transpose group
+/// atomically through `commit_group` only when every live reader of the transpose is rewritten.
+pub(crate) fn fuse_gemm_weight_transposes(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    admit: &dyn Fn(&Replacement) -> bool,
+    commit_group: &TransposeGroupCommitFn<'_>,
+    claimed: &mut HashSet<NodeId>,
+    replacements: &mut Vec<Replacement>,
+) {
+    // Pass 1: `b_parts == 2` composites (committed or unclaimed) reading two DISTINCT private
+    // transposes `(b0, b1)`. Shared `b0 == b1` and all single-part transposes run in Pass 2.
+    let dual_readers: Vec<TransposeReader> = (0..replacements.len())
+        .map(TransposeReader::Committed)
+        .chain(
+            graph
+                .nodes
+                .iter()
+                .filter(|n| !claimed.contains(&n.id))
+                .map(|n| TransposeReader::Unclaimed(n.id)),
+        )
+        .collect();
+    for reader in dual_readers {
+        if let TransposeReader::Unclaimed(uid) = reader
+            && claimed.contains(&uid)
+        {
+            continue;
+        }
+        let Some(rep) = lift_transpose_reader(graph, replacements, reader) else {
+            continue;
+        };
+        let grouped = match rep.composite_name.as_str() {
+            "rime.gemm" => false,
+            "rime.grouped_gmm" => true,
+            _ => continue,
+        };
+        let Some((b_kn, 2)) = parse_gemm_transpose_attrs(&rep.attrs, grouped) else {
+            continue;
+        };
+        if rep.operands.len() < 3 {
+            continue;
+        }
+        let (Some(b0), Some(b1)) = (rep.operands[1].value, rep.operands[2].value) else {
+            continue;
+        };
+        if b0 == b1 {
+            continue;
+        }
+        let (w0, _, Some(tid0), bytes0) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b0, b_kn, grouped)
+        else {
+            continue;
+        };
+        let (w1, _, Some(tid1), bytes1) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b1, b_kn, grouped)
+        else {
+            continue;
+        };
+        let sole_nid = match reader {
+            TransposeReader::Unclaimed(uid) => Some(uid),
+            TransposeReader::Committed(_) => None,
+        };
+        let sole_ri = match reader {
+            TransposeReader::Committed(ri) => Some(ri),
+            TransposeReader::Unclaimed(_) => None,
+        };
+        let sole_live = |t_val: ValueId| -> bool {
+            !index.is_graph_output(t_val)
+                && !index
+                    .users_of(t_val)
+                    .iter()
+                    .any(|&u| !claimed.contains(&u) && Some(u) != sole_nid)
+                && !replacements.iter().enumerate().any(|(ri, r)| {
+                    Some(ri) != sole_ri && r.operands.iter().any(|s| s.value == Some(t_val))
+                })
+        };
+        if w0 == b1 || w1 == b0 || !sole_live(b0) || !sole_live(b1) {
+            continue;
+        }
+        let extra_replaced: &[NodeId] = match reader {
+            TransposeReader::Unclaimed(_) => &[tid0, tid1],
+            TransposeReader::Committed(_) => &[],
+        };
+        let expected_name = rep.composite_name.clone();
+        let saved_seconds =
+            saved_kernel_dram_seconds(target, bytes0.saturating_add(bytes1).saturating_mul(2), 2);
+        let Some(cand) = rewrite_gemm_b_slots(
+            graph,
+            index,
+            rep,
+            &expected_name,
+            grouped,
+            &[(b0, w0), (b1, w1)],
+            extra_replaced,
+            saved_seconds,
+            admit,
+        ) else {
+            continue;
+        };
+        let erased = [(tid0, b0, w0), (tid1, b1, w1)];
+        match reader {
+            TransposeReader::Committed(ri) => {
+                let rebinds = [(cand.anchor, b0, w0), (cand.anchor, b1, w1)];
+                if commit_group(&erased, &rebinds, &[]) {
+                    claimed.insert(tid0);
+                    claimed.insert(tid1);
+                    replacements[ri] = cand;
+                }
+            }
+            TransposeReader::Unclaimed(_) => {
+                if commit_group(&erased, &[], std::slice::from_ref(&cand)) {
+                    claimed.extend(cand.replaced_nodes.iter().copied());
+                    replacements.push(cand);
+                }
+            }
+        }
+    }
+
+    // Pass 2: All single- and multi-consumer `Op::Transpose` nodes feeding `rime.gemm` /
+    // `rime.grouped_gmm` composites (both already-committed replacements and unclaimed nodes).
+    for tr_node in &graph.nodes {
+        let tid = tr_node.id;
+        if claimed.contains(&tid) {
+            continue;
+        }
+        let Op::Transpose { perm } = &tr_node.op else {
+            continue;
+        };
+        if tr_node.operands.len() != 1 || tr_node.results.len() != 1 {
+            continue;
+        }
+        let grouped_tr = match perm.as_slice() {
+            [1, 0] => false,
+            [0, 2, 1] => true,
+            _ => continue,
+        };
+        let expected_name = if grouped_tr { "rime.grouped_gmm" } else { "rime.gemm" };
+        let t_val = tr_node.results[0];
+        let w_val = tr_node.operands[0];
+        if index.is_graph_output(t_val) {
+            continue;
+        }
+
+        let mut readers: Vec<TransposeReader> = replacements
+            .iter()
+            .enumerate()
+            .filter_map(|(ri, rep)| {
+                rep.operands
+                    .iter()
+                    .any(|s| s.value == Some(t_val))
+                    .then_some(TransposeReader::Committed(ri))
+            })
+            .collect();
+        let mut unclaimed_nids: Vec<NodeId> = index
+            .users_of(t_val)
+            .iter()
+            .copied()
+            .filter(|uid| !claimed.contains(uid))
+            .collect();
+        unclaimed_nids.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        unclaimed_nids.dedup();
+        let single_unclaimed = readers.is_empty() && unclaimed_nids.len() == 1;
+        readers.extend(unclaimed_nids.into_iter().map(TransposeReader::Unclaimed));
+        if readers.is_empty() {
+            continue;
+        }
+
+        let bytes = graph.value_shape(t_val).byte_size().unwrap_or(0);
+        let saved_seconds = saved_kernel_dram_seconds(target, bytes.saturating_mul(2), 1);
+        let mut existing_updates: Vec<(usize, Replacement)> = Vec::new();
+        let mut new_reps: Vec<Replacement> = Vec::new();
+        let mut rebinds: Vec<(NodeId, ValueId, ValueId)> = Vec::new();
+        let mut all_ok = true;
+
+        for (idx, reader) in readers.into_iter().enumerate() {
+            let Some(rep) = lift_transpose_reader(graph, replacements, reader) else {
+                all_ok = false;
+                break;
+            };
+            let Some((_, b_parts)) = parse_gemm_transpose_attrs(&rep.attrs, grouped_tr) else {
+                all_ok = false;
+                break;
+            };
+            let pairs: &[(ValueId, ValueId)] = if b_parts == 2 {
+                &[(t_val, w_val), (t_val, w_val)]
+            } else {
+                &[(t_val, w_val)]
+            };
+            let extra_replaced: &[NodeId] = if single_unclaimed { &[tid] } else { &[] };
+            let credit = if idx == 0 { saved_seconds } else { 0.0 };
+            let Some(cand) = rewrite_gemm_b_slots(
+                graph,
+                index,
+                rep,
+                expected_name,
+                grouped_tr,
+                pairs,
+                extra_replaced,
+                credit,
+                admit,
+            ) else {
+                all_ok = false;
+                break;
+            };
+            match reader {
+                TransposeReader::Committed(ri) => {
+                    rebinds.push((cand.anchor, t_val, w_val));
+                    existing_updates.push((ri, cand));
+                }
+                TransposeReader::Unclaimed(_) => new_reps.push(cand),
+            }
+        }
+        if !all_ok {
+            continue;
+        }
+
+        let erased = [(tid, t_val, w_val)];
+        if commit_group(&erased, &rebinds, &new_reps) {
+            claimed.insert(tid);
+            for (ri, updated) in existing_updates {
+                replacements[ri] = updated;
+            }
+            for rep in new_reps {
+                claimed.extend(rep.replaced_nodes.iter().copied());
+                replacements.push(rep);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2836,7 +3154,7 @@ fn try_fuse_attention_backward_bshd(
         Some((dk_out, dv_out))
     };
 
-    let mut operands = bound_slots(graph, &node.operands);
+    let mut operands = graph.bound_slots(&node.operands);
     operands[0] = SlotShape::bound(q_ch.bshd_val, graph.value_shape(q_ch.bshd_val).dtype, q_ch.dims.to_vec());
     operands[1] = SlotShape::bound(k_ch.bshd_val, graph.value_shape(k_ch.bshd_val).dtype, k_ch.dims.to_vec());
     if let Some(ref v) = v_ch {
@@ -2871,7 +3189,7 @@ fn try_fuse_attention_backward_bshd(
         }
     }
 
-    let mut results = bound_slots(graph, &node.results);
+    let mut results = graph.bound_slots(&node.results);
     results[0] = SlotShape::bound(dq_out.bshd_val, graph.value_shape(dq_out.bshd_val).dtype, dq_out.dims.to_vec());
 
     let mut replaced_nodes = vec![anchor_id];
@@ -3031,8 +3349,8 @@ fn try_fuse_recurrence_step_staged(
     if node.results.is_empty() {
         return None;
     }
-    let mut operands = bound_slots(graph, &node.operands);
-    let mut results = bound_slots(graph, &node.results);
+    let mut operands = graph.bound_slots(&node.operands);
+    let mut results = graph.bound_slots(&node.results);
     let mut attrs = orig_attrs.to_vec();
     let mut replaced_nodes = vec![anchor_id];
     let mut saved_bytes = 0u64;
@@ -3311,7 +3629,7 @@ fn try_fuse_depthwise_conv1d_fwd(
             })
         {
             // Insert `bias` at operand index 2 (right after `x, weight`, before `state_in`/`valid`/`documents`).
-            b.operands.insert(2, bound_slot(graph, bias_val));
+            b.operands.insert(2, graph.bound_slot(bias_val));
             set_attr(&mut b.attrs, "has_bias", AttrVal::Bool(true));
             b.replaced_nodes.push(add_id);
             let mut region: HashSet<NodeId> = b.replaced_nodes.iter().copied().collect();
@@ -3326,7 +3644,7 @@ fn try_fuse_depthwise_conv1d_fwd(
             b.saved_bytes = b.saved_bytes.saturating_add(out0_sh.byte_size().unwrap_or(0).saturating_mul(2));
             b.saved_launches += 1;
             active_val = add_out;
-            b.results[0] = bound_slot(graph, active_val);
+            b.results[0] = graph.bound_slot(active_val);
             b.changed = true;
         }
     }
@@ -3367,7 +3685,7 @@ fn try_fuse_depthwise_conv1d_fwd(
             b.saved_bytes = b.saved_bytes.saturating_add(out0_sh.byte_size().unwrap_or(0).saturating_mul(2));
             b.saved_launches += 1;
             active_val = silu_out;
-            b.results[0] = bound_slot(graph, active_val);
+            b.results[0] = graph.bound_slot(active_val);
             b.changed = true;
         }
     }
@@ -3440,8 +3758,8 @@ fn try_fuse_recurrence_trailing_cast(
     }
     let (cast_id, cast_out, cast_dt, out_bytes) =
         match_trailing_narrow_cast(graph, index, claimed, node.results[0], Some(io_dt))?;
-    let operands = bound_slots(graph, &node.operands);
-    let mut results = bound_slots(graph, &node.results);
+    let operands = graph.bound_slots(&node.operands);
+    let mut results = graph.bound_slots(&node.results);
     results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
     let mut attrs = orig_attrs.to_vec();
     set_attr(&mut attrs, "wide", AttrVal::Bool(false));
@@ -3598,7 +3916,7 @@ fn try_fuse_swiglu_into_block_quantize(
         })
         .collect();
 
-    let mut results = bound_slots(graph, &bq_node.results);
+    let mut results = graph.bound_slots(&bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "fused_gated_swiglu", AttrVal::Bool(true));
     set_attr(&mut attrs, "input_parts", AttrVal::I64(2));
@@ -3606,7 +3924,7 @@ fn try_fuse_swiglu_into_block_quantize(
         set_attr(&mut attrs, "uses_pdl", AttrVal::Bool(true));
     }
     if sw_escapes {
-        results.push(bound_slot(graph, sw_val));
+        results.push(graph.bound_slot(sw_val));
         set_attr(&mut attrs, "keep_activation", AttrVal::Bool(true));
     }
 
@@ -3715,10 +4033,10 @@ fn try_fuse_block_quantize_prologue(
     if !side_producers.is_empty() && index.reaches_any(graph, &replaced_nodes, &side_producers) {
         return None;
     }
-    let mut operands = bound_slots(graph, &bq_node.operands);
-    operands[0] = bound_slot(graph, root_val);
+    let mut operands = graph.bound_slots(&bq_node.operands);
+    operands[0] = graph.bound_slot(root_val);
     operands.extend(compiled.sides);
-    let results = bound_slots(graph, &bq_node.results);
+    let results = graph.bound_slots(&bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "prologue", AttrVal::Str(compiled.program.canonical()));
 

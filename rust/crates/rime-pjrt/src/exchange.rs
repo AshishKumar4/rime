@@ -10,7 +10,7 @@ use crate::number::Element;
 use crate::program::Binary;
 
 /// Tensors that devices give each other.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Exchange {
     pub kind: Kind,
     /// Which devices do it among each other. Each is in one group, and some may be alone. Groups wait only for their own.
@@ -18,7 +18,7 @@ pub struct Exchange {
 }
 
 /// What each device of a group gets, in the order that the group lists them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// What all of theirs come to by this operation. Every operand by itself.
     AllReduce(Binary),

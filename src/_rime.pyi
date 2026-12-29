@@ -2778,6 +2778,7 @@ def codegen_emit_row_norm_ptx(
     epilogue_hook: str | None = None,
     hook: str | None = None,
     emit_msq: bool = False,
+    omit_dx: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_swiglu_ptx(
     target_sm: str,

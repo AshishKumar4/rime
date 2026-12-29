@@ -38,7 +38,7 @@ pub struct Axis {
 }
 
 /// How a tensor is split over devices, as far as that is said.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Sharding {
     /// The device of each number that axes count by. Empty where that is the number itself.
     pub devices: Vec<u32>,
@@ -50,7 +50,7 @@ pub struct Sharding {
 }
 
 /// How one dimension is split.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Dim {
     /// Neighbouring parts are next to each other along the last of these.
     pub axes: Vec<Axis>,

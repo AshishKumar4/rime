@@ -18221,7 +18221,8 @@ mod tests {
             (a, words, scales, ref_w)
         };
 
-        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles < 8`: unpinned real H100 (`64x512x1024`)
+        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles < 8`: CM02 ranking on real H100
+        //    (`64x2048x1536`, `tile_n=128`, `tile_k=256` -> `k_tiles=6`, unpinned `tile_m`/`splits`)
         //    activates Split-K below `k_tiles = 8`, and multi-split execution (`16x64x256`,
         //    `splits = 2`) emits `prmt.b32` 96-thread `(row, group)` settle and matches FP64 bit-exactly.
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
@@ -18253,9 +18254,11 @@ mod tests {
             Stage4GemmSpec {
                 req: GemmPlanRequest {
                     m: 64,
-                    n: 512,
-                    k: 1024,
-                    requested_tile_k: 0,
+                    n: 2048,
+                    k: 1536,
+                    requested_tile_m: 0,
+                    requested_tile_n: 128,
+                    requested_tile_k: 256,
                     requested_splits: 0,
                     ..hreq
                 },
@@ -18268,8 +18271,8 @@ mod tests {
         .launch_plan
         .unwrap();
         assert!(
-            1024u32.div_ceil(h100_plan.tile_k) < 8 && h100_plan.splits > 1,
-            "Hopper small-M NVFP4 64x512x1024 must split K with k_tiles < 8: {h100_plan:?}"
+            h100_plan.tile_k == 256 && 1536u32.div_ceil(h100_plan.tile_k) < 8 && h100_plan.splits > 1,
+            "Hopper small-M NVFP4 64x2048x1536 (tile_n=128, tile_k=256) must split K with k_tiles < 8: {h100_plan:?}"
         );
         let hplan = plan_stage4_gemm_hooked(hspec, sm90, hooks).unwrap().launch_plan.unwrap();
         assert_eq!(hplan.splits, 2);

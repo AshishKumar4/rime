@@ -1264,6 +1264,7 @@ fn codegen_plan_row_launch<'py>(
     epilogue_hook=None,
     hook=None,
     emit_msq=false,
+    omit_dx=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_row_norm_ptx<'py>(
@@ -1298,6 +1299,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     epilogue_hook: Option<&str>,
     hook: Option<&str>,
     emit_msq: bool,
+    omit_dx: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rk = match kind {
         "rmsnorm" => RowNormKind::RmsNorm,
@@ -1372,6 +1374,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         stat_is_inv,
         epilogue_hook: if backward { ep_prog.as_ref() } else { ep_prog.as_ref().or(cot_prog.as_ref()) },
         cotangent_hook: if backward { cot_prog.as_ref() } else { None },
+        omit_dx,
     };
     let generated = if backward {
         emit_row_norm_bwd_ptx_with_operands(spec, ops, facts)

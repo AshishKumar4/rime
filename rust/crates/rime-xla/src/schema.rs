@@ -295,6 +295,7 @@ const ROW_NORM_BWD_ATTRS: &[AttrSpec] = &[
     opt_bool("stat_is_inv", false),
     opt_str_none("epilogue_hook", &[]),
     opt_str_none("hook", &[]),
+    opt_bool("omit_dx", false),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1018,7 +1019,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("hook_sides", "hook != none"),
         ],
         results: &[
-            req_slot("dx"),
+            opt_slot("dx", "!omit_dx"),
             opt_slot("dgate", "gate_form != none"),
             opt_slot("dinject", "residual == injected"),
             opt_slot("dw_partials", "has_weight"),

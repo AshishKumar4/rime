@@ -606,46 +606,36 @@ impl Layout {
         Ok(())
     }
 
-    /// The places that `class` has for `axis`, first those where it splits something.
-    fn places(&self, class: usize, axis: usize, reach: &[HashSet<(At, usize)>], grid: &Grid) -> Vec<Option<At>> {
+    /// What devices can hold of `class` for `axis`, first every place where it splits something.
+    fn held_choices(&self, class: usize, axis: usize, reach: &[HashSet<(At, usize)>], grid: &Grid) -> Vec<Held> {
         let of = &self.classes[class];
-        if let Some(fixed) = of.fixed(axis) { return vec![Some(fixed)]; }
-        let fits = |at: &At| {
-            reach[class].contains(&(*at, axis))
-                && match at {
-                    At::Dim(dim) => {
-                        let others = of.held.dims[*dim].iter().copied().filter(|other| *other != axis);
-                        let all: Vec<usize> = others.chain([axis]).collect();
-                        of.shape.dims[*dim].is_multiple_of(grid.count(&all))
-                    }
-                    At::Shares => true,
-                }
-        };
-        let all = (0..of.given.len()).map(At::Dim).chain([At::Shares]);
-        all.filter(fits).map(Some).chain([None]).collect()
-    }
-
-    /// What devices have of `class` with `axis` there and nowhere else.
-    fn placed(&self, class: usize, axis: usize, at: Option<At>) -> Held {
-        let of = &self.classes[class];
-        let mut held = of.held.clone();
-        held.dims.iter_mut().for_each(|axes| axes.retain(|other| *other != axis));
-        held.shares.remove(&axis);
-        match at {
-            Some(At::Dim(dim)) => {
-                let fixed = &of.held.dims[dim][..of.given[dim]];
-                if fixed.contains(&axis) {
-                    return of.held.clone();
-                }
-                held.dims[dim].push(axis);
-                held.dims[dim][fixed.len()..].sort_by_key(|axis| self.order[*axis]);
-            }
-            Some(At::Shares) => {
-                held.shares.insert(axis, Binary::Add);
-            }
-            None => {}
+        if of.fixed(axis).is_some() {
+            return vec![of.held.clone()];
         }
-        held
+        let mut base = of.held.clone();
+        base.dims.iter_mut().for_each(|axes| axes.retain(|other| *other != axis));
+        base.shares.remove(&axis);
+        let mut out = Vec::new();
+        for dim in 0..of.given.len() {
+            if !reach[class].contains(&(At::Dim(dim), axis)) {
+                continue;
+            }
+            let all: Vec<usize> = base.dims[dim].iter().copied().chain([axis]).collect();
+            if !of.shape.dims[dim].is_multiple_of(grid.count(&all)) {
+                continue;
+            }
+            let mut held = base.clone();
+            held.dims[dim].push(axis);
+            held.dims[dim][of.given[dim]..].sort_by_key(|a| self.order[*a]);
+            out.push(held);
+        }
+        if reach[class].contains(&(At::Shares, axis)) {
+            let mut held = base.clone();
+            held.shares.insert(axis, Binary::Add);
+            out.push(held);
+        }
+        out.push(base);
+        out
     }
 
     /// The division of `site` with `axis` over that and nothing else.
@@ -670,15 +660,10 @@ impl Layout {
     fn place(&mut self, axis: usize, reach: &[HashSet<(At, usize)>], costs: &Costs<'_>) -> bool {
         let mut choices = Choices::default();
         let mut now = Vec::new();
-        let places: Vec<Vec<Option<At>>> =
-            (0..self.classes.len()).map(|class| self.places(class, axis, reach, costs.grid)).collect();
-        let held: Vec<Vec<Held>> = places
-            .iter()
-            .enumerate()
-            .map(|(class, places)| places.iter().map(|at| self.placed(class, axis, *at)).collect())
-            .collect();
+        let held: Vec<Vec<Held>> =
+            (0..self.classes.len()).map(|class| self.held_choices(class, axis, reach, costs.grid)).collect();
         for (class, held) in held.iter().enumerate() {
-            choices.add(vec![0.0; held.len()]);
+            choices.add(std::iter::repeat_n(0.0, held.len()));
             now.push(held.iter().position(|held| *held == self.classes[class].held).unwrap_or_default());
         }
         // How often an exchange of `class` that takes `seconds` is waited for, where it is done `times` times.
@@ -706,34 +691,39 @@ impl Layout {
             let all: Vec<Option<Over>> = factors.chain(shares).map(Some).chain([None]).collect();
             let divisions: Vec<Division> = all.iter().map(|over| self.divided(site, axis, *over)).collect();
             let inputs = site.rule.operands.len();
-            let own = divisions
-                .iter()
-                .map(|division| {
-                    let scale = if site.widen_folded.is_some() && site.rule.results.len() == 1 {
-                        site.folded_result_scale(
-                            division,
-                            &site.makes(0, division),
-                            &self.classes[site.tensors[inputs]].held,
-                        )
-                    } else {
-                        1.0
-                    };
-                    site.times * costs.work(site, &division.along, scale)
-                })
-                .collect();
-            let one = choices.add(own);
+            let one = choices.add(divisions.iter().map(|division| {
+                let scale = if site.widen_folded.is_some() && site.rule.results.len() == 1 {
+                    site.folded_result_scale(
+                        division,
+                        &site.makes(0, division),
+                        &self.classes[site.tensors[inputs]].held,
+                    )
+                } else {
+                    1.0
+                };
+                site.times * costs.work(site, &division.along, scale)
+            }));
             let at = site.division.along.iter().position(|axes| axes.contains(&axis)).map(Over::Factor);
             let at = at.or_else(|| site.division.shares.get(&axis).copied().map(Over::Shares));
             now.push(all.iter().position(|over| *over == at).unwrap_or_default());
             for (nth, class) in site.tensors.iter().enumerate() {
                 let bytes = self.classes[*class].shape.bytes() as f64;
-                let own: Vec<Held> = divisions
-                    .iter()
-                    .map(|division| if nth < inputs { site.needs(nth, division) } else { site.makes(nth - inputs, division) })
-                    .collect();
+                let side_held = |division: &Division| {
+                    if nth < inputs { site.needs(nth, division) } else { site.makes(nth - inputs, division) }
+                };
+                let single_own;
+                let multi_own: Vec<Held>;
+                let own_slice: &[Held] = if divisions.len() == 1 {
+                    single_own = side_held(&divisions[0]);
+                    std::slice::from_ref(&single_own)
+                } else {
+                    multi_own = divisions.iter().map(side_held).collect();
+                    &multi_own
+                };
                 choices.pair(one, *class, |by, to| {
                     let theirs = &held[*class][to];
-                    let (from, to) = if nth < inputs { (theirs, &own[by]) } else { (&own[by], theirs) };
+                    let own_held = &own_slice[by];
+                    let (from, to) = if nth < inputs { (theirs, own_held) } else { (own_held, theirs) };
                     // What is made before a loop is exchanged there once for all its turns, if that may be.
                     let once = self.classes[*class].times.min(site.times);
                     let times = if nth < inputs && costs.hoist { once } else { site.times };
@@ -762,9 +752,9 @@ impl Layout {
             }
         }
         let before = choices.total(&now);
-        let (taken, _) = choices.clone().solve();
+        let (taken, after) = choices.solve_and_total();
         // Less by what is more than a rounding.
-        if choices.total(&taken) >= before * (1.0 - 1e-9) {
+        if after >= before * (1.0 - 1e-9) {
             return false;
         }
         let (of_classes, of_sites) = taken.split_at(self.classes.len());

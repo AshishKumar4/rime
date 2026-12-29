@@ -23,13 +23,28 @@ pub struct CompiledHook {
 
 /// Collected acyclic forward consumer region anchored on one seed value (`dot_out` or `dx`).
 pub(crate) struct ForwardElementwiseRegion {
-    /// Absorbed consumer nodes in original topological order.
+    /// Actually replaced consumer nodes in original topological order (escaping pure views kept
+    /// outside so consumers share one zero-copy value instead of duplicating DRAM outputs).
     pub nodes: Vec<NodeId>,
-    /// Anchor + absorbed consumer nodes (for escape checks).
+    /// Minimal topological subset needed by hook compilers (`nodes` plus any kept ancestor view
+    /// nodes feeding them).
+    pub compile_nodes: Vec<NodeId>,
+    /// Anchor + actually replaced consumer nodes (for escape checks).
     pub region_set: HashSet<NodeId>,
     /// Escaping output values in canonical hook order (last consumer first, then earlier escaping
     /// consumers, optionally followed by `seed_val` when `include_escaping_seed` is true).
     pub outputs: Vec<ValueId>,
+}
+
+pub(crate) fn is_pure_view_node(graph: &Graph, nid: NodeId) -> bool {
+    let node = graph.node(nid);
+    match node.op {
+        Op::Reshape => true,
+        Op::Bitcast | Op::Convert => node.operands.first().is_some_and(|&src| {
+            graph.value_shape(src).dtype == graph.value_shape(node.results[0]).dtype
+        }),
+        _ => false,
+    }
 }
 
 /// Shared forward BFS collecting fusible elementwise/reshape consumers of `seed_val` on `grid`
@@ -126,25 +141,58 @@ pub(crate) fn collect_forward_elementwise_region_matching(
 
     region_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
 
+    // Keep any escaping pure view (`Op::Reshape` / dtype-preserving `Op::Bitcast`) outside the
+    // replaced set so external users read the single producer output through a zero-copy view
+    // instead of duplicating full-size DRAM outputs across the hook ABI.
+    let bfs_set: HashSet<NodeId> = region_nodes.iter().copied().collect();
+    for &nid in region_nodes.iter().rev() {
+        if is_pure_view_node(graph, nid) && index.escapes(graph.node(nid).results[0], &region_set) {
+            region_set.remove(&nid);
+        }
+    }
+
+    let nodes: Vec<NodeId> =
+        region_nodes.iter().copied().filter(|nid| region_set.contains(nid)).collect();
+    if nodes.is_empty() {
+        return None;
+    }
+
     let mut outputs: Vec<ValueId> = Vec::new();
-    let last_res = graph.node(*region_nodes.last()?).results[0];
+    let last_res = graph.node(*nodes.last()?).results[0];
     if index.escapes(last_res, &region_set) {
         outputs.push(last_res);
     }
-    for &nid in &region_nodes {
+    for &nid in &nodes {
         let r = graph.node(nid).results[0];
         if r != last_res && index.escapes(r, &region_set) {
             outputs.push(r);
         }
     }
-    if include_escaping_seed && index.escapes(seed_val, &region_set) {
-        outputs.push(seed_val);
-    }
+    // Require at least one live non-seed output produced by the absorbed nodes.
     if outputs.is_empty() {
         return None;
     }
+    if include_escaping_seed && index.escapes(seed_val, &region_set) {
+        outputs.push(seed_val);
+    }
 
-    Some(ForwardElementwiseRegion { nodes: region_nodes, region_set, outputs })
+    // Minimal compile set: every replaced node plus any kept ancestor view node feeding it.
+    let mut needed: HashSet<NodeId> = nodes.iter().copied().collect();
+    for &nid in region_nodes.iter().rev() {
+        if needed.contains(&nid) {
+            for &op_v in &graph.node(nid).operands {
+                if let Some((pid, _)) = index.producer_of(op_v)
+                    && bfs_set.contains(&pid)
+                {
+                    needed.insert(pid);
+                }
+            }
+        }
+    }
+    let compile_nodes: Vec<NodeId> =
+        region_nodes.into_iter().filter(|nid| needed.contains(nid)).collect();
+
+    Some(ForwardElementwiseRegion { nodes, compile_nodes, region_set, outputs })
 }
 
 /// Logical coordinate grid `[rows, cols]` (or grouped `[groups, rows, cols]`) that a hook
@@ -180,26 +228,57 @@ impl TileGrid {
         Some(Self { groups: None, rows, cols, row_dims })
     }
 
-    /// True if `shape` has the exact same row-major `[rows, cols]` (or `[groups, rows, cols]`)
-    /// element grid under any leading row-axis factorization.
-    pub fn matches_element_grid(&self, shape: &Shape) -> bool {
-        if let Some(g) = self.groups {
-            let Some((&first, rest)) = shape.dims.split_first() else {
-                return false;
-            };
-            let Some((&last, mid)) = rest.split_last() else {
-                return false;
-            };
-            return first == g
-                && last == self.cols
-                && !mid.is_empty()
-                && mid.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) == Some(self.rows);
+    /// Splits `dims` into `(row_start, col_start)` such that:
+    /// - when `self.groups == Some(g)`, `dims[0] == g` and `row_start == 1`, else `row_start == 0`;
+    /// - `prod(dims[row_start..col_start]) == self.rows` (non-empty when `self.groups.is_some()`);
+    /// - `prod(dims[col_start..]) == self.cols` (shortest trailing suffix multiplying to `self.cols`).
+    ///
+    /// Because non-unit factors are strictly `>= 2`, the non-unit split point is unique, and taking
+    /// the shortest suffix preserves exact trailing `dims.last() == self.cols` splits when `cols`
+    /// is unfactored while accepting column-factorized layouts such as `[1, 1024, 4, 2048]` for
+    /// `[1024, 8192]`.
+    pub(crate) fn split_row_col_axes(&self, dims: &[u64]) -> Option<(usize, usize)> {
+        if self.rows == 0 || self.cols == 0 {
+            return None;
         }
-        let Some((&last, lead)) = shape.dims.split_last() else {
-            return false;
+        let row_start = if let Some(g) = self.groups {
+            if dims.first().copied() != Some(g) {
+                return None;
+            }
+            1
+        } else {
+            0
         };
-        last == self.cols
-            && lead.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) == Some(self.rows)
+        let min_col_start = if self.groups.is_some() { 2 } else { 0 };
+        if dims.len() <= min_col_start {
+            return None;
+        }
+        let mut suffix_prod = 1u64;
+        for col_start in (min_col_start..dims.len()).rev() {
+            let d = dims[col_start];
+            if d == 0 {
+                return None;
+            }
+            suffix_prod = suffix_prod.checked_mul(d)?;
+            if suffix_prod == self.cols {
+                let prefix_prod = dims[row_start..col_start]
+                    .iter()
+                    .try_fold(1u64, |acc, &x| (x > 0).then(|| acc.checked_mul(x)).flatten())?;
+                if prefix_prod == self.rows {
+                    return Some((row_start, col_start));
+                }
+            }
+            if suffix_prod > self.cols {
+                break;
+            }
+        }
+        None
+    }
+
+    /// True if `shape` has the exact same row-major `[rows, cols]` (or `[groups, rows, cols]`)
+    /// element grid under any contiguous row-axis and column-axis factorization.
+    pub fn matches_element_grid(&self, shape: &Shape) -> bool {
+        self.split_row_col_axes(&shape.dims).is_some()
     }
 
     /// True if `shape` has the exact same row-major `[rows, streams * cols]` layout, either
@@ -320,32 +399,40 @@ pub fn resolve_side_index(
                 // `[B, N]` broadcast over `[B, S, N]` must not be misread as Periodic);
                 // keep the broadcast output `cur` as an ELEMENT side instead.
             }
-            Op::Reshape => {
+            Op::Reshape | Op::Bitcast
+                if matches!(node.op, Op::Reshape)
+                    || node
+                        .operands
+                        .first()
+                        .is_some_and(|&op| graph.value_shape(op).dtype == graph.value_shape(cur).dtype) =>
+            {
                 let mid = unwrap_lossless_widen(graph, index, *node.operands.first()?);
                 let mid_shape = graph.value_shape(mid);
                 let dst_shape = graph.value_shape(cur);
-                // Recognize XLA's `Reshape(Broadcast(src))` for column-blocked repeat
-                // (`[*row_dims, streams] -> [*row_dims, streams, span] -> [*row_dims, cols]`)
-                // and row-periodic tile (`[period, cols] -> [repeats, period, cols] -> [rows, cols]`).
-                if grid.matches_element_grid(dst_shape)
+                // Unwrap XLA's `Reshape/Bitcast(Broadcast(src))` through the unified
+                // `broadcast_to_index` classifier (covers column-blocked repeats, row-periodic
+                // tiles, and column-periodic broadcasts such as `[C] -> [M, S, C] -> [M, S*C]`).
+                let mid_is_bcast = if grid.matches_element_grid(dst_shape)
                     && let Some((bid, _)) = index.producer_of(mid)
                     && let Op::Broadcast { dims: bdims } = &graph.node(bid).op
                     && let Some(&bsrc_raw) = graph.node(bid).operands.first()
                 {
                     let bsrc = unwrap_lossless_widen(graph, index, bsrc_raw);
                     if let Some((idx, abi_dims)) =
-                        reshape_broadcast_to_index(graph.value_shape(bsrc), mid_shape, bdims, grid)
+                        broadcast_to_index(graph.value_shape(bsrc), mid_shape, bdims, grid)
                     {
-                        return Some((bsrc, idx, abi_dims));
+                        let leaf = unwrap_unit_shape_and_widen(graph, index, bsrc);
+                        return Some((leaf, idx, abi_dims));
                     }
-                }
-                if let Some((idx, abi_dims)) = direct_shape_to_index(mid_shape, grid) {
-                    // Guard against non-trivial reshapes that change element ordering on
-                    // multi-dimensional tensors; only unwrap when rank drops to a canonical
-                    // scalar/row/col/element/block-stream view preserving contiguous layout.
-                    if mid_shape.num_elements() == dst_shape.num_elements() {
-                        return Some((mid, idx, abi_dims));
-                    }
+                    true
+                } else {
+                    false
+                };
+                if !mid_is_bcast
+                    && let Some((idx, abi_dims)) = direct_shape_to_index(mid_shape, grid)
+                    && mid_shape.num_elements() == dst_shape.num_elements()
+                {
+                    return Some((mid, idx, abi_dims));
                 }
             }
             _ => {}
@@ -357,66 +444,47 @@ pub fn resolve_side_index(
     Some((cur, idx, abi_dims))
 }
 
-/// Recognizes XLA's canonical `Reshape(Broadcast(src, bdims) -> mid) -> grid` patterns:
-/// 1. Column-blocked repeat (`jnp.repeat(x, span, axis=-1)`):
-///    `src = [*row_dims, streams]` (or `[rows, streams]`),
-///    `mid = [*row_dims, streams, span]`, `bdims = [0..src.rank()]`, `streams * span == grid.cols`.
-/// 2. Row-periodic tile (`jnp.tile(w, (repeats, 1))`):
-///    `src = [period, cols]`, `mid = [repeats, period, cols]`, `bdims = [1, 2]`,
-///    `repeats * period == grid.rows`.
-fn reshape_broadcast_to_index(
-    src: &Shape,
-    mid: &Shape,
-    bdims: &[usize],
-    grid: &TileGrid,
-) -> Option<(Index, Vec<u64>)> {
-    if grid.groups.is_some() || mid.num_elements() != grid.rows.checked_mul(grid.cols) {
-        return None;
+/// Classifies which subset of a logical axis's factorized dimensions (`dst_dims`) are covered by a
+/// broadcast source: none (`Broadcast`), all (`EACH`), contiguous prefix (`Block(span)`), or
+/// contiguous suffix (`Periodic(period)`). Non-contiguous gaps return `None`.
+fn classify_axis_subset(
+    dst_dims: &[u64],
+    present: &[bool],
+    total_extent: u64,
+) -> Option<(Axis, Option<u64>)> {
+    let all_non_unit: Vec<usize> = (0..dst_dims.len()).filter(|&a| dst_dims[a] > 1).collect();
+    let active: Vec<usize> = (0..dst_dims.len())
+        .filter(|&a| present[a] && dst_dims[a] > 1)
+        .collect();
+    if active.is_empty() {
+        return Some((Axis::Broadcast, None));
     }
-    // Pattern 1: trailing repeat axis -> `Axis::Block(span)`
-    if mid.rank() == src.rank() + 1 && bdims.len() == src.rank() {
-        let trailing_axis = mid.rank() - 1;
-        let is_prefix_bcast = bdims.iter().enumerate().all(|(i, &d)| d == i);
-        if is_prefix_bcast && src.rank() >= 2 {
-            let streams = *src.dims.last()?;
-            let span = mid.dims[trailing_axis];
-            let src_rows = src.dims[..src.rank() - 1]
-                .iter()
-                .try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
-            if src_rows == grid.rows
-                && streams > 1
-                && span > 1
-                && streams.checked_mul(span) == Some(grid.cols)
-                && let Ok(span_u16) = u16::try_from(span)
-            {
-                return Some((
-                    Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
-                    vec![grid.rows, streams],
-                ));
-            }
+    if active == all_non_unit {
+        return Some((Axis::EACH, Some(total_extent)));
+    }
+    let first = active[0];
+    let last = *active.last()?;
+    let is_prefix = all_non_unit.iter().all(|&a| present[a] == (a <= last));
+    let is_suffix = all_non_unit.iter().all(|&a| present[a] == (a >= first));
+    let active_prod = active
+        .iter()
+        .try_fold(1u64, |acc, &a| acc.checked_mul(dst_dims[a]))?;
+    if is_prefix && total_extent.is_multiple_of(active_prod) {
+        let span = total_extent / active_prod;
+        let span_u16 = u16::try_from(span).ok()?;
+        if span_u16 <= 1 {
+            return None;
         }
-    }
-    // Pattern 2: leading tile axis -> `Axis::Periodic(period)`
-    if src.rank() == 2
-        && mid.rank() == 3
-        && bdims == [1, 2]
-        && mid.dims[2] == grid.cols
-        && src.dims[1] == grid.cols
-    {
-        let repeats = mid.dims[0];
-        let period = src.dims[0];
-        if repeats > 1
-            && period > 1
-            && repeats.checked_mul(period) == Some(grid.rows)
-            && let Ok(period_u16) = u16::try_from(period)
-        {
-            return Some((
-                Index { group: false, row: Axis::Periodic(period_u16), col: Axis::EACH },
-                vec![period, grid.cols],
-            ));
+        Some((Axis::Block(span_u16), Some(active_prod)))
+    } else if is_suffix && total_extent.is_multiple_of(active_prod) {
+        let period_u16 = u16::try_from(active_prod).ok()?;
+        if period_u16 <= 1 {
+            return None;
         }
+        Some((Axis::Periodic(period_u16), Some(active_prod)))
+    } else {
+        None
     }
-    None
 }
 
 fn broadcast_to_index(
@@ -425,19 +493,18 @@ fn broadcast_to_index(
     broadcast_dims: &[usize],
     grid: &TileGrid,
 ) -> Option<(Index, Vec<u64>)> {
-    if !grid.matches_element_grid(dst) || broadcast_dims.len() != src.rank() {
+    let (row_start, col_start) = grid.split_row_col_axes(&dst.dims)?;
+    if broadcast_dims.len() != src.rank() {
         return None;
     }
-    let col_dim = dst.rank().checked_sub(1)?;
-    let row_start = usize::from(grid.groups.is_some());
-    let row_rank = col_dim.checked_sub(row_start)?;
+    let row_rank = col_start.checked_sub(row_start)?;
+    let col_rank = dst.rank().checked_sub(col_start)?;
 
-    // Track which group/row axes and col axis receive non-unit source dims, requiring strictly
+    // Track which group, row, and col axes receive non-unit source dims, requiring strictly
     // ascending destination axes so source element order matches row-major flattened order.
     let mut spans_group = false;
     let mut row_present = vec![false; row_rank];
-    let mut spans_col = false;
-    let mut col_elems = 1u64;
+    let mut col_present = vec![false; col_rank];
     let mut prev_dst_axis: Option<usize> = None;
     for (src_axis, &dst_axis) in broadcast_dims.iter().enumerate() {
         let d = *src.dims.get(src_axis)?;
@@ -455,83 +522,36 @@ fn broadcast_to_index(
                 return None;
             }
             spans_group = true;
-        } else if dst_axis == col_dim {
-            if d != grid.cols {
-                return None;
-            }
-            spans_col = true;
-            col_elems = d;
-        } else if dst_axis >= row_start && dst_axis < col_dim {
+        } else if dst_axis >= row_start && dst_axis < col_start {
             if d != dst.dims[dst_axis] {
                 return None;
             }
             row_present[dst_axis - row_start] = true;
+        } else if dst_axis >= col_start && dst_axis < dst.rank() {
+            if d != dst.dims[dst_axis] {
+                return None;
+            }
+            col_present[dst_axis - col_start] = true;
         } else {
             return None;
         }
     }
 
-    // Classify the row axis subset: none (Broadcast), all (Each), contiguous prefix (Block),
-    // or contiguous suffix (Periodic). Any non-contiguous gap stays un-unwrapped (None).
-    let active_row_axes: Vec<usize> = (0..row_rank)
-        .filter(|&a| row_present[a] && dst.dims[row_start + a] > 1)
-        .collect();
-    let row_axis = if active_row_axes.is_empty() {
-        (Axis::Broadcast, None)
-    } else {
-        let all_non_unit: Vec<usize> =
-            (0..row_rank).filter(|&a| dst.dims[row_start + a] > 1).collect();
-        if active_row_axes == all_non_unit {
-            (Axis::EACH, Some(grid.rows))
-        } else {
-            let first = active_row_axes[0];
-            let last = *active_row_axes.last()?;
-            let is_prefix = all_non_unit
-                .iter()
-                .all(|&a| row_present[a] == (a <= last));
-            let is_suffix = all_non_unit
-                .iter()
-                .all(|&a| row_present[a] == (a >= first));
-            let active_prod = active_row_axes
-                .iter()
-                .try_fold(1u64, |acc, &a| acc.checked_mul(dst.dims[row_start + a]))?;
-            if is_prefix && grid.rows.is_multiple_of(active_prod) {
-                let span = grid.rows / active_prod;
-                let span_u16 = u16::try_from(span).ok()?;
-                if span_u16 <= 1 {
-                    return None;
-                }
-                (Axis::Block(span_u16), Some(active_prod))
-            } else if is_suffix && grid.rows.is_multiple_of(active_prod) {
-                let period_u16 = u16::try_from(active_prod).ok()?;
-                if period_u16 <= 1 {
-                    return None;
-                }
-                (Axis::Periodic(period_u16), Some(active_prod))
-            } else {
-                return None;
-            }
-        }
-    };
+    let (row_axis, row_dim) =
+        classify_axis_subset(&dst.dims[row_start..col_start], &row_present, grid.rows)?;
+    let (col_axis, col_dim) =
+        classify_axis_subset(&dst.dims[col_start..], &col_present, grid.cols)?;
 
-    let col_axis = if spans_col && col_elems == grid.cols {
-        Axis::EACH
-    } else if !spans_col {
-        Axis::Broadcast
-    } else {
-        return None;
-    };
-
-    let idx = Index { group: spans_group, row: row_axis.0, col: col_axis };
+    let idx = Index { group: spans_group, row: row_axis, col: col_axis };
     let mut abi_dims = Vec::with_capacity(3);
     if let Some(g) = grid.groups.filter(|_| spans_group) {
         abi_dims.push(g);
     }
-    if let Some(r) = row_axis.1 {
+    if let Some(r) = row_dim {
         abi_dims.push(r);
     }
-    if spans_col {
-        abi_dims.push(grid.cols);
+    if let Some(c) = col_dim {
+        abi_dims.push(c);
     }
     if abi_dims.is_empty() {
         abi_dims.push(1);
@@ -839,6 +859,82 @@ fn resolve_parted_side_index(
     None
 }
 
+struct HookEmitState<'a> {
+    graph: &'a Graph,
+    index: &'a GraphIndex,
+    builder: &'a mut Builder,
+    env: &'a mut HashMap<ValueId, HookVal>,
+    side_map: &'a mut HashMap<(ValueId, Index), u8>,
+    sides: &'a mut Vec<SlotShape>,
+}
+
+/// Emits `nodes` in topological order into `state.builder`, updating `state.env`, inlining scalar
+/// constants, and declaring deduplicated side buffers via `resolve_side`.
+fn emit_hook_node_list(
+    state: &mut HookEmitState<'_>,
+    nodes: &[NodeId],
+    grid_matches: impl Fn(&Shape) -> bool,
+    resolve_side: impl Fn(ValueId) -> Option<(ValueId, Index, Vec<u64>)>,
+) -> Option<()> {
+    let (graph, index, side_map, sides) =
+        (state.graph, state.index, &mut *state.side_map, &mut *state.sides);
+    let mut resolve =
+        |b: &mut Builder, v: ValueId, env: &mut HashMap<ValueId, HookVal>| -> Option<HookVal> {
+            if let Some(&hv) = env.get(&v) {
+                return Some(hv);
+            }
+            if let Some(c) = index.scalar_const(graph, v) {
+                let hv = b.constant_bits(c.as_f32_bits()?).ok()?;
+                env.insert(v, hv);
+                return Some(hv);
+            }
+            let (src, side_idx, abi_dims) = resolve_side(v)?;
+            let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
+            let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
+                existing
+            } else {
+                let id = b.declare(hook_dt, side_idx).ok()?;
+                side_map.insert((src, side_idx), id);
+                sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
+                id
+            };
+            let hv = b.read(side_id).ok()?;
+            env.insert(v, hv);
+            Some(hv)
+        };
+    for &nid in nodes {
+        let node = graph.node(nid);
+        if node.results.len() != 1 {
+            return None;
+        }
+        let res = node.results[0];
+        let res_shape = graph.value_shape(res);
+        let hv = match &node.op {
+            Op::Reshape | Op::Bitcast
+                if matches!(node.op, Op::Reshape)
+                    || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
+            {
+                if !grid_matches(res_shape) {
+                    return None;
+                }
+                resolve(state.builder, node.operands[0], state.env)?
+            }
+            Op::Broadcast { .. } => resolve(state.builder, res, state.env)?,
+            Op::Constant(c) => state.builder.constant_bits(c.as_f32_bits()?).ok()?,
+            _ => {
+                if !grid_matches(res_shape) {
+                    return None;
+                }
+                emit_elementwise_op(state.builder, graph, node, res_shape.dtype, &mut |b, op_v| {
+                    resolve(b, op_v, state.env)
+                })?
+            }
+        };
+        state.env.insert(res, hv);
+    }
+    Some(())
+}
+
 /// Compiles `nodes` (elementwise/reshape consumers over `parted_grid` `[R, S * C]`) into a
 /// `streams`-lane `hooks::Program` for `rime.mhc_collapsed_norm(backward=true)` where lane `s`
 /// carries stream `s` of `seed_val` and every output in `output_values` is emitted as `S`
@@ -866,85 +962,16 @@ pub fn compile_parted_hook_subgraph(
         let lane_hv = builder.lane(u8::try_from(s).ok()?).ok()?;
         env.insert(seed_val, lane_hv);
 
-        let resolve_for_stream =
-            |builder: &mut Builder,
-             v: ValueId,
-             env: &mut HashMap<ValueId, HookVal>,
-             side_map: &mut HashMap<(ValueId, Index), u8>,
-             sides: &mut Vec<SlotShape>|
-             -> Option<HookVal> {
-                if let Some(&hv) = env.get(&v) {
-                    return Some(hv);
-                }
-                if let Some(c) = index.scalar_const(graph, v) {
-                    let bits = c.as_f32_bits()?;
-                    let hv = builder.constant_bits(bits).ok()?;
-                    env.insert(v, hv);
-                    return Some(hv);
-                }
-                let (src, side_idx, abi_dims) =
-                    resolve_parted_side_index(graph, index, v, parted_grid, streams, s)?;
-                let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
-                let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
-                    existing
-                } else {
-                    let id = builder.declare(hook_dt, side_idx).ok()?;
-                    side_map.insert((src, side_idx), id);
-                    sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
-                    id
-                };
-                let hv = builder.read(side_id).ok()?;
-                env.insert(v, hv);
-                Some(hv)
-            };
-
-        for &nid in nodes {
-            let node = graph.node(nid);
-            if node.results.len() != 1 {
-                return None;
-            }
-            let res = node.results[0];
-            let res_shape = graph.value_shape(res);
-            match &node.op {
-                Op::Reshape => {
-                    if !parted_grid.matches_parted_grid(res_shape, streams) {
-                        return None;
-                    }
-                    let a = resolve_for_stream(
-                        &mut builder,
-                        node.operands[0],
-                        &mut env,
-                        &mut side_map,
-                        &mut sides,
-                    )?;
-                    env.insert(res, a);
-                    continue;
-                }
-                Op::Broadcast { .. } => {
-                    let a = resolve_for_stream(&mut builder, res, &mut env, &mut side_map, &mut sides)?;
-                    env.insert(res, a);
-                    continue;
-                }
-                Op::Constant(c) => {
-                    let bits = c.as_f32_bits()?;
-                    let hv = builder.constant_bits(bits).ok()?;
-                    env.insert(res, hv);
-                    continue;
-                }
-                _ => {}
-            }
-            if !parted_grid.matches_parted_grid(res_shape, streams) {
-                return None;
-            }
-            let hv = emit_elementwise_op(
-                &mut builder,
-                graph,
-                node,
-                res_shape.dtype,
-                &mut |b, op_v| resolve_for_stream(b, op_v, &mut env, &mut side_map, &mut sides),
-            )?;
-            env.insert(res, hv);
-        }
+        let mut st = HookEmitState {
+            graph, index, builder: &mut builder, env: &mut env,
+            side_map: &mut side_map, sides: &mut sides,
+        };
+        emit_hook_node_list(
+            &mut st,
+            nodes,
+            |sh| parted_grid.matches_parted_grid(sh, streams),
+            |v| resolve_parted_side_index(graph, index, v, parted_grid, streams, s),
+        )?;
         envs.push(env);
     }
 
@@ -1007,84 +1034,16 @@ pub fn compile_hook_subgraph(
         env.insert(seed, hv);
     }
 
-    let resolve_operand = |v: ValueId,
-                               builder: &mut Builder,
-                               env: &mut HashMap<ValueId, HookVal>,
-                               side_map: &mut HashMap<(ValueId, Index), u8>,
-                               sides: &mut Vec<SlotShape>|
-     -> Option<HookVal> {
-        if let Some(&hv) = env.get(&v) {
-            return Some(hv);
-        }
-        // Inline scalar/splat constants directly as hook constants instead of side buffers!
-        if let Some(c) = index.scalar_const(graph, v) {
-            let bits = c.as_f32_bits()?;
-            let hv = builder.constant_bits(bits).ok()?;
-            env.insert(v, hv);
-            return Some(hv);
-        }
-        let (src, side_idx, abi_dims) = resolve_side_index(graph, index, v, grid)?;
-        let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
-        let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
-            existing
-        } else {
-            let id = builder.declare(hook_dt, side_idx).ok()?;
-            side_map.insert((src, side_idx), id);
-            sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
-            id
-        };
-        let hv = builder.read(side_id).ok()?;
-        env.insert(v, hv);
-        Some(hv)
+    let mut st = HookEmitState {
+        graph, index, builder: &mut builder, env: &mut env,
+        side_map: &mut side_map, sides: &mut sides,
     };
-
-    for &nid in nodes {
-        let node = graph.node(nid);
-        if node.results.len() != 1 {
-            return None;
-        }
-        let res = node.results[0];
-        let res_shape = graph.value_shape(res);
-        // Allow element-grid reshapes/dtype-preserving bitcasts and broadcasts to pass through unchanged.
-        match &node.op {
-            Op::Reshape | Op::Bitcast
-                if matches!(node.op, Op::Reshape)
-                    || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
-            {
-                if !grid.matches_element_grid(res_shape) {
-                    return None;
-                }
-                let a = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                env.insert(res, a);
-                continue;
-            }
-            Op::Broadcast { .. } => {
-                let a = resolve_operand(res, &mut builder, &mut env, &mut side_map, &mut sides)?;
-                env.insert(res, a);
-                continue;
-            }
-            Op::Constant(c) => {
-                let bits = c.as_f32_bits()?;
-                let hv = builder.constant_bits(bits).ok()?;
-                env.insert(res, hv);
-                continue;
-            }
-            _ => {}
-        }
-
-        if !grid.matches_element_grid(res_shape) {
-            return None;
-        }
-
-        let hv = emit_elementwise_op(
-            &mut builder,
-            graph,
-            node,
-            res_shape.dtype,
-            &mut |b, op_v| resolve_operand(op_v, b, &mut env, &mut side_map, &mut sides),
-        )?;
-        env.insert(res, hv);
-    }
+    emit_hook_node_list(
+        &mut st,
+        nodes,
+        |sh| grid.matches_element_grid(sh),
+        |v| resolve_side_index(graph, index, v, grid),
+    )?;
 
     let out_dims = match grid.groups {
         Some(g) => vec![g, grid.rows, grid.cols],
