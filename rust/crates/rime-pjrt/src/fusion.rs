@@ -659,6 +659,9 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
         Op::Composite(Composite { name, version, attrs, .. }) if node.captures.is_empty() => {
             Some(Fused::Composite { name: name.clone(), version: *version, attrs: attrs.iter().map(|(name, value)| (name.clone(), attr(value))).collect() })
         }
+        Op::DynamicUpdateSlice => Some(opaque("dynamic-update-slice")),
+        Op::DynamicSlice => Some(opaque("dynamic-slice")),
+        Op::Pad { .. } => Some(opaque("pad")),
         _ => None,
     };
     found.unwrap_or_else(|| opaque("opaque"))

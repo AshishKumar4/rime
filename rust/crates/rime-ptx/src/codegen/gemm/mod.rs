@@ -17023,10 +17023,11 @@ mod tests {
         );
 
         // 2. Hopper F32 `accumulate=true` (`splits=1`) coalesced 16B `ld/add/st.global.v4.f32`
-        //    plus unaligned scalar fallback (`K=70`: even rows 16B-aligned with 2-elem tail,
-        //    odd rows 8B-aligned hitting scalar path), tested both aliased and disjoint.
-        for (k_cols, aliased) in [(64usize, true), (64usize, false), (70usize, true), (70usize, false)] {
-            let (g_cnt, m_tok, n_rows) = (2usize, 128usize, 64usize);
+        //    plus 4B-unaligned scalar fallback inside the SMEM coalesced drain (`grouped.rs:1048`)
+        //    via `ParamVal::BufFrom(buf, 4)`, tested on both `GroupedTgmm` and `GroupedGmm`
+        //    (aliased and disjoint) while asserting SMEM staging was actually allocated.
+        for (byte_off, aliased) in [(0usize, true), (0usize, false), (4usize, true), (4usize, false)] {
+            let (g_cnt, m_tok, n_rows, k_cols) = (2usize, 128usize, 64usize, 64usize);
             let req = GemmPlanRequest {
                 m: m_tok as u32,
                 n: n_rows as u32,
@@ -17036,49 +17037,48 @@ mod tests {
                 ..base_tgmm_req
             };
             let spec = make_tgmm_spec(req);
-            let planned = plan_grouped_tgmm_with_facts(spec, sm90).unwrap();
-            let lp = planned.launch_plan.unwrap();
+            let lp = plan_grouped_tgmm_with_facts(spec, sm90).unwrap().launch_plan.unwrap();
+            let base_smem = lp.stages * lp.stage_stride_bytes
+                + crate::codegen::gemm::plan::gemm_stage_trailer_bytes(lp.stages);
+            assert!(lp.smem_bytes > base_smem, "Hopper TGMM K=64 F32 acc must allocate SMEM staging");
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, sm90).unwrap();
             let dy: Vec<f32> = (0..m_tok * n_rows).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.25).collect();
             let x: Vec<f32> = (0..m_tok * k_cols).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.25).collect();
             let acc_in: Vec<f32> = (0..g_cnt * n_rows * k_cols).map(|i| ((i * 11 + 5) % 17) as f32 * 0.25 - 2.0).collect();
             let offs = [0i32, 64, m_tok as i32];
             let offs_bytes: Vec<u8> = offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut acc_buf = vec![0u8; byte_off];
+            acc_buf.extend_from_slice(&f32_bytes(&acc_in));
             let out_buf = if aliased { 3 } else { 4 };
-            let mut bufs = vec![bf16_bytes(&dy), bf16_bytes(&x), offs_bytes, f32_bytes(&acc_in)];
+            let mut bufs = vec![bf16_bytes(&dy), bf16_bytes(&x), offs_bytes, acc_buf];
             if !aliased {
-                bufs.push(vec![0u8; g_cnt * n_rows * k_cols * 4]);
+                bufs.push(vec![0u8; byte_off + g_cnt * n_rows * k_cols * 4]);
             }
-            let a_param = if kern.params.iter().any(|p| p.name == "tmap_a") {
+            let kparams = &kern.module.kernels[0].params;
+            let a_param = if kparams.iter().any(|p| p.name == "tmap_a") {
                 ("tmap_a", tma_in_bound(&kern, 0, 0, m_tok as u32, n_rows as u32, 2))
             } else {
                 ("p_dy", ParamVal::Buf(0))
             };
-            let b_param = if kern.params.iter().any(|p| p.name == "tmap_b") {
+            let b_param = if kparams.iter().any(|p| p.name == "tmap_b") {
                 ("tmap_b", tma_in_bound(&kern, 1, 1, m_tok as u32, k_cols as u32, 2))
             } else {
                 ("p_x", ParamVal::Buf(1))
             };
+            let acc_val = if byte_off == 0 { ParamVal::Buf(3) } else { ParamVal::BufFrom(3, byte_off) };
+            let out_val = if byte_off == 0 { ParamVal::Buf(out_buf) } else { ParamVal::BufFrom(out_buf, byte_off) };
             let res = run_ptx_grid(
-                &kern.ptx_text,
-                [lp.active_ctas, 1],
-                kern.threads_per_block,
-                kern.smem_bytes,
+                &kern.ptx_text, [lp.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
                 &[
-                    a_param,
-                    b_param,
-                    ("p_offsets", ParamVal::Buf(2)),
-                    ("p_acc_in", ParamVal::Buf(3)),
-                    ("p_dw", ParamVal::Buf(out_buf)),
-                    ("p_groups", ParamVal::U32(g_cnt as u32)),
-                    ("p_n", ParamVal::U32(n_rows as u32)),
-                    ("p_k", ParamVal::U32(k_cols as u32)),
-                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    a_param, b_param, ("p_offsets", ParamVal::Buf(2)),
+                    ("p_acc_in", acc_val), ("p_dw", out_val),
+                    ("p_groups", ParamVal::U32(g_cnt as u32)), ("p_n", ParamVal::U32(n_rows as u32)),
+                    ("p_k", ParamVal::U32(k_cols as u32)), ("p_m_tok", ParamVal::U32(m_tok as u32)),
                     ("p_m_src", ParamVal::U32(m_tok as u32)),
                 ],
                 bufs,
             );
-            let got = read_f32s(&res.buffers[out_buf]);
+            let got = read_f32s(&res.buffers[out_buf][byte_off..]);
             for (grp, win) in offs.windows(2).enumerate() {
                 for r in 0..n_rows {
                     for c in 0..k_cols {
@@ -17089,8 +17089,63 @@ mod tests {
                         let want = dot + acc_in[idx];
                         assert!(
                             (got[idx] - want).abs() <= 1e-2,
-                            "Hopper TGMM acc k={k_cols} aliased={aliased} g={grp} ({r},{c}): got {} want {want}",
+                            "Hopper TGMM acc off={byte_off} aliased={aliased} g={grp} ({r},{c}): got {} want {want}",
                             got[idx]
+                        );
+                    }
+                }
+            }
+
+            // GroupedGmm F32 coalesced accumulate (`gmm_coalesced_acc`) on the same alignment/alias pair.
+            let gmm_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                ..req
+            };
+            let gmm_spec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm90a, req: gmm_req, b_kn: false, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false,
+            };
+            let glp = plan_grouped_gmm_with_facts(gmm_spec, sm90).unwrap().launch_plan.unwrap();
+            let gbase = glp.stages * glp.stage_stride_bytes
+                + crate::codegen::gemm::plan::gemm_stage_trailer_bytes(glp.stages);
+            assert!(glp.smem_bytes > gbase, "Hopper GMM K=64 F32 acc must allocate SMEM staging");
+            let gkern = emit_grouped_gmm_ptx_with_facts(gmm_spec, sm90).unwrap();
+            let ga: Vec<f32> = (0..m_tok * k_cols).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let gw: Vec<f32> = (0..g_cnt * n_rows * k_cols).map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+            let ginit: Vec<f32> = (0..m_tok * n_rows).map(|i| ((i * 7 + 3) % 13) as f32 * 0.25 - 1.5).collect();
+            let mut gacc_buf = vec![0u8; byte_off];
+            gacc_buf.extend_from_slice(&f32_bytes(&ginit));
+            let goffs_bytes: Vec<u8> = offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut gbufs = vec![bf16_bytes(&ga), bf16_bytes(&gw), goffs_bytes, gacc_buf];
+            if !aliased {
+                gbufs.push(vec![0u8; byte_off + m_tok * n_rows * 4]);
+            }
+            let a_exp = gkern.formal_abi.tma_expectations[0];
+            let w_exp = gkern.formal_abi.tma_expectations[1];
+            let gacc_val = if byte_off == 0 { ParamVal::Buf(3) } else { ParamVal::BufFrom(3, byte_off) };
+            let gout_val = if byte_off == 0 { ParamVal::Buf(out_buf) } else { ParamVal::BufFrom(out_buf, byte_off) };
+            let gres = run_ptx_grid(
+                &gkern.ptx_text, [glp.active_ctas, 1], gkern.threads_per_block, gkern.smem_bytes,
+                &[
+                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: m_tok as u32, cols: k_cols as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle)),
+                    ("tmap_w", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: g_cnt as u32, rows: n_rows as u32, cols: k_cols as u32, box_rows: w_exp.box_dim[1], box_cols: w_exp.box_dim[0], elem_bytes: 2 }), w_exp.swizzle)),
+                    ("p_offsets", ParamVal::Buf(2)), ("p_acc_in", gacc_val), ("p_out", gout_val),
+                    ("p_groups", ParamVal::U32(g_cnt as u32)), ("p_n", ParamVal::U32(n_rows as u32)),
+                    ("p_k", ParamVal::U32(k_cols as u32)), ("p_m_src", ParamVal::U32(m_tok as u32)),
+                    ("p_m_out", ParamVal::U32(m_tok as u32)),
+                ],
+                gbufs,
+            );
+            let ggot = read_f32s(&gres.buffers[out_buf][byte_off..]);
+            for (grp, win) in offs.windows(2).enumerate() {
+                for r in win[0] as usize..win[1] as usize {
+                    for c in 0..n_rows {
+                        let dot: f32 = (0..k_cols).map(|kk| ga[r * k_cols + kk] * gw[(grp * n_rows + c) * k_cols + kk]).sum();
+                        let want = dot + ginit[r * n_rows + c];
+                        assert!(
+                            (ggot[r * n_rows + c] - want).abs() <= 1e-2,
+                            "Hopper GMM acc off={byte_off} aliased={aliased} g={grp} ({r},{c}): got {} want {want}",
+                            ggot[r * n_rows + c]
                         );
                     }
                 }
