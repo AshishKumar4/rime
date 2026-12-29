@@ -1362,18 +1362,20 @@ const fn blackwell_mixed_res_batch(n_subs: u32, passes: u32, side_is_f32: bool, 
     }
 }
 
-/// Exact number of blocking global residual-load batches per tile executed by a Blackwell
-/// `tcgen05` epilogue warp across both Phase-B coalesced (`coalesced_row_bytes >= 64`) and
-/// noncoalesced fallback (`coalesced_row_bytes == 0`, distinguishing 16 B hooked vector loads
-/// vs scalar enum `ResidualAdd` loads) paths. Shared by emission and `cost.rs`.
+/// Exact `(load_batches, staged_chunks)` per tile executed by a Blackwell `tcgen05` epilogue warp
+/// across both Phase-B coalesced (`coalesced_row_bytes >= 64`) and noncoalesced fallback
+/// (`coalesced_row_bytes == 0`, distinguishing unscaled hooked 16 B vector loads when
+/// `vec_fallback` holds vs scalar per-element loads for enum `ResidualAdd` or B-column-scaled
+/// hooks). Shared by emission and `cost.rs` so barrier/SMEM costs scale with `staged_chunks` while
+/// global DRAM/L2 round-trips scale with `load_batches`.
 pub(crate) fn blackwell_residual_load_batches(
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     out_dtype: GemmOutputDType,
     side_dtype: GemmOutputDType,
     coalesced_row_bytes: u32,
-    is_hooked: bool,
-) -> u32 {
+    vec_fallback: bool,
+) -> (u32, u32) {
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let local_m = plan.tile_m / cta_group;
     let layout_b = super::plan::blackwell_is_layout_b(exec_family, plan.tile_m, cta_group);
@@ -1410,6 +1412,7 @@ pub(crate) fn blackwell_residual_load_batches(
             let sub_elems = sub_bytes / if is_mixed_res { 4 } else { elem_bytes.max(1) };
             let n_subs = (chunk / sub_elems.max(1)).max(1);
             let n_chunks = (ep_tile_n / chunk.max(1)).max(1);
+            let staged_chunks = n_chunks.saturating_mul(n_subs);
             let vecs = if is_mixed_res {
                 (sub_elems / 8).max(1)
             } else {
@@ -1431,29 +1434,24 @@ pub(crate) fn blackwell_residual_load_batches(
             } else {
                 1
             };
-            return n_chunks
-                .saturating_mul(n_subs)
-                .saturating_mul(passes.div_ceil(batch));
+            return (staged_chunks.saturating_mul(passes.div_ceil(batch)), staged_chunks);
         }
     }
-    // Noncoalesced fallback: hooked epilogues (`hooked::load_col_vector_sides`) issue 16 B vector
-    // loads (`4` elems for F32, `8` for BF16/F16) capped by `vlen`; enum `ResidualAdd` issues
-    // scalar per-element loads (`epilogue::emit_epilogue_load_f32`).
-    if !is_hooked {
-        return ep_tile_n.max(1);
+    // Noncoalesced fallback: unscaled hooked epilogues (`hooked::load_col_vector_sides`) issue
+    // 16 B vector loads (`4` elems for F32, `8` for BF16/F16) capped by `vlen`; enum
+    // `ResidualAdd` and input-scaled hooks issue scalar per-element loads (`ep_tile_n`).
+    if !vec_fallback {
+        return (ep_tile_n.max(1), 0);
     }
     let chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16);
-    let vlen = if chunk.is_multiple_of(8) {
-        8
-    } else if chunk.is_multiple_of(4) {
-        4
-    } else {
-        1
-    };
+    if !chunk.is_multiple_of(4) {
+        return (ep_tile_n.max(1), 0);
+    }
+    let vlen = if chunk.is_multiple_of(8) { 8 } else { 4 };
     let hw_vec = (16 / side_dtype.element_bytes().max(1)).max(1);
     let load_elems = vlen.min(hw_vec);
     let n_chunks = (ep_tile_n / chunk.max(1)).max(1);
-    n_chunks.saturating_mul(chunk.div_ceil(load_elems))
+    (n_chunks.saturating_mul(chunk.div_ceil(load_elems)), 0)
 }
 
 /// Derives the warp-local SMEM row width (`128` or `64` B/row of F32) for `CoalescedAdd::Residual`

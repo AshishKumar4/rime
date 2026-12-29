@@ -3783,7 +3783,7 @@ fn plan_dense(
     let ep_info = if finish.is_none() {
         crate::codegen::cost::EpiloguePriceInfo::of(
             spec.req,
-            spec.epilogue_scales.has_b_column_scales,
+            spec.epilogue_scales,
             hooks.epilogue,
             false,
         )
@@ -4143,8 +4143,8 @@ fn plan_pair<'a>(
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches plus materialization, instead of
         // a per-tile count that assumes both use the sums' tile.
-        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds_for(
-            &spec.req, tile, &facts, spec.b_kn, hooks, spec.epilogue_scales.has_b_column_scales, pair,
+        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds_for_scattered(
+            &spec.req, tile, &facts, spec.b_kn, hooks, spec.epilogue_scales, false, pair,
         );
         let times = (seconds(&whole, false)?, seconds(&plan, true)?);
         let reject = match times {

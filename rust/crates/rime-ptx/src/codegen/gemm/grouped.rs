@@ -4133,7 +4133,7 @@ pub fn plan_grouped_gmm_called(
     };
     let ep_info = crate::codegen::cost::EpiloguePriceInfo::of(
         req,
-        spec.epilogue_scales.has_b_column_scales,
+        spec.epilogue_scales,
         hooks.epilogue,
         call.scatter,
     );
@@ -6471,7 +6471,7 @@ fn plan_grouped_tgmm_internal(
     let ep_info = if !is_sums {
         crate::codegen::cost::EpiloguePriceInfo::of(
             req,
-            spec.epilogue_scales.has_b_column_scales,
+            spec.epilogue_scales,
             hooks.epilogue,
             false,
         )

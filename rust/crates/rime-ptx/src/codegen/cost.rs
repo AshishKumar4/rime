@@ -281,6 +281,7 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct EpiloguePriceInfo {
     pub has_b_col_scales: bool,
+    pub has_input_scales: bool,
     pub has_epilogue_hook: bool,
     pub pure_residual_side: Option<GemmOutputDType>,
     pub is_scattered: bool,
@@ -289,7 +290,7 @@ pub(crate) struct EpiloguePriceInfo {
 impl EpiloguePriceInfo {
     pub(crate) fn of(
         req: GemmPlanRequest,
-        has_b_col_scales: bool,
+        epilogue_scales: crate::codegen::gemm::epilogue::GemmEpilogueScales,
         epilogue_hook: Option<&crate::codegen::hooks::Program>,
         is_scattered: bool,
     ) -> Self {
@@ -311,7 +312,8 @@ impl EpiloguePriceInfo {
             None
         };
         Self {
-            has_b_col_scales,
+            has_b_col_scales: epilogue_scales.has_b_column_scales,
+            has_input_scales: epilogue_scales.has_input_scales(),
             has_epilogue_hook: epilogue_hook.is_some(),
             pure_residual_side,
             is_scattered,
@@ -329,7 +331,7 @@ struct DrainMode {
     scratch: bool,
     coalesced_res: bool,
     residual_side: Option<GemmOutputDType>,
-    residual_is_hooked: bool,
+    residual_vec_fallback: bool,
 }
 
 /// Whether a Hopper `wgmma` schedule emits `WsRing::consume_wgmma_read` (`wgmma.wait_group 0` per
@@ -2150,32 +2152,29 @@ fn gemm_work(
             } else {
                 0
             };
-            let batches = crate::codegen::gemm::ring::blackwell_residual_load_batches(
+            let (batches, staged_chunks) = crate::codegen::gemm::ring::blackwell_residual_load_batches(
                 *plan,
                 family,
                 req.output_dtype,
                 side_dt,
                 coalesced_rb,
-                drain.residual_is_hooked,
+                drain.residual_vec_fallback,
             );
             let out_cols = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res_footprint = f64::from(req.m)
                 * f64::from(out_cols)
                 * f64::from(side_dt.element_bytes() + req.output_dtype.element_bytes());
             let dram_cyc = f64::from(pf.dram_latency.unwrap_or(l2_cyc));
-            let smem_sync_cyc = if coalesced_rb >= 64 {
-                2.0 * f64::from(pf.smem_latency.unwrap_or(30))
-                    + 2.0 * f64::from(pf.sync_named_barrier_latency.unwrap_or(30))
-            } else {
-                0.0
-            };
             let miss_frac = match t.spec().l2_bytes.filter(|&b| b > 0) {
                 Some(l2_b) if res_footprint > l2_b as f64 => 1.0 - (l2_b as f64) / res_footprint,
                 _ => 0.0,
             };
-            let batch_cyc =
-                miss_frac * dram_cyc + (1.0 - miss_frac) * f64::from(l2_cyc) + smem_sync_cyc;
-            extra_exposed += f64::from(batches) * batch_cyc / clock_hz;
+            let load_cyc = miss_frac * dram_cyc + (1.0 - miss_frac) * f64::from(l2_cyc);
+            let chunk_sync_cyc = 2.0 * f64::from(pf.smem_latency.unwrap_or(30))
+                + 2.0 * f64::from(pf.sync_named_barrier_latency.unwrap_or(30));
+            extra_exposed += (f64::from(batches) * load_cyc
+                + f64::from(staged_chunks) * chunk_sync_cyc)
+                / clock_hz;
         }
         if plan.uses_cta_group_2
             && let (Some(cl_cyc), Some(cta_cyc)) =
@@ -2642,11 +2641,23 @@ pub fn gemm_product_seconds_for(
     has_b_column_scales: bool,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    gemm_product_seconds_for_scattered(req, plan, facts, b_kn, hooks, has_b_column_scales, false, pair)
+    gemm_product_seconds_for_scattered(
+        req,
+        plan,
+        facts,
+        b_kn,
+        hooks,
+        crate::codegen::gemm::epilogue::GemmEpilogueScales {
+            has_b_column_scales,
+            ..Default::default()
+        },
+        false,
+        pair,
+    )
 }
 
-/// [`gemm_product_seconds_for`] also carrying `is_scattered` so scattered grouped residual quotes
-/// match `grouped.rs` ranking and emission (disabling Phase-B coalescing when rows scatter).
+/// [`gemm_product_seconds_for`] also carrying full `epilogue_scales` and `is_scattered` so
+/// scaled or scattered residual quotes match emission and planner ranking.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_product_seconds_for_scattered(
     req: &GemmPlanRequest,
@@ -2654,14 +2665,14 @@ pub fn gemm_product_seconds_for_scattered(
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     hooks: Hooks<'_>,
-    has_b_column_scales: bool,
+    epilogue_scales: crate::codegen::gemm::epilogue::GemmEpilogueScales,
     is_scattered: bool,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
     let ep_info = if pair {
         EpiloguePriceInfo::default()
     } else {
-        EpiloguePriceInfo::of(*req, has_b_column_scales, hooks.epilogue, is_scattered)
+        EpiloguePriceInfo::of(*req, epilogue_scales, hooks.epilogue, is_scattered)
     };
     product_price(
         req,
@@ -2699,7 +2710,9 @@ fn product_price<E>(
         scratch: pair,
         coalesced_res,
         residual_side: (!pair).then_some(ep_info.pure_residual_side).flatten(),
-        residual_is_hooked: !pair && (ep_info.has_epilogue_hook || hooks.epilogue.is_some()),
+        residual_vec_fallback: !pair
+            && !ep_info.has_input_scales
+            && (ep_info.has_epilogue_hook || hooks.epilogue.is_some()),
     };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
         &product,
@@ -2922,7 +2935,7 @@ pub fn gemm_plan_rank_key_hooked(
         facts,
         b_kn,
         (reads, hooks),
-        (EpiloguePriceInfo::of(*req, false, hooks.epilogue, false), false),
+        (EpiloguePriceInfo::of(*req, Default::default(), hooks.epilogue, false), false),
         rank_key,
     )
 }
@@ -3684,7 +3697,7 @@ pub fn cheapest_gemm_request_for_layout_hooked(
         b_layout,
         reads,
         read_hooks,
-        EpiloguePriceInfo::of(req, false, None, false),
+        EpiloguePriceInfo::of(req, Default::default(), None, false),
         None,
         admit,
     )
@@ -10189,7 +10202,7 @@ mod tests {
         let priced_work = |req: &GemmPlanRequest, plan: &GemmLaunchPlan, facts: &NvidiaTargetFacts, pair: bool| {
             let mut captured = None;
             product_price(
-                req, plan, facts, false, (GemmReads::NONE, Hooks::default()), (EpiloguePriceInfo::of(*req, false, None, false), pair),
+                req, plan, facts, false, (GemmReads::NONE, Hooks::default()), (EpiloguePriceInfo::of(*req, Default::default(), None, false), pair),
                 |_, _, launches, _| -> Result<f64, ()> {
                     captured = Some(launches[0].work.clone());
                     Ok(0.0)
@@ -10348,7 +10361,7 @@ mod tests {
             ..request(512, 260, 8192)
         };
         let rem260_plan = crate::codegen::gemm::plan::derive_gemm_plan(rem260_req.fp32_sums(), b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, coalesced_res: false, residual_side: None, residual_is_hooked: false }), Some(BlackwellDrainKind::SmemCoalesced(128))));
+        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, coalesced_res: false, residual_side: None, residual_vec_fallback: false }), Some(BlackwellDrainKind::SmemCoalesced(128))));
         let rem260_w = priced_work(&rem260_req, &rem260_plan, &b300, true);
         let rem260_u = 512.0 * 260.0 * 4.0 * 4.0;
         assert!((rem260_w.global_reductions - (rem260_u * (4.0 / 260.0)) / 128.0).abs() < 1e-6);
@@ -10962,7 +10975,7 @@ mod tests {
         let clc_plan = crate::codegen::gemm::plan::derive_gemm_plan(clc_req, b300).unwrap();
         let stat_plan = crate::codegen::gemm::plan::derive_gemm_plan(stat_req, b300).unwrap();
         let zero_only = |req: &GemmPlanRequest, plan: &GemmLaunchPlan| {
-            product_price(req, plan, &b300, false, (GemmReads::NONE, Hooks::default()), (EpiloguePriceInfo::of(*req, false, None, false), false), |_, _, _, _| Ok::<f64, ()>(0.0))
+            product_price(req, plan, &b300, false, (GemmReads::NONE, Hooks::default()), (EpiloguePriceInfo::of(*req, Default::default(), None, false), false), |_, _, _, _| Ok::<f64, ()>(0.0))
                 .unwrap()
                 .unwrap()
         };

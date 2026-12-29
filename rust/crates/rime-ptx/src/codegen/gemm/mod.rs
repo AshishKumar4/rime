@@ -16630,10 +16630,12 @@ mod tests {
             .unwrap()
             .launch_plan
             .unwrap();
-        assert_eq!(
-            (add_base_plan.tile_m, add_base_plan.tile_n, add_base_plan.tile_k, add_base_plan.cluster_ctas),
-            (128, 128, 64, 1),
-            "shallow-K _add_base must pick 2-CTA/SM 128x128x64 cl=1, got {add_base_plan:?}"
+        assert!(
+            add_base_plan.tile_m == 128
+                && matches!(add_base_plan.tile_n, 96 | 128)
+                && add_base_plan.tile_k == 64
+                && add_base_plan.cluster_ctas == 1,
+            "shallow-K _add_base must pick 2-CTA/SM 128x{{96,128}}x64 cl=1, got {add_base_plan:?}"
         );
         assert_eq!(add_base_plan.active_ctas, b300_full.multiprocessors * 2);
         assert!(
