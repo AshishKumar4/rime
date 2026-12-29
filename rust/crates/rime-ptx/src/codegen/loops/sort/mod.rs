@@ -226,10 +226,10 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     sorter.block = sorter.v("mov.u32", &["%ctaid.x"]);
     sorter.thread = sorter.v("mov.u32", &["%tid.x"]);
     let blocks = if let Some(plan) = bitonic {
-        if plan.keep_one {
-            sorter.bitonic_keep_one(runs, plan.rk)
-        } else {
-            sorter.bitonic_sorted(runs, plan.rk)
+        match plan.mode {
+            bitonic::BitonicMode::KeepOne => sorter.bitonic_keep_one(runs, plan.rk),
+            bitonic::BitonicMode::Warp => sorter.bitonic_warp_sorted(runs, plan.rk),
+            bitonic::BitonicMode::Block => sorter.bitonic_sorted(runs, plan.rk),
         }
     } else if inside {
         sorter.sorted(runs)?
