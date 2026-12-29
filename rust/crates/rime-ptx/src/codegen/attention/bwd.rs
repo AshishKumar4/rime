@@ -9295,9 +9295,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
     ]);
-    if dedicated_dq {
-        body.push(format!("add.u32 %r_dq_buf, %r_smem32, {dq_buf_off};"));
-    }
     let f16_ds = uses_f16_ds_scale(spec);
     emit_softcap_constants(&mut body, spec);
     emit_f16_ds_init(&mut body, spec);
@@ -9464,8 +9461,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             convert_halves(body, tag);
         }
     };
-    // Fold constant SMEM offsets into `%r_smem32` for WGMMA descriptors when `!kv_split` (and ring bases when
-    // `stages == 1`), keeping up to 7 base-address registers dead across all WGMMA stages.
+    // Fold constant SMEM offsets into `%r_smem32` (when `!kv_split`) or into `%r_q_addr`/`%r_k_addr`/`%r_p_addr`
+    // (when `kv_split`), keeping up to 7 base-address registers dead across all WGMMA stages.
     let wgmma_q_base: (&str, u32) = if !kv_split && keys_walk {
         ("%r_smem32", held_off)
     } else if !kv_split && spec.stages == 1 {
@@ -9477,6 +9474,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a)
+    } else if !keys_walk {
+        ("%r_q_addr", ring_a)
     } else {
         (grad_addr, 0)
     };
@@ -9484,6 +9483,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a + half_tile)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a + half_tile)
+    } else if !keys_walk {
+        ("%r_q_addr", ring_a + half_tile)
     } else {
         (LO_HALF, 0)
     };
@@ -9498,11 +9499,19 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a)
+    } else if !keys_walk && raw_k_half == raw_v_half {
+        ("%r_k_addr", held_a)
     } else {
         ("%r_v_addr", 0)
     };
     let wgmma_p_base: (&str, u32) = if !kv_split { ("%r_smem32", p_off) } else { ("%r_p_addr", 0) };
-    let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_ds_addr", 0) };
+    let wgmma_ds_base: (&str, u32) = if !kv_split {
+        ("%r_smem32", ds_off)
+    } else if ds_off >= p_off {
+        ("%r_p_addr", ds_off - p_off)
+    } else {
+        ("%r_ds_addr", 0)
+    };
     let emit_issue_s_dp = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
         body.push("wgmma.fence.sync.aligned;".into());
         emit_hopper_wgmma_ss_parts(
@@ -9646,8 +9655,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     };
     let emit_stage_and_reduce_dq = |body: &mut Vec<String>, tag: &str, wait_now: bool| {
         if dedicated_dq {
-            // Caller already ran `emit_tma_dq_wait` (ending in `consumer_bar`); fence async->generic before staging.
-            body.push("fence.proxy.async.shared::cta;".into());
+            // Caller already ran `emit_tma_dq_wait` (ending in `consumer_bar`); fence async->generic before staging
+            // and materialize `%r_dq_buf` locally so it stays dead across all WGMMA stages.
+            body.extend([
+                "fence.proxy.async.shared::cta;".into(),
+                format!("add.u32 %r_dq_buf, %r_smem32, {dq_buf_off};"),
+            ]);
         } else {
             body.extend(["fence.proxy.async.shared::cta;".into(), consumer_bar.clone()]);
         }

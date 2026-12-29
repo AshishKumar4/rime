@@ -637,16 +637,16 @@ mod tests {
 
         let wide_chunk = RegionPlanRequest {
             operands: vec![
-                td(Dtype::Bf16, &[2, 64, 8, 64]),
+                td(Dtype::Bf16, &[2, 2048, 8, 64]),
                 td(Dtype::Bf16, &[2, 4096, 64]),
                 td(Dtype::S32, &[2]),
                 td(Dtype::S32, &[2]),
             ],
-            results: vec![td(Dtype::F32, &[2, 64, 4096])],
+            results: vec![td(Dtype::F32, &[2, 2048, 4096])],
             ..dense_row_off.clone()
         };
         let narrow_chunk = RegionPlanRequest {
-            results: vec![td(Dtype::F32, &[2, 64, 512])],
+            results: vec![td(Dtype::F32, &[2, 2048, 512])],
             ..wide_chunk.clone()
         };
         let wide_secs = plan_region_standalone_with_output_dims(&wide_chunk).unwrap().plan_seconds().unwrap().unwrap();

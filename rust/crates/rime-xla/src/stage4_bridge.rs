@@ -1890,27 +1890,6 @@ pub(crate) fn finalize_stage4_plan_abi(
     )
 }
 
-fn clear_region_seconds(
-    size_bytes: u64,
-    facts: &NvidiaTargetFacts,
-    priced: &rime_facts::work::PricedTarget,
-) -> f64 {
-    if size_bytes == 0 {
-        return 0.0;
-    }
-    let threads = 256u32.min(facts.max_threads_per_block).max(32);
-    let resident = i64::from((facts.resident_threads / threads).max(1));
-    let bytes = size_bytes as f64;
-    let programs = (bytes / f64::from(threads * 16)).ceil().max(1.0) as i64;
-    let work = rime_facts::work::Work {
-        device_bytes: bytes,
-        l2_bytes: bytes,
-        kernels: 1.0,
-        ..rime_facts::work::Work::default()
-    };
-    rime_facts::work::launch_seconds(&work, programs, priced, resident, f64::from(threads) / 32.0, None)
-}
-
 fn evaluated_launches_seconds(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
@@ -1923,7 +1902,7 @@ fn evaluated_launches_seconds(
     let mut total = 0.0f64;
     for (idx, (stage, ev)) in launch_plans.iter().zip(evaluated).enumerate() {
         for zr in stage.zeroed_scratch_regions {
-            total += clear_region_seconds(zr.size_bytes, &facts, &priced);
+            total += rime_ptx::codegen::cost::zero_fill_seconds(zr.size_bytes, &facts, &priced);
         }
         if let Some(secs) = overrides.get(idx).copied().flatten().filter(|s| s.is_finite() && *s >= 0.0) {
             total += secs;
@@ -1931,7 +1910,7 @@ fn evaluated_launches_seconds(
         }
         for &ret_idx in &stage.formal_abi.zeroed_ret_indices {
             let clear_bytes = ev.rets.get(usize::from(ret_idx))?.checked_byte_len()?;
-            total += clear_region_seconds(clear_bytes, &facts, &priced);
+            total += rime_ptx::codegen::cost::zero_fill_seconds(clear_bytes, &facts, &priced);
         }
         let mut io_bytes = 0u64;
         for buf in ev.args.iter().chain(&ev.rets) {
@@ -2051,7 +2030,7 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
             for (stage, secs) in launch_plans.iter().zip(launch_price_overrides) {
                 for zr in stage.zeroed_scratch_regions {
                     match (&facts, &priced) {
-                        (Some(f), Some(p)) => total += clear_region_seconds(zr.size_bytes, f, p),
+                        (Some(f), Some(p)) => total += rime_ptx::codegen::cost::zero_fill_seconds(zr.size_bytes, f, p),
                         _ => ok = false,
                     }
                 }

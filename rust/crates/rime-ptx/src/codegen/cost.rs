@@ -154,6 +154,16 @@ fn zero_fill_launch(bytes: f64, facts: &NvidiaTargetFacts) -> (Work, LaunchGeome
     (zero_work, (zero_programs, zero_resident, zero_threads, 0), 0)
 }
 
+/// Hardware physics runtime quote in seconds for clearing `size_bytes` on `facts`' device,
+/// sharing the exact 256-thread / 16-byte clear geometry with [`zero_fill_launch`].
+pub fn zero_fill_seconds(size_bytes: u64, facts: &NvidiaTargetFacts, priced: &PricedTarget) -> f64 {
+    if size_bytes == 0 {
+        return 0.0;
+    }
+    let (work, (programs, resident, threads, _), _) = zero_fill_launch(size_bytes as f64, facts);
+    launch_seconds(&work, programs, priced, resident, f64::from(threads) / 32.0, None)
+}
+
 fn score_launch<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
