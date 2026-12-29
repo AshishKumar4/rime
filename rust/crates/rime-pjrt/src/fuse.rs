@@ -1479,9 +1479,6 @@ fn stable_partition_in_place<T>(slice: &mut [T], move_last: &[bool]) {
         while !placed[order[cur]] {
             let next = order[cur];
             placed[cur] = true;
-            if next == start {
-                break;
-            }
             slice.swap(cur, next);
             cur = next;
         }
@@ -1515,7 +1512,7 @@ impl<'a> RevMerge<'a> {
         if let Some(&prev) = self.iters[best_i].1.next_back() {
             self.iters[best_i].0 = prev;
         } else {
-            self.iters.swap_remove(best_i);
+            let _ = self.iters.swap_remove(best_i);
         }
         Some(val)
     }

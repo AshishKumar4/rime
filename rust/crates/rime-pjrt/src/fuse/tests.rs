@@ -10559,12 +10559,15 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "beside must pack 24 independent pairs into 1..{n_pairs} loops (got {})",
             loop_steps.len()
         );
-        let donated_out_tensors: HashSet<usize> = compiled.outputs[..2 * n_pairs + 3].iter().copied().collect();
         assert!(
-            loop_steps
-                .iter()
-                .any(|s| s.writes.iter().filter(|w| donated_out_tensors.contains(w)).count() >= 4),
-            "at least one packed loops launch must write multiple donated alias pairs"
+            loop_steps.iter().any(|s| {
+                compiled.outputs[..2 * n_pairs]
+                    .chunks_exact(2)
+                    .filter(|pair| s.writes.contains(&pair[0]) && s.writes.contains(&pair[1]))
+                    .count()
+                    >= 2
+            }),
+            "at least one packed loops launch must write multiple complete donated Adam pairs"
         );
         let (t_bank0, t_bank1) = (compiled.outputs[bank0_out_idx], compiled.outputs[bank1_out_idx]);
         assert!(
