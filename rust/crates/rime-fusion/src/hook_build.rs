@@ -740,12 +740,13 @@ fn resolve_parted_side_index(
         && parted_grid.matches_parted_grid(cur_sh, streams)
     {
         let raw_src = graph.node(pid).operands[0];
+        let raw_src_sh = graph.value_shape(raw_src);
         let src = unwrap_unit_shape_and_widen(graph, index, raw_src);
-        let src_sh = graph.value_shape(src);
-        if src_sh.dims.is_empty() || src_sh.dims.iter().all(|&d| d == 1) {
+        if raw_src_sh.dims.is_empty() || raw_src_sh.dims.iter().all(|&d| d == 1) {
             return Some((src, Index::SCALAR, vec![1]));
         }
-        // Check broadcast directly into `[row_dims..., S, C]` (explicit stream & column axes).
+        // Check broadcast directly into `[row_dims..., S, C]` (explicit stream & column axes),
+        // classifying `dims` against the raw broadcast operand shape BEFORE peeling reshapes.
         if cur_sh.rank() >= 2
             && cur_sh.dims[cur_sh.rank() - 1] == cols
             && cur_sh.dims[cur_sh.rank() - 2] == s_u64
@@ -759,7 +760,7 @@ fn resolve_parted_side_index(
             let mut prev_dst: Option<usize> = None;
             let mut ok = true;
             for (src_axis, &dst_axis) in dims.iter().enumerate() {
-                let d = match src_sh.dims.get(src_axis).copied() {
+                let d = match raw_src_sh.dims.get(src_axis).copied() {
                     Some(d) => d,
                     None => {
                         ok = false;
@@ -838,7 +839,7 @@ fn resolve_parted_side_index(
         if cur_sh.rank() == 2
             && cur_sh.dims == [parted_grid.rows, parted_grid.cols]
             && dims.as_slice() == [0]
-            && src_sh.dims.as_slice() == [parted_grid.rows]
+            && raw_src_sh.dims.as_slice() == [parted_grid.rows]
         {
             return Some((src, Index::ROW, vec![parted_grid.rows]));
         }
@@ -872,39 +873,45 @@ struct HookEmitState<'a> {
 }
 
 /// Emits `nodes` in topological order into `state.builder`, updating `state.env`, inlining scalar
-/// constants, and declaring deduplicated side buffers via `resolve_side`.
+/// constants, and declaring deduplicated side buffers via `resolve_side`. When `stream_concat` is
+/// `Some((parted_grid, elem_grid, streams, stream_idx))`, a matching stream-stacking
+/// `Op::Concatenate` resolves operand `stream_idx` on `elem_grid`.
 fn emit_hook_node_list(
     state: &mut HookEmitState<'_>,
     nodes: &[NodeId],
     grid_matches: impl Fn(&Shape) -> bool,
     resolve_side: impl Fn(ValueId) -> Option<(ValueId, Index, Vec<u64>)>,
+    stream_concat: Option<(&TileGrid, &TileGrid, u32, u32)>,
 ) -> Option<()> {
     let (graph, index, side_map, sides) =
         (state.graph, state.index, &mut *state.side_map, &mut *state.sides);
-    let mut resolve =
-        |b: &mut Builder, v: ValueId, env: &mut HashMap<ValueId, HookVal>| -> Option<HookVal> {
-            if let Some(&hv) = env.get(&v) {
-                return Some(hv);
-            }
-            if let Some(c) = index.scalar_const(graph, v) {
-                let hv = b.constant_bits(c.as_f32_bits()?).ok()?;
-                env.insert(v, hv);
-                return Some(hv);
-            }
-            let (src, side_idx, abi_dims) = resolve_side(v)?;
-            let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
-            let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
-                existing
-            } else {
-                let id = b.declare(hook_dt, side_idx).ok()?;
-                side_map.insert((src, side_idx), id);
-                sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
-                id
-            };
-            let hv = b.read(side_id).ok()?;
+    let mut resolve_with = |b: &mut Builder,
+                            v: ValueId,
+                            env: &mut HashMap<ValueId, HookVal>,
+                            side_fn: &dyn Fn(ValueId) -> Option<(ValueId, Index, Vec<u64>)>|
+     -> Option<HookVal> {
+        if let Some(&hv) = env.get(&v) {
+            return Some(hv);
+        }
+        if let Some(c) = index.scalar_const(graph, v) {
+            let hv = b.constant_bits(c.as_f32_bits()?).ok()?;
             env.insert(v, hv);
-            Some(hv)
+            return Some(hv);
+        }
+        let (src, side_idx, abi_dims) = side_fn(v)?;
+        let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
+        let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
+            existing
+        } else {
+            let id = b.declare(hook_dt, side_idx).ok()?;
+            side_map.insert((src, side_idx), id);
+            sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
+            id
         };
+        let hv = b.read(side_id).ok()?;
+        env.insert(v, hv);
+        Some(hv)
+    };
     for &nid in nodes {
         let node = graph.node(nid);
         if node.results.len() != 1 {
@@ -920,22 +927,78 @@ fn emit_hook_node_list(
                 if !grid_matches(res_shape) {
                     return None;
                 }
-                resolve(state.builder, node.operands[0], state.env)?
+                resolve_with(state.builder, node.operands[0], state.env, &resolve_side)?
             }
-            Op::Broadcast { .. } => resolve(state.builder, res, state.env)?,
+            Op::Broadcast { .. } => resolve_with(state.builder, res, state.env, &resolve_side)?,
             Op::Constant(c) => state.builder.constant_bits(c.as_f32_bits()?).ok()?,
+            Op::Concatenate { .. }
+                if stream_concat.is_some_and(|(parted_grid, _, streams, _)| {
+                    is_stream_stack_concat(graph, node, parted_grid, streams)
+                }) =>
+            {
+                let (_, elem_grid, _, stream_idx) = stream_concat?;
+                let op_s = *node.operands.get(stream_idx as usize)?;
+                let elem_resolver = |v| resolve_side_index(graph, index, v, elem_grid);
+                resolve_with(state.builder, op_s, state.env, &elem_resolver)?
+            }
             _ => {
                 if !grid_matches(res_shape) {
                     return None;
                 }
                 emit_elementwise_op(state.builder, graph, node, res_shape.dtype, &mut |b, op_v| {
-                    resolve(b, op_v, state.env)
+                    resolve_with(b, op_v, state.env, &resolve_side)
                 })?
             }
         };
         state.env.insert(res, hv);
     }
     Some(())
+}
+
+/// True iff `node` is an `Op::Concatenate` stacking `streams` per-stream `[R, C]` operands into
+/// `parted_grid` (`[R, S * C]` along `dim == 1`, or `[row_dims..., S, C]` along `dim == rank - 2`).
+fn is_stream_stack_concat(
+    graph: &Graph,
+    node: &crate::ir::Node,
+    parted_grid: &TileGrid,
+    streams: u32,
+) -> bool {
+    let Op::Concatenate { dim } = node.op else {
+        return false;
+    };
+    if node.results.len() != 1 || node.operands.len() != streams as usize || streams == 0 {
+        return false;
+    }
+    let s_u64 = u64::from(streams);
+    if !parted_grid.cols.is_multiple_of(s_u64) {
+        return false;
+    }
+    let cols = parted_grid.cols / s_u64;
+    let out_sh = graph.value_shape(node.results[0]);
+    if !parted_grid.matches_parted_grid(out_sh, streams) {
+        return false;
+    }
+    let case_2d = out_sh.rank() == 2
+        && dim == 1
+        && out_sh.dims == [parted_grid.rows, parted_grid.cols]
+        && node.operands.iter().all(|&op| {
+            let sh = graph.value_shape(op);
+            sh.dtype == out_sh.dtype && sh.dims == [parted_grid.rows, cols]
+        });
+    let rank = out_sh.rank();
+    let case_stream_axis = rank >= 2
+        && dim == rank - 2
+        && out_sh.dims[rank - 2] == s_u64
+        && out_sh.dims[rank - 1] == cols
+        && node.operands.iter().all(|&op| {
+            let sh = graph.value_shape(op);
+            sh.dtype == out_sh.dtype
+                && sh.rank() == rank
+                && sh.dims[..rank - 2] == out_sh.dims[..rank - 2]
+                && sh.dims[rank - 2] == 1
+                && sh.dims[rank - 1] == cols
+        });
+    case_2d || case_stream_axis
 }
 
 /// Compiles `nodes` (elementwise/reshape consumers over `parted_grid` `[R, S * C]`) into a
@@ -974,6 +1037,7 @@ pub fn compile_parted_hook_subgraph(
             nodes,
             |sh| parted_grid.matches_parted_grid(sh, streams),
             |v| resolve_parted_side_index(graph, index, v, parted_grid, streams, s),
+            None,
         )?;
         envs.push(env);
     }
@@ -1046,6 +1110,7 @@ pub fn compile_hook_subgraph(
         nodes,
         |sh| grid.matches_element_grid(sh),
         |v| resolve_side_index(graph, index, v, grid),
+        None,
     )?;
 
     let out_dims = match grid.groups {
@@ -1357,4 +1422,243 @@ pub(crate) fn capture_private_row_prologue(
         return None;
     }
     Some(PrivateRowPrologue { root_val, nodes: visited, compiled })
+}
+
+/// Private upstream parted elementwise / stream-concatenation prologue captured as a 0-lane,
+/// `streams`-output `hooks::Program` for `rime.mhc_collapsed_norm(formed=...)`.
+pub(crate) struct PrivateFormedPrologue {
+    pub(crate) nodes: Vec<NodeId>,
+    pub(crate) compiled: CompiledHook,
+}
+
+/// Captures a private upstream parted DAG (elementwise ops, casts, reshapes, and/or stream-stacking
+/// `Op::Concatenate`) producing `streams_val` (`[R, S * C]`) into a validated 0-lane,
+/// `streams`-output `formed` `hooks::Program`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_private_parted_formed(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    streams_val: ValueId,
+    parted_grid: &TileGrid,
+    streams: u32,
+    extra_operands: &[ValueId],
+) -> Option<PrivateFormedPrologue> {
+    if streams == 0
+        || !parted_grid.cols.is_multiple_of(u64::from(streams))
+        || index.is_graph_output(streams_val)
+        || index.users_of(streams_val) != [anchor_id]
+    {
+        return None;
+    }
+    let out_sh = graph.value_shape(streams_val);
+    let out_hook_dt = out_sh.dtype.to_hook_dtype()?;
+    if out_hook_dt.kind() != HookKind::F32 {
+        return None;
+    }
+    let cols = parted_grid.cols / u64::from(streams);
+    let elem_grid = TileGrid::from_2d(parted_grid.rows, cols);
+
+    let (root_pid, _) = index.producer_of(streams_val)?;
+    if claimed.contains(&root_pid) || root_pid == anchor_id {
+        return None;
+    }
+
+    let is_eligible_parted = |nid: NodeId| -> bool {
+        if claimed.contains(&nid) || nid == anchor_id {
+            return false;
+        }
+        let n = graph.node(nid);
+        if n.results.len() != 1 {
+            return false;
+        }
+        let sh = graph.value_shape(n.results[0]);
+        if !parted_grid.matches_parted_grid(sh, streams) {
+            return false;
+        }
+        match &n.op {
+            Op::Concatenate { .. } => is_stream_stack_concat(graph, n, parted_grid, streams),
+            Op::Reshape => {
+                n.operands.len() == 1
+                    && parted_grid.matches_parted_grid(graph.value_shape(n.operands[0]), streams)
+            }
+            Op::Bitcast => {
+                n.operands.len() == 1
+                    && graph.value_shape(n.operands[0]).dtype == sh.dtype
+                    && parted_grid.matches_parted_grid(graph.value_shape(n.operands[0]), streams)
+            }
+            op if op.is_elementwise() => true,
+            _ => false,
+        }
+    };
+
+    if !is_eligible_parted(root_pid) {
+        return None;
+    }
+
+    // 1. Optimistic backward DFS collecting eligible parted producers from `root_pid`.
+    let mut kept: HashSet<NodeId> = HashSet::new();
+    let mut stack = vec![root_pid];
+    while let Some(nid) = stack.pop() {
+        if !kept.insert(nid) {
+            continue;
+        }
+        let n = graph.node(nid);
+        if matches!(n.op, Op::Concatenate { .. }) {
+            // Stream-stacking Concatenate forms the parted boundary; per-stream operands resolve on `elem_grid`.
+            continue;
+        }
+        for &op_v in &n.operands {
+            if index.scalar_const(graph, op_v).is_some() {
+                continue;
+            }
+            if let Some((pid, _)) = index.producer_of(op_v)
+                && !kept.contains(&pid)
+                && is_eligible_parted(pid)
+            {
+                stack.push(pid);
+            }
+        }
+    }
+
+    // 2. Fixed-point pruning: remove any node whose output escapes `kept ∪ {anchor_id}` or is no
+    //    longer backward-reachable from `root_pid` inside `kept`.
+    loop {
+        let mut allowed = kept.clone();
+        allowed.insert(anchor_id);
+        let prev_len = kept.len();
+        kept.retain(|&nid| !index.escapes(graph.node(nid).results[0], &allowed));
+        if !kept.contains(&root_pid) {
+            return None;
+        }
+        let mut reachable: HashSet<NodeId> = HashSet::new();
+        let mut rstack = vec![root_pid];
+        while let Some(nid) = rstack.pop() {
+            if !reachable.insert(nid) {
+                continue;
+            }
+            let n = graph.node(nid);
+            if matches!(n.op, Op::Concatenate { .. }) {
+                continue;
+            }
+            for &op_v in &n.operands {
+                if let Some((pid, _)) = index.producer_of(op_v)
+                    && kept.contains(&pid)
+                    && !reachable.contains(&pid)
+                {
+                    rstack.push(pid);
+                }
+            }
+        }
+        kept = reachable;
+        if kept.len() == prev_len {
+            break;
+        }
+    }
+
+    // Require at least one materialized compute/concat node (never replace vectorized raw reads
+    // with scalar `formed` solely to peel zero-cost reshapes).
+    if !kept.iter().any(|&nid| !is_pure_view_node(graph, nid)) {
+        return None;
+    }
+
+    let mut compile_nodes: Vec<NodeId> = kept.iter().copied().collect();
+    compile_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    // 3. Compile into a 0-lane, `streams`-output `hooks::Program`.
+    let mut builder = Builder::new(0);
+    let mut side_map: HashMap<(ValueId, Index), u8> = HashMap::new();
+    let mut sides: Vec<SlotShape> = Vec::new();
+    let mut stream_outs: Vec<HookVal> = Vec::with_capacity(streams as usize);
+
+    for s in 0..streams {
+        let mut env: HashMap<ValueId, HookVal> = HashMap::new();
+        let mut st = HookEmitState {
+            graph, index, builder: &mut builder, env: &mut env,
+            side_map: &mut side_map, sides: &mut sides,
+        };
+        emit_hook_node_list(
+            &mut st,
+            &compile_nodes,
+            |sh| parted_grid.matches_parted_grid(sh, streams),
+            |v| resolve_parted_side_index(graph, index, v, parted_grid, streams, s),
+            Some((parted_grid, &elem_grid, streams, s)),
+        )?;
+        stream_outs.push(*env.get(&streams_val)?);
+    }
+    for hv in stream_outs {
+        builder.output(hv, out_hook_dt).ok()?;
+    }
+    let program = builder.finish().ok()?;
+    if program.outputs().len() != streams as usize
+        || validate_row_program(&program, 0, target).is_err()
+    {
+        return None;
+    }
+
+    // 4. Absorb dead peeled wrapper/constant helpers strictly between `compile_nodes` and final operands.
+    let final_operands: HashSet<ValueId> = extra_operands
+        .iter()
+        .copied()
+        .chain(sides.iter().filter_map(|s| s.value))
+        .collect();
+    let mut rep_set: HashSet<NodeId> = compile_nodes.iter().copied().collect();
+    rep_set.insert(anchor_id);
+
+    let mut helper_queue: VecDeque<ValueId> = VecDeque::new();
+    for &nid in &compile_nodes {
+        for &op_v in &graph.node(nid).operands {
+            helper_queue.push_back(op_v);
+        }
+    }
+    let mut seen_helpers: HashSet<ValueId> = HashSet::new();
+    while let Some(v) = helper_queue.pop_front() {
+        if !seen_helpers.insert(v) || final_operands.contains(&v) {
+            continue;
+        }
+        let Some((hid, _)) = index.producer_of(v) else {
+            continue;
+        };
+        if rep_set.contains(&hid) || claimed.contains(&hid) {
+            continue;
+        }
+        let hn = graph.node(hid);
+        if hn.results.len() != 1 {
+            continue;
+        }
+        let is_peeled_helper = matches!(
+            hn.op,
+            Op::Broadcast { .. } | Op::Reshape | Op::Bitcast | Op::Convert | Op::Constant(_)
+        );
+        if !is_peeled_helper {
+            continue;
+        }
+        let mut probe = rep_set.clone();
+        probe.insert(hid);
+        if !index.escapes(hn.results[0], &probe) {
+            rep_set.insert(hid);
+            for &op_v in &hn.operands {
+                helper_queue.push_back(op_v);
+            }
+        }
+    }
+
+    rep_set.remove(&anchor_id);
+    let mut nodes: Vec<NodeId> = rep_set.into_iter().collect();
+    nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    let mut replaced_with_anchor = nodes.clone();
+    replaced_with_anchor.push(anchor_id);
+    if !is_region_cycle_free(graph, index, &replaced_with_anchor, final_operands.iter().copied()) {
+        return None;
+    }
+
+    let compiled = CompiledHook {
+        program,
+        sides,
+        outputs: vec![SlotShape::bound(streams_val, out_sh.dtype, vec![parted_grid.rows, parted_grid.cols])],
+    };
+    Some(PrivateFormedPrologue { nodes, compiled })
 }

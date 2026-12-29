@@ -7,7 +7,7 @@ use rime_ptx::codegen::hooks::Dtype as HookDtype;
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
 /// Index of a value in [`Graph::values`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -190,11 +190,13 @@ pub(crate) fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrV
     }
 }
 
-/// Validates candidate `SlotShape` operands and results against a planned `FormalKernelAbi`.
-pub(crate) fn validate_abi_slots(
+/// Validates candidate `SlotShape` operands and results against a planned `FormalKernelAbi`
+/// with explicit `free_scalars`.
+pub(crate) fn validate_abi_slots_with_scalars(
     abi: &FormalKernelAbi,
     operands: &[SlotShape],
     results: &[SlotShape],
+    free_scalars: &[KernelParamBinding],
     target: NvidiaTargetFacts,
 ) -> bool {
     let to_buf = |s: &SlotShape| Shape::new(s.dtype, s.composite_dims.clone()).to_buffer_contract();
@@ -204,7 +206,17 @@ pub(crate) fn validate_abi_slots(
     let Some(rets) = results.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
         return false;
     };
-    abi.eval_launch(target.target_sm, &args, &rets, &[], Some(&[])).is_ok()
+    abi.eval_launch(target.target_sm, &args, &rets, free_scalars, Some(&[])).is_ok()
+}
+
+/// Validates candidate `SlotShape` operands and results against a planned `FormalKernelAbi`.
+pub(crate) fn validate_abi_slots(
+    abi: &FormalKernelAbi,
+    operands: &[SlotShape],
+    results: &[SlotShape],
+    target: NvidiaTargetFacts,
+) -> bool {
+    validate_abi_slots_with_scalars(abi, operands, results, &[], target)
 }
 
 /// Launch and accuracy control attributes shared across Stage 4 `rows` composites.

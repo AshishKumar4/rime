@@ -26,13 +26,13 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, ReduceOp, emit_b32_global_load_to_f32, emit_b32_global_store_from_f32,
-    emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32, emit_scalar_load_to_f32,
-    emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32,
-    emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
-    emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32,
-    emit_vec_global_load_matching, emit_vec_global_store_matching, emit_warp_reduce_f32,
-    finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
-    row_legalize_dtype,
+    emit_block_reduce_f32, emit_gate_act_f32, emit_or_aligned_ptr, emit_round_to_io_f32,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32,
+    emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32, emit_v2_global_store_from_f32,
+    emit_v4_global_load_to_f32, emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32,
+    emit_v4_smem_store_from_f32, emit_vec_global_load_matching, emit_vec_global_store_matching,
+    emit_warp_reduce_f32, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
+    plan_row_kernel, row_legalize_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -476,22 +476,6 @@ fn validate_row_norm_operands(
         return Err(RowSpecError::InvalidChainConfig);
     }
     Ok(())
-}
-
-/// ORs `ptr_reg` into `dst_reg` shifted so `(dst_reg & 15) == 0` enforces exact `req_align`-byte
-/// alignment (`req_align` is a power of 2 in `1..=16`). Uses `%rd_ptr` as scratch when `req_align < 16`.
-fn emit_or_aligned_ptr(body: &mut Vec<String>, dst_reg: &str, ptr_reg: &str, req_align: u32) {
-    debug_assert!(req_align.is_power_of_two() && req_align <= 16);
-    if req_align <= 1 {
-        return;
-    }
-    let shift = 16u32.trailing_zeros() - req_align.trailing_zeros();
-    if shift == 0 {
-        body.push(format!("or.b64 {dst_reg}, {dst_reg}, {ptr_reg};"));
-    } else {
-        body.push(format!("shl.b64 %rd_ptr, {ptr_reg}, {shift};"));
-        body.push(format!("or.b64 {dst_reg}, {dst_reg}, %rd_ptr;"));
-    }
 }
 
 fn emit_elems_global_load_to_f32(

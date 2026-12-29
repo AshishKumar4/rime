@@ -52,15 +52,16 @@ use rime_ptx::codegen::reduction::{
 use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
-    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
-    ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue,
-    RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout,
-    SwigluSpec, TopKMaskSpec,
+    CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
+    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
+    RowChainSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
-    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
+    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
+    emit_router_ptx, emit_row_chain_ptx, emit_row_norm_bwd_ptx,
+    emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
 };
@@ -2475,6 +2476,59 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
+        {
+            use rime_ptx::codegen::hooks::{Axis as HAxis, Binary as HBin, Builder as HBuilder, Dtype as HDtype, Index as HIndex};
+            let mut fb = HBuilder::new(0);
+            for s in 0..4u16 {
+                let a = fb.side(HDtype::Bf16, HIndex { group: false, row: HAxis::EACH, col: HAxis::Part { at: s, count: 4 } }).unwrap();
+                let b = fb.side(HDtype::Bf16, HIndex { group: false, row: HAxis::EACH, col: HAxis::Part { at: s, count: 4 } }).unwrap();
+                let sum = fb.binary(HBin::Add, a, b).unwrap();
+                fb.output(sum, HDtype::Bf16).unwrap();
+            }
+            let formed_prog = fb.finish().unwrap();
+            let mut cb = HBuilder::new(4);
+            for s in 0..4u8 {
+                let l = cb.lane(s).unwrap();
+                let side = cb.side(HDtype::Bf16, HIndex { group: false, row: HAxis::EACH, col: HAxis::Part { at: u16::from(s), count: 4 } }).unwrap();
+                let sum = cb.binary(HBin::Add, l, side).unwrap();
+                cb.output(sum, HDtype::Bf16).unwrap();
+            }
+            let cot_prog = cb.finish().unwrap();
+            let cot_outs = [CollapsedHookOut::Parted(HDtype::Bf16)];
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (tag, backward, width) in [
+                ("rows_mhc_collapsed_fwd_formed", false, 2560u32),
+                ("rows_mhc_collapsed_bwd_formed_cot_2560", true, 2560),
+                ("rows_mhc_collapsed_bwd_formed_cot_4096", true, 4096),
+            ] {
+                let hooks = CollapsedHooks {
+                    formed: Some(&formed_prog),
+                    cotangent: backward.then_some((&cot_prog, &cot_outs[..])),
+                    epilogue: None,
+                };
+                let g = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec {
+                        target_sm: sm,
+                        io_dtype: ReductionIoDType::Bf16,
+                        streams: 4,
+                        has_weight: true,
+                        weight_offset: false,
+                        after_cast: false,
+                        backward,
+                        has_read_cotangent: false,
+                        accurate: false,
+                        uses_pdl: pdl,
+                        threads_per_block: 0,
+                        row_width_hint: width,
+                    },
+                    hooks,
+                    facts,
+                )
+                .unwrap();
+                let sym = &g.module.kernels[0].name;
+                check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+            }
         }
 
         for (tag, branch_dtype, backward) in [

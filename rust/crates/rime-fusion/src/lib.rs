@@ -2200,29 +2200,40 @@ mod tests {
             assert_eq!(rep.results[0].value, Some(out[0]));
         }
 
+        let push_mhc_fwd = |g: &mut Graph,
+                            ops: Vec<ValueId>,
+                            dt: Dtype,
+                            rows: u64,
+                            cols: u64,
+                            extra_attrs: &[(&str, AttrVal)]|
+         -> Vec<ValueId> {
+            let mut attrs = vec![
+                ("streams".into(), AttrVal::I64(4)),
+                ("backward".into(), AttrVal::Bool(false)),
+                ("has_weight".into(), AttrVal::Bool(true)),
+            ];
+            for (k, v) in extra_attrs {
+                attrs.push(((*k).into(), v.clone()));
+            }
+            g.push_node(
+                Op::Composite { name: "rime.mhc_collapsed_norm".into(), version: 1, attrs },
+                ops,
+                vec![
+                    Shape::new(dt, [rows, cols]),
+                    Shape::new(dt, [rows, cols]),
+                    Shape::new(Dtype::F32, [rows]),
+                ],
+            )
+            .1
+        };
+
         {
             let mut g = Graph::default();
             let (_, st) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
             let (_, pre) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
             let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [512])]);
             let (_, side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [64, 512])]);
-            let (_, mhc) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_collapsed_norm".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(false)),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![st[0], pre[0], w[0]],
-                vec![
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::F32, [64]),
-                ],
-            );
+            let mhc = push_mhc_fwd(&mut g, vec![st[0], pre[0], w[0]], Dtype::Bf16, 64, 512, &[]);
             let (_, y_f32) = g.push_node(Op::Convert, vec![mhc[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
             let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![y_f32[0], side[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
             g.outputs = vec![out[0], mhc[1], mhc[2]];
@@ -2232,6 +2243,190 @@ mod tests {
             assert_eq!(rep.composite_name, "rime.mhc_collapsed_norm");
             assert!(rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
             assert_eq!(rep.results[0].value, Some(out[0]));
+        }
+
+        // 2b. `rime.mhc_collapsed_norm` `formed=` fusion: parted elementwise (with explicit
+        //     `io_dtype` preservation for mixed F32 weight), JAX-style `jnp.stack`/`Concatenate`
+        //     composed with forward `epilogue_hook=`, weightless `has_weight=false`, backward
+        //     `formed=` + parted `hook=`/`hook_outs=`, and negative controls (escaping streams,
+        //     pure-reshape-only, `after_cast` dtype-changing epilogue fallback, duplicate attrs).
+        {
+            // Forward parted elementwise `formed=` + mixed F32 weight -> pins `io_dtype="bf16"`.
+            let mut g = Graph::default();
+            let (_, prev) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let (_, delta) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let (_, scale) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
+            let (_, pre) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
+            let (_, w) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [512])]);
+            let (_, p4) = g.push_node(Op::Reshape, vec![prev[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, d4) = g.push_node(Op::Reshape, vec![delta[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, p_f) = g.push_node(Op::Convert, vec![p4[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, d_f) = g.push_node(Op::Convert, vec![d4[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, sc_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![scale[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![d_f[0], sc_bc[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, sum_f) = g.push_node(Op::Binary(BinaryOp::Add), vec![p_f[0], scaled[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, sum_bf) = g.push_node(Op::Convert, vec![sum_f[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, st_flat) = g.push_node(Op::Reshape, vec![sum_bf[0]], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let mhc = push_mhc_fwd(&mut g, vec![st_flat[0], pre[0], w[0]], Dtype::Bf16, 64, 512, &[]);
+            g.outputs = vec![mhc[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 formed mhc_collapsed_norm") };
+            assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "io_dtype" && *v == AttrVal::Str("bf16".into())));
+            assert_eq!(rep.operands[0].value, Some(pre[0]));
+            assert_eq!(rep.operands[1].value, Some(w[0]));
+            assert_eq!(rep.replaced_nodes.len(), 10);
+        }
+        {
+            // Value-level broadcast classification witness (`R = S = 4`):
+            // `scale[4, 1] -> Reshape([1, 4]) -> Broadcast(dims=[0, 1]) -> [4, 4, 8]` must index
+            // `scale[s]` (`row: Broadcast, col: Slot { at: s, count: 4 }`), NOT `scale[r]` (`ROW`).
+            use rime_ptx::codegen::hooks::{Axis, Binary, Node as HookNode, Program as HookProgram};
+            let (rows, streams, cols) = (4usize, 4usize, 8usize);
+            let mut g = Graph::default();
+            let prev = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let scale = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [4, 1])]).1[0];
+            let pre = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 4])]).1[0];
+            let w = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [8])]).1[0];
+            let sc_14 = g.push_node(Op::Reshape, vec![scale], vec![Shape::new(Dtype::F32, [1, 4])]).1[0];
+            let sc_bc = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![sc_14], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let mul = g.push_node(Op::Binary(BinaryOp::Mul), vec![prev, sc_bc], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let flat = g.push_node(Op::Reshape, vec![mul], vec![Shape::new(Dtype::F32, [4, 32])]).1[0];
+            let mhc = push_mhc_fwd(&mut g, vec![flat, pre, w], Dtype::F32, 4, 8, &[]);
+            g.outputs = vec![mhc[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 formed replacement") };
+            let formed_str = rep
+                .attrs
+                .iter()
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("formed", AttrVal::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .expect("formed attr");
+            let prog = HookProgram::parse(formed_str).expect("valid formed program");
+            let formed_ops = &rep.operands[2..];
+            assert_eq!(formed_ops.len(), prog.sides().len());
+
+            // Evaluate the emitted `formed` program over concrete `prev` and `scale = [1, 2, 3, 4]`.
+            let prev_vals: Vec<f32> = (0..rows * streams * cols).map(|i| (i + 1) as f32).collect();
+            let scale_vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut vals: Vec<f32> = Vec::with_capacity(prog.nodes().len());
+                    for node in prog.nodes() {
+                        let v = match *node {
+                            HookNode::Side(si) => {
+                                let side = prog.sides()[usize::from(si)];
+                                let val_id = formed_ops[usize::from(si)].value.unwrap();
+                                match (val_id, side.index.row, side.index.col) {
+                                    (id, Axis::Block(1), Axis::Part { at, count }) if id == prev && count == 4 => {
+                                        prev_vals[(r * streams + usize::from(at)) * cols + c]
+                                    }
+                                    (id, Axis::Broadcast, Axis::Slot { at, count }) if id == scale && count == 4 => {
+                                        scale_vals[usize::from(at)]
+                                    }
+                                    other => panic!("unexpected side indexing (row/stream swap?): {other:?}"),
+                                }
+                            }
+                            HookNode::Binary(Binary::Mul, a, b) => vals[a.index()] * vals[b.index()],
+                            other => panic!("unexpected formed node {other:?}"),
+                        };
+                        vals.push(v);
+                    }
+                    for s in 0..streams {
+                        let got = vals[prog.outputs()[s].value.index()];
+                        let want = prev_vals[(r * streams + s) * cols + c] * scale_vals[s];
+                        assert_eq!(got, want, "value mismatch at (r={r}, s={s}, c={c})");
+                    }
+                }
+            }
+        }
+        {
+            // Forward `jnp.stack` (`Concatenate`) `formed=` composed with downstream `epilogue_hook=`.
+            let mut g = Graph::default();
+            let s0 = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let s1 = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let s2 = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let s3 = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let pre = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [64, 4])]).1[0];
+            let w = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::Bf16, [512])]).1[0];
+            let ep_s = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let rs: Vec<_> = [s0, s1, s2, s3]
+                .into_iter()
+                .map(|s| g.push_node(Op::Reshape, vec![s], vec![Shape::new(Dtype::Bf16, [64, 1, 512])]).1[0])
+                .collect();
+            let (_, cat) = g.push_node(Op::Concatenate { dim: 1 }, rs, vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, flat) = g.push_node(Op::Reshape, vec![cat[0]], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let mhc = push_mhc_fwd(&mut g, vec![flat[0], pre, w], Dtype::Bf16, 64, 512, &[]);
+            let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![mhc[0], ep_s], vec![Shape::new(Dtype::Bf16, [64, 512])]);
+            g.outputs = vec![out[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 concat formed + epilogue replacement") };
+            assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            assert_eq!(
+                rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                vec![Some(pre), Some(w), Some(s0), Some(s1), Some(s2), Some(s3), Some(ep_s)]
+            );
+            assert_eq!(rep.replaced_nodes.len(), 8);
+
+            // Outer `admit` rejecting combined `formed + epilogue_hook` must fall back to
+            // single-arm `formed` without calling `admit` more than once per unique candidate.
+            let seen_calls = std::cell::RefCell::new(Vec::<(bool, bool)>::new());
+            let fallback_plan = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
+                let f = cand.attrs.iter().any(|(k, _)| k == "formed");
+                let e = cand.attrs.iter().any(|(k, _)| k == "epilogue_hook");
+                seen_calls.borrow_mut().push((f, e));
+                !(f && e)
+            });
+            let [fb_rep] = &fallback_plan.replacements[..] else {
+                panic!("expected single-arm formed fallback when outer admit rejects combined");
+            };
+            assert!(fb_rep.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(!fb_rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            assert_eq!(seen_calls.into_inner(), vec![(true, true), (true, false)]);
+        }
+        {
+            // Negative controls: escaping streams, pure-reshape-only streams, duplicate attrs,
+            // and `after_cast=true` with F32-widening epilogue (drops epilogue, keeps `formed=`).
+            for case in ["escaping", "pure_reshape", "dup_attr", "after_cast_fallback"] {
+                let mut g = Graph::default();
+                let p0 = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]).1[0];
+                let p1 = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]).1[0];
+                let pre = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [64, 4])]).1[0];
+                let w = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [512])]).1[0];
+                let st_src = if case == "pure_reshape" {
+                    p0
+                } else {
+                    g.push_node(Op::Binary(BinaryOp::Add), vec![p0, p1], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]).1[0]
+                };
+                let st = g.push_node(Op::Reshape, vec![st_src], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]).1[0];
+                let extra: Vec<(&str, AttrVal)> = match case {
+                    "dup_attr" => vec![("streams", AttrVal::I64(4))],
+                    "after_cast_fallback" => vec![("after_cast", AttrVal::Bool(true))],
+                    _ => Vec::new(),
+                };
+                let mhc = push_mhc_fwd(&mut g, vec![st, pre, w], Dtype::Bf16, 64, 512, &extra);
+                if case == "after_cast_fallback" {
+                    let side = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];
+                    let y32 = g.push_node(Op::Convert, vec![mhc[0]], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];
+                    let out = g.push_node(Op::Binary(BinaryOp::Add), vec![y32, side], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];
+                    g.outputs = vec![out, mhc[1], mhc[2]];
+                } else if case == "escaping" {
+                    g.outputs = vec![mhc[0], mhc[1], mhc[2], st];
+                } else {
+                    g.outputs = vec![mhc[0], mhc[1], mhc[2]];
+                }
+                let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+                if case == "after_cast_fallback" {
+                    let [rep] = &plan.replacements[..] else { panic!("after_cast_fallback should still fuse formed") };
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+                    assert!(!rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+                } else {
+                    assert!(plan.replacements.is_empty(), "{case}: unexpected {:?}", plan.replacements);
+                }
+            }
         }
 
         // 3. Hyper-connection write (`rime.mhc_stream_mix`) + next-site `stream_mixes` sum-of-squares,
