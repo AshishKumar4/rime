@@ -1206,7 +1206,7 @@ pub(crate) const fn hook_residual_side_dtype(dt: crate::codegen::hooks::Dtype) -
 
 /// Shared row-alignment eligibility for Blackwell Phase-B coalesced residual loads/stores
 /// (`16 B`-aligned output and residual strides, `>= 32 B` row width).
-const fn blackwell_coalesced_residual_dims_ok(
+fn blackwell_coalesced_residual_dims_ok(
     req: GemmPlanRequest,
     side_dt: GemmOutputDType,
 ) -> bool {
