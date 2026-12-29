@@ -140,18 +140,22 @@ fn hopper_tma_epilogue(
 
 /// Shared Blackwell `tcgen05` 2D TMA epilogue geometry for pricing (`cost.rs`) and emission.
 /// `has_elem_ops` reflects per-element epilogue work (`has_b_column_scales || hooks.epilogue.is_some()`),
-/// and `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`).
+/// `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`), and
+/// `inline_stores` disables multi-chunk TMA stores (whose non-final `st.global` cannot precede
+/// TMA's CTA-wide `bar.sync 1, 128` before TMEM release) while preserving single-chunk TMA stores
+/// where TMEM releases immediately before any hook store.
 pub(crate) fn blackwell_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     has_elem_ops: bool,
     scratch: bool,
+    inline_stores: bool,
 ) -> Option<BlackwellTmaEpilogue> {
     if scratch {
         return None;
     }
-    blackwell_tma_epilogue_inner(req, has_elem_ops, plan, exec_family)
+    blackwell_tma_epilogue_inner(req, has_elem_ops, inline_stores, plan, exec_family)
 }
 
 /// Derives Blackwell `tcgen05` double-buffered 2D `TmaStore` / `TmaReduceAdd` epilogue geometry
@@ -170,12 +174,14 @@ fn blackwell_tma_epilogue(
         exec_family,
         spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
         launch != Launch::Whole,
+        hooks.epilogue_has_inline_stores(),
     )
 }
 
 fn blackwell_tma_epilogue_inner(
     req: GemmPlanRequest,
     has_elem_ops: bool,
+    inline_stores: bool,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
 ) -> Option<BlackwellTmaEpilogue> {
@@ -227,6 +233,15 @@ fn blackwell_tma_epilogue_inner(
     } else {
         plan.tile_n
     };
+    let total_chunks = if req.epilogue.is_gated_packed() {
+        let pairs = if layout_b { 1u32 } else { cta_group };
+        pairs.saturating_mul(seg_n / chunk.max(1))
+    } else {
+        seg_n / chunk.max(1)
+    };
+    if inline_stores && total_chunks > 1 {
+        return None;
+    }
     let sub_bytes = ep_rows.checked_mul(atom_bytes)?;
     if sub_bytes > slack {
         return None;
@@ -1301,7 +1316,12 @@ fn build_stage4_gemm_abi_and_params(
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
         let cols = Extent { arg: 1, dim: b_n_dim, div: halved };
-        hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
+        hooked.declare_epilogue(
+            &mut declared,
+            Extents { rows: Extent::of(0, 0), cols, groups },
+            &mut allowed_aliases,
+            false,
+        )?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`), K A's,
     // however B lies (packed words, or as [K, N]). The last arguments, which a finish does not take.
@@ -3750,15 +3770,19 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
-    let ep_elem_ops =
-        finish.is_none() && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some());
+    let ep_drain = crate::codegen::cost::DrainMode {
+        elem_ops: finish.is_none()
+            && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+        scratch: finish.is_some(),
+        inline_stores: finish.is_none() && hooks.epilogue_has_inline_stores(),
+    };
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        ep_elem_ops,
+        ep_drain,
         finish.map(|(req, _)| req),
         admit_plan,
     )?;

@@ -2760,7 +2760,7 @@ mod tests {
         };
         // The registers an operand's program writes (`hooks::emit::declared`).
         let kernel = crate::codegen::hooks::emit::declared(kernel).unwrap();
-        let module = PtxModule { ptx_version: (8, 6), target_sm: TargetSm::Sm90a, kernels: vec![kernel] };
+        let module = PtxModule { ptx_version: (8, 6), target_sm: TargetSm::Sm90a, kernels: vec![kernel], mma_throughput: false };
         let gathered: Vec<u8> = rows.iter().flat_map(|row| row.to_le_bytes()).collect();
         let result = run_ptx_grid(
             &module.emit_text().unwrap(),

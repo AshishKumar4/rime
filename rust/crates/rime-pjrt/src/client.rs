@@ -323,9 +323,7 @@ impl Client {
 
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
-        let read = Options::read(options)?;
-        let compiled = compile(Program::read(code)?, &read, self.backend.target())?;
-        let devices = self.devices_for(read.partitions, &read.devices)?;
+        let (compiled, devices) = compile_assigned(self.backend.target(), code, options)?;
         self.load(compiled, (code.to_vec(), options.to_vec()), devices)
     }
 
@@ -339,12 +337,13 @@ impl Client {
         // On the devices asked for, else those it was compiled for, however it comes to be compiled.
         let devices = if asked.devices.is_empty() { made.devices } else { asked.devices.clone() };
         let devices = self.devices_for(asked.partitions, &devices)?;
-        // Compiled under other options, or where its devices had more memory than this process's have: compiled again
-        // as it would be here.
+        // Compiled under other options, or where its devices had more memory than the assigned devices have: compiled
+        // again as it would be here.
         let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs, asked.deterministic)
             == (own.replicas, own.partitions, &own.inputs, &own.outputs, own.deterministic);
-        let fits = self.backend.target().memory.is_none_or(|most| compiled.bytes() <= most);
         let target = self.backend.target();
+        let (limit, _) = target.memory_for(&devices);
+        let fits = limit.is_none_or(|most| compiled.bytes() <= most);
         if !fits || !alike || compiled.sku != target.sku() || !target.same_routes(&compiled.steps, &devices) {
             let options = Options { devices: devices.clone(), ..asked };
             let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
@@ -566,6 +565,16 @@ fn devices_for_list(available: &[i64], count: u32, asked: &[i64]) -> Result<Vec<
     Ok(devices.to_vec())
 }
 
+/// Resolves the assigned device list before compiling so invalid assignments fail immediately
+/// and compilation plans against the assigned devices' memory budget.
+fn compile_assigned(target: &Target, code: &[u8], options: &[u8]) -> Result<(Compiled, Vec<i64>), Error> {
+    let read = Options::read(options)?;
+    let devices = devices_for_list(&target.devices, read.partitions, &read.devices)?;
+    let compile_options = Options { devices: devices.clone(), ..read };
+    let compiled = compile(Program::read(code)?, &compile_options, target)?;
+    Ok((compiled, devices))
+}
+
 /// A program compiled for some devices (loaded on a client, or compiled offline for AOT serialization).
 pub struct Executable {
     backend: Option<Arc<dyn Backend>>,
@@ -586,9 +595,8 @@ impl Executable {
     /// Compiles a module offline against `target` without a live backend or GPU, suitable for
     /// `PJRT_Compile`, memory/cost inspection, and `PJRT_Executable_Serialize`.
     pub fn compile_offline(target: &Target, code: &[u8], options: &[u8]) -> Result<Self, Error> {
-        let read = Options::read(options)?;
-        let compiled = Arc::new(compile(Program::read(code)?, &read, target)?);
-        let devices = devices_for_list(&target.devices, read.partitions, &read.devices)?;
+        let (compiled, devices) = compile_assigned(target, code, options)?;
+        let compiled = Arc::new(compiled);
         let team = Team::new(&devices, &target.topology, None, &compiled.fingerprint)?;
         let local = team.local_devices().collect();
         Ok(Self {
@@ -1269,5 +1277,104 @@ mod tests {
         assert_eq!(places(&[0, 3], &[1, 1]), Ok(vec![]));
         assert_eq!(places(&[], &[]), Ok(vec![(0, 0, 2)]));
         assert!(places(&[2], &[]).is_err());
+    }
+
+    #[test]
+    fn per_device_memory_limits_govern_assigned_compile_deserialize_and_oom_ordinal() {
+        let opts_for = |devices: &[u8]| -> Vec<u8> {
+            let mut assignment = vec![0x08, 1, 0x10, devices.len() as u8];
+            for &d in devices {
+                assignment.extend_from_slice(&[0x1a, 2, 0x08, d]);
+            }
+            let mut build = vec![0x20, 1, 0x28, devices.len() as u8, 0x4a, assignment.len() as u8];
+            build.extend_from_slice(&assignment);
+            let mut msg = vec![0x1a, build.len() as u8];
+            msg.extend_from_slice(&build);
+            msg
+        };
+        let mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<256xf32>) -> tensor<256xf32>}> ({
+          ^bb0(%x: tensor<256xf32>):
+            %y = "stablehlo.add"(%x, %x) : (tensor<256xf32>, tensor<256xf32>) -> tensor<256xf32>
+            "func.return"(%y) : (tensor<256xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+
+        // GPU 0 has only 128 B free, GPU 1 has 1 MiB free, global min is 128 B.
+        let mut host = Host::new(2);
+        host.target_mut().memory = Some(128);
+        host.target_mut().device_memory.insert(0, 128);
+        host.target_mut().device_memory.insert(1, 1 << 20);
+        let client = Client::new(Box::new(host));
+
+        // Compiling explicitly for GPU 1 succeeds and executes on GPU 1 despite GPU 0's 128 B limit.
+        let on_dev1 = client.compile(mlir, &opts_for(&[1])).expect("compile on GPU 1 with 1 MiB must succeed");
+        assert_eq!(on_dev1.devices(), &[1]);
+        let payload = on_dev1.serialize().expect("serialize GPU 1 executable");
+        let x1 = client
+            .buffer(1, Space::Device, Shape { element: Element::F32, dims: vec![256] }, &[0u8; 1024])
+            .expect("buffer on GPU 1");
+        let (out1, done1) = on_dev1.execute(&[&x1], &[], &[]).unwrap().remove(0);
+        done1.wait().unwrap();
+        assert_eq!(out1[0].device(), 1);
+
+        // Compiling for GPU 0 (or default) refuses with ResourceExhausted citing ordinal 0.
+        for raw_opts in [opts_for(&[0]), Vec::new()] {
+            let err = client.compile(mlir, &raw_opts).err().expect("GPU 0 must refuse over 128 B");
+            assert_eq!(err.code, crate::Code::ResourceExhausted);
+            let (ord, req, is_host, alloc) =
+                crate::options::read_memory_allocation_failure(&err.payloads[0].1).expect("valid payload");
+            assert_eq!((ord, is_host, alloc.as_str()), (0, false, "rime"));
+            assert!(req >= 2048);
+        }
+
+        // Deserializing GPU 1's executable onto GPU 1 fits; onto GPU 0 detects 128 B limit and refuses with ord 0.
+        let reloaded1 = client.deserialize(&payload, Some(&opts_for(&[1]))).expect("deserialize onto GPU 1 fits");
+        assert_eq!(reloaded1.devices(), &[1]);
+        let err0 = client.deserialize(&payload, Some(&opts_for(&[0]))).err().expect("deserialize onto GPU 0 must refuse");
+        assert_eq!(err0.code, crate::Code::ResourceExhausted);
+        let (ord0, _, _, _) = crate::options::read_memory_allocation_failure(&err0.payloads[0].1).unwrap();
+        assert_eq!(ord0, 0);
+
+        // Invalid device assignment fails upfront before compilation on both live and offline paths
+        // (never returning a spurious ResourceExhausted from a tight default device limit).
+        let bad = client.compile(mlir, &opts_for(&[9])).err().expect("unknown device must fail");
+        assert_eq!(bad.code, crate::Code::InvalidArgument);
+        let bad_offline = Executable::compile_offline(client.backend().target(), mlir, &opts_for(&[9]))
+            .err()
+            .expect("offline compile on unknown device must fail upfront");
+        assert_eq!(bad_offline.code, crate::Code::InvalidArgument);
+        let ok_offline = Executable::compile_offline(client.backend().target(), mlir, &opts_for(&[1]))
+            .expect("offline compile on GPU 1 with 1 MiB must succeed");
+        assert_eq!(ok_offline.devices(), &[1]);
+
+        // When GPU 0 has 1 MiB and GPU 1 has 128 B, a 2-partition compile on [0, 1] cites the limiting GPU (ord 1).
+        let sharded_mlir = br#""builtin.module"() ({
+          "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+          "func.func"() <{sym_name = "main", function_type = (tensor<512xf32>) -> tensor<512xf32>}> ({
+          ^bb0(%x: tensor<512xf32>):
+            %y = "sdy.manual_computation"(%x) <{
+              in_shardings = #sdy.sharding_per_value<[<@m, [{"d"}]>]>,
+              manual_axes = #sdy<manual_axes{"d"}>,
+              out_shardings = #sdy.sharding_per_value<[<@m, [{"d"}]>]>}> ({
+            ^bb0(%a: tensor<256xf32>):
+              %s = "stablehlo.add"(%a, %a) : (tensor<256xf32>, tensor<256xf32>) -> tensor<256xf32>
+              "sdy.return"(%s) : (tensor<256xf32>) -> ()
+            }) : (tensor<512xf32>) -> tensor<512xf32>
+            "func.return"(%y) : (tensor<512xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let mut host_flip = Host::new(2);
+        host_flip.target_mut().memory = Some(128);
+        host_flip.target_mut().device_memory.insert(0, 1 << 20);
+        host_flip.target_mut().device_memory.insert(1, 128);
+        let client_flip = Client::new(Box::new(host_flip));
+        let err_both = client_flip
+            .compile(sharded_mlir, &opts_for(&[0, 1]))
+            .err()
+            .expect("2-partition compile limited by GPU 1 must refuse");
+        assert_eq!(err_both.code, crate::Code::ResourceExhausted);
+        let (ord_lim, _, _, _) = crate::options::read_memory_allocation_failure(&err_both.payloads[0].1).unwrap();
+        assert_eq!(ord_lim, 1, "OOM payload must report limiting local GPU ordinal 1, not 0");
     }
 }

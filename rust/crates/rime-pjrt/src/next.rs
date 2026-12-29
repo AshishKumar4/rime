@@ -12,7 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::Error;
-use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename, value};
+use crate::flat::{Copied, Copier, Counted, constant, constants, counted, counted_on, rename, value};
 use crate::number::Element;
 use crate::partition::Local;
 use crate::program::{Binary, Body, Compare, Node, Op, Program, Shape, Value};
@@ -21,14 +21,15 @@ use crate::program::{Binary, Body, Compare, Node, Op, Program, Shape, Value};
 pub(crate) fn ahead(local: &mut Local) -> Result<bool, Error> {
     let mut tried = BTreeSet::new();
     let mut changed = false;
+    let mut copier = Copier::new(&local.program);
     while let Some((at, nth)) = local.program.untried_loop(&tried) {
         let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
             return Err(Error::internal("an untried loop is no loop"));
         };
         tried.insert(body);
-        if pipeline(local, at, nth, &mut tried) {
+        if pipeline(local, at, nth, &mut tried, &mut copier) {
             // What the bodies of copies use from around them, for the loops among them that are still to come.
-            local.program = local.program.clone().checked()?;
+            local.program.check_in_place()?;
             changed = true;
         }
     }
@@ -46,7 +47,7 @@ fn advance(program: &mut Program, count: Value, step: i128, nodes: &mut Vec<Node
 
 /// Has the loop at place `nth` of body `at` gather ahead, with what comes before and after it, if it gathers at all and
 /// turns at least twice; and says whether it does. Its new turn joins `tried`.
-fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize>) -> bool {
+fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize>, copier: &mut Copier) -> bool {
     let program = &local.program;
     let node = program.bodies[at].nodes[nth].clone();
     let Op::While { condition, body } = node.op else {
@@ -98,11 +99,14 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
     let rest: Vec<Node> = (0..turn.nodes.len()).filter(|nth| !early.contains(nth)).map(|nth| turn.nodes[nth].clone()).collect();
     let (args, results) = (turn.args.clone(), turn.results.clone());
 
-    let from = local.program.clone();
     // Loops and branches in copies whose conditions are the same on all devices, as those they are copies of.
-    let (was_shared, shared) = (local.shared.clone(), std::cell::RefCell::new(BTreeSet::new()));
+    let (was_shared, shared, copier) = (
+        local.shared.clone(),
+        std::cell::RefCell::new(BTreeSet::new()),
+        std::cell::RefCell::new(copier),
+    );
     let copied = |program: &mut Program, nodes: &[Node], names: HashMap<Value, Value>| {
-        let Copied { nodes, names, bodies } = copy(&from, program, nodes, names);
+        let Copied { nodes, names, bodies } = copier.borrow_mut().copy(program, nodes, names);
         shared.borrow_mut().extend(bodies.into_iter().filter(|(of, _)| was_shared.contains(of)).map(|(_, new)| new));
         (nodes, names)
     };

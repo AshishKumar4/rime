@@ -673,11 +673,10 @@ impl<'a> AttrMap<'a> {
         }
     }
 
-    pub(crate) fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {
-        self.debug_assert_declared(key, Some(AttrDefault::I64(i64::from(default))));
+    fn parse_opt_u32(&mut self, key: &str) -> Result<Option<u32>, XlaError> {
         match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
+            None => Ok(None),
+            Some(AttrValue::I64(v)) => u32::try_from(*v).map(Some).map_err(|_| XlaError::InvalidContract {
                 composite: self.composite.into(),
                 detail: format!("attribute {key:?} value {v} out of u32 range"),
             }),
@@ -686,6 +685,16 @@ impl<'a> AttrMap<'a> {
                 detail: format!("attribute {key:?} must be integer"),
             }),
         }
+    }
+
+    pub(crate) fn take_opt_u32(&mut self, key: &str) -> Result<Option<u32>, XlaError> {
+        self.debug_assert_declared(key, None);
+        self.parse_opt_u32(key)
+    }
+
+    pub(crate) fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {
+        self.debug_assert_declared(key, Some(AttrDefault::I64(i64::from(default))));
+        Ok(self.parse_opt_u32(key)?.unwrap_or(default))
     }
 
     pub(crate) fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {
@@ -2105,6 +2114,35 @@ pub(crate) fn finalize_stage4_compile_launches(
         _ => {}
     }
 
+    let ptx_ceiling = if launch_inputs.iter().any(|i| i.emitted.prefers_mma_throughput) {
+        match &req.ptxas_path {
+            Some(path) => {
+                let (ver, _) = rime_ptx::ptxas::probe_ptxas_version(std::path::Path::new(path))?;
+                if rime_ptx::ptxas::ptxas_supports_mma_throughput(ver) {
+                    rime_ptx::codegen::ir::PTX_MMA_THROUGHPUT_MIN_VERSION
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (
+                u32::from(req.target.driver_ptx_major),
+                u32::from(req.target.driver_ptx_minor),
+            ),
+        }
+    } else {
+        (0, 0)
+    };
+    let launch_inputs: Vec<Stage4LaunchInput> = launch_inputs
+        .into_iter()
+        .map(|mut input| {
+            input.emitted = input
+                .emitted
+                .apply_mma_throughput_if_supported(ptx_ceiling)
+                .map_err(XlaError::Verification)?;
+            Ok(input)
+        })
+        .collect::<Result<_, XlaError>>()?;
+
     let check_driver_ptx = if req.ptxas_path.is_none() {
         Some((req.target.driver_ptx_major, req.target.driver_ptx_minor))
     } else {
@@ -3117,5 +3155,121 @@ mod tests {
                 Some(vec![None, Some(vec![(0, 2)])]), // local arg 1 -> comp op 0
             ]
         );
+    }
+
+    #[test]
+    fn finalize_stage4_compile_gates_mma_throughput_by_driver_ptx_ceiling() {
+        let mut preferred = make_scratch_producer_kernel("rime_test_mma_tput", 16);
+        preferred.prefers_mma_throughput = true;
+        let orig_ver = preferred.module.ptx_version;
+        let orig_hash = preferred.formal_abi.ptx_blake3;
+        let scratch = vec![ScratchBufferSpec { size_bytes: 512, align_bytes: 16 }];
+        let env = encode_scratch_envelope(&scratch, b"MMA_TPUT_GATE").unwrap();
+
+        let compile_one = |driver_ptx: (u16, u16), ptxas_path: Option<String>, scratch_dir: Option<String>| {
+            let req = CompileKernelRequest {
+                backend_config: env.clone(),
+                target: DeviceTarget {
+                    driver_ptx_major: driver_ptx.0,
+                    driver_ptx_minor: driver_ptx.1,
+                    ..b300_target()
+                },
+                operands: vec![row_of_floats(true)],
+                results: vec![row_of_floats(true)],
+                output_aliases: Vec::new(),
+                ptxas_path,
+                scratch_dir,
+            };
+            finalize_stage4_compile_launches(
+                &req,
+                TargetSm::Sm103a,
+                scratch.clone(),
+                vec![Stage4LaunchInput {
+                    emitted: preferred.clone(),
+                    operand_indices: vec![0],
+                    result_indices: vec![0],
+                    scratch_bindings: vec![(0, 0)],
+                    free_scalars: Vec::new(),
+                    zeroed_scratch_regions: Vec::new(),
+                    use_pdl: false,
+                }],
+                "rime.test_mma_tput_gate",
+            )
+        };
+
+        for (driver_ptx, expect_enabled) in [
+            ((0u16, 0u16), false),
+            ((8, 8), false),
+            ((9, 2), false),
+            ((9, 3), true),
+            ((9, 4), true),
+        ] {
+            let compiled = compile_one(driver_ptx, None, None)
+                .expect("compile succeeds at driver PTX ceiling");
+            let crate::wire::CompiledKernelPayload::Ptx(ref ptx) = compiled.response.launches[0].payload else {
+                panic!("expected PTX payload");
+            };
+            let ek = &compiled.emitted[0].kernel;
+            if expect_enabled {
+                assert!(ptx.starts_with(".version 9.3\n"), "driver {driver_ptx:?}: {ptx}");
+                assert!(ptx.contains("    .pragma \"mma_throughput\";\n"), "driver {driver_ptx:?}");
+                assert_eq!(ek.module.ptx_version, (9, 3));
+                assert_eq!(ek.plan.ptx_version, (9, 3));
+                assert_ne!(ek.formal_abi.ptx_blake3, orig_hash);
+            } else {
+                assert!(!ptx.contains("mma_throughput"), "driver {driver_ptx:?}: {ptx}");
+                assert_eq!(ek.module.ptx_version, orig_ver);
+                assert_eq!(ek.formal_abi.ptx_blake3, orig_hash);
+            }
+        }
+
+        // Mixed driver/assembler ceilings: when `ptxas_path` is provided, the selected assembler's
+        // actual version governs PTX 9.3 promotion (so a CUDA 13.4 driver paired with a CUDA 12.9
+        // `ptxas` keeps `.version 8.8` without `.pragma "mma_throughput";`, while a CUDA 13.4
+        // `ptxas` upgrades even when driver PTX is 8.8 or unspecified).
+        #[cfg(all(unix, not(miri)))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime-mma-ptxas")
+                .expect("create temp dir");
+            let run_mock_ptxas = |tag: &str, ver_out: &str, driver_ptx: (u16, u16)| {
+                let capture = tmp.path().join(format!("{tag}.captured.ptx"));
+                let fake_ptxas = tmp.path().join(format!("fake_ptxas_{tag}.sh"));
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '{ver_out}'\n  exit 0\nfi\nfor arg in \"$@\"; do\n  case \"$arg\" in *.ptx) cp \"$arg\" '{}' ;; esac\ndone\nexit 1\n",
+                    capture.display()
+                );
+                std::fs::write(&fake_ptxas, script).unwrap();
+                std::fs::set_permissions(&fake_ptxas, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let res = compile_one(
+                    driver_ptx,
+                    Some(fake_ptxas.display().to_string()),
+                    Some(tmp.path().display().to_string()),
+                );
+                (res, capture)
+            };
+            for (tag, ver_out, driver_ptx, expect_promoted) in [
+                ("old_ptxas_new_driver", "Cuda compilation tools, release 12.9, V12.9.86\\nBuild test_old\\n", (9u16, 4u16), false),
+                ("new_ptxas_old_driver", "Cuda compilation tools, release 13.4, V13.4.92\\nBuild test_new\\n", (8u16, 8u16), true),
+                ("new_ptxas_unspec_driver", "Cuda compilation tools, release 13.4, V13.4.92\\nBuild test_unspec\\n", (0u16, 0u16), true),
+            ] {
+                let (res, capture) = run_mock_ptxas(tag, ver_out, driver_ptx);
+                assert!(res.is_err(), "{tag}");
+                let captured = std::fs::read_to_string(&capture).expect("captured PTX");
+                assert_eq!(captured.starts_with(".version 9.3\n"), expect_promoted, "{tag}: {captured}");
+                assert_eq!(captured.contains("    .pragma \"mma_throughput\";\n"), expect_promoted, "{tag}: {captured}");
+            }
+            // Failed version probe (missing required `Build ...` line) must propagate the error
+            // without falling back to plain PTX assembly.
+            let (bad_res, bad_capture) = run_mock_ptxas(
+                "bad_probe",
+                "Cuda compilation tools, release 13.4, V13.4.92\\n",
+                (9, 4),
+            );
+            let err = bad_res.expect_err("unparseable ptxas --version must fail");
+            assert!(matches!(err, XlaError::Ptx(_)), "expected XlaError::Ptx, got {err:?}");
+            assert!(!bad_capture.exists(), "must abort before invoking assemble_ptx");
+        }
     }
 }

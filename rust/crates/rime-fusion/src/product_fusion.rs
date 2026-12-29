@@ -1310,6 +1310,24 @@ fn try_fuse_matmul_inner(
             accumulate_in_place(&mut attrs);
         } else if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
+            let allows_raw_alias = fused_is_split
+                || fused_planned
+                    .formal_abi
+                    .param_roles
+                    .contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0));
+            if allows_raw_alias
+                && let Some(side) = match_inplace_hook_side(
+                    index,
+                    e,
+                    HookIndex::ELEMENT,
+                    &[mm.m, mm.n],
+                    req.output_dtype,
+                    &operands,
+                    &replaced_set,
+                )
+            {
+                attrs.push(("inplace_side".to_owned(), AttrVal::I64(i64::from(side))));
+            }
         }
         if let Some(a) = ca.filter(|_| !a_is_identity) {
             attrs.push(("prologue_a".to_owned(), AttrVal::Str(a.hook.program.canonical())));
@@ -1576,6 +1594,78 @@ fn element_add(prog: &HookProgram, dtype: Dtype, expected_index: HookIndex) -> b
         (HookNode::Lane(0), HookNode::Side(0)) | (HookNode::Side(0), HookNode::Lane(0)))
 }
 
+/// Returns the first dead epilogue side index `s` that maps 1:1 to output 0 with identical rank,
+/// dimensions, and dtype, and appears uniquely among `operands` (safe for zero-copy `output_aliases`).
+fn match_inplace_hook_side(
+    index: &GraphIndex,
+    epi: &EpilogueCapture,
+    expected_index: HookIndex,
+    expected_dims: &[u64],
+    output_dtype: GemmOutputDType,
+    operands: &[SlotShape],
+    replaced_set: &HashSet<NodeId>,
+) -> Option<u32> {
+    if output_dtype.is_block_quant() {
+        return None;
+    }
+    let out0 = epi.hook.program.outputs().first()?;
+    if out0.summed.is_some() {
+        return None;
+    }
+    epi.hook
+        .program
+        .sides()
+        .iter()
+        .enumerate()
+        .find_map(|(s, side)| {
+            if side.index != expected_index || side.dtype != out0.dtype {
+                return None;
+            }
+            let slot = epi.hook.sides.get(s)?;
+            let side_val = slot.value?;
+            if slot.composite_dims.as_slice() != expected_dims {
+                return None;
+            }
+            if index.escapes(side_val, replaced_set) {
+                return None;
+            }
+            if operands.iter().filter(|op| op.value == Some(side_val)).count() != 1 {
+                return None;
+            }
+            u32::try_from(s).ok()
+        })
+}
+
+/// Strips `"inplace_side"` from `attrs` if operand rewriting (such as RMS prologue splicing or
+/// weight-transpose unwrapping) caused the aliased epilogue side value to appear more than once
+/// in `operands` or if the planned launch uses a TMA output descriptor incompatible with raw
+/// epilogue side aliasing.
+pub(crate) fn retain_unique_inplace_side(
+    attrs: &mut Vec<(String, AttrVal)>,
+    operands: &[SlotShape],
+    epilogue_sides: usize,
+    trailing_operands: usize,
+    allows_raw_alias: bool,
+) {
+    let Some(side) = attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
+        ("inplace_side", AttrVal::I64(s)) => usize::try_from(*s).ok().filter(|&i| i < epilogue_sides),
+        _ => None,
+    }) else {
+        // Leave missing or out-of-range `inplace_side` untouched for normal contract validation.
+        return;
+    };
+    let valid = allows_raw_alias
+        && operands
+            .len()
+            .checked_sub(epilogue_sides + trailing_operands)
+            .and_then(|base| operands.get(base + side))
+            .and_then(|slot| slot.value)
+            .is_some_and(|val| operands.iter().filter(|op| op.value == Some(val)).count() == 1);
+    if !valid {
+        attrs.retain(|(k, _)| k != "inplace_side");
+    }
+}
+
 fn accumulate_in_place(attrs: &mut Vec<(String, AttrVal)>) {
     attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
     attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
@@ -1610,8 +1700,12 @@ fn reuse_add_operand(
     let mut splits = 0;
     for (key, value) in attrs {
         match (key.as_str(), value) {
-            ("hook", _) | ("accumulate", AttrVal::Bool(false)) => continue,
-            ("accumulate" | "inplace", _) | ("scatter", AttrVal::Bool(true)) => return None,
+            ("hook", _)
+            | ("inplace_side", AttrVal::I64(0))
+            | ("accumulate", AttrVal::Bool(false)) => continue,
+            ("accumulate" | "inplace" | "inplace_side", _) | ("scatter", AttrVal::Bool(true)) => {
+                return None;
+            }
             ("epilogue", AttrVal::Str(kind)) if !matches!(kind.as_str(), "none" | "plain") => return None,
             ("first", AttrVal::Bool(true)) => trailing += 1,
             ("prologue_a" | "prologue_b", AttrVal::Str(text)) => {
@@ -1974,6 +2068,19 @@ fn try_fuse_grouped_tgmm(
         accumulate_in_place(&mut out_attrs);
     } else {
         out_attrs.push(("hook".to_owned(), AttrVal::Str(epi.hook.program.canonical())));
+        if groups_u64 > 1
+            && let Some(side) = match_inplace_hook_side(
+                index,
+                &epi,
+                elem_idx,
+                &[groups_u64, n, k],
+                primary_out_dtype,
+                &operands,
+                &replaced_set,
+            )
+        {
+            out_attrs.push(("inplace_side".to_owned(), AttrVal::I64(i64::from(side))));
+        }
         if pin_single_split {
             // Pin `requested_splits = 1` on emitted composite attrs so Stage 4's `plan_tgmm_pair`
             // does not replan an auto-split FP32 sums pair behind our back.

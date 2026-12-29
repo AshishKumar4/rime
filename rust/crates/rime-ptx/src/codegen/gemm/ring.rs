@@ -1158,14 +1158,13 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
 ) -> u32 {
     let layout_b = super::plan::blackwell_is_layout_b(plan.exec_family(), plan.tile_m, cta_group);
     let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
-    let allow_tma = !has_elem_ops
-        && super::plan::blackwell_dense_tma_epilogue_allowed(
-            req,
-            plan.exec_family(),
-            plan.uses_tma,
-            plan.b_uses_tma,
-            plan.splits,
-        );
+    let allow_tma = super::plan::blackwell_dense_tma_epilogue_allowed(
+        req,
+        plan.exec_family(),
+        plan.uses_tma,
+        plan.b_uses_tma,
+        plan.splits,
+    );
     let max_row_bytes = if let Some(slack) = plan
             .stage_stride_bytes
             .checked_mul(plan.stages)
@@ -1186,55 +1185,43 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
     } else {
         0
     };
-    let base_chunk = if req.epilogue.is_gated_packed() {
-        let local_n = plan.tile_n / cta_group;
-        let seg = local_n / 2;
+    let out_elem = req.output_dtype.element_bytes();
+    if req.epilogue.is_gated_packed() {
+        let seg = (plan.tile_n / cta_group) / 2;
         let max_pair_chunk = (derive_drain_chunk_cols(plan.tile_n) / 2).min(seg);
-        if seg.is_multiple_of(max_pair_chunk) {
+        let pair_chunk = if seg.is_multiple_of(max_pair_chunk) {
             max_pair_chunk
         } else if seg >= 8 {
             8
         } else {
             4
-        }
-    } else {
-        let needs_elem_ops = has_elem_ops
-            || !matches!(req.epilogue, GemmEpilogue::Plain)
-            || req.accumulate;
-        let max_cols = if !needs_elem_ops
-            && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
-            && max_row_bytes >= 128
-        {
-            64
-        } else if max_row_bytes > 0 {
-            // Fill the full planned SMEM epilogue box (`128 B` F32, `64 B` BF16/F16, `32 B` F8E4M3)
-            // so coalesced SMEM stores utilize all allocated epilogue bytes without dead slack.
-            32
-        } else if needs_elem_ops {
-            16
-        } else {
-            32
         };
-        derive_drain_chunk_cols_capped(ep_tile_n, max_cols)
-    };
-    // Cap the drain chunk to the planned TMA epilogue atom width when a 2/3-stage tile's slack
-    // fits a 32 B or 64 B TMA atom (`128×160×128` F32 with 10 KiB slack -> 64 B atom, 16-col chunk).
-    // Hooked/element-op epilogues never use `TmaStore` and must keep their full unsplit drain chunk
-    // so multi-output / row-sum stores never fire before TMEM release.
-    let out_elem = req.output_dtype.element_bytes();
-    if allow_tma && max_row_bytes > 0 && base_chunk.saturating_mul(out_elem) > max_row_bytes {
-        let cap_cols = max_row_bytes / out_elem;
-        let seg = if req.epilogue.is_gated_packed() {
-            (plan.tile_n / cta_group) / 2
-        } else {
-            ep_tile_n
-        };
-        let capped = derive_drain_chunk_cols_capped(seg, cap_cols);
-        if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
-            return capped;
+        if allow_tma && max_row_bytes > 0 && pair_chunk.saturating_mul(out_elem) > max_row_bytes {
+            let capped = derive_drain_chunk_cols_capped(seg, max_row_bytes / out_elem);
+            if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
+                return capped;
+            }
         }
+        return pair_chunk;
     }
-    base_chunk
+    let needs_elem_ops = has_elem_ops
+        || !matches!(req.epilogue, GemmEpilogue::Plain)
+        || req.accumulate;
+    let max_cols = if !needs_elem_ops
+        && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
+        && max_row_bytes >= 128
+    {
+        64
+    } else if max_row_bytes > 0 {
+        // Match the actual planned SMEM epilogue box (`64 B` F32 -> 16 cols so narrow-slack
+        // TMA stores stay enabled; `128 B` F32 / `64 B` BF16 -> 32 cols with zero dead slack).
+        (max_row_bytes / out_elem).min(32)
+    } else if needs_elem_ops {
+        16
+    } else {
+        32
+    };
+    derive_drain_chunk_cols_capped(ep_tile_n, max_cols)
 }
 
 /// Single owner for the Blackwell `tcgen05` non-TMA epilogue drain chunk width and coalesced
