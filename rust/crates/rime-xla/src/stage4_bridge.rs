@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
@@ -35,6 +37,80 @@ use crate::wire::{
     ScratchZeroRegion, TensorDesc, TmaDescriptorBinding,
 };
 use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
+
+/// Applies `work` to each item of `items` using up to `max_workers` scoped threads, scheduling
+/// heavier items first (descending `weight`, preserving original order on ties) via an atomic
+/// work-stealing cursor, stopping dispatch on the first error, and returning results (or the
+/// lowest-index error) in original `items` order.
+pub fn try_map_lpt<T, V, E>(
+    items: &[T],
+    max_workers: usize,
+    weight: impl Fn(&T) -> usize,
+    work: impl Fn(&T) -> Result<V, E> + Sync,
+) -> Result<Vec<V>, E>
+where
+    T: Sync,
+    V: Send,
+    E: Send,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = max_workers.max(1).min(items.len());
+    let weights: Vec<usize> = items.iter().map(weight).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]));
+    if workers <= 1 {
+        let mut out: Vec<Option<V>> = (0..items.len()).map(|_| None).collect();
+        for idx in order {
+            out[idx] = Some(work(&items[idx])?);
+        }
+        return Ok(out.into_iter().map(|v| v.expect("all items evaluated")).collect());
+    }
+    let cursor = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let slots: Vec<Mutex<Option<Result<V, E>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (order, cursor, failed, slots, work) = (&order, &cursor, &failed, &slots, &work);
+            scope.spawn(move || {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&idx) = order.get(pos) else {
+                        break;
+                    };
+                    let res = work(&items[idx]);
+                    if res.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                }
+            });
+        }
+    });
+    let mut results: Vec<Option<Result<V, E>>> = slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    if let Some(err) = results.iter_mut().find_map(|slot| match slot {
+        Some(Err(_)) => slot.take().and_then(Result::err),
+        _ => None,
+    }) {
+        return Err(err);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for slot in results {
+        match slot {
+            Some(Ok(v)) => out.push(v),
+            Some(Err(e)) => return Err(e),
+            None => unreachable!("every item completes when no worker returned Err"),
+        }
+    }
+    Ok(out)
+}
 
 pub(crate) struct PlanCursor<'a> {
     bytes: &'a [u8],
@@ -2173,10 +2249,8 @@ pub(crate) fn finalize_stage4_compile_launches(
         composite_name,
     )?;
 
-    let mut launches = Vec::with_capacity(launch_inputs.len());
-    let mut emitted_list = Vec::with_capacity(launch_inputs.len());
-    for (li, (input, evaluated)) in launch_inputs.into_iter().zip(evaluated_all).enumerate() {
-        let emitted = input.emitted;
+    for (li, (input, evaluated)) in launch_inputs.iter().zip(&evaluated_all).enumerate() {
+        let emitted = &input.emitted;
         if !emitted.formal_abi.scratch_specs.is_empty() {
             let kernel = emitted.module.kernels.first().ok_or_else(|| {
                 XlaError::Verification(format!(
@@ -2197,8 +2271,37 @@ pub(crate) fn finalize_stage4_compile_launches(
                 ))
             })?;
         }
-        let (payload, metrics) =
-            assemble_or_wrap_ptx(emitted.ptx_text.clone(), target_sm, &emitted.symbol, req)?;
+    }
+    let assemble_workers = if req.ptxas_path.is_some() && launch_inputs.len() > 1 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(launch_inputs.len())
+    } else {
+        1
+    };
+    let assembled = try_map_lpt(
+        &launch_inputs,
+        assemble_workers,
+        |input| input.emitted.ptx_text.len(),
+        |input| {
+            assemble_or_wrap_ptx(
+                input.emitted.ptx_text.clone(),
+                target_sm,
+                &input.emitted.symbol,
+                req,
+            )
+        },
+    )?;
+
+    let mut launches = Vec::with_capacity(launch_inputs.len());
+    let mut emitted_list = Vec::with_capacity(launch_inputs.len());
+    for ((input, evaluated), (payload, metrics)) in launch_inputs
+        .into_iter()
+        .zip(evaluated_all)
+        .zip(assembled)
+    {
+        let emitted = input.emitted;
         let block_dims = emitted.formal_abi.required_block;
         let raw_cluster = emitted.formal_abi.required_cluster;
         let cluster_dims = if raw_cluster == [1, 1, 1] {
@@ -3271,5 +3374,44 @@ mod tests {
             assert!(matches!(err, XlaError::Ptx(_)), "expected XlaError::Ptx, got {err:?}");
             assert!(!bad_capture.exists(), "must abort before invoking assemble_ptx");
         }
+    }
+
+    #[test]
+    fn try_map_lpt_orders_heaviest_first_and_stops_cleanly_on_error() {
+        let empty: Vec<u32> = Vec::new();
+        assert_eq!(try_map_lpt(&empty, 4, |&x| x as usize, |&x| Ok::<u32, ()>(x)).unwrap(), empty);
+
+        // Single worker runs exact descending-weight order (stable on ties) while returning outputs
+        // in original item order.
+        let items = [(0usize, 10usize), (1, 50), (2, 50), (3, 5), (4, 30)];
+        let seen = Mutex::new(Vec::new());
+        let serial = try_map_lpt(
+            &items,
+            1,
+            |&(_, w)| w,
+            |&(id, w)| {
+                seen.lock().unwrap().push(id);
+                Ok::<usize, &str>(id * 100 + w)
+            },
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2, 4, 0, 3]);
+        assert_eq!(serial, vec![10, 150, 250, 305, 430]);
+
+        // Multi-worker preserves original index order and returns the lowest-index error without
+        // panicking when early-stop leaves lighter lower-index slots unevaluated.
+        let parallel = try_map_lpt(&items, 4, |&(_, w)| w, |&(id, w)| Ok::<usize, &str>(id * 100 + w))
+            .unwrap();
+        assert_eq!(parallel, serial);
+
+        let err_items = [(0usize, 1usize), (1, 2), (2, 3), (3, 100), (4, 4), (5, 5)];
+        let err = try_map_lpt(
+            &err_items,
+            4,
+            |&(_, w)| w,
+            |&(id, _)| if id == 3 { Err("heavy_boom") } else { Ok(id) },
+        )
+        .unwrap_err();
+        assert_eq!(err, "heavy_boom");
     }
 }
