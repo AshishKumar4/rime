@@ -310,10 +310,10 @@ impl<'a> Uses<'a> {
             if order_links {
                 before.extend(ranks.iter().filter_map(|rank| previous.insert(*rank, nth)));
             }
-            if has_transfer(step) {
-                if let Some(prev) = prev_transfer.replace(nth) {
-                    before.push(prev);
-                }
+            if has_transfer(step)
+                && let Some(prev) = prev_transfer.replace(nth)
+            {
+                before.push(prev);
             }
             before.sort_unstable();
             before.dedup();
@@ -564,8 +564,8 @@ fn order_exchanges(
         (OrdF64(t), !is_comm_side, OrdF64(d), nth)
     };
     let mut ready: BinaryHeap<Reverse<(OrdF64, bool, OrdF64, usize)>> = BinaryHeap::new();
-    for nth in 0..n {
-        if indeg[nth] == 0 {
+    for (nth, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
             ready.push(Reverse(key_of(nth)));
         }
     }
