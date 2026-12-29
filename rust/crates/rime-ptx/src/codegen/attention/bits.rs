@@ -156,17 +156,14 @@ pub fn packed_slot_bits_seconds(spec: PackedSlotBitsSpec, facts: NvidiaTargetFac
     let bsearch_bytes = ctas * f64::from(THREADS) * (2.0 * steps) * 4.0;
     let work = Work {
         device_bytes: slots_bytes + meta_q_bytes + kid_bytes + out_bytes,
-        l2_bytes: slots_bytes
-            + bsearch_bytes
-            + meta_q_bytes * 2.0 * w_tiles
-            + (slots_bytes + kid_bytes * q_tiles).min(slots_bytes * 2.0)
-            + out_bytes,
+        l2_bytes: slots_bytes + bsearch_bytes + meta_q_bytes * 2.0 * w_tiles + kid_bytes * q_tiles + out_bytes,
+        shared_bytes: ctas * f64::from(BLOCK_KEYS) * 4.0 + slots_bytes,
         operations: ctas * f64::from(THREADS) * (20.0 * steps) + r * q * kept * 18.0,
-        control: ctas * f64::from(THREADS),
+        control: ctas * f64::from(THREADS) * 2.0,
         kernels: 1.0,
         ..Work::default()
     };
-    bits_launch_seconds(&work, (spec.rows, spec.queries, words), 0, 48, facts)
+    bits_launch_seconds(&work, (spec.rows, spec.queries, words), spec.smem_bytes(), 48, facts)
 }
 
 /// An S32 or U8 buffer of fixed `dims`.
@@ -344,6 +341,126 @@ fn emit_store(body: &mut Vec<String>, (nth, value): (u32, &str), (queries, words
     ]);
 }
 
+/// Reduces 1..=3 `(lo, hi)` signed-integer bound pairs across the 128-thread CTA via warp butterfly
+/// shuffles and a single `bar.sync 0` through `[%r_sm + off ..)` (16 B/warp per pair-of-pairs, 8 B/warp
+/// for an odd trailing pair).
+fn emit_cta_minmax_bounds(body: &mut Vec<String>, pairs: &[(&str, &str)], off: u32) {
+    debug_assert!(!pairs.is_empty() && pairs.len() <= 3);
+    for delta in [16u32, 8, 4, 2, 1] {
+        for &(lo, hi) in pairs {
+            body.extend([
+                format!("shfl.sync.bfly.b32 %r_t, {lo}, {delta}, 31, 0xffffffff;"),
+                format!("min.s32 {lo}, {lo}, %r_t;"),
+                format!("shfl.sync.bfly.b32 %r_t, {hi}, {delta}, 31, 0xffffffff;"),
+                format!("max.s32 {hi}, {hi}, %r_t;"),
+            ]);
+        }
+    }
+    body.extend([
+        "and.b32 %r_t, %r_tid, 31;".into(),
+        "setp.eq.u32 %p_lead, %r_t, 0;".into(),
+        "shr.u32 %r_t, %r_tid, 5;".into(),
+    ]);
+    let mut chunk_off = off;
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if i + 2 <= pairs.len() {
+            let ((lo0, hi0), (lo1, hi1)) = (pairs[i], pairs[i + 1]);
+            body.extend([
+                "shl.b32 %r_b0, %r_t, 4;".into(),
+                "add.u32 %r_b0, %r_b0, %r_sm;".into(),
+                format!("@%p_lead st.shared.v4.u32 [%r_b0+{chunk_off}], {{{lo0}, {hi0}, {lo1}, {hi1}}};"),
+            ]);
+            chunk_off += (THREADS / 32) * 16;
+            i += 2;
+        } else {
+            let (lo0, hi0) = pairs[i];
+            body.extend([
+                "shl.b32 %r_b0, %r_t, 3;".into(),
+                "add.u32 %r_b0, %r_b0, %r_sm;".into(),
+                format!("@%p_lead st.shared.v2.u32 [%r_b0+{chunk_off}], {{{lo0}, {hi0}}};"),
+            ]);
+            chunk_off += (THREADS / 32) * 8;
+            i += 1;
+        }
+    }
+    body.push("bar.sync 0;".into());
+    let mut chunk_off = off;
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if i + 2 <= pairs.len() {
+            let ((lo0, hi0), (lo1, hi1)) = (pairs[i], pairs[i + 1]);
+            for warp in 0..THREADS / 32 {
+                body.push(format!(
+                    "ld.shared.v4.u32 {{%r_b0, %r_b1, %r_b2, %r_b3}}, [%r_sm+{}];",
+                    chunk_off + warp * 16
+                ));
+                if warp == 0 {
+                    body.extend([
+                        format!("mov.u32 {lo0}, %r_b0;"),
+                        format!("mov.u32 {hi0}, %r_b1;"),
+                        format!("mov.u32 {lo1}, %r_b2;"),
+                        format!("mov.u32 {hi1}, %r_b3;"),
+                    ]);
+                } else {
+                    body.extend([
+                        format!("min.s32 {lo0}, {lo0}, %r_b0;"),
+                        format!("max.s32 {hi0}, {hi0}, %r_b1;"),
+                        format!("min.s32 {lo1}, {lo1}, %r_b2;"),
+                        format!("max.s32 {hi1}, {hi1}, %r_b3;"),
+                    ]);
+                }
+            }
+            chunk_off += (THREADS / 32) * 16;
+            i += 2;
+        } else {
+            let (lo0, hi0) = pairs[i];
+            for warp in 0..THREADS / 32 {
+                body.push(format!(
+                    "ld.shared.v2.u32 {{%r_b0, %r_b1}}, [%r_sm+{}];",
+                    chunk_off + warp * 8
+                ));
+                if warp == 0 {
+                    body.extend([format!("mov.u32 {lo0}, %r_b0;"), format!("mov.u32 {hi0}, %r_b1;")]);
+                } else {
+                    body.extend([format!("min.s32 {lo0}, {lo0}, %r_b0;"), format!("max.s32 {hi0}, {hi0}, %r_b1;")]);
+                }
+            }
+            chunk_off += (THREADS / 32) * 8;
+            i += 1;
+        }
+    }
+}
+
+/// Branches CTA-uniformly to `zero_lbl` when live query doc bounds `[qlo, qhi]` and key doc bounds
+/// `[dlo, dhi]` are empty or disjoint.
+fn emit_doc_bounds_meet(body: &mut Vec<String>, (qlo, qhi): (&str, &str), (dlo, dhi): (&str, &str), zero_lbl: &str) {
+    body.extend([
+        format!("setp.le.s32 %p_meet, {qlo}, {qhi};"),
+        format!("setp.le.s32 %p_t, {dlo}, {dhi};"),
+        "and.pred %p_meet, %p_meet, %p_t;".into(),
+        format!("setp.le.s32 %p_t, {qlo}, {dhi};"),
+        "and.pred %p_meet, %p_meet, %p_t;".into(),
+        format!("setp.le.s32 %p_t, {dlo}, {qhi};"),
+        "and.pred %p_meet, %p_meet, %p_t;".into(),
+        format!("@!%p_meet bra {zero_lbl};"),
+    ]);
+}
+
+/// Branches per-thread (after all CTA barriers) to `zero_lbl` when the thread's query is out of
+/// bounds, padded (`%r_qid == 0`), or outside the CTA's key document-ID interval `[dlo, dhi]`.
+fn emit_query_doc_in_key_bounds(body: &mut Vec<String>, (dlo, dhi): (&str, &str), zero_lbl: &str) {
+    body.extend([
+        "setp.ne.u32 %p_live, %r_qid, 0;".into(),
+        "and.pred %p_live, %p_live, %p_held;".into(),
+        format!("setp.ge.s32 %p_t, %r_qid, {dlo};"),
+        "and.pred %p_live, %p_live, %p_t;".into(),
+        format!("setp.le.s32 %p_t, %r_qid, {dhi};"),
+        "and.pred %p_live, %p_live, %p_t;".into(),
+        format!("@!%p_live bra {zero_lbl};"),
+    ]);
+}
+
 /// The registers of a packing, its own (`own`) beside those every packing has.
 fn packing_registers(own: (&[&str], &[&str], &[&str])) -> Vec<PtxRegDecl> {
     let preds = ["%p_held", "%p_t", "%p_st"].iter().chain(own.0).copied().collect::<Vec<_>>();
@@ -432,7 +549,6 @@ pub fn emit_packed_bits_ptx_with_facts(
         ]);
     }
     let bounds = spec.bounds_off();
-    let ebounds = bounds + (THREADS / 32) * 16;
     if spec.documents {
         body.extend([
             "mov.u32 %r_qid, 0;".into(),
@@ -443,80 +559,15 @@ pub fn emit_packed_bits_ptx_with_facts(
             "selp.b32 %r_qlo, %r_qid, 0x7FFFFFFF, %p_live;".into(),
             "selp.b32 %r_qhi, %r_qid, 0x80000000, %p_live;".into(),
         ]);
-        for delta in [16, 8, 4, 2, 1] {
-            for (reg, op) in [
-                ("%r_qlo", "min"), ("%r_qhi", "max"), ("%r_klo", "min"), ("%r_khi", "max"),
-                ("%r_elo", "min"), ("%r_ehi", "max"),
-            ] {
-                body.extend([
-                    format!("shfl.sync.bfly.b32 %r_t, {reg}, {delta}, 31, 0xffffffff;"),
-                    format!("{op}.s32 {reg}, {reg}, %r_t;"),
-                ]);
-            }
-        }
-        body.extend([
-            "and.b32 %r_t, %r_tid, 31;".into(),
-            "setp.eq.u32 %p_lead, %r_t, 0;".into(),
-            "shr.u32 %r_t, %r_tid, 5;".into(),
-            "shl.b32 %r_b0, %r_t, 4;".into(),
-            "add.u32 %r_b0, %r_b0, %r_sm;".into(),
-            format!("@%p_lead st.shared.v4.u32 [%r_b0+{bounds}], {{%r_qlo, %r_qhi, %r_klo, %r_khi}};"),
-            "shl.b32 %r_b0, %r_t, 3;".into(),
-            "add.u32 %r_b0, %r_b0, %r_sm;".into(),
-            format!("@%p_lead st.shared.v2.u32 [%r_b0+{ebounds}], {{%r_elo, %r_ehi}};"),
-            "bar.sync 0;".into(),
-        ]);
-        for warp in 0..THREADS / 32 {
-            body.push(format!("ld.shared.v4.u32 {{%r_b0, %r_b1, %r_b2, %r_b3}}, [%r_sm+{}];", bounds + warp * 16));
-            if warp == 0 {
-                body.extend(["mov.u32 %r_qlo, %r_b0;", "mov.u32 %r_qhi, %r_b1;", "mov.u32 %r_klo, %r_b2;", "mov.u32 %r_khi, %r_b3;"].map(String::from));
-            } else {
-                body.extend(["min.s32 %r_qlo, %r_qlo, %r_b0;", "max.s32 %r_qhi, %r_qhi, %r_b1;", "min.s32 %r_klo, %r_klo, %r_b2;", "max.s32 %r_khi, %r_khi, %r_b3;"].map(String::from));
-            }
-            body.push(format!("ld.shared.v2.u32 {{%r_b0, %r_b1}}, [%r_sm+{}];", ebounds + warp * 8));
-            if warp == 0 {
-                body.extend(["mov.u32 %r_elo, %r_b0;", "mov.u32 %r_ehi, %r_b1;"].map(String::from));
-            } else {
-                body.extend(["min.s32 %r_elo, %r_elo, %r_b0;", "max.s32 %r_ehi, %r_ehi, %r_b1;"].map(String::from));
-            }
-        }
+        emit_cta_minmax_bounds(
+            &mut body,
+            &[("%r_qlo", "%r_qhi"), ("%r_klo", "%r_khi"), ("%r_elo", "%r_ehi")],
+            bounds,
+        );
         // Some live query, some live key, and their bounds meet.
-        body.extend([
-            "setp.le.s32 %p_meet, %r_qlo, %r_qhi;".into(),
-            "setp.le.s32 %p_t, %r_klo, %r_khi;".into(),
-            "and.pred %p_meet, %p_meet, %p_t;".into(),
-            "setp.le.s32 %p_t, %r_qlo, %r_khi;".into(),
-            "and.pred %p_meet, %p_meet, %p_t;".into(),
-            "setp.le.s32 %p_t, %r_klo, %r_qhi;".into(),
-            "and.pred %p_meet, %p_meet, %p_t;".into(),
-            "@!%p_meet bra L_ZERO;".into(),
-        ]);
+        emit_doc_bounds_meet(&mut body, ("%r_qlo", "%r_qhi"), ("%r_klo", "%r_khi"), "L_ZERO");
     } else {
-        for delta in [16, 8, 4, 2, 1] {
-            for (reg, op) in [("%r_elo", "min"), ("%r_ehi", "max")] {
-                body.extend([
-                    format!("shfl.sync.bfly.b32 %r_t, {reg}, {delta}, 31, 0xffffffff;"),
-                    format!("{op}.s32 {reg}, {reg}, %r_t;"),
-                ]);
-            }
-        }
-        body.extend([
-            "and.b32 %r_t, %r_tid, 31;".into(),
-            "setp.eq.u32 %p_lead, %r_t, 0;".into(),
-            "shr.u32 %r_t, %r_tid, 5;".into(),
-            "shl.b32 %r_b0, %r_t, 3;".into(),
-            "add.u32 %r_b0, %r_b0, %r_sm;".into(),
-            format!("@%p_lead st.shared.v2.u32 [%r_b0+{ebounds}], {{%r_elo, %r_ehi}};"),
-            "bar.sync 0;".into(),
-        ]);
-        for warp in 0..THREADS / 32 {
-            body.push(format!("ld.shared.v2.u32 {{%r_b0, %r_b1}}, [%r_sm+{}];", ebounds + warp * 8));
-            if warp == 0 {
-                body.extend(["mov.u32 %r_elo, %r_b0;", "mov.u32 %r_ehi, %r_b1;"].map(String::from));
-            } else {
-                body.extend(["min.s32 %r_elo, %r_elo, %r_b0;", "max.s32 %r_ehi, %r_ehi, %r_b1;"].map(String::from));
-            }
-        }
+        emit_cta_minmax_bounds(&mut body, &[("%r_elo", "%r_ehi")], bounds);
     }
     // Stage `chosen[q_tile..+64, e_lo..=e_hi]` coalesced into padded SMEM when valid entries span `<= 256` bytes.
     let chosen_off = spec.chosen_off();
@@ -557,6 +608,9 @@ pub fn emit_packed_bits_ptx_with_facts(
         format!("mad.lo.u32 %r_qsm, %r_ql, {CHOSEN_STRIDE}, %r_cs;"),
         "mov.u32 %r_pe, 0xFFFFFFFF; mov.u32 %r_pc, 0;".into(),
     ]);
+    if spec.documents {
+        emit_query_doc_in_key_bounds(&mut body, ("%r_klo", "%r_khi"), "L_ZERO");
+    }
     for nth in 0..THREAD_WORDS {
         let label = format!("L_BIT{nth}");
         body.extend([
@@ -670,10 +724,15 @@ impl PackedSlotBitsSpec {
     fn words(self) -> u32 {
         self.keys.div_ceil(32)
     }
+
+    /// Cooperative SMEM: `BLOCK_KEYS` key document IDs (`1024 B`) plus 4-warp `[qlo, qhi, dlo, dhi]` bounds (`64 B`).
+    fn smem_bytes(self) -> u32 {
+        BLOCK_KEYS * 4 + (THREADS / 32) * 16
+    }
 }
 
-/// Plans `spec` on `facts` (`packing_plan`): each thread finds where its query's slots enter and leave its 128 keys by
-/// two binary searches, and needs no shared memory.
+/// Plans `spec` on `facts` (`packing_plan`): cooperates to stage the block's 256 key document IDs in `1 KiB` of
+/// shared memory with CTA-wide document-interval rejection, then binary-searches each surviving query's kept slots.
 pub fn plan_packed_slot_bits_with_facts(
     spec: PackedSlotBitsSpec,
     facts: NvidiaTargetFacts,
@@ -693,7 +752,7 @@ pub fn plan_packed_slot_bits_with_facts(
         ("p_qid", fixed_buffer(BufferDType::S32, &[rows, queries])),
         ("p_kid", fixed_buffer(BufferDType::S32, &[rows, keys])),
     ];
-    packing_plan((spec.target_sm, spec.uses_pdl), kernel_name, operands, (rows, queries, spec.words()), 0, facts)
+    packing_plan((spec.target_sm, spec.uses_pdl), kernel_name, operands, (rows, queries, spec.words()), spec.smem_bytes(), facts)
 }
 
 pub fn emit_packed_slot_bits_ptx(spec: PackedSlotBitsSpec) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
@@ -701,9 +760,9 @@ pub fn emit_packed_slot_bits_ptx(spec: PackedSlotBitsSpec) -> Result<GeneratedKe
     emit_packed_slot_bits_ptx_with_facts(spec, facts)
 }
 
-/// Emits `spec` on `facts`: each thread takes its query's first `count` slots between the bounds of its 128 keys,
-/// found by binary search, and sets each one's bit in the one of its four words it falls in where its key's document
-/// is its query's.
+/// Emits `spec` on `facts`: cooperatively stages the CTA's 256 key document IDs into `1 KiB` shared memory,
+/// skips disjoint-document CTAs and queries before touching `slots`, tightens `L_HIGH` from `L_LOW`'s result
+/// (peeking `slots[ilo]` to skip empty intersections), and reads `key_docs` from shared memory inside `L_SLOT`.
 pub fn emit_packed_slot_bits_ptx_with_facts(
     spec: PackedSlotBitsSpec,
     facts: NvidiaTargetFacts,
@@ -711,11 +770,39 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
     let planned = plan_packed_slot_bits_with_facts(spec, facts)?;
     let PackedSlotBitsSpec { queries, kept, keys, .. } = spec;
     let words = spec.words();
-    let mut body: Vec<String> = Vec::with_capacity(192);
+    let mut body: Vec<String> = Vec::with_capacity(256);
     let pointers = [("%rd_slots", "p_slots"), ("%rd_count", "p_count"), ("%rd_qid", "p_qid"), ("%rd_kid", "p_kid"), ("%rd_out", "p_out")];
     emit_preamble(&mut body, &pointers, queries, spec.uses_pdl);
     body.extend([
-        // The thread's keys `[%r_klo, %r_khi)`, its query's live slots and document.
+        "mov.u64 %rd_smem, smem_bits;".into(),
+        "cvt.u32.u64 %r_sm, %rd_smem;".into(),
+        "cvt.u64.u32 %rd_krow, %r_row;".into(),
+        format!("mul.lo.u64 %rd_krow, %rd_krow, {};", u64::from(keys) * 4),
+        "add.u64 %rd_krow, %rd_kid, %rd_krow;".into(),
+    ]);
+    // Cooperatively load the CTA's 256 key document IDs into SMEM (`[0..1024)`) and bound non-zero key docs.
+    for nth in 0..BLOCK_KEYS / THREADS {
+        let local = nth * THREADS;
+        body.extend([
+            format!("add.u32 %r_k, %r_tid, {local};"),
+            "add.u32 %r_kg, %r_key0, %r_k;".into(),
+            format!("setp.lt.u32 %p_k, %r_kg, {keys};"),
+            "mov.u32 %r_kid, 0;".into(),
+            "mul.wide.u32 %rd_t, %r_kg, 4;".into(),
+            "add.u64 %rd_ptr, %rd_krow, %rd_t;".into(),
+            "@%p_k ld.global.u32 %r_kid, [%rd_ptr];".into(),
+            "shl.b32 %r_ka, %r_k, 2;".into(),
+            "add.u32 %r_ka, %r_ka, %r_sm;".into(),
+            "st.shared.u32 [%r_ka], %r_kid;".into(),
+            "setp.ne.u32 %p_live, %r_kid, 0;".into(),
+            "selp.b32 %r_t, %r_kid, 0x7FFFFFFF, %p_live;".into(),
+            if nth == 0 { "mov.u32 %r_dlo, %r_t;".into() } else { "min.s32 %r_dlo, %r_dlo, %r_t;".into() },
+            "selp.b32 %r_t, %r_kid, 0x80000000, %p_live;".into(),
+            if nth == 0 { "mov.u32 %r_dhi, %r_t;".into() } else { "max.s32 %r_dhi, %r_dhi, %r_t;".into() },
+        ]);
+    }
+    body.extend([
+        // The thread's keys `[%r_klo, %r_khi)`, its query's live slot count and document ID.
         format!("mad.lo.u32 %r_klo, %r_half, {}, %r_key0;", THREAD_WORDS * 32),
         format!("add.u32 %r_khi, %r_klo, {};", THREAD_WORDS * 32),
         format!("min.u32 %r_khi, %r_khi, {keys};"),
@@ -728,39 +815,58 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
         "@%p_held ld.global.u32 %r_qid, [%rd_ptr];".into(),
         format!("min.s32 %r_cnt, %r_cnt, {kept};"),
         "max.s32 %r_cnt, %r_cnt, 0;".into(),
+        "setp.ne.u32 %p_live, %r_qid, 0;".into(),
+        "selp.b32 %r_qlo, %r_qid, 0x7FFFFFFF, %p_live;".into(),
+        "selp.b32 %r_qhi, %r_qid, 0x80000000, %p_live;".into(),
+    ]);
+    emit_cta_minmax_bounds(&mut body, &[("%r_qlo", "%r_qhi"), ("%r_dlo", "%r_dhi")], BLOCK_KEYS * 4);
+    emit_doc_bounds_meet(&mut body, ("%r_qlo", "%r_qhi"), ("%r_dlo", "%r_dhi"), "L_ZERO");
+    emit_query_doc_in_key_bounds(&mut body, ("%r_dlo", "%r_dhi"), "L_ZERO");
+    body.extend([
+        "setp.eq.u32 %p_t, %r_cnt, 0;".into(),
+        "@%p_t bra L_ZERO;".into(),
+        "setp.ge.u32 %p_t, %r_klo, %r_khi;".into(),
+        "@%p_t bra L_ZERO;".into(),
         format!("mul.lo.u64 %rd_t, %rd_rq, {};", u64::from(kept) * 4),
         "add.u64 %rd_srow, %rd_slots, %rd_t;".into(),
-        "cvt.u64.u32 %rd_krow, %r_row;".into(),
-        format!("mul.lo.u64 %rd_krow, %rd_krow, {};", u64::from(keys) * 4),
-        "add.u64 %rd_krow, %rd_kid, %rd_krow;".into(),
     ]);
-    // The first of the live slots not below `target`, in as many halvings as `kept` has bits.
+    // Lower-bound binary search over `[lo_init, %r_cnt)` for `target`, exiting as soon as `%r_lo == %r_hi`.
     let steps = u32::BITS - kept.leading_zeros();
-    for (target, found, label) in [("%r_klo", "%r_ilo", "L_LOW"), ("%r_khi", "%r_ihi", "L_HIGH")] {
+    let emit_bsearch = |body: &mut Vec<String>, lo_init: &str, target: &str, found: &str, label: &str| {
         body.extend([
-            "mov.u32 %r_lo, 0;".into(),
+            lo_init.to_string(),
             "mov.u32 %r_hi, %r_cnt;".into(),
             "mov.u32 %r_step, 0;".into(),
             format!("{label}:"),
             "setp.lt.u32 %p_act, %r_lo, %r_hi;".into(),
+            format!("@!%p_act bra {label}_DONE;"),
             "add.u32 %r_mid, %r_lo, %r_hi;".into(),
             "shr.u32 %r_mid, %r_mid, 1;".into(),
             "mul.wide.u32 %rd_t, %r_mid, 4;".into(),
             "add.u64 %rd_ptr, %rd_srow, %rd_t;".into(),
-            "mov.u32 %r_v, 0;".into(),
-            "@%p_act ld.global.u32 %r_v, [%rd_ptr];".into(),
+            "ld.global.u32 %r_v, [%rd_ptr];".into(),
             format!("setp.lt.s32 %p_less, %r_v, {target};"),
-            "and.pred %p_up, %p_act, %p_less;".into(),
-            "not.pred %p_less, %p_less;".into(),
-            "and.pred %p_down, %p_act, %p_less;".into(),
-            "@%p_up add.u32 %r_lo, %r_mid, 1;".into(),
-            "@%p_down mov.u32 %r_hi, %r_mid;".into(),
+            "@%p_less add.u32 %r_lo, %r_mid, 1;".into(),
+            "@!%p_less mov.u32 %r_hi, %r_mid;".into(),
             "add.u32 %r_step, %r_step, 1;".into(),
             format!("setp.lt.u32 %p_t, %r_step, {steps};"),
             format!("@%p_t bra {label};"),
+            format!("{label}_DONE:"),
             format!("mov.u32 {found}, %r_lo;"),
         ]);
-    }
+    };
+    emit_bsearch(&mut body, "mov.u32 %r_lo, 0;", "%r_klo", "%r_ilo", "L_LOW");
+    body.extend([
+        "setp.ge.u32 %p_t, %r_ilo, %r_cnt;".into(),
+        "@%p_t bra L_ZERO;".into(),
+        // Peek `slots[%r_ilo]`: since slots are ascending, `slots[ilo] >= khi` proves zero slots in `[klo, khi)`.
+        "mul.wide.u32 %rd_t, %r_ilo, 4;".into(),
+        "add.u64 %rd_ptr, %rd_srow, %rd_t;".into(),
+        "ld.global.u32 %r_v, [%rd_ptr];".into(),
+        "setp.ge.s32 %p_t, %r_v, %r_khi;".into(),
+        "@%p_t bra L_ZERO;".into(),
+    ]);
+    emit_bsearch(&mut body, "add.u32 %r_lo, %r_ilo, 1;", "%r_khi", "%r_ihi", "L_HIGH");
     body.extend((0..THREAD_WORDS).map(|nth| format!("mov.u32 %r_acc{nth}, 0;")));
     body.extend([
         "mov.u32 %r_i, %r_ilo;".into(),
@@ -774,9 +880,10 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
         "setp.lt.s32 %p_t, %r_v, %r_khi;".into(),
         "and.pred %p_live, %p_live, %p_t;".into(),
         "mov.u32 %r_kid, 0;".into(),
-        "mul.wide.u32 %rd_t, %r_v, 4;".into(),
-        "add.u64 %rd_ptr, %rd_krow, %rd_t;".into(),
-        "@%p_live ld.global.u32 %r_kid, [%rd_ptr];".into(),
+        "sub.u32 %r_ka, %r_v, %r_key0;".into(),
+        "shl.b32 %r_ka, %r_ka, 2;".into(),
+        "add.u32 %r_ka, %r_ka, %r_sm;".into(),
+        "@%p_live ld.shared.u32 %r_kid, [%r_ka];".into(),
         "setp.eq.s32 %p_t, %r_kid, %r_qid;".into(),
         "and.pred %p_live, %p_live, %p_t;".into(),
         "setp.ne.u32 %p_t, %r_kid, 0;".into(),
@@ -799,23 +906,28 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
     for nth in 0..THREAD_WORDS {
         emit_store(&mut body, (nth, &format!("%r_acc{nth}")), (queries, words));
     }
-    body.push("ret;".into());
+    body.extend(["bra L_END;".into(), "L_ZERO:".into(), "mov.u32 %r_acc0, 0;".into()]);
+    for nth in 0..THREAD_WORDS {
+        emit_store(&mut body, (nth, "%r_acc0"), (queries, words));
+    }
+    body.extend(["L_END:".into(), "ret;".into()]);
     let accumulators: Vec<String> = (0..THREAD_WORDS).map(|nth| format!("%r_acc{nth}")).collect();
     let mut words_own = vec![
-        "%r_klo", "%r_khi", "%r_cnt", "%r_qid", "%r_lo", "%r_hi", "%r_step", "%r_mid", "%r_v", "%r_ilo", "%r_ihi", "%r_i",
-        "%r_kid", "%r_rel", "%r_bit", "%r_one",
+        "%r_k", "%r_kg", "%r_ka", "%r_sm", "%r_klo", "%r_khi", "%r_qlo", "%r_qhi", "%r_dlo", "%r_dhi", "%r_t",
+        "%r_b0", "%r_b1", "%r_b2", "%r_b3", "%r_cnt", "%r_qid", "%r_lo", "%r_hi", "%r_step", "%r_mid", "%r_v",
+        "%r_ilo", "%r_ihi", "%r_i", "%r_kid", "%r_rel", "%r_bit", "%r_one",
     ];
     words_own.extend(accumulators.iter().map(String::as_str));
     let reg_decls = packing_registers((
-        &["%p_act", "%p_less", "%p_up", "%p_down", "%p_live"],
+        &["%p_k", "%p_live", "%p_lead", "%p_meet", "%p_act", "%p_less"],
         &words_own,
-        &["%rd_slots", "%rd_count", "%rd_qid", "%rd_kid", "%rd_srow", "%rd_krow"],
+        &["%rd_slots", "%rd_count", "%rd_qid", "%rd_kid", "%rd_srow", "%rd_krow", "%rd_smem"],
     ));
     let kernel = PtxKernel {
         name: planned.kernel_name.clone(),
         params: planned.params.clone(),
         directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
-        extern_shared_sym: None,
+        extern_shared_sym: Some("smem_bits".into()),
         reg_decls,
         body: body.into(),
     };
@@ -944,21 +1056,41 @@ mod tests {
     }
 
     /// Every bit is a live slot's of its query's document, on every target: counts past the slots and below 0, slots
-    /// past the keys, and keys that fill no whole word.
+    /// past the keys, keys that fill no whole word, disjoint-document CTAs, per-query document skips, peek-skipped
+    /// empty intervals, and single-slot hits at `ilo + 1 == count`.
     #[test]
     fn every_bit_is_a_live_slots() {
         let (rows, queries, kept, keys) = (2u32, 70u32, 20u32, 330u32);
         let n = |count: u32| count as usize;
-        // Each query's slots ascending, 0 to 400 apart by 1 to 39.
-        let slots: Vec<i32> = (0..n(rows * queries))
+        // Row 0: mixed docs, ascending slots 0..400, counts -3..22, single-slot and empty-interval edge cases.
+        // Row 1: disjoint docs on CTA block 0 (queries doc 3, keys[0..256] doc 1) + doc-3 keys in block 1 (`256..330`),
+        // exercising both CTA-level `L_ZERO` fast-exit and SMEM key-doc matching across partial tail blocks.
+        let mut slots: Vec<i32> = (0..n(rows * queries))
             .flat_map(|q| (0..kept as usize).scan(q % 7, move |at, nth| {
                 *at += 1 + (q * 11 + nth * 17) % 39;
                 Some(*at as i32)
             }))
             .collect();
-        let count: Vec<i32> = (0..n(rows * queries)).map(|q| (q % 26) as i32 - 3).collect();
-        let qids: Vec<i32> = (0..n(rows * queries)).map(|q| (q / 15 % 4) as i32).collect();
-        let kids: Vec<i32> = (0..n(rows * keys)).map(|k| (k / 70 % 4) as i32).collect();
+        let mut count: Vec<i32> = (0..n(rows * queries)).map(|q| (q % 26) as i32 - 3).collect();
+        let mut qids: Vec<i32> = (0..n(rows * queries)).map(|q| (q / 15 % 4) as i32).collect();
+        let mut kids: Vec<i32> = (0..n(rows * keys)).map(|k| (k / 70 % 4) as i32).collect();
+        // Force row 0 query 1 to hit exactly 1 slot at `ilo + 1 == count` (`slot[0] = 5`) and query 2 to peek-skip (`slot[0] = 200`).
+        slots[n(kept)] = 5;
+        count[1] = 1;
+        qids[1] = kids[5].max(1);
+        kids[5] = qids[1];
+        slots[2 * n(kept)] = 200;
+        count[2] = 1;
+        qids[2] = kids[200].max(1);
+        kids[200] = qids[2];
+        // Force row 1 block 0 (`keys[0..256]`) completely disjoint from row 1 queries (`qid=3` vs `kid=1`),
+        // while `keys[256..330]` holds doc 3 (with doc 0 padding at `300..310`).
+        for q in 0..n(queries) {
+            qids[n(queries) + q] = if q == 5 { 0 } else { 3 };
+        }
+        for k in 0..n(keys) {
+            kids[n(keys) + k] = if k < 256 { 1 } else if (300..310).contains(&k) { 0 } else { 3 };
+        }
         for target_sm in TARGETS {
             let spec = PackedSlotBitsSpec { target_sm, rows, queries, kept, keys, uses_pdl: false };
             let kernel = emit_packed_slot_bits_ptx(spec).unwrap_or_else(|e| panic!("{spec:?}: {e}"));
