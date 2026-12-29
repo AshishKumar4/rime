@@ -932,7 +932,7 @@ impl Kernel {
         let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
             return Ok(None);
         };
-        let fold_syrk = matches!(node.op, Op::Dot(_));
+        let hint = if matches!(node.op, Op::Dot(_)) { FoldHint::SyrkDot } else { FoldHint::None };
         let pick_wanted = |n: &Node| syrk_wanted(program, n).or_else(|| wanted(program, n));
         let Some(wide_wanted) = pick_wanted(node) else {
             return Ok(None);
@@ -960,7 +960,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(wide_plan)
-                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan, fold_syrk)?
+                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan, hint)?
             {
                 return Ok(false);
             }
@@ -970,7 +970,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(narrow_plan)
-                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan, fold_syrk)?
+                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan, hint)?
             {
                 return Ok(false);
             }
@@ -1042,6 +1042,10 @@ impl Kernel {
             let Stage4RowsPlan::RowNorm { spec, backward: false, opts, .. } = decoded else {
                 return Ok(false);
             };
+            let explicit_threads = request
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "threads_per_block" && !matches!(v, AttrValue::I64(0)));
             return Ok(spec.kind == RowNormKind::RmsNorm
                 && spec.residual == ResidualMode::None
                 && spec.gate_form == GateForm::None
@@ -1049,7 +1053,7 @@ impl Kernel {
                 && !spec.has_bias
                 && !spec.accurate
                 && !spec.uses_pdl
-                && spec.threads_per_block == 0
+                && !explicit_threads
                 && spec.weight_period <= 1
                 && !opts.has_total
                 && !opts.stat_is_inv
@@ -1466,7 +1470,7 @@ fn replay_keeps_unordered_products_at_their_first_execution() {
             attrs: vec![("requested_splits".into(), AttrValue::I64(4))],
             has_inplace_accumulator: false,
         };
-        let Found::Kernel(kernel) = Kernel::planned(request, false).unwrap() else { panic!("requested split product was lost") };
+        let Found::Kernel(kernel) = Kernel::planned(request, FoldHint::None).unwrap() else { panic!("requested split product was lost") };
         assert!(!kernel.repeatable());
     }
 }
@@ -1511,7 +1515,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         tensor(Dtype::F32, &[2, 2, 2, 128, 128]), tensor(Dtype::F32, &[2, 2, 128, 128]), tokens(128),
     ];
     let launched_kernel = |req: &RegionPlanRequest| {
-        let Found::Kernel(kernel) = Kernel::planned(req.clone(), false).unwrap() else { panic!("missing walk") };
+        let Found::Kernel(kernel) = Kernel::planned(req.clone(), FoldHint::None).unwrap() else { panic!("missing walk") };
         kernel
     };
     let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);
