@@ -38,18 +38,7 @@ pub unsafe extern "C" fn rime_xla_plan_region(
     out_err: *mut RimeXlaBuf,
 ) -> i32 {
     // SAFETY: Caller meets the C ABI safety contract documented above.
-    unsafe {
-        dispatch_c_api(
-            req_ptr,
-            req_len,
-            MAX_FFI_SLICE_BYTES,
-            out_plan,
-            out_err,
-            "out_plan is null",
-            "internal panic inside rime_xla_plan_region",
-            |req_bytes| planned(req_bytes, plan_region),
-        )
-    }
+    unsafe { dispatch_plan_call(plan_region, req_ptr, req_len, out_plan, out_err) }
 }
 
 /// Plans one region as a host with no kernels but Rime's does ([`plan_region_standalone`]): a region
@@ -66,6 +55,22 @@ pub unsafe extern "C" fn rime_xla_plan_region_standalone(
     out_err: *mut RimeXlaBuf,
 ) -> i32 {
     // SAFETY: Caller meets the C ABI safety contract documented above.
+    unsafe { dispatch_plan_call(plan_region_standalone, req_ptr, req_len, out_plan, out_err) }
+}
+
+/// Plans one encoded [`RegionPlanRequest`] by `plan`, its [`RegionPlanResponse`](crate::wire::RegionPlanResponse)
+/// encoded into `out_plan`.
+///
+/// # Safety
+/// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
+unsafe fn dispatch_plan_call(
+    plan: fn(&RegionPlanRequest) -> Result<PlanOutcome, XlaError>,
+    req_ptr: *const u8,
+    req_len: usize,
+    out_plan: *mut RimeXlaBuf,
+    out_err: *mut RimeXlaBuf,
+) -> i32 {
+    // SAFETY: The caller meets this function's contract, `dispatch_c_api`'s own.
     unsafe {
         dispatch_c_api(
             req_ptr,
@@ -74,28 +79,30 @@ pub unsafe extern "C" fn rime_xla_plan_region_standalone(
             out_plan,
             out_err,
             "out_plan is null",
-            "internal panic inside rime_xla_plan_region_standalone",
-            |req_bytes| planned(req_bytes, plan_region_standalone),
+            "internal panic planning a region",
+            |req_bytes| {
+                let req = match RegionPlanRequest::decode(req_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return DispatchOutcome::Error(
+                            RimeXlaErrorStatus::InvalidInput,
+                            err.to_string(),
+                        );
+                    }
+                };
+                match plan(&req) {
+                    Ok(PlanOutcome::Accepted(resp)) => match resp.encode() {
+                        Ok(encoded) => DispatchOutcome::Ok(encoded),
+                        Err(err) => DispatchOutcome::Error(
+                            RimeXlaErrorStatus::CompileFailed,
+                            err.to_string(),
+                        ),
+                    },
+                    Ok(PlanOutcome::Declined(reason)) => DispatchOutcome::Declined(reason),
+                    Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
+                }
+            },
         )
-    }
-}
-
-/// The outcome of `plan` over an encoded [`RegionPlanRequest`], its plan encoded.
-fn planned(
-    req_bytes: &[u8],
-    plan: fn(&RegionPlanRequest) -> Result<PlanOutcome, XlaError>,
-) -> DispatchOutcome {
-    let req = match RegionPlanRequest::decode(req_bytes) {
-        Ok(req) => req,
-        Err(err) => return DispatchOutcome::Error(RimeXlaErrorStatus::InvalidInput, err.to_string()),
-    };
-    match plan(&req) {
-        Ok(PlanOutcome::Accepted(resp)) => match resp.encode() {
-            Ok(encoded) => DispatchOutcome::Ok(encoded),
-            Err(err) => DispatchOutcome::Error(RimeXlaErrorStatus::CompileFailed, err.to_string()),
-        },
-        Ok(PlanOutcome::Declined(reason)) => DispatchOutcome::Declined(reason),
-        Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
     }
 }
 
