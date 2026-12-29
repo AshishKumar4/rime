@@ -3323,3 +3323,124 @@ fn tiled_smem_transpose_covers_aligned_odd_batched_fused_and_negative_controls()
         assert_eq!(k.formal_abi.smem_bytes, 0);
     }
 }
+
+#[test]
+fn vectorized_half_stores_pack_with_x2_narrow_and_eliminate_triple_round() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+
+    let count_op = |kernel: &GeneratedKernel, want: ScalarOp| -> usize {
+        kernel
+            .module
+            .kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if *op == want))
+            .count()
+    };
+
+    // 1. Vectorized `Convert(F32 -> Bf16|F16)` across 512 elements emits 4 packed `cvt.rn.*x2.f32`
+    //    instructions per 8-element vector store with 0 redundant widen round-trips and exact parity
+    //    across signed zeros, subnormals, overflow, inf, and NaN.
+    let n = 512u64;
+    let src_f32: Vec<f32> = (0..n as usize)
+        .map(|i| match i {
+            0 => 0.0,
+            1 => -0.0,
+            2 => f32::INFINITY,
+            3 => f32::NEG_INFINITY,
+            4 => f32::NAN,
+            5 => 1.0 + 2f32.powi(-8), // BF16 tie-to-even boundary
+            6 => 1.0 + 2f32.powi(-11), // F16 tie-to-even boundary
+            7 => 70000.0, // F16 overflow -> inf, BF16 finite
+            8 => 2f32.powi(-24), // F16 smallest subnormal
+            _ => ((i * 37) % 199) as f32 * 0.125 - 12.0,
+        })
+        .collect();
+    let src_bytes = floats(&src_f32);
+    for (ty, pair_op, scalar_op, widen_op, oracle) in [
+        (
+            Ty::Bf16,
+            ScalarOp::CvtBf16x2F32,
+            ScalarOp::CvtBf16F32,
+            ScalarOp::CvtF32Bf16,
+            f32_to_bf16 as fn(f32) -> u16,
+        ),
+        (
+            Ty::F16,
+            ScalarOp::CvtF16x2F32,
+            ScalarOp::CvtF16F32,
+            ScalarOp::CvtF32F16,
+            f32_to_f16 as fn(f32) -> u16,
+        ),
+    ] {
+        let loops = one(
+            vec![buffer(Ty::F32, n)],
+            buffer(ty, n),
+            each(&[n], vec![load(0, Index::dim(0)), Node::Convert(ty, 0)]),
+        );
+        let k = emit(&loops, TargetSm::Sm103a).expect("emit vectorized half cast");
+        assert_eq!(count_op(&k, pair_op), 4, "{ty:?} 8-wide cast must use 4 packed x2 narrows");
+        assert_eq!(count_op(&k, scalar_op), 1, "{ty:?} only unaligned scalar loop uses 1 scalar narrow");
+        assert_eq!(count_op(&k, widen_op), 0, "{ty:?} cast must have 0 redundant widen round-trips");
+
+        for shift in [0u64, 2, 4, 8] {
+            let out = halves(&run_shifted(&loops, std::slice::from_ref(&src_bytes), &[0, shift])[0]);
+            for (&x, y) in src_f32.iter().zip(out) {
+                let want = oracle(x);
+                if x.is_nan() {
+                    assert!(
+                        if ty == Ty::Bf16 { (y & 0x7fff) > 0x7f80 } else { (y & 0x7fff) > 0x7c00 },
+                        "{ty:?} shift={shift} NaN expected, got {y:#06x}"
+                    );
+                } else {
+                    assert_eq!(y, want, "{ty:?} shift={shift} x={x} ({:#010x})", x.to_bits());
+                }
+            }
+        }
+
+        // 2. Axis-invariant scalar broadcast cast collapses to 1 packed `cvt.rn.*x2.f32`.
+        let bcast = one(
+            vec![buffer(Ty::F32, 1)],
+            buffer(ty, n),
+            each(&[n], vec![load(0, Index::default()), Node::Convert(ty, 0)]),
+        );
+        let kb = emit(&bcast, TargetSm::Sm103a).expect("emit broadcast half cast");
+        assert_eq!(count_op(&kb, pair_op), 1, "{ty:?} broadcast fill collapses to 1 x2 narrow");
+        let b_out = halves(&run(&bcast, &[floats(&[-3.25])], 0)[0]);
+        assert!(b_out.iter().all(|&v| v == oracle(-3.25)));
+
+        // 3. Exclusive vectorized in-place `y += x` on BF16/F16 packs with `cvt.rn.*x2.f32`.
+        let mut part = each(&[n], vec![load(0, Index::dim(0))]);
+        part.stores[0].by = Some(Binary::Add);
+        part.stores[0].unique = true;
+        let rmw = Loops {
+            inputs: vec![buffer(ty, n), buffer(ty, n)],
+            outputs: vec![buffer(ty, n)],
+            parts: vec![part],
+            in_place: vec![(0, 1)],
+            scalars: Vec::new(),
+        };
+        let kr = emit(&rmw, TargetSm::Sm103a).expect("emit exclusive half add");
+        assert_eq!(count_op(&kr, pair_op), 4, "{ty:?} exclusive 8-wide += must pack with 4 x2 narrows");
+        let a_h: Vec<u16> = (0..n as usize).map(|i| oracle((i % 17) as f32 * 0.5 - 4.0)).collect();
+        let b_h: Vec<u16> = (0..n as usize).map(|i| oracle((i % 13) as f32 * 0.25 + 1.0)).collect();
+        let decode = |bits: u16| {
+            if ty == Ty::Bf16 { f32::from_bits(u32::from(bits) << 16) } else { f16_to_f32(bits) }
+        };
+        let want_rmw: Vec<u16> = a_h.iter().zip(&b_h).map(|(&a, &b)| oracle(decode(b) + decode(a))).collect();
+        let a_b: Vec<u8> = a_h.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_b: Vec<u8> = b_h.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let got_rmw = halves(&run(&rmw, &[a_b, b_b], 0)[0]);
+        assert_eq!(got_rmw, want_rmw, "{ty:?} exclusive in-place += parity");
+
+        // 4. Raw copy (`Load -> Store`) must still bypass `cvt.rn.*x2.f32` to preserve signaling NaNs.
+        let copy = one(vec![buffer(ty, n)], buffer(ty, n), each(&[n], vec![load(0, Index::dim(0))]));
+        let kc = emit(&copy, TargetSm::Sm103a).expect("emit raw half copy");
+        assert_eq!(count_op(&kc, pair_op), 0, "{ty:?} raw copy must not round through x2 narrow");
+        let snan = if ty == Ty::Bf16 { 0x7f81u16 } else { 0x7c01u16 };
+        let raw_in: Vec<u8> = (0..n as usize).flat_map(|i| if i % 5 == 0 { snan } else { oracle(i as f32) }.to_le_bytes()).collect();
+        assert_eq!(run(&copy, std::slice::from_ref(&raw_in), 0)[0], raw_in, "{ty:?} raw copy preserves sNaN");
+    }
+}

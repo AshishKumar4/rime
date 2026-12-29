@@ -2176,6 +2176,53 @@ impl<'a> Body<'a> {
         if ty == Ty::Pred { self.out.op(Bank::B32, "selp.b32", &["1", "0", &val]) } else { val }
     }
 
+    /// Whether `node` (of 16-bit float type) carries raw bits directly without F32 arithmetic, so
+    /// signaling NaNs and bitcasts must bypass `cvt.rn.{bf16,f16}x2.f32` rounding.
+    fn is_raw_half(&self, node: usize) -> bool {
+        let ty = self.types[node];
+        match &self.part.nodes[node] {
+            Node::Load { .. }
+            | Node::Const(_, _)
+            | Node::Param(_)
+            | Node::Select(_, _, _)
+            | Node::Bitcast(_, _) => true,
+            Node::Convert(_, a) => self.types[*a] == ty,
+            _ => false,
+        }
+    }
+
+    /// Unrounded F32 register for a 16-bit float `node` before narrowing to `ty`, avoiding a
+    /// redundant `cvt.rn.{bf16,f16}.f32` + `cvt.f32.{bf16,f16}` round-trip when `node` is only
+    /// narrowed straight into memory.
+    fn half_store_f32(&mut self, node: usize, step: u64) -> String {
+        let step = if self.needs[node].axis { step } else { 0 };
+        if let Some(reg) = self.find(&Known::Node(node, step)) {
+            return reg;
+        }
+        let ty = self.types[node];
+        match &self.part.nodes[node] {
+            Node::Convert(_, a) if self.types[*a] == Ty::F32 || (is_half(self.types[*a]) && self.types[*a] != ty) => {
+                self.node(*a, step)
+            }
+            Node::Binary(op, a, b)
+                if matches!(
+                    op,
+                    Binary::Add
+                        | Binary::Subtract
+                        | Binary::Multiply
+                        | Binary::Divide
+                        | Binary::Maximum
+                        | Binary::Minimum
+                ) && !self.part.nodes.iter().any(|other| operands(other).contains(&node))
+                    && self.part.stores.iter().filter(|s| s.of == node).count() <= 1 =>
+            {
+                let (a, b) = (self.node(*a, step), self.node(*b, step));
+                self.out.binary(*op, Ty::F32, &a, &b)
+            }
+            _ => self.node(node, step),
+        }
+    }
+
     fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
         let Store { output, at, of, when, by, unique } = store;
         let ty = self.loops.outputs[*output].ty;
@@ -2199,12 +2246,24 @@ impl<'a> Body<'a> {
             None => (false, 1),
         };
         let tried = atomic.filter(|by| reduction(*by, ty).is_none());
+        let pack_half_pairs =
+            vectors && is_half(ty) && atomic.is_none() && (exclusive.is_some() || !self.is_raw_half(*of));
         let mut step = 0;
         while step < count {
             let elements = if vectors { per } else { 1 };
             let mut values = Vec::with_capacity(elements as usize);
-            for step in step..step + elements {
-                values.push(if exclusive.is_some() { self.node(*of, step) } else { self.bits(ty, *of, step) });
+            if pack_half_pairs && exclusive.is_none() {
+                if !self.needs[*of].axis {
+                    values.push(self.half_store_f32(*of, step));
+                } else {
+                    for s in step..step + elements {
+                        values.push(self.half_store_f32(*of, s));
+                    }
+                }
+            } else {
+                for s in step..step + elements {
+                    values.push(if exclusive.is_some() { self.node(*of, s) } else { self.bits(ty, *of, s) });
+                }
             }
             let (address, offset) = self.address((nth, true), at, (&base, ty.bytes()), step);
             let to = place(&address, offset);
@@ -2224,10 +2283,13 @@ impl<'a> Body<'a> {
                     done = Some(skip);
                 }
                 let old = if vectors { self.load_vector(ty, &to, per) } else { vec![self.load_element(ty, &to)] };
+                let combine_ty = if is_half(ty) { Ty::F32 } else { ty };
                 for (was, value) in old.into_iter().zip(&mut values) {
                     let was = if is_half(ty) { self.out.widen(ty, &was) } else { was };
-                    let new = self.out.binary(by, ty, &was, value);
-                    *value = if is_half(ty) {
+                    let new = self.out.binary(by, combine_ty, &was, value);
+                    *value = if pack_half_pairs {
+                        new
+                    } else if is_half(ty) {
                         self.out.narrow(ty, &new)
                     } else if ty == Ty::Pred {
                         self.out.op(Bank::B32, "selp.b32", &["1", "0", &new])
@@ -2244,7 +2306,16 @@ impl<'a> Body<'a> {
                     format!("red.global.{} {to}, {};", op.text(), values[0])
                 }
             } else if vectors {
-                let words = self.words(ty, &values);
+                let words = if pack_half_pairs {
+                    if exclusive.is_none() && !self.needs[*of].axis {
+                        let word = self.out.narrow_pair(ty, &values[0], &values[0]);
+                        vec![word; (elements / 2) as usize]
+                    } else {
+                        values.chunks_exact(2).map(|pair| self.out.narrow_pair(ty, &pair[0], &pair[1])).collect()
+                    }
+                } else {
+                    self.words(ty, &values)
+                };
                 let bits = if ty.bytes() == 8 { 64 } else { 32 };
                 if words.len() == 1 {
                     format!("st.global.b{bits} {to}, {};", words[0])
@@ -2353,7 +2424,7 @@ impl<'a> Body<'a> {
                 self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
             }
             _ => {
-                let val = self.node(node, step);
+                let val = self.half_store_f32(node, step);
                 self.out.narrow(ty, &val)
             }
         };
