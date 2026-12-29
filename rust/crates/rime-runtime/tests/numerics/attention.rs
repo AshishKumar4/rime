@@ -4594,16 +4594,32 @@ fn blackwell_pair_128x128_single_pass_backward_matches_fp64() {
         assert_near(&format!("pair bwd {tag} dQ"), &values(&mut stream, &dq_buf), &want_dq, 0.05);
         assert_near(&format!("pair bwd {tag} dK"), &got_dk, &want_dk, 0.05);
         assert_near(&format!("pair bwd {tag} dV"), &got_dv, &want_dv, 0.05);
-        if tag == "d128_causal_empty_kv_bhsd" {
-            // Keys 128..192 belong to an empty causal KV cluster (`!%p_acc_kv`) and must overwrite the nonzero sentinels with exact 0.0.
-            assert!(
-                got_dk[128 * hd..192 * hd].iter().all(|&v| v == 0.0),
-                "pair bwd {tag} dK keys 128..192 must overwrite sentinel with exact 0.0"
-            );
-            assert!(
-                got_dv[128 * dv..192 * dv].iter().all(|&v| v == 0.0),
-                "pair bwd {tag} dV keys 128..192 must overwrite sentinel with exact 0.0"
-            );
+        let empty_start = sq.div_ceil(128) * 128;
+        if mask == AttentionMask::Causal && empty_start < skv {
+            // Keys past the last query's 128-token KV cluster belong to empty causal clusters (`!%p_acc_kv`)
+            // and must overwrite the nonzero sentinels with exact 0.0.
+            for bi in 0..b {
+                for hi in 0..hkv {
+                    for ki in empty_start..skv {
+                        let k_off = match layout {
+                            AttentionLayout::Bhsd => ((bi * hkv + hi) * skv + ki) * hd,
+                            AttentionLayout::Bshd => ((bi * skv + ki) * hkv + hi) * hd,
+                        };
+                        let v_off = match layout {
+                            AttentionLayout::Bhsd => ((bi * hkv + hi) * skv + ki) * dv,
+                            AttentionLayout::Bshd => ((bi * skv + ki) * hkv + hi) * dv,
+                        };
+                        assert!(
+                            got_dk[k_off..k_off + hd].iter().all(|&v| v == 0.0),
+                            "pair bwd {tag} dK (b={bi}, h={hi}, k={ki}) must overwrite sentinel with exact 0.0"
+                        );
+                        assert!(
+                            got_dv[v_off..v_off + dv].iter().all(|&v| v == 0.0),
+                            "pair bwd {tag} dV (b={bi}, h={hi}, k={ki}) must overwrite sentinel with exact 0.0"
+                        );
+                    }
+                }
+            }
         }
     }
 

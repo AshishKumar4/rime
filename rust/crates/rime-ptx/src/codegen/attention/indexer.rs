@@ -1064,18 +1064,92 @@ fn emit_stage_tile(
     }
 }
 
-fn emit_out_store(body: &mut Vec<String>, queries: u32, chunk: u32, val: &str) {
+/// Computes the 64-bit global output element pointer `%rd_ptr` for `out[batch, row, lk]`
+/// (omitting the row add when `row_reg` is `None`, i.e. `queries == 1`).
+fn emit_out_addr(body: &mut Vec<String>, queries: u32, chunk: u32, row_reg: Option<&str>, lk_reg: &str) {
+    if let Some(row) = row_reg {
+        body.extend([
+            format!("mul.wide.u32 %rd_row64, %r_batch, {queries};"),
+            format!("cvt.u64.u32 %rd_tmp, {row};"),
+            "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
+            format!("mul.lo.u64 %rd_row64, %rd_row64, {chunk};"),
+        ]);
+    } else {
+        body.push(format!("mul.wide.u32 %rd_row64, %r_batch, {chunk};"));
+    }
     body.extend([
-        format!("mul.wide.u32 %rd_row64, %r_batch, {queries};"),
-        "cvt.u64.u32 %rd_tmp, %r_row;".into(),
-        "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
-        format!("mul.lo.u64 %rd_row64, %rd_row64, {chunk};"),
-        "cvt.u64.u32 %rd_tmp, %r_lk;".into(),
+        format!("cvt.u64.u32 %rd_tmp, {lk_reg};"),
         "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
         "shl.b64 %rd_row64, %rd_row64, 2;".into(),
         "add.u64 %rd_ptr, %rd_out, %rd_row64;".into(),
-        format!("st.global.f32 [%rd_ptr], {val};"),
     ]);
+}
+
+/// Emits Table-139 column-group stores for one output row whose 64-bit base pointer for
+/// column `%r_k0 + %r_col` is already in `%rd_ptr`, vectorizing adjacent column pairs
+/// (`ld.shared.v2.u32` + `st.global.v2.f32`) when `spec.chunk` is even.
+#[allow(clippy::too_many_arguments)]
+fn emit_indexer_table139_row_stores(
+    body: &mut Vec<String>,
+    spec: IndexerScoresSpec,
+    lay: IndexerLayout,
+    smem_base: Option<&str>,
+    groups: u32,
+    reg_base: impl Fn(u32) -> u32,
+    tag: &str,
+) {
+    let vec2_out = spec.chunk.is_multiple_of(2);
+    for g in 0..groups {
+        let base_s = reg_base(g);
+        let col_off = g * 8;
+        if vec2_out {
+            body.extend([
+                format!("add.u32 %r_c, %r_col, {col_off};"),
+                "add.u32 %r_lk, %r_k0, %r_c;".into(),
+                format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
+                format!("@!%p_out bra L_ST2_{tag}_{g};"),
+                "shl.b32 %r_smem, %r_c, 2;".into(),
+            ]);
+            if let Some(sb) = smem_base {
+                body.push(format!("add.u32 %r_smem, %r_smem, {sb};"));
+            }
+            body.extend([
+                format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
+                "ld.shared.v2.u32 {%r_v0, %r_v1}, [%r_smem];".into(),
+                "setp.ne.u32 %p_ok, %r_v0, 0;".into(),
+                format!("mul.f32 %f_out, %f_s{base_s}, %f_scale;"),
+                "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
+                "setp.ne.u32 %p_ok, %r_v1, 0;".into(),
+                format!("mul.f32 %f_out1, %f_s{}, %f_scale;", base_s + 1),
+                "selp.f32 %f_out1, %f_out1, 0f00000000, %p_ok;".into(),
+                format!("st.global.v2.f32 [%rd_ptr + {}], {{%f_out, %f_out1}};", col_off * 4),
+                format!("L_ST2_{tag}_{g}:"),
+            ]);
+        } else {
+            for c_off in 0..2u32 {
+                let s = base_s + c_off;
+                body.extend([
+                    format!("add.u32 %r_c, %r_col, {};", col_off + c_off),
+                    "add.u32 %r_lk, %r_k0, %r_c;".into(),
+                    format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
+                    format!("@!%p_out bra L_ST1_{tag}_{g}_{c_off};"),
+                    "shl.b32 %r_smem, %r_c, 2;".into(),
+                ]);
+                if let Some(sb) = smem_base {
+                    body.push(format!("add.u32 %r_smem, %r_smem, {sb};"));
+                }
+                body.extend([
+                    format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
+                    "ld.shared.u32 %r_valid, [%r_smem];".into(),
+                    "setp.ne.u32 %p_ok, %r_valid, 0;".into(),
+                    format!("mul.f32 %f_out, %f_s{s}, %f_scale;"),
+                    "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
+                    format!("st.global.f32 [%rd_ptr + {}], %f_out;", (col_off + c_off) * 4),
+                    format!("L_ST1_{tag}_{g}_{c_off}:"),
+                ]);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1387,28 +1461,43 @@ fn emit_indexer_prologue(
     body.push("L_META_DONE:".into());
 }
 
-/// Shared early-exit zeroing block for `live`-skipped key blocks (always converged across `lay.threads`).
+/// Shared early-exit zeroing block for `live`-skipped key blocks (always converged across `lay.threads`),
+/// vectorizing to 16B `st.global.v4.f32` (`STG.E.128`) whenever `spec.chunk` is a multiple of 4.
 fn emit_indexer_zero_out(body: &mut Vec<String>, spec: IndexerScoresSpec, lay: IndexerLayout, exit_lbl: &str) {
     let out_rows = if lay.pack_heads { 1 } else { lay.block_m };
-    let z_total = out_rows * lay.block_k;
+    let vec4 = spec.chunk.is_multiple_of(4);
+    let cols_per_row = if vec4 { lay.block_k / 4 } else { lay.block_k };
+    let z_total = out_rows * cols_per_row;
     let z_loop = z_total > lay.threads;
-    body.extend(["L_ZERO_OUT:".into(), "mov.u32 %r_idx, %r_tid;".into()]);
+    body.extend([
+        "L_ZERO_OUT:".into(),
+        "mov.f32 %f_out, 0f00000000;".into(),
+        "mov.u32 %r_idx, %r_tid;".into(),
+    ]);
     if z_loop {
         body.push("L_Z_LOOP:".into());
     }
     if !z_total.is_multiple_of(lay.threads) {
         body.extend([format!("setp.lt.u32 %p_in, %r_idx, {z_total};"), "@!%p_in bra L_Z_NEXT;".into()]);
     }
-    emit_div_rem_const(body, "%r_r", "%r_c", "%r_idx", lay.block_k);
+    emit_div_rem_const(body, "%r_r", "%r_c", "%r_idx", cols_per_row);
+    body.push("add.u32 %r_row, %r_s0, %r_r;".into());
+    if vec4 {
+        body.push("shl.b32 %r_c, %r_c, 2;".into());
+    }
     body.extend([
-        "add.u32 %r_row, %r_s0, %r_r;".into(),
         "add.u32 %r_lk, %r_k0, %r_c;".into(),
         format!("setp.lt.u32 %p_row, %r_row, {};", spec.queries),
         format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
         "and.pred %p_out, %p_out, %p_row;".into(),
         "@!%p_out bra L_Z_NEXT;".into(),
     ]);
-    emit_out_store(body, spec.queries, spec.chunk, "0f00000000");
+    emit_out_addr(body, spec.queries, spec.chunk, Some("%r_row"), "%r_lk");
+    body.push(if vec4 {
+        "st.global.v4.f32 [%rd_ptr], {%f_out, %f_out, %f_out, %f_out};".into()
+    } else {
+        "st.global.f32 [%rd_ptr], %f_out;".into()
+    });
     body.push("L_Z_NEXT:".into());
     if z_loop {
         body.extend([
@@ -2041,15 +2130,8 @@ fn build_blackwell_tcgen05_indexer_kernel(
         format!("setp.lt.u32 %p_row, %r_row, {};", spec.queries),
         "and.pred %p_row, %p_row, %p_active_row;".into(),
         "@!%p_row bra L_CONS_EXIT;".into(),
-        format!("mul.wide.u32 %rd_row64, %r_batch, {};", spec.queries),
-        "cvt.u64.u32 %rd_tmp, %r_row;".into(),
-        "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
-        format!("mul.lo.u64 %rd_row64, %rd_row64, {};", spec.chunk),
-        "cvt.u64.u32 %rd_tmp, %r_k0;".into(),
-        "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
-        "shl.b64 %rd_row64, %rd_row64, 2;".into(),
-        "add.u64 %rd_ptr, %rd_out, %rd_row64;".into(),
     ]);
+    emit_out_addr(&mut body, spec.queries, spec.chunk, Some("%r_row"), "%r_k0");
     let vec4_out = spec.chunk.is_multiple_of(4);
     if vec4_out {
         for q4 in 0..(lay.block_k / 4) {
@@ -2329,65 +2411,23 @@ fn build_hopper_wgmma_indexer_kernel(
         "add.u32 %r_row0, %r_row0, %r_grp;".into(),
         "shl.b32 %r_col, %r_t4, 1;".into(),
     ]);
-    let vec2_out = spec.chunk.is_multiple_of(2);
     for r_half in 0..2u32 {
         body.extend([
             format!("add.u32 %r_row, %r_row0, {};", r_half * 8),
             format!("setp.lt.u32 %p_row, %r_row, {};", spec.queries),
             format!("@!%p_row bra L_HR_DONE_{r_half};"),
-            format!("mul.wide.u32 %rd_row64, %r_batch, {};", spec.queries),
-            "cvt.u64.u32 %rd_tmp, %r_row;".into(),
-            "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
-            format!("mul.lo.u64 %rd_row64, %rd_row64, {};", spec.chunk),
             "add.u32 %r_lk, %r_k0, %r_col;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_lk;".into(),
-            "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
-            "shl.b64 %rd_row64, %rd_row64, 2;".into(),
-            "add.u64 %rd_ptr, %rd_out, %rd_row64;".into(),
         ]);
-        for g in 0..s_groups {
-            let base_s = g * 4 + r_half * 2;
-            let col_off = g * 8;
-            if vec2_out {
-                body.extend([
-                    format!("add.u32 %r_c, %r_col, {col_off};"),
-                    "add.u32 %r_lk, %r_k0, %r_c;".into(),
-                    format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
-                    format!("@!%p_out bra L_ST2_{r_half}_{g};"),
-                    "shl.b32 %r_smem, %r_c, 2;".into(),
-                    "add.u32 %r_smem, %r_smem, %r_smem32;".into(),
-                    format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
-                    "ld.shared.v2.u32 {%r_v0, %r_v1}, [%r_smem];".into(),
-                    "setp.ne.u32 %p_ok, %r_v0, 0;".into(),
-                    format!("mul.f32 %f_out, %f_s{base_s}, %f_scale;"),
-                    "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
-                    "setp.ne.u32 %p_ok, %r_v1, 0;".into(),
-                    format!("mul.f32 %f_out1, %f_s{}, %f_scale;", base_s + 1),
-                    "selp.f32 %f_out1, %f_out1, 0f00000000, %p_ok;".into(),
-                    format!("st.global.v2.f32 [%rd_ptr + {}], {{%f_out, %f_out1}};", col_off * 4),
-                    format!("L_ST2_{r_half}_{g}:"),
-                ]);
-            } else {
-                for c_off in 0..2u32 {
-                    let s = base_s + c_off;
-                    body.extend([
-                        format!("add.u32 %r_c, %r_col, {};", col_off + c_off),
-                        "add.u32 %r_lk, %r_k0, %r_c;".into(),
-                        format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
-                        format!("@!%p_out bra L_ST1_{r_half}_{g}_{c_off};"),
-                        "shl.b32 %r_smem, %r_c, 2;".into(),
-                        "add.u32 %r_smem, %r_smem, %r_smem32;".into(),
-                        format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
-                        "ld.shared.u32 %r_valid, [%r_smem];".into(),
-                        "setp.ne.u32 %p_ok, %r_valid, 0;".into(),
-                        format!("mul.f32 %f_out, %f_s{s}, %f_scale;"),
-                        "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
-                        format!("st.global.f32 [%rd_ptr + {}], %f_out;", (col_off + c_off) * 4),
-                        format!("L_ST1_{r_half}_{g}_{c_off}:"),
-                    ]);
-                }
-            }
-        }
+        emit_out_addr(&mut body, spec.queries, spec.chunk, Some("%r_row"), "%r_lk");
+        emit_indexer_table139_row_stores(
+            &mut body,
+            spec,
+            lay,
+            Some("%r_smem32"),
+            s_groups,
+            |g| g * 4 + r_half * 2,
+            &format!("H_{r_half}"),
+        );
         body.push(format!("L_HR_DONE_{r_half}:"));
     }
     if spec.uses_pdl {
@@ -2679,6 +2719,10 @@ fn emit_indexer_scores_ptx_for_layout(
         }
     }
 
+    body.extend([
+        "shl.b32 %r_col, %r_t4, 1;".into(),
+        format!("mad.lo.u32 %r_col, %r_nw, {}, %r_col;", lay.n_tiles * 8),
+    ]);
     if lay.pack_heads {
         for s in 0..sum_regs {
             for delta in [16u32, 8, 4] {
@@ -2690,65 +2734,35 @@ fn emit_indexer_scores_ptx_for_layout(
                 ]);
             }
         }
-        body.extend(["setp.ne.u32 %p_out, %r_grp, 0;".into(), "@%p_out bra L_EXIT;".into()]);
-        for nt in 0..lay.n_tiles {
-            for c_off in 0..2u32 {
-                let s = nt * 2 + c_off;
-                let tag = format!("P_{nt}_{c_off}");
-                body.extend([
-                    format!("mad.lo.u32 %r_c, %r_nw, {}, {};", lay.n_tiles * 8, nt * 8 + c_off),
-                    "shl.b32 %r_col, %r_t4, 1;".into(),
-                    "add.u32 %r_c, %r_c, %r_col;".into(),
-                    "add.u32 %r_lk, %r_k0, %r_c;".into(),
-                    format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
-                    format!("@!%p_out bra L_ST_{tag};"),
-                    "shl.b32 %r_smem, %r_c, 2;".into(),
-                    format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
-                    "ld.shared.u32 %r_valid, [%r_smem];".into(),
-                    "setp.ne.u32 %p_ok, %r_valid, 0;".into(),
-                    format!("mul.f32 %f_out, %f_s{s}, %f_scale;"),
-                    "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
-                    format!("mul.wide.u32 %rd_row64, %r_batch, {};", spec.chunk),
-                    "cvt.u64.u32 %rd_tmp, %r_lk;".into(),
-                    "add.u64 %rd_row64, %rd_row64, %rd_tmp;".into(),
-                    "shl.b64 %rd_row64, %rd_row64, 2;".into(),
-                    "add.u64 %rd_ptr, %rd_out, %rd_row64;".into(),
-                    "st.global.f32 [%rd_ptr], %f_out;".into(),
-                    format!("L_ST_{tag}:"),
-                ]);
-            }
-        }
+        body.extend([
+            "setp.ne.u32 %p_out, %r_grp, 0;".into(),
+            "@%p_out bra L_EXIT;".into(),
+            "add.u32 %r_lk, %r_k0, %r_col;".into(),
+        ]);
+        emit_out_addr(&mut body, 1, spec.chunk, None, "%r_lk");
+        emit_indexer_table139_row_stores(&mut body, spec, lay, None, lay.n_tiles, |nt| nt * 2, "P");
     } else {
         for mt in 0..lay.m_tiles {
-            for nt in 0..lay.n_tiles {
-                let base_s = (mt * lay.n_tiles + nt) * 4;
-                for r_half in 0..2u32 {
-                    for c_off in 0..2u32 {
-                        let s = base_s + r_half * 2 + c_off;
-                        let tag = format!("G_{mt}_{nt}_{r_half}_{c_off}");
-                        body.extend([
-                            format!("mad.lo.u32 %r_row, %r_mw, {}, {};", lay.m_tiles * 16, mt * 16 + r_half * 8),
-                            "add.u32 %r_row, %r_row, %r_grp;".into(),
-                            "add.u32 %r_row, %r_row, %r_s0;".into(),
-                            format!("mad.lo.u32 %r_c, %r_nw, {}, {};", lay.n_tiles * 8, nt * 8 + c_off),
-                            "shl.b32 %r_col, %r_t4, 1;".into(),
-                            "add.u32 %r_c, %r_c, %r_col;".into(),
-                            "add.u32 %r_lk, %r_k0, %r_c;".into(),
-                            format!("setp.lt.u32 %p_row, %r_row, {};", spec.queries),
-                            format!("setp.lt.u32 %p_out, %r_lk, {};", spec.chunk),
-                            "and.pred %p_out, %p_out, %p_row;".into(),
-                            format!("@!%p_out bra L_ST_{tag};"),
-                            "shl.b32 %r_smem, %r_c, 2;".into(),
-                            format!("add.u32 %r_smem, %r_smem, {};", lay.valid_off),
-                            "ld.shared.u32 %r_valid, [%r_smem];".into(),
-                            "setp.ne.u32 %p_ok, %r_valid, 0;".into(),
-                            format!("mul.f32 %f_out, %f_s{s}, %f_scale;"),
-                            "selp.f32 %f_out, %f_out, 0f00000000, %p_ok;".into(),
-                        ]);
-                        emit_out_store(&mut body, spec.queries, spec.chunk, "%f_out");
-                        body.push(format!("L_ST_{tag}:"));
-                    }
-                }
+            for r_half in 0..2u32 {
+                body.extend([
+                    format!("mad.lo.u32 %r_row, %r_mw, {}, {};", lay.m_tiles * 16, mt * 16 + r_half * 8),
+                    "add.u32 %r_row, %r_row, %r_grp;".into(),
+                    "add.u32 %r_row, %r_row, %r_s0;".into(),
+                    format!("setp.lt.u32 %p_row, %r_row, {};", spec.queries),
+                    format!("@!%p_row bra L_MR_DONE_{mt}_{r_half};"),
+                    "add.u32 %r_lk, %r_k0, %r_col;".into(),
+                ]);
+                emit_out_addr(&mut body, spec.queries, spec.chunk, Some("%r_row"), "%r_lk");
+                emit_indexer_table139_row_stores(
+                    &mut body,
+                    spec,
+                    lay,
+                    None,
+                    lay.n_tiles,
+                    |nt| (mt * lay.n_tiles + nt) * 4 + r_half * 2,
+                    &format!("G_{mt}_{r_half}"),
+                );
+                body.push(format!("L_MR_DONE_{mt}_{r_half}:"));
             }
         }
     }
@@ -2763,7 +2777,7 @@ fn emit_indexer_scores_ptx_for_layout(
         body.push("ret;".into());
     }
 
-    let mut f32_regs: Vec<String> = vec!["%f_scale".into(), "%f_tmp".into(), "%f_out".into()];
+    let mut f32_regs: Vec<String> = vec!["%f_scale".into(), "%f_tmp".into(), "%f_out".into(), "%f_out1".into()];
     f32_regs.extend((0..dot_regs).map(|i| format!("%f_d{i}")));
     f32_regs.extend((0..sum_regs).map(|i| format!("%f_s{i}")));
     let mut reg_decls = vec![
@@ -2778,7 +2792,7 @@ fn emit_indexer_scores_ptx_for_layout(
                 "%r_kblk", "%r_s0", "%r_k0", "%r_off", "%r_live", "%r_idx", "%r_r", "%r_c", "%r_k", "%r_col", "%r_pg",
                 "%r_ipg", "%r_h", "%r_h_pf", "%r_d0", "%r_d_pf", "%r_stage", "%r_kbase", "%r_qbase", "%r_kbase_pf",
                 "%r_qbase_pf", "%r_src", "%r_smem", "%r_sm_r", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
-                "%r_shfl", "%r_valid", "%r_row", "%r_lk", "%r_lm_ar", "%r_lm_ac", "%r_lm_br", "%r_lm_bc",
+                "%r_shfl", "%r_valid", "%r_v0", "%r_v1", "%r_row", "%r_lk", "%r_lm_ar", "%r_lm_ac", "%r_lm_br", "%r_lm_bc",
             ],
         ),
         PtxRegDecl::named(
@@ -2893,6 +2907,8 @@ mod tests {
             ("stream_bf16_d528_l4", TargetSm::Sm89, MmaDType::Bf16, 1, 4, 2, 528, 66, 66, None, false, &[]),
             // Dense S32 negative broadcast offset (`offset=-1, chunk=2`): column 0 must score exact 0.0, column 1 reads key 0.
             ("dense_bf16_neg_off", TargetSm::Sm100a, MmaDType::Bf16, 1, 2, 2, 16, 4, 2, None, false, &[-1]),
+            // Odd-chunk `MmaSync` with live-skipped row (exercises scalar zero-out and scalar Table-139 epilogue).
+            ("dense_bf16_odd_chunk", TargetSm::Sm80, MmaDType::Bf16, 2, 16, 2, 16, 20, 15, None, true, &[0, 18]),
         ];
         for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offsets) in &cases {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
