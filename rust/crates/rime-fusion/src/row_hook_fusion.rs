@@ -27,11 +27,11 @@ use crate::RewriteOptions;
 use crate::hook_build::{
     TileGrid, capture_private_row_prologue, collect_forward_elementwise_region,
     collect_forward_elementwise_region_matching, compile_hook_subgraph, compile_parted_hook_subgraph,
-    is_pure_view_node, severed_side_materialization_cost,
+    is_pure_view_node, is_region_cycle_free, severed_side_materialization_cost,
 };
 use crate::ir::{
     AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
-    Shape, SlotShape, ValueId, has_duplicate_attrs,
+    Shape, SlotShape, ValueId, has_duplicate_attrs, set_attr,
 };
 
 #[derive(Clone, Copy)]
@@ -391,7 +391,7 @@ pub(crate) struct ParsedGatedReadAttrs {
     pub(crate) backward: bool,
     pub(crate) run_cols: u32,
     pub(crate) has_other: bool,
-    pub(crate) has_streams_prologue: bool,
+    pub(crate) streams_prologue: Option<HookProgram>,
     pub(crate) cotangent: Option<(HookProgram, Vec<CollapsedHookOut>)>,
     pub(crate) accurate: bool,
     pub(crate) uses_pdl: bool,
@@ -403,18 +403,16 @@ impl ParsedGatedReadAttrs {
     fn build_spec(
         &self,
         target: NvidiaTargetFacts,
-        io_dtype: ReductionIoDType,
-        up_dtype: ReductionIoDType,
-        out_dtype: ReductionIoDType,
+        dtypes: (ReductionIoDType, ReductionIoDType, ReductionIoDType),
         cols: u32,
         has_other: bool,
         accurate: bool,
     ) -> GatedReadSpec {
         GatedReadSpec {
             target_sm: target.target_sm,
-            io_dtype,
-            up_dtype,
-            out_dtype,
+            io_dtype: dtypes.0,
+            up_dtype: dtypes.1,
+            out_dtype: dtypes.2,
             ways: self.ways,
             run_cols: self.run_cols,
             backward: self.backward,
@@ -449,14 +447,14 @@ fn validate_bare_gated_read(
 ) -> Option<(GatedReadSpec, Vec<SlotShape>, Vec<SlotShape>)> {
     let bare_spec = parsed.build_spec(
         target,
-        dtypes.0.to_row_io_dtype()?,
-        dtypes.1.to_row_io_dtype()?,
-        dtypes.2.to_row_io_dtype()?,
+        (dtypes.0.to_row_io_dtype()?, dtypes.1.to_row_io_dtype()?, dtypes.2.to_row_io_dtype()?),
         cols,
-        false,
+        parsed.has_other,
         parsed.accurate,
     );
-    let bare_plan = plan_gated_read_with_facts(bare_spec, GatedReadHooks::default(), target).ok()?;
+    let bare_hooks =
+        GatedReadHooks { streams_prologue: parsed.streams_prologue.as_ref(), cotangent: None };
+    let bare_plan = plan_gated_read_with_facts(bare_spec, bare_hooks, target).ok()?;
     let orig_ops = graph.bound_slots(&node.operands);
     let orig_rets = graph.bound_slots(&node.results);
     validate_row_abi(&orig_ops, &orig_rets, target, &bare_plan.formal_abi)
@@ -495,7 +493,7 @@ pub(crate) fn parse_gated_read_attrs(
     let mut backward: Option<bool> = None;
     let mut run_cols = 0u32;
     let mut has_other = false;
-    let mut has_streams_prologue = false;
+    let mut streams_prologue: Option<HookProgram> = None;
     let mut hook_text: Option<&str> = None;
     let mut hook_outs_text: Option<&str> = None;
     let mut accurate = false;
@@ -549,8 +547,7 @@ pub(crate) fn parse_gated_read_attrs(
                     return None;
                 }
                 let AttrVal::Str(s) = v else { return None };
-                HookProgram::parse(s).ok()?;
-                has_streams_prologue = true;
+                streams_prologue = Some(HookProgram::parse(s).ok()?);
             }
             _ => return None,
         }
@@ -573,7 +570,7 @@ pub(crate) fn parse_gated_read_attrs(
         backward,
         run_cols,
         has_other,
-        has_streams_prologue,
+        streams_prologue,
         cotangent,
         accurate,
         uses_pdl,
@@ -598,34 +595,6 @@ fn validate_row_abi(
         return false;
     };
     abi.eval_launch(target.target_sm, &args, &rets, &[], Some(&[])).is_ok()
-}
-
-fn check_row_cycle_free(
-    graph: &Graph,
-    index: &GraphIndex,
-    replaced_nodes: &[NodeId],
-    operands: &[SlotShape],
-) -> bool {
-    let replaced_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
-    let mut producers: HashSet<NodeId> = HashSet::new();
-    for slot in operands {
-        let Some(v) = slot.value else { continue };
-        if let Some((pid, _)) = index.producer_of(v) {
-            if replaced_set.contains(&pid) {
-                return false;
-            }
-            producers.insert(pid);
-        }
-    }
-    producers.is_empty() || !index.reaches_any(graph, replaced_nodes, &producers)
-}
-
-fn set_or_push_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrVal) {
-    if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == key) {
-        *existing = val;
-    } else {
-        attrs.push((key.to_owned(), val));
-    }
 }
 
 /// Walks forward from `seed_val` across zero or more private dtype-preserving `Reshape`/`Bitcast`
@@ -713,7 +682,7 @@ fn try_fuse_gated_read_bwd_other(
     parsed: &ParsedGatedReadAttrs,
 ) -> Option<Replacement> {
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
-    if parsed.run_cols != 0 || parsed.has_other || parsed.has_streams_prologue {
+    if parsed.run_cols != 0 || parsed.has_other || parsed.streams_prologue.is_some() {
         return None;
     }
     let node = graph.node(anchor_id);
@@ -776,7 +745,7 @@ fn try_fuse_gated_read_bwd_other(
     operands.push(SlotShape::bound(other_val, io_dt, ds_sh.dims.clone()));
     let mut results = orig_rets;
     results[1] = SlotShape::bound(sum_val, io_dt, ds_sh.dims.clone());
-    if !check_row_cycle_free(graph, index, &replaced_nodes, &operands) {
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
         return None;
     }
 
@@ -807,9 +776,9 @@ fn try_fuse_gated_read_bwd_other(
     }
 
     let mut attrs = orig_attrs.to_vec();
-    set_or_push_attr(&mut attrs, "has_other", AttrVal::Bool(true));
+    set_attr(&mut attrs, "has_other", AttrVal::Bool(true));
     if options.accurate {
-        set_or_push_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
     }
     Some(Replacement::new(
         anchor_id, replaced_nodes, "rime.gated_read", attrs, operands, results, saved_seconds,
@@ -826,7 +795,7 @@ fn try_fuse_gated_read_fwd_prologue(
     parsed: &ParsedGatedReadAttrs,
 ) -> Option<Replacement> {
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
-    if parsed.has_streams_prologue || parsed.has_other {
+    if parsed.streams_prologue.is_some() || parsed.has_other {
         return None;
     }
     let node = graph.node(anchor_id);
@@ -890,9 +859,9 @@ fn try_fuse_gated_read_fwd_prologue(
     }
 
     let mut attrs = orig_attrs.to_vec();
-    set_or_push_attr(&mut attrs, "streams_prologue", AttrVal::Str(pro.compiled.program.canonical()));
+    set_attr(&mut attrs, "streams_prologue", AttrVal::Str(pro.compiled.program.canonical()));
     if options.accurate {
-        set_or_push_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
     }
     Some(Replacement::new(
         anchor_id, replaced_nodes, "rime.gated_read", attrs, operands, orig_rets, saved_seconds,
@@ -908,15 +877,22 @@ fn try_hook_gated_read_bwd(
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
     let ways = parsed.ways;
     let anchor_node = graph.node(anchor_id);
-    if anchor_node.results.len() != 2 {
+    if anchor_node.operands.len() < 3 || anchor_node.results.len() != 2 {
         return None;
     }
+    let up_sh = graph.value_shape(anchor_node.operands[0]);
+    let st_sh = graph.value_shape(anchor_node.operands[1]);
+    let dr_sh = graph.value_shape(anchor_node.operands[2]);
     let d_up_val = anchor_node.results[0];
     let d_streams_val = anchor_node.results[1];
     let parted_grid = TileGrid::from_shape(graph.value_shape(d_streams_val))?;
-    if !parted_grid.cols.is_multiple_of(u64::from(ways)) {
+    if !parted_grid.cols.is_multiple_of(u64::from(ways)) || dr_sh.rank() != 2 {
         return None;
     }
+    let cols = u32::try_from(dr_sh.dims[1]).ok().filter(|&v| v > 0)?;
+    let (bare_spec, orig_ops, _) = validate_bare_gated_read(
+        graph, anchor_node, target, parsed, (st_sh.dtype, up_sh.dtype, dr_sh.dtype), cols,
+    )?;
 
     let (region, compiled) = compile_parted_row_hook(
         graph,
@@ -929,21 +905,45 @@ fn try_hook_gated_read_bwd(
         ways,
     )?;
 
-    let mut operands = graph.bound_slots(&anchor_node.operands);
-    operands.extend(compiled.sides.iter().cloned());
+    // Exact `gated_read(backward=true)` ABI (`rows/gated_read.rs:279-309`):
+    // `[up, streams, d_read, (other?), cotangent_sides..., streams_prologue_sides...]`.
+    let pro_sides = parsed.streams_prologue.as_ref().map_or(0, |p| p.sides().len());
+    let insert_at = orig_ops.len().checked_sub(pro_sides)?;
+    let mut operands = orig_ops;
+    operands.splice(insert_at..insert_at, compiled.sides.iter().cloned());
 
     // Hooked `rime.gated_read` backward ABI: `[d_up, hook_outs...]`.
     let d_up_sh = graph.value_shape(d_up_val);
     let mut results = vec![SlotShape::bound(d_up_val, d_up_sh.dtype, d_up_sh.dims.clone())];
     results.extend(compiled.outputs.iter().cloned());
 
-    let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
-    let mut attrs = orig_attrs.to_vec();
-    attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
-    attrs.push(("hook_outs".to_owned(), AttrVal::Str(hook_outs)));
-
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
+        return None;
+    }
+
+    let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
+    let cot_outs = CollapsedHookOut::parse_list(&hook_outs, &compiled.program, ways).ok()?;
+    let fused_spec = GatedReadSpec {
+        accurate: options.accurate || parsed.accurate,
+        ..bare_spec
+    };
+    let fused_hooks = GatedReadHooks {
+        streams_prologue: parsed.streams_prologue.as_ref(),
+        cotangent: Some((&compiled.program, &cot_outs)),
+    };
+    let fused_plan = plan_gated_read_with_facts(fused_spec, fused_hooks, target).ok()?;
+    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+        return None;
+    }
+
+    let mut attrs = orig_attrs.to_vec();
+    set_attr(&mut attrs, "hook", AttrVal::Str(compiled.program.canonical()));
+    set_attr(&mut attrs, "hook_outs", AttrVal::Str(hook_outs));
+    if options.accurate {
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+    }
 
     let estimated_saved_seconds = row_hook_saved_seconds(
         graph,
@@ -1171,7 +1171,7 @@ fn try_fuse_gather_row(
         graph.value_shape(final_val).dtype,
         out_sh.dims.clone(),
     )];
-    if !check_row_cycle_free(graph, index, &replaced_nodes, &operands) {
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
         return None;
     }
 
@@ -1209,9 +1209,9 @@ fn try_fuse_gather_row(
     }
 
     let mut attrs = orig_attrs.to_vec();
-    set_or_push_attr(&mut attrs, "output_dtype", AttrVal::Str(fused_out_dt.tag().to_owned()));
+    set_attr(&mut attrs, "output_dtype", AttrVal::Str(fused_out_dt.tag().to_owned()));
     if init_val.is_some() {
-        set_or_push_attr(&mut attrs, "has_initial", AttrVal::Bool(true));
+        set_attr(&mut attrs, "has_initial", AttrVal::Bool(true));
     }
     Some(Replacement::new(
         anchor_id, replaced_nodes, "rime.gather_row", attrs, operands, results, saved_seconds,
@@ -1576,7 +1576,7 @@ fn try_fuse_chunked_prefix_scan(
     if let Some(ob) = new_out_b {
         results[b_slot] = graph.bound_slot(ob);
     }
-    if !check_row_cycle_free(graph, index, &replaced_nodes, &operands) {
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
         return None;
     }
 
@@ -1622,13 +1622,13 @@ fn try_fuse_chunked_prefix_scan(
 
     let mut attrs = orig_attrs.to_vec();
     if new_scale.to_bits() != input_scale.to_bits() {
-        set_or_push_attr(&mut attrs, "input_scale", AttrVal::F64(f64::from(new_scale)));
+        set_attr(&mut attrs, "input_scale", AttrVal::F64(f64::from(new_scale)));
     }
     if new_addend.is_some() {
-        set_or_push_attr(&mut attrs, "has_addend", AttrVal::Bool(true));
+        set_attr(&mut attrs, "has_addend", AttrVal::Bool(true));
     }
     if new_mask.is_some() {
-        set_or_push_attr(&mut attrs, "has_zero_mask", AttrVal::Bool(true));
+        set_attr(&mut attrs, "has_zero_mask", AttrVal::Bool(true));
     }
     Some(Replacement::new(
         anchor_id, replaced_nodes, "rime.chunked_prefix_scan", attrs, operands, results, saved_seconds,

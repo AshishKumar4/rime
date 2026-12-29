@@ -179,6 +179,15 @@ pub(crate) fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
     !attrs.iter().all(|(k, _)| seen.insert(k.as_str()))
 }
 
+/// Replaces the first attribute matching `key` or appends `(key, val)`.
+pub(crate) fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrVal) {
+    if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == key) {
+        *slot = val;
+    } else {
+        attrs.push((key.to_owned(), val));
+    }
+}
+
 /// Scalar or splat constant payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScalarConst {

@@ -32,7 +32,8 @@ use rime_ptx::codegen::rows::BlockQuantFormat;
 
 use crate::hook_build::{TileGrid, capture_private_row_prologue, compile_hook_subgraph};
 use crate::ir::{
-    AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
+    AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp,
+    ValueId, set_attr,
 };
 use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
@@ -290,14 +291,6 @@ fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
     match find_attr(attrs, key)? {
         AttrVal::Bool(b) => Some(*b),
         _ => None,
-    }
-}
-
-fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrVal) {
-    if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == key) {
-        *slot = val;
-    } else {
-        attrs.push((key.to_owned(), val));
     }
 }
 

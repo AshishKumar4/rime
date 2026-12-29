@@ -1244,6 +1244,27 @@ pub(crate) fn severed_side_materialization_cost(
     (bytes, count)
 }
 
+/// Verifies that no value in `operand_values` is produced by or transitively depends on any node
+/// in `replaced_nodes`.
+pub(crate) fn is_region_cycle_free(
+    graph: &Graph,
+    index: &GraphIndex,
+    replaced_nodes: &[NodeId],
+    operand_values: impl IntoIterator<Item = ValueId>,
+) -> bool {
+    let replaced_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+    let mut producers: HashSet<NodeId> = HashSet::new();
+    for v in operand_values {
+        if let Some((pid, _)) = index.producer_of(v) {
+            if replaced_set.contains(&pid) {
+                return false;
+            }
+            producers.insert(pid);
+        }
+    }
+    producers.is_empty() || !index.reaches_any(graph, replaced_nodes, &producers)
+}
+
 /// Private backward elementwise prologue chain captured over a 2D `[rows, cols]` tile grid for
 /// 1-lane Stage 4 row hooks (`rime.block_quantize(prologue=...)`, `rime.gated_read(streams_prologue=...)`).
 pub(crate) struct PrivateRowPrologue {
@@ -1325,20 +1346,14 @@ pub(crate) fn capture_private_row_prologue(
     }
     let mut replaced_nodes = visited.clone();
     replaced_nodes.push(anchor_id);
-    let replaced_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
-    let mut dep_producers: HashSet<NodeId> = HashSet::new();
-    for v in std::iter::once(root_val)
-        .chain(extra_operands.iter().copied())
-        .chain(compiled.sides.iter().filter_map(|s| s.value))
-    {
-        if let Some((pid, _)) = index.producer_of(v) {
-            if replaced_set.contains(&pid) {
-                return None;
-            }
-            dep_producers.insert(pid);
-        }
-    }
-    if !dep_producers.is_empty() && index.reaches_any(graph, &replaced_nodes, &dep_producers) {
+    if !is_region_cycle_free(
+        graph,
+        index,
+        &replaced_nodes,
+        std::iter::once(root_val)
+            .chain(extra_operands.iter().copied())
+            .chain(compiled.sides.iter().filter_map(|s| s.value)),
+    ) {
         return None;
     }
     Some(PrivateRowPrologue { root_val, nodes: visited, compiled })

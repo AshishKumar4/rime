@@ -2856,6 +2856,55 @@ mod tests {
             assert_eq!(rep.results[1].value, Some(final_ds));
         }
 
+        // 1b. Backward `rime.gated_read` carrying an existing `streams_prologue` side buffer must
+        //     splice new cotangent sides BEFORE the `streams_prologue` side (`[up, streams, d_read,
+        //     cot_side, pro_side]`) and propagate `options.accurate = true`.
+        {
+            use rime_ptx::codegen::hooks::{Binary as HB, Builder as HBuild, Dtype as HDt, Index as HIdx};
+            let mut pb = HBuild::new(1);
+            let l0 = pb.lane(0).unwrap();
+            let s0 = pb.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let prod = pb.binary(HB::Mul, l0, s0).unwrap();
+            pb.output(prod, HDt::Bf16).unwrap();
+            let pro_prog = pb.finish().unwrap().canonical();
+
+            let mut g = Graph::default();
+            let (_, up) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, streams) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, d_read) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+            let (_, pro_side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, cot_side) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            let (_, gr) = g.push_node(
+                Op::Composite {
+                    name: "rime.gated_read".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("ways".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(true)),
+                        ("streams_prologue".into(), AttrVal::Str(pro_prog)),
+                    ],
+                },
+                vec![up[0], streams[0], d_read[0], pro_side[0]],
+                vec![
+                    Shape::new(Dtype::Bf16, [64, 4 * 256]),
+                    Shape::new(Dtype::Bf16, [64, 4 * 256]),
+                ],
+            );
+            let (_, ds_3d) = g.push_node(Op::Reshape, vec![gr[1]], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![ds_3d[0], cot_side[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            g.outputs = vec![gr[0], sum[0]];
+            let acc_opts = RewriteOptions { accurate: true, ..RewriteOptions::default() };
+            let plan = rewrite_graph(&g, facts, &acc_opts);
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)));
+            assert_eq!(
+                rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                vec![Some(up[0]), Some(streams[0]), Some(d_read[0]), Some(cot_side[0]), Some(pro_side[0])]
+            );
+        }
+
         // 2. Forward `rime.gated_read` absorbs upstream `Convert(F32 -> Bf16)` into `streams_prologue=`
         //    under CM02, and declines malformed duplicate `ways` attrs even ungated.
         for dup_ways in [false, true] {
