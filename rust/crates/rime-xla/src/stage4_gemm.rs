@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::{AliasRule, FormalKernelAbi};
+use rime_ptx::codegen::abi::{AliasRule, FormalKernelAbi, FormalParamRole};
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
@@ -1053,6 +1053,7 @@ fn parse_gemv_gather_mode(
 struct BuiltGemmPlan {
     plan: Stage4GemmPlan,
     explicit: bool,
+    inplace_side: Option<u32>,
 }
 
 fn build_gemm_plan(
@@ -1097,6 +1098,7 @@ fn build_gemm_plan(
         false
     };
 
+    let mut inplace_side: Option<u32> = None;
     let plan = match kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
             let accurate = attrs.take_bool("accurate", false)?;
@@ -1245,6 +1247,30 @@ fn build_gemm_plan(
                     composite: req.composite_name.clone(),
                     detail: "in-place accumulator aliasing requires accumulate=true".into(),
                 });
+            }
+            inplace_side = attrs.take_opt_u32("inplace_side")?;
+            if let Some(side) = inplace_side {
+                if want_inplace {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: "cannot combine inplace accumulator aliasing with inplace_side".into(),
+                    });
+                }
+                let Some(prog) = hooks.epilogue.as_ref() else {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: "inplace_side requires an epilogue hook program".into(),
+                    });
+                };
+                if usize::try_from(side).ok().is_none_or(|idx| idx >= prog.sides().len()) {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: format!(
+                            "inplace_side={side} out of range for epilogue hook with {} side(s)",
+                            prog.sides().len()
+                        ),
+                    });
+                }
             }
             let tiled_scales = attrs.take_bool("tiled_scales", false)?;
             let persistent = attrs.take_bool("persistent", true)?;
@@ -2117,7 +2143,7 @@ fn build_gemm_plan(
     if let Err(reason) = plan.validate_kind_fields() {
         return Ok(Err(reason));
     }
-    Ok(Ok(BuiltGemmPlan { plan, explicit }))
+    Ok(Ok(BuiltGemmPlan { plan, explicit, inplace_side }))
 }
 
 /// The kernel a plan asks for, a dense or grouped GEMM's with its element programs (`PlanHooks`) and, a grouped
@@ -2147,12 +2173,12 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let BuiltGemmPlan { plan, explicit } = match build_gemm_plan(req, target_sm, results_optional)? {
+    let BuiltGemmPlan { plan, explicit, inplace_side } = match build_gemm_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let deferred = defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference();
-    let planned = plan_gemm_launches(req, target_sm, plan, results_optional)?;
+    let planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
     // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
     if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
         return Ok(PlanResult::reference(format!(
@@ -2168,6 +2194,7 @@ fn plan_gemm_launches(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     plan: Stage4GemmPlan,
+    inplace_side: Option<u32>,
     results_optional: bool,
 ) -> Result<PlanResult, XlaError> {
     let rejected = |reason: String| Ok(PlanResult::declined(format!("Stage 4 {} kernel rejected: {reason}", plan.composite_name())));
@@ -2179,6 +2206,8 @@ fn plan_gemm_launches(
     if let Some(pair) = pair {
         let output_aliases = match aliases_of(
             req,
+            &plan,
+            inplace_side,
             &pair.finish.formal_abi,
             Some(&pair.finish_operands),
             plan.composite_name(),
@@ -2218,7 +2247,14 @@ fn plan_gemm_launches(
         Err(EmitError::Plan(reason)) => return rejected(reason),
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = match aliases_of(req, &planned.formal_abi, None, plan.composite_name()) {
+    let output_aliases = match aliases_of(
+        req,
+        &plan,
+        inplace_side,
+        &planned.formal_abi,
+        None,
+        plan.composite_name(),
+    ) {
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
@@ -2262,10 +2298,12 @@ impl PlanResult {
 }
 
 /// The aliases of a product's results to its operands that `abi` states, the ABI of the launch writing its results,
-/// whose arguments are the product's first operands: each it requires, and the accumulator's where the call updates
-/// it in place. Why the call is declined where it asks for an accumulator the launch has none of.
+/// whose arguments are the product's first operands: each it requires, the accumulator's where the call updates
+/// it in place, or the requested element-indexed epilogue hook side (`inplace_side`).
 fn aliases_of(
     req: &RegionPlanRequest,
+    plan: &Stage4GemmPlan,
+    inplace_side: Option<u32>,
     abi: &FormalKernelAbi,
     operand_map: Option<&[u32]>,
     name: &str,
@@ -2282,9 +2320,54 @@ fn aliases_of(
             req.attrs.iter().find(|(k, _)| k == "inplace").map(|(_, v)| v),
             Some(crate::wire::AttrValue::Bool(true))
         );
+    let conflicts_with_tma = |rule: &AliasRule| {
+        (abi.param_roles.contains(&FormalParamRole::TmaOutput(rule.ret_index))
+            && abi.param_roles.contains(&FormalParamRole::DeviceArg(rule.arg_index)))
+            || (abi.param_roles.contains(&FormalParamRole::TmaInput(rule.arg_index))
+                && abi.param_roles.contains(&FormalParamRole::DeviceRet(rule.ret_index)))
+    };
     if want_acc_alias && !aliases.iter().any(|a| a.result_index == 0) {
-        let Some(rule) = abi.allowed_aliases.iter().find(|rule| rule.ret_index == 0) else {
+        let Some(rule) = abi
+            .allowed_aliases
+            .iter()
+            .find(|rule| rule.ret_index == 0 && !conflicts_with_tma(rule))
+        else {
             return Err(format!("in-place accumulator aliasing unsupported for {name} with current launch plan"));
+        };
+        aliases.push(alias(rule));
+    }
+    if let Some(side) = inplace_side {
+        if aliases.iter().any(|a| a.result_index == 0) {
+            return Err(format!(
+                "in-place epilogue side {side} conflicts with required output 0 alias for {name}"
+            ));
+        }
+        let ep_sides = plan.hooks.epilogue.as_ref().map_or(0, |p| p.sides().len());
+        let trailing = if operand_map.is_some() {
+            0
+        } else {
+            plan.hooks.a.as_ref().map_or(0, |(_, p)| p.sides().len())
+                + plan.hooks.b.as_ref().map_or(0, |(_, p)| p.sides().len())
+                + usize::from(plan.first)
+                + usize::from(plan.scatter)
+        };
+        let Some(target_arg) = abi
+            .arg_specs
+            .len()
+            .checked_sub(ep_sides + trailing)
+            .and_then(|base| base.checked_add(side as usize))
+            .and_then(|idx| u8::try_from(idx).ok())
+        else {
+            return Err(format!("in-place epilogue side {side} out of range for {name}"));
+        };
+        let Some(rule) = abi
+            .allowed_aliases
+            .iter()
+            .find(|rule| rule.ret_index == 0 && rule.arg_index == target_arg && !conflicts_with_tma(rule))
+        else {
+            return Err(format!(
+                "in-place epilogue side {side} aliasing unsupported for {name} with current launch plan"
+            ));
         };
         aliases.push(alias(rule));
     }

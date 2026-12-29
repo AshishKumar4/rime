@@ -1030,6 +1030,9 @@ impl Placer<'_> {
         // `root -> (max_orig_wi, require_seed)` for surviving-writer span reconstruction.
         let mut redirected_roots: HashMap<usize, (usize, bool)> = HashMap::new();
         let mut hoisted_roots: HashSet<usize> = HashSet::new();
+        // Cache each bank's pre-redirect pure `Doing::Zero` seed before any earlier slice writer
+        // is redirected into `within(root_dst, ...)` and precedes the seed prior to hoisting.
+        let mut seed_zero_of: HashMap<usize, Option<usize>> = HashMap::new();
 
         for nth in (0..frame.work.len()).rev() {
             let updates = frame.work[nth].updates();
@@ -1062,16 +1065,18 @@ impl Placer<'_> {
                     continue;
                 }
                 let root_bytes = self.tensors[root_dst].shape.bytes() as u64;
-                let seed_zero = frame
-                    .work
-                    .iter()
-                    .position(|w| self.work_touches_root(w, root_dst))
-                    .filter(|&i| {
-                        matches!(frame.work[i].doing, Doing::Zero)
-                            && frame.work[i].reads.is_empty()
-                            && frame.work[i].writes.len() == 1
-                            && self.of.get(&self.views.is(frame.work[i].writes[0])) == Some(&root_dst)
-                    });
+                let seed_zero = *seed_zero_of.entry(root_dst).or_insert_with(|| {
+                    frame
+                        .work
+                        .iter()
+                        .position(|w| self.work_touches_root(w, root_dst))
+                        .filter(|&i| {
+                            matches!(frame.work[i].doing, Doing::Zero)
+                                && frame.work[i].reads.is_empty()
+                                && frame.work[i].writes.len() == 1
+                                && self.of.get(&self.views.is(frame.work[i].writes[0])) == Some(&root_dst)
+                        })
+                });
 
                 let mut seen_tmps: HashSet<usize> = HashSet::new();
                 let mut seen_users: HashSet<usize> = HashSet::new();
@@ -1171,17 +1176,11 @@ impl Placer<'_> {
                             Doing::Zero => {
                                 frame.work[writer].reads.is_empty() && frame.work[writer].writes.len() == 1
                             }
-                            Doing::Kernel(k) => {
-                                k.launches.len() == 1
-                                    && !k.launches[0].cleared_results().any(|c| {
-                                        frame.work[writer]
-                                            .writes
-                                            .get(c)
-                                            .is_some_and(|&v| {
-                                                self.value_interval(v).is_some_and(|(r, _, _)| r == tmp)
-                                            })
-                                    })
-                            }
+                            Doing::Kernel(k) => frame.work[writer]
+                                .writes
+                                .iter()
+                                .position(|&v| self.value_interval(v).is_some_and(|(r, _, _)| r == tmp))
+                                .is_some_and(|out_pos| stacks::kernel_single_write_slot(k, out_pos)),
                             _ => false,
                         };
                     if !eligible_writer {
@@ -1551,14 +1550,16 @@ impl Placer<'_> {
         steps: &mut Vec<Step>,
         assembly: &mut stacks::Assembly,
     ) -> Result<(), Error> {
-        let updates = work.updates();
+        let updates = work.required_updates();
         let Work { reads, writes, doing, folded } = work;
         if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
             return Ok(());
         }
         let mut from = self.all(&reads);
         let mut to = self.all(&writes);
-        // Where a result is wanted that updates something else, that is there first.
+        // Where a result is wanted that MUST update something else, that is there first.
+        // Optional aliases (`required == false`) execute cleanly with separate buffers when
+        // placement could not share storage (for example, an undonated parameter).
         for (write, read) in updates {
             if from[read] != to[write] {
                 steps.push(Step::copy(from[read], to[write]));
