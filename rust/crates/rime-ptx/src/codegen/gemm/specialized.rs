@@ -306,7 +306,7 @@ fn emit_spec_tma_load(
 #[allow(clippy::too_many_arguments)]
 fn planned_spec_kernel(
     target_sm: TargetSm,
-    isa_plan: crate::codegen::legalize::NvidiaIsaPlan,
+    isa_plan: crate::codegen::legalize::LegalizedIsaPlan,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     b_kn_swz: Option<SwizzleMode>,
@@ -314,18 +314,41 @@ fn planned_spec_kernel(
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PlannedGemmKernel {
+    let (tmem_columns, threads_per_block) = (plan.tmem_columns, plan.threads_per_block);
     PlannedGemmKernel {
         target_sm,
         isa_plan,
         launch_plan: Some(plan),
         exec_family,
         b_kn_swz,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
+        tmem_columns,
+        threads_per_block,
         formal_abi,
         kernel_name,
         params,
     }
+}
+
+/// Completes the shared U32/U64/F32 register banks for Blackwell and Hopper specialized harnesses.
+fn finish_spec_scalar_regs(
+    cfg: &SpecContract,
+    base_u32s: &[&str],
+    extra_u32s: Vec<String>,
+    extra_u64s: Vec<String>,
+    extra_f32s: Vec<String>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut u32s: Vec<String> = base_u32s.iter().map(|&s| s.to_owned()).collect();
+    if cfg.plan.uses_tma && (cfg.a_km_swz.is_some() || cfg.b_kn_swz.is_some()) {
+        push_unique(&mut u32s, ["%r_bcol_u".into(), "%r_bbase".into()]);
+    }
+    push_unique(&mut u32s, extra_u32s);
+    let mut u64s: Vec<String> = [cfg.a_tmap, "%rd_smem", "%rd_ep_off", "%rd_ep_ptr"]
+        .into_iter().map(String::from).collect();
+    push_unique(&mut u64s, cfg.b_tmaps.iter().cloned());
+    push_unique(&mut u64s, extra_u64s);
+    let mut f32s: Vec<String> = vec!["%f_ep_tmp".into()];
+    push_unique(&mut f32s, extra_f32s);
+    (u32s, u64s, f32s)
 }
 
 /// Shared Blackwell `tcgen05` 1-CTA tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -518,23 +541,19 @@ fn build_spec_blackwell(
         push_unique(&mut b32s, ["%r_tmem_p".into()]);
     }
     push_unique(&mut b32s, extra.b32s);
-    let mut u32s: Vec<String> = [
-        "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_tid", "%r_warp", "%r_smem",
-        "%r_tma_bars", "%r_mma_bars", "%r_taddr", "%r_arow", "%r_bcol",
-        "%r_stage", "%r_par", "%r_kidx", "%r_sbase", "%r_boff", "%r_tma_bar",
-        "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow",
-        "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
-    ].into_iter().map(String::from).collect();
-    if plan.uses_tma && (cfg.a_km_swz.is_some() || cfg.b_kn_swz.is_some()) {
-        push_unique(&mut u32s, ["%r_bcol_u".into(), "%r_bbase".into()]);
-    }
-    push_unique(&mut u32s, extra.u32s);
-    let mut u64s: Vec<String> = [cfg.a_tmap, "%rd_smem", "%rd_ep_off", "%rd_ep_ptr"]
-        .into_iter().map(String::from).collect();
-    push_unique(&mut u64s, cfg.b_tmaps.iter().cloned());
-    push_unique(&mut u64s, extra.u64s);
-    let mut f32s: Vec<String> = vec!["%f_ep_tmp".into()];
-    push_unique(&mut f32s, extra.f32s);
+    let (u32s, u64s, f32s) = finish_spec_scalar_regs(
+        cfg,
+        &[
+            "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_tid", "%r_warp", "%r_smem",
+            "%r_tma_bars", "%r_mma_bars", "%r_taddr", "%r_arow", "%r_bcol",
+            "%r_stage", "%r_par", "%r_kidx", "%r_sbase", "%r_boff", "%r_tma_bar",
+            "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow",
+            "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
+        ],
+        extra.u32s,
+        extra.u64s,
+        extra.f32s,
+    );
 
     PtxKernel {
         name: kernel_name,
@@ -752,24 +771,20 @@ fn build_spec_hopper(
     push_unique(&mut preds, extra.preds);
     let mut b32s: Vec<String> = vec!["%b_qf16x2".into()];
     push_unique(&mut b32s, extra.b32s);
-    let mut u32s: Vec<String> = [
-        "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_arow", "%r_bcol", "%r_tid",
-        "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_stage", "%r_epar",
-        "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
-        "%r_sbase", "%r_kcoord", "%r_kcur", "%r_cwg", "%r_cwg_a", "%r_twg", "%r_w4",
-        "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1",
-        "%r_gc0", "%r_gcol", "%r_cvt",
-    ].into_iter().map(String::from).collect();
-    if plan.uses_tma && (cfg.a_km_swz.is_some() || cfg.b_kn_swz.is_some()) {
-        push_unique(&mut u32s, ["%r_bcol_u".into(), "%r_bbase".into()]);
-    }
-    push_unique(&mut u32s, extra.u32s);
-    let mut u64s: Vec<String> = [cfg.a_tmap, "%rd_smem", "%rd_ep_off", "%rd_ep_ptr"]
-        .into_iter().map(String::from).collect();
-    push_unique(&mut u64s, cfg.b_tmaps.iter().cloned());
-    push_unique(&mut u64s, extra.u64s);
-    let mut f32s: Vec<String> = vec!["%f_ep_tmp".into()];
-    push_unique(&mut f32s, extra.f32s);
+    let (u32s, u64s, f32s) = finish_spec_scalar_regs(
+        cfg,
+        &[
+            "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_arow", "%r_bcol", "%r_tid",
+            "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_stage", "%r_epar",
+            "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
+            "%r_sbase", "%r_kcoord", "%r_kcur", "%r_cwg", "%r_cwg_a", "%r_twg", "%r_w4",
+            "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1",
+            "%r_gc0", "%r_gcol", "%r_cvt",
+        ],
+        extra.u32s,
+        extra.u64s,
+        extra.f32s,
+    );
 
     PtxKernel {
         name: kernel_name,
