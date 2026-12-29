@@ -17366,19 +17366,21 @@ mod tests {
             }
         }
 
-        // 6. Hooked `Side_f32 -> bf16` (`Combined(wide=True)` `down` `B`: `K=16, b_kn=true`,
-        //    `Round(Bf16, Add(Lane(0), Side_f32(0)))`, `output_dtype=Bf16`) on sm103 & sm90.
+        // 6. Hooked `Side_f32 -> bf16` (`Combined(wide=True)` `down` `B`: `K=16` & 3-slice `K=48`,
+        //    `b_kn=true`, `Round(Bf16, Add(Lane(0), Side_f32(0)))`, `output_dtype=Bf16`) on sm103 & sm90.
         let mut hb = Builder::new(1);
         let h_acc = hb.lane(0).unwrap();
         let h_prior = hb.side(Dtype::F32, Index::ELEMENT).unwrap();
         let h_sum = hb.binary(Binary::Add, h_acc, h_prior).unwrap();
         hb.output(h_sum, Dtype::Bf16).unwrap();
         let wide_add_hook = hb.finish().unwrap();
-        for (label, target, facts, m) in [
-            ("sm103_hook_f32_side_k16", TargetSm::Sm103a, sm103_4, 128usize),
-            ("sm90_hook_f32_side_k16", TargetSm::Sm90a, sm90_4, 64usize),
+        for (label, target, facts, m, k, want_tk) in [
+            ("sm103_hook_f32_side_k16", TargetSm::Sm103a, sm103_4, 128usize, 16usize, 16u32),
+            ("sm103_hook_f32_side_k48", TargetSm::Sm103a, sm103_4, 128usize, 48usize, 64u32),
+            ("sm90_hook_f32_side_k16", TargetSm::Sm90a, sm90_4, 64usize, 16usize, 16u32),
+            ("sm90_hook_f32_side_k48", TargetSm::Sm90a, sm90_4, 64usize, 48usize, 64u32),
         ] {
-            let (n, k) = (64usize, 16usize);
+            let n = 64usize;
             let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 3) % 9) as f32 - 4.0) * 0.25).collect();
             let b: Vec<f32> = (0..k * n).map(|i| (((i * 11 + 1) % 9) as f32 - 4.0) * 0.25).collect();
             let prior: Vec<f32> = (0..m * n).map(|i| (((i * 7 + 2) % 13) as f32 - 6.0) * 0.125).collect();
@@ -17410,7 +17412,7 @@ mod tests {
             let planned = super::persistent::plan_stage4_gemm_hooked(hspec, facts, hooks)
                 .unwrap_or_else(|e| panic!("{label} plan failed: {e:?}"));
             let plan = planned.launch_plan.unwrap();
-            assert_eq!(plan.tile_k, 16, "{label} must keep skinny tile_k=16");
+            assert_eq!(plan.tile_k, want_tk, "{label} unexpected tile_k: {plan:?}");
             let kern = super::persistent::emit_stage4_gemm_ptx_hooked(hspec, facts, hooks)
                 .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
             let res = run_ptx_grid(
@@ -17421,7 +17423,7 @@ mod tests {
                 &[
                     ("tmap_a", tma_param(&kern, 0, 0, m as u32, k as u32, 2)),
                     ("tmap_b", tma_param(&kern, 1, 1, k as u32, n as u32, 2)),
-                    ("p_out", ParamVal::Buf(2)),
+                    out_bound(&kern, 2, m as u32, n as u32, 2),
                     ("p_m", ParamVal::U32(m as u32)),
                     ("p_n", ParamVal::U32(n as u32)),
                     ("p_k", ParamVal::U32(k as u32)),
