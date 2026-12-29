@@ -8,7 +8,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rime_xla::loops::{Loops, Phases, Sort};
+use rime_ptx::codegen::abi::CUDA_MAX_GRID_X;
+use rime_xla::loops::{BLOCK, Loops, Phases, Sort};
+use rime_xla::schema::COMPOSITE_ROW_NORM_FWD;
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
@@ -17,7 +19,7 @@ use crate::kernel::{Found, Kernel, KernelCost, Kernels};
 use crate::flat::{Copier, constants, definition, record_constants, turns};
 use crate::number::{Element, Number};
 use crate::partition::Local;
-use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Shape, Value};
+use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Setting, Shape, Value};
 
 /// Work in order, done once or in each turn of a loop.
 #[derive(Clone, Debug, Default)]
@@ -166,6 +168,7 @@ pub enum Constant {
 /// and `refused` what cannot be done over several devices.
 pub(crate) fn frames(
     local: &mut Local,
+    hosted: &HashSet<Value>,
     (target, deterministic): (&Target, bool),
     without: &mut BTreeSet<String>,
     declined: &mut BTreeSet<String>,
@@ -174,10 +177,14 @@ pub(crate) fn frames(
     let Local { program, inputs, shared, local_inputs, .. } = local;
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
-    let narrowed_casts = if target.device.is_some() { narrowed_cast_targets(program) } else { HashMap::new() };
+    let (narrowed_casts, strided_row_norms) = if target.device.is_some() {
+        device_rewrite_targets(program, hosted)
+    } else {
+        (HashMap::new(), HashSet::new())
+    };
     let (device, kernels) = (target.device.as_ref(), &target.kernels);
     if let Some(device) = device {
-        prewarm_kernels(program, main, (device, deterministic), kernels, &narrowed_casts);
+        prewarm_kernels(program, main, (device, deterministic), kernels, &narrowed_casts, &strided_row_norms);
     }
     let mut writer = Writer {
         program: &mut *program,
@@ -192,6 +199,7 @@ pub(crate) fn frames(
         fixed,
         shared,
         narrowed_casts,
+        strided_row_norms,
         inlined: HashSet::new(),
         copier: None,
     };
@@ -213,11 +221,188 @@ struct NarrowTarget {
     mids: Vec<Value>,
 }
 
-/// Maps each `f32` GEMM/GMM/TGMM/Dot result whose sole program-wide consumer chain is a same-body
-/// sequence of single-use `Reshape` / unit-dim `Broadcast` ending in `Op::Convert` to `bf16`/`f16`
-/// to its [`NarrowTarget`]. Shared by `prewarm_kernels` and `Writer::frame` so neither compiles an
-/// unused wide kernel.
-fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> {
+/// Returns the contiguous trailing stride-1 element extent when `Op::Slice` is strictly
+/// non-contiguous (or misaligned below `rime_graph::ALIGN`, so `views.within` cannot alias it
+/// zero-copy) while still having 4-byte-aligned start and outer slice strides for vectorized
+/// `rime_loops` loads.
+fn strided_row_slice_tail(
+    src_dims: &[u64],
+    slice_dims: &[u64],
+    start: &[u64],
+    stride: &[u64],
+    elem_bytes: u64,
+) -> Option<u64> {
+    let rank = src_dims.len();
+    if rank == 0
+        || slice_dims.len() != rank
+        || start.len() != rank
+        || stride.len() != rank
+        || src_dims.contains(&0)
+        || slice_dims.contains(&0)
+    {
+        return None;
+    }
+    let mut src_strides = vec![1u64; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        src_strides[d] = src_strides[d + 1].checked_mul(src_dims[d + 1])?;
+    }
+    let mut start_elems = 0u64;
+    for d in 0..rank {
+        start_elems = start_elems.checked_add(start[d].checked_mul(src_strides[d])?)?;
+    }
+    let start_bytes = start_elems.checked_mul(elem_bytes)?;
+    // Already a contiguous, `ALIGN`-aligned sub-slice: `views.within` handles it with zero copy.
+    if stride.iter().all(|&s| s == 1) {
+        let first_partial = (0..rank).find(|&d| slice_dims[d] < src_dims[d] || start[d] > 0);
+        match first_partial {
+            None => return None,
+            Some(k)
+                if (0..k).all(|d| slice_dims[d] == 1)
+                    && (k + 1..rank).all(|d| start[d] == 0 && slice_dims[d] == src_dims[d])
+                    && start_bytes.is_multiple_of(rime_graph::ALIGN) =>
+            {
+                return None;
+            }
+            Some(_) => {}
+        }
+    }
+    if !start_bytes.is_multiple_of(4) {
+        return None;
+    }
+    let mut tail = 1u64;
+    let mut tail_start = rank;
+    for d in (0..rank).rev() {
+        if slice_dims[d] == 1 {
+            tail_start = d;
+            // A singleton slice out of a wider dim (`src_dims[d] > 1`) leaves a gap in `src`,
+            // so outer dims have stride `>= src_dims[d]` and are not unit-stride contiguous.
+            if src_dims[d] > 1 {
+                break;
+            }
+            continue;
+        }
+        if stride[d] != 1 {
+            break;
+        }
+        tail = tail.checked_mul(slice_dims[d])?;
+        tail_start = d;
+        if slice_dims[d] < src_dims[d] || start[d] > 0 {
+            break;
+        }
+    }
+    for d in 0..tail_start {
+        if slice_dims[d] > 1 {
+            let outer_stride_bytes = stride[d].checked_mul(src_strides[d])?.checked_mul(elem_bytes)?;
+            if !outer_stride_bytes.is_multiple_of(4) {
+                return None;
+            }
+        }
+    }
+    Some(tail)
+}
+
+fn is_pure_loop_body(program: &Program, body_id: usize, allow_reduce: bool) -> bool {
+    let body = &program.bodies[body_id];
+    !body.nodes.is_empty()
+        && body.nodes.iter().all(|node| {
+            node.captures.is_empty()
+                && match &node.op {
+                    Op::Constant(_)
+                    | Op::Unary(_)
+                    | Op::Binary(_)
+                    | Op::Compare(_)
+                    | Op::Select
+                    | Op::Clamp
+                    | Op::Fma
+                    | Op::Convert
+                    | Op::Bitcast
+                    | Op::Broadcast { .. }
+                    | Op::Reshape
+                    | Op::Transpose { .. }
+                    | Op::Slice { .. } => true,
+                    Op::Reduce { body: inner, .. } if allow_reduce => is_pure_loop_body(program, *inner, false),
+                    _ => false,
+                }
+        })
+}
+
+/// Whether `comp` is a plain single-pass `rime.row_norm_fwd` (no residual, gate, hook, FP8
+/// epilogue, supplied total, or `accurate=true` override) whose fallback body lowers cleanly in
+/// `rime_loops` on a single warp-shared pass without splitting.
+fn is_inlinable_plain_row_norm(
+    program: &Program,
+    node: &Node,
+    comp: &Composite,
+    slice_tail: u64,
+) -> bool {
+    if comp.name != COMPOSITE_ROW_NORM_FWD || node.operands.is_empty() || node.results.is_empty() {
+        return false;
+    }
+    let attr = |key: &str| comp.attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let text_ok = |key: &str, expected: &str| match attr(key) {
+        None => true,
+        Some(Setting::Text(s)) => s == expected,
+        _ => false,
+    };
+    let bool_false = |key: &str| match attr(key) {
+        None => true,
+        Some(Setting::Bool(b)) => !*b,
+        _ => false,
+    };
+    if !text_ok("kind", "rmsnorm")
+        || !text_ok("residual", "none")
+        || !text_ok("gate_form", "none")
+        || !text_ok("epilogue", "plain")
+        || !text_ok("hook", "")
+        || !bool_false("has_total")
+        || !bool_false("has_bias")
+        || !bool_false("accurate")
+    {
+        return false;
+    }
+    let x_shape = &program.values[node.operands[0]];
+    if x_shape.dims.len() < 2
+        || x_shape.count() == 0
+        || !node
+            .operands
+            .iter()
+            .chain(&node.results)
+            .all(|&v| matches!(program.values[v].element, Element::Bf16 | Element::F16 | Element::F32))
+    {
+        return false;
+    }
+    let cols = *x_shape.dims.last().expect("rank >= 2");
+    let elem_bytes = x_shape.element.bytes() as u64;
+    if !(32..=4096).contains(&cols)
+        || !slice_tail.is_multiple_of(cols)
+        || !(cols.saturating_mul(elem_bytes)).is_multiple_of(4)
+    {
+        return false;
+    }
+    let rows = (x_shape.count() as u64) / cols;
+    let fits_grid = rows
+        .checked_mul(32)
+        .is_some_and(|threads| threads.div_ceil(BLOCK) <= u64::from(CUDA_MAX_GRID_X));
+    if !fits_grid {
+        return false;
+    }
+    let def = program.body_of(comp.function);
+    def.args.len() == node.operands.len()
+        && def.results.len() == node.results.len()
+        && def.nodes.iter().any(|n| matches!(n.op, Op::Reduce { .. }))
+        && is_pure_loop_body(program, program.functions[comp.function].body, true)
+}
+
+/// Computes both device rewrite target maps in one `uses` sweep over `program.bodies`:
+/// 1. Single-use `f32` GEMM/GMM/TGMM/Dot outputs eligible for direct epilogue narrowing;
+/// 2. Plain `rime.row_norm_fwd` calls whose sole-use input comes from a non-contiguous,
+///    row-contiguous `Op::Slice` (e.g. QK-norm on fused QKV), which inline cleanly into
+///    warp-shared `FoldCache` `rime_loops` to eliminate both the pre-copy launch and buffer.
+/// Shared by `prewarm_kernels` and `Writer::frame` so neither compiles an unused kernel.
+fn device_rewrite_targets(
+    program: &mut Program,
+    hosted: &HashSet<Value>,
+) -> (HashMap<Value, NarrowTarget>, HashSet<Value>) {
     let mut uses: HashMap<Value, usize> = HashMap::new();
     for body in &program.bodies {
         for node in &body.nodes {
@@ -230,9 +415,11 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
         }
     }
     let mut pending: Vec<(Value, Value, Vec<Value>)> = Vec::new();
+    let mut strided_row_norms: HashSet<Value> = HashSet::new();
     for body in &program.bodies {
         let mut sole_convert: HashMap<Value, Value> = HashMap::new();
         let mut sole_pass: HashMap<Value, Value> = HashMap::new();
+        let mut single_use_slice_tail: HashMap<Value, u64> = HashMap::new();
         for node in &body.nodes {
             if let (Op::Convert, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
                 && uses.get(&src) == Some(&1)
@@ -246,6 +433,35 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
                 && crate::simplify::is_same_bytes(&node.op, &program.values[src], &program.values[dst])
             {
                 sole_pass.insert(src, dst);
+            }
+            if let (Op::Slice { start, stride }, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && uses.get(&dst) == Some(&1)
+                && !hosted.contains(&src)
+                && !hosted.contains(&dst)
+                && let Some(tail) = strided_row_slice_tail(
+                    &program.values[src].dims,
+                    &program.values[dst].dims,
+                    start,
+                    stride,
+                    program.values[dst].element.bytes() as u64,
+                )
+            {
+                single_use_slice_tail.insert(dst, tail);
+            } else if let (Op::Reshape, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && uses.get(&dst) == Some(&1)
+                && !hosted.contains(&dst)
+                && program.values[src].element == program.values[dst].element
+                && let Some(&tail) = single_use_slice_tail.get(&src)
+            {
+                single_use_slice_tail.insert(dst, tail);
+            } else if let Op::Composite(comp) = &node.op
+                && let Some(&x) = node.operands.first()
+                && !node.results.iter().any(|r| hosted.contains(r))
+                && !node.operands.iter().any(|o| hosted.contains(o))
+                && let Some(&tail) = single_use_slice_tail.get(&x)
+                && is_inlinable_plain_row_norm(program, node, comp, tail)
+            {
+                strided_row_norms.insert(node.results[0]);
             }
         }
         for node in &body.nodes {
@@ -283,7 +499,7 @@ fn narrowed_cast_targets(program: &mut Program) -> HashMap<Value, NarrowTarget> 
         };
         targets.insert(out, NarrowTarget { narrow_out, convert_dst, mids });
     }
-    targets
+    (targets, strided_row_norms)
 }
 
 /// Pre-warms `kernels` across all reachable composite and product nodes in parallel so `Writer::frame`
@@ -294,6 +510,7 @@ fn prewarm_kernels(
     (device, deterministic): (&rime_xla::wire::DeviceTarget, bool),
     kernels: &Kernels,
     narrowed_casts: &HashMap<Value, NarrowTarget>,
+    strided_row_norms: &HashSet<Value>,
 ) {
     let mut bodies = vec![main];
     let mut seen = HashSet::from([main]);
@@ -306,6 +523,9 @@ fn prewarm_kernels(
             match &node.op {
                 Op::Dot(_) | Op::Grouped(_) => nodes.push(node),
                 Op::Composite(Composite { name, function, .. }) => {
+                    if node.results.first().is_some_and(|r| strided_row_norms.contains(r)) {
+                        continue;
+                    }
                     nodes.push(node);
                     if !name.starts_with("rime.") {
                         let inner = program.functions[*function].body;
@@ -445,6 +665,8 @@ struct Writer<'p> {
     shared: &'p mut BTreeSet<usize>,
     /// Single-use `f32` composite/product outputs eligible for direct epilogue narrowing into their sole `Convert`.
     narrowed_casts: HashMap<Value, NarrowTarget>,
+    /// Plain `rime.row_norm_fwd` outputs whose sole-use strided-slice input lowers directly via `rime_loops`.
+    strided_row_norms: HashSet<Value>,
     /// Composite functions already inlined once; any further inline freshens internal IDs lazily.
     inlined: HashSet<usize>,
     copier: Option<Copier>,
@@ -506,7 +728,9 @@ impl Writer<'_> {
             }
             let captured = self.named(&node.captures);
             node.operands = self.named(&node.operands);
-            if let Some(device) = self.device {
+            if let Some(device) = self.device
+                && !node.results.first().is_some_and(|r| self.strided_row_norms.contains(r))
+            {
                 if let &[out] = &node.results[..]
                     && let Some(target) = self.narrowed_casts.get(&out).cloned()
                     && let Some(kernel) = Kernel::for_narrowed_output(

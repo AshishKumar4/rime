@@ -11015,7 +11015,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
         let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let hosted = crate::spaces::hosted(&local.program).expect("hosted");
         let mut fresh = HashMap::new();
-        let main = crate::frames::frames(&mut local, (&b300, false), &mut without, &mut declined, &mut refused)
+        let main = crate::frames::frames(&mut local, &hosted, (&b300, false), &mut without, &mut declined, &mut refused)
             .expect("frames");
         let viewable: HashSet<Value> = main.args.iter().copied().collect();
         let constants = crate::flat::constants(&local.program);
@@ -11586,4 +11586,182 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     assert_eq!(ptx_tup.len(), 1);
     assert!(ptx_tup[0].contains("shfl.sync"));
     assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
+}
+
+/// Plain `rime.row_norm_fwd` on a sole-use non-contiguous row-contiguous `Op::Slice` (such as
+/// Qwen3 QK-norm sliced from fused `[tokens, 6144]` QKV) inlines into warp-shared `FoldCache`
+/// `rime_loops`, eliminating the strided copy kernel + temp buffer and packing Q-norm and K-norm
+/// into one single launch, while contiguous/multi-use/accurate/unaligned calls stay on `rime.row_norm_fwd`.
+#[test]
+fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
+    use crate::program::Setting;
+
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300_target = Target::cuda_offline("b300:1", &[]).expect("B300 target");
+    let opts = Options::default();
+    let launch_names = |c: &Compiled| -> Vec<&str> {
+        c.steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(k.name.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    let launch_ptxs = |c: &Compiled| -> Vec<&str> {
+        c.steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(k.launches.iter().map(|l| l.code.ptx.as_str()).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+
+    // 1. Qwen3-style fused QKV `[tokens, 6144]` BF16 -> strided Q `[tokens*32, 128]` + K `[tokens*8, 128]`
+    //    both calling `rime.row_norm_fwd` (inference: msq dead; training: msq live).
+    let build_qkv_qk_norm = |tokens: u64, training: bool, seed: u64| -> (Program, Random) {
+        let mut m = Maker::new(seed);
+        let qkv = m.param(Element::Bf16, &[tokens, 6144]);
+        let w_dt = if training { Element::Bf16 } else { Element::F32 };
+        let wq = m.param(w_dt, &[128]);
+        let wk = m.param(w_dt, &[128]);
+        let q_sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[qkv],
+            (Element::Bf16, &[tokens, 4096]),
+        );
+        let q_2d = m.op(0, Op::Reshape, &[q_sl], (Element::Bf16, &[tokens * 32, 128]));
+        let q_comp = row_norm_fwd_composite(&mut m, (tokens * 32, 128), q_2d, wq, training);
+        let yq = m.value(Element::Bf16, &[tokens * 32, 128]);
+        let msq_q = m.value(Element::F32, &[tokens * 32]);
+        m.node(0, Op::Composite(q_comp), &[q_2d, wq], vec![yq, msq_q]);
+
+        let k_sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 4096], stride: vec![1, 1] },
+            &[qkv],
+            (Element::Bf16, &[tokens, 1024]),
+        );
+        let k_2d = m.op(0, Op::Reshape, &[k_sl], (Element::Bf16, &[tokens * 8, 128]));
+        let k_comp = row_norm_fwd_composite(&mut m, (tokens * 8, 128), k_2d, wk, training);
+        let yk = m.value(Element::Bf16, &[tokens * 8, 128]);
+        let msq_k = m.value(Element::F32, &[tokens * 8]);
+        m.node(0, Op::Composite(k_comp), &[k_2d, wk], vec![yk, msq_k]);
+
+        let rets: Vec<Value> = if training { vec![yq, msq_q, yk, msq_k] } else { vec![yq, yk] };
+        (m.returns(&rets), m.random)
+    };
+
+    // 1a. Inference (1-SM B200 Host parity + 148-SM B300 `4160`-token real admission shape):
+    //     both Q-norm and K-norm inline and pack into 1 single warp-shared FoldCache launch (0 copy!).
+    let (inf_1sm, mut rng_inf) = build_qkv_qk_norm(16, false, 61);
+    let (c_inf, f_inf, w_inf) = both_on(&inf_1sm, &mut rng_inf, one_sm);
+    assert_eq!(launch_names(&c_inf), vec!["loops"], "inference strided Q+K row_norm_fwd must pack into 1 loops launch");
+    let ptx_inf = launch_ptxs(&c_inf)[0];
+    assert!(ptx_inf.contains("shfl.sync") && ptx_inf.contains("ld.global.v2.b32"));
+    near(&f_inf, &w_inf, &c_inf);
+
+    let (inf_b300, _) = build_qkv_qk_norm(4160, false, 62);
+    let c_b300 = compile(inf_b300, &opts, &b300_target).expect("compile B300 4160-token Q+K norm");
+    assert_eq!(launch_names(&c_b300), vec!["loops"], "B300 4160-token strided Q+K row_norm_fwd must be 1 loops launch");
+    assert!(launch_ptxs(&c_b300)[0].contains("shfl.sync"));
+
+    // 1b. Training (msq live): 0 `rime.row_norm_fwd`, 0 copy launch, exact Host parity.
+    let (trn_1sm, mut rng_trn) = build_qkv_qk_norm(16, true, 63);
+    let (c_trn, f_trn, w_trn) = both_on(&trn_1sm, &mut rng_trn, one_sm);
+    let trn_names = launch_names(&c_trn);
+    assert!(!trn_names.contains(&"rime.row_norm_fwd"), "training strided Q+K norm must inline, got {trn_names:?}");
+    assert!(trn_names.len() <= 2, "training strided Q+K norm must need <=2 packed launches, got {trn_names:?}");
+    near(&f_trn, &w_trn, &c_trn);
+
+    // 2. Negative controls: contiguous full input, ALIGN-aligned dim-0 slice, multi-use slice,
+    //    `accurate=true`, odd outer stride `[16, 129]`, and singleton-from-wider `[4, 128, 1]`
+    //    from `[4, 256, 2]` must all stay on `rime.row_norm_fwd`.
+    let check_stays_row_norm = |label: &str, prog: Program| {
+        let compiled = compile(prog, &opts, &b300_target).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let names = launch_names(&compiled);
+        assert!(names.contains(&"rime.row_norm_fwd"), "{label} must stay on rime.row_norm_fwd, got {names:?}");
+    };
+
+    // 2a. Contiguous full input.
+    {
+        let mut m = Maker::new(64);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let comp = row_norm_fwd_composite(&mut m, (128, 128), x, w, false);
+        let y = m.value(Element::Bf16, &[128, 128]);
+        let msq = m.value(Element::F32, &[128]);
+        m.node(0, Op::Composite(comp), &[x, w], vec![y, msq]);
+        check_stays_row_norm("contiguous full input", m.returns(&[y]));
+    }
+    // 2b. Contiguous ALIGN-aligned dim-0 slice (`offset = 2*128*2 = 512 B % 256 == 0`).
+    {
+        let mut m = Maker::new(65);
+        let x = m.param(Element::Bf16, &[8, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![2, 0], stride: vec![1, 1] }, &[x], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("aligned contiguous dim-0 slice", m.returns(&[y]));
+    }
+    // 2c. Multi-use strided slice (`sl` also returned directly).
+    {
+        let mut m = Maker::new(66);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("multi-use strided slice", m.returns(&[y, sl]));
+    }
+    // 2d. `accurate = true` on strided slice.
+    {
+        let mut m = Maker::new(67);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.push(("accurate".into(), Setting::Bool(true)));
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("accurate=true strided slice", m.returns(&[y]));
+    }
+    // 2e. Odd outer stride (`129 * 2 = 258 B`, not 4-byte aligned).
+    {
+        let mut m = Maker::new(68);
+        let qkv = m.param(Element::Bf16, &[16, 129]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("odd outer stride slice", m.returns(&[y]));
+    }
+    // 2f. Singleton trailing slice out of wider dim (`[4, 256, 2] -> [4, 128, 1] -> [4, 128]` has stride 2).
+    {
+        let mut m = Maker::new(69);
+        let src = m.param(Element::Bf16, &[4, 256, 2]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[src],
+            (Element::Bf16, &[4, 128, 1]),
+        );
+        let r = m.op(0, Op::Reshape, &[sl], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), r, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
+        check_stays_row_norm("non-unit stride via trailing singleton slice", m.returns(&[y]));
+    }
 }
