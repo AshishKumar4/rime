@@ -21,7 +21,8 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
     RowHookRole, check_param_budget, emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at,
-    emit_store_parted_output, emit_store_row_output, emit_store_rowsum_output, validate_row_program,
+    emit_store_parted_output, emit_store_row_output, emit_store_rowsum_lane,
+    emit_store_rowsum_output, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     ROW_CONTROL_REGISTERS, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
@@ -251,6 +252,27 @@ fn row_map_anchors(program: &Program) -> Result<(RowMapAnchor, RowMapAnchor), Ro
     Ok((row_anchor, col_anchor))
 }
 
+/// Shared SMEM byte footprint for batched `rime.row_map` `RowSums` cross-warp reduction
+/// (`0` for 1-warp CTAs or zero rowsums; `align_up(total_rowsums * warps * 4, 128)` otherwise).
+pub(crate) fn row_map_smem_bytes(
+    total_rowsums: usize,
+    warps: u32,
+    max_smem_bytes: u32,
+) -> Result<u32, RowSpecError> {
+    if total_rowsums == 0 || warps <= 1 {
+        return Ok(0);
+    }
+    let bytes = u32::try_from(total_rowsums)
+        .ok()
+        .and_then(|n| n.checked_mul(warps * 4))
+        .and_then(|b| b.checked_next_multiple_of(128))
+        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    if bytes > max_smem_bytes {
+        return Err(RowSpecError::SmemBudgetInsufficient);
+    }
+    Ok(bytes)
+}
+
 fn plan_row_map_inner(
     spec: RowMapSpec,
     program: &Program,
@@ -385,19 +407,7 @@ fn plan_row_map_inner(
             mul: 1,
         }
     };
-    let smem_bytes = if total_rowsums > 0 && plan.warps_per_block > 1 {
-        let bytes = u32::try_from(total_rowsums)
-            .ok()
-            .and_then(|n| n.checked_mul(plan.warps_per_block * 4))
-            .and_then(|b| b.checked_next_multiple_of(128))
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        if bytes > facts.max_smem_bytes {
-            return Err(RowSpecError::SmemBudgetInsufficient);
-        }
-        bytes
-    } else {
-        0
-    };
+    let smem_bytes = row_map_smem_bytes(total_rowsums, plan.warps_per_block, facts.max_smem_bytes)?;
     let min_cta_per_sm = if smem_bytes <= facts.max_smem_bytes / 2 {
         plan.min_cta_per_sm
     } else {
@@ -583,21 +593,55 @@ pub fn emit_row_map_ptx_with_facts(
                 }
             }
         }
-        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
+        // Convergent warp-0 lane-parallel stores: every lane in warp 0 holds all final `%f_rs{slot}`
+        // values after the butterfly reduction, so each chunk of up to 32 outputs selects its lane's
+        // value via branchless `selp.f32` and issues ONE coalesced warp store (`stride >= 32 elems`
+        // per lane, `coalesced-stores` clean across all floating-point dtypes and alignments).
         let mut slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
             if let RowMapOut::RowSums { count, dtype } = out {
-                for s in 0..u32::from(count) {
+                let count_u32 = u32::from(count);
+                if count_u32 == 1 {
+                    body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_rm_rs_sk_{out_idx};"));
                     emit_store_rowsum_output(
                         &mut body,
                         out_idx,
                         &format!("%f_rs{slot}"),
                         dtype,
                         "%r_row",
-                        s,
-                        u32::from(count),
+                        0,
+                        1,
                     );
+                    body.push(format!("L_rm_rs_sk_{out_idx}:"));
                     slot += 1;
+                } else {
+                    let mut base_s = 0u32;
+                    while base_s < count_u32 {
+                        let chunk = (count_u32 - base_s).min(32);
+                        body.push(format!("mov.f32 %f_sum, %f_rs{slot};"));
+                        for l in 1..chunk {
+                            body.push(format!(
+                                "setp.eq.u32 %p_t0, %r_tid, {l}; selp.f32 %f_sum, %f_rs{}, %f_sum, %p_t0;",
+                                slot + (l as usize)
+                            ));
+                        }
+                        body.push(format!(
+                            "setp.lt.u32 %p_t0, %r_tid, {chunk}; @!%p_t0 bra L_rm_rs_sk_{out_idx}_{base_s};"
+                        ));
+                        emit_store_rowsum_lane(
+                            &mut body,
+                            out_idx,
+                            "%f_sum",
+                            dtype,
+                            "%r_row",
+                            base_s,
+                            "%r_tid",
+                            count_u32,
+                        );
+                        body.push(format!("L_rm_rs_sk_{out_idx}_{base_s}:"));
+                        slot += chunk as usize;
+                        base_s += chunk;
+                    }
                 }
             }
         }
@@ -625,7 +669,7 @@ pub fn emit_row_map_ptx_with_facts(
         } else {
             reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_t0"]));
         }
-        reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_shfl"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_sum", "%f_shfl"]));
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]));
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rs", total_rowsums as u32));
     }
@@ -673,23 +717,21 @@ mod tests {
                 }
             }
         }
-        for &(threads, uses_pdl) in &[(32u32, false), (128u32, true), (192u32, false)] {
-            let k = emit_row_map_ptx_with_facts(
-                RowMapSpec {
-                    target_sm: TargetSm::Sm103a,
-                    accurate: false,
-                    uses_pdl,
-                    threads_per_block: threads,
-                    row_width_hint: cols as u32,
-                },
-                &p,
-                &outs,
-                facts,
-            )
-            .unwrap();
-            if threads == 32 {
-                assert_eq!(k.smem_bytes, 0, "1-warp RowSums should allocate zero SMEM");
-            }
+        for &(threads, uses_pdl, want_smem) in &[(32u32, false, 0u32), (128u32, true, 128u32), (192u32, false, 128u32), (512u32, false, 256u32)] {
+            let spec = RowMapSpec {
+                target_sm: TargetSm::Sm103a,
+                accurate: false,
+                uses_pdl,
+                threads_per_block: threads,
+                row_width_hint: cols as u32,
+            };
+            let k = emit_row_map_ptx_with_facts(spec, &p, &outs, facts).unwrap();
+            assert_eq!(k.smem_bytes, want_smem, "threads={threads} SMEM mismatch");
+            assert_eq!(
+                row_map_smem_bytes(4, threads / 32, facts.max_smem_bytes).unwrap(),
+                want_smem,
+                "shared SMEM sizer must match emitted kernel"
+            );
             let res = run_ptx_grid(
                 &k.ptx_text,
                 [rows as u32, 1],

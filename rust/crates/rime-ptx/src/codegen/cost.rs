@@ -75,7 +75,7 @@ use crate::codegen::rows::quantize::{
     RouterGroupScore, RouterOptions, RouterScore, router_warp_grouped,
     validate_router_plan_with_options,
 };
-use crate::codegen::rows::row_map::RowMapSpec;
+use crate::codegen::rows::row_map::{RowMapSpec, row_map_smem_bytes};
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count,
 /// cached per `(target_sm, multiprocessors)` so tile ranking never rebuilds `PricedTarget` per candidate.
@@ -6843,14 +6843,15 @@ fn row_launch_work(
             )?;
             let rs = f64::from(row_sums);
             let device_bytes = elems * f64::from(io_bytes.max(4)) + r * rs * 4.0;
-            let smem = if row_sums > 0 { plan.reduce_scratch_bytes } else { 0 };
+            let smem = row_map_smem_bytes(row_sums as usize, plan.warps_per_block, facts.max_smem_bytes)?;
+            let multi_warp_red = row_sums > 0 && plan.warps_per_block > 1;
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
-                shared_bytes: if row_sums > 0 { warp_reduce_smem(r, plan.warps_per_block, rs) } else { 0.0 },
+                shared_bytes: if multi_warp_red { warp_reduce_smem(r, plan.warps_per_block, rs) } else { 0.0 },
                 operations: elems * f64::from(ops.max(1)),
                 shuffles: if row_sums > 0 { warp_reduce_shuffles(r, plan.threads_per_block, rs) } else { 0.0 },
-                whole_reductions: r * rs,
+                whole_reductions: if multi_warp_red { r } else { 0.0 },
                 kernels: 1.0,
                 ..Work::default()
             };
@@ -8427,25 +8428,25 @@ mod tests {
             assert_eq!(w_pro.exponentials - w_bare.exponentials, elems);
             assert_eq!(w_pro.conversions - w_bare.conversions, 2.0 * elems);
         }
-        let rm_best = cheapest_row_spec(
-            RowPriceSpec::RowMap {
-                spec: RowMapSpec {
-                    target_sm: TargetSm::Sm103a,
-                    accurate: false,
-                    uses_pdl: false,
-                    threads_per_block: 0,
-                    row_width_hint: 2560,
-                },
-                io_bytes: 8,
-                row_sums: 1,
-                ops: 6,
+        let rm_spec = |tpb, row_sums| RowPriceSpec::RowMap {
+            spec: RowMapSpec {
+                target_sm: TargetSm::Sm103a,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: tpb,
+                row_width_hint: 2560,
             },
-            1024,
-            2560,
-            &sm103,
-        )
-        .unwrap();
+            io_bytes: 8,
+            row_sums,
+            ops: 6,
+        };
+        let rm_best = cheapest_row_spec(rm_spec(0, 1), 1024, 2560, &sm103).unwrap();
         assert!(rm_best.requested_threads() >= 32);
+        let (rm_w32, _, _, rm_sm32, _) = row_launch_work(rm_spec(32, 4), 16, 2560, &sm103).unwrap();
+        let (rm_w512, _, _, rm_sm512, _) = row_launch_work(rm_spec(512, 4), 16, 2560, &sm103).unwrap();
+        assert_eq!((rm_sm32, rm_w32.shared_bytes, rm_w32.whole_reductions), (0, 0.0, 0.0));
+        assert_eq!((rm_sm512, rm_w512.whole_reductions), (256, 16.0));
+        assert!(rm_w512.shared_bytes > 0.0);
         assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
         assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
         assert!(w_anch.device_bytes > w_plain.device_bytes, "anchored+shifted must include bias and state bytes");
