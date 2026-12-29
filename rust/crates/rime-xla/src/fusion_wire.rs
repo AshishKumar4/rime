@@ -785,7 +785,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(miri))]
     fn a100_target() -> DeviceTarget {
         DeviceTarget {
             sm_major: 8,
@@ -3042,7 +3041,7 @@ mod tests {
                     "{label} accurate={accurate}: unexpected inplace_side: {:?}",
                     r.attrs
                 );
-                let (_, planned_bf16, compiled_bf16) = compile_admitted(dev, r);
+                let planned_bf16 = plan_replacement_for(dev, r, false).unwrap().unwrap();
                 let want_aliases = if expect_alias {
                     vec![crate::wire::OutputAlias { result_index: 0, operand_index: 2 }]
                 } else {
@@ -3052,15 +3051,19 @@ mod tests {
                     planned_bf16.output_aliases, want_aliases,
                     "{label} accurate={accurate}: unexpected output_aliases"
                 );
-                let has_tma_output = compiled_bf16.launches[0]
-                    .tma_descriptors
-                    .iter()
-                    .any(|d| d.is_result);
-                assert_eq!(
-                    has_tma_output, !expect_alias,
-                    "{label} accurate={accurate}: expected TmaOutput(0)={}",
-                    !expect_alias
-                );
+                #[cfg(not(miri))]
+                {
+                    let (_, _, compiled_bf16) = compile_admitted(dev, r);
+                    let has_tma_output = compiled_bf16.launches[0]
+                        .tma_descriptors
+                        .iter()
+                        .any(|d| d.is_result);
+                    assert_eq!(
+                        has_tma_output, !expect_alias,
+                        "{label} accurate={accurate}: expected TmaOutput(0)={}",
+                        !expect_alias
+                    );
+                }
             }
         }
     }
