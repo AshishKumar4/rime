@@ -688,12 +688,15 @@ fn gemm_chains(
             }
             let direct_2cta_tma =
                 crate::codegen::gemm::plan::blackwell_direct_2cta_tma(*req, *plan);
-            let barriers = if plan.uses_cta_group_2
-                && matches!(req.kind, GemmKernelKind::GroupedGmm)
-                && !direct_2cta_tma
-            {
+            let barriers = if plan.uses_cta_group_2 && matches!(req.kind, GemmKernelKind::GroupedGmm) && !direct_2cta_tma {
                 // Relayed 2-CTA GroupedGmm peer relays each K-step via cluster `pfull_bars`.
                 steps
+            } else if plan.uses_cta_group_2 && matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+                match crate::codegen::gemm::ring::blackwell_tgmm_direct_2cta_mode(*req, *plan, reads) {
+                    crate::codegen::gemm::ring::TgmmDirect2Cta::Full => 0.0,
+                    crate::codegen::gemm::ring::TgmmDirect2Cta::Interior => 1.0,
+                    crate::codegen::gemm::ring::TgmmDirect2Cta::Relayed => steps,
+                }
             } else {
                 0.0
             };
@@ -2529,6 +2532,23 @@ fn tma_ring_service(
         pinned.and_then(|p| p.tensor_tcgen05_min_cycles).unwrap_or(0),
     );
     let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
+    // Every `tcgen05` K-step completes an `mbarrier` full+empty stage handoff; `cta_group::2`
+    // executes a cross-SM cluster `tcgen05.commit.multicast::cluster` (and peer `pfull_bars` relay
+    // when not direct 2-CTA TMA), bounding stage ring turnaround on shallow `tile_k` schedules.
+    let step_sync_s = if plan.uses_cta_group_2 {
+        let cl_cyc = f64::from(pinned.and_then(|p| p.sync_cluster_mbarrier_latency).unwrap_or(0));
+        let relayed = match req.kind {
+            GemmKernelKind::GroupedGmm => !crate::codegen::gemm::plan::blackwell_direct_2cta_tma(*req, *plan),
+            GemmKernelKind::GroupedTgmm => matches!(
+                crate::codegen::gemm::ring::blackwell_tgmm_direct_2cta_mode(*req, *plan, reads),
+                crate::codegen::gemm::ring::TgmmDirect2Cta::Relayed
+            ),
+            _ => false,
+        };
+        if relayed { 2.0 * cl_cyc / loaded_clock_hz } else { cl_cyc / loaded_clock_hz }
+    } else {
+        f64::from(pinned.and_then(|p| p.sync_mbarrier_latency).unwrap_or(0)) / loaded_clock_hz
+    };
 
     let step_timing = |macs: u64, inst_num: u64, inst_den: u64| -> (f64, bool) {
         let mac_cyc =
@@ -2539,7 +2559,7 @@ fn tma_ring_service(
             .div_ceil(inst_den.max(1));
         let mma_busy_s = (mac_cyc.max(min_cyc) as f64) / loaded_clock_hz;
         let busy_s = load_busy_s.max(mma_busy_s);
-        let ring_fill_s = (load_done_s + mma_busy_s + drain_s) / f64::from(plan.stages.max(1));
+        let ring_fill_s = (load_done_s + mma_busy_s + drain_s + step_sync_s) / f64::from(plan.stages.max(1));
         (busy_s.max(ring_fill_s), ring_fill_s > busy_s)
     };
 
@@ -3298,13 +3318,16 @@ fn rank_dense_gemm_tiles_pass(
     let underfilled_bw_2cta = req.requested_tile_m == 0
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
         && tile_rows <= 128;
-    // A single-CTA 2-stage TMA ring buffers only 1 stage ahead of the executing MMA once the
-    // K loop wraps (`k_steps > stages`). Defer unpinned single-CTA 2-stage plans into `part_rows`
-    // so small prologue deltas never displace pipelined `>= 3`-stage rings, while paired 2-CTA
-    // rings keep wider K with fewer cluster relays and explicit pins stay admitted in pass 2.
+    // A single-CTA 2-stage TMA ring (or a software `cp.async`-copied gathered-A ring) buffers only
+    // 1 stage ahead of the executing MMA once the K loop wraps (`k_steps > stages`). Defer unpinned
+    // 2-stage plans into `part_rows` so deeper `>= 3`-stage rings stay ahead while explicit pins
+    // remain admitted in pass 2.
     let bw_c1_ring_starved = |plan: &GemmLaunchPlan| {
+        let gathered_copied = matches!(req.kind, GemmKernelKind::GroupedGmm)
+            && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
+            && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(req, *plan);
         matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && plan.cluster_ctas == 1
+            && (plan.cluster_ctas == 1 || gathered_copied)
             && (plan.uses_tma || plan.b_uses_tma)
             && plan.stages < 3
             && gemm_cta_k_steps(&req, plan) > plan.stages
@@ -3344,13 +3367,15 @@ fn rank_dense_gemm_tiles_pass(
             return true;
         }
         if is_mn_tgmm {
-            match TgmmLoads::planned(req, *plan, reads) {
-                TgmmLoads::MnMajor { a, b } => {
-                    (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
-                        || (req.k >= row_k && b.swizzle.bytes() < SwizzleMode::B64.bytes())
+            let sub_row_k = red_k >= row_k && !plan.tile_k.is_multiple_of(row_k);
+            sub_row_k
+                || match TgmmLoads::planned(req, *plan, reads) {
+                    TgmmLoads::MnMajor { a, b } => {
+                        (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
+                            || (req.k >= row_k && b.swizzle.bytes() < SwizzleMode::B64.bytes())
+                    }
+                    _ => false,
                 }
-                _ => false,
-            }
         } else {
             (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || (red_k >= row_k
