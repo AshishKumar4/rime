@@ -2610,7 +2610,7 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
         .flatten()
         .collect();
     assert_eq!(det_launches.len(), 2, "ordered SplitPair emits sums + finish launches");
-    assert!(det_launches.iter().all(|l| l.code.repeatable));
+    assert!(det_launches.iter().all(|l| l.code.repeatable && l.zeroed_scratch.is_empty()));
     assert_eq!(count(&det_split_gemm.steps, &|s| matches!(s.action, Action::Zero)), 0);
     // Execute on cancellation-sensitive ascending planes `[2^24, 1, -2^24, 1]` across the 4 K-splits.
     let (m, n, k) = (64usize, 64usize, 256usize);

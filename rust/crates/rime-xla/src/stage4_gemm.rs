@@ -8,6 +8,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::{AliasRule, FormalKernelAbi, FormalParamRole};
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::gemm::plan::GemmPlanError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,

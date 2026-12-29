@@ -792,6 +792,7 @@ fn try_split_row_norm(
                     .filter(|(k, _)| {
                         k != "accurate"
                             && k != "requested_splits"
+                            && k != "deterministic"
                             && (b_tr_node.is_none() || k != "b_layout")
                     })
                     .cloned()
@@ -803,6 +804,9 @@ fn try_split_row_norm(
                     ));
                 }
                 attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
+                if options.deterministic && matches!(prod.kind, GemmKernelKind::Dense) {
+                    attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+                }
                 if !matches!(prod.kind, GemmKernelKind::GroupedGmm) && fused_req.requested_splits > 0 {
                     attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(fused_req.requested_splits))));
                 }
@@ -815,7 +819,7 @@ fn try_split_row_norm(
                     + prod.other_prologue.as_ref().map_or(0, |(_, p)| p.sides().len())
                     + usize::from(prod.first)
                     + usize::from(prod.scatter);
-                let allows_raw_alias = fused_split
+                let allows_raw_alias = fused_mode.is_pair()
                     || fused_k
                         .formal_abi
                         .param_roles

@@ -4628,13 +4628,44 @@ mod tests {
             audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, dup_write_body.into()).is_ok(),
             "sequential same-lane overwrite on generic !needs_initialized scratch must succeed"
         );
+        let make_kernel = |body: &str| PtxKernel {
+            name: "handwritten".into(),
+            params: params
+                .iter()
+                .map(|&(name, ty)| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(ty) })
+                .collect(),
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body.to_owned()].into(),
+        };
+        let scratch_race_of = |a: &FormalKernelAbi, body: &str| {
+            let k = make_kernel(body);
+            let buf = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [512, 1, 1, 1, 1] };
+            let cert = a.eval_launch(&[buf], &[buf], &[], None).unwrap();
+            let mut launch = build_launch(&k, a, TargetSm::Sm90a, &[buf], &[buf], &cert, None, 0).unwrap();
+            launch.track_scratch_races = true;
+            let prog = Program::lower(k.body.stmts().unwrap()).unwrap();
+            let mut cov = Coverage::new(&prog, launch.smem_bytes);
+            cov.begin(std::iter::once((&launch, vec![2])));
+            let runs: Vec<_> =
+                (0..launch.grid[0]).map(|x| Run { launch: &launch, index: 0, origin: [x, 0, 0] }).collect();
+            assert!(Queue::run(&prog, &runs, 0, &mut cov).is_none());
+            cov.end(0);
+            cov.scratch_race(0)
+        };
         let mut unique_abi = abi.clone();
         unique_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, false, true).unique_writes();
         let unique_wire = encode_formal_abi(&unique_abi).unwrap();
         assert_eq!(decode_formal_abi(&unique_wire).unwrap(), unique_abi);
-        let dup_err = audit_of(TargetSm::Sm90a, &params, &unique_abi, dup_write_body.into())
-            .expect_err("duplicate write on unique_writes scratch must fail");
-        assert!(dup_err.contains("duplicate write race"), "{dup_err}");
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &unique_abi, dup_write_body.into()).is_err(),
+            "duplicate write on unique_writes scratch must fail"
+        );
+        assert_eq!(
+            scratch_race_of(&unique_abi, dup_write_body),
+            Some((2, ScratchRace::DuplicateWrite(0)))
+        );
         let cross_lane_overlap_body = "
             ld.param.u64 %rd0, [in];
             ld.param.u64 %rd1, [scratch];
@@ -4665,9 +4696,49 @@ mod tests {
             ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
             L_DONE: ret;";
-        let xlane_err = audit_of(TargetSm::Sm90a, &params, &unique_abi, cross_lane_overlap_body.into())
-            .expect_err("cross-lane intra-cluster overlap on unique_writes scratch must fail");
-        assert!(xlane_err.contains("duplicate write race on byte 256"), "{xlane_err}");
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &unique_abi, cross_lane_overlap_body.into()).is_err(),
+            "cross-lane intra-cluster overlap on unique_writes scratch must fail"
+        );
+        assert_eq!(
+            scratch_race_of(&unique_abi, cross_lane_overlap_body),
+            Some((2, ScratchRace::DuplicateWrite(256)))
+        );
+        // Open-ABI >64-cluster affine path enforces `unique_writes` without rejecting generic overwrites.
+        let mut open_abi = abi.clone();
+        open_abi.arg_specs[0].dims[0] = DimConstraint::MultipleOf(128);
+        open_abi.ret_specs[0].dims[0] = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+        open_abi.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
+        let open_buf = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [128 * 128, 1, 1, 1, 1] };
+        assert!(
+            verify_launch_scratch_coverage(
+                &make_kernel(dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+            )
+            .is_ok(),
+            "open-ABI >64-cluster generic scratch allows sequential overwrite"
+        );
+        open_abi.scratch_specs[0].unique_writes = true;
+        assert!(
+            verify_launch_scratch_coverage(
+                &make_kernel(write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+            )
+            .is_ok(),
+            "open-ABI >64-cluster disjoint unique_writes scratch must pass affine verification"
+        );
+        assert!(
+            verify_launch_scratch_coverage(
+                &make_kernel(dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+            )
+            .is_err(),
+            "open-ABI >64-cluster unique_writes scratch must reject duplicate write"
+        );
+        assert!(
+            verify_launch_scratch_coverage(
+                &make_kernel(cross_lane_overlap_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+            )
+            .is_err(),
+            "open-ABI >64-cluster unique_writes scratch must reject cross-lane overlap"
+        );
         let mut init_rw_abi = abi.clone();
         init_rw_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, true);
         assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, read_then_write_body.into()).is_ok());
