@@ -4519,16 +4519,17 @@ mod tests {
                  {ops} L_DONE: ret;"
             )
         };
-        let write_body = scratch_ptx(
+        let write_body_buf = scratch_ptx(
             "L_DONE",
             true,
             "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
              st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
              st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
         );
+        let write_body = write_body_buf.as_str();
         let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
         let audited =
-            audit_of(TargetSm::Sm90a, &params, &abi, write_body.clone()).expect("exact scratch write audits");
+            audit_of(TargetSm::Sm90a, &params, &abi, write_body.into()).expect("exact scratch write audits");
         assert_eq!(audited.starts, BufferStarts { args: vec![16], rets: vec![16], scratches: vec![16] });
         abi.starts = audited.starts;
         abi.ptx_blake3 = [1; 32];
@@ -4538,19 +4539,19 @@ mod tests {
         // Out-of-bounds write past declared span (1024 B < 2048 B written) must be refused.
         let mut short_abi = abi.clone();
         short_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 1024, false, true);
-        assert!(audit_of(TargetSm::Sm90a, &params, &short_abi, write_body.clone()).is_err());
+        assert!(audit_of(TargetSm::Sm90a, &params, &short_abi, write_body.into()).is_err());
 
         // Under-written producer scratch (4096 B declared, 2048 B written) must be refused.
         let mut oversized_abi = abi.clone();
         oversized_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 4096, false, true);
-        let under = audit_of(TargetSm::Sm90a, &params, &oversized_abi, write_body.clone())
+        let under = audit_of(TargetSm::Sm90a, &params, &oversized_abi, write_body.into())
             .expect_err("under-written producer scratch must fail coverage");
         assert!(under.contains("scratch 0"), "{under}");
 
         // Write to a read-only scratch (`writes_output: false`) must be refused.
         let mut ro_abi = abi.clone();
         ro_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, false);
-        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, write_body.clone()).is_err());
+        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, write_body.into()).is_err());
 
         // Reading uninitialized scratch (`needs_initialized: false`) BEFORE writing it must be
         // refused even when a subsequent store covers every byte of scratch (so write coverage
@@ -4657,7 +4658,7 @@ mod tests {
         open_abi.scratch_specs[0].unique_writes = true;
         assert!(
             verify_launch_scratch_coverage(
-                &make_kernel(&write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+                &make_kernel(write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
             )
             .is_ok(),
             "open-ABI >64-cluster disjoint unique_writes scratch must pass affine verification"
