@@ -8523,3 +8523,64 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
         assert_eq!(support_launch.scalars, vec![64u64], "seq_kv=64 ScalarU32 must survive EmittedKernel -> Launch");
     }
 }
+
+/// Batched `Op::Dot` in all four `(a_layout, b_layout)` orientations (`mk|km × nk|kn`, including
+/// Muon Newton-Schulz `X^T @ X` and `X @ B`) dispatches directly to `rime.batched_gemm` with
+/// zero transpose loops and zero workspace while matching Host execution.
+#[test]
+fn batched_dot_all_layouts_dispatch_without_transpose() {
+    for (seed, a_dims, b_dims, contract, out_dims) in [
+        // mk x kn: [4, 128, 64] @ [4, 64, 64]
+        (207401u64, vec![4u64, 128, 64], vec![4u64, 64, 64], vec![(2, 1)], vec![4u64, 128, 64]),
+        // km x kn (Muon X^T @ X): [4, 128, 64]^T @ [4, 128, 64] -> [4, 64, 64]
+        (207402u64, vec![4, 128, 64], vec![4, 128, 64], vec![(1, 1)], vec![4, 64, 64]),
+        // km x nk: [4, 64, 128]^T @ [4, 64, 64]^T -> [4, 128, 64]
+        (207403u64, vec![4, 64, 128], vec![4, 64, 64], vec![(1, 2)], vec![4, 128, 64]),
+        // Multi-dim batch km x kn: [2, 2, 128, 64]^T @ [2, 2, 128, 64] -> [2, 2, 64, 64]
+        (207404u64, vec![2, 2, 128, 64], vec![2, 2, 128, 64], vec![(2, 2)], vec![2, 2, 64, 64]),
+    ] {
+        let mut m = Maker::new(seed);
+        let a = m.param(Element::Bf16, &a_dims);
+        let b = m.param(Element::Bf16, &b_dims);
+        let batch = (0..a_dims.len() - 2).map(|i| (i, i)).collect();
+        let dot = Dot { batch, contract, ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[a, b], (Element::F32, &out_dims));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+        let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(bgemm, 1, "seed={seed}: expected 1 direct rime.batched_gemm launch");
+        assert_eq!(loops, 0, "seed={seed}: batched dot must emit 0 transpose loops");
+        assert_eq!(dev.workspace, 0, "seed={seed}: batched dot must need 0 workspace");
+    }
+
+    // Explicit `Op::Transpose` feeding a batched `Op::Dot` (e.g. `swapaxes(X, -1, -2) @ X`) folds
+    // directly into `rime.batched_gemm(a_layout="km", b_layout="kn")` with 0 transpose loops.
+    {
+        let mut m = Maker::new(207405);
+        let x = m.param(Element::Bf16, &[4, 128, 64]);
+        let xt = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[4, 64, 128]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[xt, x], (Element::F32, &[4, 64, 64]));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+        let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(bgemm, 1, "transposed batched dot must emit 1 direct rime.batched_gemm launch");
+        assert_eq!(loops, 0, "explicit Op::Transpose feeding batched Op::Dot must fold with 0 loops");
+        assert_eq!(dev.workspace, 0);
+    }
+
+    // Negative control: an `Op::Transpose` that swaps two free dimensions of `A` must NOT fold
+    // into `Op::Dot` (otherwise output free-dimension order would flip).
+    {
+        let mut m = Maker::new(207406);
+        let a = m.param(Element::Bf16, &[2, 16, 8, 64]);
+        let b = m.param(Element::Bf16, &[2, 64, 64]);
+        let at = m.op(0, Op::Transpose { dims: vec![0, 2, 1, 3] }, &[a], (Element::Bf16, &[2, 8, 16, 64]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(3, 1)], ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[at, b], (Element::F32, &[2, 8, 16, 64]));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+    }
+}

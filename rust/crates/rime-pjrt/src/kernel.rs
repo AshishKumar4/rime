@@ -379,23 +379,25 @@ pub(crate) fn matrix_product(rows: u64, columns: u64) -> bool {
 }
 
 /// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read
-/// them, each its batch, then its rows or columns, then what is summed over, or for the second where there is no batch,
-/// what is summed over first: then whether the second has its columns first.
-pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<bool> {
+/// them: each operand its batch, then `(rows, contract)` or `(contract, rows)` (K-major A supported on batched dots),
+/// and `(columns, contract)` or `(contract, columns)`. Returns `(a_km, b_kn)`.
+pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<(bool, bool)> {
     let (rows, columns) = dot.free(a, b);
     let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
     let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
     let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
-    let columns_first = order(&[&b_batch, &columns, &by]);
-    let over_first = dot.batch.is_empty() && order(&[&by, &columns]);
-    (order(&[&a_batch, &rows, &over]) && (columns_first || over_first)).then_some(columns_first)
+    let a_mk = order(&[&a_batch, &rows, &over]);
+    let a_km = !dot.batch.is_empty() && order(&[&a_batch, &over, &rows]);
+    let b_nk = order(&[&b_batch, &columns, &by]);
+    let b_kn = order(&[&b_batch, &by, &columns]);
+    ((a_mk || a_km) && (b_nk || b_kn)).then_some((a_km, b_kn))
 }
 
 /// The matrices that product `dot` of `a` and `b` into `to` is of, where tensor cores compute it and its operands are in
 /// the order their kernels read them, as the operands and the result, each with its batch first where it has one; and
-/// whether the second has its columns as rows. Neighbouring dimensions that go the same way are one.
-fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool)> {
-    let columns_first = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
+/// `(a_km, b_kn)` indicating whether A is `[..., K, M]` and/or B is `[..., K, N]`.
+fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool, bool)> {
+    let (a_km, b_kn) = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let firsts = |pairs: &[(usize, usize)]| -> Vec<usize> { pairs.iter().map(|pair| pair.0).collect() };
     let (a_batch, over) = (firsts(&dot.batch), firsts(&dot.contract));
@@ -405,8 +407,9 @@ fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], 
         let dims = if dot.batch.is_empty() { vec![first, second] } else { vec![batch, first, second] };
         Shape { element, dims }
     };
-    let second = matrix(b.element, if columns_first { [n, k] } else { [k, n] });
-    Some(([matrix(a.element, [m, k]), second, matrix(to.element, [m, n])], columns_first))
+    let first = matrix(a.element, if a_km { [k, m] } else { [m, k] });
+    let second = matrix(b.element, if b_kn { [k, n] } else { [n, k] });
+    Some(([first, second, matrix(to.element, [m, n])], a_km, b_kn))
 }
 
 /// A contraction whose layer can be read directly from an input bank.
@@ -477,13 +480,19 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
             let ([a, b], [to]) = (&operands[..], &results[..]) else {
                 return None;
             };
-            let ([a, b, to], columns_first) = matrices(dot, a, b, to)?;
-            // Batches of products take the second with its columns first, as `kernel_order` has it.
+            let ([a, b, to], a_km, b_kn) = matrices(dot, a, b, to)?;
+            let b_layout = AttrValue::Str(if b_kn { "kn" } else { "nk" }.into());
             let (name, attrs) = if dot.batch.is_empty() {
-                let layout = AttrValue::Str(if columns_first { "nk" } else { "kn" }.into());
-                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), layout)])
+                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), b_layout)])
             } else {
-                (COMPOSITE_BATCHED_GEMM, Vec::new())
+                let mut attrs = Vec::new();
+                if a_km {
+                    attrs.push(("a_layout".to_owned(), AttrValue::Str("km".into())));
+                }
+                if b_kn {
+                    attrs.push(("b_layout".to_owned(), b_layout));
+                }
+                (COMPOSITE_BATCHED_GEMM, attrs)
             };
             Some(Wanted { name: name.into(), version: 1, attrs, operands: vec![a, b], results: vec![to] })
         }
@@ -652,7 +661,7 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
     // Treat a plain dense composite like the bare dot in its definition. Preserve a requested launch
     // configuration and composite epilogues, which have their own kernels.
     let plain = request.attrs.iter().all(|(name, value)| match name.as_str() {
-        "b_layout" => true,
+        "a_layout" | "b_layout" => true,
         // Product recognition spells these two defaults out even on a
         // bare dot. Explicit changes to either stay with its kernel.
         "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),

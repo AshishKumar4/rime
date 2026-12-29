@@ -169,6 +169,8 @@ struct BatchedMatmul {
     m: u64,
     n: u64,
     k: u64,
+    a_km: bool,
+    b_kn: bool,
     mma_dtype: MmaDType,
 }
 
@@ -316,7 +318,7 @@ fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option
     if b_rank == 0 || dims.lhs_batch != dims.rhs_batch {
         return None;
     }
-    // Require contiguous leading batch axes `[0..b_rank]`, K-minor RHS `A[*B, M, K] @ B[*B, N, K]^T`.
+    // Require contiguous leading batch axes `[0..b_rank]` with any combination of `mk`/`km` and `nk`/`kn`.
     if !dims.lhs_batch.iter().enumerate().all(|(i, &ax)| ax == i) {
         return None;
     }
@@ -333,15 +335,28 @@ fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option
     {
         return None;
     }
-    if dims.lhs_contract.as_slice() != [b_rank + 1] || dims.rhs_contract.as_slice() != [b_rank + 1] {
-        return None;
-    }
+    let a_km = match dims.lhs_contract.as_slice() {
+        [ax] if *ax == b_rank + 1 => false,
+        [ax] if *ax == b_rank => true,
+        _ => return None,
+    };
+    let b_kn = match dims.rhs_contract.as_slice() {
+        [ax] if *ax == b_rank + 1 => false,
+        [ax] if *ax == b_rank => true,
+        _ => return None,
+    };
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
     let batch = a_shape.dims[..b_rank].iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
-    let m = a_shape.dims[b_rank];
-    let k = a_shape.dims[b_rank + 1];
-    let n = b_shape.dims[b_rank];
-    let bk = b_shape.dims[b_rank + 1];
+    let (m, k) = if a_km {
+        (a_shape.dims[b_rank + 1], a_shape.dims[b_rank])
+    } else {
+        (a_shape.dims[b_rank], a_shape.dims[b_rank + 1])
+    };
+    let (n, bk) = if b_kn {
+        (b_shape.dims[b_rank + 1], b_shape.dims[b_rank])
+    } else {
+        (b_shape.dims[b_rank], b_shape.dims[b_rank + 1])
+    };
     if batch == 0 || m == 0 || n == 0 || k == 0 || bk != k {
         return None;
     }
@@ -349,7 +364,7 @@ fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option
     if out_shape.num_elements() != Some(expected) {
         return None;
     }
-    Some(BatchedMatmul { a_val, b_val, out_val, batch, m, n, k, mma_dtype })
+    Some(BatchedMatmul { a_val, b_val, out_val, batch, m, n, k, a_km, b_kn, mma_dtype })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -393,6 +408,8 @@ fn try_fuse_batched_matmul(
             m,
             n,
             k,
+            a_km: bm.a_km,
+            b_kn: bm.b_kn,
             accumulate: false,
             uses_pdl: false,
             accurate: options.accurate,
@@ -400,9 +417,11 @@ fn try_fuse_batched_matmul(
         if plan_batched_gemm_with_facts(spec, target).is_err() {
             return;
         }
+        let a_dims = if bm.a_km { vec![bm.batch, bm.k, bm.m] } else { vec![bm.batch, bm.m, bm.k] };
+        let b_dims = if bm.b_kn { vec![bm.batch, bm.k, bm.n] } else { vec![bm.batch, bm.n, bm.k] };
         let mut operands = vec![
-            SlotShape::bound(bm.a_val, graph.value_shape(bm.a_val).dtype, vec![bm.batch, bm.m, bm.k]),
-            SlotShape::bound(bm.b_val, graph.value_shape(bm.b_val).dtype, vec![bm.batch, bm.n, bm.k]),
+            SlotShape::bound(bm.a_val, graph.value_shape(bm.a_val).dtype, a_dims),
+            SlotShape::bound(bm.b_val, graph.value_shape(bm.b_val).dtype, b_dims),
         ];
         operands.extend(extra_ops);
         let results = vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.n])];
@@ -411,11 +430,17 @@ fn try_fuse_batched_matmul(
             GemmEpilogue::ResidualAdd => "residual",
             _ => epilogue.tag(),
         };
-        let attrs = vec![
+        let mut attrs = vec![
             ("epilogue".to_owned(), AttrVal::Str(ep_attr.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
             ("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned())),
         ];
+        if bm.a_km {
+            attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
+        }
+        if bm.b_kn {
+            attrs.push(("b_layout".to_owned(), AttrVal::Str("kn".to_owned())));
+        }
         let ord = candidates.len();
         let n_rep = replaced_nodes.len();
         let candidate = Replacement {

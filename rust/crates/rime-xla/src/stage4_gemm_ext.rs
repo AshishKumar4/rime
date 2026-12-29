@@ -78,6 +78,8 @@ pub enum Stage4GemmExtKind {
         m: u32,
         n: u32,
         k: u32,
+        a_km: bool,
+        b_kn: bool,
         accumulate: bool,
         accurate: bool,
     },
@@ -163,6 +165,8 @@ impl Stage4GemmExtPlan {
                 m,
                 n,
                 k,
+                a_km,
+                b_kn,
                 accumulate,
                 accurate,
             } => Stage4GemmExtSpec::BatchedGemm(BatchedGemmSpec {
@@ -174,6 +178,8 @@ impl Stage4GemmExtPlan {
                 m: *m,
                 n: *n,
                 k: *k,
+                a_km: *a_km,
+                b_kn: *b_kn,
                 accumulate: *accumulate,
                 uses_pdl: self.uses_pdl,
                 accurate: *accurate,
@@ -265,6 +271,8 @@ impl Stage4GemmExtPlan {
                 m,
                 n,
                 k,
+                a_km,
+                b_kn,
                 accumulate,
                 accurate,
             } => {
@@ -276,6 +284,8 @@ impl Stage4GemmExtPlan {
                 write_wire(&mut out, m)?;
                 write_wire(&mut out, n)?;
                 write_wire(&mut out, k)?;
+                write_wire(&mut out, a_km)?;
+                write_wire(&mut out, b_kn)?;
                 write_wire(&mut out, accumulate)?;
                 write_wire(&mut out, accurate)?;
             }
@@ -338,6 +348,8 @@ impl Stage4GemmExtPlan {
                 m: cur.read_u32()?,
                 n: cur.read_u32()?,
                 k: cur.read_u32()?,
+                a_km: cur.read_bool()?,
+                b_kn: cur.read_bool()?,
                 accumulate: cur.read_bool()?,
                 accurate: cur.read_bool()?,
             },
@@ -629,6 +641,24 @@ fn build_plan(
                     }
                 },
             };
+            let a_km = match attrs.take_str("a_layout")? {
+                None | Some("mk") => false,
+                Some("km") => true,
+                Some(other) => {
+                    return Ok(Err(format!(
+                        "unsupported rime.batched_gemm a_layout {other:?} (expected \"mk\" or \"km\")"
+                    )));
+                }
+            };
+            let b_kn = match attrs.take_str("b_layout")? {
+                None | Some("nk") => false,
+                Some("kn") => true,
+                Some(other) => {
+                    return Ok(Err(format!(
+                        "unsupported rime.batched_gemm b_layout {other:?} (expected \"nk\" or \"kn\")"
+                    )));
+                }
+            };
             let epilogue = match attrs.take_str("epilogue")? {
                 Some(s) => match GemmEpilogue::from_str_name(s) {
                     Ok(ep) => ep,
@@ -644,16 +674,25 @@ fn build_plan(
                 });
             }
             let accurate = attrs.take_bool("accurate", false)?;
+            let (a_m_dim, a_k_dim) = if a_km { (2, 1) } else { (1, 2) };
+            let (b_n_dim, b_k_dim) = if b_kn { (2, 1) } else { (1, 2) };
             let (Ok(batch), Ok(m), Ok(n), Ok(k)) = (
                 positive_u32_dim(req.operands[0].dims[0], "B"),
-                positive_u32_dim(req.operands[0].dims[1], "M"),
-                positive_u32_dim(req.operands[1].dims[1], "N"),
-                positive_u32_dim(req.operands[0].dims[2], "K"),
+                positive_u32_dim(req.operands[0].dims[a_m_dim], "M"),
+                positive_u32_dim(req.operands[1].dims[b_n_dim], "N"),
+                positive_u32_dim(req.operands[0].dims[a_k_dim], "K"),
             ) else {
                 return Ok(Err(
                     "rime.batched_gemm dimensions exceed u32 or are zero".into(),
                 ));
             };
+            if req.operands[1].dims[0] != req.operands[0].dims[0]
+                || req.operands[1].dims[b_k_dim] != req.operands[0].dims[a_k_dim]
+            {
+                return Ok(Err(
+                    "rime.batched_gemm batch or contracting dimensions mismatch".into(),
+                ));
+            }
             Stage4GemmExtKind::BatchedGemm {
                 dtype,
                 output_dtype,
@@ -662,6 +701,8 @@ fn build_plan(
                 m,
                 n,
                 k,
+                a_km,
+                b_kn,
                 accumulate,
                 accurate,
             }
@@ -977,5 +1018,87 @@ mod tests {
                 Some(vec![Some(vec![(0, 0)]), Some(vec![(3, 0)])]),
             ]
         );
+    }
+
+    #[test]
+    fn batched_gemm_a_and_b_layouts_plan_encode_compile_and_reject_invalid() {
+        let b300 = b300_target();
+        for (a_layout, b_layout, a_dims, b_dims) in [
+            ("mk", "kn", vec![3u64, 64, 128], vec![3u64, 128, 96]),
+            ("km", "nk", vec![3, 128, 64], vec![3, 96, 128]),
+            ("km", "kn", vec![3, 128, 64], vec![3, 128, 96]),
+        ] {
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_BATCHED_GEMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &a_dims, false),
+                    tensor(Dtype::Bf16, &b_dims, false),
+                ],
+                results: vec![tensor(Dtype::F32, &[3, 64, 96], false)],
+                attrs: vec![
+                    ("a_layout".into(), crate::wire::AttrValue::Str(a_layout.into())),
+                    ("b_layout".into(), crate::wire::AttrValue::Str(b_layout.into())),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan_res) = plan_region(&req).unwrap() else {
+                panic!("expected batched_gemm ({a_layout}, {b_layout}) accepted");
+            };
+            let dec = Stage4GemmExtPlan::decode(&plan_res.backend_config).unwrap();
+            assert_eq!(dec.encode().unwrap(), plan_res.backend_config);
+            let ok = compile_kernel(&CompileKernelRequest {
+                backend_config: plan_res.backend_config,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &a_dims, true),
+                    tensor(Dtype::Bf16, &b_dims, true),
+                ],
+                results: vec![tensor(Dtype::F32, &[3, 64, 96], true)],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            });
+            assert!(ok.is_ok(), "batched_gemm ({a_layout}, {b_layout}) compile failed: {ok:?}");
+            // Verify output-dim inference tracks the right free dimensions of A and B.
+            let inferred = crate::plan::plan_composite_output_dims(&RegionPlanRequest {
+                results: Vec::new(),
+                ..req
+            })
+            .unwrap()
+            .expect("output dims inferred");
+            let a_m = if a_layout == "km" { 2 } else { 1 };
+            let b_n = if b_layout == "kn" { 2 } else { 1 };
+            assert_eq!(
+                inferred,
+                vec![Some(vec![Some(vec![(0, 0)]), Some(vec![(0, a_m)]), Some(vec![(1, b_n)])])]
+            );
+        }
+
+        // Invalid layout name or mismatched K dim must be declined cleanly.
+        for (bad_attrs, a_dims, b_dims) in [
+            (vec![("a_layout".into(), crate::wire::AttrValue::Str("bad".into()))], vec![2, 64, 64], vec![2, 64, 64]),
+            (vec![("b_layout".into(), crate::wire::AttrValue::Str("bad".into()))], vec![2, 64, 64], vec![2, 64, 64]),
+            (
+                vec![("a_layout".into(), crate::wire::AttrValue::Str("km".into())), ("b_layout".into(), crate::wire::AttrValue::Str("kn".into()))],
+                vec![2, 128, 64],
+                vec![2, 64, 96],
+            ),
+        ] {
+            let bad = RegionPlanRequest {
+                composite_name: COMPOSITE_BATCHED_GEMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &a_dims, false),
+                    tensor(Dtype::Bf16, &b_dims, false),
+                ],
+                results: vec![tensor(Dtype::F32, &[2, 64, 96], false)],
+                attrs: bad_attrs,
+                has_inplace_accumulator: false,
+            };
+            assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
+        }
     }
 }
