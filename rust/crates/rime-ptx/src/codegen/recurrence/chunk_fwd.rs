@@ -262,18 +262,17 @@ fn plan_chunk_fwd_wu_internal(
         tma_params.extend([("p_k", dk_pad, tok_dt, 2), ("p_v", dv, tok_dt, 2)]);
         push_wy_tma_extras(&mut tma_params, spec, dk_pad, tok_dt);
     }
-    let launch = ChunkLaunch {
-        shape: if spec.key_tape { "_kg".into() } else { String::new() },
+    let launch = ChunkLaunch::single_stage(
+        spec,
+        facts,
+        if spec.key_tape { "_kg".into() } else { String::new() },
         params,
         arg_specs,
         ret_specs,
         tma_params,
-        grid_rules: [chunk_grid(spec), value_head_rows(hv), GridDimRule::Fixed(1)],
-        value_block: dv,
-        stages: 1,
-        smem_bytes: layout.total_bytes,
-        tile_n: product_columns(facts.family, req.dtype, dk_pad.max(dv)),
-    };
+        layout.total_bytes,
+        dk_pad.max(dv),
+    );
     Ok((planned_chunk_launch(spec, facts, ChunkStage::Wu, launch)?, layout))
 }
 
@@ -419,6 +418,35 @@ struct ChunkLaunch {
     stages: u32,
     smem_bytes: u32,
     tile_n: u32,
+}
+
+impl ChunkLaunch {
+    #[allow(clippy::too_many_arguments)]
+    fn single_stage(
+        spec: ChunkRecurrenceBwdSpec,
+        facts: NvidiaTargetFacts,
+        shape: String,
+        params: Vec<PtxParam>,
+        arg_specs: Vec<FormalBufferSpec>,
+        ret_specs: Vec<FormalBufferSpec>,
+        tma_params: Vec<(&'static str, u32, TmaDataType, u32)>,
+        smem_bytes: u32,
+        columns: u32,
+    ) -> Self {
+        let req = spec.req;
+        Self {
+            shape,
+            params,
+            arg_specs,
+            ret_specs,
+            tma_params,
+            grid_rules: [chunk_grid(spec), value_head_rows(req.num_heads), GridDimRule::Fixed(1)],
+            value_block: req.value_dim,
+            stages: 1,
+            smem_bytes,
+            tile_n: product_columns(facts.family, req.dtype, columns),
+        }
+    }
 }
 
 /// `launch` of `stage` planned for `spec` on `facts`: its ABI, every pointer an operand or result and the batch and
@@ -2945,18 +2973,17 @@ fn plan_chunk_wu_bwd_internal(
             tma_params.push(("p_r", dk_pad, tok_dt, 2));
         }
     }
-    let launch = ChunkLaunch {
-        shape: String::new(),
+    let launch = ChunkLaunch::single_stage(
+        spec,
+        facts,
+        String::new(),
         params,
         arg_specs,
         ret_specs,
         tma_params,
-        grid_rules: [chunk_grid(spec), value_head_rows(hv), GridDimRule::Fixed(1)],
-        value_block: dv,
-        stages: 1,
-        smem_bytes: layout.total_bytes,
-        tile_n: product_columns(facts.family, req.dtype, wy_gradient_columns(req)),
-    };
+        layout.total_bytes,
+        wy_gradient_columns(req),
+    );
     Ok((planned_chunk_launch(spec, facts, ChunkStage::WuBwd, launch)?, layout))
 }
 
@@ -3541,7 +3568,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             emit_drain_tc_to_smem_f32(&mut body, n, "%r_f1_addr", 0, 0, n, None, false);
             body.push("bar.sync 0;".into());
             let keys = gram::Gradient::Solve { offset: off, stripe: n, pitch: dk_pad };
-            gram::pull(&mut body, spec, core_matrix, false, THREADS, keys);
+            gram::pull(&mut body, spec, core_matrix, THREADS, keys);
             body.push("bar.sync 0;".into());
             off += n;
             continue;
@@ -3701,42 +3728,30 @@ mod tests {
     }
 
     fn wu_spec(sm: TargetSm, decay: DecayKind, seq_len: u32, key_dim: u32, value_dim: u32) -> ChunkRecurrenceBwdSpec {
+        let req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::ChunkIntra,
+            dtype: MmaDType::Bf16,
+            decay,
+            delta_rule: true,
+            batch: BATCH as u32,
+            seq_len,
+            num_heads: HEADS as u32,
+            key_dim,
+            value_dim,
+            conv_width: 0,
+            has_skip: false,
+            has_state_in: false,
+            has_state_out: false,
+            has_silu: false,
+            has_bias: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        };
         ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: KEY_HEADS as u32,
-            requested_chunks: 0,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            key_tape: false,
-            query_tape: false,
-            wide: false,
-            own: false,
-            req: RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkIntra,
-                dtype: MmaDType::Bf16,
-                decay,
-                delta_rule: true,
-                batch: BATCH as u32,
-                seq_len,
-                num_heads: HEADS as u32,
-                key_dim,
-                value_dim,
-                conv_width: 0,
-                has_skip: false,
-                has_state_in: false,
-                has_state_out: false,
-                has_silu: false,
-                has_bias: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_chunk_size: 0,
-                requested_value_block: 0,
-            },
+            ..ChunkRecurrenceBwdSpec::plain(sm, ReductionIoDType::Bf16, req)
         }
     }
 
@@ -6491,9 +6506,9 @@ mod tests {
             let chunks_n = if packed { nc + 1 } else { nc };
             let mut g = vec![0.0f32; ROWS * t * dk];
             for row in 0..ROWS {
-                for ch in 0..nc {
+                for (ch, &m) in masks.iter().enumerate().take(nc) {
                     let (start, n) = (ch * c, (t - ch * c).min(c));
-                    let doc = row_documents(masks[ch]);
+                    let doc = row_documents(m);
                     let mut run = vec![0.0f64; dk];
                     for a in 0..n {
                         if a == 0 || doc[a] != doc[a - 1] {
@@ -6514,9 +6529,8 @@ mod tests {
             let laid_g = f32_bytes(&tokens(&g, HEADS, t, dk));
             let mut table_bytes = Vec::new();
             for _ in 0..BATCH {
-                for ch in 0..nc {
+                for (ch, &m) in masks.iter().enumerate().take(nc) {
                     let (start, n) = ((ch * c) as i32, (t - ch * c).min(c) as i32);
-                    let m = masks[ch];
                     for w in [start, n, m as i32, (m >> 32) as i32] {
                         table_bytes.extend_from_slice(&w.to_le_bytes());
                     }
@@ -6616,7 +6630,7 @@ mod tests {
                     ..mk_wu(false)
                 };
                 let o_k = emit_recurrence_chunk_fwd_o_ptx(o_spec).unwrap();
-                let gz = if req_bv > 0 { dv as u32 / req_bv } else { 1 };
+                let gz = (dv as u32).checked_div(req_bv).unwrap_or(1);
                 let (mut n, mut b) = with_table(
                     &["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g"],
                     vec![laid_q.clone(), laid_k.clone(), vn_in, hc_in, laid_g.clone()],

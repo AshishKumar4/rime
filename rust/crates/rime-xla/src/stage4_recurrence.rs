@@ -303,11 +303,9 @@ pub struct Stage4RecurrencePlan {
     pub token_tape: bool,
     /// The output's extra score result or the reverse state's matching operand.
     pub score_tape: bool,
-    /// Pre-scaled key tape `kg = K * 2^(g_last - g)` emitted by `ChunkFwdWu` or consumed by
-    /// `ChunkFwdH`/`ChunkBwdDqDh`.
-    pub key_tape: bool,
-    /// Pre-scaled query tape `qg = Q * 2^g_q` emitted by `ChunkFwdO` or consumed by `ChunkBwdDqDh`.
-    pub query_tape: bool,
+    /// Pre-scaled keywise tapes (`kg = K * 2^(g_last - g)`, `qg = Q * 2^g_q`) carried between
+    /// `ChunkFwdWu`/`ChunkFwdO` and `ChunkFwdH`/`ChunkBwdDqDh`.
+    pub prescaled: PrescaledTapes,
     /// The output launch's weight of each token's own write (`has_own`, its operand after the decays;
     /// `ChunkRecurrenceBwdSpec::own`); false elsewhere.
     pub own: bool,
@@ -318,6 +316,17 @@ pub struct Stage4RecurrencePlan {
     pub staged: Option<StagedStepExtra>,
     /// A conv's pieces, masks and norm, None for one plain piece of every channel.
     pub conv: Option<ConvExtra>,
+}
+
+/// Optional pre-scaled keywise (`PerKeyDim`) tapes carried across chunked recurrence stages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrescaledTapes {
+    pub key: bool,
+    pub query: bool,
+}
+
+impl PrescaledTapes {
+    pub const NONE: Self = Self { key: false, query: false };
 }
 
 /// A conv's options past one plain piece of every channel (`DepthwiseConv1dSpec`).
@@ -392,14 +401,15 @@ fn walked_whole(plan: &Stage4RecurrencePlan, arguments: usize, operands: usize) 
 
 impl Stage4RecurrencePlan {
     #[allow(clippy::too_many_arguments)]
-    fn base(
+    fn from_limits(
         target_sm: TargetSm,
         kind: Stage4RecurrenceKind,
         io_dtype: ReductionIoDType,
         dims: [u32; 5],
         accurate: bool,
         uses_pdl: bool,
-        target: crate::wire::DeviceTarget,
+        max_smem_bytes: u32,
+        sm_count: u32,
     ) -> Self {
         let [batch, seq_len, num_heads, key_dim, value_dim] = dims;
         Self {
@@ -432,16 +442,30 @@ impl Stage4RecurrencePlan {
             readout: ChunkReadout::After,
             token_tape: false,
             score_tape: false,
-            key_tape: false,
-            query_tape: false,
+            prescaled: PrescaledTapes::NONE,
             wide: false,
             own: false,
             query_scale_bits: 1.0f32.to_bits(),
-            max_smem_bytes: target.smem_per_block_optin,
-            sm_count: target.sm_count,
+            max_smem_bytes,
+            sm_count,
             staged: None,
             conv: None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn base(
+        target_sm: TargetSm,
+        kind: Stage4RecurrenceKind,
+        io_dtype: ReductionIoDType,
+        dims: [u32; 5],
+        accurate: bool,
+        uses_pdl: bool,
+        target: crate::wire::DeviceTarget,
+    ) -> Self {
+        Self::from_limits(
+            target_sm, kind, io_dtype, dims, accurate, uses_pdl, target.smem_per_block_optin, target.sm_count,
+        )
     }
     pub const fn composite_name(&self) -> &'static str {
         self.kind.composite_name()
@@ -460,8 +484,8 @@ impl Stage4RecurrencePlan {
             wide: self.wide,
             token_tape: self.token_tape,
             score_tape: self.score_tape,
-            key_tape: self.key_tape,
-            query_tape: self.query_tape,
+            key_tape: self.prescaled.key,
+            query_tape: self.prescaled.query,
             own: self.own,
             req: self.to_plan_request(),
         }
@@ -897,7 +921,7 @@ impl Stage4RecurrencePlan {
             write_wire(&mut out, &self.slots.entries)?;
             out.push(pack_flags_u8(&[
                 self.gated, self.slots.independent, self.slots.turns > 0, self.token_tape, self.score_tape,
-                self.key_tape, self.query_tape,
+                self.prescaled.key, self.prescaled.query,
             ]));
             if self.slots.turns > 0 {
                 write_wire(&mut out, &self.slots.turns)?;
@@ -987,24 +1011,80 @@ impl Stage4RecurrencePlan {
         let uses_pdl = cur.read_bool()?;
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let (has_active, requested_chunk_size, requested_value_block, staged) = if matches!(
-            kind,
-            Stage4RecurrenceKind::RecurrentStep
-        ) {
-            let act = if cur.remaining() > 0 {
-                let b = cur.read_bool()?;
-                if !b {
+        let mut plan = Self {
+            decay,
+            delta_rule,
+            conv_width,
+            has_skip,
+            has_state_in,
+            has_state_out,
+            has_silu,
+            has_bias,
+            ..Self::from_limits(
+                target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
+                accurate, uses_pdl, max_smem_bytes, sm_count,
+            )
+        };
+        if matches!(kind, Stage4RecurrenceKind::RecurrentStep) {
+            if cur.remaining() > 0 {
+                if !cur.read_bool()? {
                     return Err(XlaError::Wire(
                         "non-canonical false has_active trailer in RecurrentStep RXR4 plan".into(),
                     ));
                 }
-                true
-            } else {
-                false
-            };
-            (act, 0, 0, None)
+                plan.has_active = true;
+            }
         } else if kind.chunked() {
-            (false, cur.read_u32()?, cur.read_u32()?, None)
+            plan.requested_chunk_size = cur.read_u32()?;
+            plan.requested_value_block = cur.read_u32()?;
+            plan.key_heads = cur.read_u32()?;
+            plan.chunks = cur.read_u32()?;
+            plan.reads = cur.read_bool()?;
+            let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+            let flags = cur.read_flags_u8(7, "chunk state")?;
+            let turns = if flags & 4 == 0 {
+                0
+            } else {
+                match cur.read_u32()? {
+                    0 => return Err(XlaError::Wire("empty slot rotation in a chunked plan".into())),
+                    pairs => pairs,
+                }
+            };
+            plan.slots = ChunkSlots { given, held, entries, turns, independent: flags & 2 != 0 };
+            plan.gated = flags & 1 != 0;
+            plan.token_tape = flags & 8 != 0;
+            plan.score_tape = flags & 16 != 0;
+            plan.prescaled = PrescaledTapes { key: flags & 32 != 0, query: flags & 64 != 0 };
+            let (form, ranks) = (cur.read_u8()?, cur.read_u32()?);
+            plan.readout = match form {
+                0 => {
+                    if ranks != 1 {
+                        return Err(XlaError::Wire(format!(
+                            "non-canonical chunk readout After ranks {ranks} (expected 1)"
+                        )));
+                    }
+                    ChunkReadout::After
+                }
+                1 => {
+                    if ranks != 1 {
+                        return Err(XlaError::Wire(format!(
+                            "non-canonical chunk readout Before ranks {ranks} (expected 1)"
+                        )));
+                    }
+                    ChunkReadout::Before
+                }
+                2 => ChunkReadout::Apart { ranks },
+                _ => return Err(XlaError::Wire(format!("unknown chunk readout {form}"))),
+            };
+            plan.wide = cur.read_bool()?;
+            plan.own = cur.read_bool()?;
+            if kind == Stage4RecurrenceKind::ChunkBwdDqDh && cur.remaining() != 0 {
+                let scale = f32::from_bits(cur.read_u32()?);
+                if scale == 1.0 {
+                    return Err(XlaError::Wire("non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into()));
+                }
+                plan.query_scale_bits = scale.to_bits();
+            }
         } else if matches!(kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let state_dtype = cur.read_wire()?;
             let hist_dtype = cur.read_wire()?;
@@ -1037,100 +1117,37 @@ impl Stage4RecurrencePlan {
                     return Err(XlaError::Wire(format!("unknown RecurrentStepStaged readout {other}")));
                 }
             };
-            (
-                false,
-                0,
-                0,
-                Some(StagedStepExtra {
-                    state_dtype,
-                    hist_dtype,
-                    taps_dtype,
-                    cbias_dtype,
-                    out_weight_dtype,
-                    key_heads,
-                    conv_order,
-                    has_active: (flags & 1) != 0,
-                    qk_l2norm: (flags & 2) != 0,
-                    q_scale_bits,
-                    has_gated_rmsnorm: (flags & 4) != 0,
-                    gate_first: (flags & 8) != 0,
-                    norm_eps_bits,
-                    norm_round_in: (flags & 16) != 0,
-                    stochastic_bf16_state: (flags & 32) != 0,
-                    last_only: (flags & 64) != 0,
-                    has_output: (flags & 128) == 0,
-                    out_dtype,
-                    has_write_gate: (options & 1) != 0,
-                    readout,
-                    has_own: (options & 2) != 0,
-                    gate_activation: if (options & 4) != 0 {
-                        GateActivation::Sigmoid
-                    } else {
-                        GateActivation::Silu
-                    },
-                    norm_rounded: (options & 8) != 0,
-                    gates,
-                }),
-            )
-        } else {
-            (false, 0, 0, None)
-        };
-        let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
-        let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
-        let reads = kind.chunked() && cur.read_bool()?;
-        let (slots, gated, token_tape, score_tape, key_tape, query_tape) = if kind.chunked() {
-            let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
-            let flags = cur.read_flags_u8(7, "chunk state")?;
-            let turns = if flags & 4 == 0 {
-                0
-            } else {
-                match cur.read_u32()? {
-                    0 => return Err(XlaError::Wire("empty slot rotation in a chunked plan".into())),
-                    pairs => pairs,
-                }
-            };
-            let slots = ChunkSlots { given, held, entries, turns, independent: flags & 2 != 0 };
-            (slots, flags & 1 != 0, flags & 8 != 0, flags & 16 != 0, flags & 32 != 0, flags & 64 != 0)
-        } else {
-            (ChunkSlots::NONE, false, false, false, false, false)
-        };
-        let readout = if kind.chunked() {
-            let (form, ranks) = (cur.read_u8()?, cur.read_u32()?);
-            match form {
-                0 => {
-                    if ranks != 1 {
-                        return Err(XlaError::Wire(format!(
-                            "non-canonical chunk readout After ranks {ranks} (expected 1)"
-                        )));
-                    }
-                    ChunkReadout::After
-                }
-                1 => {
-                    if ranks != 1 {
-                        return Err(XlaError::Wire(format!(
-                            "non-canonical chunk readout Before ranks {ranks} (expected 1)"
-                        )));
-                    }
-                    ChunkReadout::Before
-                }
-                2 => ChunkReadout::Apart { ranks },
-                _ => return Err(XlaError::Wire(format!("unknown chunk readout {form}"))),
-            }
-        } else {
-            ChunkReadout::After
-        };
-        let wide = kind.chunked() && cur.read_bool()?;
-        let own = kind.chunked() && cur.read_bool()?;
-        let query_scale_bits = if kind == Stage4RecurrenceKind::ChunkBwdDqDh && cur.remaining() != 0 {
-            let scale = f32::from_bits(cur.read_u32()?);
-            if scale == 1.0 {
-                return Err(XlaError::Wire("non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into()));
-            }
-            scale.to_bits()
-        } else {
-            1.0f32.to_bits()
-        };
-        let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
+            plan.staged = Some(StagedStepExtra {
+                state_dtype,
+                hist_dtype,
+                taps_dtype,
+                cbias_dtype,
+                out_weight_dtype,
+                key_heads,
+                conv_order,
+                has_active: (flags & 1) != 0,
+                qk_l2norm: (flags & 2) != 0,
+                q_scale_bits,
+                has_gated_rmsnorm: (flags & 4) != 0,
+                gate_first: (flags & 8) != 0,
+                norm_eps_bits,
+                norm_round_in: (flags & 16) != 0,
+                stochastic_bf16_state: (flags & 32) != 0,
+                last_only: (flags & 64) != 0,
+                has_output: (flags & 128) == 0,
+                out_dtype,
+                has_write_gate: (options & 1) != 0,
+                readout,
+                has_own: (options & 2) != 0,
+                gate_activation: if (options & 4) != 0 {
+                    GateActivation::Sigmoid
+                } else {
+                    GateActivation::Silu
+                },
+                norm_rounded: (options & 8) != 0,
+                gates,
+            });
+        } else if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
             let flags = cur.read_flags_u8(3, "DepthwiseConv1d option")?;
@@ -1162,51 +1179,9 @@ impl Stage4RecurrencePlan {
             if flags & 4 != 0 && !conv.typed_params() {
                 return Err(XlaError::Wire("non-canonical DepthwiseConv1d parameter dtypes, both fp32".into()));
             }
-            Some(conv)
-        } else {
-            None
-        };
+            plan.conv = Some(conv);
+        }
         cur.finish()?;
-        let plan = Self {
-            target_sm,
-            kind,
-            io_dtype,
-            decay,
-            delta_rule,
-            batch,
-            seq_len,
-            num_heads,
-            key_dim,
-            value_dim,
-            conv_width,
-            has_skip,
-            has_active,
-            has_state_in,
-            has_state_out,
-            has_silu,
-            has_bias,
-            accurate,
-            uses_pdl,
-            requested_chunk_size,
-            requested_value_block,
-            key_heads,
-            chunks,
-            reads,
-            slots,
-            gated,
-            readout,
-            wide,
-            token_tape,
-            score_tape,
-            key_tape,
-            query_tape,
-            own,
-            query_scale_bits,
-            max_smem_bytes,
-            sm_count,
-            staged,
-            conv,
-        };
         plan.validate_self().map_err(XlaError::Wire)?;
         Ok(plan)
     }
@@ -1685,8 +1660,7 @@ fn build_recurrence_plan(
                 readout,
                 token_tape: token_tape(kind, req),
                 score_tape,
-                key_tape,
-                query_tape,
+                prescaled: PrescaledTapes { key: key_tape, query: query_tape },
                 query_scale_bits,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
@@ -1784,8 +1758,7 @@ fn build_recurrence_plan(
                 wide,
                 token_tape,
                 score_tape,
-                key_tape,
-                query_tape,
+                prescaled: PrescaledTapes { key: key_tape, query: query_tape },
                 own,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
@@ -3135,17 +3108,8 @@ mod tests {
         );
         bad_per_head.attrs.push(("key_tape".into(), AttrValue::Bool(true)));
         assert!(!matches!(plan_region(&bad_per_head), Ok(PlanOutcome::Accepted(_))));
-        let bad_dqdh = pkd_req(
-            COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
-            vec![tokens(d), tokens(d), tokens(d), tokens(d), g_pkd(), tokens(64)],
-            vec![chunks(), state(), tokens(d)],
-            false,
-            &[
-                ("delta_rule", AttrValue::Bool(true)),
-                ("score_tape", AttrValue::Bool(true)),
-                ("key_tape", AttrValue::Bool(true)),
-            ],
-        );
+        let mut bad_dqdh = kda_taped_cases[3].clone();
+        bad_dqdh.attrs.retain(|(k, _)| k != "query_tape");
         assert!(!matches!(plan_region(&bad_dqdh), Ok(PlanOutcome::Accepted(_))));
 
         // The edge type alone selects compact storage. It must survive
@@ -3354,8 +3318,9 @@ mod tests {
         assert_ne!(own_symbol, readout_syms[0]);
         assert!(!matches!(plan_region(&owned("after")), Ok(PlanOutcome::Accepted(_))), "after the update");
 
-        // Hopper (`sm_90a`): all six dense chunk launches emit rank-4 TMA descriptors with
-        // `BFloat16` on data operands and exact `Float32` (never `TFloat32`) on `PerKeyDim` `G`.
+        // Hopper (`sm_90a`): dense chunk launches emit rank-4 TMA descriptors with `BFloat16` on
+        // data operands and exact `Float32` (never `TFloat32`) on `PerKeyDim` `G` (except `cwu_bwd`,
+        // which stages keywise `G` via `cp.async` to keep 2 CTAs/SM, and `cbwd_wykey` without TMA).
         let h100 = DeviceTarget {
             sm_major: 9,
             sm_minor: 0,
@@ -3418,8 +3383,7 @@ mod tests {
                     h100_req(COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
                              vec![keys(), tokens(d), gates(), g_desc(), tokens(64), tokens(d), tokens(d)],
                              vec![tokens(d), tokens(d), gates(), g_desc()], false, false),
-                    [Some((0, bf16_tma)), Some((1, bf16_tma)), g_expect.map(|dt| (3, dt)), Some((4, bf16_tma)), Some((5, bf16_tma)), Some((6, bf16_tma))]
-                        .into_iter().flatten().collect(),
+                    vec![(0, bf16_tma), (1, bf16_tma), (4, bf16_tma), (5, bf16_tma), (6, bf16_tma)],
                 ),
                 (
                     "cbwd_dqdh",

@@ -292,6 +292,27 @@ impl ChunkSlots {
 }
 
 impl ChunkRecurrenceBwdSpec {
+    /// Default options for a chunked recurrence launch on `target_sm`.
+    pub const fn plain(target_sm: TargetSm, io_dtype: ReductionIoDType, req: RecurrencePlanRequest) -> Self {
+        Self {
+            target_sm,
+            io_dtype,
+            requested_key_heads: 0,
+            requested_chunks: 0,
+            reads: false,
+            slots: ChunkSlots::NONE,
+            gated: false,
+            readout: ChunkReadout::After,
+            wide: false,
+            token_tape: false,
+            score_tape: false,
+            key_tape: false,
+            query_tape: false,
+            own: false,
+            req,
+        }
+    }
+
     /// The keys' heads (`requested_key_heads`, else the value heads').
     pub const fn key_heads(&self) -> u32 {
         if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
@@ -4351,7 +4372,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow!
     if matches!(req.decay, DecayKind::PerKeyDim) {
         let keys = gram::Gradient::Readout { width: dk };
-        gram::pull(&mut body, spec, core_matrix, false, plan.threads_per_block, keys);
+        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys);
         body.push("bar.sync 0;".into());
     } else {
         if striped {

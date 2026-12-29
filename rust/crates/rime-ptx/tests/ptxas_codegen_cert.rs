@@ -4806,21 +4806,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // much shared memory that some of these hold one chunk.
         for decay in [DecayKind::PerHead, DecayKind::PerKeyDim] {
             let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 2,
-                requested_chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                key_tape: false,
-                query_tape: false,
-                wide: false,
-                own: false,
-                req: RecurrencePlanRequest { decay, ..cbwd_base },
+                ..ChunkRecurrenceBwdSpec::plain(
+                    sm,
+                    ReductionIoDType::Bf16,
+                    RecurrencePlanRequest { decay, ..cbwd_base },
+                )
             })
             .unwrap();
             check_clean_cubin(
@@ -4835,25 +4826,16 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         }
 
         let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
-            requested_chunks: 0,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            key_tape: false,
-            query_tape: false,
-            wide: false,
-            own: false,
-            req: RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                has_state_out: false,
-                ..cbwd_base
-            },
+            ..ChunkRecurrenceBwdSpec::plain(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                    has_state_out: false,
+                    ..cbwd_base
+                },
+            )
         })
         .unwrap();
         check_clean_cubin(
@@ -4869,21 +4851,13 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // Every chunked launch of a packed row's chunk table: nine chunks for a row of 256 tokens, its documents
         // each starting a chunk of its own.
         let tabled = |kind, states: bool| ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
             requested_chunks: 9,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            key_tape: false,
-            query_tape: false,
-            wide: false,
-            own: false,
-            req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+            ..ChunkRecurrenceBwdSpec::plain(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+            )
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
         // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).

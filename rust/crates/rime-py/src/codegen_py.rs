@@ -4485,45 +4485,41 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         other => return Err(val_err(format!("unknown chunk_bwd stage {other:?}"))),
     };
     let spec = ChunkRecurrenceBwdSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
-        reads: false,
         slots: ChunkSlots { entries: slots_entries, turns: slots_turns, ..ChunkSlots::of(slots_given, slots_held) },
-        gated: false,
-        readout: ChunkReadout::After,
-        token_tape: false,
         score_tape,
         key_tape,
         query_tape,
-        wide: false,
-        own: false,
-        req: RecurrencePlanRequest {
-            kind: if is_wy_key {
-                RecurrenceKernelKind::ChunkBwdWyKey
-            } else {
-                RecurrenceKernelKind::ChunkBwdDqDh
+        ..ChunkRecurrenceBwdSpec::plain(
+            parse_target_sm(target_sm)?,
+            io,
+            RecurrencePlanRequest {
+                kind: if is_wy_key {
+                    RecurrenceKernelKind::ChunkBwdWyKey
+                } else {
+                    RecurrenceKernelKind::ChunkBwdDqDh
+                },
+                dtype: io.to_mma_dtype(),
+                decay: parse_decay_kind_str(decay)?,
+                delta_rule,
+                batch,
+                seq_len,
+                num_heads,
+                key_dim,
+                value_dim,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out,
+                has_silu: false,
+                has_bias: false,
+                accurate,
+                uses_pdl,
+                requested_chunk_size,
+                requested_value_block,
             },
-            dtype: io.to_mma_dtype(),
-            decay: parse_decay_kind_str(decay)?,
-            delta_rule,
-            batch,
-            seq_len,
-            num_heads,
-            key_dim,
-            value_dim,
-            conv_width: 0,
-            has_skip: false,
-            has_state_in: false,
-            has_state_out,
-            has_silu: false,
-            has_bias: false,
-            accurate,
-            uses_pdl,
-            requested_chunk_size,
-            requested_value_block,
-        },
+        )
     };
     let generated = if is_wy_key {
         emit_recurrence_chunk_bwd_wy_key_ptx(spec)
@@ -4610,8 +4606,6 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         other => return Err(val_err(format!("unknown chunked forward stage {other:?}"))),
     };
     let spec = ChunkRecurrenceBwdSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
         reads,
@@ -4620,31 +4614,31 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         score_tape,
         key_tape,
         query_tape,
-        gated: false,
-        readout: ChunkReadout::After,
-        wide: false,
-        own: false,
-        req: RecurrencePlanRequest {
-            kind,
-            dtype: io.to_mma_dtype(),
-            decay: parse_decay_kind_str(decay)?,
-            delta_rule: true,
-            batch,
-            seq_len,
-            num_heads,
-            key_dim,
-            value_dim,
-            conv_width: 0,
-            has_skip: false,
-            has_state_in,
-            has_state_out,
-            has_silu: false,
-            has_bias: false,
-            accurate,
-            uses_pdl,
-            requested_chunk_size,
-            requested_value_block,
-        },
+        ..ChunkRecurrenceBwdSpec::plain(
+            parse_target_sm(target_sm)?,
+            io,
+            RecurrencePlanRequest {
+                kind,
+                dtype: io.to_mma_dtype(),
+                decay: parse_decay_kind_str(decay)?,
+                delta_rule: true,
+                batch,
+                seq_len,
+                num_heads,
+                key_dim,
+                value_dim,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in,
+                has_state_out,
+                has_silu: false,
+                has_bias: false,
+                accurate,
+                uses_pdl,
+                requested_chunk_size,
+                requested_value_block,
+            },
+        )
     };
     let generated = match stage {
         "h" => emit_recurrence_chunk_fwd_h_ptx(spec),

@@ -156,8 +156,8 @@ pub(in crate::codegen::recurrence) fn load_quad(body: &mut Vec<String>, values: 
     }
 }
 
-fn exponents(body: &mut Vec<String>, row: &str, width: u32, tma_g: bool, dest: Quad, readout: ChunkReadout) {
-    emit_query_exponent(body, readout, row, Some(("%r_d", width, tma_g)), &dest, "%r_saddr");
+fn exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad, readout: ChunkReadout) {
+    emit_query_exponent(body, readout, row, Some(("%r_d", width, false)), &dest, "%r_saddr");
 }
 
 /// A warp owns 16 tokens by eight keys. For the reads' gradient it
@@ -168,7 +168,6 @@ struct GradientTile<'a> {
     gradient: Gradient,
     spec: ChunkRecurrenceBwdSpec,
     core: bool,
-    tma_g: bool,
     width: u32,
     pitch: u32,
     before: bool,
@@ -236,9 +235,8 @@ impl GradientTile<'_> {
         }
         body.push(format!("@%p_in bra L_{tag}_ZERO;"));
         body.push("add.u32 %r_dc, %r_tile_x, %r_quad_y;".into());
-        let tma_g = self.tma_g;
         let log = |body: &mut Vec<String>, row, dst| {
-            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width, tma_g)), &[dst], "%r_saddr");
+            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width, false)), &[dst], "%r_saddr");
         };
         log(body, "%r_anchor", "%f_rg0");
         if docs && !column {
@@ -365,7 +363,7 @@ impl GradientTile<'_> {
                 body.push("setp.le.u32 %p_doc, %r_dfirst, %r_anchor;".into());
             }
         }
-        exponents(body, "%r_anchor", self.width, tma_g, OTHER, ChunkReadout::After);
+        exponents(body, "%r_anchor", self.width, OTHER, ChunkReadout::After);
         let (hi, lo) = if column { (OTHER, G) } else { (if self.before { GQ } else { G }, OTHER) };
         for ((sum, a), b) in sums.into_iter().zip(hi).zip(lo) {
             body.push(format!("sub.f32 %f_dg, {a}, {b};"));
@@ -389,7 +387,7 @@ impl GradientTile<'_> {
 /// side sums earlier writes, and the keys' side sums later reads. For the solve the
 /// diagonal is empty but both operands use their own token's exponent.
 pub(in crate::codegen::recurrence) fn pull(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tma_g: bool, threads: u32, gradient: Gradient,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, threads: u32, gradient: Gradient,
 ) {
     let req = spec.req;
     let (tag, stripe, width, pitch, offset, left, right, readout) = match gradient {
@@ -408,7 +406,7 @@ pub(in crate::codegen::recurrence) fn pull(
         emit_tile_addr(body, core, base, row, "%r_lcb", CHUNK, pitch * 2);
         load_quad(body, dest, req.dtype);
     };
-    let block = GradientTile { tag: &tag, gradient, spec, core, tma_g, width, pitch, before, readout };
+    let block = GradientTile { tag: &tag, gradient, spec, core, width, pitch, before, readout };
     body.push("shr.u32 %r_tile, %r_tid, 5;".into());
     body.push("and.b32 %r_bit, %r_tid, 1;".into());
     body.push("and.b32 %r_part, %r_tid, 3;".into());
@@ -425,9 +423,9 @@ pub(in crate::codegen::recurrence) fn pull(
         body.push(format!("@%p_in bra L_{tag}_NEXT;"));
     }
     block.coordinates(body);
-    exponents(body, "%r_lr", width, tma_g, G, ChunkReadout::After);
+    exponents(body, "%r_lr", width, G, ChunkReadout::After);
     if before {
-        exponents(body, "%r_lr", width, tma_g, GQ, ChunkReadout::Before);
+        exponents(body, "%r_lr", width, GQ, ChunkReadout::Before);
     }
     block.product(body, false, right);
     block.product(body, true, left);
