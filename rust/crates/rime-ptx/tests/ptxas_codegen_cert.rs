@@ -611,6 +611,8 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 m: 256,
                 n: 256,
                 k: 256,
+                a_km: false,
+                b_kn: false,
                 accumulate,
                 uses_pdl: false,
                 accurate: false,
