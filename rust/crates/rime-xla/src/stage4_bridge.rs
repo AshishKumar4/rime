@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
@@ -40,8 +40,8 @@ use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
 
 /// Applies `work` to each item of `items` using up to `max_workers` scoped threads, scheduling
 /// heavier items first (descending `weight`, preserving original order on ties) via an atomic
-/// work-stealing cursor, stopping dispatch on the first error, and returning results (or the
-/// lowest-index error) in original `items` order.
+/// work-stealing cursor, skipping only pending items above the lowest failed index, and returning
+/// results (or the lowest-index error identically in serial and parallel) in original `items` order.
 pub fn try_map_lpt<T, V, E>(
     items: &[T],
     max_workers: usize,
@@ -60,41 +60,50 @@ where
     let weights: Vec<usize> = items.iter().map(weight).collect();
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| weights[b].cmp(&weights[a]));
-    if workers <= 1 {
-        let mut out: Vec<Option<V>> = (0..items.len()).map(|_| None).collect();
+    let mut results: Vec<Option<Result<V, E>>> = if workers <= 1 {
+        let mut results: Vec<Option<Result<V, E>>> = (0..items.len()).map(|_| None).collect();
+        let mut first_err = usize::MAX;
         for idx in order {
-            out[idx] = Some(work(&items[idx])?);
+            if idx >= first_err {
+                continue;
+            }
+            let res = work(&items[idx]);
+            if res.is_err() {
+                first_err = first_err.min(idx);
+            }
+            results[idx] = Some(res);
         }
-        return Ok(out.into_iter().map(|v| v.expect("all items evaluated")).collect());
-    }
-    let cursor = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let slots: Vec<Mutex<Option<Result<V, E>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let (order, cursor, failed, slots, work) = (&order, &cursor, &failed, &slots, &work);
-            scope.spawn(move || {
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
+        results
+    } else {
+        let cursor = AtomicUsize::new(0);
+        let first_err = AtomicUsize::new(usize::MAX);
+        let slots: Vec<Mutex<Option<Result<V, E>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (order, cursor, first_err, slots, work) = (&order, &cursor, &first_err, &slots, &work);
+                scope.spawn(move || {
+                    loop {
+                        let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(&idx) = order.get(pos) else {
+                            break;
+                        };
+                        if idx >= first_err.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let res = work(&items[idx]);
+                        if res.is_err() {
+                            first_err.fetch_min(idx, Ordering::AcqRel);
+                        }
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                     }
-                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(&idx) = order.get(pos) else {
-                        break;
-                    };
-                    let res = work(&items[idx]);
-                    if res.is_err() {
-                        failed.store(true, Ordering::Relaxed);
-                    }
-                    *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                }
-            });
-        }
-    });
-    let mut results: Vec<Option<Result<V, E>>> = slots
-        .into_iter()
-        .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
-        .collect();
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    };
     if let Some(err) = results.iter_mut().find_map(|slot| match slot {
         Some(Err(_)) => slot.take().and_then(Result::err),
         _ => None,
@@ -3404,14 +3413,35 @@ mod tests {
             .unwrap();
         assert_eq!(parallel, serial);
 
-        let err_items = [(0usize, 1usize), (1, 2), (2, 3), (3, 100), (4, 4), (5, 5)];
-        let err = try_map_lpt(
-            &err_items,
-            4,
+        let err_items = [(0usize, 1usize), (1, 100), (2, 50), (3, 2)];
+        for workers in [1usize, 4] {
+            let err = try_map_lpt(
+                &err_items,
+                workers,
+                |&(_, w)| w,
+                |&(id, _)| match id {
+                    0 => Err("err_0"),
+                    1 => Err("err_1"),
+                    _ => Ok(id),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, "err_0", "workers={workers}: must return lowest-index error even when heavier item fails first");
+        }
+        // When the lowest index is heaviest and fails first, higher indices are skipped cleanly.
+        let skipped_seen = Mutex::new(Vec::new());
+        let skip_items = [(0usize, 100usize), (1, 10), (2, 5)];
+        let skip_err = try_map_lpt(
+            &skip_items,
+            1,
             |&(_, w)| w,
-            |&(id, _)| if id == 3 { Err("heavy_boom") } else { Ok(id) },
+            |&(id, _)| {
+                skipped_seen.lock().unwrap().push(id);
+                if id == 0 { Err("err_0") } else { Ok(id) }
+            },
         )
         .unwrap_err();
-        assert_eq!(err, "heavy_boom");
+        assert_eq!(skip_err, "err_0");
+        assert_eq!(*skipped_seen.lock().unwrap(), vec![0]);
     }
 }

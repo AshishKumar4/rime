@@ -1125,7 +1125,10 @@ fn load_kernels<K: Eq + std::hash::Hash + Sync>(
         &kernels,
         max_workers,
         |(_, launch)| launch.code.ptx.len(),
-        |(_, launch)| load_kernel(gpu, launch),
+        |(_, launch)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_kernel(gpu, launch)))
+                .map_err(|_| Error::internal("a thread loading kernels panicked"))?
+        },
     )?;
     Ok(kernels.into_iter().zip(loaded).map(|((key, _), k)| (key, k)).collect())
 }
