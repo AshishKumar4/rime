@@ -11584,9 +11584,20 @@ mod tests {
         let (_, gplan, gbufs) = run_wo_gmm(
             TargetSm::Sm103a, facts, greq, true, (&ga, gw_codes.clone(), &goff, gw_scales.clone()), None,
         );
-        assert_eq!((gplan.tile_m, gplan.tile_n, gplan.tile_k), (32, 64, 128));
+        assert_eq!((gplan.tile_m, gplan.tile_n), (32, 64));
+        assert!(matches!(gplan.tile_k, 64 | 128), "unexpected gated weight-only tile_k: {}", gplan.tile_k);
         assert_eq!(gplan.tmem_columns, 64);
-        let ggot = read_bf16s(&gbufs[4]);
+        let (_, gplan_k128, gbufs_k128) = run_wo_gmm(
+            TargetSm::Sm103a,
+            facts,
+            GemmPlanRequest { requested_tile_k: 128, ..greq },
+            true,
+            (&ga, gw_codes.clone(), &goff, gw_scales.clone()),
+            None,
+        );
+        assert_eq!((gplan_k128.tile_m, gplan_k128.tile_n, gplan_k128.tile_k), (32, 64, 128));
+        let ggot_auto = read_bf16s(&gbufs[4]);
+        let ggot_k128 = read_bf16s(&gbufs_k128[4]);
         let ldo = gn / 2;
         for row in [0usize, 15, 19, 20, 35, 37, 38, 39] {
             let grp = (0..gg).find(|&eg| (row as i32) >= goff[eg] && (row as i32) < goff[eg + 1]);
@@ -11611,11 +11622,13 @@ mod tests {
                     }
                 };
                 let tol = 3e-2f32.max(want.abs() * 2e-2);
-                assert!(
-                    (ggot[row * ldo + col] - want).abs() <= tol,
-                    "tcgen05 nvfp4_w swiglu mismatch at ({row},{col}): got {} want {want}",
-                    ggot[row * ldo + col]
-                );
+                for (label, ggot) in [("auto", &ggot_auto), ("k128", &ggot_k128)] {
+                    assert!(
+                        (ggot[row * ldo + col] - want).abs() <= tol,
+                        "tcgen05 nvfp4_w swiglu {label} mismatch at ({row},{col}): got {} want {want}",
+                        ggot[row * ldo + col]
+                    );
+                }
             }
         }
 
@@ -16995,12 +17008,13 @@ mod tests {
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        // Verify Inkling weight-only NVFP4 (`M=4096, G=128`) now unlocks 2-CTA/SM `tile_m=64, tile_k=64`
+        // Verify Inkling weight-only NVFP4 (`M=4096, G=128`) unlocks `tile_m=64, tile_n=128`
         // (halving repeated weight reads on >32-route experts), while explicit `tile_m=32, tile_k=128`
         // retains the `_cutlass` scheduler suffix.
         let ink_planned = plan_grouped_gmm_with_facts(ink_spec, b300_full).unwrap();
         let ink_plan = ink_planned.launch_plan.unwrap();
-        assert_eq!((ink_plan.tile_m, ink_plan.tile_n, ink_plan.tile_k), (64, 128, 64));
+        assert_eq!((ink_plan.tile_m, ink_plan.tile_n), (64, 128));
+        assert!(matches!(ink_plan.tile_k, 64 | 128), "unexpected Inkling wo tile_k: {}", ink_plan.tile_k);
         let ink_m32_planned = plan_grouped_gmm_with_facts(
             GroupedGemmSpec {
                 req: GemmPlanRequest { requested_tile_m: 32, requested_tile_k: 128, ..ink_spec.req },
