@@ -11116,7 +11116,7 @@ mod tests {
                 .launch_plan
                 .unwrap()
         };
-        let p_nk64 = pair_b300(64, 12288, 4096, false);
+        let p_nk64 = pair_b300(64, 12288, 2048, false);
         assert!(p_nk64.splits > 1 && p_nk64.stages >= 3, "p_nk64={p_nk64:?}");
         // Verify exact `L_ZERO_A` prologue and Phase A/B coalesced SMEM (`3 * coal_u`) on a pinned
         // `128x200x64` SplitPair where `tile_m > req.m`.
@@ -11249,8 +11249,8 @@ mod tests {
             );
         }
 
-        // (8) Small-M Hopper dense NVFP4 activates Split-K both unpinned (`64x768x6144`) and
-        //     below `k_tiles = 8` (`64x1792x1792` at `tile_n=112, tile_k=256` -> `k_tiles=7`),
+        // (8) Small-M dense NVFP4 activates Split-K both unpinned on H100 (`64x768x8192`) and
+        //     below `k_tiles = 8` on B300 (`64x1536x1536` at `tile_n=64, tile_k=256` -> `k_tiles=6`),
         //     while plain dense BF16 at `k_tiles = 2` (`128x4096x256`) keeps `splits == 1` via
         //     CM02 split-vs-unsplit competition; 1-WG Ampere dense packed-B (`32x64`, 128 threads)
         //     does not double-count inline decode execution in `walked`, while `copies_beside`
@@ -11259,7 +11259,10 @@ mod tests {
         let dense_nv_prog = crate::codegen::gemm::staging::test_nvfp4_read_program(16, false, None, Some(1.0 / 256.0));
         let dense_nv_read = Read { stored: Stored::Packed(nvfp4_packing), program: &dense_nv_prog };
         let dense_nv_hooks = Hooks { b: Some(dense_nv_read), ..Hooks::default() };
-        for (m, n, k, tn, tk) in [(64u32, 768u32, 6144u32, 0u32, 0u32), (64, 1792, 1792, 112, 256)] {
+        for (tgt_facts, m, n, k, tn, tk) in [
+            (h100, 64u32, 768u32, 8192u32, 0u32, 0u32),
+            (b300, 64, 1536, 1536, 64, 256),
+        ] {
             let dreq = GemmPlanRequest {
                 kind: GemmKernelKind::Dense,
                 output_dtype: GemmOutputDType::F32,
@@ -11270,7 +11273,7 @@ mod tests {
                 ..request(m, n, k)
             };
             let dspec = crate::codegen::gemm::Stage4GemmSpec {
-                target_sm: TargetSm::Sm90a,
+                target_sm: tgt_facts.target_sm,
                 req: dreq,
                 b_kn: false,
                 b_parts: 1,
@@ -11278,13 +11281,14 @@ mod tests {
                 input_tiled_scales: false,
                 round_pre_act: false,
             };
-            let dp = crate::codegen::gemm::plan_stage4_gemm_hooked(dspec, h100, dense_nv_hooks)
+            let dp = crate::codegen::gemm::plan_stage4_gemm_hooked(dspec, tgt_facts, dense_nv_hooks)
                 .unwrap()
                 .launch_plan
                 .unwrap();
             assert!(
-                dp.splits > 1 && (tk == 0 || k.div_ceil(dp.tile_k) < 8),
-                "H100 dense NVFP4 {m}x{n}x{k} (tn={tn}, tk={tk}) must split K: {dp:?}",
+                dp.splits > 1 && (tk == 0 || (dp.tile_k == tk && k.div_ceil(dp.tile_k) < 8)),
+                "{:?} dense NVFP4 {m}x{n}x{k} (tn={tn}, tk={tk}) must split K: {dp:?}",
+                tgt_facts.target_sm,
             );
         }
         // 1-WG Ampere dense packed-B (`32x64x64`, 128 threads == copier_threads <= 4 schedulers)
