@@ -11150,7 +11150,7 @@ mod tests {
         let nk64_staged = 21.0 * f64::from(12288u32 / 64) * f64::from((64 + 200) * 64 * 2);
         assert_eq!(nk64_work.unwrap().shared_bytes, nk64_staged + 3.0 * nk64_u);
 
-        for (m, k, n, kn) in [(64, 4096, 6144, true), (64, 4096, 24576, true), (128, 4096, 6144, true)] {
+        for (m, k, n, kn) in [(64, 4096, 6144, true), (64, 4096, 24576, true), (128, 12288, 6144, true)] {
             let p = pair_b300(m, k, n, kn);
             assert!(p.splits > 1 && p.stages >= 3, "pair ({m},{k},{n},kn={kn})={p:?}");
         }
