@@ -6463,7 +6463,7 @@ fn plan_grouped_tgmm_internal(
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
         crate::codegen::cost::DrainMode {
             elem_ops: !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
-            scratch: is_sums,
+            scratch: false,
             inline_stores: !is_sums && hooks.epilogue_has_inline_stores(),
         },
         None,
