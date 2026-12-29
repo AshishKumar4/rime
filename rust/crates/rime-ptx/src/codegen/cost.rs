@@ -3090,13 +3090,17 @@ fn gemm_resident_ctas(
             (facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX), u32::MAX)
         }
     };
-    // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
-    // multiprocessor than it gives one, though more would fit.
-    let launched = if plan.persistent {
-        plan.active_ctas.div_ceil(facts.multiprocessors.max(1))
+    // No multiprocessor can hold more resident CTAs than the launch actually dispatches per SM:
+    // `active_ctas` for persistent grids, or total grid CTAs (`tiles * cluster_ctas`) otherwise.
+    let total_ctas = if plan.persistent {
+        u64::from(plan.active_ctas)
     } else {
-        u32::MAX
+        gemm_tiles(req, plan)
+            .map(|t| t.saturating_mul(u64::from(plan.cluster_ctas.max(1))))
+            .unwrap_or(u64::MAX)
     };
+    let sms = u64::from(facts.multiprocessors.max(1));
+    let launched = u32::try_from(total_ctas.div_ceil(sms)).unwrap_or(u32::MAX);
     i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).max(1))
 }
 
