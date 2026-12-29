@@ -8608,7 +8608,7 @@ mod tests {
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
         let res = run_ptx_grid(
             &kernel.ptx_text,
-            [1, 1],
+            [plan.active_ctas, 1],
             kernel.threads_per_block,
             kernel.smem_bytes,
             &[
@@ -10915,7 +10915,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k.threads_per_block, 256);
-        assert!(k.ptx_text.contains("st.global.v4.b32"));
+        assert!(
+            k.ptx_text.contains("st.global.v4.b32")
+                || k.ptx_text.contains("cp.async.bulk.tensor.2d.global.shared::cta")
+        );
 
         let (m, n, kk) = (128usize, 256usize, 256usize);
         let a: Vec<f32> = (0..m * kk)

@@ -2543,7 +2543,11 @@ fn batched_extra_regs(blackwell: bool) -> SpecExtraRegs {
         ..SpecExtraRegs::default()
     };
     if blackwell {
-        extra.preds.extend(["%p_ep_ok0", "%p_ep_ok1", "%p_ep_ok2", "%p_ep_ok3"].into_iter().map(String::from));
+        extra.preds.extend(
+            ["%p_row_base", "%p_ep_ok0", "%p_ep_ok1", "%p_ep_ok2", "%p_ep_ok3"]
+                .into_iter()
+                .map(String::from),
+        );
         extra.b32s.extend((0..16u32).map(|i| format!("%r_pk{i}")));
         extra.u32s.extend(
             [
@@ -2668,8 +2672,12 @@ fn build_batched_blackwell(
             let needs_b_elem = add_in.is_none()
                 && (!matches!(spec.epilogue, GemmEpilogue::Plain) || spec.accumulate);
             if smem_ep.is_some() {
+                body.push("fence.proxy.async.shared::cta;".into());
                 body.push("bar.sync 0;".into());
                 body.push("and.b32 %r_lane, %r_tid, 31;".into());
+                if tile_m == 64 {
+                    body.push("setp.lt.u32 %p_row_base, %r_lane, 16;".into());
+                }
             }
             for cc in 0..chunks_16 {
                 let off = cc * 16;

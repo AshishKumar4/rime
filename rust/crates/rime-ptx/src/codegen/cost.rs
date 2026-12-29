@@ -659,11 +659,6 @@ fn gemm_chains(
             (true, plan.uses_tma, reads.a, a_rows_cta, gather),
             (false, plan.b_uses_tma, reads.b, b_rows_cta, false),
         ] {
-            if direct_wo && is_a {
-                // `weight_only.rs` `L_ROLE_X` copies A via `cp.async` (async proxy, zero
-                // `fence.proxy.async`); only the W-decoder warps fence their generic SMEM stores.
-                continue;
-            }
             if !tma {
                 settles = true;
                 let stored = if direct_wo {
@@ -1798,7 +1793,11 @@ fn gemm_work(
             producer_work.operations = 1.0 * w_elems;
             producer_work.conversions = 2.0 * w_elems;
         }
-        producer_work.shared_bytes = w_elems * element;
+        let (_, packed_stages) = crate::codegen::gemm::plan::weight_only_tcgen05_plan_ep_and_packed(
+            *req, *plan, *facts,
+        );
+        let packed_ring_smem = if packed_stages >= 2 { 2.0 * b_lying } else { 0.0 };
+        producer_work.shared_bytes = w_elems * element + packed_ring_smem;
         producer_work.l2_bytes = b_lying;
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
@@ -3549,10 +3548,10 @@ fn rank_dense_gemm_tiles_pass(
             let n_cap = if req.n <= 64 && !req.epilogue.is_gated_packed() { 64 } else { 128 };
             let active_g = req.groups.min(req.m).max(1);
             let m_per_g = req.m.div_ceil(active_g);
-            let ms = if m_per_g <= 16 {
+            let ms = if m_per_g <= 8 {
                 vec![16]
-            } else if m_per_g <= 32 {
-                vec![32]
+            } else if m_per_g <= 16 {
+                vec![16, 32]
             } else if m_per_g <= 64 {
                 vec![32, 64]
             } else {
@@ -3719,9 +3718,13 @@ fn rank_dense_gemm_tiles_pass(
                 let k_iter: Vec<u32> = if req.scale_mode.is_weight_only()
                     && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
                 {
-                    // `weight_only_tcgen05_pick_k` jointly selects `(tile_k, stages, ep_rows,
-                    // packed_stages)` for SMEM residency; keep `requested_tile_k` verbatim (`0` = auto).
-                    vec![req.requested_tile_k]
+                    if req.requested_tile_k > 0 {
+                        vec![req.requested_tile_k]
+                    } else if req.k >= 128 {
+                        vec![64, 128]
+                    } else {
+                        vec![0]
+                    }
                 } else if ampere_pow2_k {
                     let mut ks = Vec::new();
                     let mut k = k_step;

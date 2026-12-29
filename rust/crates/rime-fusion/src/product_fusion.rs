@@ -981,8 +981,21 @@ fn try_fuse_batched_matmul(
                 uses_pdl: false,
                 accurate: options.accurate,
             };
-            if plan_batched_gemm_with_facts(spec, target).is_err() {
+            let Ok(planned) = plan_batched_gemm_with_facts(spec, target) else {
                 continue;
+            };
+            // Reject batched contractions whose Tensor Core tile utilization is < 1/32
+            // (e.g. `[3, 2] x [2, 2304]` depth mixes padded onto 64x128x16 = 171x waste).
+            if let Some(lp) = planned.launch_plan {
+                let useful = u64::from(m.min(lp.tile_m))
+                    .saturating_mul(u64::from(n.min(lp.tile_n)))
+                    .saturating_mul(u64::from(k.min(lp.tile_k)));
+                let tile_vol = u64::from(lp.tile_m)
+                    .saturating_mul(u64::from(lp.tile_n))
+                    .saturating_mul(u64::from(lp.tile_k));
+                if tile_vol > 0 && useful.saturating_mul(32) < tile_vol {
+                    continue;
+                }
             }
             let mut operands = vec![
                 SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims),

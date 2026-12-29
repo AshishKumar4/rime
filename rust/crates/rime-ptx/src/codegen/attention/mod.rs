@@ -437,6 +437,7 @@ impl AttentionCodegenSpec {
             return false;
         };
         !self.uses_cta_group_2
+            && self.most_tiles() > 1
             && unified_dkv_128_bwd(
                 family,
                 self.backward(),
