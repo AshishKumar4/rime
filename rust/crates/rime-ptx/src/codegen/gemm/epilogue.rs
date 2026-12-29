@@ -1643,9 +1643,9 @@ pub enum StageLayout {
 
 impl StageLayout {
     /// Bank-conflict-free SMEM row swizzle for any `row_bytes` divisible by 16, delegated to the
-    /// shared [`crate::codegen::tma::smem_row_bank_swizzle`] bank-bit derivation.
+    /// shared [`crate::codegen::tma::row_bank_bits`] bank-bit derivation.
     pub(crate) const fn swizzled(row_bytes: u32) -> Self {
-        let (row_shl, byte_mask) = crate::codegen::tma::smem_row_bank_swizzle(row_bytes);
+        let (row_shl, byte_mask) = crate::codegen::tma::row_bank_bits(row_bytes);
         if byte_mask == 0 {
             Self::Rows
         } else {

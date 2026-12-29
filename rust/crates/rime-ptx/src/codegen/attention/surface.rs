@@ -1105,10 +1105,13 @@ pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// Emits `%r_bid_kv`, `%r_batch` and `%r_kv_head` of a backward CTA, whose grid is `(key tiles, BH_kv)` for `[BH, S, D]`
 /// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
 pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
+    emit_backward_heads_on(body, spec, &y, &z);
+}
+
+pub(super) fn emit_backward_heads_on(body: &mut Vec<String>, spec: &AttentionCodegenSpec, y: &str, z: &str) {
     let kv_heads = spec.kv_heads();
     let gqa_splits = spec.bwd_gqa_splits();
-    // A deterministic backward's coordinates are those of the ticket it drew (`bwd::emit_ticket`), on every axis.
-    let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
             if gqa_splits > 1 {
@@ -2614,13 +2617,13 @@ pub(super) fn emit_span_pred(
     }
 }
 
-/// Ors into `%p_mask` whether slot `slot`'s row misses some key of the tile `[kv0, kv0 + block_kv)` by its runs: none of
-/// them holds the whole tile. Ids and bits cut every tile (`tiles_may_be_whole`).
-pub(super) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
+/// Ors into `%p_mask` whether slot `slot`'s row misses some key of `[kv0, kv0 + width)` by its runs: none of
+/// them holds the whole range. Ids and bits cut every tile (`tiles_may_be_whole`).
+pub(super) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, width: u32) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
-    body.push(format!("add.u32 %r_sf_t, {kv0}, {};", spec.block_kv));
+    body.push(format!("add.u32 %r_sf_t, {kv0}, {width};"));
     for r in 0..spans.runs {
         body.extend([
             format!("setp.le.u32 %p_sf, %r_sf_lo{slot}_{r}, {kv0};"),
@@ -3214,7 +3217,16 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
             crate::codegen::tma::emit_tma_swizzle(body, dst, "%r_pl_bytes", swizzle);
             body.push(format!("mad.lo.u32 {dst}, %r_pl_atom, {}, {dst};", pitch * atom));
         }
-        QueryTile::Rows => body.push(format!("mad.lo.u32 {dst}, {local}, {}, %r_pl_bytes;", elem * spec.head_cols())),
+        QueryTile::Rows => {
+            let row_bytes = elem * spec.head_cols();
+            body.push(format!("mad.lo.u32 {dst}, {local}, {row_bytes}, %r_pl_bytes;"));
+            crate::codegen::tma::emit_swizzle(
+                body,
+                dst,
+                "%r_pl_bytes",
+                crate::codegen::tma::row_bank_swizzle(row_bytes),
+            );
+        }
     }
     body.push(format!("add.u32 {dst}, {dst}, {tile};"));
 }

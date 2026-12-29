@@ -423,24 +423,18 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 node.operands[0] = orig;
             }
             // Fold explicit operand `Op::Transpose` directly into tensor-core `Op::Dot` when the
-            // resulting contraction preserves output free-dimension order and lands natively in
-            // `kernel_order` (avoiding materialized transpose loops before `rime.gemm` / `rime.batched_gemm`).
+            // resulting contraction preserves output free-dimension order and lands natively in a
+            // tensor-core kernel (`rime.gemm`, `rime.batched_gemm`, `rime.syrk`, or 1-group
+            // `rime.grouped_tgmm`), independent of precision narrowing.
             if let (Op::Dot(dot), &[a, b], &[dst]) = (&node.op, &node.operands[..], &node.results[..]) {
-                let (free_a, free_b) = dot.free(program.values[a].dims.len(), program.values[b].dims.len());
-                let preserves_free = |free: &[usize], perm: &[usize]| {
-                    free.windows(2).all(|w| perm[w[0]] < perm[w[1]])
-                };
+                let (rank_a, rank_b) = (program.values[a].dims.len(), program.values[b].dims.len());
                 let ta = transposes
                     .get(&a)
-                    .filter(|(orig, perm)| {
-                        !hosted.contains(&a) && !hosted.contains(orig) && preserves_free(&free_a, perm)
-                    })
+                    .filter(|(orig, _)| !hosted.contains(&a) && !hosted.contains(orig))
                     .cloned();
                 let tb = transposes
                     .get(&b)
-                    .filter(|(orig, perm)| {
-                        !hosted.contains(&b) && !hosted.contains(orig) && preserves_free(&free_b, perm)
-                    })
+                    .filter(|(orig, _)| !hosted.contains(&b) && !hosted.contains(orig))
                     .cloned();
                 if ta.is_some() || tb.is_some() {
                     let candidates = [
@@ -452,20 +446,29 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         if ca.is_none() && cb.is_none() {
                             continue;
                         }
-                        let new_a = ca.map_or(a, |(orig, _)| *orig);
-                        let new_b = cb.map_or(b, |(orig, _)| *orig);
-                        let map_a = |d: usize| ca.map_or(d, |(_, perm)| perm[d]);
-                        let map_b = |d: usize| cb.map_or(d, |(_, perm)| perm[d]);
-                        let new_dot = crate::program::Dot {
-                            batch: dot.batch.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
-                            contract: dot.contract.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
-                            ..dot.clone()
+                        let mut new_dot = dot.clone();
+                        let new_a = match ca {
+                            Some((orig, perm)) => {
+                                let Some(remapped) = new_dot.absorb_transpose(rank_a, rank_b, false, perm) else {
+                                    continue;
+                                };
+                                new_dot = remapped;
+                                *orig
+                            }
+                            None => a,
+                        };
+                        let new_b = match cb {
+                            Some((orig, perm)) => {
+                                let Some(remapped) = new_dot.absorb_transpose(rank_a, rank_b, true, perm) else {
+                                    continue;
+                                };
+                                new_dot = remapped;
+                                *orig
+                            }
+                            None => b,
                         };
                         let (sa, sb, sd) = (&program.values[new_a], &program.values[new_b], &program.values[dst]);
-                        if crate::kernel::on_tensor_cores(&new_dot, sa, sb, sd)
-                            && (crate::kernel::kernel_order(&new_dot, sa.dims.len(), sb.dims.len()).is_some()
-                                || crate::kernel::symmetric_dot_layout(&new_dot, new_a, new_b, sa.dims.len()).is_some())
-                        {
+                        if crate::kernel::direct_dot_order(&new_dot, new_a, new_b, sa, sb, sd) {
                             node.op = Op::Dot(new_dot);
                             node.operands = vec![new_a, new_b];
                             break;

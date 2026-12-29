@@ -28,6 +28,7 @@ pub(crate) struct Node {
     pub(crate) model: String,
     pub(crate) device: Option<DeviceTarget>,
     pub(crate) memory: Option<u64>,
+    pub(crate) device_memory: Vec<u64>,
     pub(crate) links: Vec<(i64, i64)>,
     pub(crate) build: String,
     pub(crate) host: String,
@@ -151,6 +152,15 @@ impl Cluster {
         let key = |process| format!("rime/topology/{process}");
         use std::os::unix::fs::MetadataExt;
         let count = i32::try_from(target.devices.len()).map_err(|_| Error::invalid("too many PJRT device ids"))?;
+        let device_memory: Vec<u64> = if target.device_memory.is_empty() {
+            Vec::new()
+        } else {
+            target
+                .devices
+                .iter()
+                .filter_map(|&id| target.memory_of(id))
+                .collect()
+        };
         let local = Node {
             process: nodes.process,
             partition: nodes.partition,
@@ -158,6 +168,7 @@ impl Cluster {
             model: target.model.clone(),
             device: target.device,
             memory: target.memory,
+            device_memory,
             links: target.peers.iter().copied().collect(),
             build: BUILD.to_owned(),
             host: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -192,6 +203,8 @@ impl Cluster {
         all.sort_by_key(|node| node.partition);
         target.devices = (0..i64::from(total)).collect();
         target.peers.clear();
+        target.device_memory.clear();
+        target.memory = None;
         target.topology.process = nodes.process;
         let owners = &mut target.topology.owners;
         owners.clear();
@@ -204,8 +217,17 @@ impl Cluster {
                 }
                 target.peers.insert((base + a, base + b));
             }
-            if let Some(bytes) = node.memory {
-                target.memory = Some(target.memory.map_or(bytes, |n| n.min(bytes)));
+            if !node.device_memory.is_empty() && node.device_memory.len() != node.count as usize {
+                return Err(Error::invalid(format!(
+                    "mismatched per-device memory table on process {}",
+                    node.process
+                )));
+            }
+            for ordinal in 0..node.count {
+                if let Some(bytes) = node.device_memory.get(ordinal as usize).copied().or(node.memory) {
+                    target.device_memory.insert(base + i64::from(ordinal), bytes);
+                    target.memory = Some(target.memory.map_or(bytes, |n| n.min(bytes)));
+                }
             }
             owners.extend((0..node.count).map(|ordinal| Location {
                 process: node.process, ordinal, partition: node.partition.expect("assigned above"),
