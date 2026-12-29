@@ -323,6 +323,208 @@ fn bit_observed_values(nodes: &[Node], results: &[Value]) -> HashSet<Value> {
     observed
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceRelation {
+    Disjoint,
+    Contained,
+    Partial,
+}
+
+/// Classifies a static `Slice(out_dims, start, stride)` against a constant-offset `DUS` update
+/// at `u_start` of shape `upd_dims`.
+fn slice_vs_update(
+    out_dims: &[u64],
+    start: &[u64],
+    stride: &[u64],
+    u_start: &[u64],
+    upd_dims: &[u64],
+) -> SliceRelation {
+    if out_dims.contains(&0) {
+        return SliceRelation::Partial;
+    }
+    if upd_dims.contains(&0) {
+        return SliceRelation::Disjoint;
+    }
+    let mut contained = true;
+    for d in 0..out_dims.len() {
+        let Some(s_hi) = (out_dims[d] - 1)
+            .checked_mul(stride[d])
+            .and_then(|span| start[d].checked_add(span))
+            .and_then(|last| last.checked_add(1))
+        else {
+            return SliceRelation::Partial;
+        };
+        let s_lo = start[d];
+        let u_lo = u_start[d];
+        let u_hi = u_lo + upd_dims[d];
+        if s_hi <= u_lo || s_lo >= u_hi {
+            return SliceRelation::Disjoint;
+        }
+        if s_lo < u_lo || s_hi > u_hi {
+            contained = false;
+        }
+    }
+    if contained { SliceRelation::Contained } else { SliceRelation::Partial }
+}
+
+/// Number of identical leading dimensions shared by an element-preserving `Op::Reshape`.
+fn prefix_reshape_len(src: &Shape, dst: &Shape) -> usize {
+    if src.element != dst.element {
+        return 0;
+    }
+    src.dims.iter().zip(&dst.dims).take_while(|(a, b)| a == b).count()
+}
+
+type SliceSpec = (Vec<u64>, Vec<u64>, Vec<u64>);
+
+enum SliceConsumer {
+    Slice(SliceSpec),
+    Reverse { dst: Value, dims: Vec<usize> },
+    PrefixReshape { dst: Value, prefix: usize },
+}
+
+/// Lifts a static slice `(out_dims, start, stride)` backward through `Op::Reverse { dims: rev_dims }`
+/// when every reversed dimension has unit slice extent (`out_dims[d] == 1`).
+fn lift_slice_through_reverse(
+    (out_dims, start, stride): &SliceSpec,
+    src_dims: &[u64],
+    rev_dims: &[usize],
+) -> Option<SliceSpec> {
+    if rev_dims.iter().any(|&d| out_dims[d] != 1) {
+        return None;
+    }
+    let mut next_start = start.clone();
+    for &d in rev_dims {
+        next_start[d] = src_dims[d].checked_sub(1)?.checked_sub(next_start[d])?;
+    }
+    Some((out_dims.clone(), next_start, stride.clone()))
+}
+
+/// Lifts a static slice `(out_dims, start, stride)` backward through an element-preserving
+/// `Op::Reshape` whose first `k` dimensions match `src_dims`, when all trailing dimensions `k..`
+/// are sliced in full with unit stride.
+fn lift_slice_through_prefix_reshape(
+    (out_dims, start, stride): &SliceSpec,
+    dst_dims: &[u64],
+    src_dims: &[u64],
+    k: usize,
+) -> Option<SliceSpec> {
+    if (k..dst_dims.len()).any(|d| start[d] != 0 || stride[d] != 1 || out_dims[d] != dst_dims[d]) {
+        return None;
+    }
+    let mut next_dims = Vec::with_capacity(src_dims.len());
+    next_dims.extend_from_slice(&out_dims[..k]);
+    next_dims.extend_from_slice(&src_dims[k..]);
+    let mut next_start = Vec::with_capacity(src_dims.len());
+    next_start.extend_from_slice(&start[..k]);
+    next_start.resize(src_dims.len(), 0);
+    let mut next_stride = Vec::with_capacity(src_dims.len());
+    next_stride.extend_from_slice(&stride[..k]);
+    next_stride.resize(src_dims.len(), 1);
+    Some((next_dims, next_start, next_stride))
+}
+
+/// Collects every leaf slice consumer of `val` (through `Op::Reverse` and prefix-preserving
+/// `Op::Reshape`) transformed back into `val`'s coordinate space. Returns `false` if any use of
+/// `val` or its wrappers escapes, is non-slice, slices across reshaped trailing dims, or reverses
+/// a non-unit sliced dim.
+fn all_leaf_slices(
+    program: &Program,
+    val: Value,
+    consumers_of: &HashMap<Value, Vec<SliceConsumer>>,
+    total_uses: &HashMap<Value, usize>,
+    live_non_slice: &HashSet<Value>,
+    leaves: &mut Vec<SliceSpec>,
+) -> bool {
+    if live_non_slice.contains(&val) {
+        return false;
+    }
+    let uses = total_uses.get(&val).copied().unwrap_or(0);
+    let Some(list) = consumers_of.get(&val) else {
+        return uses == 0;
+    };
+    if list.len() != uses {
+        return false;
+    }
+    let src_dims = &program.values[val].dims;
+    for consumer in list {
+        match consumer {
+            SliceConsumer::Slice(spec) => leaves.push(spec.clone()),
+            SliceConsumer::Reverse { dst, dims } => {
+                let mut child = Vec::new();
+                if !all_leaf_slices(program, *dst, consumers_of, total_uses, live_non_slice, &mut child) {
+                    return false;
+                }
+                for spec in &child {
+                    let Some(lifted) = lift_slice_through_reverse(spec, src_dims, dims) else {
+                        return false;
+                    };
+                    leaves.push(lifted);
+                }
+            }
+            SliceConsumer::PrefixReshape { dst, prefix } => {
+                let dst_dims = &program.values[*dst].dims;
+                let mut child = Vec::new();
+                if !all_leaf_slices(program, *dst, consumers_of, total_uses, live_non_slice, &mut child) {
+                    return false;
+                }
+                for spec in &child {
+                    let Some(lifted) = lift_slice_through_prefix_reshape(spec, dst_dims, src_dims, *prefix) else {
+                        return false;
+                    };
+                    leaves.push(lifted);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// If `root` is a pure disjoint full-coverage dim-0 `DynamicUpdateSlice` chain over an
+/// order-independent seed, returns its constituent `(update, start)` pieces ordered by `start[0]`.
+fn collect_full_coverage_dus(
+    program: &Program,
+    root: Value,
+    duses: &HashMap<Value, (Value, Value, Vec<u64>)>,
+    order_dependent: &HashSet<Value>,
+) -> Option<Vec<(Value, Vec<u64>)>> {
+    let bank_dims = &program.values[root].dims;
+    if bank_dims.is_empty() || bank_dims.contains(&0) {
+        return None;
+    }
+    let mut cur = root;
+    let mut pieces: Vec<(u64, u64, Value, Vec<u64>)> = Vec::new();
+    while let Some(&(old, upd, ref u_start)) = duses.get(&cur) {
+        let upd_dims = &program.values[upd].dims;
+        if upd_dims.contains(&0)
+            || upd_dims.len() != bank_dims.len()
+            || upd_dims[1..] != bank_dims[1..]
+            || u_start[1..].iter().any(|&s| s != 0)
+        {
+            return None;
+        }
+        let lo = u_start[0];
+        let hi = lo.checked_add(upd_dims[0])?;
+        pieces.push((lo, hi, upd, u_start.clone()));
+        cur = old;
+    }
+    if pieces.is_empty() || order_dependent.contains(&cur) {
+        return None;
+    }
+    pieces.sort_unstable_by_key(|&(lo, _, _, _)| lo);
+    let mut next = 0u64;
+    for &(lo, hi, _, _) in &pieces {
+        if lo != next {
+            return None;
+        }
+        next = hi;
+    }
+    if next != bank_dims[0] {
+        return None;
+    }
+    Some(pieces.into_iter().map(|(_, _, upd, start)| (upd, start)).collect())
+}
+
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut hosted = crate::spaces::pinned(program);
@@ -333,17 +535,100 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
     for body in 0..program.bodies.len() {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
-        // Only resolve `Slice` through `DynamicUpdateSlice` chains whose results are exclusively
-        // consumed by static `Slice` (and chained `DUS`), never escaping via `results`, captures,
-        // or other ops. That eliminates unrolled init/StackView stacks completely while preserving
-        // donated in-place update chains and host-offloaded stacks intact.
-        let mut live_non_slice: HashSet<Value> = program.bodies[body].results.iter().copied().collect();
+        // Pre-fold scalar integer expressions so constant-start `DynamicSlice`s (such as unrolled
+        // scan turns) are recognized as static slice consumers before `live_non_slice` runs.
+        let mut pre_known: HashMap<Value, Literal> = known
+            .iter()
+            .filter(|(&v, _)| program.values[v].dims.is_empty() && program.values[v].element.is_integer())
+            .map(|(&v, lit)| (v, lit.clone()))
+            .collect();
         for node in &nodes {
+            if let (Op::Constant(lit), [dst]) = (&node.op, &node.results[..])
+                && program.values[*dst].dims.is_empty()
+                && program.values[*dst].element.is_integer()
+            {
+                pre_known.insert(*dst, lit.clone());
+            } else if let [dst] = &node.results[..]
+                && matches!(
+                    node.op,
+                    Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Convert | Op::Reshape
+                )
+                && program.values[*dst].dims.is_empty()
+                && program.values[*dst].element.is_integer()
+                && node.operands.iter().all(|o| pre_known.contains_key(o))
+                && let Ok(Some(mut lits)) = folded(program, node, &pre_known)
+                && lits.len() == 1
+            {
+                pre_known.insert(*dst, lits.remove(0));
+            }
+        }
+        // Only resolve `Slice` through `DynamicUpdateSlice` chains (and slice-transparent
+        // `Reverse` / prefix-preserving `Reshape` / `Op::Barrier` wrappers) whose results are
+        // exclusively consumed by static slices, never escaping via `results`, captures, or
+        // non-slice ops. Preserves donated in-place update chains and host-offloaded stacks.
+        let mut live_non_slice: HashSet<Value> = program.bodies[body].results.iter().copied().collect();
+        let mut total_uses: HashMap<Value, usize> = HashMap::new();
+        for &r in &program.bodies[body].results {
+            *total_uses.entry(r).or_insert(0) += 1;
+        }
+        let mut consumers_of: HashMap<Value, Vec<SliceConsumer>> = HashMap::new();
+        for node in &nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *total_uses.entry(v).or_insert(0) += 1;
+            }
             live_non_slice.extend(&node.captures);
             match &node.op {
-                Op::Slice { .. } => {}
+                Op::Slice { start, stride } if node.operands.len() == 1 && node.results.len() == 1 => {
+                    let src = node.operands[0];
+                    let out_dims = program.values[node.results[0]].dims.clone();
+                    consumers_of
+                        .entry(src)
+                        .or_default()
+                        .push(SliceConsumer::Slice((out_dims, start.clone(), stride.clone())));
+                }
+                Op::DynamicSlice if !node.operands.is_empty() && node.results.len() == 1 => {
+                    let src = node.operands[0];
+                    let starts = &node.operands[1..];
+                    live_non_slice.extend(starts.iter().copied());
+                    let out_dims = program.values[node.results[0]].dims.clone();
+                    if let Some(start) = clamped_starts(program, src, &out_dims, starts, &pre_known) {
+                        let stride = vec![1; start.len()];
+                        consumers_of
+                            .entry(src)
+                            .or_default()
+                            .push(SliceConsumer::Slice((out_dims, start, stride)));
+                    } else {
+                        live_non_slice.insert(src);
+                    }
+                }
                 Op::DynamicUpdateSlice => {
                     live_non_slice.extend(node.operands.iter().skip(1).copied());
+                }
+                Op::Reverse { dims } if node.operands.len() == 1 && node.results.len() == 1 => {
+                    consumers_of
+                        .entry(node.operands[0])
+                        .or_default()
+                        .push(SliceConsumer::Reverse { dst: node.results[0], dims: dims.clone() });
+                }
+                Op::Reshape if node.operands.len() == 1 && node.results.len() == 1 => {
+                    let (src, dst) = (node.operands[0], node.results[0]);
+                    let k = prefix_reshape_len(&program.values[src], &program.values[dst]);
+                    if k >= 1 {
+                        consumers_of
+                            .entry(src)
+                            .or_default()
+                            .push(SliceConsumer::PrefixReshape { dst, prefix: k });
+                    } else {
+                        live_non_slice.insert(src);
+                    }
+                }
+                Op::Barrier => {
+                    let mut seen_bar = HashSet::new();
+                    for &op in &node.operands {
+                        if !seen_bar.insert(op) {
+                            live_non_slice.insert(op);
+                        }
+                    }
                 }
                 _ => {
                     live_non_slice.extend(&node.operands);
@@ -351,11 +636,21 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             }
         }
         for node in nodes.iter().rev() {
-            if let (Op::DynamicUpdateSlice, [old, ..], [dst]) =
-                (&node.op, &node.operands[..], &node.results[..])
-                && live_non_slice.contains(dst)
-            {
-                live_non_slice.insert(*old);
+            match (&node.op, node.operands.as_slice(), node.results.as_slice()) {
+                (Op::DynamicUpdateSlice, [old, ..], [dst]) if live_non_slice.contains(dst) => {
+                    live_non_slice.insert(*old);
+                }
+                (Op::Reverse { .. } | Op::Reshape, [src], [dst]) if live_non_slice.contains(dst) => {
+                    live_non_slice.insert(*src);
+                }
+                (Op::Barrier, operands, results) => {
+                    for (&op, &res) in operands.iter().zip(results) {
+                        if live_non_slice.contains(&res) {
+                            live_non_slice.insert(op);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let bit_observed = bit_observed_values(&nodes, &program.bodies[body].results);
@@ -367,9 +662,17 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
         let mut slices: HashMap<Value, (Value, Vec<u64>, Vec<u64>)> = HashMap::new();
         let mut duses: HashMap<Value, (Value, Value, Vec<u64>)> = HashMap::new();
+        let mut reverses: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
+        let mut prefix_reshapes: HashMap<Value, (Value, usize)> = HashMap::new();
+        let mut fenced_banks: HashMap<Value, Vec<(Value, Vec<u64>)>> = HashMap::new();
         let mut gather_defs: HashMap<Value, Node> = HashMap::new();
         let mut gather_memo: GatherMemo = HashMap::new();
         for mut node in nodes {
+            for value in node.operands.iter_mut().chain(&mut node.captures) {
+                while let Some(other) = same.get(value) {
+                    *value = *other;
+                }
+            }
             if matches!(node.op, Op::Barrier) {
                 seen.clear();
                 transposes.clear();
@@ -377,13 +680,75 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 same_bytes.clear();
                 concats.clear();
                 slices.clear();
-                duses.clear();
                 gather_defs.clear();
                 gather_memo.clear();
-            }
-            for value in node.operands.iter_mut().chain(&mut node.captures) {
-                while let Some(other) = same.get(value) {
-                    *value = *other;
+                // Decompose any pure disjoint full-coverage DUS bank fenced by this `Op::Barrier`
+                // into its individual slices inside the exact same barrier when every post-barrier
+                // consumer is provably a contained static slice, preserving full barrier ordering
+                // while eliminating the monolithic bank and letting slices free individually.
+                let mut op_counts: HashMap<Value, usize> = HashMap::new();
+                for &op in &node.operands {
+                    *op_counts.entry(op).or_insert(0) += 1;
+                }
+                let mut new_operands = Vec::with_capacity(node.operands.len());
+                let mut new_results = Vec::with_capacity(node.results.len());
+                let mut changed = false;
+                for (&op, &res) in node.operands.iter().zip(&node.results) {
+                    let mut leaves = Vec::new();
+                    if op_counts.get(&op) == Some(&1)
+                        && !hosted.contains(&op)
+                        && !hosted.contains(&res)
+                        && !live_non_slice.contains(&op)
+                        && let Some(pieces) = collect_full_coverage_dus(program, op, &duses, &order_dependent)
+                        && all_leaf_slices(program, res, &consumers_of, &total_uses, &live_non_slice, &mut leaves)
+                        && !leaves.is_empty()
+                        && leaves.iter().all(|(od, st, sr)| {
+                            pieces.iter().any(|(upd, u_start)| {
+                                slice_vs_update(od, st, sr, u_start, &program.values[*upd].dims)
+                                    == SliceRelation::Contained
+                            })
+                        })
+                    {
+                        let res_labels: Vec<String> = program
+                            .origins
+                            .get(&res)
+                            .map(|o| o.names.clone())
+                            .unwrap_or_default();
+                        let mut dedup: HashMap<Value, Value> = HashMap::new();
+                        let mut pieces_bar = Vec::with_capacity(pieces.len());
+                        for (upd, u_start) in pieces {
+                            let bar_val = *dedup.entry(upd).or_insert_with(|| {
+                                let shape = program.values[upd].clone();
+                                program.values.push(shape);
+                                let v = program.values.len() - 1;
+                                if let Some(mut origin) = program.origins.get(&upd).cloned() {
+                                    for label in &res_labels {
+                                        if !origin.names.contains(label) {
+                                            origin.names.push(label.clone());
+                                        }
+                                    }
+                                    program.origins.insert(v, origin);
+                                } else if !res_labels.is_empty() {
+                                    let mut origin = crate::program::Origin::default();
+                                    origin.names.clone_from(&res_labels);
+                                    program.origins.insert(v, origin);
+                                }
+                                new_operands.push(upd);
+                                new_results.push(v);
+                                v
+                            });
+                            pieces_bar.push((bar_val, u_start));
+                        }
+                        fenced_banks.insert(res, pieces_bar);
+                        changed = true;
+                        continue;
+                    }
+                    new_operands.push(op);
+                    new_results.push(res);
+                }
+                if changed {
+                    node.operands = new_operands;
+                    node.results = new_results;
                 }
             }
             mark_order_dependent(&node, &mut order_dependent);
@@ -535,67 +900,73 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             }
             // Lower constant-start `DynamicSlice` to static `Slice` before slice/concat/DUS rules.
             node = sliced(program, node, &known);
-            // Simplify static `Slice` through `DynamicUpdateSlice` (constant starts) and
-            // `Concatenate` when the slice lies inside one operand or skips disjoint updates,
-            // then cancel identity full-tensor slices.
+            // Simplify static `Slice` through `DynamicUpdateSlice` (constant starts), decomposed
+            // barrier banks, `Concatenate`, unit-slice `Reverse`, and prefix-preserving `Reshape`
+            // when the slice lies inside one operand or skips disjoint updates, then cancel
+            // identity full-tensor slices.
             if let Op::Slice { start, stride } = &mut node.op
                 && node.operands.len() == 1
             {
                 let dst = node.results[0];
-                let out_dims = program.values[dst].dims.clone();
+                let orig_out_dims = program.values[dst].dims.clone();
+                let mut cur = node.operands[0];
+                let mut cur_dims = orig_out_dims.clone();
+                let mut cur_start = start.clone();
+                let mut cur_stride = stride.clone();
+                let mut reshaped = false;
+                let mut bank_hit = false;
                 let mut discarded = Vec::new();
-                if !out_dims.contains(&0) {
+                if !cur_dims.contains(&0) {
                     loop {
-                        let cur = node.operands[0];
                         if let Some((old, upd, dus_start)) = duses.get(&cur).cloned() {
-                            let upd_dims = &program.values[upd].dims;
-                            if upd_dims.contains(&0) {
-                                discarded.push(upd);
-                                node.operands[0] = old;
-                                continue;
-                            }
-                            let mut contained = true;
-                            let mut disjoint = false;
-                            for d in 0..out_dims.len() {
-                                let Some(s_hi) = (out_dims[d] - 1)
-                                    .checked_mul(stride[d])
-                                    .and_then(|span| start[d].checked_add(span))
-                                    .and_then(|last| last.checked_add(1))
-                                else {
-                                    contained = false;
-                                    break;
-                                };
-                                let s_lo = start[d];
-                                let u_lo = dus_start[d];
-                                let u_hi = u_lo + upd_dims[d];
-                                if s_hi <= u_lo || s_lo >= u_hi {
-                                    disjoint = true;
-                                    contained = false;
-                                    break;
+                            match slice_vs_update(
+                                &cur_dims,
+                                &cur_start,
+                                &cur_stride,
+                                &dus_start,
+                                &program.values[upd].dims,
+                            ) {
+                                SliceRelation::Disjoint => {
+                                    discarded.push(upd);
+                                    cur = old;
+                                    bank_hit = true;
+                                    continue;
                                 }
-                                if s_lo < u_lo || s_hi > u_hi {
-                                    contained = false;
+                                SliceRelation::Contained => {
+                                    discarded.push(old);
+                                    cur = upd;
+                                    for d in 0..cur_start.len() {
+                                        cur_start[d] -= dus_start[d];
+                                    }
+                                    bank_hit = true;
+                                    continue;
                                 }
-                            }
-                            if disjoint {
-                                discarded.push(upd);
-                                node.operands[0] = old;
-                                continue;
-                            }
-                            if contained {
-                                discarded.push(old);
-                                node.operands[0] = upd;
-                                for d in 0..start.len() {
-                                    start[d] -= dus_start[d];
-                                }
-                                continue;
+                                SliceRelation::Partial => {}
                             }
                         }
-                        if let Some((dim, operands)) = concats.get(&cur)
-                            && let Some(span) = (out_dims[*dim] - 1).checked_mul(stride[*dim])
-                            && let Some(last) = start[*dim].checked_add(span)
+                        if let Some(pieces) = fenced_banks.get(&cur)
+                            && let Some((upd_bar, u_start)) = pieces.iter().find(|(upd_bar, u_start)| {
+                                slice_vs_update(
+                                    &cur_dims,
+                                    &cur_start,
+                                    &cur_stride,
+                                    u_start,
+                                    &program.values[*upd_bar].dims,
+                                ) == SliceRelation::Contained
+                            })
                         {
-                            let first = start[*dim];
+                            cur = *upd_bar;
+                            for d in 0..cur_start.len() {
+                                cur_start[d] -= u_start[d];
+                            }
+                            bank_hit = true;
+                            continue;
+                        }
+                        if let Some((dim, operands)) = concats.get(&cur)
+                            && let Some(span) = (cur_dims[*dim] - 1).checked_mul(cur_stride[*dim])
+                            && let Some(last) = cur_start[*dim].checked_add(span)
+                        {
+                            let first = cur_start[*dim];
                             let mut offset = 0u64;
                             let mut matched = None;
                             for &op in operands {
@@ -608,34 +979,94 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                             }
                             if let Some((op, off)) = matched {
                                 discarded.extend(operands.iter().copied().filter(|&other| other != op));
-                                node.operands[0] = op;
-                                start[*dim] -= off;
+                                cur = op;
+                                cur_start[*dim] -= off;
+                                bank_hit = true;
                                 continue;
                             }
+                        }
+                        if let Some((src, rev_dims)) = reverses.get(&cur)
+                            && let Some((next_dims, next_start, next_stride)) = lift_slice_through_reverse(
+                                &(cur_dims.clone(), cur_start.clone(), cur_stride.clone()),
+                                &program.values[*src].dims,
+                                rev_dims,
+                            )
+                        {
+                            cur = *src;
+                            cur_dims = next_dims;
+                            cur_start = next_start;
+                            cur_stride = next_stride;
+                            bank_hit = true;
+                            continue;
+                        }
+                        if let Some(&(src, k)) = prefix_reshapes.get(&cur)
+                            && let Some((next_dims, next_start, next_stride)) = lift_slice_through_prefix_reshape(
+                                &(cur_dims.clone(), cur_start.clone(), cur_stride.clone()),
+                                &program.values[cur].dims,
+                                &program.values[src].dims,
+                                k,
+                            )
+                        {
+                            cur = src;
+                            cur_dims = next_dims;
+                            cur_start = next_start;
+                            cur_stride = next_stride;
+                            reshaped = true;
+                            continue;
                         }
                         break;
                     }
                 }
-                if !discarded.is_empty() {
-                    let fenced = fence_discarded_order(
-                        program,
-                        &mut kept,
-                        node.operands[0],
-                        &discarded,
-                        &mut hosted,
-                        &mut order_dependent,
-                        &pure_operands,
-                        &mut barrier_peers,
-                        &mut gather_memo,
-                    );
-                    node.operands[0] = fenced;
-                }
-                let src_after = node.operands[0];
-                if stride.iter().all(|&s| s == 1)
+                if bank_hit {
+                    if !discarded.is_empty() {
+                        cur = fence_discarded_order(
+                            program,
+                            &mut kept,
+                            cur,
+                            &discarded,
+                            &mut hosted,
+                            &mut order_dependent,
+                            &pure_operands,
+                            &mut barrier_peers,
+                            &mut gather_memo,
+                        );
+                    }
+                    let full_match = cur_stride.iter().all(|&s| s == 1)
+                        && cur_start.iter().all(|&s| s == 0)
+                        && program.values[cur].dims == cur_dims;
+                    if full_match {
+                        if !reshaped || program.values[cur].dims == orig_out_dims {
+                            record_same(dst, cur, &mut same, &mut order_dependent);
+                            continue;
+                        }
+                        node.op = Op::Reshape;
+                        node.operands = vec![cur];
+                    } else if !reshaped {
+                        node.op = Op::Slice { start: cur_start, stride: cur_stride };
+                        node.operands = vec![cur];
+                    } else {
+                        let mid_el = program.values[dst].element;
+                        program.values.push(Shape { element: mid_el, dims: cur_dims });
+                        let mid = program.values.len() - 1;
+                        let sl_node = Node {
+                            op: Op::Slice { start: cur_start, stride: cur_stride },
+                            operands: vec![cur],
+                            results: vec![mid],
+                            captures: Vec::new(),
+                        };
+                        mark_order_dependent(&sl_node, &mut order_dependent);
+                        record_order_edges(&sl_node, program, &mut pure_operands, &mut barrier_peers);
+                        kept.push(sl_node);
+                        node.op = Op::Reshape;
+                        node.operands = vec![mid];
+                    }
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                } else if stride.iter().all(|&s| s == 1)
                     && start.iter().all(|&s| s == 0)
-                    && program.values[src_after].dims == out_dims
+                    && program.values[node.operands[0]].dims == orig_out_dims
                 {
-                    record_same(dst, src_after, &mut same, &mut order_dependent);
+                    record_same(dst, node.operands[0], &mut same, &mut order_dependent);
                     continue;
                 }
             }
@@ -776,6 +1207,22 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     && let Some(fixed) = clamped_starts(program, *old, &program.values[*upd].dims, starts, &known)
                 {
                     duses.insert(*dst, (*old, *upd, fixed));
+                }
+                if let (Op::Reverse { dims }, &[src], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(&dst)
+                    && !live_non_slice.contains(&dst)
+                {
+                    reverses.insert(dst, (src, dims.clone()));
+                }
+                if let (Op::Reshape, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(&dst)
+                    && !live_non_slice.contains(&dst)
+                {
+                    let k = prefix_reshape_len(&program.values[src], &program.values[dst]);
+                    if k >= 1 {
+                        prefix_reshapes.insert(dst, (src, k));
+                    }
                 }
                 if is_gather_pullback_def(program, &node, &hosted) {
                     gather_defs.insert(node.results[0], node.clone());

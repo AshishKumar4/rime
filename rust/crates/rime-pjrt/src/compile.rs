@@ -1171,17 +1171,11 @@ impl Placer<'_> {
                             Doing::Zero => {
                                 frame.work[writer].reads.is_empty() && frame.work[writer].writes.len() == 1
                             }
-                            Doing::Kernel(k) => {
-                                k.launches.len() == 1
-                                    && !k.launches[0].cleared_results().any(|c| {
-                                        frame.work[writer]
-                                            .writes
-                                            .get(c)
-                                            .is_some_and(|&v| {
-                                                self.value_interval(v).is_some_and(|(r, _, _)| r == tmp)
-                                            })
-                                    })
-                            }
+                            Doing::Kernel(k) => frame.work[writer]
+                                .writes
+                                .iter()
+                                .position(|&v| self.value_interval(v).is_some_and(|(r, _, _)| r == tmp))
+                                .is_some_and(|out_pos| stacks::kernel_single_write_slot(k, out_pos)),
                             _ => false,
                         };
                     if !eligible_writer {
