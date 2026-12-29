@@ -11857,27 +11857,33 @@ pub(crate) mod tests {
     fn key_bits_word_count_and_fp8_kv_paged_decode_audit_cleanly() {
         use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
-        let base_spec = AttentionCodegenSpec {
-            symbol: String::new(),
-            target_sm: TargetSm::Sm80,
-            direction: AttentionDirection::Forward,
+        let make_spec = |symbol: String,
+                         target_sm: TargetSm,
+                         direction: AttentionDirection,
+                         (block_q, block_kv, head_dim, value_dim, stages): (u32, u32, u32, u32, u32),
+                         (gqa_ratio, kv_splits, packed_heads): (u32, u32, u32),
+                         swizzle: SwizzleMode,
+                         surface: AttentionSurface| AttentionCodegenSpec {
+            symbol,
+            target_sm,
+            direction,
             dtype: MmaDType::Bf16,
-            block_q: 64,
-            block_kv: 64,
-            head_dim: 256,
-            value_dim: 256,
-            stages: 2,
+            block_q,
+            block_kv,
+            head_dim,
+            value_dim,
+            stages,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_cta_group_2: false,
             uses_pdl: false,
             mask: AttentionMask::Full,
             softcap: false,
-            gqa_ratio: 8,
-            swizzle: SwizzleMode::B128,
-            surface: AttentionSurface::default(),
-            kv_splits: 1,
-            packed_heads: 1,
+            gqa_ratio,
+            swizzle,
+            surface,
+            kv_splits,
+            packed_heads,
         };
         for sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
             for dir in [AttentionDirection::Forward, AttentionDirection::BackwardDkvDq] {
@@ -11886,20 +11892,20 @@ pub(crate) mod tests {
                     (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq) => (64, 64),
                     (_, _) => (64, 64),
                 };
-                let spec = AttentionCodegenSpec {
-                    symbol: format!("rime_attn_bits_any_{sm:?}_{dir:?}"),
-                    target_sm: sm,
-                    direction: dir,
-                    block_q,
-                    block_kv,
-                    surface: AttentionSurface {
+                let spec = make_spec(
+                    format!("rime_attn_bits_any_{sm:?}_{dir:?}"),
+                    sm,
+                    dir,
+                    (block_q, block_kv, 256, 256, 2),
+                    (8, 1, 1),
+                    SwizzleMode::B128,
+                    AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
                         spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
                         ..AttentionSurface::default()
                     },
-                    ..base_spec.clone()
-                };
+                );
                 let emitted = emit_attention_ptx(&spec).unwrap();
                 if sm == TargetSm::Sm103a && dir == AttentionDirection::BackwardDkvDq {
                     // With one query head per split the second key-gradient
@@ -11938,11 +11944,14 @@ pub(crate) mod tests {
             }
             for (kv_splits, page) in [(1, 64), (8, 64), (16, 64), (32, 1)] {
                 let stages = 2;
-                let fp8_paged = AttentionCodegenSpec {
-                    symbol: format!("rime_attn_fp8_kv_{sm:?}_sp{kv_splits}_st{stages}"),
-                    target_sm: sm,
-                    stages,
-                    surface: AttentionSurface {
+                let fp8_paged = make_spec(
+                    format!("rime_attn_fp8_kv_{sm:?}_sp{kv_splits}_st{stages}"),
+                    sm,
+                    AttentionDirection::Forward,
+                    (64, 64, 256, 256, stages),
+                    (8, kv_splits, 8),
+                    SwizzleMode::B128,
+                    AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
                         spans: (page > 1).then_some(KeySpans { runs: 1, ids: false, bits: true }),
@@ -11954,10 +11963,7 @@ pub(crate) mod tests {
                         }),
                         ..AttentionSurface::default()
                     },
-                    kv_splits,
-                    packed_heads: 8,
-                    ..base_spec.clone()
-                };
+                );
                 emit_attention_ptx(&fp8_paged)
                     .unwrap_or_else(|e| panic!("fp8 paged {sm:?} sp={kv_splits} st={stages}: {e}"));
                 if page == 1 {
@@ -11974,21 +11980,6 @@ pub(crate) mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid_3d,
             s32_bytes,
         };
-        let make_fwd = |symbol: String,
-                        target_sm: TargetSm,
-                        (head_dim, value_dim, stages): (u32, u32, u32),
-                        swizzle: SwizzleMode,
-                        surface: AttentionSurface| AttentionCodegenSpec {
-            symbol,
-            target_sm,
-            head_dim,
-            value_dim,
-            stages,
-            gqa_ratio: 1,
-            swizzle,
-            surface,
-            ..base_spec.clone()
-        };
         let fp8_e4m3_to_f64 = |b: u8| -> f64 {
             let sign = if (b & 0x80) != 0 { -1.0 } else { 1.0 };
             let exp = (b >> 3) & 0x0F;
@@ -12001,7 +11992,7 @@ pub(crate) mod tests {
         };
         for (hd, dv) in [(128u32, 64u32), (256u32, 256u32)] {
             for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
-                let stages = if hd == 256 && sm == TargetSm::Sm80 { 1 } else { 2 };
+                let block_kv = if hd == 256 && sm == TargetSm::Sm80 { 32 } else { 64 };
                 let surface = AttentionSurface {
                     layout: AttentionLayout::Bhsd,
                     heads: 1,
@@ -12013,7 +12004,15 @@ pub(crate) mod tests {
                     }),
                     ..AttentionSurface::default()
                 };
-                let spec = make_fwd(format!("rime_test_block32_{hd}_{dv}_{sm:?}"), sm, (hd, dv, stages), SwizzleMode::B128, surface);
+                let spec = make_spec(
+                    format!("rime_test_block32_{hd}_{dv}_{sm:?}"),
+                    sm,
+                    AttentionDirection::Forward,
+                    (64, block_kv, hd, dv, 2),
+                    (1, 1, 1),
+                    SwizzleMode::B128,
+                    surface,
+                );
                 let emitted = emit_attention_ptx(&spec)
                     .unwrap_or_else(|e| panic!("block32 {hd}x{dv} {sm:?}: {e}"));
                 let abi = &emitted.formal_abi;
@@ -12169,7 +12168,15 @@ pub(crate) mod tests {
                 }),
                 ..AttentionSurface::default()
             };
-            let spec = make_fwd("rime_test_sm120a_d96_unswizzled_prologue".into(), TargetSm::Sm120a, (d as u32, d as u32, 2), SwizzleMode::None, surface);
+            let spec = make_spec(
+                "rime_test_sm120a_d96_unswizzled_prologue".into(),
+                TargetSm::Sm120a,
+                AttentionDirection::Forward,
+                (64, 64, d as u32, d as u32, 2),
+                (1, 1, 1),
+                SwizzleMode::None,
+                surface,
+            );
             let emitted = emit_attention_ptx(&spec).expect("sm120a d96 unswizzled prologue must emit");
             let q_host: Vec<f32> = (0..sq * d)
                 .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 5) % 19) as f32 - 9.0) * 0.1)))

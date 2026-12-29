@@ -743,13 +743,14 @@ fn emit_d_row_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
     }
 }
 
-/// Emits branch-free overlapped 2-row (`%r_q_tok`, `%r_q_tok + 8`) statistics loads (`LSE`, `D`, and optional
-/// `lse_tail`) shared by Hopper WGMMA and Ampere/Ada/SM120 `mma.sync` backward: computes `%rd_off` once,
-/// issues all 4–6 predicated global loads back-to-back (`[%rd_ptr]` and `[%rd_ptr + 32]`), and normalizes
-/// absent `-inf` LSE only after every load is in flight (or defers normalization when `!normalize_now`).
-/// When `load_bases` is true (Hopper), reloads each pointer sequentially into `%rd_ptr` so only one 64-bit
-/// base register is live at a time under tight `setmaxnreg` budgets.
+/// Emits overlapped 2-row (`%r_q_tok`, `%r_q_tok + 8`) statistics loads (`LSE`, `D`, and optional
+/// `lse_tail`) shared by Hopper WGMMA and Ampere/Ada/SM120 `mma.sync` backward: guards the load block
+/// once on `%r_q_tok < %r_seq_q` (since `q_tok1 = q_tok + 8` is OOB whenever `q_tok` is, preventing
+/// `ptxas` from LICM-hoisting `ptr_lse`/`ptr_d_row`/`ptr_lse_tail` across WGMMA under Hopper's 232-reg
+/// budget), computes `%rd_off` once, issues all 4–6 global loads back-to-back (`[%rd_ptr]` and
+/// `[%rd_ptr + 32]`), and normalizes absent `-inf` LSE only after every load is in flight.
 fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, load_bases: bool, normalize_now: bool) {
+    let skip_lbl = format!("L_STATS_SKIP_{}", body.len());
     body.extend([
         "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
@@ -762,6 +763,7 @@ fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
     surface::emit_lse_tail_zero(body, spec, "1");
     body.extend([
         "setp.lt.u32 %p_in_row, %r_q_tok, %r_seq_q;".into(),
+        format!("@!%p_in_row bra {skip_lbl};"),
         "setp.lt.u32 %p_m2, %r_q_tok1, %r_seq_q;".into(),
     ]);
     surface::emit_stats_row_offset(body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
@@ -776,7 +778,7 @@ fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
             body.push(format!("add.u64 %rd_ptr, {base_reg}, %rd_off;"));
         }
         body.extend([
-            format!("@%p_in_row ld.global.f32 {dst0}, [%rd_ptr];"),
+            format!("ld.global.f32 {dst0}, [%rd_ptr];"),
             format!("@%p_m2 ld.global.f32 {dst1}, [%rd_ptr + 32];"),
         ]);
     };
@@ -791,6 +793,7 @@ fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
         emit_normalize_lse(body, "%f_lse0", "%p_in_row");
         emit_normalize_lse(body, "%f_lse1", "%p_m2");
     }
+    body.push(format!("{skip_lbl}:"));
 }
 
 /// Emits the turn of query tile `%r_q` of head `%r_bid_bh` at its partial (`takes_turns`): its counter `%rd_turn` (of
