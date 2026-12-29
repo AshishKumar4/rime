@@ -347,7 +347,7 @@ fn is_inlinable_row_norm_geometry(
     let elem_bytes = x_shape.element.bytes() as u64;
     if !slice_tail.is_multiple_of(cols)
         || !(cols.saturating_mul(elem_bytes)).is_multiple_of(4)
-        || !crate::fuse::warp_fold_unsplit_limit(parallel, cols, rows).is_some_and(|limit| cols <= limit)
+        || crate::fuse::warp_fold_unsplit_limit(parallel, cols, rows).is_none_or(|limit| cols > limit)
     {
         return false;
     }
