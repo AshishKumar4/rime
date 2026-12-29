@@ -7669,10 +7669,10 @@ fn build_blackwell_tcgen05_attn_kernel(
             emit_output_values(body, spec, "%rd_out", (None, chunk * 16), regs, "@%p_in_q ");
         }
     };
-    // Double-buffer `tcgen05.ld.x16` of `O` across `%f_o0..15` and dead `%f_s0..15` whenever the softmax
-    // warpgroup has >128 registers (1-CTA/SM 232r and 2-CTA pairs); keep 2-CTA/SM 128-reg kernels on
-    // single-bank `%f_o0..15` so epilogue liveness stays within 128 regs (0 B spill).
-    let double_buf_o = o_chunks >= 2 && registers.is_none_or(|(_, more)| more > 128);
+    // Double-buffer `tcgen05.ld.x16` of `O` across `%f_o0..15` and dead `%f_s0..15` on 1-CTA/SM and
+    // 2-CTA pair kernels; keep `two_cta_resident` (`minnctapersm = 2`) kernels on single-bank `%f_o0..15`
+    // so the entry/rejoin epilogue stays within the 128-reg two-CTA budget (0 B spill).
+    let double_buf_o = o_chunks >= 2 && !two_cta_resident;
     let post_release_chunks = if double_buf_o { 2 } else { 1 };
     let has_empty_o = !carried || skip_dead_warps;
     if !carried {
