@@ -990,7 +990,15 @@ fn collect_batched_trailing_outcomes(
         return;
     }
 
-    let mut add_forms: Vec<(ValueId, Dtype, ValueId, Vec<NodeId>, Vec<NodeId>, f64)> = Vec::new();
+    struct BatchedAddForm {
+        res_val: ValueId,
+        res_dt: Dtype,
+        out_val: ValueId,
+        nodes: Vec<NodeId>,
+        helpers: Vec<NodeId>,
+        saved_s: f64,
+    }
+    let mut add_forms: Vec<BatchedAddForm> = Vec::new();
     // Narrowed form: `Convert(Bf16/F16, cur_val + Convert(F32, res_narrow))`.
     if !index.is_graph_output(add_out)
         && let &[conv_id] = index.users_of(add_out)
@@ -1018,7 +1026,14 @@ fn collect_batched_trailing_outcomes(
             let mut helpers = stage.helpers.clone();
             helpers.push(widen_id);
             let extra_s = 2.0 * launch_s + cur_bytes.saturating_mul(4) as f64 / bw;
-            add_forms.push((res_narrow, res_sh.dtype, conv_out, nodes, helpers, stage.saved_s + extra_s));
+            add_forms.push(BatchedAddForm {
+                res_val: res_narrow,
+                res_dt: res_sh.dtype,
+                out_val: conv_out,
+                nodes,
+                helpers,
+                saved_s: stage.saved_s + extra_s,
+            });
         }
     }
     // FP32 form: `cur_val + other_f32`.
@@ -1026,10 +1041,17 @@ fn collect_batched_trailing_outcomes(
         let mut nodes = stage.nodes.clone();
         nodes.push(user_id);
         let extra_s = launch_s + cur_bytes.saturating_mul(2) as f64 / bw;
-        add_forms.push((other, Dtype::F32, add_out, nodes, stage.helpers.clone(), stage.saved_s + extra_s));
+        add_forms.push(BatchedAddForm {
+            res_val: other,
+            res_dt: Dtype::F32,
+            out_val: add_out,
+            nodes,
+            helpers: stage.helpers.clone(),
+            saved_s: stage.saved_s + extra_s,
+        });
     }
 
-    for (res_val, res_dt, out_val, nodes, helpers, saved_s) in add_forms {
+    for BatchedAddForm { res_val, res_dt, out_val, nodes, helpers, saved_s } in add_forms {
         let slot = SlotShape::bound(res_val, res_dt, res_dims.clone());
         match stage.epilogue {
             GemmEpilogue::Plain | GemmEpilogue::Bias => {
@@ -1081,21 +1103,16 @@ fn collect_batched_trailing_outcomes(
 
 /// True iff `op` is guaranteed to allocate a fresh, non-aliasing, writable materialized buffer
 /// (excluding parameters, constants, broadcasts, slices, composites, and opaque ops).
-const fn produces_fresh_writable_buffer(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Unary(_)
-            | Op::Binary(_)
-            | Op::Compare(_)
-            | Op::Select
-            | Op::Clamp
-            | Op::Convert
-            | Op::Transpose { .. }
-            | Op::Concatenate { .. }
-            | Op::Dot(_)
-            | Op::Reduce { .. }
-            | Op::Iota { .. }
-    )
+fn produces_fresh_writable_buffer(op: &Op) -> bool {
+    (!matches!(op, Op::Constant(_) | Op::Bitcast) && op.is_elementwise())
+        || matches!(
+            op,
+            Op::Transpose { .. }
+                | Op::Concatenate { .. }
+                | Op::Dot(_)
+                | Op::Reduce { .. }
+                | Op::Iota { .. }
+        )
 }
 
 /// If `node` can lower as a zero-copy buffer alias of one operand (`Reshape`, `Bitcast`,

@@ -1349,19 +1349,13 @@ mod tests {
         }
 
         // `rime.chained_gemm` declines `has_inplace_accumulator = true` cleanly.
+        let t64 = tensor(Dtype::Bf16, &[64, 64], false);
         let chained_inplace = RegionPlanRequest {
             composite_name: COMPOSITE_CHAINED_GEMM.into(),
             composite_version: 1,
             target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[64, 64], false),
-                tensor(Dtype::Bf16, &[64, 64], false),
-                tensor(Dtype::Bf16, &[64, 64], false),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[64, 64], false),
-                tensor(Dtype::Bf16, &[64, 64], false),
-            ],
+            operands: vec![t64.clone(); 3],
+            results: vec![t64; 2],
             attrs: Vec::new(),
             has_inplace_accumulator: true,
         };
