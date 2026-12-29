@@ -290,7 +290,7 @@ type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
 /// per-layer variants to a few dozen distinct entries per model/bucket.
 #[derive(Clone, Debug, Default)]
 pub struct Kernels {
-    nodes: Arc<Cache<Vec<u8>, Found, Error>>,
+    nodes: Arc<Cache<(Vec<u8>, bool), Found, Error>>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
 }
@@ -508,8 +508,11 @@ fn syrk_wanted(program: &Program, node: &Node) -> Option<Wanted> {
 }
 
 /// Whether an unbatched `Op::Dot` routed to `rime.syrk` is L2-resident and under-occupied so it
-/// should stay folded in `rime_loops`, matching `Stage4GemmPlan::dense_work` / `folded`.
-fn syrk_dot_folded(request: &RegionPlanRequest) -> bool {
+/// should stay folded in `rime_loops`, using the admitted launch tile directly from `rime-ptx`.
+fn syrk_dot_folded(
+    request: &RegionPlanRequest,
+    launch: rime_ptx::codegen::gemm::GemmLaunchPlan,
+) -> bool {
     let ([a], [out]) = (&request.operands[..], &request.results[..]) else {
         return false;
     };
@@ -521,10 +524,7 @@ fn syrk_dot_folded(request: &RegionPlanRequest) -> bool {
     };
     let m = out.dims[0];
     let k = if a.dims[0] == m { a.dims[1] } else { a.dims[0] };
-    let blackwell_dc = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(target_sm)
-        .is_ok_and(|f| matches!(f.family, rime_ptx::codegen::legalize::NvidiaIsaFamily::BlackwellTcgen05Tmem));
-    let tile = if blackwell_dc && m >= 128 { 128u64 } else { 64u64 };
-    let tiles = m.div_ceil(tile);
+    let tiles = m.div_ceil(u64::from(launch.tile_m));
     let blocks = tiles.saturating_mul(tiles + 1) / 2;
     let products = u128::from(m) * u128::from(m) * u128::from(k);
     let rereads = u64::try_from(products * (a.dtype.byte_width() as u128) * 2).unwrap_or(u64::MAX);
@@ -829,14 +829,12 @@ impl Kernel {
         if let Some(syrk) = syrk_wanted(program, node)
             && let Ok(request) = plan_request(syrk, (target, deterministic))?
         {
-            if syrk_dot_folded(&request) {
-                return Ok(Found::Loops);
-            }
             let key = request
                 .encode()
                 .map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-            if let found @ Found::Kernel(_) = kernels.nodes.get_or_build(key, move || Self::planned(request))? {
-                return Ok(found);
+            match kernels.nodes.get_or_build((key, true), move || Self::planned(request, true))? {
+                found @ (Found::Kernel(_) | Found::Loops) => return Ok(found),
+                Found::Nothing(_) => {}
             }
         }
         let Some(wanted) = wanted(program, node) else {
@@ -847,7 +845,7 @@ impl Kernel {
             Err(why) => return Ok(Found::Nothing(Some(why))),
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        kernels.nodes.get_or_build(key, move || Self::planned(request))
+        kernels.nodes.get_or_build((key, false), move || Self::planned(request, false))
     }
 
     /// Attempts to absorb a single-use `Convert(f32 -> bf16|f16)` directly into a plain `f32`-output
@@ -865,6 +863,7 @@ impl Kernel {
         let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
             return Ok(None);
         };
+        let fold_syrk = matches!(node.op, Op::Dot(_));
         let pick_wanted = |n: &Node| syrk_wanted(program, n).or_else(|| wanted(program, n));
         let Some(wide_wanted) = pick_wanted(node) else {
             return Ok(None);
@@ -872,9 +871,6 @@ impl Kernel {
         let Ok(wide_req) = plan_request(wide_wanted, (target, deterministic))? else {
             return Ok(None);
         };
-        if matches!(node.op, Op::Dot(_)) && wide_req.composite_name == COMPOSITE_SYRK && syrk_dot_folded(&wide_req) {
-            return Ok(None);
-        }
         let Some(narrow_wanted) = pick_wanted(&candidate) else {
             return Ok(None);
         };
@@ -895,7 +891,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(wide_plan)
-                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan)?
+                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan, fold_syrk)?
             {
                 return Ok(false);
             }
@@ -905,7 +901,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(narrow_plan)
-                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan)?
+                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan, fold_syrk)?
             {
                 return Ok(false);
             }
@@ -969,19 +965,24 @@ impl Kernel {
         request: &RegionPlanRequest,
         gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
         plan: &RegionPlanResponse,
+        fold_syrk: bool,
     ) -> Result<bool, Error> {
-        if request.composite_name == COMPOSITE_STAGE4_GEMM
-            && let Some(tile) = gemm_launch
-        {
+        let Some(tile) = gemm_launch else {
+            return Ok(false);
+        };
+        if request.composite_name == COMPOSITE_STAGE4_GEMM {
             let product = Stage4GemmPlan::decode(&plan.backend_config)
                 .map_err(|why| Error::internal(format!("{}: {why}", request.composite_name)))?;
             return Ok(folded(&product.dense_work(tile), request));
+        }
+        if fold_syrk && request.composite_name == COMPOSITE_SYRK {
+            return Ok(syrk_dot_folded(request, tile));
         }
         Ok(false)
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.
-    fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
+    fn planned(request: RegionPlanRequest, fold_syrk: bool) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let admitted = plan_region_standalone_with_output_dims(&request)
@@ -994,7 +995,7 @@ impl Kernel {
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        if Self::is_folded(&request, gemm_launch, &plan)? {
+        if Self::is_folded(&request, gemm_launch, &plan, fold_syrk)? {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;

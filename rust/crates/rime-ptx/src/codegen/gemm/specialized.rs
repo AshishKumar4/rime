@@ -384,6 +384,29 @@ fn finish_spec_kernel(
     }
 }
 
+fn emit_spec_prologue_tail(
+    body: &mut Vec<String>,
+    cfg: &SpecContract,
+    staging: &Staging,
+    emit_prologue: impl FnOnce(&mut Vec<String>, &Staging),
+) {
+    let plan = cfg.plan;
+    body.push(cfg.banner.into());
+    if cfg.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    emit_prologue(body, staging);
+    staging.emit_setup(body);
+    if let Some(batch) = cfg.batch_coord {
+        staging.emit_batch(body, batch, &["%r_M", cfg.b_row_lims[0].as_str()]);
+    }
+    body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
+    body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
+    body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
+    body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {};", plan.tile_n));
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+}
+
 /// Shared Blackwell `tcgen05` 1-CTA tile-contraction harness for SYRK, Chained, and Batched GEMMs.
 #[allow(clippy::too_many_arguments)]
 fn build_spec_blackwell(
@@ -435,20 +458,7 @@ fn build_spec_blackwell(
 
     let mut body = Vec::with_capacity(300);
     let mut drained = 0;
-    body.push(cfg.banner.into());
-    if cfg.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    emit_prologue(&mut body, &staging);
-    staging.emit_setup(&mut body);
-    if let Some(batch) = cfg.batch_coord {
-        staging.emit_batch(&mut body, batch, &["%r_M", cfg.b_row_lims[0].as_str()]);
-    }
-    body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
-    body.push(format!("mul.lo.u32 %r_arow, %r_mt, {tile_m};"));
-    body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {tile_n};"));
-    body.push("mov.u32 %r_tid, %tid.x;".into());
+    emit_spec_prologue_tail(&mut body, cfg, &staging, emit_prologue);
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
@@ -634,20 +644,7 @@ fn build_spec_hopper(
     let n_groups = tile_n / 8;
 
     let mut body = Vec::with_capacity(300);
-    body.push(cfg.banner.into());
-    if cfg.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    emit_prologue(&mut body, &staging);
-    staging.emit_setup(&mut body);
-    if let Some(batch) = cfg.batch_coord {
-        staging.emit_batch(&mut body, batch, &["%r_M", cfg.b_row_lims[0].as_str()]);
-    }
-    body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
-    body.push(format!("mul.lo.u32 %r_arow, %r_mt, {tile_m};"));
-    body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {tile_n};"));
-    body.push("mov.u32 %r_tid, %tid.x;".into());
+    emit_spec_prologue_tail(&mut body, cfg, &staging, emit_prologue);
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
@@ -1263,25 +1260,16 @@ pub fn plan_syrk_with_facts(
     ]);
 
     let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases,
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
+        param_roles, scalar_rules, arg_specs, ret_specs,
+        scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1], required_cluster: [1, 1, 1],
         grid_rules: [
             GridDimRule::CeilDivArgDim { arg: 0, dim: m_dim, div: tile, mul: 1 },
             GridDimRule::CeilDivArgDim { arg: 0, dim: m_dim, div: tile, mul: 1 },
             if batched { GridDimRule::EqArgDim { arg: 0, dim: 0 } } else { GridDimRule::Fixed(1) },
         ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations,
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
+        smem_bytes: plan.smem_bytes, subbyte_fp4: false, tma_expectations,
+        starts: Default::default(), ptx_blake3: [0u8; 32],
     };
 
     Ok(planned_spec_kernel(

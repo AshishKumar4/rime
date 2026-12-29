@@ -124,25 +124,12 @@ impl Stage4GemmExtPlan {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let spec = match &self.kind {
             Stage4GemmExtKind::Syrk {
-                dtype,
-                output_dtype,
-                batch,
-                m,
-                k,
-                a_km,
-                accumulate,
-                requested_tile,
+                dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
             } => Stage4GemmExtSpec::Syrk(SyrkSpec {
                 target_sm: self.target_sm,
-                dtype: *dtype,
-                output_dtype: *output_dtype,
-                batch: *batch,
-                m: *m,
-                k: *k,
-                a_km: *a_km,
-                accumulate: *accumulate,
-                uses_pdl: self.uses_pdl,
-                requested_tile: *requested_tile,
+                dtype: *dtype, output_dtype: *output_dtype, batch: *batch,
+                m: *m, k: *k, a_km: *a_km, accumulate: *accumulate,
+                uses_pdl: self.uses_pdl, requested_tile: *requested_tile,
             }),
             Stage4GemmExtKind::ChainedGemm {
                 dtype,
@@ -221,14 +208,7 @@ impl Stage4GemmExtPlan {
         write_wire(&mut out, &self.uses_pdl)?;
         match &self.kind {
             Stage4GemmExtKind::Syrk {
-                dtype,
-                output_dtype,
-                batch,
-                m,
-                k,
-                a_km,
-                accumulate,
-                requested_tile,
+                dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
             } => {
                 out.push(TAG_SYRK);
                 write_wire(&mut out, dtype)?;
@@ -315,14 +295,7 @@ impl Stage4GemmExtPlan {
                     (false, None)
                 };
                 Stage4GemmExtKind::Syrk {
-                    dtype,
-                    output_dtype,
-                    batch,
-                    m,
-                    k,
-                    a_km,
-                    accumulate,
-                    requested_tile,
+                    dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
                 }
             }
             TAG_CHAINED_GEMM => {
@@ -552,14 +525,7 @@ fn build_plan(
                 return Ok(Err("rime.syrk dimensions exceed u32 or are zero".into()));
             };
             Stage4GemmExtKind::Syrk {
-                dtype,
-                output_dtype,
-                batch,
-                m,
-                k,
-                a_km,
-                accumulate,
-                requested_tile,
+                dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
             }
         }
         COMPOSITE_CHAINED_GEMM => {
@@ -815,7 +781,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Vec::new()
     };
     let backend_config = plan.encode()?;
-    finalize_stage4_plan_abi(
+    let mut res = finalize_stage4_plan_abi(
         req,
         target_sm,
         &planned.formal_abi,
@@ -826,7 +792,9 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         b"rime.xla.plan.stage4_gemm_ext.v1",
         plan.composite_name(),
         results_optional,
-    )
+    )?;
+    res.gemm_launch = planned.launch_plan;
+    Ok(res)
 }
 
 pub fn compile_stage4_gemm_ext_kernel(
@@ -1143,21 +1111,24 @@ mod tests {
             assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
         }
 
-        // Legacy RXE4 tag 4 wire compatibility: decode an independently assembled prior-format
-        // payload (no layout trailer, `accumulate=true`, `accurate=false`) and confirm the encoder
-        // emits identical bytes for default `mk x nk`, appends 1 packed layout byte for non-default
-        // layouts, and rejects non-canonical 0x00 and invalid > 0x03 trailers.
-        let mut prior_bytes = write_plan_header(MAGIC_STAGE4_GEMM_EXT_PLAN, TargetSm::Sm103a, 232_448, 160);
-        write_wire(&mut prior_bytes, &false).unwrap(); // uses_pdl = false
-        prior_bytes.push(TAG_BATCHED_GEMM);
-        write_wire(&mut prior_bytes, &MmaDType::Bf16).unwrap();
-        write_wire(&mut prior_bytes, &GemmOutputDType::F32).unwrap();
-        write_wire(&mut prior_bytes, &GemmEpilogue::Plain).unwrap();
-        for dim in [2u32, 64, 64, 64] {
-            write_wire(&mut prior_bytes, &dim).unwrap();
-        }
-        write_wire(&mut prior_bytes, &true).unwrap(); // accumulate = true
-        write_wire(&mut prior_bytes, &false).unwrap(); // accurate = false
+        // Legacy RXE4 tag 4 wire compatibility: frozen byte literal (magic "RXE4", ABI v6,
+        // Sm103a=1031, smem=232448, sm_count=160, uses_pdl=0, tag=4, Bf16=0, F32=0, Plain=0,
+        // B=2, M=64, N=64, K=64, accumulate=1, accurate=0) so header/tag/discriminant drift fails.
+        const PRIOR_BATCHED_BYTES: &[u8] = &[
+            b'R', b'X', b'E', b'4',
+            6, 0, 0, 0,             // RIME_XLA_ABI_VERSION = 6
+            0x07, 0x04,             // TargetSm::Sm103a = 1031
+            0x00, 0x8c, 0x03, 0x00, // max_smem_bytes = 232_448
+            0xa0, 0x00, 0x00, 0x00, // sm_count = 160
+            0,                      // uses_pdl = false
+            4,                      // TAG_BATCHED_GEMM = 4
+            0, 0, 0,                // Bf16=0, F32=0, Plain=0
+            2, 0, 0, 0,             // batch = 2
+            64, 0, 0, 0,            // m = 64
+            64, 0, 0, 0,            // n = 64
+            64, 0, 0, 0,            // k = 64
+            1, 0,                   // accumulate = true, accurate = false
+        ];
 
         let mk_nk = Stage4GemmExtPlan {
             target_sm: TargetSm::Sm103a,
@@ -1178,19 +1149,19 @@ mod tests {
                 accurate: false,
             },
         };
-        assert_eq!(Stage4GemmExtPlan::decode(&prior_bytes).unwrap(), mk_nk);
-        assert_eq!(mk_nk.encode().unwrap(), prior_bytes);
+        assert_eq!(Stage4GemmExtPlan::decode(PRIOR_BATCHED_BYTES).unwrap(), mk_nk);
+        assert_eq!(mk_nk.encode().unwrap().as_slice(), PRIOR_BATCHED_BYTES);
         let mut km_kn = mk_nk;
         if let Stage4GemmExtKind::BatchedGemm { ref mut a_km, ref mut b_kn, .. } = km_kn.kind {
             *a_km = true;
             *b_kn = true;
         }
         let trailer_bytes = km_kn.encode().unwrap();
-        assert_eq!(trailer_bytes.len(), prior_bytes.len() + 1);
+        assert_eq!(trailer_bytes.len(), PRIOR_BATCHED_BYTES.len() + 1);
         assert_eq!(*trailer_bytes.last().unwrap(), 0x03);
         assert_eq!(Stage4GemmExtPlan::decode(&trailer_bytes).unwrap(), km_kn);
         for bad_trailer in [0x00u8, 0x04u8] {
-            let mut bad_wire = prior_bytes.clone();
+            let mut bad_wire = PRIOR_BATCHED_BYTES.to_vec();
             bad_wire.push(bad_trailer);
             assert!(
                 Stage4GemmExtPlan::decode(&bad_wire).is_err(),
@@ -1198,16 +1169,21 @@ mod tests {
             );
         }
 
-        // Batched & K-major `rime.syrk` planning, compilation, and RXE4 tag 2 legacy compatibility.
-        let mut syrk_prior = write_plan_header(MAGIC_STAGE4_GEMM_EXT_PLAN, TargetSm::Sm103a, 232_448, 160);
-        write_wire(&mut syrk_prior, &false).unwrap();
-        syrk_prior.push(TAG_SYRK);
-        write_wire(&mut syrk_prior, &MmaDType::Bf16).unwrap();
-        write_wire(&mut syrk_prior, &GemmOutputDType::F32).unwrap();
-        write_wire(&mut syrk_prior, &128u32).unwrap();
-        write_wire(&mut syrk_prior, &64u32).unwrap();
-        write_wire(&mut syrk_prior, &true).unwrap();
-        write_wire(&mut syrk_prior, &0u32).unwrap();
+        // Batched & K-major `rime.syrk` planning, compilation, and frozen RXE4 tag 2 literal fixture.
+        const PRIOR_SYRK_BYTES: &[u8] = &[
+            b'R', b'X', b'E', b'4',
+            6, 0, 0, 0,             // RIME_XLA_ABI_VERSION = 6
+            0x07, 0x04,             // TargetSm::Sm103a = 1031
+            0x00, 0x8c, 0x03, 0x00, // max_smem_bytes = 232_448
+            0xa0, 0x00, 0x00, 0x00, // sm_count = 160
+            0,                      // uses_pdl = false
+            2,                      // TAG_SYRK = 2
+            0, 0,                   // Bf16=0, F32=0
+            128, 0, 0, 0,           // m = 128
+            64, 0, 0, 0,            // k = 64
+            1,                      // accumulate = true
+            0, 0, 0, 0,             // requested_tile = 0
+        ];
 
         let syrk_2d_mk = Stage4GemmExtPlan {
             target_sm: TargetSm::Sm103a,
@@ -1215,18 +1191,12 @@ mod tests {
             sm_count: 160,
             uses_pdl: false,
             kind: Stage4GemmExtKind::Syrk {
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::F32,
-                batch: None,
-                m: 128,
-                k: 64,
-                a_km: false,
-                accumulate: true,
-                requested_tile: 0,
+                dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::F32, batch: None,
+                m: 128, k: 64, a_km: false, accumulate: true, requested_tile: 0,
             },
         };
-        assert_eq!(Stage4GemmExtPlan::decode(&syrk_prior).unwrap(), syrk_2d_mk);
-        assert_eq!(syrk_2d_mk.encode().unwrap(), syrk_prior);
+        assert_eq!(Stage4GemmExtPlan::decode(PRIOR_SYRK_BYTES).unwrap(), syrk_2d_mk);
+        assert_eq!(syrk_2d_mk.encode().unwrap().as_slice(), PRIOR_SYRK_BYTES);
 
         for (batch, a_km, want_flag, extra_len) in [
             (None, true, 0x01u8, 1usize),
@@ -1239,12 +1209,12 @@ mod tests {
                 *km = a_km;
             }
             let encoded = p.encode().unwrap();
-            assert_eq!(encoded.len(), syrk_prior.len() + extra_len);
-            assert_eq!(encoded[syrk_prior.len()], want_flag);
+            assert_eq!(encoded.len(), PRIOR_SYRK_BYTES.len() + extra_len);
+            assert_eq!(encoded[PRIOR_SYRK_BYTES.len()], want_flag);
             assert_eq!(Stage4GemmExtPlan::decode(&encoded).unwrap(), p);
         }
         for bad_trailer in [0x00u8, 0x04u8] {
-            let mut bad_wire = syrk_prior.clone();
+            let mut bad_wire = PRIOR_SYRK_BYTES.to_vec();
             bad_wire.push(bad_trailer);
             assert!(Stage4GemmExtPlan::decode(&bad_wire).is_err());
         }

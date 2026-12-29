@@ -810,6 +810,8 @@ const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
 /// held ones').
 const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("score_tape", false),
+    opt_bool("key_tape", false),
+    opt_bool("query_tape", false),
     opt_f64("q_scale", 1.0),
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -835,6 +837,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
 /// own write (`has_own`, `F32 [Hv, Dk]` after the decays; `ChunkRecurrenceBwdSpec::own`).
 const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     opt_bool("score_tape", false),
+    opt_bool("query_tape", false),
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
@@ -858,6 +861,7 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
 const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("delta_rule", true),
+    opt_bool("key_tape", false),
     opt_bool("has_write_gate", false),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
@@ -873,8 +877,21 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-/// The WY launch's and its backward's attributes: the chunked forward's and whether the correction reads along
-/// reads of its own (`has_reads`, its operand after the decays).
+/// The forward WY launch's attributes (`rime.recurrence_chunk_wu`).
+const RECURRENCE_CHUNK_WU_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    opt_bool("has_state_in", false),
+    opt_bool("has_state_out", false),
+    opt_u32("requested_chunk_size", 0),
+    opt_u32("requested_value_block", 0),
+    opt_bool("has_chunks", false),
+    opt_bool("has_reads", false),
+    opt_bool("key_tape", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+/// The WY backward launch's attributes (`rime.recurrence_chunk_wu_bwd`).
 const RECURRENCE_CHUNK_WY_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
@@ -1658,7 +1675,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_WU,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_WY_ATTRS,
+        attrs: RECURRENCE_CHUNK_WU_ATTRS,
         operands: &[
             req_slot("k"),
             req_slot("v"),
@@ -1667,7 +1684,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("reads", "has_reads"),
             opt_slot("chunks", "has_chunks"),
         ],
-        results: &[req_slot("w"), req_slot("u"), req_slot("inverse")],
+        results: &[req_slot("w"), req_slot("u"), req_slot("inverse"), opt_slot("kg", "key_tape")],
     },
     CompositeSchema {
         name: COMPOSITE_RECURRENCE_CHUNK_H,
@@ -1707,7 +1724,11 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("own", "has_own"),
             opt_slot("chunks", "has_chunks"),
         ],
-        results: &[req_slot("out"), opt_slot("scores", "score_tape")],
+        results: &[
+            req_slot("out"),
+            opt_slot("scores", "score_tape"),
+            opt_slot("qg", "query_tape"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
