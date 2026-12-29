@@ -448,6 +448,44 @@ struct StepStripe {
     registers: u32,
 }
 
+/// Stages `q[0..dk]`, `k[0..dk]`, and optional `exp2(g[0..dk])` into `StepSmemLayout` SMEM.
+#[allow(clippy::too_many_arguments)]
+fn emit_stage_qkg_smem(
+    body: &mut Vec<String>,
+    label: &str,
+    init_idx: &str,
+    dk: u32,
+    threads: u32,
+    io_dtype: ReductionIoDType,
+    decay: DecayKind,
+    layout: StepSmemLayout,
+    ex2: &str,
+) {
+    let elem_bytes = io_dtype.element_bytes();
+    body.push(format!("mov.u32 %r_i, {init_idx};"));
+    body.push(format!("{label}:"));
+    body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
+    body.push(format!("@%p_done bra {label}E;"));
+    body.push(format!("mul.wide.u32 %rd_off, %r_i, {elem_bytes};"));
+    body.push("add.u64 %rd_ptr, %rd_qrow, %rd_off;".into());
+    emit_scalar_load_to_f32(body, "%f_qv", "%rd_ptr", io_dtype);
+    body.push("add.u64 %rd_ptr, %rd_krow, %rd_off;".into());
+    emit_scalar_load_to_f32(body, "%f_kv", "%rd_ptr", io_dtype);
+    body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+    body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", layout.q_off as i32)));
+    body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", layout.k_off as i32)));
+    if matches!(decay, DecayKind::PerKeyDim) {
+        body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_grow, %rd_off;".into());
+        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+        body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", layout.g_off as i32)));
+    }
+    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
+    body.push(format!("bra {label};"));
+    body.push(format!("{label}E:"));
+}
+
 fn offset_expr(base: &str, byte_off: i32) -> String {
     debug_assert!(byte_off >= 0);
     if byte_off == 0 {
@@ -702,7 +740,6 @@ fn emit_recurrence_step_core(
     let heads = req.num_heads;
     let vec4 = dv.is_multiple_of(4);
     let layout = derive_step_smem_layout(false, req.decay, req.delta_rule, dk, dv)?;
-    let StepSmemLayout { q_off, k_off, g_off, .. } = layout;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let mut body = Vec::with_capacity(320);
@@ -882,28 +919,7 @@ fn emit_recurrence_step_core(
         body.push("ld.global.f32 %f_skip, [%rd_ptr];".into());
     }
 
-    body.push("mov.u32 %r_i, %r_local;".into());
-    body.push("L_STAGE_QK:".into());
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
-    body.push("@%p_done bra L_STAGE_QKE;".into());
-    body.push(format!("mul.wide.u32 %rd_off, %r_i, {elem_bytes};"));
-    body.push("add.u64 %rd_ptr, %rd_qrow, %rd_off;".into());
-    emit_scalar_load_to_f32(&mut body, "%f_qv", "%rd_ptr", spec.io_dtype);
-    body.push("add.u64 %rd_ptr, %rd_krow, %rd_off;".into());
-    emit_scalar_load_to_f32(&mut body, "%f_kv", "%rd_ptr", spec.io_dtype);
-    body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-    body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", q_off as i32)));
-    body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", k_off as i32)));
-    if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_grow, %rd_off;".into());
-        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", g_off as i32)));
-    }
-    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-    body.push("bra L_STAGE_QK;".into());
-    body.push("L_STAGE_QKE:".into());
+    emit_stage_qkg_smem(&mut body, "L_STAGE_QK", "%r_local", dk, threads, spec.io_dtype, req.decay, layout, ex2);
     body.push("bar.sync 0;".into());
 
     // Resolve state-in / state-out pointers (direct `[b, h]` or slot-indirected `[slot, h]`).
@@ -1366,8 +1382,8 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     let dk = req.key_dim;
     let dv = req.value_dim;
     let heads = req.num_heads;
-    let StepSmemLayout { q_off, k_off, g_off, do_off, v_off, u_off, .. } =
-        derive_step_smem_layout(true, req.decay, req.delta_rule, dk, dv)?;
+    let bwd_layout = derive_step_smem_layout(true, req.decay, req.delta_rule, dk, dv)?;
+    let StepSmemLayout { q_off, k_off, g_off, do_off, v_off, u_off, .. } = bwd_layout;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let state_elems = dk * dv;
 
@@ -1499,28 +1515,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     }
 
     // Stage `q[t]`, `k[t]`, `exp2(g[t])`, `dO[t]`, `v[t]` into SMEM (+ accumulate `d_skip += dO * v`).
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push("L_SQK:".into());
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
-    body.push("@%p_done bra L_SQKE;".into());
-    body.push(format!("mul.wide.u32 %rd_off, %r_i, {elem_bytes};"));
-    body.push("add.u64 %rd_ptr, %rd_qrow, %rd_off;".into());
-    emit_scalar_load_to_f32(&mut body, "%f_qv", "%rd_ptr", spec.io_dtype);
-    body.push("add.u64 %rd_ptr, %rd_krow, %rd_off;".into());
-    emit_scalar_load_to_f32(&mut body, "%f_kv", "%rd_ptr", spec.io_dtype);
-    body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-    body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", q_off as i32)));
-    body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", k_off as i32)));
-    if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_grow, %rd_off;".into());
-        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", g_off as i32)));
-    }
-    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-    body.push("bra L_SQK;".into());
-    body.push("L_SQKE:".into());
+    emit_stage_qkg_smem(&mut body, "L_SQK", "%r_tid", dk, threads, spec.io_dtype, req.decay, bwd_layout, ex2);
 
     body.push("mov.u32 %r_j, %r_tid;".into());
     body.push("L_SDO:".into());

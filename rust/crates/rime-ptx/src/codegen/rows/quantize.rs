@@ -196,6 +196,79 @@ pub(crate) const fn block_quantize_per_row_46_legal(
         && group_blocks == 1
 }
 
+/// Shared `BlockQuantize` entry header (`uses_pdl` wait + `p_x` + optional `p_live`).
+fn emit_bq_entry_x_and_live(body: &mut Vec<String>, banner: &str, spec: BlockQuantizeSpec) {
+    body.push(banner.into());
+    if spec.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    body.push("ld.param.u64 %rd_x0, [p_x]; cvta.to.global.u64 %rd_x0, %rd_x0;".into());
+    if spec.has_live {
+        body.push("ld.param.u64 %rd_live, [p_live]; cvta.to.global.u64 %rd_live, %rd_live;".into());
+        body.push("ld.global.s32 %r_live, [%rd_live]; max.s32 %r_live, %r_live, 0;".into());
+    }
+}
+
+/// Shared `BlockQuantize` multi-part prologue lane loader from `x_base[row, p*cols + col]`.
+fn emit_load_bq_prologue_lanes(
+    body: &mut Vec<String>,
+    x_base: &str,
+    row_reg: &str,
+    col_reg: &str,
+    parts: u32,
+    spec: BlockQuantizeSpec,
+    lane_regs: &[&str],
+) {
+    let elem_bytes = spec.io_dtype.element_bytes();
+    body.push(format!("mul.wide.u32 %rd_el, {row_reg}, %r_cols;"));
+    if parts > 1 {
+        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {parts};"));
+    }
+    body.push(format!("cvt.u64.u32 %rd_tmp, {col_reg}; add.u64 %rd_el, %rd_el, %rd_tmp;"));
+    body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, {x_base}, %rd_off;"));
+    if parts > 1 {
+        body.push(format!("mul.wide.u32 %rd_pstep, %r_cols, {elem_bytes};"));
+    }
+    for (p, &lreg) in lane_regs.iter().take(parts as usize).enumerate() {
+        if p > 0 {
+            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
+        }
+        emit_scalar_load_to_f32(body, lreg, "%rd_ptr", spec.io_dtype);
+        if let Some(rt) = spec.rounded_to {
+            emit_round_to_io_f32(body, lreg, rt);
+        }
+    }
+}
+
+/// Shared `BlockQuantize` exit epilogue (`L_exit` + optional PDL release + `ret`).
+fn emit_bq_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
+    body.push("L_exit:".into());
+    if uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+}
+
+fn finalize_bq_kernel(
+    facts: NvidiaTargetFacts,
+    planned: PlannedRowKernel,
+    kernel_name: String,
+    has_smem: bool,
+    reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    finalize_planned_row_kernel(
+        Emitter::BlockQuantize,
+        facts,
+        planned,
+        kernel_name,
+        has_smem.then(|| "smem_bq".into()),
+        reg_decls,
+        body,
+    )
+}
+
 /// Emits OCP MXFP8 scale computation from `%r_peak` and scales `val_reg` into `%f_sc`.
 fn emit_mxfp8_scale_and_mul(body: &mut Vec<String>, val_reg: &str) {
     emit_mxfp8_scale_from_peak(
@@ -1033,24 +1106,7 @@ pub fn emit_block_quantize_ptx_with_options(
                     body.push(format!("setp.lt.u32 %p_live, {row_coord}, %r_live;"));
                     body.push(format!("@!%p_live bra L_{lbl_pfx}_after_pro_load;"));
                 }
-                body.push(format!("mul.wide.u32 %rd_el, {row_coord}, %r_cols;"));
-                if parts > 1 {
-                    body.push(format!("mul.lo.u64 %rd_el, %rd_el, {parts};"));
-                }
-                body.push(format!("cvt.u64.u32 %rd_tmp, {col_coord}; add.u64 %rd_el, %rd_el, %rd_tmp;"));
-                body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
-                if parts > 1 {
-                    body.push(format!("mul.wide.u32 %rd_pstep, %r_cols, {elem_bytes};"));
-                }
-                for (p, &lreg) in lane_regs.iter().take(parts as usize).enumerate() {
-                    if p > 0 {
-                        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
-                    }
-                    emit_scalar_load_to_f32(body, lreg, "%rd_ptr", spec.io_dtype);
-                    if let Some(rt) = spec.rounded_to {
-                        emit_round_to_io_f32(body, lreg, rt);
-                    }
-                }
+                emit_load_bq_prologue_lanes(body, "%rd_x", row_coord, col_coord, parts, spec, &lane_regs);
                 if spec.has_live {
                     body.push(format!("L_{lbl_pfx}_after_pro_load:"));
                 }
@@ -1475,12 +1531,7 @@ pub fn emit_block_quantize_ptx_with_options(
         body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
     }
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
 
     let mut bq_f32_regs = vec![
         "%f_val", "%f_g", "%f_u", "%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3", "%f_act", "%f_sig_tmp",
@@ -1539,15 +1590,7 @@ pub fn emit_block_quantize_ptx_with_options(
         }
     }
 
-    finalize_planned_row_kernel(
-        Emitter::BlockQuantize,
-        facts,
-        planned,
-        kernel_name,
-        (tiled_tr || group_blocks > 1).then(|| "smem_bq".into()),
-        reg_decls,
-        body,
-    )
+    finalize_bq_kernel(facts, planned, kernel_name, tiled_tr || group_blocks > 1, reg_decls, body)
 }
 
 /// Emits single-CTA-per-row NVFP4 quantization with per-row `amax / 1536` outer scale and
@@ -1606,15 +1649,7 @@ fn emit_block_quantize_per_row_46_ptx(
     );
 
     let mut body = Vec::with_capacity(384);
-    body.push("// Stage 4 per-row 4/6 MAE NVFP4 block quantization".into());
-    if spec.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    body.push("ld.param.u64 %rd_x0, [p_x]; cvta.to.global.u64 %rd_x0, %rd_x0;".into());
-    if spec.has_live {
-        body.push("ld.param.u64 %rd_live, [p_live]; cvta.to.global.u64 %rd_live, %rd_live;".into());
-        body.push("ld.global.s32 %r_live, [%rd_live]; max.s32 %r_live, %r_live, 0;".into());
-    }
+    emit_bq_entry_x_and_live(&mut body, "// Stage 4 per-row 4/6 MAE NVFP4 block quantization", spec);
     if let Some(prog) = opts.prologue
         && !prog.sides().is_empty()
     {
@@ -1648,24 +1683,7 @@ fn emit_block_quantize_per_row_46_ptx(
                 body.push("setp.lt.u32 %p_live, %r_row, %r_live;".into());
                 body.push(format!("@!%p_live bra L_pro_ld_{tag};"));
             }
-            body.push("mul.wide.u32 %rd_el, %r_row, %r_cols;".into());
-            if parts > 1 {
-                body.push(format!("mul.lo.u64 %rd_el, %rd_el, {parts};"));
-            }
-            body.push("cvt.u64.u32 %rd_tmp, %r_col; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
-            body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x0, %rd_off;"));
-            if parts > 1 {
-                body.push(format!("mul.wide.u32 %rd_pstep, %r_cols, {elem_bytes};"));
-            }
-            for (p, &lreg) in lane_regs.iter().take(parts as usize).enumerate() {
-                if p > 0 {
-                    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
-                }
-                emit_scalar_load_to_f32(body, lreg, "%rd_ptr", spec.io_dtype);
-                if let Some(rt) = spec.rounded_to {
-                    emit_round_to_io_f32(body, lreg, rt);
-                }
-            }
+            emit_load_bq_prologue_lanes(body, "%rd_x0", "%r_row", "%r_col", parts, spec, &lane_regs);
             if spec.has_live {
                 body.push(format!("L_pro_ld_{tag}:"));
             }
@@ -1851,12 +1869,7 @@ fn emit_block_quantize_per_row_46_ptx(
     body.push("L_P2_NEXT:".into());
     body.push(format!("add.u64 %rd_base, %rd_base, {threads}; bra L_P2;"));
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -1899,15 +1912,7 @@ fn emit_block_quantize_per_row_46_ptx(
         ),
     ];
 
-    finalize_planned_row_kernel(
-        Emitter::BlockQuantize,
-        facts,
-        planned,
-        kernel_name,
-        Some("smem_bq".into()),
-        reg_decls,
-        body,
-    )
+    finalize_bq_kernel(facts, planned, kernel_name, true, reg_decls, body)
 }
 
 /// Single-read dual-orientation MXFP8 quantization (`[32×32]` padded SMEM, 0 bank conflicts, 1 barrier):
@@ -1941,15 +1946,11 @@ fn emit_block_quantize_dual_ptx(
     );
 
     let mut body = Vec::with_capacity(384);
-    body.push("// Stage 4 single-read dual-orientation [32x32] MXFP8 quantization (padded SMEM, 0 bank conflicts)".into());
-    if spec.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    body.push("ld.param.u64 %rd_x0, [p_x]; cvta.to.global.u64 %rd_x0, %rd_x0;".into());
-    if spec.has_live {
-        body.push("ld.param.u64 %rd_live, [p_live]; cvta.to.global.u64 %rd_live, %rd_live;".into());
-        body.push("ld.global.s32 %r_live, [%rd_live]; max.s32 %r_live, %r_live, 0;".into());
-    }
+    emit_bq_entry_x_and_live(
+        &mut body,
+        "// Stage 4 single-read dual-orientation [32x32] MXFP8 quantization (padded SMEM, 0 bank conflicts)",
+        spec,
+    );
     body.push("ld.param.u64 %rd_cr0, [p_codes_r]; cvta.to.global.u64 %rd_cr0, %rd_cr0;".into());
     body.push("ld.param.u64 %rd_sr0, [p_scales_r]; cvta.to.global.u64 %rd_sr0, %rd_sr0;".into());
     body.push("ld.param.u64 %rd_cc0, [p_codes_c]; cvta.to.global.u64 %rd_cc0, %rd_cc0;".into());
@@ -2143,12 +2144,7 @@ fn emit_block_quantize_dual_ptx(
         body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
     }
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_inv", "%f_sc"]),
@@ -2166,15 +2162,7 @@ fn emit_block_quantize_dual_ptx(
         ReductionIoDType::F32 => {}
     }
 
-    finalize_planned_row_kernel(
-        Emitter::BlockQuantize,
-        facts,
-        planned,
-        kernel_name,
-        Some("smem_bq".into()),
-        reg_decls,
-        body,
-    )
+    finalize_bq_kernel(facts, planned, kernel_name, true, reg_decls, body)
 }
 
 /// Score activation for `rime.router` (`RouterOptions::score_function`).
@@ -3283,12 +3271,7 @@ pub fn emit_router_ptx_with_options(
         body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_kw;"));
     }
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
 
     let mut f32_regs = vec![
         "%f_acc", "%f_v", "%f_ok_c", "%f_rmax", "%f_rsum", "%f_inv", "%f_shfl", "%f_wacc",
@@ -3862,12 +3845,7 @@ pub fn emit_gather_row_ptx_with_facts(
         body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_dw;"));
     }
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_w", "%f_sum", "%f_shfl", "%f_wacc"]),

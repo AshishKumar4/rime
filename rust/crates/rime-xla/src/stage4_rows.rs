@@ -1332,16 +1332,8 @@ impl Stage4RowsPlan {
                 }
             }
             Self::BlockQuantize {
-                spec,
-                tensor_scale_bits,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                per_row_46_mae,
-                row_width_hint,
+                spec, tensor_scale_bits, prologue, input_parts, decoded_dtype,
+                kept_dtype, scale_group_blocks, slices, per_row_46_mae, row_width_hint,
             } => {
                 out.push(TAG_BLOCK_QUANTIZE);
                 write_wire(&mut out, &spec.io_dtype)?;
@@ -2001,15 +1993,8 @@ impl Stage4RowsPlan {
                         uses_pdl: (flags & (1 << 5)) != 0,
                         threads_per_block,
                     },
-                    tensor_scale_bits,
-                    prologue,
-                    input_parts,
-                    decoded_dtype,
-                    kept_dtype,
-                    scale_group_blocks,
-                    slices,
-                    per_row_46_mae,
-                    row_width_hint,
+                    tensor_scale_bits, prologue, input_parts, decoded_dtype,
+                    kept_dtype, scale_group_blocks, slices, per_row_46_mae, row_width_hint,
                 }
             }
             TAG_TOP_K_MASK => {
@@ -3141,15 +3126,8 @@ fn build_rows_plan(
                     uses_pdl,
                     threads_per_block: threads,
                 },
-                tensor_scale_bits,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                per_row_46_mae,
-                row_width_hint,
+                tensor_scale_bits, prologue, input_parts, decoded_dtype,
+                kept_dtype, scale_group_blocks, slices, per_row_46_mae, row_width_hint,
             }
         }
         COMPOSITE_ROUTER => {
@@ -5195,15 +5173,9 @@ mod tests {
                 uses_pdl: false,
                 threads_per_block: 128,
             },
-            tensor_scale_bits: None,
-            prologue: None,
-            input_parts: 1,
-            decoded_dtype: None,
-            kept_dtype: None,
-            scale_group_blocks: 1,
-            slices: Vec::new(),
-            per_row_46_mae: false,
-            row_width_hint: 0,
+            tensor_scale_bits: None, prologue: None, input_parts: 1, decoded_dtype: None,
+            kept_dtype: None, scale_group_blocks: 1, slices: Vec::new(),
+            per_row_46_mae: false, row_width_hint: 0,
         }
         .encode(232_448, 148)
         .unwrap();
@@ -5487,15 +5459,9 @@ mod tests {
                     uses_pdl: false,
                     threads_per_block: 128,
                 },
-                tensor_scale_bits: None,
-                prologue: None,
-                input_parts: 1,
-                decoded_dtype: None,
-                kept_dtype: None,
-                scale_group_blocks: 1,
-                slices: Vec::new(),
-                per_row_46_mae: false,
-                row_width_hint: 0,
+                tensor_scale_bits: None, prologue: None, input_parts: 1, decoded_dtype: None,
+                kept_dtype: None, scale_group_blocks: 1, slices: Vec::new(),
+                per_row_46_mae: false, row_width_hint: 0,
             },
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
@@ -5529,15 +5495,9 @@ mod tests {
                     uses_pdl: false,
                     threads_per_block: 128,
                 },
-                tensor_scale_bits: None,
-                prologue: None,
-                input_parts: 1,
-                decoded_dtype: None,
-                kept_dtype: None,
-                scale_group_blocks: 1,
-                slices: Vec::new(),
-                per_row_46_mae: false,
-                row_width_hint: 0,
+                tensor_scale_bits: None, prologue: None, input_parts: 1, decoded_dtype: None,
+                kept_dtype: None, scale_group_blocks: 1, slices: Vec::new(),
+                per_row_46_mae: false, row_width_hint: 0,
             },
             Stage4RowsPlan::Router {
                 spec: RouterSpec {
