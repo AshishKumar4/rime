@@ -3397,10 +3397,7 @@ fn product_price_with_split<E>(
             .and_then(|p| p.launch_kernel_gap_ps)
             .map_or(0.0, |ps| (ps as f64) * 1e-12);
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
-        let fixed = spec
-            .fixed_seconds()
-            .or_else(|| spec.step_seconds())
-            .unwrap_or(launch);
+        let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
         let scratch = elements * 4.0;
         let partials_bytes = scratch * f64::from(plan.splits);
@@ -3538,10 +3535,7 @@ fn product_price_with_split<E>(
             .and_then(|p| p.launch_kernel_gap_ps)
             .map_or(0.0, |ps| (ps as f64) * 1e-12);
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
-        let fixed = spec
-            .fixed_seconds()
-            .or_else(|| spec.step_seconds())
-            .unwrap_or(launch);
+        let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
         if !product.accumulate {
             let zero = spec
