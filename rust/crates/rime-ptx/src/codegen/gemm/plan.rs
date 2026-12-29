@@ -4286,7 +4286,7 @@ fn plan_block_scaled_was_a_gmm(
     let total_tiles = (est_m_tiles as u64).saturating_mul(n_tiles as u64);
     let sm_cap = (facts.multiprocessors as u64).saturating_mul(occ as u64).max(1);
     let active_ctas = total_tiles.min(sm_cap).max(1).min(u32::MAX as u64) as u32;
-    let swizzle = if is_nvfp4 && tile_k == 128 { SwizzleMode::B64 } else { SwizzleMode::B128 };
+    let swizzle = if is_fp4 && tile_k == 128 { SwizzleMode::B64 } else { SwizzleMode::B128 };
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m,

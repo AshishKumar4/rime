@@ -1522,7 +1522,8 @@ fn emit_block_quantize_per_row_46_ptx(
     body.push("mov.b32 %f_bmax, %r_peak;".into());
 
     let emit_cand = |body: &mut Vec<String>, enc_reg: &str, s_reg: &str, p_reg: &str, err_reg: &str| {
-        body.push(format!("mul.rn.f32 %f_cand, %f_bmax, {enc_reg}; min.f32 %f_cand, %f_cand, 0f43e00000;"));
+        body.push(format!("mul.rn.f32 %f_cand, %f_bmax, {enc_reg};"));
+        body.push("setp.gt.f32 %p_pos, %f_cand, 0f43e00000; selp.f32 %f_cand, 0f43e00000, %f_cand, %p_pos;".into());
         body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_cand, %f_cand;".into());
         body.push(format!("mov.b16 %uh0, %h0; cvt.u32.u16 {s_reg}, %uh0; and.b32 {s_reg}, {s_reg}, 0xff;"));
         body.push("cvt.rn.f16x2.e4m3x2 %b_f16x2, %h0; mov.b32 {%h0, %h1}, %b_f16x2; cvt.f32.f16 %f_cand, %h0;".into());
