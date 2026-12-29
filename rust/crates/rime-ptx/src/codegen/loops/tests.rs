@@ -1890,3 +1890,154 @@ fn radix_sort_keys_descending_and_stability() {
         }
     }
 }
+
+/// Per-`Index` 32/64-bit addressing keeps counters and narrow parts in 32-bit math even when
+/// another part or store addresses a >4B-element buffer (such as a 256-slot paged KV cache),
+/// and disjoint multi-part stores allow zero-copy in-place updates.
+#[test]
+fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
+    // 1. Two-part kernel combining a narrow non-pow2 `[16, 33, 16]` BF16 part with a >u32::MAX
+    //    `6_040_977_408`-element KV-cache scatter store (`[36, 8, 5121, 64, 64]` U32): counters
+    //    stay 32-bit while the wide store addresses >4B elements cleanly across all targets.
+    let kv_count: u64 = 36 * 8 * 5121 * 64 * 64;
+    assert!(kv_count > u64::from(u32::MAX));
+    let narrow_at = Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[16, 33, 16]);
+    let narrow_part = Part {
+        dims: vec![16, 33, 16],
+        nodes: vec![
+            load(0, narrow_at.clone()),
+            Node::Binary(Binary::Add, 0, 0),
+        ],
+        fold: None,
+        stores: vec![Store::new(0, narrow_at, 1)],
+    };
+    let kv_at = Index::start(1, 5120)
+        .times(64 * 64)
+        .plus(&Index::dim(0).times(8 * 5121 * 64 * 64))
+        .plus(&Index::dim(1).times(5121 * 64 * 64))
+        .plus(&Index::dim(2));
+    assert!(
+        kv_at.largest(&[36, 8, 64]) > i128::from(u32::MAX),
+        "KV scatter store must exceed u32::MAX to exercise wide per-Index addressing"
+    );
+    let kv_part = Part {
+        dims: vec![36, 8, 64],
+        nodes: vec![
+            load(1, Index::dim(0)),
+            Node::Start { of: 0, most: 5120 },
+            load(2, Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[36, 8, 64])),
+        ],
+        fold: None,
+        stores: vec![Store::new(1, kv_at, 2)],
+    };
+    let mixed = Loops {
+        inputs: vec![
+            buffer(Ty::Bf16, 16 * 33 * 16),
+            buffer(Ty::S32, 36),
+            buffer(Ty::U32, 36 * 8 * 64),
+        ],
+        outputs: vec![buffer(Ty::Bf16, 16 * 33 * 16), buffer(Ty::U32, kv_count)],
+        parts: vec![narrow_part, kv_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let k = emit(&mixed, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        assert!(k.formal_abi.arg_specs.len() == 3 && k.formal_abi.ret_specs.len() == 2);
+    }
+
+    // 2. Executable narrow-counter kernel computing a wide `Node::Count` (`> u32::MAX`) combining
+    //    a wide `Node::Start` (`most > u32::MAX`), a narrow `Div` atom (`u32 -> cvt.u64.u32`),
+    //    and a 64-bit scaled `Dim` term end-to-end through PTX evaluation.
+    let wide_start_most = u64::from(u32::MAX) + 7;
+    let wide_idx = Index::start(1, wide_start_most)
+        .plus(&Index::dim(0).times(1_000_000_000))
+        .plus(&Index::dim(0).div(2, &[16]));
+    let wide_count_part = Part {
+        dims: vec![16],
+        nodes: vec![
+            load(0, Index::default()),
+            Node::Start { of: 0, most: wide_start_most },
+            Node::Count(wide_idx),
+        ],
+        fold: None,
+        stores: vec![Store::new(0, Index::dim(0), 2)],
+    };
+    let wide_loops = Loops {
+        inputs: vec![buffer(Ty::S64, 1)],
+        outputs: vec![buffer(Ty::S64, 16)],
+        parts: vec![wide_count_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let start_in: i64 = i64::from(u32::MAX) + 5;
+    let start_bytes = start_in.to_le_bytes().to_vec();
+    let want_wide: Vec<i64> = (0..16i64).map(|i| start_in + i * 1_000_000_000 + i / 2).collect();
+    for shift in SHIFTS {
+        let out = run(&wide_loops, &[start_bytes.clone()], shift);
+        let got: Vec<i64> = out[0].as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect();
+        assert_eq!(got, want_wide, "wide Start + Div + scaled Dim execution at shift={shift}");
+    }
+
+    // 3. Multi-part disjoint in-place update (`[4, 8, 16]` BF16 split into `[4, 8, 8]` + `[4, 8, 8]`
+    //    along the inner dim) is admitted by `can_update` and executes bit-identically in place,
+    //    whereas overlapping multi-part writes are rejected by `can_update`.
+    let make_half = |shift_col: i64, scale_idx: usize| -> Part {
+        let at = Index::dim(0)
+            .times(8 * 16)
+            .plus(&Index::dim(1).times(16))
+            .plus(&Index::dim(2))
+            .plus(&Index::constant(shift_col));
+        let side_at = Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[4, 8, 8]);
+        Part {
+            dims: vec![4, 8, 8],
+            nodes: vec![
+                load(0, at.clone()),
+                load(scale_idx, side_at),
+                Node::Binary(Binary::Add, 0, 1),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, at, 2)],
+        }
+    };
+    let total = 4 * 8 * 16;
+    let half = 4 * 8 * 8;
+    let disjoint_loops = Loops {
+        inputs: vec![buffer(Ty::Bf16, total), buffer(Ty::Bf16, half), buffer(Ty::Bf16, half)],
+        outputs: vec![buffer(Ty::Bf16, total)],
+        parts: vec![make_half(0, 1), make_half(8, 2)],
+        in_place: vec![(0, 0)],
+        scalars: Vec::new(),
+    };
+    assert!(disjoint_loops.can_update(0, 0), "disjoint inner halves must allow in-place update");
+    let overlap_loops = Loops {
+        parts: vec![make_half(0, 1), make_half(4, 2)],
+        in_place: Vec::new(),
+        ..disjoint_loops.clone()
+    };
+    assert!(!overlap_loops.can_update(0, 0), "overlapping multi-part stores must not allow in-place update");
+
+    let to_bf16 = |xs: &[f32]| -> Vec<u8> {
+        xs.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect()
+    };
+    let base_f: Vec<f32> = (0..total as usize).map(|i| ((i % 29) as f32) * 0.25 - 2.0).collect();
+    let lo_f: Vec<f32> = (0..half as usize).map(|i| ((i % 13) as f32) * 0.5 + 1.0).collect();
+    let hi_f: Vec<f32> = (0..half as usize).map(|i| -((i % 11) as f32) * 0.5 - 0.5).collect();
+    let mut want_bytes = Vec::with_capacity((total * 2) as usize);
+    for b in 0..4usize {
+        for h in 0..8usize {
+            for d in 0..16usize {
+                let idx = (b * 8 + h) * 16 + d;
+                let side_idx = (b * 8 + h) * 8 + (d % 8);
+                let base_v = f32::from_bits(u32::from(f32_to_bf16(base_f[idx])) << 16);
+                let add_raw = if d < 8 { lo_f[side_idx] } else { hi_f[side_idx] };
+                let add_v = f32::from_bits(u32::from(f32_to_bf16(add_raw)) << 16);
+                want_bytes.extend_from_slice(&f32_to_bf16(base_v + add_v).to_le_bytes());
+            }
+        }
+    }
+    for shift in SHIFTS {
+        let got = run(&disjoint_loops, &[to_bf16(&base_f), to_bf16(&lo_f), to_bf16(&hi_f)], shift);
+        assert_eq!(got[0], want_bytes, "disjoint 2-part in-place bf16 update at shift={shift}");
+    }
+}

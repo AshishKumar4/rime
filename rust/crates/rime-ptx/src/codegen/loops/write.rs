@@ -310,7 +310,8 @@ enum Known {
     Node(usize, u64),
     /// The bits of one that is a float of 16.
     Raw(usize, u64),
-    Atom(Atom, u64),
+    /// An index atom, for a step of the vector, at narrow (`false` = `u32`) or wide (`true` = `u64`) width.
+    Atom(Atom, u64, bool),
     /// The address of the element that a node loads, or a store stores, in the first step of the vector.
     Address(usize, bool),
 }
@@ -457,18 +458,38 @@ pub(super) fn steps(loops: &Loops, device: Parallelism) -> Result<u64, LoopsErro
     Ok(laid_out(&distribution(loops, device))?.1)
 }
 
+/// Maximum increment added to a loop counter in one step (`AHEAD * WARP * VECTOR`), reserving
+/// headroom below `u32::MAX` so 32-bit counter loops never wrap on their exit add.
+const COUNTER_HEADROOM: u64 = AHEAD * WARP * VECTOR;
+
+/// Whether any loop counter dimension or post-fold product of `part` requires 64-bit counter math.
+fn part_counters_exceed_u32(part: &Part) -> bool {
+    let limit = u64::from(u32::MAX) - COUNTER_HEADROOM;
+    part.dims.iter().any(|&d| d > limit)
+        || part.fold.as_ref().is_some_and(|fold| {
+            fold.dims.iter().any(|&d| d > limit)
+                || fold
+                    .then
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                    .is_none_or(|all| all > limit)
+        })
+}
+
 pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Result<Written, LoopsError> {
     let shares = distribution(loops, device);
     let (starts, steps) = laid_out(&shares)?;
-    let largest = loops.parts.iter().map(largest).max().unwrap_or(0).max(i128::from(steps));
+    let threads = super::threads(steps);
+    let max_step = steps.div_ceil(u64::from(threads)).checked_mul(u64::from(threads));
+    let wide = max_step.is_none_or(|m| m > u64::from(u32::MAX))
+        || loops.parts.iter().any(part_counters_exceed_u32);
     let (mut body, params) = Body::new(
         loops,
         (loops.inputs.len(), loops.outputs.len()),
         &loops.scalars,
-        largest > i128::from(i32::MAX),
+        wide,
         target,
     );
-    let threads = super::threads(steps);
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
     body.out.put(format!("mov.u32 {thread}, %tid.x;"));
@@ -530,7 +551,6 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
 /// laid out from its first thread on, as `write` lays out those of one.
 pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelism) -> Result<Written, LoopsError> {
-    let all = || phases.phases.iter().flat_map(|loops| loops.parts.iter().map(move |part| (loops, part)));
     let shares: Vec<_> = phases.phases.iter().map(|loops| distribution(loops, device)).collect();
     // Where each part's threads start in its phase, and how many the most of any phase takes.
     let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
@@ -540,7 +560,7 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
         steps = steps.max(end);
         starts.push(own);
     }
-    let largest = all().map(|(_, part)| largest(part)).max().unwrap_or(0).max(i128::from(steps));
+    let wide = phases.phases.iter().flat_map(|loops| &loops.parts).any(part_counters_exceed_u32);
     let [given, stored] = phases.buffers();
     let all_scalars = phases.scalars();
     let first = &phases.phases[0];
@@ -548,7 +568,7 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
         first,
         (given.len(), stored.len()),
         &all_scalars,
-        largest > i128::from(i32::MAX),
+        wide,
         target,
     );
     let (kernel_inputs, kernel_outputs, kernel_scalars) = (body.inputs.clone(), body.outputs.clone(), body.scalars.clone());
@@ -607,18 +627,6 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
     let turns = turns.fold(0u64, u64::saturating_add);
     // All phases execute in one block.
     Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges: Vec::new() })
-}
-
-/// The largest number that comes up in `part`'s indices.
-fn largest(part: &Part) -> i128 {
-    let extents = part.extents();
-    let nodes = part.nodes.iter().filter_map(|node| match node {
-        Node::Count(at) | Node::Load { at, .. } => Some(at),
-        _ => None,
-    });
-    let indices = nodes.chain(part.stores.iter().map(|store| &store.at));
-    let starts = part.nodes.iter().map(|node| if let Node::Start { most, .. } = node { i128::from(*most) } else { 0 });
-    indices.map(|at| at.largest(&extents)).chain(starts).max().unwrap_or(0)
 }
 
 impl<'a> Body<'a> {
@@ -1501,7 +1509,11 @@ impl<'a> Body<'a> {
 
     /// Where element number `index` is of those of `bytes` bytes from `base` on.
     pub(super) fn element_address(&mut self, base: &str, index: &str, bytes: u64) -> String {
-        let op = if self.wide { "mul.lo.u64" } else { "mul.wide.u32" };
+        self.element_address_in(base, index, bytes, self.wide)
+    }
+
+    fn element_address_in(&mut self, base: &str, index: &str, bytes: u64, wide: bool) -> String {
+        let op = if wide { "mul.lo.u64" } else { "mul.wide.u32" };
         let offset = self.out.op(Bank::B64, op, &[index, &bytes.to_string()]);
         self.out.op(Bank::B64, "add.u64", &[base, &offset])
     }
@@ -1518,8 +1530,9 @@ impl<'a> Body<'a> {
         });
         let known = by.is_some().then(|| self.find(&Known::Address(key.0, key.1))).flatten();
         let address = known.unwrap_or_else(|| {
-            let index = self.index(at, if by.is_some() { 0 } else { step });
-            let address = self.element_address(base, &index, bytes);
+            let wide = self.index_is_wide(at);
+            let index = self.index_in(at, if by.is_some() { 0 } else { step }, wide);
+            let address = self.element_address_in(base, &index, bytes, wide);
             if by.is_some() {
                 self.know(Known::Address(key.0, key.1), &address);
             }
@@ -1801,8 +1814,9 @@ impl<'a> Body<'a> {
                 }
             }
             Node::Count(at) => {
-                let at = self.index(at, step);
-                if self.wide { at } else { self.out.op(Bank::B64, "cvt.u64.u32", &[&at]) }
+                let wide = self.index_is_wide(at);
+                let at = self.index_in(at, step, wide);
+                if wide { at } else { self.out.op(Bank::B64, "cvt.u64.u32", &[&at]) }
             }
             Node::Start { of, most } => self.start(*of, *most, step),
             Node::Load { .. } | Node::Bitcast(..) if is_half(ty) => {
@@ -1854,15 +1868,29 @@ impl<'a> Body<'a> {
         register
     }
 
+    const fn start_is_wide(&self, most: u64) -> bool {
+        self.wide || most > u32::MAX as u64
+    }
+
+    fn index_is_wide(&self, at: &Index) -> bool {
+        self.wide || at.largest(&self.extents) > i128::from(u32::MAX)
+    }
+
+    fn index_op_in(&mut self, wide: bool, op: &str, args: &[&str]) -> String {
+        let (bank, bits) = if wide { (Bank::B64, 64) } else { (Bank::B32, 32) };
+        self.out.op(bank, &format!("{op}.u{bits}"), args)
+    }
+
     /// Integer node `of`, moved to between 0 and `most`, as an index.
     fn start(&mut self, of: usize, most: u64, step: u64) -> String {
+        let wide = self.start_is_wide(most);
         let ty = self.types[of];
         let val = self.node(of, step);
         let most = most.to_string();
         if ty.bytes() < 8 {
             // Of 32 bits or fewer, so `most` is too, or is more than any.
             let val = if ty.is_signed() { self.out.op(Bank::B32, "max.s32", &[&val, "0"]) } else { val };
-            if self.wide {
+            if wide {
                 let val = self.out.op(Bank::B64, "cvt.u64.u32", &[&val]);
                 return self.out.op(Bank::B64, "min.u64", &[&val, &most]);
             }
@@ -1870,68 +1898,92 @@ impl<'a> Body<'a> {
         }
         let val = if ty.is_signed() { self.out.op(Bank::B64, "max.s64", &[&val, "0"]) } else { val };
         let val = self.out.op(Bank::B64, "min.u64", &[&val, &most]);
-        if self.wide { val } else { self.out.op(Bank::B32, "cvt.u32.u64", &[&val]) }
+        if wide { val } else { self.out.op(Bank::B32, "cvt.u32.u64", &[&val]) }
     }
 
-    /// A register with `at`, in step `step` of the vector.
-    fn index(&mut self, at: &Index, step: u64) -> String {
+    /// A register with `at`, in step `step` of the vector, at `u64` (`wide`) or `u32` (`!wide`) width.
+    fn index_in(&mut self, at: &Index, step: u64, wide: bool) -> String {
         // What is taken away comes last, so that nothing on the way is below zero.
         let mut sum = (at.constant > 0).then(|| at.constant.to_string());
         let mut taken: Vec<(String, u64)> = at.constant.checked_neg().filter(|by| *by > 0)
             .map(|by| (by.to_string(), 1)).into_iter().collect();
         for (atom, by) in &at.terms {
-            let own = self.atom(atom, step);
+            let own = self.atom_in(atom, step, wide);
             if *by < 0 {
                 taken.push((own, by.unsigned_abs()));
                 continue;
             }
             sum = Some(match (sum, *by) {
                 (None, 1) => own,
-                (None, by) => self.index_op("mul.lo", &[&own, &by.to_string()]),
-                (Some(sum), 1) => self.index_op("add", &[&own, &sum]),
-                (Some(sum), by) => self.index_op("mad.lo", &[&own, &by.to_string(), &sum]),
+                (None, by) => self.index_op_in(wide, "mul.lo", &[&own, &by.to_string()]),
+                (Some(sum), 1) => self.index_op_in(wide, "add", &[&own, &sum]),
+                (Some(sum), by) => self.index_op_in(wide, "mad.lo", &[&own, &by.to_string(), &sum]),
             });
         }
+        let bank = if wide { Bank::B64 } else { Bank::B32 };
         let mut sum = match sum {
             Some(sum) if sum.starts_with('%') => sum,
-            constant => self.copy(self.bank(), &constant.unwrap_or_else(|| "0".into())),
+            constant => self.copy(bank, &constant.unwrap_or_else(|| "0".into())),
         };
         for (own, by) in taken {
-            let own = if by == 1 { own } else { self.index_op("mul.lo", &[&own, &by.to_string()]) };
-            sum = self.index_op("sub", &[&sum, &own]);
+            let own = if by == 1 { own } else { self.index_op_in(wide, "mul.lo", &[&own, &by.to_string()]) };
+            sum = self.index_op_in(wide, "sub", &[&sum, &own]);
         }
         sum
     }
 
-    fn atom(&mut self, atom: &Atom, step: u64) -> String {
+    fn atom_in(&mut self, atom: &Atom, step: u64, wide: bool) -> String {
         let step = if atom_needs(atom, &self.needs, zones(self.part), self.axis, self.lanes, &self.extents).axis {
             step
         } else {
             0
         };
-        let known = Known::Atom(atom.clone(), step);
+        let known = Known::Atom(atom.clone(), step, wide);
         if let Some(register) = self.find(&known) {
             return register;
         }
         let register = match atom {
-            Atom::Dim(dim) if step == 0 => return self.counters[*dim].clone(),
+            Atom::Dim(dim) if !wide && step == 0 => return self.counters[*dim].clone(),
+            Atom::Dim(dim) if wide && self.wide && step == 0 => return self.counters[*dim].clone(),
+            Atom::Dim(_) if wide && !self.wide => {
+                let narrow = self.atom_in(atom, step, false);
+                self.out.op(Bank::B64, "cvt.u64.u32", &[&narrow])
+            }
             Atom::Dim(dim) => {
                 let first = self.counters[*dim].clone();
-                self.index_op("add", &[&first, &step.to_string()])
+                self.index_op_in(wide, "add", &[&first, &step.to_string()])
             }
-            Atom::Start(node, _) => return self.node(*node, step),
+            Atom::Start(node, _) => {
+                let raw = self.node(*node, step);
+                let raw_wide = match self.part.nodes[*node] {
+                    Node::Start { most: own, .. } => self.start_is_wide(own),
+                    _ => self.wide,
+                };
+                if wide == raw_wide {
+                    return raw;
+                }
+                if wide {
+                    self.out.op(Bank::B64, "cvt.u64.u32", &[&raw])
+                } else {
+                    self.out.op(Bank::B32, "cvt.u32.u64", &[&raw])
+                }
+            }
             Atom::Div(of, n) | Atom::Mod(of, n) => {
-                if step > 0
+                if wide && !self.wide && of.largest(&self.extents) <= i128::from(u32::MAX) && *n <= u64::from(u32::MAX)
+                {
+                    let narrow = self.atom_in(atom, step, false);
+                    self.out.op(Bank::B64, "cvt.u64.u32", &[&narrow])
+                } else if step > 0
                     && self.lanes > 1
                     && let Some(axis) = self.axis
                     && let Some((s, _)) = aligned_atom_step(atom, axis, self.lanes, &self.extents, &self.needs)
                     && s > 0
                 {
-                    let base = self.atom(atom, 0);
-                    self.index_op("add", &[&base, &(s as u64 * step).to_string()])
+                    let base = self.atom_in(atom, 0, wide);
+                    self.index_op_in(wide, "add", &[&base, &(s as u64 * step).to_string()])
                 } else {
-                    let of = self.index(of, step);
-                    self.index_op(if matches!(atom, Atom::Div(..)) { "div" } else { "rem" }, &[&of, &n.to_string()])
+                    let of = self.index_in(of, step, wide);
+                    self.index_op_in(wide, if matches!(atom, Atom::Div(..)) { "div" } else { "rem" }, &[&of, &n.to_string()])
                 }
             }
         };

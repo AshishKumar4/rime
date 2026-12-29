@@ -128,8 +128,16 @@ impl Index {
         self.terms.iter().map(|(of, by)| atom(of) * by).sum::<i64>() + self.constant
     }
 
+    /// If `self` is `Dim(dim) + constant` (unit stride along one counter), returns `(dim, constant)`.
+    pub fn dim_offset(&self) -> Option<(usize, i64)> {
+        match self.terms.as_slice() {
+            [(Atom::Dim(dim), 1)] => Some((*dim, self.constant)),
+            _ => None,
+        }
+    }
+
     /// The least and the most it can be in a loop of `extents`.
-    pub(super) fn bounds(&self, extents: &[u64]) -> (i128, i128) {
+    pub fn bounds(&self, extents: &[u64]) -> (i128, i128) {
         let mut bounds = (i128::from(self.constant), i128::from(self.constant));
         for (atom, by) in &self.terms {
             let most = match atom {
@@ -262,7 +270,7 @@ impl Index {
     }
 
     /// Itself with each counter replaced as `to` says, in a loop that then has other `extents`.
-    pub(super) fn with_dims(&self, to: &impl Fn(usize) -> Self, extents: &[u64]) -> Self {
+    pub fn with_dims(&self, to: &impl Fn(usize) -> Self, extents: &[u64]) -> Self {
         let mut found = Self::constant(self.constant);
         for (atom, by) in &self.terms {
             let new = match atom {
@@ -351,6 +359,38 @@ impl Index {
     /// Same affine terms with top-level `constant` cleared, for structural matching.
     pub(super) fn without_constant(&self) -> Self {
         Self { terms: self.terms.clone(), constant: 0 }
+    }
+
+    /// Whether `self` (over `ext_a`) and `other` (over `ext_b`) can never evaluate to the same
+    /// linear element index for any valid counters or starts, proved via range or modular residue
+    /// disjointness (e.g. two halves `[0..64)` and `[64..128)` of a strided `[B, H, 128]` tensor).
+    pub(super) fn disjoint(&self, ext_a: &[u64], other: &Self, ext_b: &[u64]) -> bool {
+        let (lo_a, hi_a) = self.bounds(ext_a);
+        let (lo_b, hi_b) = other.bounds(ext_b);
+        if hi_a < lo_b || hi_b < lo_a {
+            return true;
+        }
+        let remainder = |idx: &Self, m: i64| Self {
+            terms: idx.terms.iter().filter(|(_, by)| by % m != 0).cloned().collect(),
+            constant: idx.constant.rem_euclid(m),
+        };
+        let moduli = self
+            .terms
+            .iter()
+            .chain(&other.terms)
+            .filter_map(|(_, by)| {
+                let m = by.unsigned_abs();
+                (m > 1).then(|| i64::try_from(m).ok()).flatten()
+            });
+        for m in moduli {
+            let (ra_lo, ra_hi) = remainder(self, m).bounds(ext_a);
+            let (rb_lo, rb_hi) = remainder(other, m).bounds(ext_b);
+            let m128 = i128::from(m);
+            if ra_lo >= 0 && ra_hi < m128 && rb_lo >= 0 && rb_hi < m128 && (ra_hi < rb_lo || rb_hi < ra_lo) {
+                return true;
+            }
+        }
+        false
     }
 }
 

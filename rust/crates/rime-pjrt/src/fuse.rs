@@ -404,9 +404,7 @@ impl Open {
         dims
     }
 
-    /// Itself with each counter the one `to` says, all it has of no fold yet.
-    fn renumber(&mut self, to: &impl Fn(usize) -> usize) {
-        let index = |at: &Index| at.with_counters(to);
+    fn map_indices(&mut self, index: &impl Fn(&Index) -> Index) {
         let place = |(value, at): &At| (*value, at.iter().map(index).collect::<Vec<_>>());
         let inside = |Inside { at, low, by, size }: &Inside| Inside { at: index(at), low: *low, by: *by, size: *size };
         let made = |made: Made| match made {
@@ -418,7 +416,11 @@ impl Open {
             }
             held @ (Made::Held(_) | Made::Beside(_)) => held,
         };
-        self.known = std::mem::take(&mut self.known).into_iter().map(|(at, how)| (place(&at), made(how))).collect();
+        let mut remapped = HashMap::with_capacity(self.known.len());
+        for (at, how) in std::mem::take(&mut self.known) {
+            remapped.entry(place(&at)).or_insert_with(|| made(how));
+        }
+        self.known = remapped;
         for (start, _) in &mut self.starts {
             *start = match start {
                 Start::Element(at) => Start::Element(place(at)),
@@ -428,6 +430,23 @@ impl Open {
         for put in &mut self.stores {
             (put.at, put.of) = (index(&put.at), place(&put.of));
         }
+    }
+
+    /// Itself with each counter the one `to` says, all it has of no fold yet.
+    fn renumber(&mut self, to: &impl Fn(usize) -> usize) {
+        self.map_indices(&|at| at.with_counters(to));
+    }
+
+    /// Sub-part restricting counter `axis` of a non-folding `Open` to `[shift, shift + size)`.
+    fn split_along(&self, axis: usize, shift: u64, size: u64) -> Self {
+        let mut sub = self.clone();
+        sub.dims[axis] = size;
+        let extents = sub.extents();
+        let shifted = Index::dim(axis).plus(&Index::constant(shift as i64));
+        sub.map_indices(&|at| {
+            at.with_dims(&|d| if d == axis { shifted.clone() } else { Index::dim(d) }, &extents)
+        });
+        sub
     }
 
     /// Where a slice of `size` starts in a dimension of `whole`.
@@ -508,30 +527,55 @@ impl Open {
                 let with = operand(1, Vec::new());
                 (Made::Same(with.clone()), vec![with])
             }
-            // Two operands side by side: the first's element where the step is in its place, else the second's, each
-            // looked for at a place inside it.
+            // Two operands side by side: resolve directly to one operand whenever the counter
+            // bounds stay inside its slice (avoiding `Start::Padded` and scalar loads), otherwise
+            // select between the two clamped halves.
             Op::Concatenate { dim } => {
                 let nonempty: Vec<usize> = (0..of.len()).filter(|nth| of[*nth].count() > 0).collect();
-                let mut first = 0;
-                let mut placed = Vec::with_capacity(nonempty.len());
-                for nth in nonempty {
+                let (lo, hi) = at[*dim].bounds(&extents);
+                let mut first = 0u64;
+                let mut direct = None;
+                for &nth in &nonempty {
                     let size = of[nth].dims[*dim];
-                    let here = Inside { at: at[*dim].clone(), low: first as i64, by: 1, size };
-                    let mut own = at.clone();
-                    own[*dim] = self.start(Start::Padded(here.clone()), size - 1);
-                    placed.push((here, operand(nth, own)));
+                    if lo >= i128::from(first) && hi < i128::from(first + size) {
+                        let mut own = at.clone();
+                        own[*dim] = own[*dim].clone().plus(&Index::constant(-(first as i64))).over(&extents);
+                        direct = Some(operand(nth, own));
+                        break;
+                    }
                     first += size;
                 }
-                let [(inside, from), (_, with)] = <[_; 2]>::try_from(placed).unwrap_or_else(|_| unreachable!("two operands"));
-                (Made::Inside(vec![inside], from.clone(), with.clone()), vec![from, with])
+                if let Some(from) = direct {
+                    (Made::Same(from.clone()), vec![from])
+                } else {
+                    let mut first = 0;
+                    let mut placed = Vec::with_capacity(nonempty.len());
+                    for nth in nonempty {
+                        let size = of[nth].dims[*dim];
+                        let here = Inside { at: at[*dim].clone(), low: first as i64, by: 1, size };
+                        let mut own = at.clone();
+                        own[*dim] = self.start(Start::Padded(here.clone()), size - 1);
+                        placed.push((here, operand(nth, own)));
+                        first += size;
+                    }
+                    let [(inside, from), (_, with)] = <[_; 2]>::try_from(placed).unwrap_or_else(|_| unreachable!("two operands"));
+                    (Made::Inside(vec![inside], from.clone(), with.clone()), vec![from, with])
+                }
             }
             Op::Pad { low, interior } => {
                 let mut inside = Vec::new();
                 let mut from = Vec::with_capacity(at.len());
+                let mut all_outside = false;
                 for (dim, at) in at.iter().enumerate() {
                     let (low, by, size) = (low[dim], interior[dim] + 1, of[0].dims[dim]);
-                    // Where nothing is added, every step is inside.
-                    if by == 1 && low <= 0 && to.dims[dim] as i64 - low <= size as i64 {
+                    let (lo, hi) = at.bounds(&extents);
+                    let end = i128::from(low) + i128::from((size - 1) * by + 1);
+                    if hi < i128::from(low) || lo >= end {
+                        all_outside = true;
+                        break;
+                    }
+                    // Where every step stays inside the unpadded slice, skip `Start::Padded`.
+                    if by == 1 && lo >= i128::from(low) && hi < i128::from(low) + i128::from(size) {
                         from.push(at.clone().plus(&Index::constant(-low)));
                         continue;
                     }
@@ -539,8 +583,16 @@ impl Open {
                     from.push(self.start(Start::Padded(here.clone()), size - 1));
                     inside.push(here);
                 }
-                let (from, with) = (operand(0, from), operand(1, Vec::new()));
-                (Made::Inside(inside, from.clone(), with.clone()), vec![from, with])
+                if all_outside {
+                    let with = operand(1, Vec::new());
+                    (Made::Same(with.clone()), vec![with])
+                } else if inside.is_empty() {
+                    let from = operand(0, from);
+                    (Made::Same(from.clone()), vec![from])
+                } else {
+                    let (from, with) = (operand(0, from), operand(1, Vec::new()));
+                    (Made::Inside(inside, from.clone(), with.clone()), vec![from, with])
+                }
             }
             // One element of each operand, or the only one it has.
             op => {
@@ -2496,9 +2548,33 @@ impl Pass<'_, '_> {
         }
         let joins = !asked.is_empty() && self.can_join(node, &asked, &results[0], needed);
         if joins {
-            for (group, part, at) in asked {
-                self.groups[group].asks.remove(&node.results[0]);
-                self.compute((group, part), node, at);
+            let result_val = node.results[0];
+            let mut pending = asked;
+            let mut cursor = 0;
+            while cursor < pending.len() {
+                let (group, part, at) = pending[cursor].clone();
+                if let Op::Concatenate { dim } = node.op
+                    && let Some((axis, pieces)) = self.concat_split_pieces(group, part, dim, &at, &node.operands)
+                {
+                    let (new_parts, new_extents) = self.split_part_along(group, part, axis, &pieces);
+                    Self::shift_asks_for_split(
+                        &mut pending,
+                        cursor,
+                        group,
+                        part,
+                        axis,
+                        &pieces,
+                        &new_parts,
+                        &new_extents,
+                    );
+                    let (group, part, at) = pending[cursor].clone();
+                    self.groups[group].asks.remove(&result_val);
+                    self.compute((group, part), node, at);
+                } else {
+                    self.groups[group].asks.remove(&result_val);
+                    self.compute((group, part), node, at);
+                }
+                cursor += 1;
             }
         } else if needed && !asked.is_empty() {
             self.inline_widening_convert(node, &asked, &results[0]);
@@ -2506,6 +2582,139 @@ impl Pass<'_, '_> {
         if needed || !joins {
             self.root(node, &results);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shift_asks_for_split(
+        entries: &mut Vec<(usize, usize, Vec<Index>)>,
+        start: usize,
+        group: usize,
+        part: usize,
+        axis: usize,
+        pieces: &[(u64, u64)],
+        part_ids: &[usize],
+        extents: &[Vec<u64>],
+    ) {
+        let mut extra = Vec::new();
+        for entry in &mut entries[start..] {
+            if entry.0 == group && entry.1 == part {
+                let orig_at = entry.2.clone();
+                for (idx, (&sub_part, &(shift, _))) in part_ids.iter().zip(pieces).enumerate() {
+                    let shifted = Index::dim(axis).plus(&Index::constant(shift as i64));
+                    let ext = &extents[idx];
+                    let sub_at: Vec<Index> = orig_at
+                        .iter()
+                        .map(|ix| ix.with_dims(&|d| if d == axis { shifted.clone() } else { Index::dim(d) }, ext))
+                        .collect();
+                    if idx == 0 {
+                        entry.2 = sub_at;
+                    } else {
+                        extra.push((group, sub_part, sub_at));
+                    }
+                }
+            }
+        }
+        for item in extra {
+            if !entries.contains(&item) {
+                entries.push(item);
+            }
+        }
+    }
+
+    /// When a non-folding `Open` part asks for an `Op::Concatenate { dim }` along a unit-stride
+    /// counter `axis` spanning multiple operands (e.g. RoPE `Concat(q_lo, q_hi)` feeding `Convert`
+    /// or KV-cache `Scatter`), returns `(axis, pieces)` (`(local_shift, piece_len)`) so splitting
+    /// the part preserves 16-byte vectorization and avoids `Start::Padded` / `Select` dead reads.
+    fn concat_split_pieces(
+        &self,
+        group: usize,
+        part: usize,
+        dim: usize,
+        at: &[Index],
+        operands: &[Value],
+    ) -> Option<(usize, Vec<(u64, u64)>)> {
+        const MAX_SPLIT_PARTS: usize = 16;
+        let grp = &self.groups[group];
+        let open = &grp.parts[part];
+        if open.fold.is_some() {
+            return None;
+        }
+        let (axis, base_off) = at.get(dim)?.dim_offset()?;
+        if axis >= open.dims.len() || base_off < 0 {
+            return None;
+        }
+        let base = base_off as u64;
+        let span_end = base.checked_add(open.dims[axis])?;
+        let mut first = 0u64;
+        let mut pieces = Vec::new();
+        for &op_val in operands {
+            let sh = self.shape(op_val);
+            if sh.count() == 0 {
+                continue;
+            }
+            let size = sh.dims[dim];
+            let end = first.checked_add(size)?;
+            let ov_lo = base.max(first);
+            let ov_hi = span_end.min(end);
+            if ov_lo < ov_hi {
+                pieces.push((ov_lo - base, ov_hi - ov_lo));
+            }
+            first = end;
+        }
+        if pieces.len() <= 1 || grp.parts.len() + pieces.len() - 1 > MAX_SPLIT_PARTS {
+            return None;
+        }
+        // Preserve 16-byte store vectorization when splitting the innermost dimension.
+        if axis + 1 == open.dims.len() {
+            let min_elem_bytes = open
+                .stores
+                .iter()
+                .map(|put| self.shape(grp.results[put.result]).element.bytes() as u64)
+                .min()
+                .unwrap_or(16)
+                .max(1);
+            let vec_lanes = (16 / min_elem_bytes).max(1);
+            if vec_lanes > 1
+                && open.dims[axis].is_multiple_of(vec_lanes)
+                && pieces.iter().any(|&(_, len)| !len.is_multiple_of(vec_lanes))
+            {
+                return None;
+            }
+        }
+        Some((axis, pieces))
+    }
+
+    /// Splits `self.groups[group].parts[part]` along `axis` into `pieces`, updating every pending
+    /// ask of `group` in `self.asked`, and returns `(part_ids, part_extents)`.
+    fn split_part_along(
+        &mut self,
+        group: usize,
+        part: usize,
+        axis: usize,
+        pieces: &[(u64, u64)],
+    ) -> (Vec<usize>, Vec<Vec<u64>>) {
+        let orig = self.groups[group].parts[part].clone();
+        let mut part_ids = Vec::with_capacity(pieces.len());
+        let mut extents = Vec::with_capacity(pieces.len());
+        for (idx, &(shift, len)) in pieces.iter().enumerate() {
+            let sub = orig.split_along(axis, shift, len);
+            extents.push(sub.extents());
+            if idx == 0 {
+                self.groups[group].parts[part] = sub;
+                part_ids.push(part);
+            } else {
+                let id = self.groups[group].parts.len();
+                self.groups[group].parts.push(sub);
+                part_ids.push(id);
+            }
+        }
+        let asked_vals: Vec<Value> = self.groups[group].asks.iter().copied().collect();
+        for val in asked_vals {
+            if let Some(entries) = self.asked.get_mut(&val) {
+                Self::shift_asks_for_split(entries, 0, group, part, axis, pieces, &part_ids, &extents);
+            }
+        }
+        (part_ids, extents)
     }
 
     /// Inlines a widening `Op::Convert` (`src.bytes < dst.bytes`, same device space) into each
