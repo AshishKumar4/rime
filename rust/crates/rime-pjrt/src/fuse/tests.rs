@@ -8278,9 +8278,14 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
             Program::read(with_attrs(", scan_dim_size = 3 : i64", "").as_bytes()).unwrap_err().code,
             crate::Code::InvalidArgument
         );
-        let extra = ", ({ ^bb0(%a: tensor<i32>): \"stablehlo.return\"(%a) : (tensor<i32>) -> () })";
+        let extra = ", { ^bb0(%a: tensor<i32>): \"stablehlo.return\"(%a) : (tensor<i32>) -> () }";
+        let bad_regions = with_attrs("", extra);
+        assert!(
+            crate::read::module(bad_regions.as_bytes()).is_ok(),
+            "extra-region MLIR must parse cleanly before Program::read rejects chlo.scan region arity"
+        );
         assert_eq!(
-            Program::read(with_attrs("", extra).as_bytes()).unwrap_err().code,
+            Program::read(bad_regions.as_bytes()).unwrap_err().code,
             crate::Code::InvalidArgument
         );
     }
