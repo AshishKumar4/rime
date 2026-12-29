@@ -95,19 +95,26 @@ impl Floats {
             found.scales.extend(val.map(|val| (node.results[0], val)));
         }
         let mut sums = HashSet::new();
-        grow(&mut sums, |sums| {
-            for node in nodes() {
+        // `live` (`within`) emits enclosing bodies before nested ones and each body is SSA
+        // def-before-use, so one forward pass reaches the exact `sums` fixed point and one
+        // reverse pass reaches the exact `apart` fixed point in `O(|IR|)`.
+        for &body in &live {
+            for node in &program.bodies[body].nodes {
+                let reduce_by = match &node.op {
+                    Op::Reduce { body, .. } => reducers(program, *body),
+                    _ => None,
+                };
                 for (nth, result) in node.results.iter().enumerate() {
-                    if found.is_sum(program, node, nth, sums) {
+                    if found.is_sum(node, nth, reduce_by.as_deref(), &sums) {
                         sums.insert(*result);
                     }
                 }
             }
-        });
-        let accumulated = accumulations(program, &sums);
-        let mut apart = live.iter().flat_map(|body| &program.bodies[*body].results).copied().collect();
-        grow(&mut apart, |apart| {
-            for node in nodes() {
+        }
+        let accumulated = accumulations(program, &live, &sums);
+        let mut apart: HashSet<Value> = live.iter().flat_map(|body| &program.bodies[*body].results).copied().collect();
+        for &body in live.iter().rev() {
+            for node in program.bodies[body].nodes.iter().rev() {
                 let is_kept = node.op.is_move() || found.scaled(node).next().is_some();
                 let adds = matches!(node.op, Op::Binary(Binary::Add))
                     && (node.operands.iter().all(|of| sums.contains(of)) || accumulated.contains(&node.results[0]));
@@ -115,7 +122,7 @@ impl Floats {
                     apart.extend(node.operands.iter().chain(&node.captures));
                 }
             }
-        });
+        }
         found.apart = apart;
         found
     }
@@ -124,12 +131,12 @@ impl Floats {
     /// product that contracts makes, and what is made of sums by moving them, scaling them down, making them wider or
     /// adding them to each other. A zero is where a fold may start, and no sum of its own: adding it to a sum is no reason
     /// to leave that in shares.
-    fn is_sum(&self, program: &Program, node: &Node, nth: usize, sums: &HashSet<Value>) -> bool {
+    fn is_sum(&self, node: &Node, nth: usize, reduce_by: Option<&[Binary]>, sums: &HashSet<Value>) -> bool {
         let of = |nth: usize| sums.contains(&node.operands[nth]);
         let starts = |nth: usize| of(nth) || self.scales.get(&node.operands[nth]) == Some(&0.0);
         match &node.op {
-            Op::Reduce { body, .. } => {
-                reducers(program, *body).is_some_and(|by| by[nth] == Binary::Add) && starts(node.results.len() + nth)
+            Op::Reduce { .. } => {
+                reduce_by.is_some_and(|by| by[nth] == Binary::Add) && starts(node.results.len() + nth)
             }
             Op::Scatter(Scatter { by: Some(Binary::Add), .. }) => starts(0),
             Op::Dot(dot) => !dot.contract.is_empty(),
@@ -152,23 +159,12 @@ impl Floats {
     }
 }
 
-/// Has `pass` add to `set` until it adds nothing.
-fn grow(set: &mut HashSet<Value>, mut pass: impl FnMut(&mut HashSet<Value>)) {
-    loop {
-        let before = set.len();
-        pass(set);
-        if set.len() == before {
-            return;
-        }
-    }
-}
-
 /// The additions by which loops of `program` add one of `sums` to what they hold, turn by turn: a turn leaves in a place
 /// what it was given there plus a sum, as it is or only moved from one place in a tensor to another, and nothing else
 /// reads what it was given or what it leaves, the loop's condition neither. What a loop starts with is any, since it is
 /// added once. That is what XLA's `while_loop_all_reduce_code_motion` takes out of loops.
-fn accumulations(program: &Program, sums: &HashSet<Value>) -> HashSet<Value> {
-    let live: Vec<&Body> = super::live(program).into_iter().map(|body| &program.bodies[body]).collect();
+fn accumulations(program: &Program, live_ids: &[usize], sums: &HashSet<Value>) -> HashSet<Value> {
+    let live: Vec<&Body> = live_ids.iter().map(|&body| &program.bodies[body]).collect();
     let nodes = || live.iter().flat_map(|body| &body.nodes);
     let made: HashMap<Value, &Node> = nodes().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
     let mut uses: HashMap<Value, usize> = HashMap::new();

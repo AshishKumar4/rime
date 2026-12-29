@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 
 use rime_ptx::codegen::cost::gemm_product_seconds_mode;
-use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode};
+use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType, GemmScaleMode};
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -36,9 +36,9 @@ use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, gather_mode_wire_name,
-    match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str,
-    plan_gemm_launch, wire_to_gemm_out_dtype,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
+    match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str, plan_gemm_launch,
+    wire_to_gemm_out_dtype,
 };
 use crate::{RewriteOptions, saved_kernel_dram_seconds};
 
@@ -1147,11 +1147,7 @@ fn finalize_gemm_swiglu_and_quant(
     }
     let mut mm_fused = mm_adj.clone();
     let a_val = prologue_a.as_ref().map_or(mm_fused.a_val, |p| p.capture.root_val);
-    let a_rows = if extras.gather_mode == GemmGatherMode::GatheredRows {
-        *graph.value_shape(a_val).dims.first()?
-    } else {
-        mm_fused.m
-    };
+    let a_rows = mm_fused.a_rows(graph);
     let mut operands = vec![
         SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![a_rows, mm_fused.k]),
     ];
@@ -1273,18 +1269,7 @@ fn finalize_gemm_swiglu_and_quant(
     if options.deterministic && mm_fused.grouped.is_none() {
         attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
     }
-    if extras.scale_mode != GemmScaleMode::None {
-        attrs.push(("scale_mode".to_owned(), AttrVal::Str(extras.scale_mode.tag().to_owned())));
-    }
-    if extras.gather_mode != GemmGatherMode::None {
-        attrs.push((
-            "gather_mode".to_owned(),
-            AttrVal::Str(gather_mode_wire_name(extras.gather_mode).to_owned()),
-        ));
-    }
-    if extras.first_val.is_some() {
-        attrs.push(("first".to_owned(), AttrVal::Bool(true)));
-    }
+    extras.push_attrs(&mut attrs);
     mm_fused.controls.push_attrs(&mut attrs, mm_fused.grouped.is_some());
     let mut round_pre_act = false;
     if swiglu_fused {
