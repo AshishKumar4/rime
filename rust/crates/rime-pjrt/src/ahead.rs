@@ -18,7 +18,7 @@
 //! to share or not.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use rime_graph::Memory;
 
@@ -228,43 +228,66 @@ fn replay(
     again
 }
 
-fn splice(steps: &mut Vec<Step>, mut more: Insertions, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> bool {
-    let is_any = !more.is_empty();
+fn splice(steps: &mut Vec<Step>, more: Insertions, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> bool {
+    splice_with_removed(steps, more, &HashSet::new(), tensors, memory)
+}
+
+fn splice_with_removed(
+    steps: &mut Vec<Step>,
+    mut more: Insertions,
+    removed: &HashSet<usize>,
+    tensors: &mut Vec<Tensor>,
+    memory: &mut Vec<Memory>,
+) -> bool {
+    let is_any = !more.is_empty() || !removed.is_empty();
     for (nth, mut step) in std::mem::take(steps).into_iter().enumerate() {
         if let Some((again, mut names)) = more.remove(&nth) {
             steps.extend(again);
-            rename(&mut step, &mut names, tensors, memory);
+            if !removed.contains(&nth) {
+                rename(&mut step, &mut names, tensors, memory);
+            }
         }
-        steps.push(step);
+        if !removed.contains(&nth) {
+            steps.push(step);
+        }
     }
     is_any
+}
+
+/// Rebinds a tensor (or a `within` view of a rebound root) through `names`, minting and
+/// caching a matching view on the new root when needed.
+fn remap_tensor(tensor: &mut usize, names: &mut HashMap<usize, usize>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) {
+    if let Some(&id) = names.get(tensor) {
+        *tensor = id;
+    } else if let Some((root, from)) = tensors[*tensor].within
+        && let Some(&base) = names.get(&root)
+    {
+        let id = tensors.len();
+        let mut view = tensors[*tensor].clone();
+        view.within = Some((base, from));
+        tensors.push(view);
+        memory.push(Memory::Elsewhere);
+        names.insert(*tensor, id);
+        *tensor = id;
+    }
 }
 
 /// A new version of a root also gives each of its views a new binding.
 /// Earlier readers still need the original binding, including across turns.
 fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) {
     if names.is_empty() { return; }
-    let mut is = |tensor: &mut usize| {
-        if let Some(&id) = names.get(tensor) {
-            *tensor = id;
-        } else if let Some((root, from)) = tensors[*tensor].within
-            && let Some(&base) = names.get(&root)
-        {
-            let id = tensors.len();
-            let mut view = tensors[*tensor].clone();
-            view.within = Some((base, from));
-            tensors.push(view);
-            memory.push(Memory::Elsewhere);
-            names.insert(*tensor, id);
-            *tensor = id;
-        }
-    };
-    step.reads.iter_mut().chain(&mut step.writes).for_each(&mut is);
-    for (tensor, _) in &mut step.assembling { is(tensor); }
+    for tensor in step.reads.iter_mut().chain(&mut step.writes) {
+        remap_tensor(tensor, names, tensors, memory);
+    }
+    for (tensor, _) in &mut step.assembling {
+        remap_tensor(tensor, names, tensors, memory);
+    }
     if let Action::Loop { until, steps, stacks, .. } = &mut step.action {
-        for stack in stacks { is(&mut stack.tensor); }
+        for stack in stacks {
+            remap_tensor(&mut stack.tensor, names, tensors, memory);
+        }
         if let Until::Zero(flag) = until {
-            is(flag);
+            remap_tensor(flag, names, tensors, memory);
         }
         steps.iter_mut().for_each(|step| rename(step, names, tensors, memory));
     }

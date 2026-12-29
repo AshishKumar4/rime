@@ -2244,3 +2244,134 @@ fn stand_in_allocation_ooms_preserve_host_device_and_vmm_rollback() {
     drop((graph, src, dst));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn graph_fill_nodes_support_4_2_and_1_byte_aligned_spans() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // Pre-fill a 32-byte buffer with 0xA5 sentinel bytes, then zero three disjoint sub-spans
+    // exercising 4-byte (`offset=4, len=8`), 2-byte (`offset=14, len=6`), and 1-byte
+    // (`offset=21, len=5`) graph memset widths without disturbing neighboring bytes.
+    let buf = gpu.from_host(&mut stream, BufferDType::U8, &[32], &[0xA5u8; 32]).unwrap();
+    let mut step = Step::new();
+    let slot = step.tensor(&buf);
+    step.zero_part(slot, 4, 8).unwrap();
+    step.zero_part(slot, 14, 6).unwrap();
+    step.zero_part(slot, 21, 5).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    stream.replay(&mut graph).unwrap();
+    let got: Vec<u8> = buf.to_host(&mut stream).unwrap();
+    let mut want = vec![0xA5u8; 32];
+    want[4..12].fill(0);
+    want[14..20].fill(0);
+    want[21..26].fill(0);
+    assert_eq!(got, want, "4-, 2-, and 1-byte graph memsets must zero exact spans");
+    drop((graph, buf));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let buf = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    stream.synchronize().unwrap();
+
+    // Immediately after a submission, `stream.mark()` reuses the submission's tail event without
+    // allocating a second CUDA event, even while event creation is refused.
+    driver.hold(handle);
+    buf.write(&mut stream, &[7u8; 16]).unwrap();
+    driver.refuse_events(true);
+    let reused = stream.mark().expect("mark right after submission must reuse tail event");
+    driver.refuse_events(false);
+
+    // Enqueueing a stream wait (`after`) invalidates tail reuse so `mark()` allocates a fresh event.
+    let other_mark = other.mark().unwrap();
+    stream.after(&other_mark).unwrap();
+    let refused = sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
+    driver.refuse_events(true);
+    assert_driver_error(stream.mark().map(drop), refused);
+    driver.refuse_events(false);
+
+    reused.wait().unwrap();
+    let got: Vec<u8> = buf.to_host(&mut stream).unwrap();
+    assert_eq!(got, [7u8; 16]);
+
+    // A stream-ordered pool allocation also invalidates tail reuse so `mark()` never precedes it.
+    driver.hold(handle);
+    buf.write(&mut stream, &[9u8; 16]).unwrap();
+    let fresh = gpu.uninitialized(&mut stream, BufferDType::U8, &[256]).unwrap();
+    driver.refuse_events(true);
+    assert_driver_error(stream.mark().map(drop), refused);
+    driver.refuse_events(false);
+    driver.finish(handle);
+    stream.synchronize().unwrap();
+    let got2: Vec<u8> = buf.to_host(&mut stream).unwrap();
+    assert_eq!(got2, [9u8; 16]);
+
+    // Reentrant callback submission during `replay_hosted` sets `tail_marked = true`; the
+    // following hosted graph piece / transfer arrival must invalidate it via `Hosted::lock`.
+    let target = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x5Au8; 16]).unwrap();
+    let side = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let mut step = Step::new();
+    let target_slot = step.tensor(&target);
+    step.transfer(1, None, true).unwrap();
+    step.zero(target_slot).unwrap();
+    step.transfer(2, Some(target_slot), true).unwrap();
+    let mut hosted_graph = gpu.compile(&mut stream, step).unwrap();
+    stream.synchronize().unwrap();
+    let queue = Mutex::new(stream);
+    struct Reentrant<'a> {
+        driver: &'a Driver,
+        queue: &'a Mutex<Stream>,
+        side: &'a Tensor,
+        saw_second: AtomicBool,
+    }
+    impl Host for Reentrant<'_> {
+        fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String> {
+            let mut s = self.queue.lock().unwrap();
+            if channel == 1 {
+                self.side.write(&mut s, &[3u8; 16]).map_err(|e| e.to_string())?;
+                self.driver.refuse_events(true);
+                let reused = s.mark();
+                self.driver.refuse_events(false);
+                reused.map_err(|e| e.to_string())?;
+            } else {
+                assert_eq!(bytes, [0u8; 16]);
+                self.driver.refuse_events(true);
+                let stale_check = s.mark().map(drop);
+                self.driver.refuse_events(false);
+                assert_driver_error(stale_check, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+                self.saw_second.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    let host = Reentrant {
+        driver: &driver,
+        queue: &queue,
+        side: &side,
+        saw_second: AtomicBool::new(false),
+    };
+    {
+        // SAFETY: exclusive ownership of `hosted_graph` and its buffers across this replay.
+        let mut s = unsafe { Stream::replay_hosted(&queue, &mut hosted_graph, &[], Some(&host), None) }.unwrap();
+        driver.refuse_events(true);
+        let _end_mark = s.mark().expect("mark right after replay_hosted must reuse completion event");
+        driver.refuse_events(false);
+    }
+    assert!(host.saw_second.load(Ordering::SeqCst));
+    let mut stream = queue.into_inner().unwrap();
+    assert_eq!(side.to_host::<u8>(&mut stream).unwrap(), [3u8; 16]);
+    assert_eq!(target.to_host::<u8>(&mut stream).unwrap(), [0u8; 16]);
+
+    drop((hosted_graph, target, side, fresh, buf));
+    driver.assert_no_misuse();
+}
