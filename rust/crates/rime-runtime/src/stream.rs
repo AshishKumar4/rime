@@ -55,10 +55,7 @@ impl Stream {
     }
 
     pub(crate) fn upload(&mut self, tensor: &Tensor, data: &[u8]) -> Result<(), RuntimeError> {
-        let mut staging = self.uploads.take(self.raw.context(), data.len())?;
-        // SAFETY: a buffer returns to the pool only when the last submission
-        // using it has retired. This call owns its exclusive lease.
-        unsafe { staging.upload(self, tensor, data) }
+        self.uploads.upload_slice(self.raw.context(), data.len())?.upload(self, tensor, data)
     }
 
     pub(crate) fn raw(&self) -> &Arc<RawStream> {

@@ -32,7 +32,7 @@ use types::*;
 use rime_canon::framing::DigestWriter;
 use rime_xla::wire::DeviceTarget;
 
-use crate::client::{Backend, Buffer, Client, Event, Executable, Held, Transfers, strided};
+use crate::client::{Backend, Buffer, Client, Event, Executable, Held, Transfers, is_row_major_contiguous, strided};
 use crate::cluster::{Location, Processes, Store};
 use crate::compile::Target;
 use crate::program::{Shape, Space};
@@ -1284,7 +1284,7 @@ functions! {
         let strides = elements((*args).byte_strides, (*args).num_byte_strides)?;
         let mut held = Vec::new();
         let data = (*args).data.cast::<u8>();
-        let content = if strides.is_empty() {
+        let content = if strides.is_empty() || is_row_major_contiguous(element, &dims, strides) {
             elements(data, bytes)?
         } else {
             held = crate::eval::zeroed(bytes)?;
@@ -1944,12 +1944,14 @@ functions! {
     fn buffer_to_host(args: PJRT_Buffer_ToHostBuffer_Args) {
         let buffer = &behind::<_, BufferHandle>((*args).src)?.buffer;
         let Shape { element, dims } = buffer.shape();
-        let strides = if (*args).host_layout.is_null() {
-            dense(*element, dims, &by_rows(dims.len()))
+        let (size, strides) = if (*args).host_layout.is_null() {
+            (buffer.shape().bytes(), None)
         } else {
-            layout_strides((*args).host_layout, *element, dims)?
+            let strides = layout_strides((*args).host_layout, *element, dims)?;
+            let size = extent(*element, dims, &strides)?;
+            let strided_opt = (!is_row_major_contiguous(*element, dims, &strides)).then_some(strides);
+            (size, strided_opt)
         };
-        let size = extent(*element, dims, &strides)?;
         if (*args).dst.is_null() {
             ((*args).dst_size, (*args).event) = (size, null_mut());
             return Ok(());
@@ -1957,15 +1959,23 @@ functions! {
         if (*args).dst_size < size {
             return Err(Error::invalid(format!("{} bytes do not hold a buffer of {size}", (*args).dst_size)));
         }
-        let mut runs = Vec::new();
-        strided((*element, dims), &strides, |at, there, count| runs.push((at, there, count)))?;
         let into = Destination((*args).dst.cast::<u8>());
-        let copied = buffer.read_then(0, buffer.shape().bytes(), Box::new(move |bytes: &[u8]| {
-            for (at, there, count) in runs {
-                // `extent` checked that all of it is inside the caller's memory, which it keeps until the event is over.
-                ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.at(there), count);
+        let copied = match strides {
+            None => buffer.read_then(0, size, Box::new(move |bytes: &[u8]| {
+                // `dst_size >= size` and row-major contiguous layout fills `dst[0..size]` directly.
+                ptr::copy_nonoverlapping(bytes.as_ptr(), into.at(0), bytes.len());
+            }))?,
+            Some(strides) => {
+                let mut runs = Vec::new();
+                strided((*element, dims), &strides, |at, there, count| runs.push((at, there, count)))?;
+                buffer.read_then(0, buffer.shape().bytes(), Box::new(move |bytes: &[u8]| {
+                    for (at, there, count) in runs {
+                        // `extent` checked that all of it is inside the caller's memory, which it keeps until the event is over.
+                        ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.at(there), count);
+                    }
+                }))?
             }
-        }))?;
+        };
         (*args).event = give_event(copied);
     }
 

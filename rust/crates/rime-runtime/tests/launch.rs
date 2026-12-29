@@ -2474,3 +2474,79 @@ fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skip
     drop((_invalidate, fbuf, fresh_other, fs, fresh_gpu, pinned, buf, stream));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn small_inflight_uploads_pack_into_one_pinned_slab_and_recycle() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+
+    // 1. 96 concurrent in-flight small uploads (8..32 B) held on one stream must share ONE
+    //    64 KiB pinned slab (`pin 65536`) instead of issuing 96 `cuMemHostAlloc` driver calls,
+    //    with zero cross-slice aliasing across adjacent 64-byte-aligned slots.
+    let small_bufs: Vec<Tensor> = (0..96)
+        .map(|i| {
+            let len = 8 * (1 + (i % 4)) as u64;
+            gpu.uninitialized(&mut stream, BufferDType::U8, &[len]).unwrap()
+        })
+        .collect();
+    stream.synchronize().unwrap();
+
+    let run_wave = |driver: &mut Driver,
+                    stream: &mut Stream,
+                    bufs: &[Tensor],
+                    seed: u8,
+                    step_mul: usize,
+                    want_pins: &[&str]| {
+        let before = driver.journal().len();
+        driver.hold(handle);
+        for (i, dst) in bufs.iter().enumerate() {
+            let len = dst.storage().len_bytes();
+            let payload: Vec<u8> = (0..len).map(|b| seed.wrapping_add((i * step_mul + b * 3) as u8)).collect();
+            dst.write(stream, &payload).unwrap();
+        }
+        driver.finish(handle);
+        stream.synchronize().unwrap();
+        let delta = &driver.journal()[before..];
+        let pins: Vec<&str> = delta.iter().filter(|l| l.starts_with("pin ")).map(String::as_str).collect();
+        assert_eq!(pins, want_pins, "unexpected cuMemHostAlloc sequence for upload wave");
+        assert_eq!(delta.iter().filter(|l| l.starts_with("upload ")).count(), bufs.len());
+        for (i, dst) in bufs.iter().enumerate() {
+            let len = dst.storage().len_bytes();
+            let want: Vec<u8> = (0..len).map(|b| seed.wrapping_add((i * step_mul + b * 3) as u8)).collect();
+            assert_eq!(dst.to_host::<u8>(stream).unwrap(), want, "upload slot {i} corrupted");
+        }
+    };
+    run_wave(&mut driver, &mut stream, &small_bufs, 17, 7, &["pin 65536"]);
+    // 2. Once retired, `ActiveSlab` rewinds to offset 0 in place with zero new `cuMemHostAlloc`.
+    run_wave(&mut driver, &mut stream, &small_bufs, 91, 7, &[]);
+
+    // 3. Overflowing one 64 KiB slab with 130 concurrent 512 B uploads allocates at most one
+    //    second 64 KiB slab, then recycles both slabs with zero allocations on the next wave.
+    let med_bufs: Vec<Tensor> = (0..130)
+        .map(|_| gpu.uninitialized(&mut stream, BufferDType::U8, &[512]).unwrap())
+        .collect();
+    stream.synchronize().unwrap();
+    run_wave(&mut driver, &mut stream, &med_bufs, 5, 13, &["pin 65536"]);
+    run_wave(&mut driver, &mut stream, &med_bufs, 43, 13, &[]);
+
+    // 4. Large upload (`> 32 KiB`) takes its own power-of-two bucket (`128 KiB`) without evicting
+    //    the hot 64 KiB small-upload slab.
+    let big = gpu.uninitialized(&mut stream, BufferDType::U8, &[70 * 1024]).unwrap();
+    stream.synchronize().unwrap();
+    let before_big = driver.journal().len();
+    let big_data: Vec<u8> = (0..70 * 1024).map(|i| ((i * 5 + 11) & 0xff) as u8).collect();
+    big.write(&mut stream, &big_data).unwrap();
+    stream.synchronize().unwrap();
+    let big_pins: Vec<&str> = driver.journal()[before_big..]
+        .iter()
+        .filter(|l| l.starts_with("pin "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(big_pins, ["pin 131072"]);
+    assert_eq!(big.to_host::<u8>(&mut stream).unwrap(), big_data);
+    run_wave(&mut driver, &mut stream, &small_bufs, 123, 7, &[]);
+
+    drop((big, med_bufs, small_bufs, stream, gpu));
+    driver.assert_no_misuse();
+}
