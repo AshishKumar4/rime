@@ -1517,3 +1517,119 @@ fn multi_process_c_abi_exposes_process_indices_addressable_ranks_and_zero_kv_on_
         }
     });
 }
+
+#[test]
+fn compile_memory_refusal_carries_memory_allocation_failure_payload() {
+    struct TinyCudaPlugin;
+    impl Plugin for TinyCudaPlugin {
+        fn open(_: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
+            Err(Error::unimplemented("offline only"))
+        }
+        fn topology(name: &str, options: &[(String, Value)]) -> Result<TopologyInfo, Error> {
+            Ok(TopologyInfo {
+                name: "rime_cuda".into(),
+                version: "rime offline cuda".into(),
+                target: Target::cuda_offline(name, options)?,
+            })
+        }
+    }
+    static TINY_API: Api = api::<TinyCudaPlugin>();
+
+    unsafe extern "C" fn collect_payload(
+        key: *const c_char,
+        key_size: usize,
+        value: *const c_char,
+        value_size: usize,
+        user_arg: *mut c_void,
+    ) {
+        // SAFETY: visitor receives valid slices for this call and `user_arg` points to `Vec<(String, Vec<u8>)>`.
+        unsafe {
+            let out = &mut *user_arg.cast::<Vec<(String, Vec<u8>)>>();
+            let key = string(key, key_size);
+            let value = elements(value.cast::<u8>(), value_size).expect("payload bytes").to_vec();
+            out.push((key, value));
+        }
+    }
+
+    let mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<256xf32>) -> tensor<256xf32>}> ({
+      ^bb0(%x: tensor<256xf32>):
+        %y = "stablehlo.add"(%x, %x) : (tensor<256xf32>, tensor<256xf32>) -> tensor<256xf32>
+        "func.return"(%y) : (tensor<256xf32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let mem_opt = int_opt("memory_bytes", 64);
+
+    // SAFETY: valid C-ABI structs with matching `struct_size` and owned pointers for each call.
+    unsafe {
+        let mut topo_args: PJRT_TopologyDescription_Create_Args = std::mem::zeroed();
+        topo_args.struct_size = size_of::<PJRT_TopologyDescription_Create_Args>();
+        topo_args.topology_name = b"h100:1".as_ptr().cast();
+        topo_args.topology_name_size = b"h100:1".len();
+        topo_args.create_options = &raw const mem_opt;
+        topo_args.num_options = 1;
+        assert_eq!(outcome(TINY_API.0.TopologyDescription_Create.unwrap()(&raw mut topo_args)), Ok(()));
+        let topo = topo_args.topology;
+
+        let mut prog: PJRT_Program = std::mem::zeroed();
+        prog.struct_size = size_of::<PJRT_Program>();
+        prog.code = mlir.as_ptr().cast_mut().cast();
+        prog.code_size = mlir.len();
+        prog.format = b"mlir".as_ptr().cast();
+        prog.format_size = 4;
+
+        let mut compile_args: PJRT_Compile_Args = std::mem::zeroed();
+        compile_args.struct_size = size_of::<PJRT_Compile_Args>();
+        compile_args.topology = topo;
+        compile_args.program = &raw const prog;
+        let err = TINY_API.0.Compile.unwrap()(&raw mut compile_args);
+        assert!(!err.is_null(), "compile over 64 B limit must fail");
+
+        let mut code_args: PJRT_Error_GetCode_Args = std::mem::zeroed();
+        code_args.struct_size = size_of::<PJRT_Error_GetCode_Args>();
+        code_args.error = err;
+        assert_eq!(outcome(TINY_API.0.Error_GetCode.unwrap()(&raw mut code_args)), Ok(()));
+        assert_eq!(code_args.code, PJRT_Error_Code_RESOURCE_EXHAUSTED);
+
+        // Both PJRT_Api::Error_ForEachPayload and PJRT_Error::vtable->for_each_payload must expose the payload.
+        let mut via_api: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut fe_args: PJRT_Error_ForEachPayload_Args = std::mem::zeroed();
+        fe_args.struct_size = size_of::<PJRT_Error_ForEachPayload_Args>();
+        fe_args.error = err;
+        fe_args.visitor = Some(collect_payload);
+        fe_args.user_arg = (&raw mut via_api).cast();
+        assert_eq!(outcome(TINY_API.0.Error_ForEachPayload.unwrap()(&raw mut fe_args)), Ok(()));
+
+        let mut via_vtable: Vec<(String, Vec<u8>)> = Vec::new();
+        let vtable = &*(*err).vtable;
+        vtable.for_each_payload.unwrap()(err, Some(collect_payload), (&raw mut via_vtable).cast());
+
+        assert_eq!(via_api, via_vtable);
+        assert_eq!(via_api.len(), 1);
+        assert_eq!(via_api[0].0, crate::options::MEMORY_ALLOCATION_FAILURE_KEY);
+        let (device_ordinal, requested_bytes, host, allocator) =
+            crate::options::read_memory_allocation_failure(&via_api[0].1).expect("valid proto");
+        assert_eq!(device_ordinal, 0);
+        assert!(requested_bytes >= 2048, "expected >= 2048 B for 2x tensor<256xf32>, got {requested_bytes}");
+        assert!(!host);
+        assert_eq!(allocator, "rime");
+
+        // Null visitor on Error_ForEachPayload returns INVALID_ARGUMENT cleanly.
+        let mut bad_fe: PJRT_Error_ForEachPayload_Args = std::mem::zeroed();
+        bad_fe.struct_size = size_of::<PJRT_Error_ForEachPayload_Args>();
+        bad_fe.error = err;
+        assert_eq!(
+            outcome(TINY_API.0.Error_ForEachPayload.unwrap()(&raw mut bad_fe)).unwrap_err().0,
+            PJRT_Error_Code_INVALID_ARGUMENT
+        );
+
+        let mut de: PJRT_Error_Destroy_Args = std::mem::zeroed();
+        de.struct_size = size_of::<PJRT_Error_Destroy_Args>();
+        de.error = err;
+        TINY_API.0.Error_Destroy.unwrap()(&raw mut de);
+        let mut dt: PJRT_TopologyDescription_Destroy_Args = std::mem::zeroed();
+        dt.struct_size = size_of::<PJRT_TopologyDescription_Destroy_Args>();
+        dt.topology = topo;
+        assert_eq!(outcome(TINY_API.0.TopologyDescription_Destroy.unwrap()(&raw mut dt)), Ok(()));
+    }
+}

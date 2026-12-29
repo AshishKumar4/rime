@@ -550,6 +550,42 @@ jobs:
           ).compile()
           mp = rime.memory_plan(compiled)
           assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
+
+          # Offline OOM refusal must carry XLA's MemoryAllocationFailure payload through JaxRuntimeError.payloads.
+          import jaxlib._jax as jx
+          tiny_topo = topologies.get_topology_desc("h100:1", platform="rime_cuda", memory_bytes=64)
+          tiny_d = tiny_topo.devices[0]
+          try:
+              jax.jit(lambda x: x + 1.0).lower(
+                  jax.ShapeDtypeStruct((256,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(tiny_d))
+              ).compile()
+              raise AssertionError("expected RESOURCE_EXHAUSTED on 64 B offline topology")
+          except jax.errors.JaxRuntimeError as exc:
+              assert exc.error_code_string == "RESOURCE_EXHAUSTED", exc.error_code_string
+              key = "tf-allocator-allocation-error"
+              assert key in jx.error_payload_messages and key in exc.payloads, exc.payloads
+              buf, pos, fields = exc.payloads[key], 0, {}
+              while pos < len(buf):
+                  val = shift = 0
+                  while True:
+                      b = buf[pos]; pos += 1; val |= (b & 0x7F) << shift; shift += 7
+                      if not (b & 0x80): break
+                  num, wire = val >> 3, val & 7
+                  if wire == 0:
+                      v = shift = 0
+                      while True:
+                          b = buf[pos]; pos += 1; v |= (b & 0x7F) << shift; shift += 7
+                          if not (b & 0x80): break
+                      fields[num] = v
+                  elif wire == 2:
+                      n = shift = 0
+                      while True:
+                          b = buf[pos]; pos += 1; n |= (b & 0x7F) << shift; shift += 7
+                          if not (b & 0x80): break
+                      fields[num] = buf[pos:pos + n]; pos += n
+                  else:
+                      raise AssertionError(f"unexpected wire type {wire}")
+              assert fields.get(1, 0) == 0 and fields.get(2, 0) >= 2048 and fields.get(3, 0) == 0 and fields.get(4) == b"rime", fields
           print("PJRT_UNSET_SMOKE_OK", d.device_kind)
           PY
           # 2. JAX_PLATFORMS=cpu: offline topology + compile succeed without loading librime_pjrt_cuda.so first.

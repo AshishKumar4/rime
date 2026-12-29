@@ -100,6 +100,17 @@ fn delimited<'a>(message: &mut &'a [u8]) -> Result<&'a [u8], Error> {
 /// Type URL packed inside `xla::PjRtTopologyDescriptionProto.platform_specific_topology` (`Any`).
 const TOPOLOGY_TYPE_URL: &str = "type.googleapis.com/rime.pjrt.TopologyDescription";
 
+/// Payload key for `stream_executor.MemoryAllocationFailure` (`xla/stream_executor/error_payloads.proto`).
+pub const MEMORY_ALLOCATION_FAILURE_KEY: &str = "tf-allocator-allocation-error";
+
+fn write_varint_field(out: &mut Vec<u8>, field_number: u8, value: u64) {
+    if value == 0 {
+        return;
+    }
+    write_varint(out, u64::from(field_number) << 3);
+    write_varint(out, value);
+}
+
 fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -107,6 +118,42 @@ fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
     write_varint(out, u64::from(field_number) << 3 | 2);
     write_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
+}
+
+/// Serializes `stream_executor.MemoryAllocationFailure` (`xla/stream_executor/error_payloads.proto`):
+/// `1: int64 device_ordinal`, `2: uint64 requested_bytes`, `3: bool host`, `4: string allocator`.
+pub(crate) fn write_memory_allocation_failure(
+    device_ordinal: i64,
+    requested_bytes: u64,
+    host: bool,
+    allocator: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(allocator.len() + 32);
+    write_varint_field(&mut out, 1, device_ordinal as u64);
+    write_varint_field(&mut out, 2, requested_bytes);
+    write_varint_field(&mut out, 3, u64::from(host));
+    write_bytes_field(&mut out, 4, allocator.as_bytes());
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn read_memory_allocation_failure(message: &[u8]) -> Result<(i64, u64, bool, String), Error> {
+    let (mut device_ordinal, mut requested_bytes, mut host, mut allocator) = (0i64, 0u64, false, String::new());
+    fields(message, |number, field| {
+        match (number, field) {
+            (1, Field::Number(v)) => device_ordinal = v as i64,
+            (2, Field::Number(v)) => requested_bytes = v,
+            (3, Field::Number(v)) => host = v != 0,
+            (4, Field::Bytes(bytes)) => {
+                allocator = std::str::from_utf8(bytes)
+                    .map_err(|_| Error::invalid("allocator is not UTF-8"))?
+                    .to_owned();
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((device_ordinal, requested_bytes, host, allocator))
 }
 
 /// Wraps Rime's serialized topology bytes in `xla::PjRtTopologyDescriptionProto`
@@ -376,5 +423,20 @@ mod tests {
         let mut wrong_proto = Vec::new();
         write_bytes_field(&mut wrong_proto, 9, &wrong_any);
         assert!(read_topology_proto(&wrong_proto).is_err());
+    }
+
+    #[test]
+    fn memory_allocation_failure_proto_round_trips() {
+        for (ord, req, host, alloc) in [
+            (0i64, 338_809_399_192u64, false, "rime"),
+            (-1i64, 0u64, false, "CUDA driver"),
+            (3i64, 1 << 34, true, "host"),
+        ] {
+            let bytes = write_memory_allocation_failure(ord, req, host, alloc);
+            assert_eq!(
+                read_memory_allocation_failure(&bytes).expect("valid MemoryAllocationFailure proto"),
+                (ord, req, host, alloc.to_owned()),
+            );
+        }
     }
 }

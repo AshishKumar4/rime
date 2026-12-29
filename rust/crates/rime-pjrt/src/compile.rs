@@ -499,8 +499,19 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     })?;
     // What does not fit fails where it is compiled, as it would where it ran, and says by how much.
     let (least, most) = (least.unwrap_or_default(), target.memory.unwrap_or_default());
+    let devices = if options.devices.is_empty() { &target.devices } else { &options.devices };
+    let device_ordinal = devices
+        .iter()
+        .find_map(|&id| target.topology.local(id).ok().map(|ord| ord as i64))
+        .or_else(|| devices.first().copied())
+        .unwrap_or(-1);
     found.ok_or_else(|| {
-        Error::exhausted(format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"))
+        Error::exhausted_device_memory(
+            format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"),
+            device_ordinal,
+            least,
+            "rime",
+        )
     })
 }
 
