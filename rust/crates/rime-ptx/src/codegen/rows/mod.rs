@@ -8921,7 +8921,7 @@ mod tests {
                 let (mis_out, _) = run(true, false);
                 assert_eq!(aligned_out, mis_out, "{label}: misaligned p_out-only drift");
             }
-            if label == "bf16_to_f32_layernorm_stream" {
+            if matches!(reduce, RowChainReduce::LayerNorm { .. }) {
                 // Independent f64 oracle checking LayerNorm (variance, weight, bias, Tanh) via `aux0`
                 // and `PreSubRed` (`pre - sum(pre)`) via `out`.
                 let aux = aligned_aux.as_ref().expect("layernorm tee aux");
