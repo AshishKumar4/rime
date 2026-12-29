@@ -1536,6 +1536,56 @@ fn emit_channel_scan_rows(
     ]);
 }
 
+/// Walks `grid.x` in contiguous 64-bit lane units (`cx * threads + tid`, stride `gx * threads`),
+/// invoking `emit_body(body, 4)` when `channels % 4 == 0` (`%rd_c_idx = lane * 4 < channels`) and
+/// `emit_body(body, 1)` otherwise (`%rd_c_idx = lane < channels`).
+fn emit_channel_grid_walk(
+    body: &mut Vec<String>,
+    threads: u32,
+    cx_src: &str,
+    gx_src: &str,
+    mut emit_body: impl FnMut(&mut Vec<String>, u32),
+) {
+    body.extend([
+        format!("mov.u32 %r_gx, {gx_src};"),
+        "mov.u32 %r_tid, %tid.x;".into(),
+        format!("mov.u32 %r_cx, {cx_src};"),
+        "cvt.u64.u32 %rd_channels, %r_channels;".into(),
+        format!("mul.wide.u32 %rd_c0, %r_cx, {threads};"),
+        "cvt.u64.u32 %rd_c, %r_tid;".into(),
+        "add.u64 %rd_c0, %rd_c0, %rd_c;".into(),
+        format!("mul.wide.u32 %rd_stride, %r_gx, {threads};"),
+        "shl.b64 %rd_step, %rd_channels, 2;".into(),
+        "and.b32 %r_rem, %r_channels, 3;".into(),
+        "setp.ne.u32 %p_done, %r_rem, 0;".into(),
+        "@%p_done bra L_SC_ENTRY;".into(),
+        "shr.u64 %rd_limit, %rd_channels, 2;".into(),
+        "setp.ge.u64 %p_done, %rd_c0, %rd_limit;".into(),
+        "@%p_done bra L_exit;".into(),
+        "L_V4_CHANNEL:".into(),
+        "shl.b64 %rd_c_idx, %rd_c0, 2;".into(),
+    ]);
+    emit_body(body, 4);
+    body.extend([
+        "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
+        "setp.lt.u64 %p_done, %rd_c0, %rd_limit;".into(),
+        "@%p_done bra L_V4_CHANNEL;".into(),
+        "bra L_exit;".into(),
+        "L_SC_ENTRY:".into(),
+        "setp.ge.u64 %p_done, %rd_c0, %rd_channels;".into(),
+        "@%p_done bra L_exit;".into(),
+        "L_SC_CHANNEL:".into(),
+        "mov.u64 %rd_c_idx, %rd_c0;".into(),
+    ]);
+    emit_body(body, 1);
+    body.extend([
+        "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
+        "setp.lt.u64 %p_done, %rd_c0, %rd_channels;".into(),
+        "@%p_done bra L_SC_CHANNEL;".into(),
+        "L_exit:".into(),
+    ]);
+}
+
 /// Load and scale the terms before advancing the channel carries.
 pub fn emit_channel_scan_with_terms(
     spec: ChunkedPrefixScanSpec,
@@ -1575,52 +1625,16 @@ pub fn emit_channel_scan_with_terms(
         "ld.param.u32 %r_rows, [p_rows];".into(),
         "ld.param.u32 %r_len, [p_len];".into(),
         "ld.param.u32 %r_channels, [p_channels];".into(),
-        "mov.u32 %r_gx, %nctaid.x;".into(),
         "mov.u32 %r_gy, %nctaid.y;".into(),
         "mov.u32 %r_gz, %nctaid.z;".into(),
-        "mov.u32 %r_tid, %tid.x;".into(),
-        "mov.u32 %r_cx, %ctaid.x;".into(),
-        // Walk grid.x in contiguous lane units (`ctaid.x * threads + tid`, stride `nctaid.x * threads`)
-        // in 64-bit: v4 bounds by `channels / 4` and shifts live indices by 2, while the odd-channel
-        // fallback bounds by `channels` directly so warp reads stay contiguous and near-`u32::MAX`
-        // channel counts never wrap.
-        "cvt.u64.u32 %rd_channels, %r_channels;".into(),
-        format!("mul.wide.u32 %rd_c0, %r_cx, {threads};"),
-        "cvt.u64.u32 %rd_c, %r_tid;".into(),
-        "add.u64 %rd_c0, %rd_c0, %rd_c;".into(),
-        format!("mul.wide.u32 %rd_stride, %r_gx, {threads};"),
         "sub.u32 %r_ntiles, %r_len, 1;".into(),
         format!("div.u32 %r_ntiles, %r_ntiles, {tile};"),
         "add.u32 %r_ntiles, %r_ntiles, 1;".into(),
-        "shl.b64 %rd_step, %rd_channels, 2;".into(),
-        "and.b32 %r_rem, %r_channels, 3;".into(),
-        "setp.ne.u32 %p_done, %r_rem, 0;".into(),
-        "@%p_done bra L_SC_ENTRY;".into(),
-        "shr.u64 %rd_limit, %rd_channels, 2;".into(),
-        "setp.ge.u64 %p_done, %rd_c0, %rd_limit;".into(),
-        "@%p_done bra L_exit;".into(),
-        "L_V4_CHANNEL:".into(),
-        "shl.b64 %rd_c_idx, %rd_c0, 2;".into(),
     ]);
-    emit_channel_scan_rows(&mut body, spec, terms, fields, id_a, id_b, "V4", tile, 4, loads);
-    body.extend([
-        "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
-        "setp.lt.u64 %p_done, %rd_c0, %rd_limit;".into(),
-        "@%p_done bra L_V4_CHANNEL;".into(),
-        "bra L_exit;".into(),
-        "L_SC_ENTRY:".into(),
-        "setp.ge.u64 %p_done, %rd_c0, %rd_channels;".into(),
-        "@%p_done bra L_exit;".into(),
-        "L_SC_CHANNEL:".into(),
-        "mov.u64 %rd_c_idx, %rd_c0;".into(),
-    ]);
-    emit_channel_scan_rows(&mut body, spec, terms, fields, id_a, id_b, "SC", tile, 1, loads);
-    body.extend([
-        "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
-        "setp.lt.u64 %p_done, %rd_c0, %rd_channels;".into(),
-        "@%p_done bra L_SC_CHANNEL;".into(),
-        "L_exit:".into(),
-    ]);
+    emit_channel_grid_walk(&mut body, threads, "%ctaid.x", "%nctaid.x", |body, lanes| {
+        let tag = if lanes == 4 { "V4" } else { "SC" };
+        emit_channel_scan_rows(body, spec, terms, fields, id_a, id_b, tag, tile, lanes, loads);
+    });
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
         body.push("griddepcontrol.launch_dependents;".into());
@@ -2168,68 +2182,56 @@ mod tests {
 
         // Near-`u32::MAX` channel counts (`u32::MAX - 3` at 128 threads -> `grid.x * threads * 4 == 2^32`,
         // and `u32::MAX` at non-power-of-two 96 threads crossing `u32::MAX` mid-warp on `gx - 2`)
-        // must compute exact 64-bit channel indices and terminate without wrapping or looping forever.
-        let probe_hook = |label: &str| {
-            format!(
-                "{label}:\n\
-                 \tcvt.u64.u32 %rd_ptr, %r_tid;\n\
-                 \tshl.b64 %rd_ptr, %rd_ptr, 2;\n\
-                 \tadd.u64 %rd_ptr, %rd_b, %rd_ptr;\n\
-                 \tld.global.u32 %r_rem, [%rd_ptr];\n\
-                 \tadd.u32 %r_rem, %r_rem, 1;\n\
-                 \tst.global.u32 [%rd_ptr], %r_rem;\n\
-                 \tcvt.u64.u32 %rd_ptr, %r_tid;\n\
-                 \tshl.b64 %rd_ptr, %rd_ptr, 3;\n\
-                 \tadd.u64 %rd_ptr, %rd_out_b, %rd_ptr;\n\
-                 \tst.global.u64 [%rd_ptr], %rd_c_idx;"
-            )
-        };
+        // drive the shared `emit_channel_grid_walk` emitter directly with supplied `(cx, gx)` inputs
+        // and a lane counter body (no text surgery or 16 GiB allocation).
         for (threads, channels, cta_from_end) in [
             (128u32, u32::MAX - 3, 1u32),
             (96u32, u32::MAX, 2u32),
         ] {
-            let kernel = emit_channel_scan_with_terms(
-                ChunkedPrefixScanSpec {
-                    target_sm: sm,
-                    op: PrefixScanOp::Add,
-                    exclusive: false,
-                    reverse: false,
-                    emit_chunk_totals: false,
-                    has_carry_in: false,
-                    uses_pdl: false,
-                    threads_per_block: threads,
-                },
-                facts,
-                ScanTerms::default(),
-            )
-            .unwrap();
             let gx = u64::from(channels).div_ceil(u64::from(threads) * 4) as u32;
             let probe_cx = gx - cta_from_end;
-            // Drive the actual emitted PTX at CTA `(probe_cx, 0, 0)` with `p_rows = 0` (skipping
-            // global scan loads/stores), recording each lane's visit count and last 64-bit channel
-            // index at `L_*_ROW_DONE` into a tiny buffer (no 16 GiB allocation).
-            let probe_ptx = kernel
-                .ptx_text
-                .replace("mov.u32 %r_gx, %nctaid.x;", &format!("mov.u32 %r_gx, {gx};"))
-                .replace("mov.u32 %r_cx, %ctaid.x;", &format!("mov.u32 %r_cx, {probe_cx};"))
-                .replace("L_V4_ROW_DONE:", &probe_hook("L_V4_ROW_DONE"))
-                .replace("L_SC_ROW_DONE:", &probe_hook("L_SC_ROW_DONE"));
-            let args = [
-                ("p_b", ParamVal::Buf(0)),
-                ("p_out_b", ParamVal::Buf(1)),
-                ("p_rows", ParamVal::U32(0)),
-                ("p_len", ParamVal::U32(1)),
-                ("p_channels", ParamVal::U32(channels)),
+            let mut body = vec![
+                "ld.param.u64 %rd_v, [p_visits];".into(),
+                "ld.param.u64 %rd_l, [p_last];".into(),
+                "ld.param.u32 %r_channels, [p_channels];".into(),
+                "ld.param.u32 %r_in_cx, [p_cx];".into(),
+                "ld.param.u32 %r_in_gx, [p_gx];".into(),
             ];
-            let res = run_ptx_grid_3d(
-                &probe_ptx,
+            emit_channel_grid_walk(&mut body, threads, "%r_in_cx", "%r_in_gx", |body, lanes| {
+                body.extend([
+                    "cvt.u64.u32 %rd_ptr, %r_tid;".into(),
+                    "shl.b64 %rd_ptr, %rd_ptr, 2;".into(),
+                    "add.u64 %rd_ptr, %rd_v, %rd_ptr;".into(),
+                    "ld.global.u32 %r_rem, [%rd_ptr];".into(),
+                    format!("add.u32 %r_rem, %r_rem, {lanes};"),
+                    "st.global.u32 [%rd_ptr], %r_rem;".into(),
+                    "cvt.u64.u32 %rd_ptr, %r_tid;".into(),
+                    "shl.b64 %rd_ptr, %rd_ptr, 3;".into(),
+                    "add.u64 %rd_ptr, %rd_l, %rd_ptr;".into(),
+                    "st.global.u64 [%rd_ptr], %rd_c_idx;".into(),
+                ]);
+            });
+            body.push("ret;".into());
+            let stmts = crate::codegen::inst::parse_ptx_body(&body).expect("parse channel walk probe");
+            let args = [
+                ("p_visits", ParamVal::Buf(0)),
+                ("p_last", ParamVal::Buf(1)),
+                ("p_channels", ParamVal::U32(channels)),
+                ("p_cx", ParamVal::U32(probe_cx)),
+                ("p_gx", ParamVal::U32(gx)),
+            ];
+            let res = crate::codegen::machine::launch::try_run_ptx_stmts(
+                &stmts,
+                None,
+                [1, 1, 1],
                 [1, 1, 1],
                 threads,
                 0,
                 &args,
                 vec![vec![0u8; threads as usize * 4], vec![0xffu8; threads as usize * 8]],
-            );
-            let visits: Vec<u32> = res.buffers[0]
+            )
+            .expect("channel walk probe must terminate without wrap");
+            let covered: Vec<u32> = res.buffers[0]
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
@@ -2238,19 +2240,20 @@ mod tests {
                 .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
             let v4 = channels.is_multiple_of(4);
+            let lanes = if v4 { 4u32 } else { 1u32 };
             let limit = if v4 { u64::from(channels) / 4 } else { u64::from(channels) };
             let stride = u64::from(gx) * u64::from(threads);
             let base = u64::from(probe_cx) * u64::from(threads);
-            for (tid, (&got_visits, &got_last)) in visits.iter().zip(&last_idx).enumerate() {
+            for (tid, (&got_covered, &got_last)) in covered.iter().zip(&last_idx).enumerate() {
                 let start = base + tid as u64;
                 if start < limit {
                     let want_visits = ((limit - 1 - start) / stride + 1) as u32;
                     let want_lane = start + u64::from(want_visits - 1) * stride;
                     let want_last = if v4 { want_lane * 4 } else { want_lane };
-                    assert_eq!(got_visits, want_visits, "threads={threads} channels={channels} tid={tid} visits");
+                    assert_eq!(got_covered, want_visits * lanes, "threads={threads} channels={channels} tid={tid}");
                     assert_eq!(got_last, want_last, "threads={threads} channels={channels} tid={tid} last_idx");
                 } else {
-                    assert_eq!(got_visits, 0, "OOB lane {tid} must not wrap into valid channels");
+                    assert_eq!(got_covered, 0, "OOB lane {tid} must not wrap into valid channels");
                 }
             }
         }
