@@ -464,10 +464,19 @@ fn gemm_chains(
             );
             let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
             let local_m = if hopper_mcast { plan.tile_m / plan.cluster_ctas } else { plan.tile_m };
-            if drain.scratch || (req.kind.is_dense() && req.accumulate) || atom == 0 {
+            if drain.scratch || atom == 0 {
                 let elems_per_thr = f64::from(local_m * out_tile_n) / f64::from((plan.warpgroups * 128).max(1));
+                let paired = req.kind.is_dense()
+                    && !drain.scratch
+                    && crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                        *req,
+                        req.epilogue.is_gated_packed(),
+                        drain.elem_ops,
+                        crate::codegen::gemm::epilogue::GemmEpilogueScales::default(),
+                    );
+                let stores = if paired { elems_per_thr / 2.0 } else { elems_per_thr };
                 (
-                    elems_per_thr,
+                    stores,
                     elems_per_thr * f64::from(req.output_dtype.element_bytes()),
                     0.0,
                     0.0,
@@ -2916,7 +2925,6 @@ fn gemm_tile(
         let family = plan.exec_family();
         match family {
             NvidiaIsaFamily::HopperWgmmaTma if drain.scratch
-                || req.accumulate
                 || crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family).is_none() =>
             {
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
@@ -9909,6 +9917,46 @@ mod tests {
             (smem_delta - 2.0 * ep_bytes_2).abs() < 1.0,
             "FP32-staged BF16 acc must double staged SMEM bytes: delta={smem_delta} vs 2*ep_bytes={}",
             2.0 * ep_bytes_2
+        );
+        // Hopper dense `accumulate=true` reserves 0 TMA epilogue SMEM in `plan.rs` and prices
+        // paired raw stores (`elems_per_thr / 2`), while Hopper `GroupedGmm` keeps SMEM staging.
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let hop_dense_acc = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            m: 1024,
+            n: 2048,
+            k: 64,
+            groups: 1,
+            accumulate: true,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_stages: 0,
+            requested_splits: 1,
+            ..bf16_acc_req
+        };
+        let hop_dense_plan = crate::codegen::gemm::plan::derive_gemm_plan(hop_dense_acc, h100).unwrap();
+        let hop_dense_base = hop_dense_plan.stages * hop_dense_plan.stage_stride_bytes
+            + gemm_stage_trailer_bytes(hop_dense_plan.stages);
+        assert_eq!(
+            hop_dense_plan.smem_bytes, hop_dense_base,
+            "Hopper dense accumulate must reserve 0 TMA epilogue SMEM"
+        );
+        let hop_dense_w = priced_work(&hop_dense_acc, &hop_dense_plan, &h100, false);
+        let hop_dense_stores: f64 = hop_dense_w.chains.iter().map(|c| c.stores).sum();
+        let expected_pair_stores = f64::from(hop_dense_plan.tile_m * hop_dense_plan.tile_n)
+            / (f64::from(hop_dense_plan.warpgroups * 128) * 2.0);
+        assert!(
+            (hop_dense_stores - expected_pair_stores).abs() < 1e-6,
+            "Hopper dense accumulate must price paired raw stores: got={hop_dense_stores} want={expected_pair_stores}"
+        );
+        let hop_gmm_acc = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, ..hop_dense_acc };
+        let hop_gmm_plan = crate::codegen::gemm::plan::derive_gemm_plan(hop_gmm_acc, h100).unwrap();
+        let hop_gmm_base = hop_gmm_plan.stages * hop_gmm_plan.stage_stride_bytes
+            + gemm_stage_trailer_bytes(hop_gmm_plan.stages);
+        assert!(
+            hop_gmm_plan.smem_bytes > hop_gmm_base,
+            "Hopper GroupedGmm accumulate must keep its SMEM coalesced staging"
         );
         let rem260_w = priced_work(&rem260_req, &rem260_plan, &b300, true);
         let rem260_u = 512.0 * 260.0 * 4.0 * 4.0;

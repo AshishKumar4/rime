@@ -6649,8 +6649,12 @@ private theorem hopper_epilogue_tma_box_spec (req : codegen.gemm.plan.GemmPlanRe
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       exact ⟨by scalar_tac, fun _ => rfl⟩
     · simp only [↓reduceIte]
-      simpa only [↓reduceIte, Bool.false_eq_true] using
-        (hcore .Dense req.output_dtype true false false (fun _ => rfl) (fun h => by cases h) (fun h => by cases h) (Or.inl rfl))
+      cases req.accumulate
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        simpa only [↓reduceIte, Bool.false_eq_true] using
+          (hcore .Dense req.output_dtype true false false (fun _ => rfl) (fun h => by cases h) (fun h => by cases h) (Or.inl rfl))
+      · simp only [↓reduceIte, WP.spec_ok]
+        exact ⟨by scalar_tac, fun _ => rfl⟩
   · cases hod : req.output_dtype <;> simp only [bind_ok, uncurry, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
     all_goals try exact ⟨by scalar_tac, fun _ => rfl⟩
     all_goals (simpa only [↓reduceIte, Bool.false_eq_true] using

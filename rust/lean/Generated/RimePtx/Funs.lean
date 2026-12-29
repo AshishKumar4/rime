@@ -23338,100 +23338,10 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
             then
               if uses_tma
               then
-                if is_gmm
-                then
-                  let (god, b2) ←
-                    match req.output_dtype with
-                    | codegen.gemm.plan.GemmOutputDType.F32 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.F32, false)
-                    | codegen.gemm.plan.GemmOutputDType.Bf16 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
-                    | codegen.gemm.plan.GemmOutputDType.F16 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.F16, false)
-                    | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
-                    | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
-                    | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
-                  if b2
-                  then ok (0#u32, 0#u32, 0#u32)
-                  else
-                    let out_elem ←
-                      codegen.gemm.plan.GemmOutputDType.element_bytes god
-                    let out_n ←
-                      if is_tgmm
-                      then ok req.k
-                      else
-                        do
-                        let b3 ←
-                          codegen.gemm.plan.GemmEpilogue.is_gated_packed
-                            req.epilogue
-                        if b3
-                        then req.n / 2#u32
-                        else ok req.n
-                    let i ← lift (UScalar.cast .U64 out_n)
-                    let i1 ← lift (UScalar.cast .U64 out_elem)
-                    let out_row_bytes ← i * i1
-                    if out_row_bytes < 16#u64
-                    then ok (0#u32, 0#u32, 0#u32)
-                    else
-                      let b3 ←
-                        core.num.U64.is_multiple_of out_row_bytes 16#u64
-                      if b3
-                      then
-                        let out_tile_n ←
-                          if is_tgmm
-                          then ok tile_n
-                          else
-                            do
-                            let b4 ←
-                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
-                                req.epilogue
-                            if b4
-                            then tile_n / 2#u32
-                            else ok tile_n
-                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
-                        let i3 ← lift (UScalar.cast .U64 out_elem)
-                        let out_tile_bytes ← i2 * i3
-                        if out_tile_bytes = 0#u64
-                        then ok (0#u32, 0#u32, 0#u32)
-                        else
-                          let (i4, i5, i6) ←
-                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                              warpgroups slack_smem 128#u32 is_dense persistent
-                          if i4 > 0#u32
-                          then ok (i4, i5, i6)
-                          else
-                            let (i7, i8, i9) ←
-                              codegen.gemm.plan.hopper_ep_try_atom
-                                out_tile_bytes warpgroups slack_smem 64#u32
-                                is_dense persistent
-                            if i7 > 0#u32
-                            then ok (i7, i8, i9)
-                            else
-                              let (i10, i11, i12) ←
-                                codegen.gemm.plan.hopper_ep_try_atom
-                                  out_tile_bytes warpgroups slack_smem 32#u32
-                                  is_dense persistent
-                              if i10 > 0#u32
-                              then ok (i10, i11, i12)
-                              else
-                                if is_gmm
-                                then ok (0#u32, 0#u32, 0#u32)
-                                else
-                                  if is_tgmm
-                                  then ok (0#u32, 0#u32, 0#u32)
-                                  else
-                                    if out_elem > 2#u32
-                                    then ok (0#u32, 0#u32, 0#u32)
-                                    else
-                                      codegen.gemm.plan.hopper_ep_try_atom
-                                        out_tile_bytes warpgroups slack_smem
-                                        16#u32 is_dense persistent
-                      else ok (0#u32, 0#u32, 0#u32)
+                if req.accumulate
+                then ok (0#u32, 0#u32, 0#u32)
                 else
-                  if is_tgmm
+                  if is_gmm
                   then
                     let (god, b2) ←
                       match req.output_dtype with
@@ -23525,80 +23435,176 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
                                           16#u32 is_dense persistent
                         else ok (0#u32, 0#u32, 0#u32)
                   else
-                    let out_elem ←
-                      codegen.gemm.plan.GemmOutputDType.element_bytes
-                        req.output_dtype
-                    let out_n ←
-                      if is_tgmm
-                      then ok req.k
-                      else
-                        do
-                        let b2 ←
-                          codegen.gemm.plan.GemmEpilogue.is_gated_packed
-                            req.epilogue
-                        if b2
-                        then req.n / 2#u32
-                        else ok req.n
-                    let i ← lift (UScalar.cast .U64 out_n)
-                    let i1 ← lift (UScalar.cast .U64 out_elem)
-                    let out_row_bytes ← i * i1
-                    if out_row_bytes < 16#u64
-                    then ok (0#u32, 0#u32, 0#u32)
-                    else
-                      let b2 ←
-                        core.num.U64.is_multiple_of out_row_bytes 16#u64
+                    if is_tgmm
+                    then
+                      let (god, b2) ←
+                        match req.output_dtype with
+                        | codegen.gemm.plan.GemmOutputDType.F32 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                        | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                        | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                        | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
                       if b2
-                      then
-                        let out_tile_n ←
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let out_elem ←
+                          codegen.gemm.plan.GemmOutputDType.element_bytes god
+                        let out_n ←
                           if is_tgmm
-                          then ok tile_n
+                          then ok req.k
                           else
                             do
                             let b3 ←
                               codegen.gemm.plan.GemmEpilogue.is_gated_packed
                                 req.epilogue
                             if b3
-                            then tile_n / 2#u32
-                            else ok tile_n
-                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
-                        let i3 ← lift (UScalar.cast .U64 out_elem)
-                        let out_tile_bytes ← i2 * i3
-                        if out_tile_bytes = 0#u64
+                            then req.n / 2#u32
+                            else ok req.n
+                        let i ← lift (UScalar.cast .U64 out_n)
+                        let i1 ← lift (UScalar.cast .U64 out_elem)
+                        let out_row_bytes ← i * i1
+                        if out_row_bytes < 16#u64
                         then ok (0#u32, 0#u32, 0#u32)
                         else
-                          let (i4, i5, i6) ←
-                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                              warpgroups slack_smem 128#u32 is_dense persistent
-                          if i4 > 0#u32
-                          then ok (i4, i5, i6)
-                          else
-                            let (i7, i8, i9) ←
-                              codegen.gemm.plan.hopper_ep_try_atom
-                                out_tile_bytes warpgroups slack_smem 64#u32
-                                is_dense persistent
-                            if i7 > 0#u32
-                            then ok (i7, i8, i9)
-                            else
-                              let (i10, i11, i12) ←
-                                codegen.gemm.plan.hopper_ep_try_atom
-                                  out_tile_bytes warpgroups slack_smem 32#u32
-                                  is_dense persistent
-                              if i10 > 0#u32
-                              then ok (i10, i11, i12)
+                          let b3 ←
+                            core.num.U64.is_multiple_of out_row_bytes 16#u64
+                          if b3
+                          then
+                            let out_tile_n ←
+                              if is_tgmm
+                              then ok tile_n
                               else
-                                if is_gmm
-                                then ok (0#u32, 0#u32, 0#u32)
+                                do
+                                let b4 ←
+                                  codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                    req.epilogue
+                                if b4
+                                then tile_n / 2#u32
+                                else ok tile_n
+                            let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                            let i3 ← lift (UScalar.cast .U64 out_elem)
+                            let out_tile_bytes ← i2 * i3
+                            if out_tile_bytes = 0#u64
+                            then ok (0#u32, 0#u32, 0#u32)
+                            else
+                              let (i4, i5, i6) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 128#u32
+                                  is_dense persistent
+                              if i4 > 0#u32
+                              then ok (i4, i5, i6)
+                              else
+                                let (i7, i8, i9) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 64#u32
+                                    is_dense persistent
+                                if i7 > 0#u32
+                                then ok (i7, i8, i9)
                                 else
-                                  if is_tgmm
-                                  then ok (0#u32, 0#u32, 0#u32)
+                                  let (i10, i11, i12) ←
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      32#u32 is_dense persistent
+                                  if i10 > 0#u32
+                                  then ok (i10, i11, i12)
                                   else
-                                    if out_elem > 2#u32
+                                    if is_gmm
                                     then ok (0#u32, 0#u32, 0#u32)
                                     else
-                                      codegen.gemm.plan.hopper_ep_try_atom
-                                        out_tile_bytes warpgroups slack_smem
-                                        16#u32 is_dense persistent
-                      else ok (0#u32, 0#u32, 0#u32)
+                                      if is_tgmm
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        if out_elem > 2#u32
+                                        then ok (0#u32, 0#u32, 0#u32)
+                                        else
+                                          codegen.gemm.plan.hopper_ep_try_atom
+                                            out_tile_bytes warpgroups
+                                            slack_smem 16#u32 is_dense
+                                            persistent
+                          else ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let out_elem ←
+                        codegen.gemm.plan.GemmOutputDType.element_bytes
+                          req.output_dtype
+                      let out_n ←
+                        if is_tgmm
+                        then ok req.k
+                        else
+                          do
+                          let b2 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b2
+                          then req.n / 2#u32
+                          else ok req.n
+                      let i ← lift (UScalar.cast .U64 out_n)
+                      let i1 ← lift (UScalar.cast .U64 out_elem)
+                      let out_row_bytes ← i * i1
+                      if out_row_bytes < 16#u64
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let b2 ←
+                          core.num.U64.is_multiple_of out_row_bytes 16#u64
+                        if b2
+                        then
+                          let out_tile_n ←
+                            if is_tgmm
+                            then ok tile_n
+                            else
+                              do
+                              let b3 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b3
+                              then tile_n / 2#u32
+                              else ok tile_n
+                          let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                          let i3 ← lift (UScalar.cast .U64 out_elem)
+                          let out_tile_bytes ← i2 * i3
+                          if out_tile_bytes = 0#u64
+                          then ok (0#u32, 0#u32, 0#u32)
+                          else
+                            let (i4, i5, i6) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 128#u32
+                                is_dense persistent
+                            if i4 > 0#u32
+                            then ok (i4, i5, i6)
+                            else
+                              let (i7, i8, i9) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 64#u32
+                                  is_dense persistent
+                              if i7 > 0#u32
+                              then ok (i7, i8, i9)
+                              else
+                                let (i10, i11, i12) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 32#u32
+                                    is_dense persistent
+                                if i10 > 0#u32
+                                then ok (i10, i11, i12)
+                                else
+                                  if is_gmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if is_tgmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if out_elem > 2#u32
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        codegen.gemm.plan.hopper_ep_try_atom
+                                          out_tile_bytes warpgroups slack_smem
+                                          16#u32 is_dense persistent
+                        else ok (0#u32, 0#u32, 0#u32)
               else ok (0#u32, 0#u32, 0#u32)
             else
               if is_gmm

@@ -132,9 +132,7 @@ fn hopper_tma_epilogue(
     exec_family: NvidiaIsaFamily,
     launch: Launch,
 ) -> Option<HopperTmaEpilogue> {
-    // Accumulating dense GEMMs bind `p_acc_in` as a `DeviceArg` that can alias `ret[0]` in place,
-    // which conflicts with `TmaOutput(0)` (`stage4_gemm.rs`); keep them on raw `DeviceRet(0)`.
-    if launch != Launch::Whole || req.accumulate {
+    if launch != Launch::Whole {
         return None;
     }
     hopper_smem_epilogue(req, plan, exec_family)
@@ -2341,24 +2339,33 @@ fn build_stage4_hopper_wgmma(
             spec.epilogue_scales,
         )
     {
-        let acc_in = acc_in_ptr.expect("accumulate requires acc_in_ptr");
-        crate::codegen::gemm::epilogue::emit_hopper_plain_acc_subtile(
-            &mut body,
-            0,
-            eff_groups,
-            req.output_dtype,
-            acc_in,
-            ("%r_gr0", "%r_gr1"),
-            "HDPA",
-        );
-        crate::codegen::gemm::epilogue::emit_hopper_plain_store_pairs(
-            &mut body,
-            eff_groups,
-            req.output_dtype,
-            "%rd_out",
-            ("%r_gr0", "%r_gr1"),
-            "HDPS",
-        );
+        let regs = crate::codegen::gemm::epilogue::PairRegs {
+            tmp_u32: "%r_st0",
+            pred_align: "%p_col_ok",
+            packed_b32: "%b_stm0",
+        };
+        for g in 0..eff_groups {
+            let br = g * 4;
+            body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
+            for (rreg, rok, r0, r1, ptag) in [
+                ("%r_gr0", "%p_r0_ok", br, br + 1, format!("HDPA0_{g}")),
+                ("%r_gr1", "%p_r1_ok", br + 2, br + 3, format!("HDPA1_{g}")),
+            ] {
+                crate::codegen::gemm::epilogue::emit_plain_pair_acc_store(
+                    &mut body,
+                    (&format!("%f{r0}"), &format!("%f{r1}")),
+                    req.output_dtype,
+                    "%rd_out",
+                    acc_in_ptr,
+                    rreg,
+                    rok,
+                    "%r_gcol",
+                    "%r_ldo",
+                    regs,
+                    &ptag,
+                );
+            }
+        }
     } else {
         for g in 0..eff_groups {
             let br = g * 4;
@@ -3406,92 +3413,31 @@ fn build_stage4_mma_sync(
                 GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
             );
         if plain_pair {
-            let eb = req.output_dtype.element_bytes();
-            let pair_bytes = eb * 2;
+            let regs = crate::codegen::gemm::epilogue::PairRegs {
+                tmp_u32: "%r_tmp",
+                pred_align: "%p_v",
+                packed_b32: "%b_qpair",
+            };
             for ni in 0..eff_atoms {
                 let fb = (mi * n_atoms + ni) * 4;
                 body.push(format!("add.u32 %r_gcol, %r_cbase, {};", ni * 8));
-                body.push("add.u32 %r_tmp, %r_gcol, 1;".into());
-                body.push("setp.lt.u32 %p_col_ok, %r_tmp, %r_ldo;".into());
-                body.push("and.b32 %r_tmp, %r_ldo, 1;".into());
-                body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
-                body.push("and.pred %p_col_ok, %p_col_ok, %p_v;".into());
                 for (rreg, rok, r0, r1, rtag) in [
                     ("%r_gr0", "%p_r0_ok", fb, fb + 1, format!("MPR0_{mi}_{ni}")),
                     ("%r_gr1", "%p_r1_ok", fb + 2, fb + 3, format!("MPR1_{mi}_{ni}")),
                 ] {
-                    body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                    body.push(format!("@!%p_store bra L_{rtag}_SC;"));
-                    body.push(format!("mul.wide.u32 %rd_ep_off, {rreg}, %r_ldo;"));
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
-                    body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-                    body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
-                    body.push(format!("and.b32 %r_tmp, %r_tmp, {};", pair_bytes - 1));
-                    body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
-                    body.push(format!("@!%p_v bra L_{rtag}_SC;"));
-                    if let Some(acc_in) = acc_in_ptr {
-                        body.push(format!("add.u64 %rd_st_tmp, {acc_in}, %rd_ep_off;"));
-                        body.push("cvt.u32.u64 %r_tmp, %rd_st_tmp;".into());
-                        body.push(format!("and.b32 %r_tmp, %r_tmp, {};", pair_bytes - 1));
-                        body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
-                        body.push(format!("@!%p_v bra L_{rtag}_SC;"));
-                        match req.output_dtype {
-                            GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
-                                body.push("ld.global.b32 %b_qpair, [%rd_st_tmp];".into());
-                                crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
-                                    &mut body,
-                                    req.output_dtype,
-                                    "",
-                                    "%b_qpair",
-                                    &format!("%f{r0}"),
-                                    &format!("%f{r1}"),
-                                );
-                            }
-                            GemmOutputDType::F32 => {
-                                body.push("ld.global.v2.f32 {%f_ep_tmp, %f_ep_tmp2}, [%rd_st_tmp];".into());
-                                body.push(format!("add.f32 %f{r0}, %f{r0}, %f_ep_tmp;"));
-                                body.push(format!("add.f32 %f{r1}, %f{r1}, %f_ep_tmp2;"));
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                    match req.output_dtype {
-                        GemmOutputDType::Bf16 => {
-                            body.push(format!("cvt.rn.bf16x2.f32 %b_qpair, %f{r1}, %f{r0};"));
-                            body.push("st.global.b32 [%rd_ep_ptr], %b_qpair;".into());
-                        }
-                        GemmOutputDType::F16 => {
-                            body.push(format!("cvt.rn.f16x2.f32 %b_qpair, %f{r1}, %f{r0};"));
-                            body.push("st.global.b32 [%rd_ep_ptr], %b_qpair;".into());
-                        }
-                        GemmOutputDType::F32 => {
-                            body.push(format!("st.global.v2.f32 [%rd_ep_ptr], {{%f{r0}, %f{r1}}};"));
-                        }
-                        _ => unreachable!(),
-                    }
-                    body.push(format!("bra L_{rtag}_DN;"));
-                    body.push(format!("L_{rtag}_SC:"));
-                    for (ri, sub) in [(r0, 0u32), (r1, 1u32)] {
-                        let reg = format!("%f{ri}");
-                        if sub == 0 {
-                            body.push("mov.u32 %r_tmp, %r_gcol;".into());
-                        } else {
-                            body.push("add.u32 %r_tmp, %r_gcol, 1;".into());
-                        }
-                        body.push("setp.lt.u32 %p_v, %r_tmp, %r_ldo;".into());
-                        body.push(format!("and.pred %p_store, {rok}, %p_v;"));
-                        body.push(format!("@!%p_store bra L_{rtag}_S{sub};"));
-                        if let Some(acc_in) = acc_in_ptr {
-                            crate::codegen::gemm::epilogue::emit_accumulated(
-                                &mut body, &reg, req.output_dtype, acc_in, rreg, "%r_tmp", "%r_ldo",
-                            );
-                        }
-                        emit_epilogue_store_f32(&mut body, &reg, req.output_dtype, "%rd_out", rreg, "%r_tmp", "%r_ldo");
-                        body.push(format!("L_{rtag}_S{sub}:"));
-                    }
-                    body.push(format!("L_{rtag}_DN:"));
+                    crate::codegen::gemm::epilogue::emit_plain_pair_acc_store(
+                        &mut body,
+                        (&format!("%f{r0}"), &format!("%f{r1}")),
+                        req.output_dtype,
+                        "%rd_out",
+                        acc_in_ptr,
+                        rreg,
+                        rok,
+                        "%r_gcol",
+                        "%r_ldo",
+                        regs,
+                        &rtag,
+                    );
                 }
             }
             continue;

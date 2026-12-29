@@ -17169,6 +17169,7 @@ mod tests {
             ("sm103_f16_k16_n64", TargetSm::Sm103a, sm103_4, 128usize, 64usize, 16usize, MmaDType::F16, GemmOutputDType::F16, true, true),
             ("sm103_bf16_k16_odd34", TargetSm::Sm103a, sm103_4, 128usize, 34usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false, false),
             ("sm90_bf16_k16_n64", TargetSm::Sm90a, sm90_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, true, false),
+            ("sm90_bf16_k16_odd35", TargetSm::Sm90a, sm90_4, 64usize, 35usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false, false),
             ("sm80_bf16_k16_n64", TargetSm::Sm80, sm80_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false, false),
         ] {
             let is_f16 = matches!(out_dtype, GemmOutputDType::F16);
