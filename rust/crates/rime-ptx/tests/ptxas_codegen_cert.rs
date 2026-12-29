@@ -3050,6 +3050,46 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     &mut report,
                 );
             }
+            // Per-row 4/6 MAE NVFP4 quantizer (cached plain + 2-part gated prologue with row side).
+            let pr46_pro = {
+                use rime_ptx::codegen::hooks::Unary as HU;
+                let mut b = HookBuilder::new(2);
+                let g = b.lane(0).unwrap();
+                let u = b.lane(1).unwrap();
+                let gs = b.declare(HookDtype::F32, HookIndex::ROW).unwrap();
+                let gv = b.read(gs).unwrap();
+                let act = b.unary(HU::Silu, g).unwrap();
+                let gu = b.binary(HookBinary::Mul, act, u).unwrap();
+                let out = b.binary(HookBinary::Mul, gu, gv).unwrap();
+                b.output(out, HookDtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let pr46_spec = BlockQuantizeSpec {
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::NvFp4,
+                transpose: false,
+                tiled_scales: true,
+                ..bq_base
+            };
+            let pr46_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (label, pro, parts) in [
+                ("rows_nvfp4_pr46_cached", None, 1u32),
+                ("rows_nvfp4_pr46_pro2_cached", Some(&pr46_pro), 2u32),
+            ] {
+                let k = emit_block_quantize_ptx_with_options(
+                    pr46_spec,
+                    BlockQuantizeOptions {
+                        prologue: pro,
+                        input_parts: parts,
+                        per_row_46_mae: true,
+                        row_width_hint: 2304,
+                        ..Default::default()
+                    },
+                    pr46_facts,
+                )
+                .unwrap();
+                check_clean_cubin(label, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
         }
     }
     report

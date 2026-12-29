@@ -431,6 +431,7 @@ pub(crate) struct ParsedBqAttrs {
     pub(crate) uses_pdl: bool,
     pub(crate) threads_per_block: u32,
     pub(crate) scale_group_blocks: u32,
+    pub(crate) per_row_46_mae: bool,
     pub(crate) decoded_dtype: Option<ReductionIoDType>,
     pub(crate) kept_dtype: Option<ReductionIoDType>,
 }
@@ -460,6 +461,7 @@ pub(crate) fn parse_block_quantize_attrs(
         uses_pdl: false,
         threads_per_block: 0,
         scale_group_blocks: 1,
+        per_row_46_mae: false,
         decoded_dtype: None,
         kept_dtype: None,
     };
@@ -527,6 +529,13 @@ pub(crate) fn parse_block_quantize_attrs(
             "scale_group_blocks" => {
                 let AttrVal::I64(x) = v else { return None };
                 parsed.scale_group_blocks = u32::try_from(*x).ok()?;
+            }
+            "per_row_46_mae" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if for_swiglu && *b {
+                    return None;
+                }
+                parsed.per_row_46_mae = *b;
             }
             "threads_per_block" => {
                 let AttrVal::I64(x) = v else { return None };
