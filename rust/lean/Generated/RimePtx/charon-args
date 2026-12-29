@@ -77,6 +77,7 @@
 --start-from=rime_ptx::codegen::semantics::not
 --start-from=rime_ptx::codegen::semantics::select
 --start-from=rime_ptx::codegen::semantics::funnel
+--start-from=rime_ptx::codegen::semantics::prmt
 --start-from=rime_ptx::codegen::semantics::clz
 --start-from=rime_ptx::codegen::semantics::popc
 --start-from=rime_ptx::codegen::semantics::operand_address

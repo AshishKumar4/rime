@@ -336,6 +336,59 @@ const fn is_materialized_op(op: &Op) -> bool {
     !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
 }
 
+/// Whether every consumer of `val` (walking through zero-cost `Reshape`/`Bitcast` layout views)
+/// is a typed fusible consumer that absorbs a bare `Op::Convert` directly without launching a
+/// standalone cast kernel.
+fn downstream_absorbs_cast(graph: &Graph, index: &GraphIndex, val: ValueId) -> bool {
+    let mut stack = vec![val];
+    let mut seen = HashSet::new();
+    let mut saw_consumer = false;
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if index.is_graph_output(v) {
+            return false;
+        }
+        let users = index.users_of(v);
+        if users.is_empty() {
+            return false;
+        }
+        for &u in users {
+            let node = graph.node(u);
+            match &node.op {
+                Op::Reshape | Op::Bitcast | Op::Broadcast { .. } => {
+                    for &res in &node.results {
+                        stack.push(res);
+                    }
+                }
+                Op::Reduce { .. }
+                | Op::Transpose { .. }
+                | Op::Concatenate { .. }
+                | Op::Slice { .. } => {
+                    saw_consumer = true;
+                }
+                // XLA `PriorityFusion` / PJRT loop fusion absorbs bare casts into `dynamic-slice`,
+                // `pad`, and the update slice (`operand 1`, not the aliased base `operand 0`) of
+                // `dynamic-update-slice` (e.g., scanned layer gradient stacks).
+                Op::Opaque { opcode }
+                    if matches!(opcode.as_str(), "dynamic-slice" | "pad")
+                        || (opcode == "dynamic-update-slice"
+                            && node.operands.get(1) == Some(&v)
+                            && node.operands.first() != Some(&v)) =>
+                {
+                    saw_consumer = true;
+                }
+                op if op.is_elementwise() => {
+                    saw_consumer = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    saw_consumer
+}
+
 /// Parses one epilogue tensor/column scale boolean flag, returning `Some(true)` if matched,
 /// `Some(false)` if `key` is another attribute, or `None` on non-bool value.
 pub(crate) fn parse_epilogue_scale_attr(
@@ -366,6 +419,30 @@ fn epilogue_standalone_cost(
     only_region_memo: &mut HashMap<ValueId, bool>,
 ) -> (u64, u64, f64) {
     let out_bytes = graph.value_shape(out_val).byte_size().unwrap_or(0);
+    let (severed_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
+        graph,
+        index,
+        &epilogue.hook.sides,
+        replaced_set,
+        seen_severed,
+        only_region_memo,
+    );
+    // A bare `Convert` whose sole consumers are fusible ops (e.g. `Reduce`/`Transpose`/`Slice`)
+    // never launches a standalone cast kernel: hoisting it into the producer eliminates 0 launches
+    // and changes consumer read traffic by `out_bytes - primary_bytes` (saving traffic when
+    // narrowing, increasing traffic when widening).
+    if epilogue.hook.sides.is_empty()
+        && epilogue.hook.outputs.len() == 1
+        && epilogue
+            .nodes
+            .iter()
+            .all(|&nid| matches!(graph.node(nid).op, Op::Convert | Op::Reshape | Op::Bitcast))
+        && let Some(primary_val) = epilogue.hook.outputs[0].value
+        && downstream_absorbs_cast(graph, index, primary_val)
+    {
+        let primary_bytes = graph.value_shape(primary_val).byte_size().unwrap_or(0);
+        return (out_bytes, severed_bytes.saturating_add(primary_bytes), 0.0);
+    }
     // The two launch prices account for their own operands and outputs. Add the standalone
     // element kernel's inputs and newly materialized results to the bare path.
     let boundary_saved_bytes = out_bytes
@@ -378,14 +455,6 @@ fn epilogue_standalone_cost(
             .filter(|&v| v != out_val)
             .filter_map(|v| graph.value_shape(v).byte_size())
             .sum::<u64>();
-    let (severed_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
-        graph,
-        index,
-        &epilogue.hook.sides,
-        replaced_set,
-        seen_severed,
-        only_region_memo,
-    );
     let net_eliminated_kernels = if s_cnt == 0 { 1.0 } else { 0.0 };
     (boundary_saved_bytes, severed_bytes, net_eliminated_kernels)
 }
@@ -3627,6 +3696,14 @@ fn try_fuse_grouped_tgmm(
         ) else {
             continue;
         };
+        let epilogue_is_identity = cand.ce.is_some_and(|e| {
+            e.hook.sides.is_empty()
+                && graph
+                    .value_shape(cand.primary_out_val)
+                    .dtype
+                    .to_hook_dtype()
+                    .is_some_and(|dt| e.hook.program.is_lane_identity(dt))
+        });
 
         let acc_chosen = cand.inplace_acc_slot.as_ref().and_then(|_| {
             let acc_req = make_req(cand.primary_out_dtype, true, controls.requested_splits);
@@ -3638,7 +3715,11 @@ fn try_fuse_grouped_tgmm(
             if let Some(chosen) = acc_chosen {
                 chosen
             } else if let Some(e) = cand.ce {
-                let hooks = Hooks { epilogue: Some(&e.hook.program), a: cand.read_a, b: cand.read_b };
+                let hooks = Hooks {
+                    epilogue: (!epilogue_is_identity).then_some(&e.hook.program),
+                    a: cand.read_a,
+                    b: cand.read_b,
+                };
                 let single_cand = if controls.requested_splits <= 1 && (bare_splits == 1 || options.use_cost_gate) {
                     let single_req = make_req(cand.primary_out_dtype, false, 1);
                     plan_grouped_tgmm_called(make_spec(single_req), target, hooks)
@@ -3716,7 +3797,7 @@ fn try_fuse_grouped_tgmm(
         );
         if use_inplace_acc {
             accumulate_in_place(&mut out_attrs);
-        } else if let Some(e) = cand.ce {
+        } else if let Some(e) = cand.ce.filter(|_| !epilogue_is_identity) {
             out_attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
             if groups_u64 > 1
                 && let Some(side) = match_inplace_hook_side(
@@ -3877,7 +3958,7 @@ const fn target_mma_to_hook_dtype(dt: MmaDType) -> Option<rime_ptx::codegen::hoo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ScalarConst, Shape};
+    use crate::ir::{ReduceKind, ScalarConst, Shape};
     use rime_facts::TargetSm;
 
     #[test]
@@ -3996,6 +4077,101 @@ mod tests {
         assert!(trep.attrs.iter().any(|(k, _)| k == "hook"));
         for nid in [tgmm_n, dw2_n, zadd_n, mul_n, cvt_n] {
             assert!(trep.replaced_nodes.contains(&nid));
+        }
+
+        // 3. Pure narrowing `rime.grouped_tgmm(f32) -> Convert(bf16)` drops the no-op identity
+        //    `"hook"` attribute so Stage 4 narrows directly in `stmatrix` / `Finish`.
+        let mut narrow_g = Graph::default();
+        let (_, ndy) = narrow_g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2048, 2048])]);
+        let (_, nx) = narrow_g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 2048])]);
+        let (_, noffs) = narrow_g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::S32, [2])]);
+        let (ntgmm, ndw) = narrow_g.push_node(
+            Op::Composite {
+                name: "rime.grouped_tgmm".into(),
+                version: 1,
+                attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
+            },
+            vec![ndy[0], nx[0], noffs[0]],
+            vec![Shape::new(Dtype::F32, [1, 2048, 2048])],
+        );
+        let (ncvt, nout) = narrow_g.push_node(Op::Convert, vec![ndw[0]], vec![Shape::new(Dtype::Bf16, [1, 2048, 2048])]);
+        narrow_g.outputs = vec![nout[0]];
+        let nplan = crate::rewrite_graph(&narrow_g, h100, &RewriteOptions::default());
+        assert_eq!(nplan.replacements.len(), 1, "expected pure narrowing TGMM cast to fuse");
+        let nrep = &nplan.replacements[0];
+        assert!(nrep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+        assert!(
+            !nrep.attrs.iter().any(|(k, _)| k == "hook"),
+            "pure narrowing cast must elide redundant identity hook, got {:?}",
+            nrep.attrs
+        );
+        assert!(nrep.replaced_nodes.contains(&ntgmm) && nrep.replaced_nodes.contains(&ncvt));
+
+        // 4. Widening `rime.grouped_tgmm(bf16) -> Convert(f32)` feeding a fusible consumer
+        //    (`Reduce` or scanned `dynamic-update-slice` update operand 1) is declined under CM02
+        //    because the consumer absorbs the cast without doubling HBM traffic, whereas feeding
+        //    the aliased DUS base (operand 0) or narrowing `f32 -> bf16` still fuses.
+        for (bare_dt, cast_dt, consumer, expect_fused) in [
+            (Dtype::Bf16, Dtype::F32, "reduce", false),
+            (Dtype::Bf16, Dtype::F32, "dus_update", false),
+            (Dtype::Bf16, Dtype::F32, "dus_base", true),
+            (Dtype::F32, Dtype::Bf16, "reduce", true),
+        ] {
+            let mut cg = Graph::default();
+            let (_, cdy) = cg.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
+            let (_, cx) = cg.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4096, 2816])]);
+            let (_, coffs) = cg.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::S32, [2])]);
+            let (_, cdw) = cg.push_node(
+                Op::Composite {
+                    name: "rime.grouped_tgmm".into(),
+                    version: 1,
+                    attrs: vec![("output_dtype".into(), AttrVal::Str(bare_dt.wire_tag().into()))],
+                },
+                vec![cdy[0], cx[0], coffs[0]],
+                vec![Shape::new(bare_dt, [1, 1024, 2816])],
+            );
+            let (_, crsh) = cg.push_node(Op::Reshape, vec![cdw[0]], vec![Shape::new(bare_dt, [1024, 2816])]);
+            let (_, ccast) = cg.push_node(Op::Convert, vec![crsh[0]], vec![Shape::new(cast_dt, [1024, 2816])]);
+            let out = match consumer {
+                "dus_update" => {
+                    let (_, stack) = cg.push_node(Op::Parameter(3), vec![], vec![Shape::new(cast_dt, [24, 1024, 2816])]);
+                    let (_, idx) = cg.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::S32, [])]);
+                    let (_, zero) = cg.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::S32, [])]);
+                    let (_, c3d) = cg.push_node(Op::Reshape, vec![ccast[0]], vec![Shape::new(cast_dt, [1, 1024, 2816])]);
+                    let (_, cdus) = cg.push_node(
+                        Op::Opaque { opcode: "dynamic-update-slice".into() },
+                        vec![stack[0], c3d[0], idx[0], zero[0], zero[0]],
+                        vec![Shape::new(cast_dt, [24, 1024, 2816])],
+                    );
+                    cdus[0]
+                }
+                "dus_base" => {
+                    let (_, patch) = cg.push_node(Op::Parameter(3), vec![], vec![Shape::new(cast_dt, [16, 2816])]);
+                    let (_, zero) = cg.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::S32, [])]);
+                    let (_, cdus) = cg.push_node(
+                        Op::Opaque { opcode: "dynamic-update-slice".into() },
+                        vec![ccast[0], patch[0], zero[0], zero[0]],
+                        vec![Shape::new(cast_dt, [1024, 2816])],
+                    );
+                    cdus[0]
+                }
+                _ => {
+                    let (_, cred) = cg.push_node(
+                        Op::Reduce { dims: vec![1], kind: ReduceKind::Sum },
+                        vec![ccast[0]],
+                        vec![Shape::new(cast_dt, [1024])],
+                    );
+                    cred[0]
+                }
+            };
+            cg.outputs = vec![out];
+            let cplan = crate::rewrite_graph(&cg, h100, &RewriteOptions::default());
+            assert_eq!(
+                !cplan.replacements.is_empty(),
+                expect_fused,
+                "bare={bare_dt:?} -> cast={cast_dt:?} consumer={consumer}: unexpected fusion decision {:?}",
+                cplan.replacements
+            );
         }
     }
 }

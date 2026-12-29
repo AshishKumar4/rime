@@ -59,8 +59,9 @@ use crate::codegen::gemm::ring::{
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, Fragment, ReadTile, SETTLE_THREADS, StagedRead, Staging, emit_issue_read_tile,
-    emit_read_fragment, stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
+    Coords, FETCH_LANES, Fragment, HOPPER_SETTLE_THREADS, ReadTile, SETTLE_THREADS, StagedRead,
+    Staging, emit_issue_read_tile, emit_read_fragment, stage_atom_bytes, stage_lbo_sbo,
+    staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -870,10 +871,62 @@ fn build_gmm_abi_and_params(
 }
 
 
+/// Shared branch-free Hopper Phase A hook evaluator for pure single-output epilogues (`sides`
+/// empty, single primary output) across `build_gmm_hopper` and `build_tgmm_hopper`.
+#[allow(clippy::too_many_arguments)]
+fn emit_hopper_pure_single_subtile(
+    body: &mut Vec<String>,
+    hook: &Hooked<'_>,
+    g_start: u32,
+    ep_groups: u32,
+    gated_stride: Option<u32>,
+    (stored0, stored1): (&str, &str),
+    col_base: &str,
+    (rows_extent, cols_extent): (&str, &str),
+    accurate: bool,
+) {
+    let needs_coords = hook.reads_row_or_col();
+    for g in g_start..g_start + ep_groups {
+        let br = g * 4;
+        for (rreg, sreg, reg_i, coff) in [
+            ("%r_gr0", stored0, br, g * 8),
+            ("%r_gr0", stored0, br + 1, g * 8 + 1),
+            ("%r_gr1", stored1, br + 2, g * 8),
+            ("%r_gr1", stored1, br + 3, g * 8 + 1),
+        ] {
+            let reg = format!("%f{reg_i}");
+            let up = gated_stride.map(|stride| format!("%f{}", reg_i + stride));
+            let col = if needs_coords {
+                body.push(format!("add.u32 %r_gcol, {col_base}, {coff};"));
+                "%r_gcol"
+            } else {
+                col_base
+            };
+            let lanes = match up.as_deref() {
+                Some(u) => vec![reg.as_str(), u],
+                None => vec![reg.as_str()],
+            };
+            let element = Element {
+                row: rreg,
+                col,
+                stored: sreg,
+                group: Some("%r_g"),
+                rows: rows_extent,
+                cols: cols_extent,
+            };
+            let out = hook.element(body, &lanes, element, accurate);
+            if out != reg {
+                body.push(format!("mov.f32 {reg}, {out};"));
+            }
+        }
+    }
+}
+
 /// Shared Hopper SMEM coalesced 16-byte epilogue drain for both `build_gmm_hopper` and
 /// `build_tgmm_hopper`: stores one `ep.cols`-column subtile from WGMMA Table 139 registers into
 /// XOR-swizzled SMEM (`stmatrix.m8n8.x{2,4}` for BF16/F16, `st.shared.v2.f32` for F32), syncs
-/// the consumer warpgroup, then drains 16B coalesced global stores (`st.global.v4.b32`) or atomic
+/// the consumer warpgroup, then drains 16B coalesced global stores (`st.global.v4.b32`), coalesced
+/// F32 accumulate (`ld.global.v4.f32 + add + st.global.v4.f32` when `acc_ptr` is `Some`), or atomic
 /// reductions (`red.global.add.v4.f32` via `%rd_red_ptr`/`%r_red_al` when `reduce_f32`) with a
 /// scalar fallback for unaligned or partial tail columns.
 #[allow(clippy::too_many_arguments)]
@@ -885,12 +938,14 @@ fn emit_hopper_smem_coalesced_subtile_stores(
     out_dtype: GemmOutputDType,
     scatter: bool,
     reduce_f32: bool,
+    acc_ptr: Option<&str>,
     out_ptr: &str,
     bcol_reg: &str,
     row_lim_reg: &str,
     ldo_reg: &str,
     tag: &str,
 ) {
+    debug_assert!(acc_ptr.is_none() || (matches!(out_dtype, GemmOutputDType::F32) && !reduce_f32));
     let chunks_per_row = ep.atom_bytes / 16;
     let chunk_shift = chunks_per_row.trailing_zeros();
     let rows_per_iter = 128 / chunks_per_row;
@@ -943,6 +998,11 @@ fn emit_hopper_smem_coalesced_subtile_stores(
         body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {elem_shift};"));
         body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
         body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
+        if let Some(acc_base) = acc_ptr {
+            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, %rd_ep_off;"));
+            body.push("cvt.u32.u64 %r_cvt, %rd_acc_ptr;".into());
+            body.push(format!("or.b32 {al_reg}, {al_reg}, %r_cvt;"));
+        }
         body.push(format!("and.b32 {al_reg}, {al_reg}, 15;"));
         body.push(format!("setp.eq.u32 %p_ev_vec, {al_reg}, 0;"));
         body.push(format!("sub.u32 %r_gcol, {ldo_reg}, %r_ep_col;"));
@@ -953,6 +1013,15 @@ fn emit_hopper_smem_coalesced_subtile_stores(
             body.push("ld.shared.v4.f32 {%f_ep0, %f_ep1, %f_ep2, %f_ep3}, [%r_stm_a];".into());
             body.push(format!(
                 "red.global.add.v4.f32 [{ptr_reg}], {{%f_ep0, %f_ep1, %f_ep2, %f_ep3}};"
+            ));
+        } else if acc_ptr.is_some() {
+            body.push("ld.shared.v4.f32 {%f_ep0, %f_ep1, %f_ep2, %f_ep3}, [%r_stm_a];".into());
+            body.push("ld.global.v4.f32 {%f_acc0, %f_acc1, %f_acc2, %f_acc3}, [%rd_acc_ptr];".into());
+            for j in 0..4 {
+                body.push(format!("add.f32 %f_ep{j}, %f_ep{j}, %f_acc{j};"));
+            }
+            body.push(format!(
+                "st.global.v4.f32 [{ptr_reg}], {{%f_ep0, %f_ep1, %f_ep2, %f_ep3}};"
             ));
         } else {
             body.push("ld.shared.v4.b32 {%b_stm0, %b_stm1, %b_stm2, %b_stm3}, [%r_stm_a];".into());
@@ -977,6 +1046,12 @@ fn emit_hopper_smem_coalesced_subtile_stores(
         if reduce_f32 {
             body.push("ld.shared.f32 %f_ep0, [%r_cvt];".into());
             body.push(format!("red.global.add.f32 [{ptr_reg}], %f_ep0;"));
+        } else if let Some(acc_base) = acc_ptr {
+            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, %rd_ep_off;"));
+            body.push("ld.shared.f32 %f_ep0, [%r_cvt];".into());
+            body.push("ld.global.f32 %f_acc0, [%rd_acc_ptr];".into());
+            body.push("add.f32 %f_ep0, %f_ep0, %f_acc0;".into());
+            body.push(format!("st.global.f32 [{ptr_reg}], %f_ep0;"));
         } else if out_elem == 2 {
             body.push("ld.shared.b16 %h0, [%r_cvt];".into());
             body.push(format!("st.global.b16 [{ptr_reg}], %h0;"));
@@ -1026,8 +1101,16 @@ fn build_gmm_hopper(
     let full_bars = stage_stride * stages;
     let empty_bars = full_bars + stages * 8;
     let raw_bars = empty_bars + stages * 8;
-    let mut staging =
-        Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some(b_rows(spec.b_parts)), stages, tx_bytes > 0, a_bytes + b_bytes);
+    let mut staging = Staging::new(
+        req.dtype,
+        tile_k,
+        "%r_K",
+        spec.b_kn.then_some(b_rows(spec.b_parts)),
+        stages,
+        tx_bytes > 0,
+        a_bytes + b_bytes,
+    )
+    .with_settle_threads(HOPPER_SETTLE_THREADS);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
     let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     if !plan.uses_tma {
@@ -1215,28 +1298,26 @@ fn build_gmm_hopper(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
 
-    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, and all its lanes fetch the rows TMA cannot load.
-    // Warps 2..3 copy gathered rows and put fetched ones in their place.
-    let has_aux = a_copied || !staging.is_empty();
+    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, all lanes of warp 0 fetch rows TMA
+    // cannot load, and warps 1..3 (96 threads) settle fetched rows (or warps 2..3 copy gathered A).
+    let staged = !staging.is_empty();
+    let has_aux = a_copied || staged;
+    let aux_base = if staged { FETCH_LANES } else { 64 };
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
     if has_aux {
-        body.push("setp.ge.u32 %p_aux, %r_tid, 64;".into());
+        body.push(format!("setp.ge.u32 %p_aux, %r_tid, {aux_base};"));
         body.push("@%p_aux bra L_PROD_AUX;".into());
     }
-    if staging.is_empty() {
+    if !staged {
         body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
         body.push("@!%p_wrap bra L_PROD_EXIT;".into());
         body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
         body.push("@!%p_wrap bra L_PROD_EXIT;".into());
-    } else {
-        body.push(format!("setp.ge.u32 %p_aux, %r_tid, {FETCH_LANES};"));
-        body.push("@%p_aux bra L_PROD_EXIT;".into());
     }
     // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`), a staged
     // operand's through raw slots of its own (`Staging`): every kernel is checked against the engine's templates
     // (`sync_check`), every side's walk claimed.
     let ring = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
-    let staged = !staging.is_empty();
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every group and tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
     // `L_{p}T_NEXT`, after `start` set the walk's counters. `p` keeps the labels apart.
@@ -1344,7 +1425,7 @@ fn build_gmm_hopper(
     }
     if has_aux {
         body.push("L_PROD_AUX:".into());
-        body.push("sub.u32 %r_tid, %r_tid, 64;".into());
+        body.push(format!("sub.u32 %r_tid, %r_tid, {aux_base};"));
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
         // Gathered rows copied right to their place in the slot at `sbase`, the K step's columns of each.
         let copy_rows = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
@@ -1425,15 +1506,6 @@ fn build_gmm_hopper(
     }
 
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
-    let wgmma_inst = format_hopper_wgmma_ss_inst_major(
-        req.dtype,
-        tile_n,
-        wk,
-        &acc_tuple,
-        "%rd_da",
-        "%rd_db",
-        (false, b_kn_swz.is_some()),
-    );
 
     body.push("mov.u32 %r_g, 0;".into());
     body.push("mov.u32 %r_gtile_base, 0;".into());
@@ -1488,33 +1560,29 @@ fn build_gmm_hopper(
 
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
     let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
-        for ks in 0..k_subtiles {
-            let a_off = if a_copied {
-                ks * (k_sub_stride_bytes / 16) * 128
-            } else {
-                tma_atom_subtile_offset(tile_m, atom_bytes, k_sub_stride_bytes, ks)
-            };
-            let b_off = a_bytes
-                + if let Some(b_ab) = b_kn_atom_bytes {
-                    ks * wk * b_ab
+        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+            .map(|ks| {
+                let a_off = if a_copied {
+                    ks * (k_sub_stride_bytes / 16) * 128
                 } else {
-                    tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                    tma_atom_subtile_offset(tile_m, atom_bytes, k_sub_stride_bytes, ks)
                 };
-            body.push(format!("add.u32 %r_da, {sbase}, %r_cwg_a;"));
-            if a_off > 0 {
-                body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
-            }
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-            body.push(format!("add.u32 %r_db, {sbase}, {b_off};"));
-            body.push("shr.u32 %r_db, %r_db, 4;".into());
-            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-            body.push(format!("or.b64 %rd_db, %rd_db, {desc_w};"));
-            body.push(wgmma_inst.clone());
-        }
+                let b_off = a_bytes
+                    + if let Some(b_ab) = b_kn_atom_bytes {
+                        ks * wk * b_ab
+                    } else {
+                        tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                    };
+                (a_off, b_off)
+            })
+            .collect();
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, sbase, Some("%r_cwg_a"), (desc_a, desc_w), &offsets, |body, _, da, db| {
+                body.push(format_hopper_wgmma_ss_inst_major(
+                    req.dtype, tile_n, wk, &acc_tuple, da, db, (false, b_kn_swz.is_some()),
+                ));
+            },
+        );
     };
     // Blockwise FP8: the step's products scaled into the accumulators, which then start the next step's products at
     // zero (the tile's first step's are zeroed before its walk).
@@ -1587,16 +1655,53 @@ fn build_gmm_hopper(
                 }
             }
         }
+        let gmm_coalesced_acc = !is_gated
+            && !call.scatter
+            && req.accumulate
+            && matches!(req.output_dtype, GemmOutputDType::F32);
+        let phase_a_acc = if gmm_coalesced_acc { None } else { acc_in_ptr };
+        let pure_single_only = hooked.as_ref().is_some_and(Hooked::is_pure_single_output)
+            && !spec.epilogue_scales.has_input_scales()
+            && (is_gated || phase_a_acc.is_none());
         let needs_elem_ep = hooked.is_some()
-            || req.accumulate
+            || phase_a_acc.is_some()
             || (!is_gated
                 && (!matches!(req.epilogue, GemmEpilogue::Plain)
                     || spec.epilogue_scales.has_input_scales()));
+        let plain_acc_pair = phase_a_acc.is_some()
+            && crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                req,
+                is_gated,
+                hooked.is_some(),
+                spec.epilogue_scales,
+            );
         let ep_groups = ep.cols / 8;
         body.push("mad.lo.u32 %r_ep_row, %r_cwg, 64, %r_arow;".into());
         for s in 0..ep.subtiles {
             let g_start = s * ep_groups;
-            if needs_elem_ep {
+            if plain_acc_pair {
+                crate::codegen::gemm::epilogue::emit_hopper_plain_acc_subtile(
+                    &mut body,
+                    g_start,
+                    ep_groups,
+                    req.output_dtype,
+                    phase_a_acc.expect("accumulate requires acc_in_ptr"),
+                    (s0, s1),
+                    "HGPA",
+                );
+            } else if pure_single_only {
+                emit_hopper_pure_single_subtile(
+                    &mut body,
+                    hooked.as_ref().unwrap(),
+                    g_start,
+                    ep_groups,
+                    is_gated.then_some(eff_groups * 4),
+                    (s0, s1),
+                    "%r_gc0",
+                    ("%r_M_out", "%r_ldo"),
+                    req.accurate,
+                );
+            } else if needs_elem_ep {
                 for g in g_start..g_start + ep_groups {
                     let br = g * 4;
                     for (rreg, sreg, rok, reg_i, coff, tag) in [
@@ -1635,7 +1740,7 @@ fn build_gmm_hopper(
                             None,
                             if is_gated { None } else { bias_ptr },
                             if is_gated { None } else { res_ptr },
-                            if is_gated { None } else { acc_in_ptr },
+                            if is_gated { None } else { phase_a_acc },
                         );
                         if out != reg {
                             body.push(format!("mov.f32 {reg}, {out};"));
@@ -1652,6 +1757,7 @@ fn build_gmm_hopper(
                 req.output_dtype,
                 call.scatter,
                 false,
+                gmm_coalesced_acc.then_some("%rd_acc_in"),
                 "%rd_out",
                 "%r_bcol",
                 "%r_gend",
@@ -1774,7 +1880,7 @@ fn build_gmm_hopper(
             &[
                 "%rd_tmap_a", "%rd_tmap_w", "%rd_tmap_w1", "%rd_a", "%rd_off", "%rd_gath", "%rd_bias_all",
                 "%rd_bias", "%rd_b_col_all", "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out",
-                "%rd_smem", "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_smem", "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base", "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -1802,6 +1908,20 @@ fn build_gmm_hopper(
             PtxRegDecl::named(PtxType::U64, &["%rd_sfa", "%rd_sfb", "%rd_sfb_k"]),
             PtxRegDecl::named(PtxType::U32, &["%r_tmp"]),
             step_scale_registers(),
+        ]);
+    }
+    if gmm_ep.is_some()
+        && !is_gated
+        && !call.scatter
+        && req.accumulate
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+    {
+        reg_decls.extend([
+            PtxRegDecl::named(PtxType::U64, &["%rd_acc_ptr"]),
+            PtxRegDecl::named(
+                PtxType::F32,
+                &["%f_ep0", "%f_ep1", "%f_ep2", "%f_ep3", "%f_acc0", "%f_acc1", "%f_acc2", "%f_acc3"],
+            ),
         ]);
     }
     let reg_decls = staging.with_registers(reg_decls);
@@ -4195,7 +4315,7 @@ pub fn plan_grouped_gmm_called(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4208,6 +4328,7 @@ pub fn plan_grouped_gmm_called(
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
+        if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         hook_tag,
@@ -5672,8 +5793,6 @@ fn build_tgmm_hopper(
     }
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     let mn = mn_major.is_some();
-    let wgmma_inst =
-        format_hopper_wgmma_ss_inst_major(req.dtype, tile_n, wk, &acc_tuple, "%rd_da", "%rd_db", (mn, mn));
     walk(&mut body, "C", "L_CONS_DONE", &mut |body: &mut Vec<String>| {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -5684,30 +5803,22 @@ fn build_tgmm_hopper(
         // Each step's products of its stage, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
         let multiply = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
             body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
-            for ks in 0..k_subtiles {
-                // A K step `wk` rows on in an MN-major operand's atoms.
-                let (a_off, b_off) = match mn_atoms {
+            let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+                .map(|ks| match mn_atoms {
                     Some((atom_a, atom_b)) => (ks * wk * atom_a, a_bytes + ks * wk * atom_b),
                     None => {
                         let sub_off = ks * (k_sub_stride_bytes / 16) * 128;
                         (sub_off, a_bytes + sub_off)
                     }
-                };
-                body.push(format!("add.u32 %r_da, {sbase}, %r_cwg_a;"));
-                if a_off > 0 {
-                    body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
-                }
-                body.push("shr.u32 %r_da, %r_da, 4;".into());
-                body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-                body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-                body.push(format!("add.u32 %r_db, {sbase}, {b_off};"));
-                body.push("shr.u32 %r_db, %r_db, 4;".into());
-                body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-                body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
-                body.push(wgmma_inst.clone());
-            }
+                })
+                .collect();
+            crate::codegen::ir::emit_smem_desc_steps(
+                body, sbase, Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, _, da, db| {
+                    body.push(format_hopper_wgmma_ss_inst_major(
+                        req.dtype, tile_n, wk, &acc_tuple, da, db, (mn, mn),
+                    ));
+                },
+            );
         };
         // Blockwise FP8: the step's products scaled into the sums, which the next step's start again from zero.
         let promote = |body: &mut Vec<String>, _kidx: &str| {
@@ -5763,14 +5874,33 @@ fn build_tgmm_hopper(
         body.push("add.u32 %r_cbase, %r_kbase, %r_pr;".into());
         if let Some(ep) = tgmm_ep {
             let ep_groups = ep.cols / 8;
+            let coalesced_acc = req.accumulate
+                && splits == 1
+                && matches!(req.output_dtype, GemmOutputDType::F32);
+            let scalar_acc = req.accumulate && splits == 1 && !coalesced_acc;
+            let pure_single_only = hooked.as_ref().is_some_and(Hooked::is_pure_single_output)
+                && !spec.epilogue_scales.has_input_scales()
+                && !scalar_acc;
             let needs_elem_ep = hooked.is_some()
                 || spec.epilogue_scales.has_input_scales()
-                || (req.accumulate && splits == 1);
+                || scalar_acc;
             let side_eb = epilogue_side_elem_bytes(req.output_dtype);
             body.push("mad.lo.u32 %r_ep_row, %r_cwg, 64, %r_nbase;".into());
             for s in 0..ep.subtiles {
                 let g_start = s * ep_groups;
-                if needs_elem_ep {
+                if pure_single_only {
+                    emit_hopper_pure_single_subtile(
+                        body,
+                        hooked.as_ref().unwrap(),
+                        g_start,
+                        ep_groups,
+                        None,
+                        ("%r_gr0", "%r_gr1"),
+                        "%r_cbase",
+                        ("%r_N", "%r_K"),
+                        req.accurate,
+                    );
+                } else if needs_elem_ep {
                     for g in g_start..g_start + ep_groups {
                         let br = g * 4;
                         for (rreg, rok, ri, coff, tag) in [
@@ -5791,7 +5921,7 @@ fn build_tgmm_hopper(
                             if out != reg {
                                 body.push(format!("mov.f32 {reg}, {out};"));
                             }
-                            if req.accumulate && splits == 1 {
+                            if scalar_acc {
                                 body.push(format!("mul.wide.u32 %rd_ep_off, {rreg}, %r_K;"));
                                 body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
                                 body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
@@ -5814,6 +5944,7 @@ fn build_tgmm_hopper(
                     req.output_dtype,
                     false,
                     splits > 1,
+                    coalesced_acc.then_some("%rd_acc_g"),
                     "%rd_dw_g",
                     "%r_kbase",
                     "%r_N",
@@ -5887,12 +6018,18 @@ fn build_tgmm_hopper(
             PtxType::U64,
             &[
                 "%rd_dy", "%rd_x", "%rd_tmap_a", "%rd_tmap_b", "%rd_off", "%rd_gath", "%rd_b_col_all", "%rd_b_col_s",
-                "%rd_acc_in", "%rd_acc_g", "%rd_dw", "%rd_dw_g", "%rd_dw_stride", "%rd_smem",
-                "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
+                "%rd_acc_in", "%rd_acc_g", "%rd_acc_ptr", "%rd_dw", "%rd_dw_g", "%rd_dw_stride", "%rd_smem",
+                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base", "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
-        PtxRegDecl::named(PtxType::F32, &["%f_ab_ts", "%f_ep_tmp", "%f_ep0", "%f_ep1", "%f_ep2", "%f_ep3"]),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &[
+                "%f_ab_ts", "%f_ep_tmp", "%f_ep0", "%f_ep1", "%f_ep2", "%f_ep3",
+                "%f_acc0", "%f_acc1", "%f_acc2", "%f_acc3",
+            ],
+        ),
     ];
     let mut reg_decls = reg_decls;
     reg_decls.extend(tgmm_stage_registers());
@@ -6529,7 +6666,7 @@ fn plan_grouped_tgmm_internal(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6546,6 +6683,8 @@ fn plan_grouped_tgmm_internal(
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
         cl_tag,
         sc_tag,
+        if req.accumulate { "_accum" } else { "" },
+        if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         hooks.tag(),
         plan.tile_m,

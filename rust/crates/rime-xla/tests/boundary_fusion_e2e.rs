@@ -2169,7 +2169,8 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
     }
 
     // 5. Narrowing `F32 -> F8E4M3Fn` epilogue on `rime.grouped_tgmm` emits `output_dtype="f8e4m3"`
-    //    (matching `GemmOutputDType::F8E4M3::tag()`, not `"f8_e4m3fn"`) and compiles cleanly.
+    //    (matching `GemmOutputDType::F8E4M3::tag()`, not `"f8_e4m3fn"`), elides the redundant
+    //    identity `"hook"`, and compiles cleanly.
     {
         let mut g = Graph::default();
         let dy = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [256, 256]));
@@ -2184,7 +2185,7 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("f8e4m3".into())));
-        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(!rep.attrs.iter().any(|(k, _)| k == "hook"));
         compile_admitted_replacement(target, rep);
     }
 
