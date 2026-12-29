@@ -9408,13 +9408,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
+            emit_normalize_lse(body, lse_r, "%p_in_row");
             emit_d_row_load(body, spec, drow_r);
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
-        // Defer `-inf -> +inf` normalization until all independent LSE/D/lse_tail loads are in flight.
-        emit_normalize_lse(body, "%f_lse0", "%p_in_row");
-        emit_normalize_lse(body, "%f_lse1", "%p_in_row");
     };
     let convert_halves = |body: &mut Vec<String>, tag: &str| {
         if split {

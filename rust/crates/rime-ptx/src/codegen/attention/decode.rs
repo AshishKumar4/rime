@@ -506,7 +506,7 @@ fn emit_flash_decode_core(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_flash_decode_core(spec, facts, is_direct)?;
     let plan = planned.launch_plan;
-    let kernel = build_vec_gqa_decode_kernel(spec, plan, planned.kernel_name, planned.params, is_direct);
+    let kernel = build_vec_gqa_decode_kernel(spec, plan, facts, planned.kernel_name, planned.params, is_direct);
     certify_kernel(
         Emitter::Decode,
         facts,
@@ -765,17 +765,28 @@ fn emit_paged_kv_row(
     }
 }
 
+/// Live 32-bit register budget inside the striped `L_KV_LOOP`: `%f_ro` output accumulators, optional
+/// `%f_rq` query cache, per-head `m`/`l`/`dot`/`al`/`p` banks, prefetched `K`/`V` + unpack scratch,
+/// and loop/address scalars.
+const fn striped_live_regs(g_blk: u32, vec_elems: u32, hold_q: bool) -> u32 {
+    let o_regs = g_blk * vec_elems;
+    let q_regs = if hold_q { o_regs } else { 0 };
+    o_regs + q_regs + 5 * g_blk + vec_elems + 44
+}
+
 /// Vectorized `LDG.E.128` KV-once GQA-packed FlashDecoding kernel (`g_blk = plan.gqa_group_tile`
 /// query heads staged once into SMEM, streaming each K/V token ONCE per `g_blk` heads).
 ///
-/// When `K` and `V` are 16-byte aligned and each key needs at most 32 lanes (`D <= 256` in 16-bit,
-/// `D <= 128` in FP32) with `g_blk * vec_elems <= 64`, keys are striped across `subwarps = threads / sub_lanes`
-/// independent subwarps (P1-7): all 128 lanes stay active, dot products reduce via in-warp
-/// `shfl.sync.bfly.b32` with ZERO CTA barriers inside the KV loop, `O` accumulates in registers, and
-/// subwarps merge once after `L_KV_DONE` through the existing SMEM budget.
+/// When `K` and `V` are 16-byte aligned, each key needs at most 32 lanes (`D <= 256` in 16-bit,
+/// `D <= 128` in FP32), and `striped_live_regs` fits within the 3-CTA/SM per-thread register budget,
+/// keys are striped across `subwarps = threads / sub_lanes` independent subwarps (P1-7): all 128
+/// lanes stay active, dot products reduce via in-warp `shfl.sync.bfly.b32` with ZERO CTA barriers
+/// inside the KV loop, `O` accumulates in registers, `Q` stays register-resident when `Q + O` fits
+/// the same budget (else 16B-vectorized `ld.shared.v4.f32`), and subwarps merge once after `L_KV_DONE`.
 fn build_vec_gqa_decode_kernel(
     spec: FlashDecodeSpec,
     plan: AttentionLaunchPlan,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
     is_direct: bool,
@@ -801,16 +812,15 @@ fn build_vec_gqa_decode_kernel(
     let n_vec_v = dv / vec_elems;
     let min_sub_lanes = (threads / 16).max(1);
     let sub_lanes = n_vec_k.max(n_vec_v).max(min_sub_lanes).next_power_of_two();
+    let reg_budget = (facts.block_registers / (3 * threads)).min(facts.thread_registers);
     let striped = vec_k
         && vec_v
         && sub_lanes <= 32
         && threads.is_multiple_of(sub_lanes)
         && threads / sub_lanes >= 2
-        && g_blk * vec_elems <= 64;
+        && striped_live_regs(g_blk, vec_elems, false) <= reg_budget;
     let subwarps = if striped { threads / sub_lanes } else { 1 };
-    // Hold Q directly in FP32 registers (`%f_rq`) when `<= 32` floats/thread (keeps 4 CTAs/SM at 128T
-    // with zero SMEM traffic in `L_KV_LOOP`); wider `33..=64` groups use 16B-vectorized `ld.shared.v4.f32`.
-    let q_in_regs = striped && g_blk * vec_elems <= 32;
+    let q_in_regs = striped && striped_live_regs(g_blk, vec_elems, true) <= reg_budget;
     let q_smem_off: u32 = 128;
     let q_head_stride_bytes: u32 = dqk * 4;
     let o_smem_off: u32 = q_smem_off + g_blk * q_head_stride_bytes;
@@ -942,6 +952,12 @@ fn build_vec_gqa_decode_kernel(
         body.push(format!("L_INIT_SKIP_{g}:"));
     }
     body.push("bar.sync 0;".into());
+    if is_paged {
+        body.extend([
+            "mov.u32 %r_pidx_cur, 0xFFFFFFFF;".into(),
+            "mov.u32 %r_phys_pg, 0;".into(),
+        ]);
+    }
 
     if striped {
         if q_in_regs {
@@ -967,12 +983,6 @@ fn build_vec_gqa_decode_kernel(
                 }
                 body.push(format!("L_RQ_SKIP_{g}:"));
             }
-        }
-        if is_paged {
-            body.extend([
-                "mov.u32 %r_pidx_cur, 0xFFFFFFFF;".into(),
-                "mov.u32 %r_phys_pg, 0;".into(),
-            ]);
         }
         // 2. Subwarp key-striped KV loop: `subwarps` keys in flight simultaneously, ZERO CTA barriers inside loop!
         body.extend([
@@ -1161,12 +1171,6 @@ fn build_vec_gqa_decode_kernel(
         }
     } else {
     // 2. SINGLE KV loop over `[kstart, kend)` reading K and V ONCE for all `g_cur` query heads!
-    if is_paged {
-        body.extend([
-            "mov.u32 %r_pidx_cur, 0xFFFFFFFF;".into(),
-            "mov.u32 %r_phys_pg, 0;".into(),
-        ]);
-    }
     body.push("mov.u32 %r_k, %r_kstart;".into());
     body.push("L_KV_LOOP:".into());
     body.push("setp.ge.u32 %p_kdone, %r_k, %r_kend;".into());

@@ -3818,7 +3818,7 @@ fn emit_two_row_initial(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_g
     surface::emit_initial_row(body, spec, &rows[1], ("%f_m1", "%f_l1", "%f_sf_al1"), &format!("{lbl_prefix}_1"));
     // Place any non-zero initial total (sinks or carried state) on `%r_col_lane == 0` alone so the
     // epilogue's 4-lane `emit_quad_sum_reduce` recovers the exact initial total once per row.
-    if spec.surface.sinks.is_some() || spec.surface.carried.is_some() {
+    if spec.surface.starts_with_state() {
         body.extend([
             "setp.eq.u32 %p_mask, %r_col_lane, 0;".into(),
             "selp.f32 %f_l0, %f_l0, 0f00000000, %p_mask;".into(),

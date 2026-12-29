@@ -4687,6 +4687,33 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
     }
+    // Striped decode Q-in-register budget boundaries (BF16 GQA4 and F32 GQA8 with softcap/sinks/spans).
+    for (tag, sm, io_dtype, mma_dtype, hq, hkv, d) in [
+        ("attn_decode_direct_bf16_gqa4_qreg_sm80", TargetSm::Sm80, ReductionIoDType::Bf16, MmaDType::Bf16, 8u32, 2u32, 128u32),
+        ("attn_decode_direct_f32_gqa8_qreg_sm80", TargetSm::Sm80, ReductionIoDType::F32, MmaDType::Tf32, 16, 2, 128),
+        ("attn_decode_direct_bf16_gqa4_qreg_sm100a", TargetSm::Sm100a, ReductionIoDType::Bf16, MmaDType::Bf16, 8, 2, 128),
+        ("attn_decode_direct_f32_gqa8_qreg_sm100a", TargetSm::Sm100a, ReductionIoDType::F32, MmaDType::Tf32, 16, 2, 128),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let bdir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
+            target_sm: sm,
+            io_dtype,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect, dtype: mma_dtype, batch: 2, seq_q: 1, seq_kv: 64,
+                num_q_heads: hq, num_kv_heads: hkv, head_dim: d, value_dim: d, page_size: 16,
+                mask: AttentionMask::Full, softcap: true, has_sinks: true, has_doc_ids: false, accurate: false,
+                uses_pdl: false, requested_block_q: 0, requested_block_kv: 0, requested_stages: 0,
+                requested_splits: 1, keeps_probabilities: false, staged_key_bytes: 0, values_in_key: false,
+                makes: GRADIENTS_MADE, split_grads: false,
+            },
+            kv_head_major_pages: true,
+            has_spans: true,
+        })
+        .unwrap();
+        check_clean_cubin(tag, &bdir, sm, &bdir.module.kernels[0].name, ptxas, &scratch, &mut report);
+    }
     // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
         if !ptxas_supports_target(version, sm) {
