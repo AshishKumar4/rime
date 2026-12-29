@@ -128,13 +128,18 @@ fn is_vector(at: &Index, axis: usize, per: u64, extents: &[u64], needs: &[Needs]
         .is_some_and(|(stride, align)| stride == 1 && align.is_multiple_of(per))
 }
 
-/// Largest power of two `<= n` (`0` when `n == 0`).
+/// Largest power of two `<= n` (`0` when `n == 0`), valid across the full `u64` range.
 const fn max_pow2_at_most(n: u64) -> u64 {
     if n == 0 {
-        return 0;
+        0
+    } else {
+        1u64 << (63 - n.leading_zeros())
     }
-    let p = n.next_power_of_two();
-    if p > n { p / 2 } else { p }
+}
+
+/// Which fold dimension a warp's 32 lanes share: the longest, breaking ties toward the innermost.
+fn shared_fold_axis(dims: &[u64]) -> Option<usize> {
+    dims.iter().enumerate().max_by_key(|(_, extent)| **extent).map(|(nth, _)| nth)
 }
 
 /// Largest power-of-two lane count `<= width` that keeps all 32 warp lanes active when
@@ -173,66 +178,82 @@ fn best_vector_lanes(
 }
 
 /// Maximum vector width (`<= 16` bytes, `>= 4` bytes, power-of-two, `<= extent`) along `axis`
-/// across all side-by-side loads and stores of `part`, capped by any alignment-limited store along
-/// `axis`, or `1` when none vectorize.
-fn column_vector_width(
-    part: &Part,
-    inputs: &[Buffer],
-    outputs: &[Buffer],
-    axis: usize,
-    extent: u64,
-    extents: &[u64],
-    needs: &[Needs],
+/// across side-by-side `loads` and `stores`, capped by any alignment-limited store along `axis`,
+/// or `1` when none vectorize.
+fn aligned_vector_width<'a>(
+    loads: impl Iterator<Item = (&'a Index, u64)>,
+    stores: impl Iterator<Item = (&'a Index, u64)>,
+    (axis, extent): (usize, u64),
+    (extents, needs): (&[u64], &[Needs]),
 ) -> u64 {
     let cap = max_pow2_at_most(extent);
-    let load_lanes = part.nodes.iter().filter_map(|node| match node {
-        Node::Load { input, at } => {
-            let bytes = inputs[*input].ty.bytes();
-            best_vector_lanes(at, axis, bytes, cap, extents, needs).or_else(|| {
-                let per = (VECTOR / bytes).min(cap);
-                (per > 1 && per * bytes >= 4 && factor(at, axis, needs) == Some(1)).then_some(per)
-            })
-        }
-        _ => None,
+    let load_lanes = loads.filter_map(|(at, bytes)| {
+        best_vector_lanes(at, axis, bytes, cap, extents, needs).or_else(|| {
+            let per = (VECTOR / bytes).min(cap);
+            (per > 1 && per * bytes >= 4 && factor(at, axis, needs) == Some(1)).then_some(per)
+        })
     });
     let mut store_cap = u64::MAX;
-    let store_lanes = part.stores.iter().filter_map(|store| {
-        let bytes = outputs[store.output].ty.bytes();
-        let per = best_vector_lanes(&store.at, axis, bytes, cap, extents, needs)?;
+    let store_lanes = stores.filter_map(|(at, bytes)| {
+        let per = best_vector_lanes(at, axis, bytes, cap, extents, needs)?;
         if per < VECTOR / bytes {
             store_cap = store_cap.min(per);
         }
         Some(per)
     });
-    let max_width = load_lanes.chain(store_lanes).max().unwrap_or(1);
-    max_width.min(store_cap).max(1)
+    load_lanes.chain(store_lanes).max().unwrap_or(1).min(store_cap).max(1)
+}
+
+fn column_vector_width(
+    part: &Part,
+    (inputs, outputs): (&[Buffer], &[Buffer]),
+    (axis, extent): (usize, u64),
+    (extents, needs): (&[u64], &[Needs]),
+) -> u64 {
+    let loads = part.nodes.iter().filter_map(|node| match node {
+        Node::Load { input, at } => Some((at, inputs[*input].ty.bytes())),
+        _ => None,
+    });
+    let stores = part.stores.iter().map(|store| (&store.at, outputs[store.output].ty.bytes()));
+    aligned_vector_width(loads, stores, (axis, extent), (extents, needs))
+}
+
+/// Whether `store` supports vectorized emission (4/8/16-byte) at `width` along `axis`.
+fn store_vectorizes(
+    store: &Store,
+    outputs: &[Buffer],
+    (axis, width): (usize, u64),
+    (extents, needs): (&[u64], &[Needs]),
+    (allow_by, sums, streaming): (bool, bool, bool),
+) -> bool {
+    let ty = outputs[store.output].ty;
+    let per = (VECTOR / ty.bytes()).min(width);
+    let alike = store.when.is_none_or(|when| !needs[when].axis);
+    let has = if allow_by {
+        store.unique || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32) && per == 4)
+    } else {
+        store.by.is_none()
+    };
+    alike
+        && has
+        && (streaming
+            || (per > 1
+                && per * ty.bytes() >= 4
+                && (per * ty.bytes()).is_power_of_two()
+                && is_vector(&store.at, axis, per, extents, needs)))
 }
 
 /// Whether every store of `part` supports vectorized emission (4/8/16-byte) at `width` along `axis`.
 fn stores_vectorize(
     part: &Part,
     outputs: &[Buffer],
-    axis: usize,
-    width: u64,
-    extents: &[u64],
-    needs: &[Needs],
-    sums: bool,
-    streaming: bool,
+    (axis, width): (usize, u64),
+    (extents, needs): (&[u64], &[Needs]),
+    (sums, streaming): (bool, bool),
 ) -> bool {
-    part.stores.iter().all(|store| {
-        let ty = outputs[store.output].ty;
-        let per = (VECTOR / ty.bytes()).min(width);
-        let alike = store.when.is_none_or(|when| !needs[when].axis);
-        let has = store.unique
-            || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32) && per == 4);
-        alike
-            && has
-            && (streaming
-                || (per > 1
-                    && per * ty.bytes() >= 4
-                    && (per * ty.bytes()).is_power_of_two()
-                    && is_vector(&store.at, axis, per, extents, needs)))
-    })
+    part.stores
+        .iter()
+        .all(|store| store_vectorizes(store, outputs, (axis, width), (extents, needs), (true, sums, streaming)))
 }
 
 /// Exact non-folding column vector lane width that [`shares`] selects for a simplified `part`
@@ -244,12 +265,12 @@ pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffe
     let axis = prefix.len();
     let extents = part.extents();
     let raw_needs = needs_of(part, Some(axis), true, 1);
-    let width = column_vector_width(part, inputs, outputs, axis, extent, &extents, &raw_needs);
+    let width = column_vector_width(part, (inputs, outputs), (axis, extent), (&extents, &raw_needs));
     if width == 1 {
         return 1;
     }
     let vec_needs = needs_of(part, Some(axis), true, width);
-    if stores_vectorize(part, outputs, axis, width, &extents, &vec_needs, false, false) {
+    if stores_vectorize(part, outputs, (axis, width), (&extents, &vec_needs), (false, false)) {
         width
     } else {
         1
@@ -285,7 +306,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
     let columns = part.dims.split_last().filter(|_| !warp).and_then(|(&extent, prefix)| {
         let axis = prefix.len();
         let raw_needs = needs_of(part, Some(axis), true, 1);
-        let width = column_vector_width(part, &loops.inputs, &loops.outputs, axis, extent, &extents, &raw_needs);
+        let width = column_vector_width(part, (&loops.inputs, &loops.outputs), (axis, extent), (&extents, &raw_needs));
         let largest = widest(axis, extent, &raw_needs);
         let candidates = fold.filter(|&n| n >= AHEAD).and_then(|_| {
             part.nodes.iter().enumerate().filter_map(|(nth, node)| {
@@ -311,16 +332,18 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
             return None;
         }
         let vec_needs = needs_of(part, Some(axis), true, width);
-        let whole = stores_vectorize(part, &loops.outputs, axis, width, &extents, &vec_needs, device.sums, stream.is_some());
+        let whole = stores_vectorize(part, &loops.outputs, (axis, width), (&extents, &vec_needs), (device.sums, stream.is_some()));
         whole.then_some((axis, width, largest, stream))
     });
     let along_it = fold.and_then(|extent| {
         let raw_needs = needs_of(part, Some(along_fold), true, 1);
         let whole = widest(along_fold, extent, &raw_needs);
-        let width = column_vector_width(part, &loops.inputs, &loops.outputs, along_fold, extent, &extents, &raw_needs);
-        let width = if warp {
-            let total_fold: u64 = part.fold.as_ref().map_or(extent, |f| f.dims.iter().product());
-            let balanced = warp_balanced_lanes(width, total_fold);
+        let width = column_vector_width(part, (&loops.inputs, &loops.outputs), (along_fold, extent), (&extents, &raw_needs));
+        let width = if warp
+            && let Some(fold_spec) = &part.fold
+            && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1)
+        {
+            let balanced = warp_balanced_lanes(width, extent);
             if extent.is_multiple_of(balanced) { balanced } else { width }
         } else {
             width
@@ -1197,8 +1220,8 @@ impl<'a> Body<'a> {
     }
 
     /// The steps of a vector along the last dimension after the fold, of those of extents `then` from `first` on: the
-    /// most of the smallest elements that what the stores of `turns` load, and those stores, move side by side, balanced
-    /// to keep all 32 warp lanes active when `all >= WARP`; 1 where not.
+    /// largest aligned 4/8/16-byte power-of-two width dividing `extent`, balanced to keep all 32 warp lanes active
+    /// when `all >= WARP`; 1 where none fits every store.
     fn then_lanes(&self, (then, first): (&[u64], usize), roots: &[usize], turns: &[bool]) -> u64 {
         let Some(&extent) = then.last() else {
             return 1;
@@ -1207,44 +1230,30 @@ impl<'a> Body<'a> {
         let axis = first + then.len() - 1;
         let raw_needs = needs_of(part, Some(axis), false, 1);
         let reached = part.reached(roots);
-        let cap = max_pow2_at_most(extent);
-        let lanes_for = |at: &Index, bytes: u64| -> Option<u64> {
-            let per = (VECTOR / bytes).min(cap);
-            if per <= 1 || per * bytes < 4 {
-                return None;
-            }
-            (factor(at, axis, &raw_needs) == Some(1) || is_vector(at, axis, per, &self.extents, &raw_needs))
-                .then_some(per)
-        };
         let loads = (part.nodes.iter().enumerate())
             .filter(|(nth, _)| reached[*nth])
             .filter_map(|(_, node)| match node {
-                Node::Load { input, at } => lanes_for(at, self.loops.inputs[*input].ty.bytes()),
+                Node::Load { input, at } => Some((at, self.loops.inputs[*input].ty.bytes())),
                 _ => None,
             });
         let stores: Vec<&Store> =
             (part.stores.iter().enumerate()).filter(|(nth, _)| turns[*nth]).map(|(_, store)| store).collect();
-        let stored = stores.iter().filter_map(|store| lanes_for(&store.at, self.loops.outputs[store.output].ty.bytes()));
-        let width = loads.chain(stored).max().unwrap_or(1);
+        let stored = stores.iter().map(|store| (&store.at, self.loops.outputs[store.output].ty.bytes()));
+        let width = aligned_vector_width(loads, stored, (axis, extent), (&self.extents, &raw_needs));
         let all: u64 = then.iter().product();
-        let balanced = warp_balanced_lanes(width, all);
-        let lanes = if extent.is_multiple_of(balanced) { balanced } else { width };
-        if lanes <= 1 || !extent.is_multiple_of(lanes) {
-            return 1;
+        let mut lanes = warp_balanced_lanes(width, all);
+        while lanes > 1 {
+            if extent.is_multiple_of(lanes) {
+                let vec_needs = needs_of(part, Some(axis), false, lanes);
+                if stores.iter().all(|store| {
+                    store_vectorizes(store, &self.loops.outputs, (axis, lanes), (&self.extents, &vec_needs), (false, false, false))
+                }) {
+                    return lanes;
+                }
+            }
+            lanes /= 2;
         }
-        let vec_needs = needs_of(part, Some(axis), false, lanes);
-        let whole = stores.iter().all(|store| {
-            let bytes = self.loops.outputs[store.output].ty.bytes();
-            let per = (VECTOR / bytes).min(lanes);
-            let alike = store.when.is_none_or(|when| !vec_needs[when].axis);
-            alike
-                && store.by.is_none()
-                && per > 1
-                && per * bytes >= 4
-                && (per * bytes).is_power_of_two()
-                && is_vector(&store.at, axis, per, &self.extents, &vec_needs)
-        });
-        if whole { lanes } else { 1 }
+        1
     }
 
     /// The turns after the fold of a warp that shares it, each thread, `lane` of it, a vector of `lanes` steps along the
@@ -1435,8 +1444,7 @@ impl<'a> Body<'a> {
         self.held = sums.to_vec();
         // The threads of a warp share the longest of its dimensions, the last of those as long.
         let lane = self.warp.as_ref().map(|warp| warp.lane.clone());
-        let longest = fold.dims.iter().enumerate().max_by_key(|(_, extent)| **extent).map(|(nth, _)| nth);
-        let shared = lane.as_ref().and(longest);
+        let shared = lane.as_ref().and_then(|_| shared_fold_axis(&fold.dims));
         let bits = if self.wide { 64 } else { 32 };
         let mut open = Vec::new();
         let (last, outer) = match fold.dims.split_last() {

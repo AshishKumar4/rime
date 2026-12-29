@@ -2387,4 +2387,84 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             assert_eq!(out[0], want_bytes, "[16, 17, {inner}] BF16 vector/scalar parity at shifts={shifts:?}");
         }
     }
+
+    // 3. Non-coalesced 2-D `[4, 64]` BF16 fold (`x[r, i, j] * w[i]`) shares only the last axis
+    //    (length 64), so `warp_balanced_lanes` balances on 64 (`lanes = 2`, 4B `b32` x 32 lanes)
+    //    rather than product 256 (`lanes = 8`, 24 idle lanes); `[16, 260]` BF16 RMSNorm steps
+    //    `then_lanes` down from 8 to aligned 4 (`v2.b32`) instead of dropping to scalar.
+    let fold2d_part = Part {
+        dims: vec![8],
+        nodes: vec![
+            Node::Const(Ty::F32, 0.0f32.to_bits().into()),
+            Node::Held(0),
+            load(0, Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[8, 4, 64])),
+            Node::Convert(Ty::F32, 2),
+            load(1, Index::dim(1)),
+            Node::Convert(Ty::F32, 4),
+            Node::Binary(Binary::Multiply, 3, 5),
+            Node::Binary(Binary::Add, 1, 6),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 8),
+        ],
+        fold: Some(Fold {
+            dims: vec![4, 64],
+            inits: vec![0],
+            next: vec![7],
+            joined: vec![9],
+            then: Vec::new(),
+        }),
+        stores: vec![Store::new(0, Index::dim(0), 1)],
+    };
+    let fold2d = Loops {
+        inputs: vec![buffer(Ty::Bf16, 8 * 4 * 64), buffer(Ty::Bf16, 4)],
+        outputs: vec![buffer(Ty::F32, 8)],
+        parts: vec![fold2d_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let (loads, _) = count_global_mem(&fold2d, target);
+        assert_eq!(loads, vec![1], "{target:?}: non-coalesced [4, 64] BF16 fold must balance on shared dim 64 (1x b32)");
+    }
+    let dyadic2 = [-1.0f32, -0.5, 0.5, 1.0, 1.5, -1.5];
+    let x2_f: Vec<f32> = (0..(8 * 4 * 64)).map(|i| dyadic2[(i * 5) % dyadic2.len()]).collect();
+    let w2_f: Vec<f32> = vec![0.5, 1.0, -0.5, 2.0];
+    let (x2_b, w2_b) = (to_bf16(&x2_f), to_bf16(&w2_f));
+    let mut want2 = vec![0.0f32; 8];
+    for r in 0..8usize {
+        for i in 0..4usize {
+            for j in 0..64usize {
+                want2[r] += x2_f[(r * 4 + i) * 64 + j] * w2_f[i];
+            }
+        }
+    }
+    let base2 = run_shifted(&fold2d, &[x2_b.clone(), w2_b.clone()], &[0, 0, 0]);
+    for shifts in [[2u64, 0, 0], [0, 2, 0], [2, 2, 4]] {
+        let out = run_shifted(&fold2d, &[x2_b.clone(), w2_b.clone()], &shifts);
+        assert_eq!(out, base2, "[4, 64] BF16 2D fold must match bit-for-bit at shifts={shifts:?}");
+    }
+    assert_eq!(read(&base2[0]), want2);
+
+    let rms260 = build_rmsnorm(16, 260, Ty::Bf16, false);
+    for target in TARGETS {
+        let (loads, stores) = count_global_mem(&rms260, target);
+        assert_eq!(
+            loads.iter().filter(|&&w| w == 2).count(),
+            3,
+            "{target:?}: [16, 260] BF16 RMSNorm must step down to 8B v2.b32 (fold x, then x, then w), got {loads:?}"
+        );
+        assert_eq!(
+            stores,
+            vec![2],
+            "{target:?}: [16, 260] BF16 RMSNorm `then_lanes` must step down to 8B v2.b32 store, got {stores:?}"
+        );
+    }
+    let x260_f: Vec<f32> = (0..(16 * 260)).map(|i| dyadic2[(i * 7) % dyadic2.len()]).collect();
+    let w260_f: Vec<f32> = (0..260).map(|i| 0.5 + (i % 8) as f32 * 0.125).collect();
+    let (x260_b, w260_b) = (to_bf16(&x260_f), to_bf16(&w260_f));
+    let base260 = run_shifted(&rms260, &[x260_b.clone(), w260_b.clone()], &[0, 0, 0]);
+    for shifts in [[2u64, 0, 0], [0, 2, 0], [0, 0, 2], [2, 2, 2]] {
+        let out = run_shifted(&rms260, &[x260_b.clone(), w260_b.clone()], &shifts);
+        assert_eq!(out, base260, "[16, 260] BF16 RMSNorm must match bit-for-bit at shifts={shifts:?}");
+    }
 }
