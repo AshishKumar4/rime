@@ -2383,19 +2383,22 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
-        for (tag, backward, has_other, dt) in [
-            ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_other_bf16", true, true, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_f16", true, false, ReductionIoDType::F16),
-            ("rows_gated_read_bwd_f32", true, true, ReductionIoDType::F32),
+        for (tag, backward, has_other, io_dt, up_dt, out_dt) in [
+            ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_other_bf16", true, true, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_f16", true, false, ReductionIoDType::F16, ReductionIoDType::F16, ReductionIoDType::F16),
+            ("rows_gated_read_bwd_f32", true, true, ReductionIoDType::F32, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_f32_bf16_fwd", false, false, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_f32_bf16_bwd", true, true, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_bf16_f16_bwd", true, false, ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::Bf16),
         ] {
             let g = emit_gated_read_ptx_with_facts(
                 GatedReadSpec {
                     target_sm: sm,
-                    io_dtype: dt,
-                    up_dtype: dt,
-                    out_dtype: dt,
+                    io_dtype: io_dt,
+                    up_dtype: up_dt,
+                    out_dtype: out_dt,
                     ways: 4,
                     run_cols: 0,
                     backward,
