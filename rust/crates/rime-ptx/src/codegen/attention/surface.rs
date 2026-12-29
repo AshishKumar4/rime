@@ -3427,11 +3427,8 @@ pub(super) fn emit_rope_row_byte_offset(
             AttentionLayout::Bhsd => {
                 if heads == 1 {
                     bh
-                } else if heads.is_power_of_two() {
-                    body.push(format!("shr.u32 {tmp_u32}, {bh}, {};", heads.trailing_zeros()));
-                    tmp_u32
                 } else {
-                    body.push(format!("div.u32 {tmp_u32}, {bh}, {heads};"));
+                    emit_divide(body, tmp_u32, bh, heads);
                     tmp_u32
                 }
             }
