@@ -1668,12 +1668,13 @@ fn build_gmm_hopper(
             || (!is_gated
                 && (!matches!(req.epilogue, GemmEpilogue::Plain)
                     || spec.epilogue_scales.has_input_scales()));
-        let plain_acc_pair = crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
-            req,
-            is_gated,
-            hooked.is_some(),
-            spec.epilogue_scales,
-        );
+        let plain_acc_pair = phase_a_acc.is_some()
+            && crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                req,
+                is_gated,
+                hooked.is_some(),
+                spec.epilogue_scales,
+            );
         let ep_groups = ep.cols / 8;
         body.push("mad.lo.u32 %r_ep_row, %r_cwg, 64, %r_arow;".into());
         for s in 0..ep.subtiles {
@@ -1684,7 +1685,7 @@ fn build_gmm_hopper(
                     g_start,
                     ep_groups,
                     req.output_dtype,
-                    acc_in_ptr.expect("accumulate requires acc_in_ptr"),
+                    phase_a_acc.expect("accumulate requires acc_in_ptr"),
                     (s0, s1),
                     "HGPA",
                 );
