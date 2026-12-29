@@ -2405,18 +2405,13 @@ fn try_fuse_existing_product(
     let mut explicit_input_dtype: Option<MmaDType> = None;
     let mut explicit_output_dtype: Option<GemmOutputDType> = None;
     let mut gather_mode = GemmGatherMode::None;
-    let mut epilogue_scales = GemmEpilogueScales::default();
-    let mut b_kn = DEFAULT_B_LAYOUT_KN;
-    let mut b_parts = 1u8;
-    let mut first = false;
-    let mut scatter = false;
-    let mut round_pre_act = false;
+    let mut launch_opts = GemmLaunchOptions::plain(DEFAULT_B_LAYOUT_KN);
     let mut tiled_scales_attr = false;
     let mut controls = GemmControls::default();
 
     for (k, v) in orig_attrs {
         if controls.parse_attr(k.as_str(), v, !grouped, !grouped)?
-            || parse_epilogue_scale_attr(&mut epilogue_scales, k.as_str(), v)?
+            || parse_epilogue_scale_attr(&mut launch_opts.epilogue_scales, k.as_str(), v)?
         {
             continue;
         }
@@ -2434,7 +2429,7 @@ fn try_fuse_existing_product(
             }
             "b_parts" => {
                 let AttrVal::I64(p) = v else { return None };
-                b_parts = match *p {
+                launch_opts.b_parts = match *p {
                     1 => 1,
                     2 => 2,
                     _ => return None,
@@ -2450,11 +2445,11 @@ fn try_fuse_existing_product(
                 if *b && !grouped {
                     return None;
                 }
-                scatter = *b;
+                launch_opts.scatter = *b;
             }
             "round_pre_act" => {
                 let AttrVal::Bool(b) = v else { return None };
-                round_pre_act = *b;
+                launch_opts.round_pre_act = *b;
             }
             "prologue_a" => {
                 let AttrVal::Str(s) = v else { return None };
@@ -2495,14 +2490,14 @@ fn try_fuse_existing_product(
             }
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
-                b_kn = parse_b_layout_str(s)?;
+                launch_opts.b_kn = parse_b_layout_str(s)?;
             }
             "first" => {
                 let AttrVal::Bool(b) = v else { return None };
                 if *b && !grouped {
                     return None;
                 }
-                first = *b;
+                launch_opts.first = *b;
             }
             "tiled_scales" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -2511,15 +2506,15 @@ fn try_fuse_existing_product(
             _ => return None,
         }
     }
-    if b_parts == 2 && !epilogue.is_gated_packed() {
+    if launch_opts.b_parts == 2 && !epilogue.is_gated_packed() {
         return None;
     }
-    let past = usize::from(b_parts) - 1;
+    let past = usize::from(launch_opts.b_parts) - 1;
     let min_ops = past + if grouped { 3usize } else { 2usize };
     if node.operands.len() < min_ops {
         return None;
     }
-    if b_parts == 2 && graph.value_shape(node.operands[2]) != graph.value_shape(node.operands[1]) {
+    if launch_opts.b_parts == 2 && graph.value_shape(node.operands[2]) != graph.value_shape(node.operands[1]) {
         return None;
     }
     if options.deterministic && !grouped {
@@ -2584,8 +2579,11 @@ fn try_fuse_existing_product(
         if a_sh.rank() != 2 || b_sh.rank() != 3 || a_sh.dims[0] == 0 || b_sh.dims[0] == 0 {
             return None;
         }
-        let g_val =
-            validated_group_count(graph, node.operands[2 + past], Some((b_sh.dims[0], first)))?;
+        let g_val = validated_group_count(
+            graph,
+            node.operands[2 + past],
+            Some((b_sh.dims[0], launch_opts.first)),
+        )?;
         let gather_op_idx = past
             + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                 5usize
@@ -2603,13 +2601,15 @@ fn try_fuse_existing_product(
         } else {
             a_sh.dims[0]
         };
-        let w_n = b_sh.dims[1 + usize::from(b_kn)].checked_mul(u64::from(b_parts))?;
+        let w_n = b_sh.dims[1 + usize::from(launch_opts.b_kn)]
+            .checked_mul(u64::from(launch_opts.b_parts))?;
         (m_val, w_n, raw_k, g_val)
     } else {
         if a_sh.rank() != 2 || b_sh.rank() != 2 {
             return None;
         }
-        let b_n = b_sh.dims[usize::from(b_kn)].checked_mul(u64::from(b_parts))?;
+        let b_n = b_sh.dims[usize::from(launch_opts.b_kn)]
+            .checked_mul(u64::from(launch_opts.b_parts))?;
         (a_sh.dims[0], b_n, raw_k, 1u64)
     };
     let m = u32::try_from(m_raw).ok().filter(|&v| v > 0)?;
@@ -2623,14 +2623,14 @@ fn try_fuse_existing_product(
     if out_sh.num_elements() != m_raw.checked_mul(out_n) {
         return None;
     }
-    if scatter {
+    if launch_opts.scatter {
         let s_sh = graph.value_shape(*node.operands.last()?);
         if s_sh.dtype != Dtype::S32 || s_sh.dims.as_slice() != [m_raw] {
             return None;
         }
     }
-    if first {
-        let f_idx = node.operands.len().checked_sub(1 + usize::from(scatter))?;
+    if launch_opts.first {
+        let f_idx = node.operands.len().checked_sub(1 + usize::from(launch_opts.scatter))?;
         let f_sh = graph.value_shape(node.operands[f_idx]);
         if f_sh.dtype != Dtype::S32 || f_sh.dims.as_slice() != [1] {
             return None;
@@ -2644,17 +2644,17 @@ fn try_fuse_existing_product(
             .get(scale_op_idx + 1)
             .and_then(|&v| graph.value_shape(v).dims.last().copied())
             .is_some_and(|cols| cols != n_raw && cols == n_raw.div_ceil(128));
-    let input_tiled_scales = tiled_steps
+    launch_opts.input_tiled_scales = tiled_steps
         || (is_bs_in
             && node
                 .operands
                 .get(scale_op_idx)
                 .is_some_and(|&v| graph.value_shape(v).dims.len() == 4));
-    if tiled_scales_attr && !(input_tiled_scales && is_bs_in) {
+    if tiled_scales_attr && !(launch_opts.input_tiled_scales && is_bs_in) {
         return None;
     }
 
-    let tail_flags = usize::from(first) + usize::from(scatter);
+    let tail_flags = usize::from(launch_opts.first) + usize::from(launch_opts.scatter);
     let existing_pro_b_sides = read_b_owned.as_ref().map_or(0, |(_, p)| p.sides().len());
     let existing_pro_a_sides = read_a_owned.as_ref().map_or(0, |(_, p)| p.sides().len());
     let pro_b_insert_at = node.operands.len().checked_sub(tail_flags)?;
@@ -2671,25 +2671,25 @@ fn try_fuse_existing_product(
     } else {
         None
     };
-    let pro_b = if unscaled && read_b_owned.is_none() && b_parts == 1 {
+    let pro_b = if unscaled && read_b_owned.is_none() && launch_opts.b_parts == 1 {
         let b_grid = if grouped {
             let bank = b_sh.dims[0];
-            if b_kn {
+            if launch_opts.b_kn {
                 TileGrid { groups: None, rows: bank.checked_mul(k_raw)?, cols: n_raw, row_dims: vec![bank, k_raw] }
             } else {
                 TileGrid { groups: None, rows: bank.checked_mul(n_raw)?, cols: k_raw, row_dims: vec![bank, n_raw] }
             }
-        } else if b_kn {
+        } else if launch_opts.b_kn {
             TileGrid::from_2d(k_raw, n_raw)
         } else {
             TileGrid::from_2d(n_raw, k_raw)
         };
         capture_prologue(graph, index, claimed, node_id, node.operands[1], &b_grid, mma_dtype)
-            .filter(|p| (!b_kn && !grouped) || is_coordinate_free_elementwise(&p.hook.program))
+            .filter(|p| (!launch_opts.b_kn && !grouped) || is_coordinate_free_elementwise(&p.hook.program))
     } else {
         None
     };
-    let epi = if matches!(epilogue, GemmEpilogue::Plain) && !scatter {
+    let epi = if matches!(epilogue, GemmEpilogue::Plain) && !launch_opts.scatter {
         let out_grid = TileGrid::from_2d(m_raw, n_raw);
         capture_epilogue(graph, index, claimed, node_id, out_val, &out_grid)
             .filter(|e| e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op)))
@@ -2700,15 +2700,6 @@ fn try_fuse_existing_product(
         return None;
     }
 
-    let launch_opts = GemmLaunchOptions {
-        b_kn,
-        b_parts,
-        epilogue_scales,
-        input_tiled_scales,
-        round_pre_act,
-        first,
-        scatter,
-    };
     let orig_read_a = read_a_owned
         .as_ref()
         .map(|(stored, prog)| Read { stored: *stored, program: prog });
@@ -2874,9 +2865,9 @@ fn try_fuse_existing_product(
                         q_req,
                         lp,
                         &target,
-                        b_kn,
+                        launch_opts.b_kn,
                         q_hooks,
-                        epilogue_scales.has_b_column_scales,
+                        launch_opts.epilogue_scales.has_b_column_scales,
                         q_split,
                     )
                     .ok()
