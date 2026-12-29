@@ -4204,14 +4204,33 @@ pub fn emit_grouped_gmm_ptx_called(
             }
         }
     };
-    certify_kernel(
+    let mut generated = certify_kernel(
         Emitter::GroupedGmm,
         facts,
         planned.isa_plan,
         planned.tmem_columns,
         kernel,
         planned.formal_abi,
-    )
+    )?;
+    // Cycle-validated on Blackwell (`sm_100a` / `sm_103a`): `.pragma "mma_throughput";` removes
+    // epilogue dependency barriers on unscaled BF16->BF16 hooked GeGLU-packed grouped GEMMs with
+    // side-reading multi-output epilogue hooks (non-scattered, non-accumulating, `b_parts == 1`).
+    generated.prefers_mma_throughput = matches!(spec.target_sm, TargetSm::Sm100a | TargetSm::Sm103a)
+        && spec.req.dtype == MmaDType::Bf16
+        && spec.req.output_dtype == GemmOutputDType::Bf16
+        && spec.req.scale_mode == GemmScaleMode::None
+        && spec.req.epilogue == GemmEpilogue::GegluPacked
+        && !spec.req.accumulate
+        && !spec.b_kn
+        && spec.b_parts == 1
+        && !call.scatter
+        && call.hooks.a.is_none()
+        && call.hooks.b.is_none()
+        && call
+            .hooks
+            .epilogue
+            .is_some_and(|p| !p.sides().is_empty() && p.outputs().len() > 1);
+    Ok(generated)
 }
 
 /// Loads a `tgmm`'s operands as `loads` reads them: the tensor map of each TMA loads (`tmap_a` of `dY` to
