@@ -17190,6 +17190,81 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hooked_epilogue_element_side_aliases_in_place_and_preserves_bf16_rounding() {
+        use crate::codegen::abi::AliasRule;
+        use crate::codegen::gemm::hooked::Hooks;
+        use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_bf16s, run_ptx_grid};
+
+        let (m, n, k) = (64usize, 32usize, 32usize);
+        let mut b = Builder::new(1);
+        let lane = b.lane(0).unwrap();
+        let rounded = b.round(HookDtype::Bf16, lane).unwrap();
+        let side = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+        let sum = b.binary(Binary::Add, rounded, side).unwrap();
+        b.output(sum, HookDtype::Bf16).unwrap();
+        let prog = b.finish().unwrap();
+
+        let spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm80,
+            req: GemmPlanRequest {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                persistent: false,
+                uses_pdl: false,
+                requested_tile_m: 64,
+                requested_tile_n: 32,
+                requested_tile_k: 32,
+                requested_splits: 1,
+                ..base_stage4_req()
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let kernel = emit_stage4_gemm_ptx_hooked(
+            spec,
+            NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
+            Hooks { epilogue: Some(&prog), a: None, b: None },
+        )
+        .unwrap();
+        assert_eq!(
+            kernel.formal_abi.allowed_aliases,
+            vec![AliasRule { arg_index: 2, ret_index: 0, required: false }]
+        );
+
+        // Even rows dot to `1.0 + 2^-9` (`bf16(1 + 2^-9) + (-1) == 0.0`, while FP32 accumulate
+        // would leave `2^-9`); odd rows dot to `2.5` (`2.5 + (-1) == 1.5`).
+        let (mut a, mut b_mat) = (vec![0.0f32; m * k], vec![0.0f32; n * k]);
+        for r in 0..m {
+            (a[r * k], a[r * k + 1]) = if r % 2 == 0 { (1.0, 2.0f32.powi(-9)) } else { (2.5, 0.0) };
+        }
+        for c in 0..n {
+            (b_mat[c * k], b_mat[c * k + 1]) = (1.0, 1.0);
+        }
+        // Pass the EXACT SAME buffer slot (`Buf(2)`) as both `p_hook_s0` and `p_out`.
+        let params = [
+            ("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1)), ("p_out", ParamVal::Buf(2)),
+            ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)),
+            ("p_k", ParamVal::U32(k as u32)), ("p_hook_s0", ParamVal::Buf(2)),
+        ];
+        let res = run_ptx_grid(
+            &kernel.ptx_text, [1, 1], kernel.threads_per_block, kernel.smem_bytes,
+            &params, vec![bf16_bytes(&a), bf16_bytes(&b_mat), bf16_bytes(&vec![-1.0f32; m * n])],
+        );
+        let got = read_bf16s(&res.buffers[2]);
+        for r in 0..m {
+            let want = if r % 2 == 0 { 0.0f32 } else { 1.5f32 };
+            for c in 0..n {
+                assert_eq!(got[r * n + c].to_bits(), want.to_bits(), "({r}, {c})");
+            }
+        }
+    }
 }
 
 #[cfg(kani)]

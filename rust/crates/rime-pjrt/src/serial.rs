@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 20;
+const FORMAT: u32 = 21;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -550,7 +550,7 @@ impl Serial for Arc<Kernel> {
 }
 
 fields!(KernelCost { hardware_flops, model_flops, bounded, exact_group, unknown_work, folded_provenance });
-fields!(Kernel { name, launches, scratch, products, turns, cost, updates, fill_inputs });
+fields!(Kernel { name, launches, scratch, products, turns, cost, updates, optional_updates, fill_inputs });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });
