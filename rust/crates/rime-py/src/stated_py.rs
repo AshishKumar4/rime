@@ -704,7 +704,7 @@ impl<'py> Walk<'py> {
             WalkFlags {
                 unordered: true,
                 jax_values: true,
-                own: true,
+                own: false,
                 sized: self.flags.sized,
                 placed: self.flags.placed,
                 here: self.flags.here,
@@ -1627,14 +1627,14 @@ impl<'py> Walk<'py> {
             return self.refuse_or_opaque(value, msg).map(Some);
         }
         if value.is_instance(&jax.array_cls)? {
+            if !self.flags.own {
+                let msg = format!(
+                    "{}: an array on a device, which naming it would read whole",
+                    at.text()?
+                );
+                return self.refuse_or_opaque(value, msg).map(Some);
+            }
             if matches!(self.mode, KeyMode::Ask { .. }) {
-                if !self.flags.own {
-                    let msg = format!(
-                        "{}: an array on a device, which naming it would read whole",
-                        at.text()?
-                    );
-                    return self.refuse_or_opaque(value, msg).map(Some);
-                }
                 if !value.getattr("is_fully_addressable")?.is_truthy()? {
                     let msg = format!(
                         "{}: an array of JAX's this process holds only part of",
