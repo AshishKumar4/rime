@@ -144,7 +144,7 @@ pub fn verify_read_req_defensive_cases(
         res_pt.ptr() == out_res,
         err_pt.ptr() == out_err,
     ensures
-        0 <= status && status <= 4,
+        0 <= status && status <= 5,
 )]
 pub fn verify_caller_nonempty_borrowed_request<'a>(
     input: &'a [u8],
@@ -230,7 +230,7 @@ pub fn verify_caller_nonempty_borrowed_request<'a>(
 }
 
 /// Proves exact functional mapping of `finalize_dispatch_outcome` across all five caught-result
-/// variants (`Ok(Ok)`, `Ok(Declined)`, `Ok(Error(InvalidInput))`, `Ok(Error(CompileFailed))`,
+/// variants (`Ok(Ok)`, `Ok(Declined)`, `Ok(Reference)`, `Ok(Error(InvalidInput))`, `Ok(Error(CompileFailed))`,
 /// and `Err(())` panic), ensuring status codes and output slots cannot be swapped.
 #[verus_spec(
     status =>
@@ -281,6 +281,10 @@ pub fn verify_finalize_outcome_exact_mapping(
             }
             Ok(DispatchOutcome::Declined(_)) => {
                 assert(status == 1i32);
+                assert(!owned.res_owned.allocated());
+            }
+            Ok(DispatchOutcome::Reference(_)) => {
+                assert(status == 5i32);
                 assert(!owned.res_owned.allocated());
             }
             Ok(DispatchOutcome::Error(RimeXlaErrorStatus::InvalidInput, _)) => {
@@ -358,7 +362,7 @@ pub fn verify_finalize_outcome_exact_mapping(
                 None => false,
             },
     ensures
-        0 <= status && status <= 4,
+        0 <= status && status <= 5,
 )]
 pub fn verify_caller_disjoint_lifecycle(
     req_ptr: *const u8,
@@ -606,7 +610,7 @@ pub fn verify_caller_null_out_res(
                 None => false,
             },
     ensures
-        0 <= status && status <= 4,
+        0 <= status && status <= 5,
 )]
 pub fn verify_caller_null_out_err(
     req_ptr: *const u8,
