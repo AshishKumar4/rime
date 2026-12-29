@@ -5565,7 +5565,34 @@ mod tests {
                                 let walked = launch(&kernel, [gx, gy, 1], &names, buffers, t);
                                 near(&format!("{label} dH_c"), &read_f32s(&walked[5]), &want_dhc, 2e-2);
                                 near(&format!("{label} dH0"), &read_f32s(&walked[6]), &want_dh0, 2e-2);
-                                near(&format!("{label} dV"), &head_rows(&read_bf16s(&walked[7]), HEADS, t, dv), &want_dv, 2e-2);
+                                let narrow_dv = head_rows(&read_bf16s(&walked[7]), HEADS, t, dv);
+                                near(&format!("{label} dV"), &narrow_dv, &want_dv, 2e-2);
+                                // Wide `p_dv_new` (`F32`): exact unrounded tensor-core accumulators
+                                // whose bf16 rounding matches narrow `dV` bit-for-bit, with identical `dH`.
+                                if matches!(readout, ChunkReadout::After) {
+                                    let mut wide_walk = walk;
+                                    wide_walk.wide = true;
+                                    let wide_kernel = emit_recurrence_chunk_bwd_dq_dh_ptx(wide_walk)
+                                        .unwrap_or_else(|e| panic!("{label} wide: {e:?}"));
+                                    let (_, [wgx, wgy]) = state_blocks_and_grid(&wide_kernel, heads as u32);
+                                    let mut wide_bufs = walked.clone();
+                                    wide_bufs[5].fill(0xff);
+                                    wide_bufs[6].fill(0xff);
+                                    wide_bufs[7] = vec![0u8; heads * t * dv * 4];
+                                    let wide_out = launch(&wide_kernel, [wgx, wgy, 1], &names, wide_bufs, t);
+                                    assert_eq!(wide_out[5], walked[5], "{label} wide dH_c");
+                                    assert_eq!(wide_out[6], walked[6], "{label} wide dH0");
+                                    let wide_dv = head_rows(&read_f32s(&wide_out[7]), HEADS, t, dv);
+                                    near(&format!("{label} wide dV"), &wide_dv, &want_dv, 2e-2);
+                                    let mut any_sub_bf16 = false;
+                                    for (index, (&got, &narrow)) in wide_dv.iter().zip(narrow_dv.iter()).enumerate() {
+                                        assert_eq!(bf16(f64::from(got)) as f32, narrow, "{label} wide dV[{index}]");
+                                        if got.to_bits() != narrow.to_bits() {
+                                            any_sub_bf16 = true;
+                                        }
+                                    }
+                                    assert!(any_sub_bf16, "{label} wide dV lost fp32 precision");
+                                }
 
                                 // Split the values over three stripes and use the
                                 // scores published by the first output CTA. A
@@ -5990,7 +6017,10 @@ mod tests {
                         s.requested_key_heads = hk;
                         s.requested_chunks = if packed { 2 } else { 0 };
                         s.gated = matches!(kind, RecurrenceKernelKind::ChunkState);
-                        s.wide = matches!(kind, RecurrenceKernelKind::ChunkOutput) && wide;
+                        s.wide = matches!(
+                            kind,
+                            RecurrenceKernelKind::ChunkOutput | RecurrenceKernelKind::ChunkBwdDqDh
+                        ) && wide;
                         s.req = RecurrencePlanRequest {
                             kind,
                             dtype: MmaDType::Tf32,
