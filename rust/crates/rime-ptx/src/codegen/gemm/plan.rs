@@ -5012,6 +5012,7 @@ pub(super) fn derive_batched_gemm_plan(
             lay_res.loaded,
             lay_res.raw_bytes,
             1,
+            0,
         )
         .is_ok()
             || req.requested_tile_k > 0
@@ -5038,8 +5039,18 @@ pub(super) fn derive_batched_gemm_plan(
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_m, tile_n, tile_k, cta_group, false)?;
-    let (stages, stage_stride_bytes, base_smem) =
-        gemm_stages(req, exec_family, facts, tile, warpgroups, false, loaded, raw_bytes, splits)?;
+    let (stages, stage_stride_bytes, base_smem) = gemm_stages(
+        req,
+        exec_family,
+        facts,
+        tile,
+        warpgroups,
+        false,
+        loaded,
+        raw_bytes,
+        splits,
+        tmem_columns,
+    )?;
     Ok((
         GemmLaunchPlan {
             family: facts.family,
