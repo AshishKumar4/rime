@@ -534,40 +534,16 @@ fn order_for_memory(
     if order.len() != n || order.iter().enumerate().all(|(i, &o)| i == o) {
         return None;
     }
-    let peak_live = |seq: &[usize]| -> u64 {
-        let mut pos = vec![0usize; n];
-        for (p, &step) in seq.iter().enumerate() {
-            pos[step] = p;
-        }
-        let mut delta = vec![0i128; n + 1];
-        for (&r, writers) in &accesses.writers {
-            if !is_own(&r) || writers.is_empty() {
-                continue;
-            }
-            let raw = tensors[r].shape.bytes() as u64;
-            if raw == 0 {
-                continue;
-            }
-            let aligned = i128::from(raw.next_multiple_of(rime_graph::ALIGN));
-            let first = writers.iter().map(|&w| pos[w]).min().unwrap();
-            let last = writers
-                .iter()
-                .chain(accesses.read(r))
-                .map(|&u| pos[u])
-                .max()
-                .unwrap();
-            delta[first] += aligned;
-            delta[last + 1] -= aligned;
-        }
-        let (mut live, mut peak) = (0i128, 0i128);
-        for &d in &delta[..n] {
-            live += d;
+    let peak_live = |seq: &mut dyn Iterator<Item = usize>, releases: &[u64]| -> u64 {
+        let (mut live, mut peak) = (0u64, 0u64);
+        for i in seq {
+            live = live.saturating_add(alloc[i]);
             peak = peak.max(live);
+            live = live.saturating_sub(releases[i]);
         }
-        peak as u64
+        peak
     };
-    let identity: Vec<usize> = (0..n).collect();
-    (peak_live(&order) < peak_live(&identity)).then_some(order)
+    (peak_live(&mut order.iter().copied(), &freed) < peak_live(&mut (0..n), &freed_static)).then_some(order)
 }
 
 fn has_transfer(step: &Step) -> bool {
