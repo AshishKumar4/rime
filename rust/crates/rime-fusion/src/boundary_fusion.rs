@@ -1139,11 +1139,7 @@ fn finalize_gemm_swiglu_and_quant(
     }
     let mut mm_fused = mm_adj.clone();
     let a_val = prologue_a.as_ref().map_or(mm_fused.a_val, |p| p.capture.root_val);
-    let a_rows = if extras.gather_mode == GemmGatherMode::GatheredRows {
-        *graph.value_shape(a_val).dims.first()?
-    } else {
-        mm_fused.m
-    };
+    let a_rows = mm_fused.a_rows(graph);
     let mut operands = vec![
         SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![a_rows, mm_fused.k]),
     ];

@@ -1082,6 +1082,19 @@ fn add_grouped_gmm(
     )[0]
 }
 
+fn add_swiglu_composite(g: &mut Graph, layout: &str, ops: Vec<ValueId>, m: u64, n: u64) -> ValueId {
+    add_node(
+        g,
+        Op::Composite {
+            name: "rime.swiglu".into(),
+            version: 1,
+            attrs: vec![("layout".into(), AttrVal::Str(layout.into()))],
+        },
+        ops,
+        vec![Shape::new(FusionDtype::Bf16, [m, n])],
+    )[0]
+}
+
 #[test]
 fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
     let target = DeviceTarget {
@@ -1090,18 +1103,6 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
     };
     let opts = RewriteOptions::default();
-    let add_swiglu = |g: &mut Graph, layout: &str, ops: Vec<ValueId>, m: u64, n: u64| {
-        add_node(
-            g,
-            Op::Composite {
-                name: "rime.swiglu".into(),
-                version: 1,
-                attrs: vec![("layout".into(), AttrVal::Str(layout.into()))],
-            },
-            ops,
-            vec![Shape::new(FusionDtype::Bf16, [m, n])],
-        )[0]
-    };
     let add_raw_swiglu = |g: &mut Graph, gate: ValueId, up: ValueId, m: u64, n: u64| {
         let gf = add_node(g, Op::Convert, vec![gate], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
         let uf = add_node(g, Op::Convert, vec![up], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
@@ -1153,7 +1154,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         }
         let gate = add_grouped_gmm(&mut g, attrs.clone(), g_ops, 256, 256);
         let up = add_grouped_gmm(&mut g, attrs, u_ops, 256, 256);
-        let sw = add_swiglu(&mut g, "apart", vec![gate, up], 256, 256);
+        let sw = add_swiglu_composite(&mut g, "apart", vec![gate, up], 256, 256);
         g.outputs = vec![sw];
         (g, [a, wg, wu, off, sfbg, sfbu, gath0, first0])
     };
@@ -1226,7 +1227,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
             let s1 = add_node(&mut g, Op::Slice { starts: vec![0, 256], limits: vec![256, 512], strides: vec![1, 1] }, vec![gmm], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
             add_raw_swiglu(&mut g, s0, s1, 256, 256)
         } else {
-            add_swiglu(&mut g, "packed", vec![gmm], 256, 256)
+            add_swiglu_composite(&mut g, "packed", vec![gmm], 256, 256)
         };
         g.outputs = vec![out];
 
@@ -1274,7 +1275,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         }
         let gate = add_grouped_gmm(&mut g, attrs.clone(), vec![a, wg, off, sfbg, first], 128, 256);
         let up = add_grouped_gmm(&mut g, attrs, vec![a, wu, off, sfbu, first], 128, 256);
-        let sw = add_swiglu(&mut g, "apart", vec![gate, up], 128, 256);
+        let sw = add_swiglu_composite(&mut g, "apart", vec![gate, up], 128, 256);
         g.outputs = vec![sw];
         g
     };
@@ -1311,7 +1312,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         let sfbu = add_param(&mut g, 5, Shape::new(FusionDtype::F8E8M0Fnu, [4, 256, 16]));
         let gate = add_grouped_gmm(&mut g, vec![("scale_mode".into(), AttrVal::Str("nvfp4_w".into()))], vec![a, wg_fp4, off, sfbg], 256, 256);
         let up = add_grouped_gmm(&mut g, vec![("scale_mode".into(), AttrVal::Str("mxfp8_w".into()))], vec![a, wu_fp8, off, sfbu], 256, 256);
-        let sw = add_swiglu(&mut g, "apart", vec![gate, up], 256, 256);
+        let sw = add_swiglu_composite(&mut g, "apart", vec![gate, up], 256, 256);
         g.outputs = vec![sw];
         assert_declined(&g, target, "mismatched scale_mode");
     }
@@ -1578,5 +1579,168 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         g.outputs = vec![gmm];
         let plan = rewrite_graph_admitted(&g, target, &opts).expect("b_parts=2 declines prologue_b");
         assert!(plan.replacements.is_empty(), "unexpected b_parts=2 prologue_b: {:?}", plan.replacements);
+    }
+}
+
+#[test]
+fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
+    let opts = RewriteOptions::default();
+    let add_rms_reshaped = |g: &mut Graph, x: ValueId, w: ValueId| {
+        let rms = add_node(
+            g,
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rms".into())),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![x, w],
+            vec![
+                Shape::new(FusionDtype::Bf16, [2, 64, 512]),
+                Shape::new(FusionDtype::F32, [2, 64]),
+            ],
+        );
+        let y2d = add_node(g, Op::Reshape, vec![rms[0]], vec![Shape::new(FusionDtype::Bf16, [128, 512])])[0];
+        (y2d, rms[1])
+    };
+
+    // 1. Rank-3 `row_norm_fwd` -> Reshape([128, 512]) -> two unscaled gathered+banked `grouped_gmm`
+    //    feeding `rime.swiglu(layout="apart")` -> `stats_only` + ONE `b_parts=2` `prologue_a` launch
+    //    preserving `operands[0].composite_dims == [128, 512]` (M_src, neither 2 nor M_tok=256).
+    {
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 64, 512]));
+        let rw = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [512]));
+        let wg = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [8, 256, 512]));
+        let wu = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [8, 256, 512]));
+        let off = add_param(&mut g, 4, Shape::new(FusionDtype::S32, [5]));
+        let gath = add_param(&mut g, 5, Shape::new(FusionDtype::S32, [256]));
+        let first = add_param(&mut g, 6, Shape::new(FusionDtype::S32, [1]));
+        let (y2d, msq) = add_rms_reshaped(&mut g, x, rw);
+        let gmm_attrs = vec![
+            ("gather_mode".into(), AttrVal::Str("gathered_rows".into())),
+            ("first".into(), AttrVal::Bool(true)),
+        ];
+        let gate = add_grouped_gmm(&mut g, gmm_attrs.clone(), vec![y2d, wg, off, gath, first], 256, 256);
+        let up = add_grouped_gmm(&mut g, gmm_attrs, vec![y2d, wu, off, gath, first], 256, 256);
+        let sw = add_swiglu_composite(&mut g, "apart", vec![gate, up], 256, 256);
+        g.outputs = vec![sw, msq];
+
+        let plan = rewrite_graph_admitted(&g, target, &opts)
+            .expect("rms_split gathered+banked b_parts=2 swiglu");
+        let norm_rep = plan
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == "rime.row_norm_fwd")
+            .expect("expected stats_only row_norm_fwd");
+        let gmm_rep = plan
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == "rime.grouped_gmm")
+            .expect("expected fused b_parts=2 grouped_gmm");
+        assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+        assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+        assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+        assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "round_pre_act" && *v == AttrVal::Bool(true)));
+        assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "gather_mode" && *v == AttrVal::Str("gathered_rows".into())));
+        assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "first" && *v == AttrVal::Bool(true)));
+        assert!(gmm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        assert_eq!(gmm_rep.operands[0].value, Some(x));
+        assert_eq!(gmm_rep.operands[0].composite_dims, vec![128, 512]);
+        assert_eq!(gmm_rep.operands.last().and_then(|s| s.value), Some(first));
+        compile_admitted_replacement(target, norm_rep);
+        compile_admitted_replacement(target, gmm_rep);
+    }
+
+    // 2. Single `row_norm_fwd` -> unscaled gathered+banked `grouped_gmm` + trailing residual Add ->
+    //    `stats_only` + ONE `grouped_gmm(gather_mode="gathered_rows", first=true, prologue_a, hook)`.
+    {
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 64, 512]));
+        let rw = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [512]));
+        let w = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [8, 256, 512]));
+        let off = add_param(&mut g, 3, Shape::new(FusionDtype::S32, [5]));
+        let gath = add_param(&mut g, 4, Shape::new(FusionDtype::S32, [256]));
+        let first = add_param(&mut g, 5, Shape::new(FusionDtype::S32, [1]));
+        let res = add_param(&mut g, 6, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let (y2d, msq) = add_rms_reshaped(&mut g, x, rw);
+        let gmm = add_grouped_gmm(
+            &mut g,
+            vec![
+                ("gather_mode".into(), AttrVal::Str("gathered_rows".into())),
+                ("first".into(), AttrVal::Bool(true)),
+            ],
+            vec![y2d, w, off, gath, first],
+            256,
+            256,
+        );
+        let out = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![gmm, res], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        g.outputs = vec![out, msq, res];
+
+        let plan = rewrite_graph_admitted(&g, target, &opts)
+            .expect("rms_split gathered+banked gmm + epilogue");
+        let norm_rep = plan
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == "rime.row_norm_fwd")
+            .expect("expected stats_only row_norm_fwd");
+        let gmm_rep = plan
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == "rime.grouped_gmm")
+            .expect("expected hooked gathered+banked grouped_gmm");
+        assert!(gmm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        assert!(gmm_rep.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "gather_mode" && *v == AttrVal::Str("gathered_rows".into())));
+        assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "first" && *v == AttrVal::Bool(true)));
+        assert_eq!(gmm_rep.operands[0].composite_dims, vec![128, 512]);
+        assert_eq!(gmm_rep.operands.last().and_then(|s| s.value), Some(first));
+        compile_admitted_replacement(target, norm_rep);
+        compile_admitted_replacement(target, gmm_rep);
+    }
+
+    // 3. Cross-pass guard: weight-only NVFP4 gathered `grouped_gmm`s feeding `swiglu(apart)` after
+    //    `row_norm_fwd` must NOT split `row_norm_fwd` into `prologue_a`, while still fusing into
+    //    ONE `b_parts=2` weight-only SwiGLU launch via `boundary_fusion`.
+    {
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 64, 512]));
+        let rw = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [512]));
+        let wg = add_param(&mut g, 2, Shape::new(FusionDtype::U8, [8, 256, 256]));
+        let wu = add_param(&mut g, 3, Shape::new(FusionDtype::U8, [8, 256, 256]));
+        let off = add_param(&mut g, 4, Shape::new(FusionDtype::S32, [5]));
+        let sfbg = add_param(&mut g, 5, Shape::new(FusionDtype::F8E4M3Fn, [8, 256, 32]));
+        let sfbu = add_param(&mut g, 6, Shape::new(FusionDtype::F8E4M3Fn, [8, 256, 32]));
+        let gath = add_param(&mut g, 7, Shape::new(FusionDtype::S32, [256]));
+        let first = add_param(&mut g, 8, Shape::new(FusionDtype::S32, [1]));
+        let (y2d, msq) = add_rms_reshaped(&mut g, x, rw);
+        let gmm_attrs = vec![
+            ("scale_mode".into(), AttrVal::Str("nvfp4_w".into())),
+            ("gather_mode".into(), AttrVal::Str("gathered_rows".into())),
+            ("first".into(), AttrVal::Bool(true)),
+        ];
+        let gate = add_grouped_gmm(&mut g, gmm_attrs.clone(), vec![y2d, wg, off, sfbg, gath, first], 256, 256);
+        let up = add_grouped_gmm(&mut g, gmm_attrs, vec![y2d, wu, off, sfbu, gath, first], 256, 256);
+        let sw = add_swiglu_composite(&mut g, "apart", vec![gate, up], 256, 256);
+        g.outputs = vec![sw, msq];
+
+        let plan = rewrite_graph_admitted(&g, target, &opts)
+            .expect("weight_only skips rms_split but keeps b_parts=2 swiglu");
+        assert!(!plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"));
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.grouped_gmm");
+        assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "scale_mode" && *v == AttrVal::Str("nvfp4_w".into())));
+        assert!(!rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        compile_admitted_replacement(target, rep);
     }
 }

@@ -45,7 +45,7 @@ use crate::ir::{
 };
 use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
-    match_plain_gemm_composite, parse_b_layout_str, plan_gemm_launch,
+    match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str, plan_gemm_launch,
     try_fuse_matmul_with_synthetic_a,
 };
 
@@ -505,7 +505,8 @@ fn try_split_row_norm(
                 }
             }
             Op::Composite { name, version: 1, attrs } if name == "rime.grouped_gmm" => {
-                if let Some(mm) = match_plain_gemm_composite(graph, uid, attrs, true)
+                if let Some(mm) = match_swiglu_grouped_gmm(graph, uid, attrs)
+                    && mm.grouped_extras.scale_mode == GemmScaleMode::None
                     && mm.a_val == consumed_val
                     && mm.b_val != consumed_val
                 {
@@ -632,7 +633,7 @@ fn try_split_row_norm(
                 continue;
             }
             let ConsumerKind::Matmul(mm) = &consumer.kind else { continue };
-            let Some(synth) = make_synth(mm.m, mm.k) else { continue };
+            let Some(synth) = make_synth(mm.a_rows(graph), mm.k) else { continue };
             let mut pair_claimed = local_claimed.clone();
             for &mid in &allowed_matmuls {
                 if !handled.contains(&mid) {
@@ -671,7 +672,7 @@ fn try_split_row_norm(
         local_claimed.remove(&consumer.node_id);
         let (mut rep, consumer_delta_s) = match &consumer.kind {
             ConsumerKind::Matmul(mm) => {
-                let synth = make_synth(mm.m, mm.k)?;
+                let synth = make_synth(mm.a_rows(graph), mm.k)?;
                 // First try packed SwiGLU / post-GEMM block_quantize + `prologue_a` so packed
                 // MLP projections absorb both the norm prologue and SwiGLU/quant epilogue at once.
                 if let Some(fusion) = try_fuse_norm_packed_swiglu_or_quant(
