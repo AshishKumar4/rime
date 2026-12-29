@@ -6711,11 +6711,14 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+MoE SwiGLU");
     }
 
-    // 1e. End-to-end B200 execution witness for Dew-style MoE `rime.row_norm_fwd` split directly
-    //     into BOTH a router `Op::Dot` AND a pre-existing `gather_mode="gathered_rows", b_parts=2,
-    //     epilogue="swiglu", hook=...` `rime.grouped_gmm` over non-identity duplicate gather rows:
-    //     verifies `[rime.row_norm_fwd, rime.gemm, rime.grouped_gmm]`, minimal workspace, and
-    //     1-ULP BF16 parity against Host (which runs the portable Gather + Grouped + SwiGLU body).
+    // 1e. End-to-end execution witness for Dew-style MoE `rime.row_norm_fwd` feeding BOTH a router
+    //     `Op::Dot` AND a pre-existing `gather_mode="gathered_rows", b_parts=2, epilogue="swiglu",
+    //     hook=...` `rime.grouped_gmm` over non-identity duplicate gather rows:
+    //     - on H100 (`sm_90a`, no hardware `TMA gather4`), splits cleanly into
+    //       `[rime.row_norm_fwd, rime.gemm, rime.grouped_gmm]` with minimal `inv`-only workspace;
+    //     - on B200 (`sm_100a`), CM02 retains hardware `TMA gather4` on `rime.grouped_gmm` (verified
+    //       on typed PTX statements) without materializing `[512, 256]` gathered rows;
+    //     both match Host to 1 ULP BF16.
     {
         let mut m = Maker::new(207402);
         let x = m.param(Element::Bf16, &[256, 256]);
@@ -6782,15 +6785,36 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             launch_names(&dev)
         );
         assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [256,256]/[512,256] intermediates, got {}", dev.workspace);
-        // On B200, bare `gathered_rows` grouped_gmm uses hardware `TMA gather4` + 2-CTA direct TMA
-        // (and bare router uses `TmaStore`), so CM02 keeps the hardware TMA gather4 path instead of
-        // downgrading 512 gathered rows to software `StagedRows` for a 128 KiB L2 norm write.
+        // On B200, bare `gathered_rows` grouped_gmm emits hardware `TMA gather4` (and bare router
+        // uses `TmaStore`), so CM02 keeps the hardware TMA gather4 path instead of downgrading 512
+        // gathered rows to software `StagedRows` for a 128 KiB L2 norm write.
         let dev_b200 = compile(prog, &Options::default(), &full_b200).expect("b200 rms+gathered moe");
         assert_eq!(
             launch_names(&dev_b200),
             vec!["rime.row_norm_fwd", "loops", "rime.grouped_gmm"],
             "B200 must retain hardware TMA gather4 on gathered MoE rather than splitting 128 KiB norm, got {:?}",
             launch_names(&dev_b200)
+        );
+        let gmm_b200 = dev_b200
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Launch(k) if k.name == "rime.grouped_gmm" => k.launches.first(),
+                _ => None,
+            })
+            .expect("b200 grouped_gmm launch");
+        let (_, _, gmm_stmts) = entry(&gmm_b200.code);
+        assert!(
+            gmm_stmts.iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: rime_ptx::codegen::inst::PtxInst::TmaLoad { gather4: true, .. }, .. }
+            )),
+            "B200 bare gathered_rows grouped_gmm must emit hardware TMA gather4"
+        );
+        assert!(
+            dev_b200.workspace <= 256 * 256 * 2 + 1024,
+            "B200 must materialize at most [256,256] y_norm (never [512,256] gathered rows), got {}",
+            dev_b200.workspace
         );
         let offsets_512: Vec<u8> = [0i32, 256, 512].into_iter().flat_map(i32::to_le_bytes).collect();
         let gather_bytes: Vec<u8> = (0..512i32)

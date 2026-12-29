@@ -1223,10 +1223,16 @@ mod tests {
         )
         .unwrap();
         let out_bind = if let Some(exp) = k.formal_abi.tma_expectations.iter().find(|t| t.param_index == 4) {
-            let tma_out = derive_tma_2d_descriptor(
-                128, 128, true, exp.box_dim[1], exp.box_dim[0], MmaDType::Bf16, TargetSm::Sm100a, exp.swizzle,
+            let tma_out = crate::codegen::tma::derive_tma_2d_plan_with_swizzle(
+                [128, 128],
+                true,
+                [exp.box_dim[1], exp.box_dim[0]],
+                exp.data_type,
+                TargetSm::Sm100a,
+                Some(exp.swizzle),
             )
-            .unwrap();
+            .unwrap()
+            .spec;
             Kpb::TmaOutput { ret_index: 0, spec: tma_out }
         } else {
             Kpb::DeviceRet(0)
