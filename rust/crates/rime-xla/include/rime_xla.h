@@ -51,6 +51,16 @@ int32_t rime_xla_plan_region(const uint8_t* req_ptr,
                              RimeXlaBuf* out_plan,
                              RimeXlaBuf* out_err);
 
+/* Plans one region as a host with no kernels but Rime's does. A region that
+ * rime_xla_plan_region declines and this accepts is one Rime launches and
+ * leaves to XLA's own kernel, not one it cannot launch.
+ *
+ * Same 4-arg ownership and non-aliasing contract as rime_xla_plan_region. */
+int32_t rime_xla_plan_region_standalone(const uint8_t* req_ptr,
+                                        size_t req_len,
+                                        RimeXlaBuf* out_plan,
+                                        RimeXlaBuf* out_err);
+
 /* Compiles a planned "__rime$kernel" custom call after XLA LayoutAssignment
  * into a verified PTX or CUBIN payload + CustomKernelThunk launch metadata.
  *

@@ -10,7 +10,7 @@ use crate::c_api_abi::{DispatchOutcome, RimeXlaErrorStatus, dispatch_c_api, free
 use crate::compile::compile_kernel;
 use crate::cubin_cache::{self, CubinCacheError};
 use crate::fusion_wire::{GraphRewriteRequest, rewrite_computation};
-use crate::plan::{PlanOutcome, plan_region};
+use crate::plan::{PlanOutcome, plan_region, plan_region_standalone};
 use crate::wire::{CompileKernelRequest, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -47,29 +47,55 @@ pub unsafe extern "C" fn rime_xla_plan_region(
             out_err,
             "out_plan is null",
             "internal panic inside rime_xla_plan_region",
-            |req_bytes| {
-                let req = match RegionPlanRequest::decode(req_bytes) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        return DispatchOutcome::Error(
-                            RimeXlaErrorStatus::InvalidInput,
-                            err.to_string(),
-                        );
-                    }
-                };
-                match plan_region(&req) {
-                    Ok(PlanOutcome::Accepted(resp)) => match resp.encode() {
-                        Ok(encoded) => DispatchOutcome::Ok(encoded),
-                        Err(err) => DispatchOutcome::Error(
-                            RimeXlaErrorStatus::CompileFailed,
-                            err.to_string(),
-                        ),
-                    },
-                    Ok(PlanOutcome::Declined(reason)) => DispatchOutcome::Declined(reason),
-                    Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
-                }
-            },
+            |req_bytes| planned(req_bytes, plan_region),
         )
+    }
+}
+
+/// Plans one region as a host with no kernels but Rime's does ([`plan_region_standalone`]): a region
+/// [`rime_xla_plan_region`] declines and this accepts is one Rime launches and leaves to XLA's own kernel, not one it
+/// cannot launch.
+///
+/// # Safety
+/// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rime_xla_plan_region_standalone(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_plan: *mut RimeXlaBuf,
+    out_err: *mut RimeXlaBuf,
+) -> i32 {
+    // SAFETY: Caller meets the C ABI safety contract documented above.
+    unsafe {
+        dispatch_c_api(
+            req_ptr,
+            req_len,
+            MAX_FFI_SLICE_BYTES,
+            out_plan,
+            out_err,
+            "out_plan is null",
+            "internal panic inside rime_xla_plan_region_standalone",
+            |req_bytes| planned(req_bytes, plan_region_standalone),
+        )
+    }
+}
+
+/// The outcome of `plan` over an encoded [`RegionPlanRequest`], its plan encoded.
+fn planned(
+    req_bytes: &[u8],
+    plan: fn(&RegionPlanRequest) -> Result<PlanOutcome, XlaError>,
+) -> DispatchOutcome {
+    let req = match RegionPlanRequest::decode(req_bytes) {
+        Ok(req) => req,
+        Err(err) => return DispatchOutcome::Error(RimeXlaErrorStatus::InvalidInput, err.to_string()),
+    };
+    match plan(&req) {
+        Ok(PlanOutcome::Accepted(resp)) => match resp.encode() {
+            Ok(encoded) => DispatchOutcome::Ok(encoded),
+            Err(err) => DispatchOutcome::Error(RimeXlaErrorStatus::CompileFailed, err.to_string()),
+        },
+        Ok(PlanOutcome::Declined(reason)) => DispatchOutcome::Declined(reason),
+        Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
     }
 }
 
@@ -248,8 +274,9 @@ pub unsafe extern "C" fn rime_xla_rewrite_computation(
     }
 }
 
-/// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_compile_kernel`],
-/// [`rime_xla_cubin_cache_get`], [`rime_xla_cubin_cache_put`], or [`rime_xla_rewrite_computation`].
+/// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_plan_region_standalone`],
+/// [`rime_xla_compile_kernel`], [`rime_xla_cubin_cache_get`], [`rime_xla_cubin_cache_put`], or
+/// [`rime_xla_rewrite_computation`].
 ///
 /// # Safety
 /// `buf` must either be empty (`ptr == null` or `cap == 0`) or be the exact untouched
@@ -323,6 +350,42 @@ mod tests {
         assert_eq!(status, RimeXlaStatus::Ok as i32);
         assert!(take_buf_bytes(out_err).is_empty());
         RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap()
+    }
+
+    /// `plan`'s status for one plain bf16 product on `target`, whose plan is written as it is accepted alone and whose
+    /// reason as it is declined.
+    fn plain_product_status(
+        plan: unsafe extern "C" fn(*const u8, usize, *mut RimeXlaBuf, *mut RimeXlaBuf) -> i32,
+        target: DeviceTarget,
+    ) -> i32 {
+        let request = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target,
+            operands: vec![tensor(Dtype::Bf16, &[128, 128], false); 2],
+            results: vec![tensor(Dtype::Bf16, &[128, 128], false)],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        }
+        .encode()
+        .unwrap();
+        let (mut out_plan, mut out_err) = (RimeXlaBuf::empty(), RimeXlaBuf::empty());
+        // SAFETY: Valid input slice and writable output buffers.
+        let status = unsafe { plan(request.as_ptr(), request.len(), &mut out_plan, &mut out_err) };
+        let accepted = status == RimeXlaStatus::Ok as i32;
+        assert_eq!(!take_buf_bytes(out_plan).is_empty(), accepted);
+        assert_eq!(take_buf_bytes(out_err).is_empty(), accepted);
+        status
+    }
+
+    #[test]
+    fn a_product_left_to_xla_is_told_from_one_rime_cannot_launch() {
+        let old_driver = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 5, ..b300_target() };
+        let (ok, declined) = (RimeXlaStatus::Ok as i32, RimeXlaStatus::Declined as i32);
+        for (target, standalone) in [(b300_target(), ok), (old_driver, declined)] {
+            assert_eq!(plain_product_status(rime_xla_plan_region, target), declined);
+            assert_eq!(plain_product_status(rime_xla_plan_region_standalone, target), standalone);
+        }
     }
 
     fn call_compile(req: &CompileKernelRequest) -> CompileKernelResponse {

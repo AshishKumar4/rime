@@ -23,6 +23,9 @@ int main(int argc, char** argv) {
       reinterpret_cast<int32_t (*)(const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
           dlsym(handle, "rime_xla_compile_kernel"));
   api.free_buf = reinterpret_cast<void (*)(RimeXlaBuf)>(dlsym(handle, "rime_xla_free_buf"));
+  api.plan_region_standalone =
+      reinterpret_cast<int32_t (*)(const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
+          dlsym(handle, "rime_xla_plan_region_standalone"));
   api.rewrite_computation =
       reinterpret_cast<int32_t (*)(const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
           dlsym(handle, "rime_xla_rewrite_computation"));
@@ -52,6 +55,18 @@ int main(int argc, char** argv) {
   std::string err;
   assert(rime::xla_wire::PlanRegion(api, req, plan, err) == RIME_XLA_STATUS_OK);
   assert(plan.custom_call_target == RIME_XLA_CUSTOM_CALL_TARGET);
+
+  // A plain bf16 product an A10 runs on XLA's own kernel by Rime's choice, and one no kernel of Rime's launches.
+  rime::xla_wire::RegionPlanRequest left = req;
+  left.target.sm_major = 8;
+  left.target.sm_minor = 6;
+  left.target.arch_suffix = rime::xla_wire::ArchSuffix::kBase;
+  rime::xla_wire::RegionPlanResponse alone;
+  assert(rime::xla_wire::PlanRegion(api, left, alone, err) == RIME_XLA_STATUS_DECLINED);
+  assert(rime::xla_wire::PlanRegionStandalone(api, left, alone, err) == RIME_XLA_STATUS_OK);
+  left.target.sm_major = 7;
+  left.target.sm_minor = 5;
+  assert(rime::xla_wire::PlanRegionStandalone(api, left, alone, err) == RIME_XLA_STATUS_DECLINED);
 
   rime::xla_wire::CompileKernelRequest creq;
   creq.backend_config = plan.backend_config;
