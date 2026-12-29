@@ -4038,15 +4038,38 @@ fn read_rows(rows: GemmRows, reads: GemmReads, apart: bool) -> GemmRows {
     }
 }
 
+/// Shared MN-major SMEM swizzle derivation for 3D Batched GEMM planning and emission.
+pub(crate) fn batched_mn_swizzles(
+    exec_family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    tile_m: u32,
+    tile_n: u32,
+    swizzle: SwizzleMode,
+    (a_m_minor, b_n_minor): (bool, bool),
+) -> (Option<SwizzleMode>, Option<SwizzleMode>) {
+    let a_km_swz = a_m_minor
+        .then(|| gemm_n_minor_swizzle(exec_family, dtype, tile_m, swizzle))
+        .flatten();
+    let b_kn_swz = b_n_minor
+        .then(|| gemm_n_minor_swizzle(exec_family, dtype, tile_n, swizzle))
+        .flatten();
+    (a_km_swz, b_kn_swz)
+}
+
 /// Derives a complete single-CTA `GemmLaunchPlan` and MN-major SMEM swizzles `(a_km_swz, b_kn_swz)`
 /// for 3D Batched GEMM (`a_m_minor` = `A[B, K, M]`, `b_n_minor` = `B[B, K, N]`), checking each
-/// operand's physical contiguous stride (`M` / `N` vs `K`) and sizing coupled TMA or raw staging
-/// slots together through [`gemm_stages`].
+/// operand's physical contiguous stride (`M` / `N` vs `K`), sizing coupled TMA or raw staging slots
+/// together through [`gemm_stages`], and computing the actual `[tiles_n, tiles_m, batch]` grid
+/// (`splits = 1`).
 pub fn derive_batched_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
+    batch: u32,
     (a_m_minor, b_n_minor): (bool, bool),
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
+    if batch == 0 {
+        return Err(GemmPlanError::InvalidDimensions);
+    }
     validate_gemm_epilogue_and_scales(req, facts)?;
     let tensor_cores = is_tensor_core_family(facts.family);
     let a_stride_ok = gemm_row_stride_tma_aligned(req.dtype, if a_m_minor { req.m } else { req.k });
@@ -4074,12 +4097,8 @@ pub fn derive_batched_gemm_plan(
         } else {
             SwizzleMode::None
         };
-        let a_km_swz = a_m_minor
-            .then(|| gemm_n_minor_swizzle(exec_family, req.dtype, tile_m, swizzle))
-            .flatten();
-        let b_kn_swz = b_n_minor
-            .then(|| gemm_n_minor_swizzle(exec_family, req.dtype, tile_n, swizzle))
-            .flatten();
+        let (a_km_swz, b_kn_swz) =
+            batched_mn_swizzles(exec_family, req.dtype, tile_m, tile_n, swizzle, (a_m_minor, b_n_minor));
         let k_box_fits = gemm_tma_swizzle_legal(exec_family, req.dtype, tile_k, swizzle);
         let a_tma_tile = can_tma_dims
             && if a_m_minor {
@@ -4134,11 +4153,22 @@ pub fn derive_batched_gemm_plan(
         tile_k /= 2;
     };
     let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
+    let tiles_m = req.m.div_ceil(tile_m);
+    let tiles_n = req.n.div_ceil(tile_n);
+    if !can_launch(tiles_n as u64, tiles_m, batch) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let splits = 1;
+    let active_ctas = derive_gemm_active_ctas(
+        false,
+        facts.multiprocessors,
+        cluster_ctas,
+        tiles_m.saturating_mul(batch),
+        tiles_n,
+    );
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
-    let (splits, active_ctas, grid_block_n, takes_turns) =
-        gemm_grid(req, exec_family, facts, tile, false, false)?;
     let (tmem_turns, tmem_columns) =
-        gemm_tmem(req, exec_family, facts, tile_n, tile_k, takes_turns)?;
+        gemm_tmem(req, exec_family, facts, tile_n, tile_k, false)?;
     let (stages, stage_stride_bytes, base_smem) =
         gemm_stages(req, exec_family, facts, tile, warpgroups, false, loaded, raw_bytes, splits)?;
     Ok((
@@ -4156,7 +4186,7 @@ pub fn derive_batched_gemm_plan(
             smem_bytes: base_smem,
             tmem_columns,
             tmem_turns,
-            grid_block_n,
+            grid_block_n: 1,
             pingpong,
             persistent: false,
             uses_clc: false,

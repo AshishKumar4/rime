@@ -1084,9 +1084,22 @@ mod tests {
             assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
         }
 
-        // Legacy RXE4 tag 4 wire compatibility: default `mk x nk` omits the packed layout trailer
-        // byte; non-default layouts append 1 byte; non-canonical 0x00 and invalid > 0x03 trailers
-        // are rejected cleanly.
+        // Legacy RXE4 tag 4 wire compatibility: decode an independently assembled prior-format
+        // payload (no layout trailer, `accumulate=true`, `accurate=false`) and confirm the encoder
+        // emits identical bytes for default `mk x nk`, appends 1 packed layout byte for non-default
+        // layouts, and rejects non-canonical 0x00 and invalid > 0x03 trailers.
+        let mut prior_bytes = write_plan_header(MAGIC_STAGE4_GEMM_EXT_PLAN, TargetSm::Sm103a, 232_448, 160);
+        write_wire(&mut prior_bytes, &false).unwrap(); // uses_pdl = false
+        prior_bytes.push(TAG_BATCHED_GEMM);
+        write_wire(&mut prior_bytes, &MmaDType::Bf16).unwrap();
+        write_wire(&mut prior_bytes, &GemmOutputDType::F32).unwrap();
+        write_wire(&mut prior_bytes, &GemmEpilogue::Plain).unwrap();
+        for dim in [2u32, 64, 64, 64] {
+            write_wire(&mut prior_bytes, &dim).unwrap();
+        }
+        write_wire(&mut prior_bytes, &true).unwrap(); // accumulate = true
+        write_wire(&mut prior_bytes, &false).unwrap(); // accurate = false
+
         let mk_nk = Stage4GemmExtPlan {
             target_sm: TargetSm::Sm103a,
             max_smem_bytes: 232_448,
@@ -1106,20 +1119,19 @@ mod tests {
                 accurate: false,
             },
         };
-        let legacy_bytes = mk_nk.encode().unwrap();
-        let dec_legacy = Stage4GemmExtPlan::decode(&legacy_bytes).unwrap();
-        assert_eq!(dec_legacy, mk_nk);
+        assert_eq!(Stage4GemmExtPlan::decode(&prior_bytes).unwrap(), mk_nk);
+        assert_eq!(mk_nk.encode().unwrap(), prior_bytes);
         let mut km_kn = mk_nk;
         if let Stage4GemmExtKind::BatchedGemm { ref mut a_km, ref mut b_kn, .. } = km_kn.kind {
             *a_km = true;
             *b_kn = true;
         }
         let trailer_bytes = km_kn.encode().unwrap();
-        assert_eq!(trailer_bytes.len(), legacy_bytes.len() + 1);
+        assert_eq!(trailer_bytes.len(), prior_bytes.len() + 1);
         assert_eq!(*trailer_bytes.last().unwrap(), 0x03);
         assert_eq!(Stage4GemmExtPlan::decode(&trailer_bytes).unwrap(), km_kn);
         for bad_trailer in [0x00u8, 0x04u8] {
-            let mut bad_wire = legacy_bytes.clone();
+            let mut bad_wire = prior_bytes.clone();
             bad_wire.push(bad_trailer);
             assert!(
                 Stage4GemmExtPlan::decode(&bad_wire).is_err(),

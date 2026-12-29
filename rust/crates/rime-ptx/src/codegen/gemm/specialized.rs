@@ -31,8 +31,8 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, RawOperand, derive_batched_gemm_plan, derive_gemm_plan,
-    gemm_n_minor_swizzle, gemm_stage_trailer_bytes, next_tmem_pow2, raw_operand_bytes,
+    GemmPlanRequest, GemmScaleMode, RawOperand, batched_mn_swizzles, derive_batched_gemm_plan,
+    derive_gemm_plan, gemm_stage_trailer_bytes, next_tmem_pow2, raw_operand_bytes,
 };
 use crate::codegen::gemm::ring::{WsRing, emit_coalesced_row_stores};
 use crate::codegen::sync_check::Ring;
@@ -342,7 +342,7 @@ fn finish_spec_kernel(
     f_acc_count: u32,
     staging: &Staging<'_>,
     with_ring: bool,
-    body: crate::codegen::ir::PtxBody,
+    body: crate::codegen::inst::PtxBody,
 ) -> PtxKernel {
     let mut u32s: Vec<String> = base_u32s.iter().map(|&s| s.to_owned()).collect();
     if cfg.plan.uses_tma && (cfg.a_km_swz.is_some() || cfg.b_kn_swz.is_some()) {
@@ -575,25 +575,14 @@ fn build_spec_blackwell(
     }
     push_unique(&mut b32s, extra.b32s);
     let extra_tail = SpecExtraRegs { preds: Vec::new(), b32s: Vec::new(), ..extra };
-    finish_spec_kernel(
-        cfg,
-        kernel_name,
-        params,
-        preds,
-        b32s,
-        &[
-            "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_tid", "%r_warp", "%r_smem",
-            "%r_tma_bars", "%r_mma_bars", "%r_taddr", "%r_arow", "%r_bcol",
-            "%r_stage", "%r_par", "%r_kidx", "%r_sbase", "%r_boff", "%r_tma_bar",
-            "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow",
-            "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
-        ],
-        extra_tail,
-        16,
-        &staging,
-        true,
-        body.into(),
-    )
+    const BW_U32S: &[&str] = &[
+        "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_tid", "%r_warp", "%r_smem",
+        "%r_tma_bars", "%r_mma_bars", "%r_taddr", "%r_arow", "%r_bcol",
+        "%r_stage", "%r_par", "%r_kidx", "%r_sbase", "%r_boff", "%r_tma_bar",
+        "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow",
+        "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
+    ];
+    finish_spec_kernel(cfg, kernel_name, params, preds, b32s, BW_U32S, extra_tail, 16, &staging, true, body.into())
 }
 
 /// Shared Hopper warp-specialized WGMMA tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -788,26 +777,16 @@ fn build_spec_hopper(
     let mut b32s: Vec<String> = vec!["%b_qf16x2".into()];
     push_unique(&mut b32s, extra.b32s);
     let extra_tail = SpecExtraRegs { preds: Vec::new(), b32s: Vec::new(), ..extra };
-    finish_spec_kernel(
-        cfg,
-        kernel_name,
-        params,
-        preds,
-        b32s,
-        &[
-            "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_arow", "%r_bcol", "%r_tid",
-            "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_stage", "%r_epar",
-            "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
-            "%r_sbase", "%r_kcoord", "%r_kcur", "%r_cwg", "%r_cwg_a", "%r_twg", "%r_w4",
-            "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1",
-            "%r_gc0", "%r_gcol", "%r_cvt",
-        ],
-        extra_tail,
-        total_acc,
-        &staging,
-        false,
-        crate::codegen::sync_check::checked(body, &rings),
-    )
+    const HOP_U32S: &[&str] = &[
+        "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_arow", "%r_bcol", "%r_tid",
+        "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_stage", "%r_epar",
+        "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
+        "%r_sbase", "%r_kcoord", "%r_kcur", "%r_cwg", "%r_cwg_a", "%r_twg", "%r_w4",
+        "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1",
+        "%r_gc0", "%r_gcol", "%r_cvt",
+    ];
+    let checked = crate::codegen::sync_check::checked(body, &rings);
+    finish_spec_kernel(cfg, kernel_name, params, preds, b32s, HOP_U32S, extra_tail, total_acc, &staging, false, checked)
 }
 
 /// Shared Ampere/Ada/SM120 2x2 warp-grid `mma.sync` tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -2177,22 +2156,6 @@ pub struct BatchedGemmSpec {
     pub accurate: bool,
 }
 
-fn batched_mn_swizzles(
-    spec: BatchedGemmSpec,
-    plan: GemmLaunchPlan,
-) -> (Option<SwizzleMode>, Option<SwizzleMode>) {
-    let exec_family = plan.exec_family();
-    let a_km_swz = spec
-        .a_km
-        .then(|| gemm_n_minor_swizzle(exec_family, spec.dtype, plan.tile_m, plan.swizzle))
-        .flatten();
-    let b_kn_swz = spec
-        .b_kn
-        .then(|| gemm_n_minor_swizzle(exec_family, spec.dtype, plan.tile_n, plan.swizzle))
-        .flatten();
-    (a_km_swz, b_kn_swz)
-}
-
 /// Emits 3D Batched GEMM (`rime.batched_gemm`) across `sm_80`..`sm_120a`.
 pub fn emit_batched_gemm_ptx(spec: BatchedGemmSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
@@ -2246,7 +2209,7 @@ pub fn plan_batched_gemm_with_facts(
         requested_splits: 0,
     };
     let (plan, a_km_swz, b_kn_swz) =
-        derive_batched_gemm_plan(req, facts, (spec.a_km, spec.b_kn))?;
+        derive_batched_gemm_plan(req, facts, spec.batch, (spec.a_km, spec.b_kn))?;
     let mut plan = one_tile(req, plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
@@ -2459,7 +2422,14 @@ fn emit_batched_ptr_offsets(body: &mut Vec<String>, spec: BatchedGemmSpec) {
 }
 
 fn batched_contract(spec: BatchedGemmSpec, plan: GemmLaunchPlan, banner: &'static str) -> SpecContract {
-    let (a_km_swz, b_kn_swz) = batched_mn_swizzles(spec, plan);
+    let (a_km_swz, b_kn_swz) = batched_mn_swizzles(
+        plan.exec_family(),
+        spec.dtype,
+        plan.tile_m,
+        plan.tile_n,
+        plan.swizzle,
+        (spec.a_km, spec.b_kn),
+    );
     SpecContract {
         banner,
         dtype: spec.dtype,
@@ -3546,115 +3516,12 @@ mod tests {
                 .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + seed * 13) % 19) as f32 - 9.0) * 0.125)))
                 .collect()
         };
-        let tma3 = |gk: &GeneratedKernel, arg: usize, buf: usize, [batches, rows, cols]: [usize; 3]| {
-            let tma = &gk.formal_abi.tma_expectations[arg];
-            ParamVal::Tma3d {
-                buf,
-                batches: batches as u32,
-                rows: rows as u32,
-                cols: cols as u32,
-                box_rows: tma.box_dim[1],
-                box_cols: tma.box_dim[0],
-                elem_bytes: 2,
-            }
-        };
-        // Cover aligned 3D TMA (including 2-WG Hopper M=128) and unaligned staged/cp.async paths
-        // across all four `(a_km, b_kn)` combinations on Blackwell, Hopper, and Ampere.
-        let cases: &[(TargetSm, usize, usize, usize, usize, bool)] = &[
-            (TargetSm::Sm103a, 2, 128, 64, 64, true),
-            (TargetSm::Sm103a, 2, 65, 67, 65, false),
-            (TargetSm::Sm90a, 2, 128, 64, 64, true),
-            (TargetSm::Sm90a, 2, 65, 67, 65, false),
-            (TargetSm::Sm80, 2, 65, 67, 65, false),
-            (TargetSm::Sm120a, 2, 64, 64, 64, false),
-        ];
-        for &(target_sm, batch, m, n, k, expect_tma) in cases {
-            for (a_km, b_kn) in [(false, true), (true, false), (true, true)] {
-                let spec = BatchedGemmSpec {
-                    target_sm,
-                    dtype: MmaDType::Bf16,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Plain,
-                    batch: batch as u32,
-                    m: m as u32,
-                    n: n as u32,
-                    k: k as u32,
-                    a_km,
-                    b_kn,
-                    accumulate: false,
-                    uses_pdl: false,
-                    accurate: false,
-                };
-                let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-                let planned = plan_batched_gemm_with_facts(spec, facts).unwrap();
-                let plan = planned.launch_plan.unwrap();
-                let gk = emit_batched_gemm_ptx_with_facts(spec, facts).unwrap();
-                assert_eq!(gk.uses_tma, expect_tma, "{target_sm} ({m},{n},{k}) a_km={a_km} b_kn={b_kn}");
-                let a_dims = if a_km { [batch, k, m] } else { [batch, m, k] };
-                let b_dims = if b_kn { [batch, k, n] } else { [batch, n, k] };
-                let ba = mk_mat(batch * m * k, 3 + usize::from(a_km));
-                let bb = mk_mat(batch * n * k, 11 + usize::from(b_kn));
-                let mut params = if gk.uses_tma {
-                    vec![
-                        ("tmap_a", tma3(&gk, 0, 0, a_dims)),
-                        ("tmap_b", tma3(&gk, 1, 1, b_dims)),
-                    ]
-                } else {
-                    vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
-                };
-                params.extend([
-                    ("p_out", ParamVal::Buf(2)),
-                    ("p_batch", ParamVal::U32(batch as u32)),
-                    ("p_m", ParamVal::U32(m as u32)),
-                    ("p_n", ParamVal::U32(n as u32)),
-                    ("p_k", ParamVal::U32(k as u32)),
-                ]);
-                let buffers = vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; batch * m * n * 4]];
-                let grid = [
-                    (n as u32).div_ceil(plan.tile_n),
-                    (m as u32).div_ceil(plan.tile_m),
-                    batch as u32,
-                ];
-                let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
-                let got = read_f32s(&res.buffers[2]);
-                for b in 0..batch {
-                    for r in 0..m {
-                        for c in 0..n {
-                            let mut exp = 0.0f64;
-                            for kk in 0..k {
-                                let av = if a_km {
-                                    ba[(b * k + kk) * m + r]
-                                } else {
-                                    ba[(b * m + r) * k + kk]
-                                };
-                                let bv = if b_kn {
-                                    bb[(b * k + kk) * n + c]
-                                } else {
-                                    bb[(b * n + c) * k + kk]
-                                };
-                                exp += (av as f64) * (bv as f64);
-                            }
-                            let actual = got[(b * m + r) * n + c] as f64;
-                            assert!(
-                                (actual - exp).abs() < 1e-3,
-                                "{target_sm} ({m},{n},{k}) a_km={a_km} b_kn={b_kn} mismatch at ({b},{r},{c}): got {actual} vs {exp}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Hopper FP8 `km x kn`: WGMMA requires K-major SMEM for FP8, so `Staging` transposes both
-        // M-minor A and N-minor B into K-minor swizzled SMEM with `uses_tma == false` (also cover
-        // odd K=1025 with aligned M=N=64 on B300 FP8 TMA, H100 BF16 TMA, and H100 FP8 staged).
-        for (target_sm, dtype, k, expect_tma) in [
-            (TargetSm::Sm90a, MmaDType::F8E4M3, 64usize, false),
-            (TargetSm::Sm90a, MmaDType::F8E4M3, 1025usize, false),
-            (TargetSm::Sm103a, MmaDType::F8E4M3, 1025usize, true),
-            (TargetSm::Sm90a, MmaDType::Bf16, 1025usize, true),
-        ] {
-            let (batch, m, n) = (2usize, 64usize, 64usize);
+        let run_case = |target_sm: TargetSm,
+                        dtype: MmaDType,
+                        [batch, m, n, k]: [usize; 4],
+                        (a_km, b_kn): (bool, bool),
+                        expect_tma: bool,
+                        tol: f64| {
             let spec = BatchedGemmSpec {
                 target_sm,
                 dtype,
@@ -3664,8 +3531,8 @@ mod tests {
                 m: m as u32,
                 n: n as u32,
                 k: k as u32,
-                a_km: true,
-                b_kn: true,
+                a_km,
+                b_kn,
                 accumulate: false,
                 uses_pdl: false,
                 accurate: false,
@@ -3673,18 +3540,32 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             let planned = plan_batched_gemm_with_facts(spec, facts).unwrap();
             let plan = planned.launch_plan.unwrap();
+            let grid = [
+                (n as u32).div_ceil(plan.tile_n),
+                (m as u32).div_ceil(plan.tile_m),
+                batch as u32,
+            ];
+            assert_eq!(plan.splits, 1, "{target_sm} {dtype:?} batched plan must keep splits == 1");
+            let total_ctas = grid[0] * grid[1] * grid[2];
+            assert_eq!(
+                plan.active_ctas,
+                total_ctas.min(facts.multiprocessors),
+                "{target_sm} {dtype:?} batched plan active_ctas must match launched grid {grid:?}"
+            );
             let gk = emit_batched_gemm_ptx_with_facts(spec, facts).unwrap();
-            assert_eq!(gk.uses_tma, expect_tma, "{target_sm} {dtype:?} k={k} km x kn TMA mismatch");
+            assert_eq!(gk.uses_tma, expect_tma, "{target_sm} {dtype:?} ({m},{n},{k}) a_km={a_km} b_kn={b_kn}");
+            let a_dims = if a_km { [batch, k, m] } else { [batch, m, k] };
+            let b_dims = if b_kn { [batch, k, n] } else { [batch, n, k] };
             let elem_bytes = if dtype == MmaDType::Bf16 { 2u32 } else { 1u32 };
             let (a_bytes, b_bytes, a_f64, b_f64): (Vec<u8>, Vec<u8>, Vec<f64>, Vec<f64>) =
                 if dtype == MmaDType::Bf16 {
-                    let a_f32 = mk_mat(batch * k * m, 5);
-                    let b_f32 = mk_mat(batch * k * n, 9);
+                    let ba = mk_mat(batch * m * k, 3 + usize::from(a_km));
+                    let bb = mk_mat(batch * n * k, 11 + usize::from(b_kn));
                     (
-                        bf16_bytes(&a_f32),
-                        bf16_bytes(&b_f32),
-                        a_f32.iter().map(|&v| v as f64).collect(),
-                        b_f32.iter().map(|&v| v as f64).collect(),
+                        bf16_bytes(&ba),
+                        bf16_bytes(&bb),
+                        ba.iter().map(|&v| v as f64).collect(),
+                        bb.iter().map(|&v| v as f64).collect(),
                     )
                 } else {
                     let a_u8: Vec<u8> = (0..batch * k * m)
@@ -3710,10 +3591,7 @@ mod tests {
                         elem_bytes,
                     }
                 };
-                vec![
-                    ("tmap_a", mk_tma(0, 0, [batch, k, m])),
-                    ("tmap_b", mk_tma(1, 1, [batch, k, n])),
-                ]
+                vec![("tmap_a", mk_tma(0, 0, a_dims)), ("tmap_b", mk_tma(1, 1, b_dims))]
             } else {
                 vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
             };
@@ -3724,11 +3602,6 @@ mod tests {
                 ("p_n", ParamVal::U32(n as u32)),
                 ("p_k", ParamVal::U32(k as u32)),
             ]);
-            let grid = [
-                (n as u32).div_ceil(plan.tile_n),
-                (m as u32).div_ceil(plan.tile_m),
-                batch as u32,
-            ];
             let res = run_ptx_grid_3d(
                 &gk.ptx_text,
                 grid,
@@ -3743,16 +3616,42 @@ mod tests {
                     for c in 0..n {
                         let mut exp = 0.0f64;
                         for kk in 0..k {
-                            exp += a_f64[(b * k + kk) * m + r] * b_f64[(b * k + kk) * n + c];
+                            let av = if a_km { a_f64[(b * k + kk) * m + r] } else { a_f64[(b * m + r) * k + kk] };
+                            let bv = if b_kn { b_f64[(b * k + kk) * n + c] } else { b_f64[(b * n + c) * k + kk] };
+                            exp += av * bv;
                         }
                         let actual = got[(b * m + r) * n + c] as f64;
                         assert!(
-                            (actual - exp).abs() < 1e-2,
-                            "{target_sm} {dtype:?} k={k} km x kn mismatch at ({b},{r},{c}): got {actual} vs {exp}"
+                            (actual - exp).abs() < tol,
+                            "{target_sm} {dtype:?} ({m},{n},{k}) a_km={a_km} b_kn={b_kn} mismatch at ({b},{r},{c}): got {actual} vs {exp}"
                         );
                     }
                 }
             }
+        };
+
+        // Cover aligned 3D TMA (including 2-WG Hopper M=128) and unaligned staged/cp.async paths
+        // across all non-default `(a_km, b_kn)` combinations on Blackwell, Hopper, and Ampere.
+        for &(target_sm, dims, expect_tma) in &[
+            (TargetSm::Sm103a, [2, 128, 64, 64], true),
+            (TargetSm::Sm103a, [2, 65, 67, 65], false),
+            (TargetSm::Sm90a, [2, 128, 64, 64], true),
+            (TargetSm::Sm90a, [2, 65, 67, 65], false),
+            (TargetSm::Sm80, [2, 65, 67, 65], false),
+            (TargetSm::Sm120a, [2, 64, 64, 64], false),
+        ] {
+            for layouts in [(false, true), (true, false), (true, true)] {
+                run_case(target_sm, MmaDType::Bf16, dims, layouts, expect_tma, 1e-3);
+            }
+        }
+        // Aligned M=N=64 with odd K=1025 on B300 FP8 TMA, H100 BF16 TMA, and H100 FP8 staged+transposed.
+        for &(target_sm, dtype, k, expect_tma) in &[
+            (TargetSm::Sm90a, MmaDType::F8E4M3, 64usize, false),
+            (TargetSm::Sm90a, MmaDType::F8E4M3, 1025usize, false),
+            (TargetSm::Sm103a, MmaDType::F8E4M3, 1025usize, true),
+            (TargetSm::Sm90a, MmaDType::Bf16, 1025usize, true),
+        ] {
+            run_case(target_sm, dtype, [2, 64, 64, k], (true, true), expect_tma, 1e-2);
         }
     }
 }
