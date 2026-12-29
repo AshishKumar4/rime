@@ -21092,22 +21092,11 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
   let i3 ← lift (UScalar.cast .U64 req.groups)
   let outputs ← core.num.U64.saturating_mul i2 i3
   let may_split ← codegen.gemm.plan.gemm_splits_k req exec_family
-  let pays ←
-    if may_split
-    then
-      do
-      let b ← codegen.gemm.plan.GemmKernelKind.is_tgmm req.kind
-      if b
-      then ok true
-      else if k_tiles >= 8#u32
-           then ok true
-           else ok (req.k >= 1024#u32)
-    else ok false
   let (facts1, splits) ←
     if req.requested_splits > 0#u32
     then ok (facts, req.requested_splits)
     else
-      if pays
+      if may_split
       then
         do
         let steps ←

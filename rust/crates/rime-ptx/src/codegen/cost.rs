@@ -2715,23 +2715,15 @@ fn product_price<E>(
         }
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
         let launch = spec.launch_seconds().unwrap_or_default();
-        if matches!(family, NvidiaIsaFamily::HopperWgmmaTma) {
-            let fixed = spec.fixed_seconds().unwrap_or(launch);
-            let handoff = spec.handoff_seconds().unwrap_or_default();
-            if !product.accumulate {
-                let zero = spec.step_seconds().unwrap_or(fixed).max(launch);
-                auxiliary += zero + handoff + scratch / rate;
-            }
-            if pair {
-                auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
-            }
-        } else {
-            if !product.accumulate {
-                auxiliary += launch + scratch / rate;
-            }
-            if pair {
-                auxiliary += launch + (scratch + output + extra) / rate;
-            }
+        let step = spec.step_seconds();
+        let fixed = spec.fixed_seconds().or(step).unwrap_or(launch);
+        let handoff = spec.handoff_seconds().unwrap_or_default();
+        if !product.accumulate {
+            let zero = step.unwrap_or(fixed).max(launch);
+            auxiliary += zero + handoff + scratch / rate;
+        }
+        if pair {
+            auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
         }
     }
     let zero_a_bytes = crate::codegen::gemm::ring::blackwell_dense_a_zero_bytes_per_cta(&product, plan);
@@ -3219,8 +3211,6 @@ fn rank_dense_gemm_tiles_pass(
         u64,
         u64,
     ) = if req.scale_mode.is_weight_only() {
-        let active_g = req.groups.min(req.m).max(1);
-        let m_per_g = req.m.div_ceil(active_g);
         if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             // Blackwell `tcgen05` weight-only runs native `tcgen05.mma` at `tile_n ∈ {64, 128}`
             // (falling off `tcgen05` to `mma.sync` at `tile_n == 32`) with 32-column minimum TMEM
@@ -3228,6 +3218,8 @@ fn rank_dense_gemm_tiles_pass(
             // decode never pads 2x-8x zero rows without reducing tile count.
             let n_step = if req.n >= 64 || req.epilogue.is_gated_packed() { 64 } else { 32 };
             let n_cap = if req.n <= 64 && !req.epilogue.is_gated_packed() { 64 } else { 128 };
+            let active_g = req.groups.min(req.m).max(1);
+            let m_per_g = req.m.div_ceil(active_g);
             let ms = if m_per_g <= 16 {
                 vec![16]
             } else if m_per_g <= 32 {
@@ -3239,14 +3231,7 @@ fn rank_dense_gemm_tiles_pass(
             };
             (ms, n_step, n_cap, 128 * 128, 8)
         } else {
-            let ms = if m_per_g <= 16 {
-                vec![16]
-            } else if m_per_g <= 32 {
-                vec![16, 32]
-            } else {
-                vec![16, 32, 64]
-            };
-            (ms, 32, 128, 128 * 128, 8)
+            (vec![16, 32, 64], 32, 128, 128 * 128, 8)
         }
     } else {
         match facts.family {

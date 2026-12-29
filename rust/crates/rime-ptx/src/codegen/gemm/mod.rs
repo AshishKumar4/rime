@@ -18247,7 +18247,11 @@ mod tests {
             round_pre_act: false,
         };
         let hplan = plan_stage4_gemm_hooked(hspec, sm90, hooks).unwrap().launch_plan.unwrap();
-        assert!(hplan.splits > 1, "Hopper small-M NVFP4 k_tiles=4 must split K: {hplan:?}");
+        assert!(
+            hk.div_ceil(hplan.tile_k as usize) < 8,
+            "Hopper small-M NVFP4 witness must exercise k_tiles < 8: {hplan:?}"
+        );
+        assert!(hplan.splits > 1, "Hopper small-M NVFP4 k_tiles<8 must split K: {hplan:?}");
         let hkern = emit_stage4_gemm_ptx_hooked(hspec, sm90, hooks).unwrap();
         let hstmts = hkern.module.kernels[0].body.stmts().expect("typed Hopper PTX");
         assert!(
@@ -18369,7 +18373,11 @@ mod tests {
         assert_eq!(wo_plan.active_ctas, 8);
         let wo_kern = emit_grouped_gmm_ptx_with_facts(wo_spec, sm80)
             .expect("sm80 32x128x32 WeightOnlyMxFp8 GatheredRows must pass audit_protocol");
-        let (wg, wm_src, wm_out, wn, wk) = (9usize, 11usize, 9usize, 128usize, 96usize);
+        // Two full 32-row groups (0 and 8) land on CTA 0 (`active_ctas = 8`), so every warp
+        // `0..7` (4 rows/warp, including warps 4..7 on rows 16..31) copies distinct live rows
+        // on both Tile 0 and Tile 8.
+        let woff: [i32; 10] = [0, 32, 33, 34, 35, 36, 37, 38, 39, 71];
+        let (wg, wm_src, wm_out, wn, wk) = (9usize, 79usize, 71usize, 128usize, 96usize);
         let wa: Vec<f32> = (0..wm_src * wk)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 9) as f32 - 4.0) * 0.125)))
             .collect();
@@ -18395,8 +18403,7 @@ mod tests {
                 }
             }
         }
-        let woff: Vec<i32> = (0..=wg as i32).collect();
-        let wgath: Vec<i32> = (0..wm_out).map(|r| ((r * 3 + 2) % wm_src) as i32).collect();
+        let wgath: Vec<i32> = (0..wm_out).map(|r| ((r * 7 + 3) % wm_src) as i32).collect();
         let wres = run_ptx_grid(
             &wo_kern.ptx_text,
             [wo_plan.active_ctas, 1],
@@ -18428,15 +18435,17 @@ mod tests {
         );
         let wout = &wres.buffers[6];
         for g in 0..wg {
-            let src = wgath[g] as usize;
-            for c in 0..wn {
-                let acc: f64 = (0..wk)
-                    .map(|kk| f64::from(wa[src * wk + kk]) * f64::from(wref[(g * wn + c) * wk + kk]))
-                    .sum();
-                let want = f32_to_bf16((acc as f32) + wbias[g * wn + c]);
-                let idx = (g * wn + c) * 2;
-                let got = u16::from_le_bytes([wout[idx], wout[idx + 1]]);
-                assert_eq!(got, want, "sm80 wo mxfp8 g={g} c={c}");
+            for r in (woff[g] as usize)..(woff[g + 1] as usize) {
+                let src = wgath[r] as usize;
+                for c in 0..wn {
+                    let acc: f64 = (0..wk)
+                        .map(|kk| f64::from(wa[src * wk + kk]) * f64::from(wref[(g * wn + c) * wk + kk]))
+                        .sum();
+                    let want = f32_to_bf16((acc as f32) + wbias[g * wn + c]);
+                    let idx = (r * wn + c) * 2;
+                    let got = u16::from_le_bytes([wout[idx], wout[idx + 1]]);
+                    assert_eq!(got, want, "sm80 wo mxfp8 g={g} r={r} c={c}");
+                }
             }
         }
     }

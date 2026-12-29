@@ -5608,13 +5608,6 @@ private theorem derive_plan_splits_and_ctas_spec (req : codegen.gemm.plan.GemmPl
   step as ⟨tiles, _⟩
   step as ⟨outputs⟩
   step as ⟨may_split⟩
-  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-  · cases may_split
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [↓reduceIte]
-      step as ⟨tgmm⟩
-      split_ifs <;> simp only [WP.spec_ok]
-  intro pays _
   apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaTargetFacts × Std.U32) =>
     1 ≤ p.2.val ∧ (req.requested_splits.val > 0 → p.2 = req.requested_splits) ∧
     (stage_split_cap = true → req.requested_splits.val = 0 → req.groups.val = 1 →
@@ -5626,7 +5619,7 @@ private theorem derive_plan_splits_and_ctas_spec (req : codegen.gemm.plan.GemmPl
     rw [ite_eq_right hasked]
     have hnone : req.requested_splits.val > 0 → ∀ (s : Std.U32), s = req.requested_splits :=
       fun h => absurd (by scalar_tac) hasked
-    by_cases hpays : pays = true
+    by_cases hpays : may_split = true
     · rw [ite_eq_left hpays]
       apply WP.spec_bind (Pₘ := fun (st : Std.U32) => req.groups.val = 1 → st = k_tiles)
       · by_cases hg : req.groups > 1#u32
