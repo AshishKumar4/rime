@@ -2711,25 +2711,36 @@ fn emit_mbarrier_wait_phase(
     emit_mbarrier_wait_addr(body, &format!("%r_smem32 + {bar_off}"), phase_reg, toggle_phase, tag);
 }
 
-/// Header SMEM slot holding up to 128 cached `key_ids` of a stationary Hopper KV tile (`512..1024`).
+/// Header SMEM slot holding up to 128 cached `key_ids` of a stationary Hopper KV tile (`512..1024`),
+/// preceded by up to 4 per-warp `(min_doc, max_doc)` reduction pairs (`480..512`, 16B-aligned).
 const HOPPER_KEY_IDS_OFF: u32 = 512;
+const HOPPER_KEY_IDS_RED_OFF: u32 = HOPPER_KEY_IDS_OFF - 32;
 
-/// Loads key `kv_tok`'s document ID into `%r_sf_kid`: from the CTA's stationary SMEM cache (`cached_off`)
-/// when available (zero global loads inside the Q-tile loop), else via `surface::emit_key_id`.
-fn emit_bwd_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str, cached_off: Option<u32>) {
-    if !spec.surface.spans.is_some_and(|spans| spans.ids) {
-        return;
-    }
-    if let Some(off) = cached_off {
-        body.extend([
-            format!("sub.u32 %r_sf_kid, {kv_tok}, %r_kv_base;"),
-            "shl.b32 %r_sf_kid, %r_sf_kid, 2;".into(),
-            "add.u32 %r_sf_kid, %r_smem32, %r_sf_kid;".into(),
-            format!("ld.shared.u32 %r_sf_kid, [%r_sf_kid + {off}];"),
-        ]);
-    } else {
-        surface::emit_key_id(body, spec, "0", kv_tok);
-    }
+/// Cached stationary `key_ids` layout in Hopper backward header SMEM: `off` holds 8B-aligned key doc IDs
+/// and `red_off` (when present) holds per-32-key-warp `(min_doc, max_doc)` pairs for uniform-doc fast paths.
+#[derive(Debug, Clone, Copy)]
+struct CachedKeyIds {
+    off: u32,
+    red_off: Option<u32>,
+}
+
+/// Hoists the 8-byte-aligned base address `%r_sf_a` into a stationary SMEM `key_ids` cache for the current
+/// warp's columns starting at `(%r_kv_w - %r_kv_base) + %r_kv_col`.
+fn emit_bwd_cached_kids_setup(body: &mut Vec<String>) {
+    body.extend([
+        "sub.u32 %r_sf_a, %r_kv_w, %r_kv_base;".into(),
+        "add.u32 %r_sf_a, %r_sf_a, %r_kv_col;".into(),
+        "shl.b32 %r_sf_a, %r_sf_a, 2;".into(),
+        "add.u32 %r_sf_a, %r_smem32, %r_sf_a;".into(),
+    ]);
+}
+
+/// Loads adjacent `(col_delta=0, 1)` cached key IDs into `(%r_sf_kid, %r_sf_b)` once per group `g`.
+fn emit_bwd_cached_kids_pair(body: &mut Vec<String>, off: u32, base_col: u32) {
+    body.push(format!(
+        "ld.shared.v2.b32 {{%r_sf_kid, %r_sf_b}}, [%r_sf_a + {}];",
+        off + base_col * 4
+    ));
 }
 
 /// Whether a Blackwell backward kernel uses the unified 64-bit tile visibility mask `(%r_vm0, %r_vm1)`
@@ -6904,7 +6915,7 @@ fn emit_two_row_bwd_p_stage_phase1(
                 if col_off > 0 {
                     body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
                 }
-                emit_bwd_key_id(body, spec, "%r_kv_tok", None);
+                surface::emit_key_id(body, spec, "0", "%r_kv_tok");
                 emit_bwd_score_to_prob(body, spec, (slot, q_reg, lse_reg, ex2), (idx, col_off, true));
                 if writes_p {
                     if spec.surface.dropout.is_some() && !p_in_p_as_bf16 {
@@ -7023,7 +7034,7 @@ fn emit_two_row_bwd_ds_stage_phase2(
                     body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
                 }
                 if spec.surface.fill {
-                    emit_bwd_key_id(body, spec, "%r_kv_tok", None);
+                    surface::emit_key_id(body, spec, "0", "%r_kv_tok");
                 }
             }
             for (slot, idx, p_word, dcap_word, drow_reg, pdv_dst) in [
@@ -7139,8 +7150,15 @@ impl Pass {
 }
 
 /// Branches the warp to `masked_lbl` unless every lane's two rows (`%r_q_tok`, `%r_q_tok1`) see all `part`
-/// keys from `%r_kv_w` inside both sequences, static masks, and span bounds.
-fn emit_bwd_tile_cut_check(body: &mut Vec<String>, spec: &AttentionCodegenSpec, part: u32, masked_lbl: &str) {
+/// keys from `%r_kv_w` inside both sequences, static masks, span bounds, and (when `cached_doc_red` is set)
+/// one uniform document matching both rows' query doc IDs.
+fn emit_bwd_tile_cut_check(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    part: u32,
+    masked_lbl: &str,
+    cached_doc_red: Option<u32>,
+) {
     body.extend([
         format!("add.u32 %r_kv_tok, %r_kv_w, {part};"),
         "setp.gt.u32 %p_mask, %r_kv_tok, %r_seq_kv;".into(),
@@ -7163,6 +7181,30 @@ fn emit_bwd_tile_cut_check(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
     }
     surface::emit_span_cut(body, spec, "0", "%r_kv_w", part);
     surface::emit_span_cut(body, spec, "1", "%r_kv_w", part);
+    if let Some(red_off) = cached_doc_red {
+        let n_warps = part / 32;
+        body.extend([
+            "sub.u32 %r_sf_t, %r_kv_w, %r_kv_base;".into(),
+            "shr.u32 %r_sf_t, %r_sf_t, 2;".into(),
+            "add.u32 %r_sf_t, %r_smem32, %r_sf_t;".into(),
+            format!("ld.shared.v2.b32 {{%r_sf_a, %r_sf_b}}, [%r_sf_t + {red_off}];"),
+        ]);
+        for j in 1..n_warps {
+            body.extend([
+                format!("ld.shared.v2.b32 {{%r_sf_w, %r_sf_l}}, [%r_sf_t + {}];", red_off + 8 * j),
+                "min.s32 %r_sf_a, %r_sf_a, %r_sf_w;".into(),
+                "max.s32 %r_sf_b, %r_sf_b, %r_sf_l;".into(),
+            ]);
+        }
+        body.extend([
+            "setp.ne.s32 %p_m2, %r_sf_a, %r_sf_b;".into(),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+            "setp.ne.s32 %p_m2, %r_sf_id0, %r_sf_a;".into(),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+            "setp.ne.s32 %p_m2, %r_sf_id1, %r_sf_a;".into(),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+        ]);
+    }
     body.extend([
         "vote.sync.ballot.b32 %r_bwd_bal, %p_mask, 0xffffffff;".into(),
         "setp.ne.u32 %p_mask, %r_bwd_bal, 0;".into(),
@@ -7188,7 +7230,7 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
     stage_bar: &str,
     cta_bar: &str,
     band_offs: Option<(u32, u32)>,
-    cached_key_ids_off: Option<u32>,
+    cached_key_ids: Option<CachedKeyIds>,
     f16_ds_hook: impl FnOnce(&mut Vec<String>, u32),
 ) {
     let part = tile_kv / grid.cols;
@@ -7225,9 +7267,15 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
         if fuse_lse {
             body.extend(["neg.f32 %f_neg_lse0, %f_lse0;".into(), "neg.f32 %f_neg_lse1, %f_lse1;".into()]);
         }
+        if cut && cached_key_ids.is_some() {
+            emit_bwd_cached_kids_setup(body);
+        }
         for g in 0..s_groups {
             let base_col = g * 8;
             let r0 = g * 4;
+            if cut && let Some(kids) = cached_key_ids {
+                emit_bwd_cached_kids_pair(body, kids.off, base_col);
+            }
             for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
                 let col_off = base_col + col_delta;
                 if cut || spec.surface.bias.is_some() || spec.surface.dropout.is_some() || columns {
@@ -7235,7 +7283,15 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
                     if col_off > 0 {
                         body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
                     }
-                    emit_bwd_key_id(body, spec, "%r_kv_tok", cached_key_ids_off);
+                    if cut {
+                        if cached_key_ids.is_some() {
+                            if col_delta == 1 {
+                                body.push("mov.u32 %r_sf_kid, %r_sf_b;".into());
+                            }
+                        } else {
+                            surface::emit_key_id(body, spec, "0", "%r_kv_tok");
+                        }
+                    }
                 }
                 for (q_reg, slot, idx, lse_reg, neg_lse_reg, drow_reg) in [
                     ("%r_q_tok", "0", top_r, "%f_lse0", "%f_neg_lse0", "%f_drow0"),
@@ -7306,10 +7362,13 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
             }
         }
     };
-    if spec.tiles_may_be_whole() && !spec.surface.output_only && !spec.surface.bias_grads {
+    let cached_doc_red = cached_key_ids
+        .and_then(|c| c.red_off)
+        .filter(|_| spec.surface.spans.is_some_and(|s| s.ids && !s.bits) && !spec.surface.fill && part.is_multiple_of(32));
+    if (spec.tiles_may_be_whole() || cached_doc_red.is_some()) && !spec.surface.output_only && !spec.surface.bias_grads {
         let lbl_id = body.len();
         let (masked_lbl, done_lbl) = (format!("L_BWD_SM_MASKED_{lbl_id}"), format!("L_BWD_SM_DONE_{lbl_id}"));
-        emit_bwd_tile_cut_check(body, spec, part, &masked_lbl);
+        emit_bwd_tile_cut_check(body, spec, part, &masked_lbl, cached_doc_red);
         emit_bwd_scores(body, false);
         body.extend([format!("bra {done_lbl};"), format!("{masked_lbl}:")]);
         emit_bwd_scores(body, true);
@@ -8760,7 +8819,7 @@ fn emit_hopper_bwd_phase1_p(
     grid: WarpGrid,
     tile_kv: u32,
     kv_base_reg: &str,
-    cached_key_ids_off: Option<u32>,
+    cached_key_ids: Option<CachedKeyIds>,
     negate_lse_in_place: bool,
 ) {
     let part = tile_kv / grid.cols;
@@ -8783,9 +8842,24 @@ fn emit_hopper_bwd_phase1_p(
         body.extend(["neg.f32 %f_lse0, %f_lse0;".into(), "neg.f32 %f_lse1, %f_lse1;".into()]);
     }
     let emit_probs = |body: &mut Vec<String>, cut: bool| {
+        if cut && cached_key_ids.is_some() {
+            emit_bwd_cached_kids_setup(body);
+        }
         for g in 0..s_groups {
             let base_col = g * 8;
             let r0 = g * 4;
+            if !cut && fuse_lse && !spec.keeps_tail() {
+                for (idx, lse_reg) in [(r0, "%f_lse0"), (r0 + 1, "%f_lse0"), (r0 + 2, "%f_lse1"), (r0 + 3, "%f_lse1")] {
+                    body.push(format!("fma.rn.f32 %f_s{idx}, %f_s{idx}, %f_scale, {lse_reg};"));
+                }
+                for idx in r0..r0 + 4 {
+                    body.push(format!("{ex2} %f_s{idx}, %f_s{idx};"));
+                }
+                continue;
+            }
+            if cut && let Some(kids) = cached_key_ids {
+                emit_bwd_cached_kids_pair(body, kids.off, base_col);
+            }
             for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
                 let col_off = base_col + col_delta;
                 if cut || !fuse_lse {
@@ -8794,7 +8868,13 @@ fn emit_hopper_bwd_phase1_p(
                         body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
                     }
                     if cut {
-                        emit_bwd_key_id(body, spec, "%r_kv_tok", cached_key_ids_off);
+                        if cached_key_ids.is_some() {
+                            if col_delta == 1 {
+                                body.push("mov.u32 %r_sf_kid, %r_sf_b;".into());
+                            }
+                        } else {
+                            surface::emit_key_id(body, spec, "0", "%r_kv_tok");
+                        }
                     }
                 }
                 for (q_reg, slot, idx, lse_reg) in [
@@ -8832,10 +8912,13 @@ fn emit_hopper_bwd_phase1_p(
             }
         }
     };
-    if spec.tiles_may_be_whole() {
+    let cached_doc_red = cached_key_ids
+        .and_then(|c| c.red_off)
+        .filter(|_| spec.surface.spans.is_some_and(|s| s.ids && !s.bits) && part.is_multiple_of(32));
+    if spec.tiles_may_be_whole() || cached_doc_red.is_some() {
         let lbl_id = body.len();
         let (masked_lbl, done_lbl) = (format!("L_HP1_MASKED_{lbl_id}"), format!("L_HP1_DONE_{lbl_id}"));
-        emit_bwd_tile_cut_check(body, spec, part, &masked_lbl);
+        emit_bwd_tile_cut_check(body, spec, part, &masked_lbl, cached_doc_red);
         emit_probs(body, false);
         body.extend([format!("bra {done_lbl};"), format!("{masked_lbl}:")]);
         emit_probs(body, true);
@@ -8966,7 +9049,15 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         && spec.surface.spans.is_some_and(|s| s.ids)
         && spec.block_kv <= 128
         && hdr_end <= HOPPER_KEY_IDS_OFF;
-    let cached_key_ids_off = cache_key_ids.then_some(HOPPER_KEY_IDS_OFF);
+    let cache_key_ids_red = cache_key_ids
+        && spec.surface.spans.is_some_and(|s| s.ids && !s.bits)
+        && !spec.surface.fill
+        && spec.block_kv.is_multiple_of(32)
+        && hdr_end <= HOPPER_KEY_IDS_RED_OFF;
+    let cached_key_ids = cache_key_ids.then_some(CachedKeyIds {
+        off: HOPPER_KEY_IDS_OFF,
+        red_off: cache_key_ids_red.then_some(HOPPER_KEY_IDS_RED_OFF),
+    });
 
     let stage_stride = ring_a + ring_b;
     let (held_first, held_second) = if keys_walk { ("%r_q_addr", "%r_do_addr") } else { ("%r_k_addr", "%r_v_addr") };
@@ -9147,8 +9238,31 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             "shl.b32 %r_sf_a, %r_tid, 2;".into(),
             "add.u32 %r_sf_a, %r_smem32, %r_sf_a;".into(),
             format!("st.shared.u32 [%r_sf_a + {HOPPER_KEY_IDS_OFF}], %r_sf_kid;"),
-            "L_HKID_DONE:".into(),
         ]);
+        if cache_key_ids_red {
+            // `bkv` is a multiple of 32 (`<= threads`), so every warp `0..bkv/32` is full and converged;
+            // store per-warp `(min_doc, max_doc)` before the existing `bar.sync 0` for uniform-doc fast paths.
+            body.extend([
+                "mov.u32 %r_sf_lo, %r_sf_kid;".into(),
+                "mov.u32 %r_sf_hi, %r_sf_kid;".into(),
+            ]);
+            for lanes in [16u32, 8, 4, 2, 1] {
+                body.extend([
+                    format!("shfl.sync.bfly.b32 %r_sf_a, %r_sf_lo, {lanes}, 31, 0xffffffff;"),
+                    "min.s32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
+                    format!("shfl.sync.bfly.b32 %r_sf_a, %r_sf_hi, {lanes}, 31, 0xffffffff;"),
+                    "max.s32 %r_sf_hi, %r_sf_hi, %r_sf_a;".into(),
+                ]);
+            }
+            body.extend([
+                "setp.eq.u32 %p_done, %r_lane, 0;".into(),
+                "shr.u32 %r_sf_t, %r_tid, 5;".into(),
+                "shl.b32 %r_sf_t, %r_sf_t, 3;".into(),
+                "add.u32 %r_sf_t, %r_smem32, %r_sf_t;".into(),
+                format!("@%p_done st.shared.v2.b32 [%r_sf_t + {HOPPER_KEY_IDS_RED_OFF}], {{%r_sf_lo, %r_sf_hi}};"),
+            ]);
+        }
+        body.push("L_HKID_DONE:".into());
     }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
@@ -10144,7 +10258,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             if !cache_key_ids {
                 surface::emit_key_ids_pointer(body, spec);
             }
-            emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids_off, !keys_walk);
+            emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids, !keys_walk);
             body.push("wgmma.wait_group.sync.aligned 0;".into());
             emit_hopper_bwd_phase2_ds(body, spec, p_swizzle, wg_grid, wg_kv, use_rs_dq, |b, n| emit_hopper_f16_ds(b, n, tag));
             body.push("fence.proxy.async.shared::cta;".into());
@@ -10176,7 +10290,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 stage_bar,
                 &consumer_bar,
                 Some((band_off, band_orig_off)),
-                cached_key_ids_off,
+                cached_key_ids,
                 |b, n| emit_hopper_f16_ds(b, n, tag),
             );
             if !spec.surface.delta && use_rs_dq && pass.keys() {
