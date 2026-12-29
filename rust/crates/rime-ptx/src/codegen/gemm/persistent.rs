@@ -2774,6 +2774,18 @@ fn build_stage4_mma_sync(
     let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
         // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
         // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
+        let emit_load_b_smem = |body: &mut Vec<String>, ni: u32, sub_off: u32, b_blk_off: u32, fb: [&str; 2]| {
+            let b_in_atom = ni * 8 * atom_bytes + sub_off;
+            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+            if b_in_atom > 0 {
+                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+            }
+            emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
+            let b_base_off = a_region + b_blk_off;
+            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+            body.push(format!("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];", fb[0], fb[1]));
+        };
         if a_read.is_some() || b_read.is_some() {
             body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
         }
@@ -2838,16 +2850,7 @@ fn build_stage4_mma_sync(
                             }
                             body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
                             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
-                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                            if b_in_atom > 0 {
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                            }
-                            emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
-                            let b_base_off = a_region + b_blk_off;
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                            emit_load_b_smem(body, ni, sub_off, b_blk_off, ["%r_fb0", "%r_fb1"]);
                             body.push(req.dtype.mma_sync_instruction(
                                 "{%f_p0,%f_p1,%f_p2,%f_p3}",
                                 "{%r_fa0,%r_fa1,%r_fa2,%r_fa3}",
@@ -2956,19 +2959,7 @@ fn build_stage4_mma_sync(
                     if let Some(n_minor) = n_minor {
                         n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), fb);
                     } else {
-                        let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                        body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                        if b_in_atom > 0 {
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                        }
-                        emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
-                        let b_base_off = a_region + b_blk_off;
-                        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                        body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                        body.push(format!(
-                            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];",
-                            fb[0], fb[1]
-                        ));
+                        emit_load_b_smem(body, ni, sub_off, b_blk_off, fb);
                     }
                     if req.dtype == MmaDType::Tf32 {
                         crate::codegen::attention::emit_tf32_nearest(body, &fb);
@@ -3126,16 +3117,7 @@ fn build_stage4_mma_sync(
                                         ("%r_K", "%r_kcoord"), b_row_src, &cur_fb,
                                     );
                                 } else {
-                                    let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                                    body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                                    if b_in_atom > 0 {
-                                        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                                    }
-                                    emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
-                                    let b_base_off = a_region + b_blk_off;
-                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                                    body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                                    emit_load_b_smem(body, ni, sub_off, b_blk_off, cur_fb);
                                 }
                                 if req.dtype == MmaDType::Tf32 {
                                     crate::codegen::attention::emit_tf32_nearest(body, &cur_fb);
@@ -3877,19 +3859,10 @@ fn plan_dense(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family,
-        b_kn_swz,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
+    Ok(PlannedGemmKernel::for_plan(
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
+    ))
 }
 
 /// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`NvidiaTargetFacts`]
@@ -3927,20 +3900,11 @@ pub(crate) fn emit_stage4_gemm_with_cluster_for_test(
     )?;
     let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) =
-        build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
-    let planned = PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family,
-        b_kn_swz,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        formal_abi,
-        kernel_name: format!("rime_gemm_test_cl{requested_cluster}"),
-        params,
-    };
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
+    let planned = PlannedGemmKernel::for_plan(
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz,
+        format!("rime_gemm_test_cl{requested_cluster}"), abi,
+    );
     let kernel = emit_dense(spec, facts, hooks, planned, false)?;
     Ok((plan, kernel))
 }

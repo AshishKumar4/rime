@@ -1784,7 +1784,7 @@ mod tests {
         ]);
         let mut with_maps = map_setup.clone();
         with_maps.extend(good.clone());
-        let boxes = |param: &str, _dim: usize| Ok(if param == "tmap_a" { 4096 } else { 4096 });
+        let boxes = |_param: &str, _dim: usize| Ok(4096);
         expected_bytes(&with_maps, &rings, &boxes).expect("reachable unicast + multicast bytes match 8192");
         let mut dead_with_maps = map_setup;
         dead_with_maps.extend(dead_mcast);

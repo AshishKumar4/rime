@@ -3929,7 +3929,7 @@ pub const fn weight_only_tcgen05_packed_ring(
     }
     let slack = tier_cap - base_smem;
     let smem_slots = slack / slot_bytes;
-    let k_steps = req_k / tile_k;
+    let k_steps = req_k.div_ceil(tile_k);
     let hw_cap = crate::codegen::prefetch::CP_ASYNC_PENDING + 1;
     let by_k = if k_steps < hw_cap { k_steps } else { hw_cap };
     let mut p_stages: u32 = if smem_slots < by_k { smem_slots } else { by_k };
