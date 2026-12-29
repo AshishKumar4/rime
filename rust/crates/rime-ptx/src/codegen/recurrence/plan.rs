@@ -961,8 +961,8 @@ pub(super) const fn chunk_elem_bytes(dtype: MmaDType) -> u32 {
     if matches!(dtype, MmaDType::Tf32) { 4 } else { 2 }
 }
 
-const fn chunk_bwd_max_vb(dtype: MmaDType) -> u32 {
-    if matches!(dtype, MmaDType::Tf32) { 64 } else { 128 }
+const fn chunk_bwd_max_vb(is_wy_key: bool, striped: bool) -> u32 {
+    if !is_wy_key && striped { 64 } else { 128 }
 }
 
 const fn chunk_bwd_dtype_ok(dtype: MmaDType, decay: DecayKind) -> bool {
@@ -1022,13 +1022,18 @@ pub fn derive_chunk_bwd_smem_layout(
 /// carry, so charge two fp32 registers per owned element. The warp-issued
 /// head-decayed Gram product loads four A and two B registers alongside
 /// the carried state, one more warp allocation quantum.
-pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, bytes: u32) -> u32 {
+pub(super) fn carry_register_bytes(
+    facts: NvidiaTargetFacts,
+    decay: DecayKind,
+    bytes: u32,
+    extra_fixed: u32,
+) -> u32 {
     let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
     let fixed = match (facts.family, decay) {
         (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, DecayKind::PerHead) => 128,
         _ => 120,
     };
-    let registers = fixed + bytes / (2 * owners);
+    let registers = fixed + extra_fixed + bytes / (2 * owners);
     if registers <= facts.thread_registers && registers <= facts.block_registers / 128 { bytes } else { 0 }
 }
 
@@ -1056,7 +1061,10 @@ pub(super) fn resident_backward_tiles_mode(
     )?;
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
-    let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
+    // TF32 backward holds 32 unpacked fp32 Gram accumulators plus `ld.shared.b32`
+    // operand regs beside the carry (+72 fixed regs vs packed 16-bit).
+    let extra_fixed = if elem_bytes == 4 { 72 } else { 0 };
+    let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off, extra_fixed);
     let ahead = wy_copies_ahead(facts, vb, req.value_dim);
     let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && !ahead);
     backward_tiles(
@@ -1222,7 +1230,7 @@ fn chunk_bwd_tmem_cols(
     stages: u32,
     striped: bool,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
-    let max_vb = chunk_bwd_max_vb(req.dtype);
+    let max_vb = chunk_bwd_max_vb(is_wy_key, striped);
     if vb < 16 || vb > max_vb || !vb.is_multiple_of(16) || !req.value_dim.is_multiple_of(vb) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }

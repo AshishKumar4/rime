@@ -31107,19 +31107,12 @@ def codegen.recurrence.plan.chunk_elem_bytes
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_max_vb]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
 def codegen.recurrence.plan.chunk_bwd_max_vb
-  (dtype : codegen.ir.MmaDType) : Result Std.U32 := do
-  let b ←
-    match dtype with
-    | codegen.ir.MmaDType.Bf16 => ok false
-    | codegen.ir.MmaDType.F16 => ok false
-    | codegen.ir.MmaDType.Tf32 => ok true
-    | codegen.ir.MmaDType.F8E4M3 => ok false
-    | codegen.ir.MmaDType.F8E5M2 => ok false
-    | codegen.ir.MmaDType.NvFp4 => ok false
-    | codegen.ir.MmaDType.MxFp4 => ok false
-  if b
-  then ok 64#u32
-  else ok 128#u32
+  (is_wy_key : Bool) (striped : Bool) : Result Std.U32 := do
+  if is_wy_key
+  then ok 128#u32
+  else if striped
+       then ok 64#u32
+       else ok 128#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_dtype_ok]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
@@ -35120,7 +35113,8 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
 def codegen.recurrence.plan.carry_register_bytes
   (facts : codegen.legalize.NvidiaTargetFacts)
-  (decay : codegen.recurrence.DecayKind) (bytes : Std.U32) :
+  (decay : codegen.recurrence.DecayKind) (bytes : Std.U32)
+  (extra_fixed : Std.U32) :
   Result Std.U32
   := do
   let (nif, b) ←
@@ -35146,13 +35140,14 @@ def codegen.recurrence.plan.carry_register_bytes
       | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok 120#u32
       | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 128#u32
     | codegen.recurrence.DecayKind.PerKeyDim => ok 120#u32
-  let i ← 2#u32 * owners
-  let i1 ← bytes / i
-  let registers ← fixed + i1
+  let i ← fixed + extra_fixed
+  let i1 ← 2#u32 * owners
+  let i2 ← bytes / i1
+  let registers ← i + i2
   if registers <= facts.thread_registers
   then
-    let i2 ← facts.block_registers / 128#u32
-    if registers <= i2
+    let i3 ← facts.block_registers / 128#u32
+    if registers <= i3
     then ok bytes
     else ok 0#u32
   else ok 0#u32
@@ -35216,10 +35211,13 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
+    let extra_fixed ← if elem_bytes = 4#u32
+                        then ok 72#u32
+                        else ok 0#u32
     let i ← val.dh_16_off - val.dh_f32_off
     let registers ←
       codegen.recurrence.plan.carry_register_bytes { facts with family := nif }
-        req.decay i
+        req.decay i extra_fixed
     let ahead ←
       codegen.recurrence.plan.wy_copies_ahead { facts with family := nif } vb
         req.value_dim
@@ -35301,7 +35299,7 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
     codegen.recurrence.plan.RecurrencePlanError)
   := do
-  let max_vb ← codegen.recurrence.plan.chunk_bwd_max_vb req.dtype
+  let max_vb ← codegen.recurrence.plan.chunk_bwd_max_vb is_wy_key striped
   if vb < 16#u32
   then
     ok (core.result.Result.Err

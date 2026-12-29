@@ -110,11 +110,11 @@ def chunkElemBytes (dtype : codegen.ir.MmaDType) : Nat :=
   | .Tf32 => 4
   | _ => 2
 
-/-- Maximum value-block width for chunked backward launches (`chunk_bwd_max_vb`). -/
-def chunkBwdMaxVb (dtype : codegen.ir.MmaDType) : Nat :=
-  match dtype with
-  | .Tf32 => 64
-  | _ => 128
+/-- Maximum value-block width for chunked backward launches (`chunk_bwd_max_vb`): striped
+`ChunkBwdDqDh` holds one 64-col `K·dH` slice without value-block slicing, while non-striped
+`ChunkBwdDqDh` and `ChunkBwdWyKey` support up to 128 columns across BF16/F16/TF32. -/
+def chunkBwdMaxVb (is_wy_key striped : Bool) : Nat :=
+  if is_wy_key = false ∧ striped = true then 64 else 128
 
 /-- Admissible `(dtype, decay)` pairs for chunked backward (`chunk_bwd_dtype_ok`): BF16/F16 for all
 decays, and TF32 (FP32 tokens) for non-keywise decays (`None`, `PerHead`). -/
@@ -251,24 +251,25 @@ def reuseInputs (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (dtype 
 /-- Two registers per fp32 carry component for the current and arriving values of
 the accumulator. The block still allocates registers for all four warps. -/
 def carryRegisterBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : codegen.recurrence.DecayKind)
-    (bytes : Nat) : Nat :=
+    (bytes : Nat) (extra_fixed : Nat := 0) : Nat :=
   let owners : Nat := match facts.family with
     | .BlackwellTcgen05Tmem => 64
     | _ => 128
   let fixed : Nat := match facts.family, decay with
     | .AmpereAdaMmaSync, .PerHead | .BlackwellConsumerMmaTma, .PerHead => 128
     | _, _ => 120
-  let count := fixed + bytes / (2 * owners)
+  let count := fixed + extra_fixed + bytes / (2 * owners)
   if count ≤ facts.thread_registers.val ∧ count ≤ facts.block_registers.val / 128 then bytes else 0
 
 def residentRegisters (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool)
-    (decay : codegen.recurrence.DecayKind) (dk vb : Nat) : Nat :=
+    (dtype : codegen.ir.MmaDType) (decay : codegen.recurrence.DecayKind) (dk vb : Nat) : Nat :=
   carryRegisterBytes facts decay (if wy then 0 else alignUp1024 (alignUp dk 64 * vb * 4))
+    (if chunkElemBytes dtype = 4 then 72 else 0)
 
 def residentBytes (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (dtype : codegen.ir.MmaDType)
     (decay : codegen.recurrence.DecayKind) (delta : Bool) (c dk vb dv : Nat) (striped : Bool) : Nat :=
   let reuse := reuseInputs facts wy dtype decay delta c dk vb dv striped
-  chunkBwdSmemBytes wy decay delta reuse (residentRegisters facts wy decay dk vb) c dk vb
+  chunkBwdSmemBytes wy decay delta reuse (residentRegisters facts wy dtype decay dk vb) c dk vb
     (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts)
     (wyAlign1024 facts dtype) (chunkElemBytes dtype) striped
 
@@ -2168,7 +2169,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     ChunkBwdStripedOk false striped req.dtype req.decay req.key_dim.val ∧
     p.chunk_size.val = 64 ∧ p.key_dim = req.key_dim ∧
     16 ≤ p.key_dim.val ∧ p.key_dim.val ≤ 256 ∧ p.key_dim.val % 16 = 0 ∧
-    16 ≤ p.value_block.val ∧ p.value_block.val ≤ chunkBwdMaxVb req.dtype ∧ p.value_block.val % 16 = 0 ∧
+    16 ≤ p.value_block.val ∧ p.value_block.val ≤ chunkBwdMaxVb false striped ∧ p.value_block.val % 16 = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     req.batch.val * req.num_heads.val ≤ 2147483647 ∧
     req.value_dim.val / p.value_block.val ≤
@@ -2183,7 +2184,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     ChunkBwdDTypeOk req.dtype req.decay ∧
     p.chunk_size.val = 64 ∧ p.key_dim = req.key_dim ∧
     16 ≤ p.key_dim.val ∧ p.key_dim.val ≤ 256 ∧ p.key_dim.val % 16 = 0 ∧
-    16 ≤ p.value_block.val ∧ p.value_block.val ≤ chunkBwdMaxVb req.dtype ∧ p.value_block.val % 16 = 0 ∧
+    16 ≤ p.value_block.val ∧ p.value_block.val ≤ chunkBwdMaxVb true striped ∧ p.value_block.val % 16 = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     (req.seq_len.val + 63) / 64 ≤ 2147483647 ∧ req.batch.val * req.num_heads.val ≤ 65535 ∧
     p.smem_bytes.val = residentBytes facts true req.dtype req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val req.value_dim.val striped ∧
@@ -2917,11 +2918,12 @@ private theorem chunk_elem_bytes_spec (dtype : codegen.ir.MmaDType) :
     decide
 
 @[step]
-private theorem chunk_bwd_max_vb_spec (dtype : codegen.ir.MmaDType) :
-    codegen.recurrence.plan.chunk_bwd_max_vb dtype ⦃ v => v.val = chunkBwdMaxVb dtype ⦄ := by
-  cases dtype <;>
-    simp only [codegen.recurrence.plan.chunk_bwd_max_vb, chunkBwdMaxVb, bind_ok,
-      Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;>
+private theorem chunk_bwd_max_vb_spec (is_wy_key striped : Bool) :
+    codegen.recurrence.plan.chunk_bwd_max_vb is_wy_key striped ⦃ v =>
+      v.val = chunkBwdMaxVb is_wy_key striped ⦄ := by
+  cases is_wy_key <;> cases striped <;>
+    simp only [codegen.recurrence.plan.chunk_bwd_max_vb, chunkBwdMaxVb,
+      Bool.false_eq_true, ↓reduceIte, WP.spec_ok, and_self, and_false] <;>
     decide
 
 @[step]
@@ -3238,18 +3240,20 @@ theorem derive_chunk_bwd_smem_layout_spec
 /-- Both directions charge the same register footprint for an equal number of live bytes. -/
 @[step]
 theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
-    (decay : codegen.recurrence.DecayKind) (bytes : Std.U32) :
-    codegen.recurrence.plan.carry_register_bytes facts decay bytes ⦃ r =>
-      r.val = carryRegisterBytes facts decay bytes.val ⦄ := by
+    (decay : codegen.recurrence.DecayKind) (bytes extra_fixed : Std.U32)
+    (hef : extra_fixed.val ≤ 72) :
+    codegen.recurrence.plan.carry_register_bytes facts decay bytes extra_fixed ⦃ r =>
+      r.val = carryRegisterBytes facts decay bytes.val extra_fixed.val ⦄ := by
   unfold codegen.recurrence.plan.carry_register_bytes carryRegisterBytes
   cases facts.family <;> cases decay <;>
     simp only [bind_ok, Std.uncurry_apply_pair, ↓reduceIte, reduceCtorEq, Nat.reduceMul]
   all_goals
     step as ⟨i, hi⟩
     step as ⟨j, hj⟩
-    rw [hi] at hj
+    step as ⟨k, hk⟩
+    rw [hj] at hk
     step as ⟨regs, hr⟩
-    rw [hj] at hr
+    rw [hi, hk] at hr
     split
     · step
       split <;> simp only [WP.spec_ok] <;> split <;> scalar_tac
@@ -3273,7 +3277,7 @@ private theorem resident_backward_tiles_mode_spec
       | .Ok lay => ChunkBwdSmemLayoutOk lay wy req.decay req.delta_rule
           (reuseInputs facts wy req.dtype req.decay req.delta_rule
             chunk.val req.key_dim.val vb.val req.value_dim.val striped)
-          (residentRegisters facts wy req.decay req.key_dim.val vb.val)
+          (residentRegisters facts wy req.dtype req.decay req.key_dim.val vb.val)
           chunk.val req.key_dim.val vb.val (wyOverlay wy vb.val req.value_dim.val striped)
           (wySingle wy vb.val req.value_dim.val) (usesTmem facts)
           (wyAlign1024 facts req.dtype) (chunkElemBytes req.dtype) striped ⦄ := by
@@ -3362,10 +3366,20 @@ private theorem resident_backward_tiles_mode_spec
       · obtain ⟨_, h16, h32, _⟩ := hr.2.2 rfl
         simp only [↓reduceIte]
         omega
+    have hextra : (if elem_bytes = 4#u32 then ok 72#u32 else ok 0#u32 : Result U32) ⦃ e =>
+        e.val = (if chunkElemBytes req.dtype = 4 then 72 else 0) ∧ e.val ≤ 72 ⦄ := by
+      by_cases h4 : elem_bytes.val = 4
+      · have he : elem_bytes = 4#u32 := by rw [UScalar.eq_equiv_bv_eq]; exact BitVec.eq_of_toNat_eq h4
+        simp [he, ← heb, WP.spec_ok]
+      · have he : elem_bytes ≠ 4#u32 := fun he => h4 (by rw [he]; rfl)
+        simp [he, ← heb, h4, WP.spec_ok]
+    apply WP.spec_bind hextra
+    rintro extra_fixed ⟨hef_eq, hef_le⟩
     have nonneg : lay.dh_f32_off.val ≤ lay.dh_16_off.val := by omega
     step as ⟨bytes, hbytes⟩
-    step as ⟨avail, havail⟩
-    rw [hbytes, dims, Nat.add_sub_cancel_left] at havail
+    apply WP.spec_bind (carry_register_bytes_spec facts req.decay bytes extra_fixed hef_le)
+    intro avail havail
+    rw [hbytes, dims, Nat.add_sub_cancel_left, hef_eq] at havail
     have size := hr.1
     rw [heb, h0] at size
     step as ⟨ahead, hahead⟩
@@ -3474,7 +3488,7 @@ private theorem try_chunk_bwd_vb_spec
       match r with
       | .Err _ => True
       | .Ok t =>
-        16 ≤ t.1.val ∧ t.1.val ≤ chunkBwdMaxVb req.dtype ∧ t.1.val % 16 = 0 ∧
+        16 ≤ t.1.val ∧ t.1.val ≤ chunkBwdMaxVb is_wy_key striped ∧ t.1.val % 16 = 0 ∧
         req.value_dim.val % t.1.val = 0 ∧
         t.2.1.val = residentBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val
             req.value_dim.val striped +
@@ -3493,7 +3507,7 @@ private theorem try_chunk_bwd_vb_spec
     · simp only [h128, ↓reduceIte, WP.spec_ok]
     · simp only [h128, ↓reduceIte]
       have hvb_lo : 16 ≤ vb.val := by scalar_tac
-      have hvb_hi : vb.val ≤ chunkBwdMaxVb req.dtype := by rw [← hmax_vb]; scalar_tac
+      have hvb_hi : vb.val ≤ chunkBwdMaxVb is_wy_key striped := by rw [← hmax_vb]; scalar_tac
       step as ⟨b, hb⟩
       cases b
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -3597,7 +3611,7 @@ private theorem pick_chunk_bwd_vb_spec
       match r with
       | .Err _ => True
       | .Ok t =>
-        16 ≤ t.1.val ∧ t.1.val ≤ chunkBwdMaxVb req.dtype ∧ t.1.val % 16 = 0 ∧
+        16 ≤ t.1.val ∧ t.1.val ≤ chunkBwdMaxVb is_wy_key striped ∧ t.1.val % 16 = 0 ∧
         req.value_dim.val % t.1.val = 0 ∧
         t.2.1.val = residentBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val
             req.value_dim.val striped +
@@ -3640,7 +3654,7 @@ private theorem pick_chunk_bwd_stages_spec
       | .Err _ => True
       | .Ok t =>
         1 ≤ t.1.val ∧ t.1.val ≤ 2 ∧ (is_wy_key = true → t.1.val ≤ 1) ∧
-        16 ≤ t.2.1.val ∧ t.2.1.val ≤ chunkBwdMaxVb req.dtype ∧ t.2.1.val % 16 = 0 ∧
+        16 ≤ t.2.1.val ∧ t.2.1.val ≤ chunkBwdMaxVb is_wy_key striped ∧ t.2.1.val % 16 = 0 ∧
         req.value_dim.val % t.2.1.val = 0 ∧
         t.2.2.1.val = residentBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.2.1.val
             req.value_dim.val striped +

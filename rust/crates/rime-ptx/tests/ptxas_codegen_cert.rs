@@ -4944,8 +4944,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64))),
             ("rec_s4_chunk_bwd_dq_dh_f32_dk256",
              emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk64_dv128",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128))),
             ("rec_s4_chunk_bwd_wy_key_f32_dk256",
              emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv32",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32))),
             ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv128",
              emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128))),
         ];

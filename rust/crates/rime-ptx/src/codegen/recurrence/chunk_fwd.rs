@@ -1307,7 +1307,7 @@ fn plan_chunk_fwd_h_internal(
                 // tables reload slots from global memory inside the chunk loop, so keep their
                 // state buffer when the full layout fits.
                 if !spec.slots.forked() || layout.total_bytes > facts.max_smem_bytes {
-                    let bytes = carry_register_bytes(facts, req.decay, layout.h16_off - layout.h32_off);
+                    let bytes = carry_register_bytes(facts, req.decay, layout.h16_off - layout.h32_off, 0);
                     layout.h16_off -= bytes;
                     layout.ring_off -= bytes;
                     layout.total_bytes -= bytes;
@@ -5880,6 +5880,62 @@ mod tests {
             }
         }
 
+        // Derived resource-selection contracts on Hopper `sm_90a`:
+        // 1. TF32 `ChunkBwdWyKey` `Dk=128, Dv=32` keeps whole keys (`key_dim == 128`, 16 held words <= budget).
+        // 2. Invalid/unsupported `ChunkBwdWyKey` requests return their real error, never `SmemBudgetExceeded`.
+        // 3. Non-striped TF32 `ChunkBwdDqDh` admits pinned `requested_value_block = 128` at `Dk=64, Dv=128`.
+        {
+            let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+            let base_req = |kind, dtype, decay, dk, dv, vb| RecurrencePlanRequest {
+                kind,
+                dtype,
+                decay,
+                delta_rule: false,
+                batch: 1,
+                seq_len: 128,
+                num_heads: 4,
+                key_dim: dk,
+                value_dim: dv,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: 0,
+                requested_value_block: vb,
+            };
+            let whole_wy = super::super::select_recurrence_tile(
+                base_req(RecurrenceKernelKind::ChunkBwdWyKey, MmaDType::Tf32, DecayKind::PerHead, 128, 32, 0),
+                h100,
+            ).unwrap();
+            assert_eq!((whole_wy.key_dim, whole_wy.value_block), (128, 32));
+            assert_eq!(
+                super::super::select_recurrence_tile(
+                    base_req(RecurrenceKernelKind::ChunkBwdWyKey, MmaDType::Tf32, DecayKind::PerKeyDim, 128, 64, 0),
+                    h100,
+                ).unwrap_err(),
+                RecurrencePlanError::UnsupportedDTypeOnTarget,
+            );
+            assert_eq!(
+                super::super::select_recurrence_tile(
+                    base_req(RecurrenceKernelKind::ChunkBwdWyKey, MmaDType::F8E4M3, DecayKind::PerHead, 128, 64, 0),
+                    h100,
+                ).unwrap_err(),
+                RecurrencePlanError::UnsupportedDTypeOnTarget,
+            );
+            let mut zero_heads = base_req(RecurrenceKernelKind::ChunkBwdWyKey, MmaDType::Tf32, DecayKind::PerHead, 128, 64, 0);
+            zero_heads.num_heads = 0;
+            assert_eq!(super::super::select_recurrence_tile(zero_heads, h100).unwrap_err(), RecurrencePlanError::InvalidDimensions);
+            let bv128 = super::super::select_recurrence_tile(
+                base_req(RecurrenceKernelKind::ChunkBwdDqDh, MmaDType::Tf32, DecayKind::PerHead, 64, 128, 128),
+                h100,
+            ).unwrap();
+            assert_eq!((bv128.key_dim, bv128.value_block), (64, 128));
+        }
+
         // End-to-end executed float64 numerical verification across normal (`Dk=48, Dv=32`),
         // Hopper `sm_90a`, Blackwell `sm_103a`, 99 KiB SMEM key-streamed `Dk=256, Dv=64` on `sm_89`,
         // and Hopper `sm_90a` striped shared-memory carry (`Dk=256, Dv=64, bv=64`).
@@ -6069,11 +6125,11 @@ mod tests {
             if bwd_vb == 64 && dk == 256 {
                 let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
                 assert_eq!(
-                    super::plan::plan_chunk_bwd_dq_dh(dqdh_spec.req, facts, false).unwrap_err(),
+                    super::super::plan::plan_chunk_bwd_dq_dh(dqdh_spec.req, facts, false).unwrap_err(),
                     RecurrencePlanError::SmemBudgetExceeded,
                     "expected Sm90a Dk=256 bv=64 to force striped key mode"
                 );
-                let lay = super::plan::resident_backward_tiles_mode(
+                let lay = super::super::plan::resident_backward_tiles_mode(
                     dqdh_spec.req, facts, false, CHUNK, bwd_vb, true,
                 ).unwrap();
                 assert!(lay.dh_f32_off < lay.dh_16_off, "expected shared-memory carry at Dk=256 bv=64");

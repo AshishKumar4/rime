@@ -1286,7 +1286,6 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
             }
         }
         (_, MmaDType::Tf32) => {
-            let k_steps = k_dim / 8;
             let n_groups = n / 8;
             let n_regs = n_groups * 4;
             if !accumulate {
@@ -1294,103 +1293,126 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                     body.push(format!("mov.f32 {}, 0f00000000;", register(i)));
                 }
             }
-            for ks in 0..k_steps {
-                if a_mn {
-                    for (reg, dk_off, row_reg) in [
-                        ("%r_a0", 0u32, "%r_row0"),
-                        ("%r_a1", 0u32, "%r_row1"),
-                        ("%r_a2", 4u32, "%r_row0"),
-                        ("%r_a3", 4u32, "%r_row1"),
-                    ] {
-                        body.push(format!("add.u32 %r_ar, %r_clane, {};", ks * 8 + dk_off));
-                        body.push(format!("shl.b32 %r_ac, {row_reg}, 2;"));
-                        body.push(format!("mad.lo.u32 %r_ld, %r_ar, {a_row_bytes}, %r_ac;"));
-                        if a_slice_off != 0 {
-                            body.push(format!("add.u32 %r_ld, %r_ld, {a_slice_off};"));
-                        }
-                        body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
-                        emit_bank_address(body, "%r_ld", "%r_ar", a_row_bytes);
-                        body.push(format!("ld.shared.b32 {reg}, [%r_ld];"));
+            let tag = body.len();
+            body.push("mov.u32 %r_i, 0;".into());
+            body.push(format!("L_TF32_K_{tag}:"));
+            body.push(".pragma \"nounroll\";".into());
+            if a_mn {
+                for (reg, dk_off, row_reg) in [
+                    ("%r_a0", 0u32, "%r_row0"),
+                    ("%r_a1", 0u32, "%r_row1"),
+                    ("%r_a2", 4u32, "%r_row0"),
+                    ("%r_a3", 4u32, "%r_row1"),
+                ] {
+                    body.push("add.u32 %r_ar, %r_clane, %r_i;".into());
+                    if dk_off != 0 {
+                        body.push(format!("add.u32 %r_ar, %r_ar, {dk_off};"));
                     }
-                } else {
-                    body.push("mad.lo.u32 %r_ar, %r_warp, 16, %r_lm_arow;".into());
-                    body.push(format!("mad.lo.u32 %r_ld, %r_ar, {a_row_bytes}, %r_lm_acol;"));
-                    body.push(format!("add.u32 %r_ld, %r_ld, {};", a_slice_off + ks * 32));
+                    body.push(format!("shl.b32 %r_ac, {row_reg}, 2;"));
+                    body.push(format!("mad.lo.u32 %r_ld, %r_ar, {a_row_bytes}, %r_ac;"));
+                    if a_slice_off != 0 {
+                        body.push(format!("add.u32 %r_ld, %r_ld, {a_slice_off};"));
+                    }
                     body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
                     emit_bank_address(body, "%r_ld", "%r_ar", a_row_bytes);
-                    body.push(
-                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld];"
-                            .into(),
-                    );
+                    body.push(format!("ld.shared.b32 {reg}, [%r_ld];"));
                 }
-                crate::codegen::attention::emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
-                if b_mn {
-                    for g in 0..n_groups {
-                        for (reg, dk_off) in [("%r_b0", 0u32), ("%r_b1", 4u32)] {
-                            body.push(format!("add.u32 %r_br, %r_clane, {};", ks * 8 + dk_off));
-                            body.push(format!("add.u32 %r_ac, %r_grp, {};", g * 8));
-                            body.push("shl.b32 %r_ac, %r_ac, 2;".into());
-                            if b_slice_off != 0 {
-                                body.push(format!("add.u32 %r_ac, %r_ac, {b_slice_off};"));
-                            }
-                            body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_ac;"));
-                            body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
-                            emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
-                            body.push(format!("ld.shared.b32 {reg}, [%r_ld];"));
+            } else {
+                body.push("mad.lo.u32 %r_ar, %r_warp, 16, %r_lm_arow;".into());
+                body.push(format!("mad.lo.u32 %r_ld, %r_ar, {a_row_bytes}, %r_lm_acol;"));
+                body.push("shl.b32 %r_tmp, %r_i, 2;".into());
+                body.push("add.u32 %r_ld, %r_ld, %r_tmp;".into());
+                if a_slice_off != 0 {
+                    body.push(format!("add.u32 %r_ld, %r_ld, {a_slice_off};"));
+                }
+                body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
+                emit_bank_address(body, "%r_ld", "%r_ar", a_row_bytes);
+                body.push(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld];"
+                        .into(),
+                );
+            }
+            crate::codegen::attention::emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
+            if b_mn {
+                for g in 0..n_groups {
+                    for (reg, dk_off) in [("%r_b0", 0u32), ("%r_b1", 4u32)] {
+                        body.push("add.u32 %r_br, %r_clane, %r_i;".into());
+                        if dk_off != 0 {
+                            body.push(format!("add.u32 %r_br, %r_br, {dk_off};"));
                         }
+                        body.push(format!("add.u32 %r_ac, %r_grp, {};", g * 8));
+                        body.push("shl.b32 %r_ac, %r_ac, 2;".into());
+                        if b_slice_off != 0 {
+                            body.push(format!("add.u32 %r_ac, %r_ac, {b_slice_off};"));
+                        }
+                        body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_ac;"));
+                        body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
+                        emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
+                        body.push(format!("ld.shared.b32 {reg}, [%r_ld];"));
+                    }
+                    crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
+                    let r0 = g * 4;
+                    let acc: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
+                    body.push(format!(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc}}};"
+                    ));
+                }
+            } else {
+                let mut g = 0u32;
+                while g < n_groups {
+                    if g + 1 < n_groups {
+                        body.push(format!("add.u32 %r_br, %r_lm_atrow, {};", g * 8));
+                        body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
+                        body.push("shl.b32 %r_tmp, %r_i, 2;".into());
+                        body.push("add.u32 %r_ld, %r_ld, %r_tmp;".into());
+                        if b_slice_off != 0 {
+                            body.push(format!("add.u32 %r_ld, %r_ld, {b_slice_off};"));
+                        }
+                        body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
+                        emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
+                        body.push(
+                            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_b0, %r_b1, %r_b2, %r_b3}, [%r_ld];"
+                                .into(),
+                        );
+                        crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1", "%r_b2", "%r_b3"]);
+                        let r0 = g * 4;
+                        let acc0: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
+                        body.push(format!(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc0}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc0}}};"
+                        ));
+                        let r1 = (g + 1) * 4;
+                        let acc1: String = (r1..r1 + 4).map(register).collect::<Vec<_>>().join(", ");
+                        body.push(format!(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc1}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b2, %r_b3}}, {{{acc1}}};"
+                        ));
+                        g += 2;
+                    } else {
+                        body.push(format!("add.u32 %r_br, %r_lm_brow, {};", g * 8));
+                        body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
+                        body.push("shl.b32 %r_tmp, %r_i, 2;".into());
+                        body.push("add.u32 %r_ld, %r_ld, %r_tmp;".into());
+                        if b_slice_off != 0 {
+                            body.push(format!("add.u32 %r_ld, %r_ld, {b_slice_off};"));
+                        }
+                        body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
+                        emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
+                        body.push(
+                            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld];"
+                                .into(),
+                        );
                         crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
                         let r0 = g * 4;
                         let acc: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
                         body.push(format!(
                             "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc}}};"
                         ));
-                    }
-                } else {
-                    let mut g = 0u32;
-                    while g < n_groups {
-                        if g + 1 < n_groups {
-                            body.push(format!("add.u32 %r_br, %r_lm_atrow, {};", g * 8));
-                            body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
-                            body.push(format!("add.u32 %r_ld, %r_ld, {};", b_slice_off + ks * 32));
-                            body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
-                            emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
-                            body.push(
-                                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_b0, %r_b1, %r_b2, %r_b3}, [%r_ld];"
-                                    .into(),
-                            );
-                            crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1", "%r_b2", "%r_b3"]);
-                            let r0 = g * 4;
-                            let acc0: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
-                            body.push(format!(
-                                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc0}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc0}}};"
-                            ));
-                            let r1 = (g + 1) * 4;
-                            let acc1: String = (r1..r1 + 4).map(register).collect::<Vec<_>>().join(", ");
-                            body.push(format!(
-                                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc1}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b2, %r_b3}}, {{{acc1}}};"
-                            ));
-                            g += 2;
-                        } else {
-                            body.push(format!("add.u32 %r_br, %r_lm_brow, {};", g * 8));
-                            body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
-                            body.push(format!("add.u32 %r_ld, %r_ld, {};", b_slice_off + ks * 32));
-                            body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
-                            emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
-                            body.push(
-                                "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld];"
-                                    .into(),
-                            );
-                            crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
-                            let r0 = g * 4;
-                            let acc: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
-                            body.push(format!(
-                                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc}}};"
-                            ));
-                            g += 1;
-                        }
+                        g += 1;
                     }
                 }
             }
+            body.push("add.u32 %r_i, %r_i, 8;".into());
+            body.push(format!("setp.lt.u32 %p_in, %r_i, {k_dim};"));
+            body.push(format!("@%p_in bra L_TF32_K_{tag};"));
         }
         // Warp tensor cores, which every Blackwell part runs as well (`chunk_facts`).
         _ => {
@@ -3451,6 +3473,32 @@ impl StatePairs {
         (groups * self.values * per_packet / (8 * self.lanes)).max(per_packet)
     }
 
+    /// Derives the shared-memory tile (if any) that can hold a prefix of `dH` in `ChunkBwdWyKey`,
+    /// shared identically between `select_recurrence_tile` register admission and PTX emission.
+    fn wy_adjoint_tile(
+        family: NvidiaIsaFamily,
+        req: RecurrencePlanRequest,
+        dk: u32,
+        vq: u32,
+        striped: bool,
+    ) -> Option<(&'static str, u32)> {
+        let eb = chunk_elem_bytes(req.dtype);
+        let single = vq == req.value_dim;
+        let first_keys = product_columns(family, req.dtype, dk);
+        let gate_bytes = CHUNK * match req.decay {
+            DecayKind::None => 0,
+            DecayKind::PerHead => if striped && eb == 4 { dk / 16 } else { 1 },
+            DecayKind::PerKeyDim => dk,
+        } * 4;
+        if dk * vq * eb <= gate_bytes {
+            Some(("%r_g_addr", dk))
+        } else if single && first_keys * vq * eb <= CHUNK * dk * 4 {
+            Some(("%r_dk_addr", first_keys))
+        } else {
+            None
+        }
+    }
+
     fn start(&self, body: &mut Vec<String>) {
         body.push(format!("shr.u32 %r_d, %r_tid, {};", self.lanes.ilog2()));
         body.push(format!("and.b32 %r_vi, %r_tid, {};", self.lanes - 1));
@@ -3625,6 +3673,26 @@ impl StatePairs {
         }
         body.push("bar.sync 0;".into());
     }
+}
+
+/// Whether `ChunkBwdWyKey`'s register-held `StatePairs` adjoint words fit beside the kernel's
+/// fixed accumulators and address state on `facts` without spilling.
+pub(super) fn wy_key_fits_registers(
+    facts: NvidiaTargetFacts,
+    req: RecurrencePlanRequest,
+    dk: u32,
+    vq: u32,
+    striped: bool,
+) -> bool {
+    let eb = chunk_elem_bytes(req.dtype);
+    let core_matrix = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
+    let adjoint_tile = StatePairs::wy_adjoint_tile(facts.family, req, dk, vq, striped);
+    let pairs = StatePairs::new(dk, vq, eb, 128, core_matrix, adjoint_tile, facts);
+    // WY body holds 32 fp32 product accumulators plus staging/pointer/loop state, `%f_state`
+    // (`pairs.groups()`), `%f_end` (`4 * ceil(dk / 128)`), stripe loop state, and `%b_adj`.
+    let base = if eb == 4 { 212 } else { 188 };
+    let stripe_regs = if striped { 4 } else { 0 };
+    base + stripe_regs + pairs.words() + pairs.groups() + 4 * dk.div_ceil(KEYS_PER_WARP) <= pairs.registers
 }
 
 /// One fp32 quad per lane. Warp w accumulates rows w, w + warps, ...
@@ -3891,22 +3959,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // the space it will write. Later products must keep their keys
     // elsewhere, since the first store can overwrite any row of dK.
     let single = vq == dv;
-    let first_keys = product_columns(family, req.dtype, dk);
-    let gate_bytes = c * match req.decay {
-        DecayKind::None => 0,
-        DecayKind::PerHead => if striped && eb == 4 { dk / 16 } else { 1 },
-        DecayKind::PerKeyDim => dk,
-    } * 4;
-    let in_exponents = dk * vq * eb <= gate_bytes;
-    let in_output = !in_exponents && single && first_keys * vq * eb <= c * dk * 4;
     let swizzled_f32 = !matches!(req.decay, DecayKind::PerKeyDim);
-    let adjoint_tile = if in_exponents {
-        Some(("%r_g_addr", dk))
-    } else if in_output {
-        Some(("%r_dk_addr", first_keys))
-    } else {
-        None
-    };
+    let adjoint_tile = StatePairs::wy_adjoint_tile(family, req, dk, vq, striped);
+    let in_output = matches!(adjoint_tile, Some(("%r_dk_addr", _)));
     let pairs = StatePairs::new(dk, vq, eb, threads, core_matrix, adjoint_tile, facts);
     // Derive each token stream's base from the stripe when the stream
     // becomes live. The decay and its gradient need no loop-carried
