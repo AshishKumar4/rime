@@ -440,10 +440,11 @@ fn order_for_memory(
         if !is_own(&r) {
             continue;
         }
-        let bytes = tensors[r].shape.bytes() as u64;
-        if bytes == 0 || writers.is_empty() {
+        let raw_bytes = tensors[r].shape.bytes() as u64;
+        if raw_bytes == 0 || writers.is_empty() {
             continue;
         }
+        let bytes = raw_bytes.next_multiple_of(rime_graph::ALIGN);
         let mut users: Vec<usize> = writers.clone();
         users.extend_from_slice(accesses.read(r));
         users.sort_unstable();
@@ -530,7 +531,43 @@ fn order_for_memory(
         }
     }
     debug_assert_eq!(order.len(), n);
-    (order.len() == n && order.iter().enumerate().any(|(i, &o)| i != o)).then_some(order)
+    if order.len() != n || order.iter().enumerate().all(|(i, &o)| i == o) {
+        return None;
+    }
+    let peak_live = |seq: &[usize]| -> u64 {
+        let mut pos = vec![0usize; n];
+        for (p, &step) in seq.iter().enumerate() {
+            pos[step] = p;
+        }
+        let mut delta = vec![0i128; n + 1];
+        for (&r, writers) in &accesses.writers {
+            if !is_own(&r) || writers.is_empty() {
+                continue;
+            }
+            let raw = tensors[r].shape.bytes() as u64;
+            if raw == 0 {
+                continue;
+            }
+            let aligned = i128::from(raw.next_multiple_of(rime_graph::ALIGN));
+            let first = writers.iter().map(|&w| pos[w]).min().unwrap();
+            let last = writers
+                .iter()
+                .chain(accesses.read(r))
+                .map(|&u| pos[u])
+                .max()
+                .unwrap();
+            delta[first] += aligned;
+            delta[last + 1] -= aligned;
+        }
+        let (mut live, mut peak) = (0i128, 0i128);
+        for &d in &delta[..n] {
+            live += d;
+            peak = peak.max(live);
+        }
+        peak as u64
+    };
+    let identity: Vec<usize> = (0..n).collect();
+    (peak_live(&order) < peak_live(&identity)).then_some(order)
 }
 
 fn has_transfer(step: &Step) -> bool {

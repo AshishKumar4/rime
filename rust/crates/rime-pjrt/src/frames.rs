@@ -549,16 +549,16 @@ impl Writer<'_> {
                         left.extend(nodes.into_iter().rev());
                     } else {
                         let copier = self.copier.get_or_insert_with(|| Copier::new(self.program));
-                        let (nodes, results, bodies) = copier.inline_body(self.program, &node, function);
-                        record_constants(self.program, &nodes, &mut self.fixed);
-                        for (old, new) in bodies {
+                        let inlined = copier.inline_body(self.program, &node, function);
+                        record_constants(self.program, &inlined.nodes, &mut self.fixed);
+                        for (old, new) in inlined.bodies {
                             if self.shared.contains(&old) {
                                 self.shared.insert(new);
                             }
                             record_constants(self.program, &self.program.bodies[new].nodes, &mut self.fixed);
                         }
-                        self.same.extend(results);
-                        left.extend(nodes.into_iter().rev());
+                        self.same.extend(inlined.results);
+                        left.extend(inlined.nodes.into_iter().rev());
                     }
                 }
                 Op::Exchange(what) if self.device.is_some() => {

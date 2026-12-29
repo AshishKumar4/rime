@@ -37,6 +37,13 @@ pub(crate) struct Copied {
     pub(crate) bodies: Vec<(usize, usize)>,
 }
 
+/// Body copied for a single inlined composite call site.
+pub(crate) struct Inlined {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) results: Vec<(Value, Value)>,
+    pub(crate) bodies: Vec<(usize, usize)>,
+}
+
 /// Copies nodes within one `Program` without cloning the whole program or re-scanning
 /// `order_dependent_values` on every unrolled turn. Unrolled `rime.*` composites keep their
 /// shared fallback function; any call site that expands or inlines that fallback (`fusion::Read`,
@@ -77,12 +84,7 @@ impl Copier {
     /// Freshens a composite's definition body in-place for a single call site whose `node.operands`
     /// already refer to outer values, returning the freshly numbered nodes, `(outer_result, inner_result)`
     /// bindings, and any `(old_body, new_body)` nested bodies created.
-    pub(crate) fn inline_body(
-        &mut self,
-        program: &mut Program,
-        node: &Node,
-        function: usize,
-    ) -> (Vec<Node>, Vec<(Value, Value)>, Vec<(usize, usize)>) {
+    pub(crate) fn inline_body(&mut self, program: &mut Program, node: &Node, function: usize) -> Inlined {
         let (src_args, src_nodes, src_results) = {
             let body = program.body_of(function);
             (body.args.clone(), body.nodes.clone(), body.results.clone())
@@ -98,7 +100,7 @@ impl Copier {
             .copied()
             .zip(src_results.iter().map(|v| copied.names.get(v).copied().unwrap_or(*v)))
             .collect();
-        (copied.nodes, results, copied.bodies)
+        Inlined { nodes: copied.nodes, results, bodies: copied.bodies }
     }
 }
 

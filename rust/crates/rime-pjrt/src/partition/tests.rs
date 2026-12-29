@@ -3079,8 +3079,8 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
     {
         let mut m = Maker::new(207332);
         let x = m.param(Element::S32, &[256, 512]);
-        let s0_in = m.param(Element::S32, &[2]);
-        let s1_in = m.param(Element::S32, &[2]);
+        let s0_in = m.param(Element::S32, &[2, 1]);
+        let s1_in = m.param(Element::S32, &[2, 1]);
         let c1 = m.splat(0, Element::S32, &[256, 512], 1);
         let c2 = m.splat(0, Element::S32, &[256, 512], 2);
         let c3 = m.splat(0, Element::S32, &[256, 512], 3);
@@ -3094,8 +3094,8 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let big0 = m.op(0, Op::Concatenate { dim: 0 }, &[x1, x2], (Element::S32, &[512, 512]));
         let big1 = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4], (Element::S32, &[512, 512]));
         // Two 4-byte scalar reductions over sharded inputs -> two small AllReduce(Max) coalesced early.
-        let sc0 = m.reduce(0, s0_in, &[0], Binary::Maximum, i64::from(i32::MIN));
-        let sc1 = m.reduce(0, s1_in, &[0], Binary::Maximum, i64::from(i32::MIN));
+        let sc0 = m.reduce(0, s0_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+        let sc1 = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
         let sc0_r = m.op(0, Op::Constrain(rep.clone()), &[sc0], (Element::S32, &[]));
         let sc1_r = m.op(0, Op::Constrain(rep.clone()), &[sc1], (Element::S32, &[]));
         // Epoch 1 consumes `big0` and collapses it to a 4-byte scalar, then fences via `Op::Barrier`.
