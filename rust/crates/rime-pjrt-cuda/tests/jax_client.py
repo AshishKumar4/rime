@@ -580,6 +580,10 @@ def wide_numbers():
     print("JAX", jax.__version__, "ran on", jax.devices()[0].device_kind, "with", jax.devices()[0].client.platform_version)
 
 
+# Started first, as a check a share starts last runs on alone: `training` did for 108 s, on one core of four.
+LONGEST = ["algorithms", "training", "precisions_of_32", "factored", "loops", "layers", "ordered", "exact_bf16"]
+
+
 def run(cores, name):
     """Whether the check NAME passes in a process of its own, on a core that is free: its number is in CORES."""
     core, began = cores.get(), time.monotonic()
@@ -594,9 +598,10 @@ def run(cores, name):
 
 if __name__ == "__main__":
     names = sys.argv[1:]
+    longest_first = LONGEST + [name for name in CHECKS if name not in LONGEST]
     if names[:1] == ["--share"]:
         index, count = map(int, names[1].split("/"))
-        names = list(CHECKS)[index - 1::count]
+        names = longest_first[index - 1::count]
     if len(names) == 1:
         CHECKS[names[0]]()
     else:
@@ -604,5 +609,5 @@ if __name__ == "__main__":
         for core in os.sched_getaffinity(0):
             cores.put(core)
         with ThreadPoolExecutor(cores.qsize()) as pool:
-            passed = list(pool.map(partial(run, cores), names or CHECKS))
+            passed = list(pool.map(partial(run, cores), names or longest_first))
         sys.exit(not all(passed))
