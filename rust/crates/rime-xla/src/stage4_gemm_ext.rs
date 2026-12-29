@@ -781,7 +781,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Vec::new()
     };
     let backend_config = plan.encode()?;
-    let mut res = finalize_stage4_plan_abi(
+    Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
         &planned.formal_abi,
@@ -792,9 +792,8 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         b"rime.xla.plan.stage4_gemm_ext.v1",
         plan.composite_name(),
         results_optional,
-    )?;
-    res.gemm_launch = planned.launch_plan;
-    Ok(res)
+    )?
+    .with_launch(planned.launch_plan))
 }
 
 pub fn compile_stage4_gemm_ext_kernel(
@@ -819,7 +818,7 @@ pub fn compile_stage4_gemm_ext_kernel(
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
-    use crate::plan::plan_region;
+    use crate::plan::{plan_region, plan_region_with_output_dims};
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{CompileKernelRequest, DeviceTarget, Dtype, TensorDesc};
 
@@ -1219,6 +1218,20 @@ mod tests {
             assert!(Stage4GemmExtPlan::decode(&bad_wire).is_err());
         }
 
+        let bad_syrk_req = RegionPlanRequest {
+            composite_name: COMPOSITE_SYRK.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[2, 64, 128], false)],
+            results: vec![tensor(Dtype::F32, &[2, 64, 65], false)],
+            attrs: vec![("a_layout".into(), crate::wire::AttrValue::Str("mk".into()))],
+            has_inplace_accumulator: false,
+        };
+        let bad_syrk = plan_region_with_output_dims(&bad_syrk_req).unwrap();
+        assert!(matches!(bad_syrk.outcome, PlanOutcome::Declined(_)));
+        assert_eq!(bad_syrk.gemm_launch, None);
+        assert_eq!(bad_syrk.splits, None);
+
         for (a_dims, out_dims, layout) in [
             (vec![128, 64], vec![64, 64], "km"),
             (vec![4, 64, 128], vec![4, 64, 64], "mk"),
@@ -1233,7 +1246,10 @@ mod tests {
                 attrs: vec![("a_layout".into(), crate::wire::AttrValue::Str(layout.into()))],
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+            let detailed = plan_region_with_output_dims(&req).unwrap();
+            assert!(detailed.gemm_launch.is_some());
+            assert_eq!(detailed.splits, Some(1));
+            let PlanOutcome::Accepted(plan) = detailed.outcome else {
                 panic!("expected Accepted for rime.syrk a_dims={a_dims:?} layout={layout}");
             };
             let compile_req = CompileKernelRequest {
