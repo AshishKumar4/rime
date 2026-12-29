@@ -448,11 +448,25 @@ struct StepStripe {
     registers: u32,
 }
 
-fn offset_expr(base: &str, byte_off: u64) -> String {
+fn offset_expr(base: &str, byte_off: i32) -> String {
+    debug_assert!(byte_off >= 0);
     if byte_off == 0 {
         base.to_owned()
     } else {
         format!("{base} + {byte_off}")
+    }
+}
+
+/// Computes a PTX signed-32-bit immediate displacement from `gmem_base` to `gmem_step`,
+/// returning `Some(delta)` when `%rd_ptr` must first be rebased via `add.u64` (`delta > i32::MAX`).
+fn step_gmem_disp(gmem_base: &mut u64, gmem_step: u64) -> (Option<u64>, i32) {
+    let delta = gmem_step - *gmem_base;
+    match i32::try_from(delta) {
+        Ok(disp) => (None, disp),
+        Err(_) => {
+            *gmem_base = gmem_step;
+            (Some(delta), 0)
+        }
     }
 }
 
@@ -524,29 +538,39 @@ impl StepStripe {
             body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
             body.push(format!("@%p_idone bra L_{tag}_END;"));
         }
+        let mut gmem_base: u64 = 0;
         for step in 0..self.registers.max(1) {
             let state = if held { format!("%f_held{step}") } else { "%f_h".to_owned() };
             let tail = held && (step + 1) * self.rows > dk;
-            let smem_step = u64::from(step * self.rows * 4);
+            let smem_step = step * self.rows * 4;
             let gmem_step = u64::from(step) * row_step_bytes;
             if tail {
                 body.push(format!("add.u32 %r_i, %r_part, {};", step * self.rows));
                 body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
                 body.push(format!("@%p_idone bra L_{tag}_END;"));
             }
+            let gmem_disp: i32 = if held && (load ^ store) {
+                let (rebase, disp) = step_gmem_disp(&mut gmem_base, gmem_step);
+                if let Some(delta) = rebase {
+                    body.push(format!("add.u64 %rd_ptr, %rd_ptr, {delta};"));
+                }
+                disp
+            } else {
+                0
+            };
             if load {
                 let ptr_expr = if store {
                     body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
                     "%rd_ptr".to_owned()
                 } else {
-                    offset_expr("%rd_ptr", gmem_step)
+                    offset_expr("%rd_ptr", gmem_disp)
                 };
                 body.push(format!("mov.f32 {state}, 0f00000000;"));
                 let src = if pool { "%p_has_src" } else { "%p_column" };
                 body.push(format!("@{src} ld.global.f32 {state}, [{ptr_expr}];"));
                 let decay = match req.decay {
                     DecayKind::PerKeyDim => {
-                        let g_addr = offset_expr("%r_saddr", u64::from(layout.g_off) + smem_step);
+                        let g_addr = offset_expr("%r_saddr", (layout.g_off + smem_step) as i32);
                         body.push(format!("ld.shared.f32 %f_dec, [{g_addr}];"));
                         Some("%f_dec")
                     }
@@ -557,7 +581,7 @@ impl StepStripe {
                     body.push(format!("mul.f32 {state}, {state}, {scale};"));
                 }
             }
-            let k_addr = offset_expr("%r_saddr", u64::from(layout.k_off) + smem_step);
+            let k_addr = offset_expr("%r_saddr", (layout.k_off + smem_step) as i32);
             body.push(format!("ld.shared.f32 %f_kv, [{k_addr}];"));
             if writing {
                 if req.has_state_in {
@@ -570,12 +594,12 @@ impl StepStripe {
                         body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
                         "%rd_ptr".to_owned()
                     } else {
-                        offset_expr("%rd_ptr", gmem_step)
+                        offset_expr("%rd_ptr", gmem_disp)
                     };
                     let dst = if pool { "%p_has_dst" } else { "%p_column" };
                     body.push(format!("@{dst} st.global.f32 [{ptr_expr}], {state};"));
                 }
-                let q_addr = offset_expr("%r_saddr", u64::from(layout.q_off) + smem_step);
+                let q_addr = offset_expr("%r_saddr", (layout.q_off + smem_step) as i32);
                 body.push(format!("ld.shared.f32 %f_qv, [{q_addr}];"));
                 body.push(format!("fma.rn.f32 %f_y, %f_qv, {state}, %f_y;"));
             } else {
@@ -868,14 +892,14 @@ fn emit_recurrence_step_core(
     body.push("add.u64 %rd_ptr, %rd_krow, %rd_off;".into());
     emit_scalar_load_to_f32(&mut body, "%f_kv", "%rd_ptr", spec.io_dtype);
     body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-    body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", u64::from(q_off))));
-    body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", u64::from(k_off))));
+    body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", q_off as i32)));
+    body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", k_off as i32)));
     if matches!(req.decay, DecayKind::PerKeyDim) {
         body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
         body.push("add.u64 %rd_ptr, %rd_grow, %rd_off;".into());
         body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
         body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", u64::from(g_off))));
+        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", g_off as i32)));
     }
     body.push(format!("add.u32 %r_i, %r_i, {threads};"));
     body.push("bra L_STAGE_QK;".into());
@@ -1485,14 +1509,14 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     body.push("add.u64 %rd_ptr, %rd_krow, %rd_off;".into());
     emit_scalar_load_to_f32(&mut body, "%f_kv", "%rd_ptr", spec.io_dtype);
     body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-    body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", u64::from(q_off))));
-    body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", u64::from(k_off))));
+    body.push(format!("st.shared.f32 [{}], %f_qv;", offset_expr("%r_saddr", q_off as i32)));
+    body.push(format!("st.shared.f32 [{}], %f_kv;", offset_expr("%r_saddr", k_off as i32)));
     if matches!(req.decay, DecayKind::PerKeyDim) {
         body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
         body.push("add.u64 %rd_ptr, %rd_grow, %rd_off;".into());
         body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
         body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", u64::from(g_off))));
+        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", g_off as i32)));
     }
     body.push(format!("add.u32 %r_i, %r_i, {threads};"));
     body.push("bra L_SQK;".into());
@@ -3398,12 +3422,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {dk};"));
     body.push("@%p_kdone bra L_P1E;".into());
     for u in 0..k_unroll {
-        let k_off = u64::from(u * 4);
-        let st_off = u64::from(u) * st_row_bytes;
-        body.push(format!("ld.shared.f32 %f_qv, [{}];", offset_expr("%r_k4", u64::from(layout.q_off) + k_off)));
-        body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_k4", u64::from(layout.k_off) + k_off)));
+        let k_off = (u * 4) as i32;
+        let st_off = (u64::from(u) * st_row_bytes) as i32;
+        body.push(format!("ld.shared.f32 %f_qv, [{}];", offset_expr("%r_k4", layout.q_off as i32 + k_off)));
+        body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_k4", layout.k_off as i32 + k_off)));
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            body.push(format!("ld.shared.f32 %f_dec, [{}];", offset_expr("%r_k4", u64::from(layout.g_off) + k_off)));
+            body.push(format!("ld.shared.f32 %f_dec, [{}];", offset_expr("%r_k4", layout.g_off as i32 + k_off)));
         }
         let st_addr = offset_expr("%r_se", st_off);
         emit_shared_load_to_f32(&mut body, "%f_h", &st_addr, spec.state_dtype);
@@ -3438,14 +3462,14 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {dk};"));
     body.push("@%p_kdone bra L_P2E;".into());
     for u in 0..k_unroll {
-        let k_off = u64::from(u * 4);
-        let st_off = u64::from(u) * st_row_bytes;
+        let k_off = (u * 4) as i32;
+        let st_off = (u64::from(u) * st_row_bytes) as i32;
         if spec.readout == StagedReadout::After {
-            body.push(format!("ld.shared.f32 %f_qv, [{}];", offset_expr("%r_k4", u64::from(layout.q_off) + k_off)));
+            body.push(format!("ld.shared.f32 %f_qv, [{}];", offset_expr("%r_k4", layout.q_off as i32 + k_off)));
         }
-        body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_k4", u64::from(layout.k_off) + k_off)));
+        body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_k4", layout.k_off as i32 + k_off)));
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            body.push(format!("ld.shared.f32 %f_dec, [{}];", offset_expr("%r_k4", u64::from(layout.g_off) + k_off)));
+            body.push(format!("ld.shared.f32 %f_dec, [{}];", offset_expr("%r_k4", layout.g_off as i32 + k_off)));
         }
         let st_addr = offset_expr("%r_se", st_off);
         emit_shared_load_to_f32(&mut body, "%f_h", &st_addr, spec.state_dtype);
@@ -4723,5 +4747,39 @@ mod staged_tests {
             emit_recurrence_step_staged_ptx(ovf_spec),
             Err(EmitError::Plan(RecurrencePlanError::InvalidDimensions))
         ));
+
+        // 4. Held `StepStripe` rebases `%rd_ptr` cleanly on >2 GiB states (`dk=64, dv=12,582,912`)
+        //    so every PTX `[%rd_ptr + imm]` fits signed 32-bit `i32` while reaching exact addresses.
+        let big_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let big_req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStep,
+            dtype: MmaDType::Bf16,
+            delta_rule: true,
+            key_dim: 64,
+            value_dim: 12_582_912,
+            requested_value_block: 12_582_912,
+            ..base_req
+        };
+        let big_spec = RecurrenceStepSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: big_req,
+            has_active: false,
+        };
+        let big_stripe = StepStripe::new(big_spec, big_facts, 128);
+        assert!(big_stripe.registers > 0);
+        let row_step = u64::from(big_stripe.rows) * u64::from(big_req.value_dim) * 4;
+        let (mut base, mut running, mut rebases) = (0u64, 0u64, 0u32);
+        for step in 0..big_stripe.registers {
+            let want = u64::from(step) * row_step;
+            let (rebase, disp) = step_gmem_disp(&mut base, want);
+            if let Some(d) = rebase {
+                running += d;
+                rebases += 1;
+            }
+            assert!(disp >= 0);
+            assert_eq!(running + disp as u64, want);
+        }
+        assert!(rebases >= 1, "3 GiB held state must rebase %rd_ptr past i32::MAX");
     }
 }
