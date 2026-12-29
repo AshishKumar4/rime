@@ -554,14 +554,15 @@ impl Stage4RowsPlan {
         let op0 = operands.first();
         let op1 = operands.get(1);
         let Some((price_spec, rows, cols)) = (|| -> Option<(RowPriceSpec, u32, u32)> {
-            if let Some((spec, backward, ops)) = self.row_norm_operands() {
+            if matches!(self, Self::RowNorm { .. }) {
+                let rows = dim_u32(op0, 0)?;
+                let cols = dim_u32(op0, 1)?;
+                let (spec, backward, opts) = self.row_norm_price_opts(rows, cols)?;
                 if spec.threads_per_block != 0 {
                     return None;
                 }
-                let rows = dim_u32(op0, 0)?;
-                let cols = dim_u32(op0, 1)?;
                 let fixed_ctas = if backward && (spec.has_weight || spec.has_bias) {
-                    let partial_idx = usize::from(!ops.omit_dx)
+                    let partial_idx = usize::from(!opts.omit_dx)
                         + usize::from(spec.gate_form.is_gated())
                         + usize::from(matches!(spec.residual, ResidualMode::Injected));
                     dim_u32(results.get(partial_idx), 0)
@@ -569,12 +570,7 @@ impl Stage4RowsPlan {
                     None
                 };
                 return Some((
-                    RowPriceSpec::RowNorm {
-                        spec,
-                        backward,
-                        fixed_ctas,
-                        opts: row_norm_price_opts(ops, rows, cols),
-                    },
+                    RowPriceSpec::RowNorm { spec, backward, fixed_ctas, opts },
                     rows,
                     cols,
                 ));
