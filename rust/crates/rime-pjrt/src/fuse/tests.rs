@@ -8523,3 +8523,406 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
         assert_eq!(support_launch.scalars, vec![64u64], "seq_kv=64 ScalarU32 must survive EmittedKernel -> Launch");
     }
 }
+
+/// Batched `Op::Dot` in all four `(a_layout, b_layout)` orientations (`mk|km × nk|kn`, including
+/// Muon Newton-Schulz `X^T @ X` and `X @ B`) dispatches directly to `rime.batched_gemm` with
+/// zero transpose loops and zero workspace while matching Host execution.
+#[test]
+fn batched_dot_all_layouts_dispatch_without_transpose() {
+    for (seed, a_dims, b_dims, contract, out_dims) in [
+        // mk x kn: [4, 128, 64] @ [4, 64, 64]
+        (207401u64, vec![4u64, 128, 64], vec![4u64, 64, 64], vec![(2, 1)], vec![4u64, 128, 64]),
+        // km x kn (Muon X^T @ X): [4, 128, 64]^T @ [4, 128, 64] -> [4, 64, 64]
+        (207402u64, vec![4, 128, 64], vec![4, 128, 64], vec![(1, 1)], vec![4, 64, 64]),
+        // km x nk: [4, 64, 128]^T @ [4, 64, 64]^T -> [4, 128, 64]
+        (207403u64, vec![4, 64, 128], vec![4, 64, 64], vec![(1, 2)], vec![4, 128, 64]),
+        // Multi-dim batch km x kn: [2, 2, 128, 64]^T @ [2, 2, 128, 64] -> [2, 2, 64, 64]
+        (207404u64, vec![2, 2, 128, 64], vec![2, 2, 128, 64], vec![(2, 2)], vec![2, 2, 64, 64]),
+    ] {
+        let mut m = Maker::new(seed);
+        let a = m.param(Element::Bf16, &a_dims);
+        let b = m.param(Element::Bf16, &b_dims);
+        let batch = (0..a_dims.len() - 2).map(|i| (i, i)).collect();
+        let dot = Dot { batch, contract, ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[a, b], (Element::F32, &out_dims));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+        let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(bgemm, 1, "seed={seed}: expected 1 direct rime.batched_gemm launch");
+        assert_eq!(loops, 0, "seed={seed}: batched dot must emit 0 transpose loops");
+        assert_eq!(dev.workspace, 0, "seed={seed}: batched dot must need 0 workspace");
+    }
+
+    // Explicit `Op::Transpose` feeding a batched `Op::Dot` (e.g. `swapaxes(X, -1, -2) @ X`) folds
+    // directly into `rime.batched_gemm(a_layout="km", b_layout="kn")` with 0 transpose loops.
+    {
+        let mut m = Maker::new(207405);
+        let x = m.param(Element::Bf16, &[4, 128, 64]);
+        let xt = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[4, 64, 128]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[xt, x], (Element::F32, &[4, 64, 64]));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+        let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(bgemm, 1, "transposed batched dot must emit 1 direct rime.batched_gemm launch");
+        assert_eq!(loops, 0, "explicit Op::Transpose feeding batched Op::Dot must fold with 0 loops");
+        assert_eq!(dev.workspace, 0);
+    }
+
+    // Negative control: an `Op::Transpose` that swaps two free dimensions of `A` must NOT fold
+    // into `Op::Dot` (otherwise output free-dimension order would flip).
+    {
+        let mut m = Maker::new(207406);
+        let a = m.param(Element::Bf16, &[2, 16, 8, 64]);
+        let b = m.param(Element::Bf16, &[2, 64, 64]);
+        let at = m.op(0, Op::Transpose { dims: vec![0, 2, 1, 3] }, &[a], (Element::Bf16, &[2, 8, 16, 64]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(3, 1)], ..Dot::default() };
+        let y = m.op(0, Op::Dot(dot), &[at, b], (Element::F32, &[2, 8, 16, 64]));
+        let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+        near(&found, &want, &dev);
+    }
+}
+
+/// `rime.batched_gemm` and `rime.syrk` absorb single-use `f32 -> bf16|f16` casts (including through
+/// byte-preserving reshapes), and counted loops slicing an immutable computed workspace bank into
+/// tensor-core products unroll cleanly with zero-copy workspace `within` views without extending
+/// peak memory for tiny long-lived slices.
+#[test]
+fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
+    let b300_1 = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
+    let h100_1 = Target::cuda_offline("h100:1", &[]).expect("h100:1 target");
+
+    // 1. Explicit `Op::Composite("rime.batched_gemm")` (`f32`) -> `Reshape` -> `Convert(bf16|f16)`
+    //    narrows directly into `rime.batched_gemm` with 0 `loops` launches and 0 workspace on B300
+    //    and H100, while non-plain epilogues (`silu`) retain their trailing cast.
+    let make_batched_composite = |seed: u64, epilogue: &str, dst: Element| -> Program {
+        let mut m = Maker::new(seed);
+        let a = m.param(Element::Bf16, &[4, 128, 256]);
+        let b = m.param(Element::Bf16, &[4, 128, 256]);
+        let cbody = m.body(&[a, b]);
+        let [ba, bb] = m.program.bodies[cbody].args[..] else { unreachable!() };
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let bres = m.op(cbody, Op::Dot(dot), &[ba, bb], (Element::F32, &[4, 128, 128]));
+        m.program.bodies[cbody].results = vec![bres];
+        let f = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.batched_gemm".into(),
+            body: cbody,
+            params: vec![Param::default(); 2],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let wide = m.op(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.batched_gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("epilogue".into(), crate::program::Setting::Text(epilogue.into())),
+                    ("output_dtype".into(), crate::program::Setting::Text("f32".into())),
+                ],
+                function: f,
+            }),
+            &[a, b],
+            (Element::F32, &[4, 128, 128]),
+        );
+        let rsh = m.op(0, Op::Reshape, &[wide], (Element::F32, &[2, 2, 128, 128]));
+        let narrow = m.op(0, Op::Convert, &[rsh], (dst, &[2, 2, 128, 128]));
+        m.returns(&[narrow])
+    };
+    for (target, dst) in [(&b300_1, Element::Bf16), (&h100_1, Element::F16)] {
+        let dev = compile(make_batched_composite(207324, "plain", dst), &Options::default(), target)
+            .expect("narrowed composite rime.batched_gemm compiles");
+        let loop_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        let bgemm_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+        assert_eq!(bgemm_launches, 1, "expected 1 narrowed rime.batched_gemm launch for {dst:?}");
+        assert_eq!(loop_launches, 0, "f32 -> {dst:?} cast after composite rime.batched_gemm must be absorbed");
+        assert_eq!(dev.workspace, 0, "narrowed composite rime.batched_gemm must need 0 workspace");
+    }
+    {
+        let dev = compile(make_batched_composite(2073241, "silu", Element::Bf16), &Options::default(), &b300_1)
+            .expect("non-plain composite rime.batched_gemm compiles");
+        let loop_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        assert_eq!(loop_launches, 1, "non-plain epilogue composite rime.batched_gemm must retain its cast");
+        assert!(dev.workspace > 0, "non-plain epilogue composite must materialize its f32 intermediate");
+    }
+
+    // 2. Plain `rime.syrk` (`f32`) -> `Convert(bf16)` narrows directly into `rime.syrk`.
+    {
+        let mut m = Maker::new(207325);
+        let a = m.param(Element::Bf16, &[128, 256]);
+        let sbody = m.body(&[a]);
+        let ba = m.program.bodies[sbody].args[0];
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
+        let bres = m.op(sbody, Op::Dot(dot), &[ba, ba], (Element::F32, &[128, 128]));
+        m.program.bodies[sbody].results = vec![bres];
+        let f = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.syrk".into(),
+            body: sbody,
+            params: vec![Param::default()],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let wide = m.op(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.syrk".into(),
+                version: 1,
+                attrs: vec![("output_dtype".into(), crate::program::Setting::Text("f32".into()))],
+                function: f,
+            }),
+            &[a],
+            (Element::F32, &[128, 128]),
+        );
+        let narrow = m.op(0, Op::Convert, &[wide], (Element::Bf16, &[128, 128]));
+        let dev = compile(m.returns(&[narrow]), &Options::default(), &b300_1)
+            .expect("narrowed rime.syrk compiles on b300:1");
+        let loop_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+        let syrk_launches = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.syrk"));
+        assert_eq!(syrk_launches, 1, "expected 1 narrowed rime.syrk launch");
+        assert_eq!(loop_launches, 0, "f32 -> bf16 cast after rime.syrk must be absorbed");
+        assert_eq!(dev.workspace, 0, "narrowed rime.syrk must need 0 workspace");
+    }
+
+    // 3. Counted `While(4)` slicing an immutable computed `[4, 2, 128, 128] bf16` workspace bank
+    //    (produced by a tensor-core `Op::Dot`) into a batched tensor-core `Op::Dot` (`rime.batched_gemm`)
+    //    unrolls cleanly with zero-copy workspace `within` views (0 loops, 0 DynamicSlice copies),
+    //    matching Host execution.
+    {
+        let mut m = Maker::new(207326);
+        let raw = m.param(Element::Bf16, &[4, 2, 128, 128]);
+        let prod_dot = Dot { batch: vec![(0, 0), (1, 1)], contract: vec![(3, 3)], ..Dot::default() };
+        let bank = m.op(0, Op::Dot(prod_dot), &[raw, raw], (Element::Bf16, &[4, 2, 128, 128]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let acc0 = m.splat(0, Element::F32, &[4, 2, 128, 128], 0);
+        let cond = m.body(&[z0, acc0]);
+        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 4);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[z0, acc0]);
+        let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let sl = m.op(turn, Op::DynamicSlice, &[bank, ti, zero, zero, zero], (Element::Bf16, &[1, 2, 128, 128]));
+        let sq = m.op(turn, Op::Reshape, &[sl], (Element::Bf16, &[2, 128, 128]));
+        let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let prod = m.op(turn, Op::Dot(dot), &[sq, sq], (Element::F32, &[2, 128, 128]));
+        let prod4 = m.op(turn, Op::Reshape, &[prod], (Element::F32, &[1, 2, 128, 128]));
+        let upd = m.op(turn, Op::DynamicUpdateSlice, &[tacc, prod4, ti, zero, zero, zero], (Element::F32, &[4, 2, 128, 128]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, upd];
+
+        let wi = m.value(Element::S32, &[]);
+        let wacc = m.value(Element::F32, &[4, 2, 128, 128]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[z0, acc0], vec![wi, wacc]);
+        let prog = m.returns(&[wacc]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert!(
+            !dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "counted loop slicing computed workspace bank into tensor-core Dot must unroll"
+        );
+        let ws_views = dev
+            .tensors
+            .iter()
+            .filter(|t| t.within.is_some_and(|(root, _)| dev.tensors[root].in_workspace))
+            .count();
+        assert!(
+            ws_views >= 4,
+            "expected >= 4 zero-copy workspace `within` views into computed bank, got {ws_views}"
+        );
+    }
+
+    // 4. Negative memory-safety control: a tiny slice (`1/32` of a materialized workspace bank)
+    //    held across an intervening `Op::Barrier` must copy its slice rather than pinning the
+    //    whole bank via a workspace `within` view.
+    {
+        let mut m = Maker::new(207327);
+        let x = m.param(Element::F32, &[32, 256, 8]);
+        let big = m.reduce(0, x, &[2], Binary::Add, 0);
+        let tiny = m.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[big],
+            (Element::F32, &[1, 256]),
+        );
+        let fenced = m.value(Element::F32, &[1, 256]);
+        m.node(0, Op::Barrier, &[tiny], vec![fenced]);
+        let out = m.op(0, Op::Unary(Unary::Negate), &[fenced], (Element::F32, &[1, 256]));
+        let (dev, found, want) = both(&m.returns(&[out]), &mut m.random);
+        assert_eq!(found, want);
+        let ws_views = dev
+            .tensors
+            .iter()
+            .filter(|t| t.within.is_some_and(|(root, _)| dev.tensors[root].in_workspace))
+            .count();
+        assert_eq!(ws_views, 0, "tiny slice spanning Barrier must not pin the whole computed bank");
+    }
+
+    // 5. Negative mutation-safety control: a computed bank whose reshaped alias is mutated in
+    //    place by `DynamicUpdateSlice` must not admit an earlier slice as a workspace `within`
+    //    view, preserving exact post-mutation values of both the slice and the updated bank.
+    {
+        let mut m = Maker::new(207328);
+        let x = m.param(Element::F32, &[4, 256, 4]);
+        let patch = m.param(Element::F32, &[1, 256]);
+        let bank = m.reduce(0, x, &[2], Binary::Add, 0);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[bank],
+            (Element::F32, &[1, 256]),
+        );
+        let alias = m.op(0, Op::Reshape, &[bank], (Element::F32, &[2, 2, 256]));
+        let alias = m.op(0, Op::Reshape, &[alias], (Element::F32, &[4, 256]));
+        let zero = m.splat(0, Element::S32, &[], 0);
+        let upd = m.op(0, Op::DynamicUpdateSlice, &[alias, patch, zero, zero], (Element::F32, &[4, 256]));
+        let neg = m.op(0, Op::Unary(Unary::Negate), &[sl], (Element::F32, &[1, 256]));
+        let (dev, found, want) = both(&m.returns(&[upd, neg]), &mut m.random);
+        assert_eq!(found, want, "mutated bank via reshaped alias must not corrupt earlier slice");
+        let ws_views = dev
+            .tensors
+            .iter()
+            .filter(|t| t.within.is_some_and(|(root, _)| dev.tensors[root].in_workspace))
+            .count();
+        assert_eq!(ws_views, 0, "bank mutated through alias must not admit workspace within views");
+    }
+
+    // 6. Dynamic `While` condition emitted twice (pre-loop and end-of-body) whose changing
+    //    predicate reads an elided workspace `within` view of a `Dot`-produced bank into a
+    //    downstream `Dot` must rebind the view to the second emission's fresh bank tensor
+    //    instead of reading stale values forever.
+    {
+        let mut m = Maker::new(207329);
+        let init_cur = m.splat(0, Element::Bf16, &[2, 1, 128, 128], 1);
+        let eight = m.splat(0, Element::Bf16, &[2, 1, 128, 128], 8);
+        let init_cur = m.op(0, Op::Binary(Binary::Divide), &[init_cur, eight], (Element::Bf16, &[2, 1, 128, 128]));
+        let init_cnt = m.splat(0, Element::S32, &[], 0);
+
+        let cond = m.body(&[init_cur, init_cnt]);
+        let [c_cur, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let bank_dot = Dot { batch: vec![(0, 0), (1, 1)], contract: vec![(3, 3)], ..Dot::default() };
+        let bank = m.op(cond, Op::Dot(bank_dot), &[c_cur, c_cur], (Element::Bf16, &[2, 1, 128, 128]));
+        let sl = m.op(
+            cond,
+            Op::Slice { start: vec![0, 0, 0, 0], stride: vec![1, 1, 1, 1] },
+            &[bank],
+            (Element::Bf16, &[1, 1, 128, 128]),
+        );
+        let sq = m.op(cond, Op::Reshape, &[sl], (Element::Bf16, &[1, 128, 128]));
+        let prod_dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let prod = m.op(cond, Op::Dot(prod_dot), &[sq, sq], (Element::F32, &[1, 128, 128]));
+        let total = m.reduce(cond, prod, &[0, 1, 2], Binary::Add, 0);
+        let limit = m.splat(cond, Element::F32, &[], 10000);
+        let more = m.op(cond, Op::Compare(Compare::Gt), &[total, limit], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[init_cur, init_cnt]);
+        let [t_cur, t_cnt] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let two = m.splat(turn, Element::Bf16, &[2, 1, 128, 128], 2);
+        let next_cur = m.op(turn, Op::Binary(Binary::Divide), &[t_cur, two], (Element::Bf16, &[2, 1, 128, 128]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let next_cnt = m.op(turn, Op::Binary(Binary::Add), &[t_cnt, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![next_cur, next_cnt];
+
+        let w_cur = m.value(Element::Bf16, &[2, 1, 128, 128]);
+        let w_cnt = m.value(Element::S32, &[]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[init_cur, init_cnt], vec![w_cur, w_cnt]);
+        let (dev, found, want) = both(&m.returns(&[w_cnt]), &mut m.random);
+        assert_eq!(found, want, "dynamic While condition with workspace within view must match host");
+        assert_eq!(
+            i32::from_le_bytes(found[0][0].as_slice().try_into().unwrap()),
+            3,
+            "expected exactly 3 dynamic While iterations"
+        );
+        let ws_roots: std::collections::BTreeSet<usize> = dev
+            .tensors
+            .iter()
+            .filter_map(|t| t.within.and_then(|(root, _)| dev.tensors[root].in_workspace.then_some(root)))
+            .collect();
+        assert!(
+            ws_roots.len() >= 2,
+            "both condition emissions must bind distinct workspace bank roots, got {ws_roots:?}"
+        );
+    }
+
+    // 7. Negative unroll controls: a counted loop whose `DynamicSlice` (a) uses a runtime start on
+    //    the only sliced axis while an unsliced full-size axis passes `ti`, (b) takes a full-size
+    //    slice, (c) offsets `ti` by an unfoldable operand-free op (`reduce_add(iota<s32>[2])`), or
+    //    (d) reduces a multi-element splat-compressed concat (`concat(6x[1] ti) -> [3,2] -> reduce`)
+    //    must stay rolled instead of unrolling without resolvable static views.
+    for (seed, kind) in [(207330u64, 0u8), (207331u64, 1u8), (207332u64, 2u8), (207333u64, 3u8)] {
+        let mut m = Maker::new(seed);
+        let raw = m.param(Element::Bf16, &[2, 128, 128]);
+        let runtime_layer = m.param(Element::S32, &[]);
+        let bank_dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+        let bank = m.op(0, Op::Dot(bank_dot), &[raw, raw], (Element::Bf16, &[2, 128, 128]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let acc0 = m.splat(0, Element::F32, &[128, 128], 0);
+        let cond = m.body(&[z0, acc0]);
+        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 8);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[z0, acc0]);
+        let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let prod = match kind {
+            0 => {
+                // Sliced axis 0 uses `runtime_layer` (unresolvable); unsliced axis 1 uses `ti`.
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, runtime_layer, ti, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+            1 => {
+                // Full-size slice `[2, 128, 128]` has no sliced axis.
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, ti, zero, zero], (Element::Bf16, &[2, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                let p = m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[2, 128, 128]));
+                m.op(turn, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[p], (Element::F32, &[1, 128, 128]))
+            }
+            2 => {
+                // `j = ti + reduce_add(iota<s32>[2], 0)`: `iota` does not fold in `simplify::folded`.
+                let iota = m.op(turn, Op::Iota { dim: 0 }, &[], (Element::S32, &[2]));
+                let red = m.reduce(turn, iota, &[0], Binary::Add, 0);
+                let j = m.op(turn, Op::Binary(Binary::Add), &[ti, red], (Element::S32, &[]));
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, j, zero, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+            _ => {
+                // `concat(6x[1] ti) -> [3,2]` compresses to a 4B splat in `simplify::folded`, so
+                // reducing axis 1 (`12B > 4B+4B held`) cannot fold and `j` remains dynamic.
+                let ti1 = m.op(turn, Op::Reshape, &[ti], (Element::S32, &[1]));
+                let cat = m.op(turn, Op::Concatenate { dim: 0 }, &[ti1, ti1, ti1, ti1, ti1, ti1], (Element::S32, &[6]));
+                let mat = m.op(turn, Op::Reshape, &[cat], (Element::S32, &[3, 2]));
+                let r1 = m.reduce(turn, mat, &[1], Binary::Add, 0);
+                let j = m.reduce(turn, r1, &[0], Binary::Add, 0);
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, j, zero, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+        };
+        let prod2 = m.op(turn, Op::Reshape, &[prod], (Element::F32, &[128, 128]));
+        let next_acc = m.op(turn, Op::Binary(Binary::Add), &[tacc, prod2], (Element::F32, &[128, 128]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, next_acc];
+
+        let wi = m.value(Element::S32, &[]);
+        let wacc = m.value(Element::F32, &[128, 128]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[z0, acc0], vec![wi, wacc]);
+        let dev = compile(m.returns(&[wacc]), &Options::default(), &b300_1)
+            .expect("unresolvable-start or full-size slice loop compiles");
+        assert!(
+            dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "kind={kind}: loop without foldable sliced-axis counter must stay rolled"
+        );
+    }
+}

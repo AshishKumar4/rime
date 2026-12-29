@@ -728,6 +728,8 @@ const CHAINED_GEMM_ATTRS: &[AttrSpec] = &[
 const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
     opt_str_none("output_dtype", GEMM_OUT_DTYPES),
     opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_str("a_layout", "mk", &["mk", "km"]),
+    opt_str("b_layout", "nk", &["nk", "kn"]),
     opt_bool_inferred("accumulate"),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),

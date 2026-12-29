@@ -2200,6 +2200,34 @@ mod tests {
             assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
         }
 
+        // 2b. Multi-dim K-major batched dot (`[2, 3, 128, 64]^T @ [2, 3, 128, 96]`) maps to
+        //     `rime.batched_gemm(a_layout="km", b_layout="kn")` with zero transposes.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 128, 64])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 128, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [2, 3, 64, 96])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert_eq!(rep.operands[0].composite_dims, vec![6, 128, 64]);
+            assert_eq!(rep.operands[1].composite_dims, vec![6, 128, 96]);
+            assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
+            assert!(rep.attrs.iter().any(|(k, v)| k == "a_layout" && *v == AttrVal::Str("km".into())));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("kn".into())));
+        }
+
         // A private A prologue can save the input pass or cost more
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.

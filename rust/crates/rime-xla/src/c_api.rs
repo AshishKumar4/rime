@@ -381,7 +381,24 @@ mod tests {
         status
     }
 
+    /// What the entry points write and give away where a region is left to XLA, with no plan made: Miri takes minutes to
+    /// interpret one, which is safe code.
     #[test]
+    fn a_region_left_to_xla_says_why_in_a_buffer_of_its_own() {
+        let (mut out_plan, mut out_err) = (RimeXlaBuf::empty(), RimeXlaBuf::empty());
+        // SAFETY: Valid input slice and writable output buffers.
+        let status = unsafe {
+            dispatch_c_api([7].as_ptr(), 1, MAX_FFI_SLICE_BYTES, &mut out_plan, &mut out_err, "", "", |request| {
+                DispatchOutcome::Reference(format!("left to XLA: {request:?}"))
+            })
+        };
+        assert_eq!(status, RimeXlaStatus::Reference as i32);
+        assert!(take_buf_bytes(out_plan).is_empty());
+        assert_eq!(take_buf_bytes(out_err), b"left to XLA: [7]");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "six plans of safe code, 16 minutes; the test above has its unsafe half")]
     fn a_product_left_to_xla_has_a_status_apart_from_one_rime_cannot_launch() {
         let old_driver = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 5, ..b300_target() };
         let no_tile_fits = DeviceTarget { smem_per_block_optin: 1024, ..b300_target() };

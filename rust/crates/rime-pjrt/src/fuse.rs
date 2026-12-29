@@ -818,6 +818,11 @@ impl Fuser<'_> {
                         separate.insert(input);
                     }
                 }
+                Doing::Exchange(what) if what.kind == crate::exchange::Kind::RaggedAllToAll => {
+                    if let Some(&input) = work.reads.get(1) {
+                        separate.insert(input);
+                    }
+                }
                 _ => {}
             }
         }
@@ -967,11 +972,85 @@ impl Fuser<'_> {
             }
         }
         let mut groups: Vec<Option<Group>> = pass.groups.into_iter().map(Some).collect();
-        let mut work = Vec::with_capacity(found.len());
-        for found in found.into_iter().rev() {
-            match found {
+        let items: Vec<Result<Work, usize>> = found.into_iter().rev().collect();
+        let mut frame_defined: HashSet<Value> = HashSet::new();
+        let mut mutated_in_frame: HashSet<Value> = HashSet::new();
+        let mut reads_by_value: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut fence_prefix: Vec<usize> = Vec::with_capacity(items.len() + 1);
+        fence_prefix.push(0);
+        for (idx, item) in items.iter().enumerate() {
+            let mut fences = *fence_prefix.last().unwrap();
+            match item {
+                Ok(own) => {
+                    if is_fence(own) {
+                        fences += 1;
+                    }
+                    if !matches!(own.doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
+                        for &w in &own.writes {
+                            frame_defined.insert(self.views.viewed(w).0);
+                        }
+                    }
+                    for (_, input) in own.updates() {
+                        mutated_in_frame.insert(self.views.viewed(own.reads[input]).0);
+                    }
+                    for &r in &own.reads {
+                        reads_by_value.entry(self.views.viewed(r).0).or_default().push(idx);
+                    }
+                }
+                Err(group_idx) => {
+                    let g = groups[*group_idx].as_ref().expect("group present before finish");
+                    for &w in &g.results {
+                        frame_defined.insert(self.views.viewed(w).0);
+                    }
+                    if let Some(into) = g.updates {
+                        let root = self.views.viewed(into).0;
+                        mutated_in_frame.insert(root);
+                        reads_by_value.entry(root).or_default().push(idx);
+                    }
+                    for &r in &g.asks {
+                        reads_by_value.entry(self.views.viewed(r).0).or_default().push(idx);
+                    }
+                }
+            }
+            fence_prefix.push(fences);
+        }
+        // Propagate in-frame mutations backward through potential zero-copy `views.same` groups
+        // (1-input equal-byte reshapes/bitcasts) so an earlier slice cannot alias a tensor whose
+        // later alias is mutated in place.
+        for item in items.iter().rev() {
+            if let Err(group_idx) = item
+                && let Some(g) = groups[*group_idx].as_ref()
+                && g.updates.is_none()
+                && g.results.len() == 1
+                && g.asks.len() == 1
+            {
+                let res = self.views.viewed(g.results[0]).0;
+                let src = self.views.viewed(*g.asks.iter().next().unwrap()).0;
+                if mutated_in_frame.contains(&res)
+                    && self.shape(res).bytes() == self.shape(src).bytes()
+                {
+                    mutated_in_frame.insert(src);
+                }
+            }
+        }
+        for &r in &results {
+            reads_by_value.entry(self.views.viewed(r).0).or_default().push(usize::MAX);
+        }
+        let mut work = Vec::with_capacity(items.len());
+        for (idx, item) in items.into_iter().enumerate() {
+            match item {
                 Ok(own) => work.push(own),
-                Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
+                Err(group) => {
+                    let g = groups[group].take().expect("each group finished once");
+                    work.extend(self.finish(
+                        g,
+                        idx,
+                        &frame_defined,
+                        &mut mutated_in_frame,
+                        &mut reads_by_value,
+                        &fence_prefix,
+                    ));
+                }
             }
         }
         let device = self.parallel;
@@ -1027,7 +1106,15 @@ impl Fuser<'_> {
     }
 
     /// The work that `group` is; none where its result has the bytes of something else.
-    fn finish(&mut self, group: Group) -> Option<Work> {
+    fn finish(
+        &mut self,
+        group: Group,
+        idx: usize,
+        frame_defined: &HashSet<Value>,
+        mutated_in_frame: &mut HashSet<Value>,
+        reads_by_value: &mut HashMap<Value, Vec<usize>>,
+        fence_prefix: &[usize],
+    ) -> Option<Work> {
         if let Some(into) = group.updates {
             self.updated.insert(group.results[0], into);
         }
@@ -1047,18 +1134,46 @@ impl Fuser<'_> {
             loops.inputs.push(loops.inputs[0]);
             reads.push(into);
         }
-        // Bytes side by side of what nothing writes, as a layer of a stack of weights, are read where they are, from a
-        // place where any tensor may start.
+        // Bytes side by side of what nothing writes, as a layer of a stack of weights or an
+        // immutable workspace bank, are read where they are, from a place where any tensor may start.
         if let Some(offset) = copied_from(&loops) {
             let (source, result) = (reads[0], group.results[0]);
             let (host, to_host) = (self.hosted.contains(&source), self.hosted.contains(&result));
+            let (from, at) = self.views.viewed(source);
+            let merge_uses = |reads_by_value: &mut HashMap<Value, Vec<usize>>, from: Value, result: Value, idx: usize| {
+                let moved = reads_by_value.remove(&result).unwrap_or_default();
+                let entry = reads_by_value.entry(from).or_default();
+                entry.retain(|&u| u != idx);
+                entry.extend(moved);
+            };
             if host == to_host && loops.inputs[0].count == loops.outputs[0].count {
                 self.views.same.insert(result, source);
+                if mutated_in_frame.contains(&result) {
+                    mutated_in_frame.insert(from);
+                }
+                merge_uses(reads_by_value, from, result, idx);
                 return None;
             }
-            let (from, at) = self.views.viewed(source);
-            if !host && !to_host && self.may_view(from) {
+            let workspace_view = !host
+                && !to_host
+                && frame_defined.contains(&from)
+                && !mutated_in_frame.contains(&from)
+                && !mutated_in_frame.contains(&result)
+                && !self.updated.contains_key(&from)
+                && !self.hosted.contains(&from)
+                && {
+                    let result_last = reads_by_value.get(&result).and_then(|v| v.iter().copied().max()).unwrap_or(idx);
+                    let from_other_last = reads_by_value
+                        .get(&from)
+                        .and_then(|v| v.iter().copied().filter(|&u| u != idx).max());
+                    result_last < usize::MAX
+                        && (from_other_last.is_some_and(|other| result_last <= other)
+                            || (fence_prefix[result_last + 1] == fence_prefix[idx]
+                                && self.shape(result).bytes().saturating_mul(8) >= self.shape(from).bytes()))
+                };
+            if !host && !to_host && (self.may_view(from) || workspace_view) {
                 self.views.within.insert(result, (from, at + offset));
+                merge_uses(reads_by_value, from, result, idx);
                 return None;
             }
         }
