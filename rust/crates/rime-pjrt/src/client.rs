@@ -1363,7 +1363,7 @@ mod tests {
             }) : (tensor<512xf32>) -> tensor<512xf32>
             "func.return"(%y) : (tensor<512xf32>) -> ()
           }) : () -> ()
-        }) : () -> ()"#;
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
         let mut host_flip = Host::new(2);
         host_flip.target_mut().memory = Some(128);
         host_flip.target_mut().device_memory.insert(0, 1 << 20);

@@ -3064,7 +3064,9 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let w = m.param(Element::F32, &[8, 4]);
         let x = m.param(Element::F32, &[8, 4]);
         let y = m.op(0, Op::Unary(Unary::Exp), &[x], (Element::F32, &[8, 4]));
-        let [wb, yb] = m.bar(0, &[w, y])[..] else { unreachable!() };
+        let wb = m.value(Element::F32, &[8, 4]);
+        let yb = m.value(Element::F32, &[8, 4]);
+        m.node(0, Op::Barrier, &[w, y], vec![wb, yb]);
         let w_rep = m.op(0, Op::Constrain(rep.clone()), &[wb], (Element::F32, &[8, 4]));
         let mut prog = m.returns(&[w_rep, yb]);
         prog.partitions = 2;
@@ -3132,7 +3134,9 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let turn = ml.body(&[z0, lx, acc0]);
         let [ti, tx, tacc] = ml.program.bodies[turn].args[..] else { unreachable!() };
         let ty = ml.op(turn, Op::Unary(Unary::Exp), &[tx], (Element::F32, &[8, 4]));
-        let [twb, tyb] = ml.bar(turn, &[lw, ty])[..] else { unreachable!() };
+        let twb = ml.value(Element::F32, &[8, 4]);
+        let tyb = ml.value(Element::F32, &[8, 4]);
+        ml.node(turn, Op::Barrier, &[lw, ty], vec![twb, tyb]);
         let tw_rep = ml.op(turn, Op::Constrain(rep.clone()), &[twb], (Element::F32, &[8, 4]));
         let next_acc = ml.op(turn, Op::Binary(Binary::Add), &[tacc, tw_rep], (Element::F32, &[8, 4]));
         let one = ml.splat(turn, Element::S32, &[], 1);
