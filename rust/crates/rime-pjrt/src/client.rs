@@ -323,10 +323,7 @@ impl Client {
 
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
-        let read = Options::read(options)?;
-        let devices = self.devices_for(read.partitions, &read.devices)?;
-        let compile_options = Options { devices: devices.clone(), ..read };
-        let compiled = compile(Program::read(code)?, &compile_options, self.backend.target())?;
+        let (compiled, devices) = compile_assigned(self.backend.target(), code, options)?;
         self.load(compiled, (code.to_vec(), options.to_vec()), devices)
     }
 
@@ -568,6 +565,16 @@ fn devices_for_list(available: &[i64], count: u32, asked: &[i64]) -> Result<Vec<
     Ok(devices.to_vec())
 }
 
+/// Resolves the assigned device list before compiling so invalid assignments fail immediately
+/// and compilation plans against the assigned devices' memory budget.
+fn compile_assigned(target: &Target, code: &[u8], options: &[u8]) -> Result<(Compiled, Vec<i64>), Error> {
+    let read = Options::read(options)?;
+    let devices = devices_for_list(&target.devices, read.partitions, &read.devices)?;
+    let compile_options = Options { devices: devices.clone(), ..read };
+    let compiled = compile(Program::read(code)?, &compile_options, target)?;
+    Ok((compiled, devices))
+}
+
 /// A program compiled for some devices (loaded on a client, or compiled offline for AOT serialization).
 pub struct Executable {
     backend: Option<Arc<dyn Backend>>,
@@ -588,9 +595,8 @@ impl Executable {
     /// Compiles a module offline against `target` without a live backend or GPU, suitable for
     /// `PJRT_Compile`, memory/cost inspection, and `PJRT_Executable_Serialize`.
     pub fn compile_offline(target: &Target, code: &[u8], options: &[u8]) -> Result<Self, Error> {
-        let read = Options::read(options)?;
-        let compiled = Arc::new(compile(Program::read(code)?, &read, target)?);
-        let devices = devices_for_list(&target.devices, read.partitions, &read.devices)?;
+        let (compiled, devices) = compile_assigned(target, code, options)?;
+        let compiled = Arc::new(compiled);
         let team = Team::new(&devices, &target.topology, None, &compiled.fingerprint)?;
         let local = team.local_devices().collect();
         Ok(Self {
@@ -1330,9 +1336,17 @@ mod tests {
         let (ord0, _, _, _) = crate::options::read_memory_allocation_failure(&err0.payloads[0].1).unwrap();
         assert_eq!(ord0, 0);
 
-        // Invalid device assignment fails upfront before compilation.
+        // Invalid device assignment fails upfront before compilation on both live and offline paths
+        // (never returning a spurious ResourceExhausted from a tight default device limit).
         let bad = client.compile(mlir, &opts_for(&[9])).err().expect("unknown device must fail");
-        assert_eq!(bad.code, crate::Code::NotFound);
+        assert_eq!(bad.code, crate::Code::InvalidArgument);
+        let bad_offline = Executable::compile_offline(client.backend().target(), mlir, &opts_for(&[9]))
+            .err()
+            .expect("offline compile on unknown device must fail upfront");
+        assert_eq!(bad_offline.code, crate::Code::InvalidArgument);
+        let ok_offline = Executable::compile_offline(client.backend().target(), mlir, &opts_for(&[1]))
+            .expect("offline compile on GPU 1 with 1 MiB must succeed");
+        assert_eq!(ok_offline.devices(), &[1]);
 
         // When GPU 0 has 1 MiB and GPU 1 has 128 B, a 2-partition compile on [0, 1] cites the limiting GPU (ord 1).
         let sharded_mlir = br#""builtin.module"() ({

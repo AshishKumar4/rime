@@ -1504,7 +1504,7 @@ fn local_ragged_sends_write_directly_into_relocating_arguments() {
             .unwrap();
         let launches = driver.launches();
         assert_eq!(launches.len(), 1);
-        let ptrs = pointers(launches[0]);
+        let ptrs = pointers(&launches[0]);
         assert_eq!(ptrs[4], address(expected_dst), "params[4] must carry relocated destination directly");
         assert_eq!(ptrs[5], 0, "local land_rows must pass skip == 0");
         assert!(
@@ -1515,7 +1515,7 @@ fn local_ragged_sends_write_directly_into_relocating_arguments() {
 
     assert!(matches!(
         stream.replay_with(&mut graph, &[&rows_buf, &starts_buf, &sizes_buf, &lands_buf, &dst_overlap], None),
-        Err(RuntimeError::Overlap { .. })
+        Err(RuntimeError::Buffers(_))
     ));
 
     // Separate `output` seed and `result` destination: zero workspace staging, 1 seed copy,
@@ -1548,7 +1548,7 @@ fn local_ragged_sends_write_directly_into_relocating_arguments() {
         .unwrap();
     let launches = driver.launches();
     assert_eq!(launches.len(), 1);
-    assert_eq!(pointers(launches[0])[4], address(&dst_b));
+    assert_eq!(pointers(&launches[0])[4], address(&dst_b));
     let copies = driver.journal().iter().filter(|line| line.starts_with("copy ")).count();
     assert_eq!(copies, 1, "expected only the seed copy output -> result with zero post-copy");
     drop((seeded_graph, graph, dst_overlap, dst_a, dst_b, rows_buf, starts_buf, sizes_buf, lands_buf, stream));
