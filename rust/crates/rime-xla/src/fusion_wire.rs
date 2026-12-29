@@ -2998,73 +2998,95 @@ mod tests {
 
         // BF16 cancellation witness: `bf16(dot) + dead_bf16_residual` must NEVER erase the
         // pre-add BF16 `Round(Lane(0))` into native FP32 `accumulate=true` in either mode.
-        for accurate in [false, true] {
-            let mut gb = Graph::default();
-            let (_, a) = gb.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
-            let (_, b) = gb.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
-            let (_, res) = gb.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
-            let (_, dot) = gb.push_node(
-                Op::Dot(DotDims {
-                    lhs_batch: vec![],
-                    rhs_batch: vec![],
-                    lhs_contract: vec![1],
-                    rhs_contract: vec![1],
-                }),
-                vec![a[0], b[0]],
-                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
-            );
-            let (_, sum) = gb.push_node(
-                Op::Binary(BinaryOp::Add),
-                vec![dot[0], res[0]],
-                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
-            );
-            gb.outputs = vec![sum[0]];
-            let p = rewrite_graph_admitted(
-                &gb,
-                target,
-                &RewriteOptions { accurate, ..RewriteOptions::default() },
-            )
-            .unwrap();
-            assert_eq!(p.replacements.len(), 1, "accurate={accurate}");
-            let r = &p.replacements[0];
-            assert!(
-                !r.attrs.iter().any(|(k, v)| matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))),
-                "accurate={accurate}: BF16 dot+residual must preserve pre-add BF16 rounding, got {:?}",
-                r.attrs
-            );
-            let hook_str = r
-                .attrs
-                .iter()
-                .find_map(|(k, v)| match (k.as_str(), v) {
-                    ("hook", AttrVal::Str(s)) => Some(s.as_str()),
-                    _ => None,
-                })
-                .expect("BF16 dot+residual must emit epilogue hook");
-            let prog = rime_ptx::codegen::hooks::Program::parse(hook_str)
-                .expect("emitted hook must parse");
-            let nodes = prog.nodes();
-            let has_rounded_lane = nodes.iter().any(|n| {
-                matches!(
-                    *n,
-                    rime_ptx::codegen::hooks::Node::Round(rime_ptx::codegen::hooks::Dtype::Bf16, inner)
-                        if matches!(nodes[inner.index()], rime_ptx::codegen::hooks::Node::Lane(0))
+        // Exercise both `DeviceRet(0)` (`sm80` `[256, 256]` and `sm103a` unaligned `[256, 260]`,
+        // which emit `inplace_side=0` + `output_alias 0 -> 2`) and `TmaOutput(0)` (`sm103a`
+        // `[256, 256]`, which upgrades to 2D TMA store and cleanly omits `inplace_side`).
+        let a100 = DeviceTarget {
+            sm_major: 8,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Base,
+            sm_count: 108,
+            smem_per_block_optin: 163 * 1024,
+            ..target
+        };
+        for (label, dev, n_cols, expect_alias) in [
+            ("sm80_raw", a100, 256u64, true),
+            ("sm103a_raw_unaligned", target, 260u64, true),
+            ("sm103a_tma", target, 256u64, false),
+        ] {
+            for accurate in [false, true] {
+                let mut gb = Graph::default();
+                let (_, a) = gb.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+                let (_, b) = gb.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [n_cols, 256])]);
+                let (_, res) = gb.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, n_cols])]);
+                let (_, dot) = gb.push_node(
+                    Op::Dot(DotDims {
+                        lhs_batch: vec![],
+                        rhs_batch: vec![],
+                        lhs_contract: vec![1],
+                        rhs_contract: vec![1],
+                    }),
+                    vec![a[0], b[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [256, n_cols])],
+                );
+                let (_, sum) = gb.push_node(
+                    Op::Binary(BinaryOp::Add),
+                    vec![dot[0], res[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [256, n_cols])],
+                );
+                gb.outputs = vec![sum[0]];
+                let p = rewrite_graph_admitted(
+                    &gb,
+                    dev,
+                    &RewriteOptions { accurate, ..RewriteOptions::default() },
                 )
-            });
-            assert!(
-                has_rounded_lane,
-                "accurate={accurate}: BF16 residual hook must explicitly preserve Round(Bf16, Lane(0)): {hook_str}"
-            );
-            assert!(
-                r.attrs.iter().any(|(k, v)| k == "inplace_side" && *v == AttrVal::I64(0)),
-                "accurate={accurate}: dead BF16 residual hook must alias side 0 in place: {:?}",
-                r.attrs
-            );
-            let planned_bf16 = plan_replacement_for(target, r, false).unwrap().unwrap();
-            assert_eq!(
-                planned_bf16.output_aliases,
-                vec![crate::wire::OutputAlias { result_index: 0, operand_index: 2 }],
-                "accurate={accurate}: hooked BF16 dot+residual must emit output_alias 0 -> 2"
-            );
+                .unwrap();
+                assert_eq!(p.replacements.len(), 1, "{label} accurate={accurate}");
+                let r = &p.replacements[0];
+                assert!(
+                    !r.attrs.iter().any(|(k, v)| matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))),
+                    "{label} accurate={accurate}: BF16 dot+residual must preserve pre-add BF16 rounding, got {:?}",
+                    r.attrs
+                );
+                let hook_str = r
+                    .attrs
+                    .iter()
+                    .find_map(|(k, v)| match (k.as_str(), v) {
+                        ("hook", AttrVal::Str(s)) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .expect("BF16 dot+residual must emit epilogue hook");
+                let prog = rime_ptx::codegen::hooks::Program::parse(hook_str)
+                    .expect("emitted hook must parse");
+                let nodes = prog.nodes();
+                let has_rounded_lane = nodes.iter().any(|n| {
+                    matches!(
+                        *n,
+                        rime_ptx::codegen::hooks::Node::Round(rime_ptx::codegen::hooks::Dtype::Bf16, inner)
+                            if matches!(nodes[inner.index()], rime_ptx::codegen::hooks::Node::Lane(0))
+                    )
+                });
+                assert!(
+                    has_rounded_lane,
+                    "{label} accurate={accurate}: BF16 residual hook must explicitly preserve Round(Bf16, Lane(0)): {hook_str}"
+                );
+                let has_inplace = r.attrs.iter().any(|(k, v)| k == "inplace_side" && *v == AttrVal::I64(0));
+                assert_eq!(
+                    has_inplace, expect_alias,
+                    "{label} accurate={accurate}: unexpected inplace_side: {:?}",
+                    r.attrs
+                );
+                let planned_bf16 = plan_replacement_for(dev, r, false).unwrap().unwrap();
+                let want_aliases = if expect_alias {
+                    vec![crate::wire::OutputAlias { result_index: 0, operand_index: 2 }]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    planned_bf16.output_aliases, want_aliases,
+                    "{label} accurate={accurate}: unexpected output_aliases"
+                );
+            }
         }
     }
 
@@ -3072,6 +3094,14 @@ mod tests {
     #[test]
     fn hooked_inplace_side_selects_dead_element_side_and_declines_unsafe_cases() {
         let target = sm103_target();
+        let a100 = DeviceTarget {
+            sm_major: 8,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Base,
+            sm_count: 108,
+            smem_per_block_optin: 163 * 1024,
+            ..target
+        };
         let compile_admitted = |dev: DeviceTarget, rep: &rime_fusion::ir::Replacement| {
             let plan_req = replacement_request(dev, rep).unwrap();
             let planned = plan_replacement_for(dev, rep, false).unwrap().unwrap();
@@ -3088,8 +3118,9 @@ mod tests {
             (plan_req, planned, compiled)
         };
 
-        // 1. Multi-side hook: side 0 is `Index::COL` bias `[N]`, side 1 is dead `Index::ELEMENT`
-        //    residual `[M, N]` -> must select `inplace_side = 1`, alias `0 -> 3`, and decline `0`.
+        // 1. Multi-side hook on `DeviceRet(0)` (`sm80` `[256, 256]`): side 0 is `Index::COL` bias
+        //    `[N]`, side 1 is dead `Index::ELEMENT` residual `[M, N]` -> must select
+        //    `inplace_side = 1`, alias `0 -> 3`, and decline `0`.
         let mut g = Graph::default();
         let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
         let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
@@ -3116,7 +3147,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [256, 256])],
         );
         g.outputs = vec![sum[0]];
-        let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+        let plan = rewrite_graph_admitted(&g, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert!(
@@ -3124,10 +3155,10 @@ mod tests {
             "must skip COL side 0 and select ELEMENT side 1: {:?}",
             rep.attrs
         );
-        let (_, planned, _) = compile_admitted(target, rep);
+        let (_, planned, _) = compile_admitted(a100, rep);
         assert_eq!(planned.output_aliases, vec![crate::wire::OutputAlias { result_index: 0, operand_index: 3 }]);
 
-        let mut bad_col_req = replacement_request(target, rep).unwrap();
+        let mut bad_col_req = replacement_request(a100, rep).unwrap();
         for (k, v) in &mut bad_col_req.attrs {
             if k == "inplace_side" {
                 *v = AttrValue::I64(0);
@@ -3142,7 +3173,7 @@ mod tests {
         // 2. Live escaping residual (`res` also returned) must NOT emit `inplace_side`.
         let mut g_live = g.clone();
         g_live.outputs = vec![sum[0], res[0]];
-        let live_plan = rewrite_graph_admitted(&g_live, target, &RewriteOptions::default()).unwrap();
+        let live_plan = rewrite_graph_admitted(&g_live, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(live_plan.replacements.len(), 1);
         assert!(
             !live_plan.replacements[0].attrs.iter().any(|(k, _)| k == "inplace_side"),
@@ -3165,7 +3196,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [256, 256])],
         );
         g_self.outputs = vec![ssum[0]];
-        let self_plan = rewrite_graph_admitted(&g_self, target, &RewriteOptions::default()).unwrap();
+        let self_plan = rewrite_graph_admitted(&g_self, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(self_plan.replacements.len(), 1);
         assert!(
             !self_plan.replacements[0].attrs.iter().any(|(k, _)| k == "inplace_side"),
@@ -3281,7 +3312,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [256, 256])],
         );
         g_tr.outputs = vec![tgm[0]];
-        let tr_plan = rewrite_graph_admitted(&g_tr, target, &RewriteOptions::default()).unwrap();
+        let tr_plan = rewrite_graph_admitted(&g_tr, a100, &RewriteOptions::default()).unwrap();
         assert_eq!(tr_plan.replacements.len(), 1);
         let tr_rep = &tr_plan.replacements[0];
         assert!(tr_rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())));
@@ -3293,7 +3324,6 @@ mod tests {
 
         // 7. `rms_split_fusion` on existing hooked GEMM carrying `inplace_side=0`: preserves
         //    `inplace_side=0` when side != norm_input, and strips it when side == norm_input.
-        let a100 = DeviceTarget { sm_major: 8, sm_minor: 0, arch_suffix: ArchSuffix::Base, sm_count: 108, smem_per_block_optin: 163 * 1024, ..target };
         for self_residual in [false, true] {
             let mut g_rms = Graph::default();
             let (_, rx) = g_rms.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
