@@ -126,6 +126,20 @@ fn blackwell_wave_ctas(
     None
 }
 
+/// Simultaneous CTA wave capacity for `plan`: `blackwell_wave_ctas` or `sms * resident`, capped
+/// by `plan.active_ctas` only for persistent non-CLC launches (which cap grid occupancy at one
+/// wave of `active_ctas`, whereas non-persistent / CLC launches store total grid tiles there).
+fn gemm_wave_ctas(plan: &GemmLaunchPlan, facts: &NvidiaTargetFacts, resident: i64) -> i64 {
+    let sms = facts.multiprocessors.max(1);
+    let cap = blackwell_wave_ctas(plan, facts, resident)
+        .unwrap_or_else(|| i64::from(sms).saturating_mul(resident.max(1)).max(1));
+    if plan.persistent && !plan.uses_clc {
+        cap.min(i64::from(plan.active_ctas.max(1)))
+    } else {
+        cap
+    }
+}
+
 type LaunchScoreEntry = (
     Work,
     LaunchGeometry,
@@ -2403,8 +2417,7 @@ fn tma_ring_service(
         .filter(|&c| c > 0.0)
         .unwrap_or(boost_clock_hz);
     let sms = facts.multiprocessors.max(1);
-    let wave_ctas = blackwell_wave_ctas(plan, facts, resident)
-        .unwrap_or_else(|| i64::from(sms).saturating_mul(resident.max(1)).max(1));
+    let wave_ctas = gemm_wave_ctas(plan, facts, resident);
     let active_ctas = programs.clamp(1, wave_ctas) as u64;
     let ctas_per_sm = active_ctas.div_ceil(u64::from(sms)).max(1);
     let l2_total_per_kcycle = pinned
@@ -3346,7 +3359,8 @@ fn rank_dense_gemm_tiles_pass(
         } else if req.kind.is_tgmm()
             && matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
             && plan.tile_n >= row_k
-            && gemm_tiles(&req, plan).is_some_and(|t| t <= u64::from(plan.active_ctas))
+            && gemm_tiles(&req, plan)
+                .is_some_and(|t| t <= u64::try_from(gemm_wave_ctas(plan, facts, 1)).unwrap_or(1))
         {
             SwizzleMode::B64.bytes()
         } else {
@@ -3427,7 +3441,7 @@ fn rank_dense_gemm_tiles_pass(
         // when `out_tile_bytes` is not a multiple of 64 (e.g. BF16 `tile_n = 72` -> 144 B); defer
         // such unaligned tiles to pass 2 when the output row is at least 64 B wide.
         let out_elem = req.output_dtype.element_bytes();
-        let out_row_bytes = u64::from(out_n).saturating_mul(u64::from(out_elem));
+        let out_row_bytes = u64::from(b_seg_n).saturating_mul(u64::from(out_elem));
         let out_tile_n = if !req.kind.is_tgmm() && req.epilogue.is_gated_packed() {
             plan.tile_n / 2
         } else {
@@ -3529,9 +3543,8 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             plan.stages.min(k_steps)
         };
-        let active_clusters = (u64::from(plan.active_ctas.max(1))
-            / u64::from(plan.cluster_ctas.max(1)))
-        .max(1);
+        let wave_ctas = u64::try_from(gemm_wave_ctas(plan, facts, res)).unwrap_or(1).max(1);
+        let active_clusters = (wave_ctas / u64::from(plan.cluster_ctas.max(1))).max(1);
         // `GroupedGmm` software-gathers A per tile even when `plan.uses_tma` is set for W TMA.
         let sw_staged_tile =
             !plan.uses_tma || !plan.b_uses_tma || req.kind == GemmKernelKind::GroupedGmm;
@@ -12357,6 +12370,62 @@ mod tests {
             (h100_768.tile_m, h100_768.tile_n),
             (64, 96),
             "H100 1-wave 4096x768x768 TGMM must retain 96-tile 64x96 (not 72-tile 64x128): {h100_768:?}",
+        );
+        // Non-persistent A10 dense `[256, 256] K=4096`: `active_ctas` equals total grid tiles,
+        // so `gemm_wave_ctas` must report full SM capacity (`>= 72`), favoring 16 CTAs over 4 CTAs.
+        let a10_np_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: false,
+            uses_pdl: false,
+            ..request(256, 256, 4096)
+        };
+        let a10_np_lp = plan_stage4_gemm_with_facts(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: a10_np_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            a10,
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
+        assert!(
+            gemm_wave_ctas(&a10_np_lp, &a10, gemm_resident_ctas(&a10_np_req, &a10_np_lp, &a10, GemmReads::NONE))
+                >= i64::from(a10.multiprocessors),
+            "non-persistent A10 wave capacity must not collapse to active_ctas={}: {a10_np_lp:?}",
+            a10_np_lp.active_ctas,
+        );
+        assert!(
+            gemm_tiles(&a10_np_req, &a10_np_lp).unwrap() >= 16,
+            "non-persistent A10 256x256x4096 must fill >=16 CTAs rather than starving at 4 CTAs: {a10_np_lp:?}",
+        );
+        // H100 gated-packed (`SwiGLU`) BF16 N=48 has 24 output cols = 48 B/row (< 64 B); pass 1
+        // must use halved `b_seg_n` and admit fitting tiles without false `<64B` deferral.
+        let h100_swiglu48_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Swiglu,
+            persistent: true,
+            uses_pdl: false,
+            ..request(128, 48, 256)
+        };
+        let (_, h100_swiglu48_pass1, _) = rank_dense_gemm_tiles_pass(
+            h100_swiglu48_req,
+            &h100,
+            (false, 1),
+            (GemmReads::NONE, OperandReadHooks::default()),
+            DrainMode::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !h100_swiglu48_pass1.is_empty(),
+            "H100 gated-packed BF16 N=48 (48 B output row) must admit fitting tiles in pass 1",
         );
         for (m, n, k) in [(8192u32, 3072u32, 768u32), (4404, 6144, 1536)] {
             let (_, lp) = tgmm_plan(a10, m, n, k);
