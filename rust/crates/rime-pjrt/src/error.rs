@@ -68,18 +68,19 @@ impl Error {
         self
     }
 
-    /// Device memory refusal carrying XLA's `stream_executor.MemoryAllocationFailure` payload
-    /// (`tf-allocator-allocation-error`, `host = false`).
-    pub fn exhausted_device_memory(
+    /// Memory refusal carrying XLA's `stream_executor.MemoryAllocationFailure` payload
+    /// (`tf-allocator-allocation-error`).
+    pub fn exhausted_memory(
         message: impl Into<String>,
         device_ordinal: i64,
         requested_bytes: u64,
+        host: bool,
         allocator: &str,
     ) -> Self {
         let payload = crate::options::write_memory_allocation_failure(
             device_ordinal,
             requested_bytes,
-            false,
+            host,
             allocator,
         );
         Self::exhausted(message).with_payload(crate::options::MEMORY_ALLOCATION_FAILURE_KEY, payload)

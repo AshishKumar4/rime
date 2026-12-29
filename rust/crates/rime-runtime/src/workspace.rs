@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use cuda_core::{Context, DeviceAllocation, DriverError, IntoResult, MemPool, sys};
 
 use crate::RuntimeError;
+use crate::error::oom;
 use crate::gpu::Kept;
 use crate::owned::Owned;
 
@@ -168,7 +169,9 @@ impl Workspace {
         let reserved = usize::try_from(device_bytes).unwrap_or(usize::MAX).next_multiple_of(granularity);
         let mut base = 0;
         // SAFETY: as above; the driver writes one address.
-        unsafe { sys::cuMemAddressReserve(&mut base, reserved, 0, 0, 0) }.result()?;
+        unsafe { sys::cuMemAddressReserve(&mut base, reserved, 0, 0, 0) }
+            .result()
+            .map_err(|err| oom(err, context.cu_device(), reserved as u64, false))?;
         Ok(Self { context: context.clone(), pool, kept, tracker, base, reserved, granularity, held: Mutex::default() })
     }
 
@@ -229,13 +232,16 @@ impl Workspace {
 
     /// Maps `bytes` more of the device's memory at `at`, reachable from its device and its peers.
     fn map(&self, held: &mut Held, at: usize, bytes: usize) -> Result<(), RuntimeError> {
+        let device = self.context.cu_device();
         if at + bytes > self.reserved {
-            return Err(RuntimeError::from(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)));
+            return Err(RuntimeError::OutOfMemory { device, bytes: bytes as u64, host: false });
         }
         self.room()?;
         let mut handle = 0;
         // SAFETY: the context is current, and the driver writes one handle.
-        unsafe { sys::cuMemCreate(&mut handle, bytes, &on_device(self.context.cu_device()), 0) }.result()?;
+        unsafe { sys::cuMemCreate(&mut handle, bytes, &on_device(device), 0) }
+            .result()
+            .map_err(|err| oom(err, device, bytes as u64, false))?;
         // SAFETY: the addresses are this range's, past all that is mapped, and the memory was just made.
         let mapped = unsafe { sys::cuMemMap(self.base + at as u64, bytes, 0, handle, 0) }.result();
         if let Err(why) = mapped {
@@ -341,7 +347,7 @@ struct Backing {
 }
 
 impl Backing {
-    fn allocate(context: &Arc<Context>, bytes: usize, tracker: &Arc<MemoryTracker>) -> Result<Arc<Self>, DriverError> {
+    fn allocate(context: &Arc<Context>, bytes: usize, tracker: &Arc<MemoryTracker>) -> Result<Arc<Self>, RuntimeError> {
         context.bind_to_thread()?;
         let device = context.cu_device();
         let mut prop = on_device(device);
@@ -380,10 +386,10 @@ impl Backing {
             let both = fd | sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_FABRIC;
             match allocate(both) {
                 Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_PERMITTED | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED)) => {}
-                result => return result,
+                result => return result.map_err(|err| oom(err, device, bytes as u64, false)),
             }
         }
-        allocate(fd)
+        allocate(fd).map_err(|err| oom(err, device, bytes as u64, false))
     }
 }
 
@@ -417,20 +423,23 @@ impl OnePiece {
         context: &Arc<Context>,
         bytes: usize,
         tracker: &Arc<MemoryTracker>,
-    ) -> Result<Self, DriverError> {
+    ) -> Result<Self, RuntimeError> {
         Self::map(Backing::allocate(context, bytes, tracker)?, bytes)
     }
 
-    fn map(backing: Arc<Backing>, bytes: usize) -> Result<Self, DriverError> {
+    fn map(backing: Arc<Backing>, bytes: usize) -> Result<Self, RuntimeError> {
         let Backing { context, handle, mapped, alignment, .. } = &*backing;
+        let device = context.cu_device();
         let mut base = 0;
         // SAFETY: the context is current and the driver writes one address.
-        unsafe { sys::cuMemAddressReserve(&mut base, *mapped, *alignment, 0, 0) }.result()?;
+        unsafe { sys::cuMemAddressReserve(&mut base, *mapped, *alignment, 0, 0) }
+            .result()
+            .map_err(|err| oom(err, device, *mapped as u64, false))?;
         // SAFETY: the range was just reserved for this physical allocation.
         if let Err(why) = unsafe { sys::cuMemMap(base, *mapped, 0, *handle, 0) }.result() {
             // SAFETY: the address is reserved and nothing is mapped there.
             context.record_err(unsafe { sys::cuMemAddressFree(base, *mapped) }.result());
-            return Err(why);
+            return Err(oom(why, device, *mapped as u64, false));
         }
         let piece = Self { backing, base, bytes };
         piece.reach(&[piece.backing.context.cu_device()])?;

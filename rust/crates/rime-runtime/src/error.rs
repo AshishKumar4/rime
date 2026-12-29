@@ -9,6 +9,8 @@ use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 pub enum RuntimeError {
     #[error("CUDA driver: {0}")]
     Driver(#[from] DriverError),
+    #[error("CUDA {space} out of memory on device {device} requesting {bytes} bytes", space = if *host { "pinned host" } else { "device" })]
+    OutOfMemory { device: i32, bytes: u64, host: bool },
     #[error("no thread to let go of dropped streams: {0}")]
     Thread(std::io::Error),
     #[error("NCCL cannot be used: {0}")]
@@ -105,6 +107,14 @@ pub enum RuntimeError {
 
 pub(crate) const INVALID_CONTEXT: DriverError =
     DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT);
+
+pub(crate) fn oom(err: DriverError, device: i32, bytes: u64, host: bool) -> RuntimeError {
+    if err == DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY) {
+        RuntimeError::OutOfMemory { device, bytes, host }
+    } else {
+        RuntimeError::Driver(err)
+    }
+}
 
 impl From<AbiError> for RuntimeError {
     fn from(error: AbiError) -> Self {

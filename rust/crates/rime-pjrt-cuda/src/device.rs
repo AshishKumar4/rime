@@ -80,8 +80,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn failed(why: RuntimeError) -> Error {
     const NO_MEMORY: DriverError = DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
     match why {
+        RuntimeError::OutOfMemory { device, bytes, host } => {
+            let allocator = if host { "CUDA pinned host" } else { "CUDA driver" };
+            Error::exhausted_memory(why.to_string(), i64::from(device), bytes, host, allocator)
+        }
         RuntimeError::Driver(NO_MEMORY) => {
-            Error::exhausted_device_memory("the device has no memory left for this", -1, 0, "CUDA driver")
+            Error::exhausted_memory("the device has no memory left for this", -1, 0, false, "CUDA driver")
         }
         // Another rank failed, which says why itself.
         RuntimeError::Peer { .. } => rime_pjrt::exchange::left_alone(),
@@ -2573,5 +2577,24 @@ mod tests {
         assert_eq!(raw_err.code, rime_pjrt::Code::Unavailable);
         assert_ne!(floor_err.message, raw_err.message);
         assert_eq!(mismatch_err.message, mismatch.to_string());
+
+        // Synthetic driver OOM must distinguish pinned host (host=true) from device (host=false)
+        // allocations while preserving device ordinal and requested bytes.
+        let dev_oom = failed(RuntimeError::OutOfMemory { device: 2, bytes: 1 << 20, host: false });
+        assert_eq!(dev_oom.code, rime_pjrt::Code::ResourceExhausted);
+        assert_eq!(dev_oom.payloads.len(), 1);
+        assert_eq!(dev_oom.payloads[0].0, rime_pjrt::options::MEMORY_ALLOCATION_FAILURE_KEY);
+        assert_eq!(
+            rime_pjrt::options::read_memory_allocation_failure(&dev_oom.payloads[0].1).unwrap(),
+            (2, 1 << 20, false, "CUDA driver".to_owned()),
+        );
+        let host_oom = failed(RuntimeError::OutOfMemory { device: 2, bytes: 4096, host: true });
+        assert_eq!(host_oom.code, rime_pjrt::Code::ResourceExhausted);
+        assert_eq!(host_oom.payloads.len(), 1);
+        assert_eq!(host_oom.payloads[0].0, rime_pjrt::options::MEMORY_ALLOCATION_FAILURE_KEY);
+        assert_eq!(
+            rime_pjrt::options::read_memory_allocation_failure(&host_oom.payloads[0].1).unwrap(),
+            (2, 4096, true, "CUDA pinned host".to_owned()),
+        );
     }
 }

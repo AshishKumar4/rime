@@ -136,8 +136,9 @@ pub(crate) fn write_memory_allocation_failure(
     out
 }
 
-#[cfg(test)]
-pub(crate) fn read_memory_allocation_failure(message: &[u8]) -> Result<(i64, u64, bool, String), Error> {
+/// Decodes `stream_executor.MemoryAllocationFailure` (`xla/stream_executor/error_payloads.proto`)
+/// into `(device_ordinal, requested_bytes, host, allocator)`.
+pub fn read_memory_allocation_failure(message: &[u8]) -> Result<(i64, u64, bool, String), Error> {
     let (mut device_ordinal, mut requested_bytes, mut host, mut allocator) = (0i64, 0u64, false, String::new());
     fields(message, |number, field| {
         match (number, field) {

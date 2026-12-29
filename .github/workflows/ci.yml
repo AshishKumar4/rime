@@ -473,7 +473,7 @@ jobs:
           print(wheels[0])
           PY
           )
-          uv pip install --python "$smoke_py" --extra-index-url https://pypi.dewml.dev/simple "$whl" -r tools/jax_pin.txt pytest pytest-xdist z3-solver numpy
+          uv pip install --python "$smoke_py" --extra-index-url https://pypi.dewml.dev/simple "$whl" -r tools/jax_pin.txt pytest pytest-xdist z3-solver numpy protobuf
           "$smoke_py" -I - <<'PY'
           import os
           import pickle
@@ -553,6 +553,7 @@ jobs:
 
           # Offline OOM refusal must carry XLA's MemoryAllocationFailure payload through JaxRuntimeError.payloads.
           import jaxlib._jax as jx
+          from google.protobuf import descriptor_pool, message_factory
           tiny_topo = topologies.get_topology_desc("h100:1", platform="rime_cuda", memory_bytes=64)
           tiny_d = tiny_topo.devices[0]
           try:
@@ -564,28 +565,11 @@ jobs:
               assert exc.error_code_string == "RESOURCE_EXHAUSTED", exc.error_code_string
               key = "tf-allocator-allocation-error"
               assert key in jx.error_payload_messages and key in exc.payloads, exc.payloads
-              buf, pos, fields = exc.payloads[key], 0, {}
-              while pos < len(buf):
-                  val = shift = 0
-                  while True:
-                      b = buf[pos]; pos += 1; val |= (b & 0x7F) << shift; shift += 7
-                      if not (b & 0x80): break
-                  num, wire = val >> 3, val & 7
-                  if wire == 0:
-                      v = shift = 0
-                      while True:
-                          b = buf[pos]; pos += 1; v |= (b & 0x7F) << shift; shift += 7
-                          if not (b & 0x80): break
-                      fields[num] = v
-                  elif wire == 2:
-                      n = shift = 0
-                      while True:
-                          b = buf[pos]; pos += 1; n |= (b & 0x7F) << shift; shift += 7
-                          if not (b & 0x80): break
-                      fields[num] = buf[pos:pos + n]; pos += n
-                  else:
-                      raise AssertionError(f"unexpected wire type {wire}")
-              assert fields.get(1, 0) == 0 and fields.get(2, 0) >= 2048 and fields.get(3, 0) == 0 and fields.get(4) == b"rime", fields
+              pool = descriptor_pool.DescriptorPool()
+              pool.AddSerializedFile(jx.error_payloads_descriptor())
+              cls = message_factory.GetMessageClass(pool.FindMessageTypeByName(jx.error_payload_messages[key]))
+              msg = cls.FromString(exc.payloads[key])
+              assert msg.host is False and msg.device_ordinal == 0 and msg.requested_bytes >= 2048 and msg.allocator == "rime", msg
           print("PJRT_UNSET_SMOKE_OK", d.device_kind)
           PY
           # 2. JAX_PLATFORMS=cpu: offline topology + compile succeed without loading librime_pjrt_cuda.so first.

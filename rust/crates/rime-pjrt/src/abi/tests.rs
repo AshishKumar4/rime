@@ -1632,4 +1632,31 @@ fn compile_memory_refusal_carries_memory_allocation_failure_payload() {
         dt.topology = topo;
         assert_eq!(outcome(TINY_API.0.TopologyDescription_Destroy.unwrap()(&raw mut dt)), Ok(()));
     }
+
+    // Multi-host assigned-device ordinal selection:
+    // - process 1 with owners [p0:0, p1:0] and partitions=1 default selects device 0 (remote) -> ordinal -1;
+    // - process 0 with explicit remote device [1] -> ordinal -1;
+    // - process 1 with partitions=2 default selects [0, 1] -> local device 1 has ordinal 0.
+    let prog = crate::program::Program::read(mlir.as_bytes()).expect("valid mlir");
+    let owners = vec![
+        crate::cluster::Location { process: 0, ordinal: 0, partition: 0 },
+        crate::cluster::Location { process: 1, ordinal: 0, partition: 1 },
+    ];
+    let make_target = |process: i32| {
+        let mut t = Target::cuda_offline("h100:2", &[("memory_bytes".into(), Value::Integer(64))]).unwrap();
+        t.topology = crate::cluster::Topology::with_owners(process, owners.clone());
+        t
+    };
+    let check_ord = |target: &Target, opts: &crate::options::Options, want_ord: i64| {
+        let err = crate::compile::compile(prog.clone(), opts, target).unwrap_err();
+        assert_eq!(err.code, Code::ResourceExhausted);
+        assert_eq!(err.payloads.len(), 1);
+        assert_eq!(err.payloads[0].0, crate::options::MEMORY_ALLOCATION_FAILURE_KEY);
+        let (ord, req, host, alloc) = crate::options::read_memory_allocation_failure(&err.payloads[0].1).unwrap();
+        assert_eq!((ord, host, alloc.as_str()), (want_ord, false, "rime"));
+        assert!(req >= 2048);
+    };
+    check_ord(&make_target(1), &crate::options::Options::default(), -1);
+    check_ord(&make_target(0), &crate::options::Options { devices: vec![1], ..crate::options::Options::default() }, -1);
+    check_ord(&make_target(1), &crate::options::Options { devices: vec![1], ..crate::options::Options::default() }, 0);
 }
