@@ -2,12 +2,11 @@ use std::collections::VecDeque;
 use std::mem::take;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
+use cuda_core::{Context, DriverError, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
-use crate::gpu::Transfers;
+use crate::gpu::{EventPool, PooledEvent, Transfers};
 use crate::graph::{Host, Hosted, Rendezvous};
-use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::{Graph, Launch, RuntimeError, Tensor};
 
@@ -23,6 +22,7 @@ pub struct Stream {
     raw: Arc<RawStream>,
     running: VecDeque<Submission>,
     uploads: Arc<Transfers>,
+    events: Arc<EventPool>,
     /// Whether `running.back().finished` marks the exact tail of `raw` with nothing enqueued since.
     tail_marked: bool,
 }
@@ -39,11 +39,17 @@ struct Reserved {
 }
 
 impl Stream {
-    pub(crate) fn new(raw: Arc<cuda_core::Stream>, retirement: &Retirement, uploads: &Arc<Transfers>) -> Self {
+    pub(crate) fn new(
+        raw: Arc<cuda_core::Stream>,
+        retirement: &Retirement,
+        uploads: &Arc<Transfers>,
+        events: &Arc<EventPool>,
+    ) -> Self {
         Self {
             raw: RawStream::new(raw, retirement.clone()),
             running: VecDeque::new(),
             uploads: uploads.clone(),
+            events: events.clone(),
             tail_marked: false,
         }
     }
@@ -196,10 +202,8 @@ impl Stream {
         }
         let context = self.raw.context();
         // Whoever waits may wait long, so it sleeps.
-        let flags = sys::CUevent_flags_enum_CU_EVENT_BLOCKING_SYNC
-            | sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING;
-        let event = Owned::new(context.clone(), context.new_event_with_flags(Some(flags))?);
-        // SAFETY: the event and the stream are live, and making the event made their context current.
+        let event = self.events.take(context, true)?;
+        // SAFETY: the event and the stream are live, and taking the event made their context current.
         unsafe { sys::cuEventRecord(event.cu_event(), self.raw.cu_stream()) }.result()?;
         Ok(Marker(Arc::new(event)))
     }
@@ -239,8 +243,8 @@ impl Stream {
     pub unsafe fn wait_for(&mut self, other: sys::CUstream) -> Result<(), RuntimeError> {
         self.tail_marked = false;
         let context = self.raw.context();
-        let event = Owned::new(context.clone(), context.new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING))?);
-        // SAFETY: the event and this stream are live, `other` is as the caller says, and making the event made their
+        let event = self.events.take(context, false)?;
+        // SAFETY: the event and this stream are live, `other` is as the caller says, and taking the event made their
         // context current. The wait holds what the event was when it was asked for, so the event may go after.
         unsafe {
             sys::cuEventRecord(event.cu_event(), other).result()?;
@@ -275,6 +279,11 @@ impl Stream {
     ) -> Result<T, RuntimeError> {
         self.tail_marked = false;
         let waited = wait(&self.raw)?;
+        for submission in &self.running {
+            if let Some(marker) = &submission.finished {
+                marker.0.mark_completed();
+            }
+        }
         self.running.clear();
         Ok(waited)
     }
@@ -315,12 +324,7 @@ impl Stream {
             return Err(INVALID_CONTEXT.into());
         }
         self.release_finished()?;
-        let flags = sys::CUevent_flags_enum_CU_EVENT_BLOCKING_SYNC
-            | sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING;
-        let finished = Marker(Arc::new(Owned::new(
-            context.clone(),
-            context.new_event_with_flags(Some(flags))?,
-        )));
+        let finished = Marker(Arc::new(self.events.take(context, true)?));
         let buffers = buffers.into_iter();
         let mut leases = Vec::with_capacity(buffers.size_hint().0);
         for (storage, written) in buffers {
@@ -339,7 +343,7 @@ impl Stream {
 
 /// A place in a [`Stream`]'s work: see [`Stream::mark`].
 #[derive(Clone)]
-pub struct Marker(Arc<Owned<Event>>);
+pub struct Marker(Arc<PooledEvent>);
 
 impl Marker {
     pub(crate) fn cu_event(&self) -> sys::CUevent {
@@ -373,11 +377,7 @@ impl Marker {
     ///
     /// The mark's CUDA context is the calling thread's current one after this.
     pub fn wait(&self) -> Result<(), RuntimeError> {
-        // Not through cuda-core, which would take an error the context has yet to report for this call's own.
-        // SAFETY: the context is live. Only this thread's current context changes.
-        unsafe { sys::cuCtxSetCurrent(self.0.context().cu_ctx()) }.result()?;
-        // SAFETY: the event is live.
-        Ok(unsafe { sys::cuEventSynchronize(self.0.cu_event()) }.result()?)
+        self.0.wait()
     }
 }
 

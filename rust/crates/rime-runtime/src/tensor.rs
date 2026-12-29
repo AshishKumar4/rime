@@ -132,7 +132,7 @@ pub(crate) fn check_host_type<T>(dtype: BufferDType) -> Result<(), RuntimeError>
     }
 }
 
-fn check_bytes(contract: BufferContract, expected: usize, got: usize) -> Result<(), RuntimeError> {
+pub(crate) fn check_bytes(contract: BufferContract, expected: usize, got: usize) -> Result<(), RuntimeError> {
     if got == expected {
         Ok(())
     } else {
