@@ -37,7 +37,7 @@ const WARP: u64 = 32;
 #[derive(Default)]
 pub(crate) struct Views {
     /// Values that have the same bytes as others, and are not computed.
-    same: HashMap<Value, Value>,
+    pub(crate) same: HashMap<Value, Value>,
     /// Values that are bytes of others from the byte after their value, and are not computed: of `viewable`, or of a
     /// version of one that a run makes in place.
     pub(crate) within: HashMap<Value, (Value, u64)>,
