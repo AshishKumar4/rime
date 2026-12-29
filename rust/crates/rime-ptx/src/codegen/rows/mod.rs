@@ -557,8 +557,8 @@ mod tests {
         );
         let gs_out = read_f32s(&gs_res.buffers[4]);
         for c in 0..8 {
-            let expected = 100.0 + 0.5 * src_vals[c] + 0.25 * src_vals[8 + c];
-            assert!((gs_out[c] - expected).abs() < 1e-5, "col {c}: got {} exp {expected}", gs_out[c]);
+            let expected = src_vals[8 + c].mul_add(0.25, src_vals[c].mul_add(0.5, 0.0)) + 100.0;
+            assert_eq!(gs_out[c].to_bits(), expected.to_bits(), "col {c}: got {} exp {expected}", gs_out[c]);
         }
 
         let gd = emit_gather_row_ptx(GatherRowSpec {
@@ -3589,9 +3589,10 @@ mod tests {
         let g_w = vec![0.3f32, 0.7];
         let got_gs = run_gsum_init(ReductionIoDType::Bf16, 64, 3, bf16_bytes(&g_rows), &[0, 1], &g_w, &g_init);
         for c in 0..3 {
-            let exp = g_init[c] + g_w[0] * g_rows[c] + g_w[1] * g_rows[3 + c];
-            assert!(
-                (got_gs[c] - exp).abs() < 1e-6,
+            let exp = g_rows[3 + c].mul_add(g_w[1], g_rows[c].mul_add(g_w[0], 0.0)) + g_init[c];
+            assert_eq!(
+                got_gs[c].to_bits(),
+                exp.to_bits(),
                 "gather_sum f32 init/out [{c}]: got {} exp {exp}",
                 got_gs[c]
             );

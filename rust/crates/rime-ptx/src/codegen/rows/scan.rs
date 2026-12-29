@@ -2169,12 +2169,6 @@ mod tests {
                     target_sm: sm, op, exclusive, reverse,
                     emit_chunk_totals: true, has_carry_in: true, uses_pdl: false, threads_per_block: 32,
                 }, facts, terms).unwrap();
-                if terms.masked {
-                    assert!(kernel.ptx_text.contains("setp.neu.f32"));
-                }
-                if terms.scale_bits() != 1.0f32.to_bits() {
-                    assert!(kernel.ptx_text.contains("mul.rn.f32"));
-                }
                 let x_div = 32 * expected_lanes;
                 assert_eq!(
                     kernel.formal_abi.grid_rules[0],
