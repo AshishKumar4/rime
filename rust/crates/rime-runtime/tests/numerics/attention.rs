@@ -4634,20 +4634,20 @@ fn blackwell_split_kv_d256_and_fwd_sparse_meta_match_fp64() {
 #[test]
 fn indexer_scores_dense_paged_and_decode_match_fp64() {
     use rime_ptx::codegen::attention::indexer::{
-        IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+        IndexerIntKind, IndexerOffset, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
     };
     use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
     let (gpu, mut stream, target_sm) = device();
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
     let cases = [
-        ("prefill_dense_bf16", MmaDType::Bf16, 2usize, 64usize, 8usize, 64usize, 192usize, 160usize, None, 16i32),
-        // 128-row paged prefill (`D=128`, `H=8`): exercises native `tcgen05` (Blackwell) and `wgmma` (Hopper) 128x128 K-resident.
-        ("prefill_paged_128x128_bf16", MmaDType::Bf16, 1, 132, 8, 128, 160, 144, Some((2usize, 16usize)), 4),
-        // Non-divisible `per=6, size=32` (`entries/page = ceil(32/6) = 6`): runs cross page boundaries.
-        ("decode_paged_f16", MmaDType::F16, 4, 1, 8, 128, 120, 112, Some((6usize, 32usize)), 8),
+        ("prefill_dense_bf16", MmaDType::Bf16, 2usize, 64usize, 8usize, 64usize, 192usize, 160usize, None, &[16i32][..]),
+        // 128-row paged prefill (`D=128`, `H=8`): exercises native `tcgen05` (Blackwell) and `wgmma` (Hopper) 128x128 K-resident with per-row offsets.
+        ("prefill_paged_128x128_bf16", MmaDType::Bf16, 2, 132, 8, 128, 160, 144, Some((2usize, 16usize)), &[4, 24]),
+        // Non-divisible `per=6, size=32` (`entries/page = ceil(32/6) = 6`): runs cross page boundaries with per-row offsets (incl. negative & skip).
+        ("decode_paged_f16", MmaDType::F16, 4, 1, 8, 128, 120, 112, Some((6usize, 32usize)), &[-2, 0, 8, 120]),
     ];
-    for &(tag, dtype, b, sq, hq, d, total, chunk, page_cfg, offset) in &cases {
+    for &(tag, dtype, b, sq, hq, d, total, chunk, page_cfg, offsets) in &cases {
         let paged = page_cfg.map(|(per, size)| {
             let page_size = size.div_ceil(per);
             let max_pages = (total * per).div_ceil(size);
@@ -4660,13 +4660,19 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
                 table_kind: IndexerIntKind::S32,
             }
         });
+        let per_row_off = offsets.len() == b && b > 1;
+        let off_spec = if per_row_off {
+            IndexerOffset::per_row(IndexerIntKind::S32)
+        } else {
+            IndexerOffset::broadcast(IndexerIntKind::S32)
+        };
         let spec = IndexerScoresSpec::new(
             target_sm,
             dtype,
             (b as u32, sq as u32, hq as u32, d as u32),
             (total as u32, chunk as u32),
             paged,
-            (Some(IndexerIntKind::S32), Some(IndexerIntKind::S32), false),
+            (Some(IndexerIntKind::S32), Some(off_spec), false),
         );
         let emitted = emit_indexer_scores_ptx_with_facts(spec, facts).unwrap();
         let scale = 0.125f32;
@@ -4674,7 +4680,7 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
         let q_buf = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_h, dtype);
         let live_h: Vec<i32> = (0..b).map(|r| if r == 0 { 12 } else { (total - 9 * r) as i32 }).collect();
         let live_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &live_h).unwrap();
-        let off_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[1]), &[offset]).unwrap();
+        let off_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[offsets.len()]), offsets).unwrap();
         let out_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, sq, chunk]), &vec![f32::NAN; b * sq * chunk]).unwrap();
 
         let dense_k: Vec<f32>;
@@ -4717,9 +4723,10 @@ fn indexer_scores_dense_paged_and_decode_match_fp64() {
         let got = values(&mut stream, &out_buf);
         let mut want = vec![0.0f64; b * sq * chunk];
         for r in 0..b {
+            let row_off = if per_row_off { i64::from(offsets[r]) } else { i64::from(offsets[0]) };
             for s in 0..sq {
                 for lk in 0..chunk {
-                    let key = i64::from(offset) + lk as i64;
+                    let key = row_off + lk as i64;
                     if key < 0 || key >= total as i64 || key >= i64::from(live_h[r]) {
                         let actual = got[(r * sq + s) * chunk + lk];
                         assert_eq!(actual, 0.0, "{tag}: OOB r={r} s={s} lk={lk} must be exact 0.0, got {actual}");
