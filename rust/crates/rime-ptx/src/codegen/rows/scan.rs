@@ -1169,7 +1169,20 @@ pub fn emit_chunked_prefix_scan_ptx(
     emit_chunked_prefix_scan_ptx_with_facts(spec, facts)
 }
 
-/// Form a channel scan's additive term as (b + addend) * scale.
+/// Widest aligned FP32 vector load/store width (`4`, `2`, or `1`) whose token stride
+/// `channels * 4` bytes stays naturally aligned on every token row.
+pub const fn channel_vec_lanes(channels: u64) -> u8 {
+    if channels.is_multiple_of(4) {
+        4
+    } else if channels.is_multiple_of(2) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Form a channel scan's additive term as (b + addend) * scale, and its aligned per-thread
+/// channel width (`4` for `v4.f32`, `2` for `v2.f32`, `1` for scalar `f32`).
 /// A token mask zeroes that input in the forward direction and projects
 /// the output in the reverse direction, leaving the carried sum intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1177,25 +1190,47 @@ pub struct ScanTerms {
     scale_bits: u32,
     pub addend: bool,
     pub masked: bool,
+    vec_lanes: u8,
 }
 
 impl ScanTerms {
     /// Preserve the f32 bits across the plan and the emitted instruction.
+    /// Defaults to scalar (`vec_lanes = 1`) so shape-agnostic callers accept any channel count;
+    /// use [`Self::for_channels`] or [`Self::with_vec_lanes`] when channels are known aligned.
     pub fn new(scale: f32, addend: bool, masked: bool) -> Result<Self, &'static str> {
         if !scale.is_finite() {
             return Err("a scan scale must be finite");
         }
-        Ok(Self { scale_bits: scale.to_bits(), addend, masked })
+        Ok(Self { scale_bits: scale.to_bits(), addend, masked, vec_lanes: 1 })
+    }
+
+    pub const fn with_vec_lanes(self, vec_lanes: u8) -> Result<Self, &'static str> {
+        match vec_lanes {
+            1 | 2 | 4 => Ok(Self { vec_lanes, ..self }),
+            _ => Err("channel scan vector width must be 1, 2, or 4"),
+        }
+    }
+
+    pub const fn for_channels(self, channels: u64) -> Self {
+        Self { vec_lanes: channel_vec_lanes(channels), ..self }
     }
 
     pub const fn scale_bits(self) -> u32 {
         self.scale_bits
     }
+
+    pub const fn vec_lanes(self) -> u8 {
+        self.vec_lanes
+    }
+
+    pub const fn has_terms(self) -> bool {
+        self.scale_bits != 1.0f32.to_bits() || self.addend || self.masked
+    }
 }
 
 impl Default for ScanTerms {
     fn default() -> Self {
-        Self { scale_bits: 1.0f32.to_bits(), addend: false, masked: false }
+        Self { scale_bits: 1.0f32.to_bits(), addend: false, masked: false, vec_lanes: 1 }
     }
 }
 
@@ -1208,6 +1243,8 @@ fn plan_chunked_prefix_scan_inner(
     channels: Option<ScanTerms>,
 ) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let channels_last = channels.is_some();
+    let terms = channels.unwrap_or_default();
+    let lanes = u32::from(terms.vec_lanes());
     let plan = if channels_last {
         // Each lane owns its entire carry. No allocation or budget is
         // needed for cross-warp totals. plan_row_kernel checks PDL.
@@ -1216,7 +1253,7 @@ fn plan_chunked_prefix_scan_inner(
         RowLaunchPlan {
             threads_per_block: threads,
             warps_per_block: warps,
-            vec_elems: 4,
+            vec_elems: lanes,
             reduce_scratch_bytes: 0,
             stage_smem_bytes: 0,
             total_smem_bytes: 0,
@@ -1236,7 +1273,6 @@ fn plan_chunked_prefix_scan_inner(
     let mut param_roles = Vec::new();
     let mut scalar_rules = Vec::new();
 
-    let terms = channels.unwrap_or_default();
     for (name, used, output, tiles, dims_count) in [
         ("p_a", affine, false, false, rank),
         ("p_b", true, false, false, rank),
@@ -1253,7 +1289,11 @@ fn plan_chunked_prefix_scan_inner(
             continue;
         }
         let mut dims = [DimConstraint::AnyPos; 5];
-        if !arg_specs.is_empty() {
+        if arg_specs.is_empty() {
+            if channels_last && lanes > 1 {
+                dims[2] = DimConstraint::MultipleOf(lanes);
+            }
+        } else {
             for dim in 0..dims_count {
                 dims[usize::from(dim)] = DimConstraint::EqArgDim { arg: 0, dim };
             }
@@ -1286,10 +1326,10 @@ fn plan_chunked_prefix_scan_inner(
     }
 
     let grid_rules = if channels_last {
-        // Place adjacent channels on `grid.x` (4 floats/thread) so concurrent CTAs sweep across
-        // all HBM/L2 slices rather than camping on one channel stride across rows.
+        // Place adjacent channels on `grid.x` (`plan.vec_elems` floats/thread) so concurrent CTAs
+        // sweep across all HBM/L2 slices without serializing unaligned trailing channel widths.
         [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 2, div: threads * 4, mul: 1 },
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 2, div: threads * plan.vec_elems, mul: 1 },
             GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 1, div: tile_elems, mul: 1, max: 65_535 },
             GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 },
         ]
@@ -1365,8 +1405,8 @@ pub fn emit_channel_prefix_scan(
 }
 
 fn channel_reg_operand(prefix: &str, base: u32, lanes: u32) -> String {
-    if lanes == 4 {
-        format!(
+    match lanes {
+        4 => format!(
             "{{{}{}, {}{}, {}{}, {}{}}}",
             prefix,
             base,
@@ -1376,14 +1416,15 @@ fn channel_reg_operand(prefix: &str, base: u32, lanes: u32) -> String {
             base + 2,
             prefix,
             base + 3,
-        )
-    } else {
-        format!("{prefix}{base}")
+        ),
+        2 => format!("{{{}{}, {}{}}}", prefix, base, prefix, base + 1),
+        1 => format!("{prefix}{base}"),
+        other => unreachable!("unsupported channel scan vector width {other}"),
     }
 }
 
-/// Emits the `(row, tile, token)` scan loops for one channel vector (`lanes == 4` with `v4.f32`
-/// or `lanes == 1` scalar fallback for non-multiple-of-4 trailing widths).
+/// Emits the `(row, tile, token)` scan loops for one planned channel vector width (`lanes` in
+/// `{4, 2, 1}` corresponding to `v4.f32`, `v2.f32`, or scalar `f32`).
 #[allow(clippy::too_many_arguments)]
 fn emit_channel_scan_rows(
     body: &mut Vec<String>,
@@ -1392,26 +1433,29 @@ fn emit_channel_scan_rows(
     fields: &[&str],
     id_a: &str,
     id_b: &str,
-    tag: &str,
     tile: u32,
     lanes: u32,
     loads: u32,
 ) {
-    let ld = if lanes == 4 { "ld.global.v4.f32" } else { "ld.global.f32" };
-    let st = if lanes == 4 { "st.global.v4.f32" } else { "st.global.f32" };
+    let (ld, st) = match lanes {
+        4 => ("ld.global.v4.f32", "st.global.v4.f32"),
+        2 => ("ld.global.v2.f32", "st.global.v2.f32"),
+        1 => ("ld.global.f32", "st.global.f32"),
+        other => unreachable!("unsupported channel scan vector width {other}"),
+    };
     let advance = if spec.reverse { "sub" } else { "add" };
     body.extend([
         "shl.b64 %rd_c, %rd_c_idx, 2;".into(),
         "mov.u32 %r_row, %ctaid.z;".into(),
-        format!("L_{tag}_ROW:"),
+        "L_ROW:".into(),
         "setp.ge.u32 %p_done, %r_row, %r_rows;".into(),
-        format!("@%p_done bra L_{tag}_ROW_DONE;"),
+        "@%p_done bra L_ROW_DONE;".into(),
         "mul.wide.u32 %rd_row, %r_row, %r_len;".into(),
         "mul.wide.u32 %rd_tot, %r_row, %r_ntiles;".into(),
         "mov.u32 %r_tile, %ctaid.y;".into(),
-        format!("L_{tag}_TILE:"),
+        "L_TILE:".into(),
         "setp.ge.u32 %p_done, %r_tile, %r_ntiles;".into(),
-        format!("@%p_done bra L_{tag}_TILE_DONE;"),
+        "@%p_done bra L_TILE_DONE;".into(),
         format!("mul.lo.u32 %r_first, %r_tile, {tile};"),
         "sub.u32 %r_count, %r_len, %r_first;".into(),
         format!("min.u32 %r_count, %r_count, {tile};"),
@@ -1443,18 +1487,18 @@ fn emit_channel_scan_rows(
     if terms.masked {
         body.push("mad.lo.u64 %rd_zero, %rd_index, 4, %rd_mask;".into());
     }
-    body.push(format!("L_{tag}_TOKENS:"));
+    body.push("L_TOKENS:".into());
     body.push("mov.u64 %rd_out_pos, %rd_pos;".into());
     for i in 0..loads {
         body.push(format!("setp.gt.u32 %p_in{i}, %r_count, {i};"));
         for field in fields {
             body.push(format!("add.u64 %rd_ptr, %rd_{field}, %rd_pos;"));
-            let dst = channel_reg_operand(&format!("%f_{field}"), i * 4, lanes);
+            let dst = channel_reg_operand(&format!("%f_{field}"), i * lanes, lanes);
             body.push(format!("@%p_in{i} {ld} {dst}, [%rd_ptr];"));
         }
         if terms.addend {
             body.push("add.u64 %rd_ptr, %rd_addend, %rd_pos;".into());
-            let dst = channel_reg_operand("%f_add", i * 4, lanes);
+            let dst = channel_reg_operand("%f_add", i * lanes, lanes);
             body.push(format!("@%p_in{i} {ld} {dst}, [%rd_ptr];"));
         }
         if terms.masked {
@@ -1464,12 +1508,12 @@ fn emit_channel_scan_rows(
         body.push(format!("{advance}.u64 %rd_pos, %rd_pos, %rd_step;"));
     }
     for i in 0..loads {
-        body.push(format!("@!%p_in{i} bra L_{tag}_TOTAL;"));
+        body.push(format!("@!%p_in{i} bra L_TOTAL;"));
         if terms.masked {
             body.push(format!("setp.ne.f32 %p_zero, %f_mask{i}, 0f00000000;"));
         }
         for lane in 0..lanes {
-            let idx = i * 4 + lane;
+            let idx = i * lanes + lane;
             if terms.addend {
                 body.push(format!("add.f32 %f_b{idx}, %f_b{idx}, %f_add{idx};"));
             }
@@ -1501,7 +1545,7 @@ fn emit_channel_scan_rows(
             store(body);
         }
         for lane in 0..lanes {
-            let idx = i * 4 + lane;
+            let idx = i * lanes + lane;
             let (ca, cb) = (format!("%f_carry_a{lane}"), format!("%f_carry_b{lane}"));
             let (ra, rb) = (format!("%f_a{idx}"), format!("%f_b{idx}"));
             emit_scan_combine(body, spec.op, (&ca, &cb), (&ra, &rb), (&ca, &cb));
@@ -1513,8 +1557,8 @@ fn emit_channel_scan_rows(
     }
     body.push(format!("sub.u32 %r_count, %r_count, {loads};"));
     body.push("setp.ne.u32 %p_done, %r_count, 0;".into());
-    body.push(format!("@%p_done bra L_{tag}_TOKENS;"));
-    body.push(format!("L_{tag}_TOTAL:"));
+    body.push("@%p_done bra L_TOKENS;".into());
+    body.push("L_TOTAL:".into());
     if spec.emit_chunk_totals {
         for field in fields {
             body.push(format!("add.u64 %rd_ptr, %rd_tot_{field}, %rd_slot;"));
@@ -1526,26 +1570,28 @@ fn emit_channel_scan_rows(
         "sub.u32 %r_rem, %r_ntiles, %r_tile;".into(),
         "add.u32 %r_tile, %r_tile, %r_gy;".into(),
         "setp.gt.u32 %p_done, %r_rem, %r_gy;".into(),
-        format!("@%p_done bra L_{tag}_TILE;"),
-        format!("L_{tag}_TILE_DONE:"),
+        "@%p_done bra L_TILE;".into(),
+        "L_TILE_DONE:".into(),
         "sub.u32 %r_rem, %r_rows, %r_row;".into(),
         "add.u32 %r_row, %r_row, %r_gz;".into(),
         "setp.gt.u32 %p_done, %r_rem, %r_gz;".into(),
-        format!("@%p_done bra L_{tag}_ROW;"),
-        format!("L_{tag}_ROW_DONE:"),
+        "@%p_done bra L_ROW;".into(),
+        "L_ROW_DONE:".into(),
     ]);
 }
 
-/// Walks `grid.x` in contiguous 64-bit lane units (`cx * threads + tid`, stride `gx * threads`),
-/// invoking `emit_body(body, 4)` when `channels % 4 == 0` (`%rd_c_idx = lane * 4 < channels`) and
-/// `emit_body(body, 1)` otherwise (`%rd_c_idx = lane < channels`).
+/// Walks `grid.x` in contiguous 64-bit lane units (`cx * threads + tid`, stride `gx * threads`)
+/// for one planned vector width `lanes` in `{1, 2, 4}`, invoking `emit_body(body, lanes)` with
+/// `%rd_c_idx = lane * lanes < channels`.
 fn emit_channel_grid_walk(
     body: &mut Vec<String>,
     threads: u32,
+    lanes: u32,
     cx_src: &str,
     gx_src: &str,
     mut emit_body: impl FnMut(&mut Vec<String>, u32),
 ) {
+    let shift = lanes.trailing_zeros();
     body.extend([
         format!("mov.u32 %r_gx, {gx_src};"),
         "mov.u32 %r_tid, %tid.x;".into(),
@@ -1556,32 +1602,27 @@ fn emit_channel_grid_walk(
         "add.u64 %rd_c0, %rd_c0, %rd_c;".into(),
         format!("mul.wide.u32 %rd_stride, %r_gx, {threads};"),
         "shl.b64 %rd_step, %rd_channels, 2;".into(),
-        "and.b32 %r_rem, %r_channels, 3;".into(),
-        "setp.ne.u32 %p_done, %r_rem, 0;".into(),
-        "@%p_done bra L_SC_ENTRY;".into(),
-        "shr.u64 %rd_limit, %rd_channels, 2;".into(),
+    ]);
+    if shift > 0 {
+        body.push(format!("shr.u64 %rd_limit, %rd_channels, {shift};"));
+    } else {
+        body.push("mov.u64 %rd_limit, %rd_channels;".into());
+    }
+    body.extend([
         "setp.ge.u64 %p_done, %rd_c0, %rd_limit;".into(),
         "@%p_done bra L_exit;".into(),
-        "L_V4_CHANNEL:".into(),
-        "shl.b64 %rd_c_idx, %rd_c0, 2;".into(),
+        "L_CHANNEL:".into(),
     ]);
-    emit_body(body, 4);
+    if shift > 0 {
+        body.push(format!("shl.b64 %rd_c_idx, %rd_c0, {shift};"));
+    } else {
+        body.push("mov.u64 %rd_c_idx, %rd_c0;".into());
+    }
+    emit_body(body, lanes);
     body.extend([
         "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
         "setp.lt.u64 %p_done, %rd_c0, %rd_limit;".into(),
-        "@%p_done bra L_V4_CHANNEL;".into(),
-        "bra L_exit;".into(),
-        "L_SC_ENTRY:".into(),
-        "setp.ge.u64 %p_done, %rd_c0, %rd_channels;".into(),
-        "@%p_done bra L_exit;".into(),
-        "L_SC_CHANNEL:".into(),
-        "mov.u64 %rd_c_idx, %rd_c0;".into(),
-    ]);
-    emit_body(body, 1);
-    body.extend([
-        "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
-        "setp.lt.u64 %p_done, %rd_c0, %rd_channels;".into(),
-        "@%p_done bra L_SC_CHANNEL;".into(),
+        "@%p_done bra L_CHANNEL;".into(),
         "L_exit:".into(),
     ]);
 }
@@ -1594,6 +1635,7 @@ pub fn emit_channel_scan_with_terms(
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, Some(terms))?;
     let threads = plan.threads_per_block;
+    let lanes = plan.vec_elems;
     let tile = threads * 4;
     let affine = spec.op == PrefixScanOp::Affine;
     let fields = if affine { &["a", "b"][..] } else { &["b"][..] };
@@ -1631,9 +1673,8 @@ pub fn emit_channel_scan_with_terms(
         format!("div.u32 %r_ntiles, %r_ntiles, {tile};"),
         "add.u32 %r_ntiles, %r_ntiles, 1;".into(),
     ]);
-    emit_channel_grid_walk(&mut body, threads, "%ctaid.x", "%nctaid.x", |body, lanes| {
-        let tag = if lanes == 4 { "V4" } else { "SC" };
-        emit_channel_scan_rows(body, spec, terms, fields, id_a, id_b, tag, tile, lanes, loads);
+    emit_channel_grid_walk(&mut body, threads, lanes, "%ctaid.x", "%nctaid.x", |body, lanes| {
+        emit_channel_scan_rows(body, spec, terms, fields, id_a, id_b, tile, lanes, loads);
     });
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
@@ -1653,12 +1694,12 @@ pub fn emit_channel_scan_with_terms(
         ]),
         PtxRegDecl::named(PtxType::Pred, &["%p_done"]),
         PtxRegDecl::bank(PtxType::Pred, "%p_in", loads),
-        PtxRegDecl::bank(PtxType::F32, "%f_carry_b", 4),
-        PtxRegDecl::bank(PtxType::F32, "%f_b", loads * 4),
+        PtxRegDecl::bank(PtxType::F32, "%f_carry_b", lanes),
+        PtxRegDecl::bank(PtxType::F32, "%f_b", loads * lanes),
     ];
     if affine {
-        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_carry_a", 4));
-        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_a", loads * 4));
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_carry_a", lanes));
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_a", loads * lanes));
         regs.push(PtxRegDecl::named(PtxType::F32, &["%f_nb"]));
     }
     if spec.op == PrefixScanOp::LogSumExp {
@@ -1666,26 +1707,27 @@ pub fn emit_channel_scan_with_terms(
         regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_ninf"]));
     }
     if terms.addend {
-        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_add", loads * 4));
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_add", loads * lanes));
     }
     if terms.masked {
         regs.push(PtxRegDecl::bank(PtxType::F32, "%f_mask", loads));
         regs.push(PtxRegDecl::named(PtxType::U64, &["%rd_zero"]));
         regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_zero"]));
         if spec.reverse {
-            regs.push(PtxRegDecl::bank(PtxType::F32, "%f_proj", 4));
+            regs.push(PtxRegDecl::bank(PtxType::F32, "%f_proj", lanes));
         }
     }
-    let mut extra = String::new();
-    if terms != ScanTerms::default() {
-        extra = format!(
+    let extra = if terms.has_terms() {
+        format!(
             "_s{:08x}{}{}",
             terms.scale_bits,
             if terms.addend { "_add" } else { "" },
             if terms.masked { "_masked" } else { "" }
-        );
-    }
-    let symbol = scan_symbol(spec, tile, &format!("_channels_v4{extra}"));
+        )
+    } else {
+        String::new()
+    };
+    let symbol = scan_symbol(spec, tile, &format!("_channels_v{lanes}{extra}"));
     finalize_planned_row_kernel(Emitter::PrefixScan, facts, planned, symbol, None, regs, body)
 }
 
@@ -2094,10 +2136,12 @@ mod tests {
         let facts = NvidiaTargetFacts { max_smem_bytes: 128, ..NvidiaTargetFacts::for_sm(sm).unwrap() };
         let tile = 128usize;
         let paired = ScanTerms::new(0.5, true, true).unwrap();
-        // Exercise both the aligned `v4.f32` path (`channels = 132`, multiple of 4 across >1 CTA)
-        // and the scalar fallback (`channels = 35`), across Affine and Add ops + grid-stride clamping.
+        // Exercise all three derived channel widths (`v1` odd `35`, `v2` even `70`, `v4` aligned
+        // `132`/`256` across >1 CTA), verifying the planned ABI grid divisor + alignment constraint
+        // and numerical exactness across Affine/Add + grid-stride clamping.
         for (rows, len, channels, op) in [
             (2usize, 137usize, 35usize, PrefixScanOp::Affine),
+            (2usize, 137usize, 70usize, PrefixScanOp::Affine),
             (2usize, 137usize, 132usize, PrefixScanOp::Affine),
             (2usize, 64usize, 256usize, PrefixScanOp::Add),
         ] {
@@ -2111,18 +2155,29 @@ mod tests {
             let add: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
             let mask: Vec<_> = (0..rows * len).map(|t| if t % 19 == 0 { 1.0 } else { 0.0 }).collect();
             let affine = op == PrefixScanOp::Affine;
-            for (reverse, exclusive, terms) in [
+            let expected_lanes = u32::from(channel_vec_lanes(channels as u64));
+            for (reverse, exclusive, base_terms) in [
                 (false, false, ScanTerms::default()),
                 (false, true, paired),
                 (true, false, ScanTerms::new(1.0, false, true).unwrap()),
                 (true, true, paired),
             ] {
+                let terms = base_terms.for_channels(channels as u64);
                 let kernel = emit_channel_scan_with_terms(ChunkedPrefixScanSpec {
                     target_sm: sm, op, exclusive, reverse,
                     emit_chunk_totals: true, has_carry_in: true, uses_pdl: false, threads_per_block: 32,
                 }, facts, terms).unwrap();
+                let x_div = 32 * expected_lanes;
+                assert_eq!(
+                    kernel.formal_abi.grid_rules[0],
+                    GridDimRule::CeilDivArgDim { arg: 0, dim: 2, div: x_div, mul: 1 },
+                );
+                assert_eq!(
+                    kernel.formal_abi.arg_specs[0].dims[2],
+                    if expected_lanes > 1 { DimConstraint::MultipleOf(expected_lanes) } else { DimConstraint::AnyPos },
+                );
                 // On the reverse pass let one block walk all three grid strides (channels, tiles, rows).
-                let grid = if reverse { [1, 1, 1] } else { [channels.div_ceil(128) as u32, tiles as u32, rows as u32] };
+                let grid = if reverse { [1, 1, 1] } else { [channels.div_ceil(x_div as usize) as u32, tiles as u32, rows as u32] };
                 let mut buffers = if affine {
                     vec![f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb)]
                 } else {
@@ -2180,15 +2235,36 @@ mod tests {
             }
         }
 
-        // Near-`u32::MAX` channel counts (`u32::MAX - 3` at 128 threads -> `grid.x * threads * 4 == 2^32`,
-        // and `u32::MAX` at non-power-of-two 96 threads crossing `u32::MAX` mid-warp on `gx - 2`)
-        // drive the shared `emit_channel_grid_walk` emitter directly with supplied `(cx, gx)` inputs
-        // and a lane counter body (no text surgery or 16 GiB allocation).
+        // Shape-agnostic public entry (`plan_channel_prefix_scan` / `emit_channel_prefix_scan`)
+        // defaults to scalar `vec_lanes = 1` so odd channel widths such as 511 stay admitted with
+        // full per-channel x-CTA parallelism.
+        let agnostic_spec = ChunkedPrefixScanSpec {
+            target_sm: sm,
+            op: PrefixScanOp::Add,
+            exclusive: false,
+            reverse: false,
+            emit_chunk_totals: false,
+            has_carry_in: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        let agnostic_plan = plan_channel_prefix_scan(agnostic_spec, facts).unwrap();
+        let agnostic_kernel = emit_channel_prefix_scan(agnostic_spec, facts).unwrap();
+        assert_eq!(agnostic_plan.formal_abi.grid_rules[0], GridDimRule::CeilDivArgDim { arg: 0, dim: 2, div: 128, mul: 1 });
+        assert_eq!(agnostic_plan.formal_abi.arg_specs[0].dims[2], DimConstraint::AnyPos);
+        assert_eq!(agnostic_plan.formal_abi.grid_rules, agnostic_kernel.formal_abi.grid_rules);
+        assert_eq!(agnostic_plan.formal_abi.arg_specs, agnostic_kernel.formal_abi.arg_specs);
+
+        // Near-`u32::MAX` channel counts across all three derived lane widths (`v4`, `v2`, `v1`,
+        // including non-power-of-two 96 threads crossing `u32::MAX` mid-warp on `gx - 2`) drive
+        // the shared `emit_channel_grid_walk` emitter directly with supplied `(cx, gx)` inputs.
         for (threads, channels, cta_from_end) in [
             (128u32, u32::MAX - 3, 1u32),
+            (128u32, u32::MAX - 1, 1u32),
             (96u32, u32::MAX, 2u32),
         ] {
-            let gx = u64::from(channels).div_ceil(u64::from(threads) * 4) as u32;
+            let lanes = u32::from(channel_vec_lanes(u64::from(channels)));
+            let gx = u64::from(channels).div_ceil(u64::from(threads) * u64::from(lanes)) as u32;
             let probe_cx = gx - cta_from_end;
             let mut body = vec![
                 "ld.param.u64 %rd_v, [p_visits];".into(),
@@ -2197,7 +2273,7 @@ mod tests {
                 "ld.param.u32 %r_in_cx, [p_cx];".into(),
                 "ld.param.u32 %r_in_gx, [p_gx];".into(),
             ];
-            emit_channel_grid_walk(&mut body, threads, "%r_in_cx", "%r_in_gx", |body, lanes| {
+            emit_channel_grid_walk(&mut body, threads, lanes, "%r_in_cx", "%r_in_gx", |body, lanes| {
                 body.extend([
                     "cvt.u64.u32 %rd_ptr, %r_tid;".into(),
                     "shl.b64 %rd_ptr, %rd_ptr, 2;".into(),
@@ -2243,9 +2319,7 @@ mod tests {
                 .iter()
                 .map(|&c| u64::from_le_bytes(c))
                 .collect();
-            let v4 = channels.is_multiple_of(4);
-            let lanes = if v4 { 4u32 } else { 1u32 };
-            let limit = if v4 { u64::from(channels) / 4 } else { u64::from(channels) };
+            let limit = u64::from(channels) / u64::from(lanes);
             let stride = u64::from(gx) * u64::from(threads);
             let base = u64::from(probe_cx) * u64::from(threads);
             for (tid, (&got_covered, &got_last)) in covered.iter().zip(&last_idx).enumerate() {
@@ -2253,7 +2327,7 @@ mod tests {
                 if start < limit {
                     let want_visits = ((limit - 1 - start) / stride + 1) as u32;
                     let want_lane = start + u64::from(want_visits - 1) * stride;
-                    let want_last = if v4 { want_lane * 4 } else { want_lane };
+                    let want_last = want_lane * u64::from(lanes);
                     assert_eq!(got_covered, want_visits * lanes, "threads={threads} channels={channels} tid={tid}");
                     assert_eq!(got_last, want_last, "threads={threads} channels={channels} tid={tid} last_idx");
                 } else {

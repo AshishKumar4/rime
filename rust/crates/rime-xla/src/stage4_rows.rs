@@ -1426,8 +1426,13 @@ impl Stage4RowsPlan {
                     terms.masked,
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
-                if terms.scale_bits() != 1.0f32.to_bits() {
-                    write_wire(&mut out, &terms.scale_bits())?;
+                if let Some(terms) = channels {
+                    if terms.scale_bits() != 1.0f32.to_bits() {
+                        write_wire(&mut out, &terms.scale_bits())?;
+                    }
+                    if terms.vec_lanes() > 1 {
+                        out.push(terms.vec_lanes());
+                    }
                 }
             }
             Self::RowChain {
@@ -2014,17 +2019,48 @@ impl Stage4RowsPlan {
                 let flags = cur.read_u8()?;
                 let threads_per_block = cur.read_u32()?;
                 let channels = if flags & (1 << 5) != 0 {
-                    let scale = if cur.remaining() == 0 {
-                        1.0
-                    } else {
-                        let scale = f32::from_bits(cur.read_u32()?);
-                        if scale == 1.0 {
-                            return Err(XlaError::Wire("non-canonical unit channel scan scale".into()));
+                    // Canonical trailer layout after `threads_per_block`:
+                    // - 0 bytes: unit scale, scalar (`vec_lanes = 1`, legacy RXS4 v6)
+                    // - 1 byte:  unit scale, specialized `vec_lanes` in `{2, 4}`
+                    // - 4 bytes: non-unit f32 scale, scalar (`vec_lanes = 1`, legacy RXS4 v6)
+                    // - 5 bytes: non-unit f32 scale + specialized `vec_lanes` in `{2, 4}`
+                    let read_wide_lanes = |cur: &mut PlanCursor<'_>| -> Result<u8, XlaError> {
+                        let lanes = cur.read_u8()?;
+                        if !matches!(lanes, 2 | 4) {
+                            return Err(XlaError::Wire(format!(
+                                "non-canonical channel scan vector width {lanes}"
+                            )));
                         }
-                        scale
+                        Ok(lanes)
                     };
-                    Some(ScanTerms::new(scale, flags & (1 << 6) != 0, flags & (1 << 7) != 0)
-                        .map_err(|e| XlaError::Wire(e.into()))?)
+                    let (scale, vec_lanes) = match cur.remaining() {
+                        0 => (1.0f32, 1u8),
+                        1 => (1.0f32, read_wide_lanes(&mut cur)?),
+                        4 | 5 => {
+                            let scale = f32::from_bits(cur.read_u32()?);
+                            if scale == 1.0 {
+                                return Err(XlaError::Wire(
+                                    "non-canonical unit channel scan scale".into(),
+                                ));
+                            }
+                            let lanes = if cur.remaining() == 1 {
+                                read_wide_lanes(&mut cur)?
+                            } else {
+                                1u8
+                            };
+                            (scale, lanes)
+                        }
+                        n => {
+                            return Err(XlaError::Wire(format!(
+                                "unexpected channel scan trailer length {n}"
+                            )));
+                        }
+                    };
+                    Some(
+                        ScanTerms::new(scale, flags & (1 << 6) != 0, flags & (1 << 7) != 0)
+                            .and_then(|t| t.with_vec_lanes(vec_lanes))
+                            .map_err(|e| XlaError::Wire(e.into()))?,
+                    )
                 } else if flags >> 6 != 0 {
                     return Err(XlaError::Wire("channel operands on a row scan".into()));
                 } else {
@@ -3265,8 +3301,12 @@ fn build_rows_plan(
                 attrs.take_bool("has_addend", false)?,
                 attrs.take_bool("has_zero_mask", false)?,
             ).map_err(|e| XlaError::InvalidContract { composite: req.composite_name.clone(), detail: e.into() })?;
-            let channels = req.operands.first().is_some_and(|t| t.dims.len() == 3).then_some(terms);
-            if channels.is_none() && terms != ScanTerms::default() {
+            let channels = req
+                .operands
+                .first()
+                .filter(|t| t.dims.len() == 3)
+                .map(|t| terms.for_channels(t.dims[2]));
+            if channels.is_none() && terms.has_terms() {
                 return Ok(Err("channel scan terms require a trailing channel axis".into()));
             }
             Stage4RowsPlan::ChunkedPrefixScan {
@@ -4452,7 +4492,8 @@ mod tests {
         assert!(scan.use_pdl);
         assert_eq!(scan.grid_dims, [8, 4, 1]);
 
-        // A chunk of a keywise scan: several warps of channels, including a tail.
+        // A chunk of a keywise scan: odd channel width selects scalar lane width (1 float/thread)
+        // so `grid.x = ceil(513 / 256) = 3` rather than serializing 4x in one CTA.
         let channels = plan_and_compile(
             COMPOSITE_CHUNKED_PREFIX_SCAN,
             vec![tensor(Dtype::F32, &[64, 64, 513], false), tensor(Dtype::F32, &[64, 64, 513], false),
@@ -4462,7 +4503,91 @@ mod tests {
                  ("input_scale", AttrValue::F64(0.5)), ("has_addend", AttrValue::Bool(true)),
                  ("has_zero_mask", AttrValue::Bool(true))],
         );
-        assert_eq!(channels.grid_dims, [1, 1, 64]);
+        assert_eq!(channels.grid_dims, [3, 1, 64]);
+
+        // Channel scan grid divisor must match the emitted vector width across odd (v1), even-non-4
+        // (v2), and multiple-of-4 (v4) trailing channel counts at explicit `threads_per_block = 128`.
+        for (ch, want_gx) in [(511u64, 4u32), (510, 2), (512, 1)] {
+            let compiled = plan_and_compile(
+                COMPOSITE_CHUNKED_PREFIX_SCAN,
+                vec![tensor(Dtype::F32, &[4, 512, ch], false)],
+                vec![tensor(Dtype::F32, &[4, 512, ch], false)],
+                vec![
+                    ("op", AttrValue::Str("add".into())),
+                    ("threads_per_block", AttrValue::I64(128)),
+                ],
+            );
+            assert_eq!(compiled.grid_dims, [want_gx, 1, 4], "channels={ch}");
+            assert_eq!(compiled.block_dims, [128, 1, 1], "channels={ch}");
+        }
+        // A v4-planned backend_config must reject a non-multiple-of-4 compile request via ABI.
+        let v4_plan = plan_region(&RegionPlanRequest {
+            composite_name: COMPOSITE_CHUNKED_PREFIX_SCAN.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::F32, &[4, 512, 512], false)],
+            results: vec![tensor(Dtype::F32, &[4, 512, 512], false)],
+            attrs: vec![("op".into(), AttrValue::Str("add".into())), ("threads_per_block".into(), AttrValue::I64(128))],
+            has_inplace_accumulator: false,
+        }).unwrap();
+        let PlanOutcome::Accepted(v4_plan) = v4_plan else { panic!("expected v4 plan accepted") };
+        assert!(compile_kernel(&CompileKernelRequest {
+            target: b300,
+            operands: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
+            results: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
+            output_aliases: Vec::new(),
+            backend_config: v4_plan.backend_config.clone(),
+            ptxas_path: None,
+            scratch_dir: None,
+        }).is_err());
+
+        // Frozen RXS4 v6 tag-11 channel scan bytes (header: magic "RXS4", abi 6, sm_103a=1031,
+        // smem=232448, sm_count=148; body: tag=11, op=Add(0), flags=0x20, threads=128) with
+        // 0-byte unit scale and 4-byte 0.5f32 scale decode to general scalar `vec_lanes = 1`,
+        // round-trip bit-identically, compile cleanly on odd 511 channels, and reject bad trailers.
+        let legacy_unit: Vec<u8> = vec![
+            b'R', b'X', b'S', b'4',
+            6, 0, 0, 0,
+            0x07, 0x04,
+            0x00, 0x8C, 0x03, 0x00,
+            0x94, 0x00, 0x00, 0x00,
+            11, 0, 0x20,
+            128, 0, 0, 0,
+        ];
+        let mut legacy_scaled = legacy_unit.clone();
+        legacy_scaled.extend_from_slice(&[0x00, 0x00, 0x00, 0x3F]); // 0.5f32 LE
+        for (kind, cfg, want_scale) in [
+            ("0-byte unit", &legacy_unit, 1.0f32),
+            ("4-byte scaled", &legacy_scaled, 0.5f32),
+        ] {
+            let (dec, max_smem, sms) =
+                Stage4RowsPlan::decode(cfg).expect("decode frozen RXS4 v6 tag-11 channel scan");
+            assert_eq!(dec.encode(max_smem, sms).unwrap(), *cfg, "{kind} round-trip");
+            assert!(
+                matches!(
+                    dec,
+                    Stage4RowsPlan::ChunkedPrefixScan { channels: Some(t), .. }
+                        if t.vec_lanes() == 1 && t.scale_bits() == want_scale.to_bits()
+                ),
+                "{kind}",
+            );
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target: b300,
+                operands: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
+                results: vec![tensor(Dtype::F32, &[4, 512, 511], true)],
+                output_aliases: Vec::new(),
+                backend_config: cfg.clone(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("legacy channel scan compiles on 511 channels");
+            assert_eq!(compiled.launches[0].grid_dims, [4, 1, 4], "{kind}");
+            for bad_lane in [1u8, 3u8] {
+                let mut bad = cfg.clone();
+                bad.push(bad_lane);
+                assert!(Stage4RowsPlan::decode(&bad).is_err(), "{kind} trailer {bad_lane}");
+            }
+        }
 
         // 3. Composable row chain: residual add + tee aux out -> RMSNorm -> SiLU + scale + clamp.
         let chain_req = RegionPlanRequest {
@@ -5396,7 +5521,7 @@ mod tests {
                 },
             },
             Stage4RowsPlan::ChunkedPrefixScan {
-                channels: Some(ScanTerms::new(0.5, true, true).unwrap()),
+                channels: Some(ScanTerms::new(0.5, true, true).unwrap().for_channels(512)),
                 spec: ChunkedPrefixScanSpec {
                     target_sm: TargetSm::Sm103a,
                     op: PrefixScanOp::Affine,
@@ -5429,7 +5554,14 @@ mod tests {
                 post_ops: vec![RowChainOp::Silu],
             },
         ];
-        for plan in plans {
+        for plan in plans.into_iter().chain([511u64, 510].map(|ch| Stage4RowsPlan::ChunkedPrefixScan {
+            channels: Some(ScanTerms::default().for_channels(ch)),
+            spec: ChunkedPrefixScanSpec {
+                target_sm: TargetSm::Sm103a, op: PrefixScanOp::Add,
+                exclusive: false, reverse: false, emit_chunk_totals: false,
+                has_carry_in: false, uses_pdl: false, threads_per_block: 128,
+            },
+        })) {
             let planned = plan.plan_kernel_with_facts(facts).unwrap();
             let emitted = plan.emit_kernel_with_facts(facts).unwrap();
             assert_eq!(planned.isa_plan.ptx_version, emitted.module.ptx_version);

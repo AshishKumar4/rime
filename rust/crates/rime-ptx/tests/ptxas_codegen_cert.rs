@@ -5082,9 +5082,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let paired_terms = ScanTerms::new(std::f32::consts::LOG2_E, true, true).unwrap();
         for (tag, op, rev, chunked, terms) in [
-            ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default()),
-            ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms),
-            ("rows_s4_channel_scan_affine_rev_terms", PrefixScanOp::Affine, true, true, paired_terms),
+            ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(512)),
+            ("rows_s4_channel_scan_add_fwd_v2", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(510)),
+            ("rows_s4_channel_scan_add_fwd_v1", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(511)),
+            ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms", PrefixScanOp::Affine, true, true, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms_v1", PrefixScanOp::Affine, true, true, paired_terms.for_channels(511)),
         ] {
             let cs_k = emit_channel_scan_with_terms(
                 ChunkedPrefixScanSpec {
