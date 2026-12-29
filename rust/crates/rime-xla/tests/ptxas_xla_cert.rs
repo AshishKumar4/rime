@@ -679,7 +679,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 ("epilogue".into(), AttrValue::Str("bias".into())),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 1,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![

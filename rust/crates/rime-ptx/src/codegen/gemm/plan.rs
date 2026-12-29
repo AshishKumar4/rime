@@ -2693,7 +2693,7 @@ fn gemm_tile_k(
         return Ok(tile_k);
     }
     let probe = GemmPlanRequest { requested_stages: 0, ..req };
-    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes, 1) {
+    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes, 1, 0) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -3145,6 +3145,36 @@ fn ring_stage_bytes(
     }
 }
 
+/// Whether a single-step (`K <= tile_k`) single-CTA unscaled dense Blackwell `tcgen05` tile
+/// fits 2 resident CTAs/SM in both TMEM (`2 * tmem_columns <= max_tmem_columns`) and SMEM
+/// (`smem_bytes + reserved <= smem_per_sm / 2`). Shared across stage capping (`gemm_stages`),
+/// epilogue slack (`blackwell_epilogue_slack_smem`), and 2-CTA/SM persistent grid sizing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn blackwell_shallow_2cta_fits(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32),
+    tmem_columns: u32,
+    smem_bytes: u32,
+) -> bool {
+    let (tile_m, tile_n, tile_k, cluster_ctas) = tile;
+    req.kind.is_dense()
+        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.dtype.is_block_scaled_fp4()
+        && cluster_ctas == 1
+        && tile_k > 0
+        && req.k <= tile_k
+        && tile_m == 128
+        && tile_n <= 128
+        && tmem_columns > 0
+        && tmem_columns.saturating_mul(2) <= facts.max_tmem_columns
+        && smem_bytes > 0
+        && (smem_bytes as u64).saturating_add(facts.reserved_smem_per_cta as u64)
+            <= (facts.smem_per_sm / 2) as u64
+}
+
 /// Stages, bytes from one to the next, and shared memory of a block, with `raw_bytes` in each stage beside the operands.
 #[allow(clippy::question_mark, clippy::too_many_arguments)]
 fn gemm_stages(
@@ -3157,6 +3187,7 @@ fn gemm_stages(
     loaded: GemmRows,
     raw_bytes: u32,
     splits: u32,
+    tmem_columns: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
     let uses_tma = loaded.a_tma;
@@ -3179,23 +3210,31 @@ fn gemm_stages(
     let k_cap = pinned_ring_k_cap(req, streams_across_tiles, loaded, tile_k, splits);
     // Shallow-K non-TGMM products (`k_tiles <= 2`, e.g. low-rank r=16/32 LoRA/adapter projections)
     // complete each output tile in 1-2 K-steps. Single-step (`k_tiles == 1`) single-CTA dense
-    // Blackwell `128×<=128` tiles cap at 2 stages (double-buffered cross-tile streaming) so
-    // `smem <= smem_per_sm / 2` and `tmem <= 256` fit 2 resident CTAs/SM for HBM-bound epilogues;
-    // other shallow-K shapes cap at 4 stages to avoid 13-26 stage 224 KiB allocations.
+    // Blackwell `128×<=128` tiles cap at 2 stages ONLY when 2 stages + trailer + reservation
+    // actually fit 2 CTAs/SM in both SMEM and TMEM (`blackwell_shallow_2cta_fits`), avoiding
+    // capping 1-CTA/SM tiles such as `128×128×128`; other shallow-K shapes cap at 4 stages.
     let shallow_k_cap = if req.requested_stages == 0
         && !req.kind.is_tgmm()
         && tile_k > 0
         && req.k.div_ceil(tile_k) <= 2
     {
-        if req.kind.is_dense()
-            && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && matches!(req.scale_mode, GemmScaleMode::None)
-            && !req.dtype.is_block_scaled_fp4()
-            && cluster_ctas == 1
-            && req.k <= tile_k
-            && tile_m == 128
-            && tile_n <= 128
-        {
+        let two_stage_base = match ring_stage_bytes(
+            req, exec_family, tile_m, tile_n, tile_k, cta_group, cluster_ctas, loaded, extra_bytes,
+        ) {
+            Ok(raw) => match checked_align_up(raw, 1024) {
+                Some(stride) => stride.saturating_mul(2).saturating_add(gemm_stage_trailer_bytes(2)),
+                None => 0,
+            },
+            Err(_) => 0,
+        };
+        if blackwell_shallow_2cta_fits(
+            req,
+            exec_family,
+            facts,
+            (tile_m, tile_n, tile_k, cluster_ctas),
+            tmem_columns,
+            two_stage_base,
+        ) {
             2u32
         } else {
             4u32
@@ -3656,39 +3695,13 @@ pub(crate) fn ampere_2cta_per_sm(
             <= (facts.smem_per_sm / 2) as u64
 }
 
-/// Whether a single-CTA shallow-K (`K <= tile_k`) dense Blackwell `tcgen05` tile fits two
-/// concurrent CTAs per SM in both SMEM (`smem + reserved <= smem_per_sm / 2`) and TMEM
-/// (`2 * tmem_columns <= max_tmem_columns`), doubling epilogue HBM MLP for residual-add GEMMs.
-pub(crate) const fn blackwell_shallow_2cta_per_sm(
-    req: GemmPlanRequest,
-    exec_family: NvidiaIsaFamily,
-    facts: NvidiaTargetFacts,
-    tile: (u32, u32, u32, u32),
-    tmem_columns: u32,
-    smem_bytes: u32,
-) -> bool {
-    let (tile_m, tile_n, tile_k, cluster_ctas) = tile;
-    req.kind.is_dense()
-        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(req.scale_mode, GemmScaleMode::None)
-        && !req.dtype.is_block_scaled_fp4()
-        && cluster_ctas == 1
-        && tile_k > 0
-        && req.k <= tile_k
-        && tile_m == 128
-        && tile_n <= 128
-        && tmem_columns > 0
-        && tmem_columns.saturating_mul(2) <= facts.max_tmem_columns
-        && (smem_bytes as u64).saturating_add(facts.reserved_smem_per_cta as u64)
-            <= (facts.smem_per_sm / 2) as u64
-}
-
 /// Reservation-aware and TMEM-aware epilogue SMEM slack for Blackwell `tcgen05` CTAs:
 /// persistent 1-CTA/SM launches claim the full remaining SMEM instead of reserving space for
 /// unlaunched CTAs, while 2-CTA/SM eligible launches preserve the exact `smem_per_sm / tier` cap.
 #[allow(clippy::too_many_arguments)]
 const fn blackwell_epilogue_slack_smem(
     req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     tile: (u32, u32, u32, u32),
     persistent: bool,
@@ -3698,19 +3711,13 @@ const fn blackwell_epilogue_slack_smem(
     if base_smem == 0 || base_smem >= facts.max_smem_bytes {
         return 0;
     }
-    let (tile_m, tile_n, tile_k, cluster_ctas) = tile;
     let by_tmem = if tmem_columns > 0 { facts.max_tmem_columns / tmem_columns } else { 1 };
     let max_res = if persistent && !req.uses_clc {
-        let can_2cta = req.kind.is_dense()
-            && matches!(req.scale_mode, GemmScaleMode::None)
-            && !req.dtype.is_block_scaled_fp4()
-            && cluster_ctas == 1
-            && tile_k > 0
-            && req.k <= tile_k
-            && tile_m == 128
-            && tile_n <= 128;
-        let want = if can_2cta { 2 } else { 1 };
-        if by_tmem < want { by_tmem } else { want }
+        if blackwell_shallow_2cta_fits(req, exec_family, facts, tile, tmem_columns, base_smem) {
+            2
+        } else {
+            1
+        }
     } else {
         by_tmem
     };
@@ -3801,10 +3808,12 @@ fn plan_gemm_rows_cluster_once(
         loaded,
         raw_bytes,
         splits,
+        tmem_columns,
     )?;
     let ep_slack = if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         blackwell_epilogue_slack_smem(
             req,
+            exec_family,
             facts,
             (tile_m, tile_n, tile_k, cluster_ctas),
             persistent,
@@ -3839,7 +3848,7 @@ fn plan_gemm_rows_cluster_once(
             warpgroups,
             loaded.a_tma,
             stages.saturating_mul(stage_stride_bytes),
-        ) || blackwell_shallow_2cta_per_sm(
+        ) || blackwell_shallow_2cta_fits(
             req,
             exec_family,
             facts,

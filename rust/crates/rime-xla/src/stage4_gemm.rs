@@ -3180,12 +3180,11 @@ mod tests {
             false,
         );
         assert!(gmm.entry_symbol.contains("rime_gmm_bf16"));
-        // Upgraded Blackwell `gmm` (`GatheredRows`) loads A via 2D `tile::gather4` TMA and W[G, N, K] via rank-3 TMA!
-        assert_eq!(gmm.tma_descriptors.len(), 2);
-        assert_eq!(gmm.tma_descriptors[0].rank, 2);
-        assert_eq!(gmm.tma_descriptors[0].buffer_index, 0);
-        assert_eq!(gmm.tma_descriptors[1].rank, 3);
-        assert_eq!(gmm.tma_descriptors[1].buffer_index, 1);
+        // Blackwell `gmm` (`GatheredRows`) stages gathered A via 64-thread parallel `cp.async`
+        // and loads W[G, N, K] via rank-3 TMA.
+        assert_eq!(gmm.tma_descriptors.len(), 1);
+        assert_eq!(gmm.tma_descriptors[0].rank, 3);
+        assert_eq!(gmm.tma_descriptors[0].buffer_index, 1);
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(8)));
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(384)));
 

@@ -3366,6 +3366,10 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             eff_m
         };
+        let allow_gmm_layout_b = matches!(req.kind, GemmKernelKind::GroupedGmm)
+            && (req.requested_tile_m == 128 || tile_rows < 256)
+            && reads.a.is_none()
+            && reads.b.is_none();
         let clusters: &[u32] = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 128
             && matches!(req.kind, GemmKernelKind::Dense)
@@ -3378,10 +3382,7 @@ fn rank_dense_gemm_tiles_pass(
             &[0, 4]
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 128
-            && matches!(req.kind, GemmKernelKind::GroupedGmm)
-            && (req.requested_tile_m == 128 || tile_rows < 256)
-            && reads.a.is_none()
-            && reads.b.is_none()
+            && allow_gmm_layout_b
         {
             &[0, 2]
         } else {
@@ -3439,13 +3440,13 @@ fn rank_dense_gemm_tiles_pass(
                     if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
                         continue;
                     }
-                    // `clusters` excludes 2-CTA Layout B on hooked `GroupedGmm` (`reads.a`/`b`);
-                    // reject `plan_gemm_rows_cluster`'s SMEM-overflow fallback into `cl = 2`.
+                    // Reject `plan_gemm_rows_cluster`'s SMEM-overflow fallback into 2-CTA Layout B
+                    // whenever `allow_gmm_layout_b` excludes it from candidate enumeration.
                     if cl == 0
                         && tile_m == 128
                         && plan.uses_cta_group_2
                         && matches!(req.kind, GemmKernelKind::GroupedGmm)
-                        && (reads.a.is_some() || reads.b.is_some())
+                        && !allow_gmm_layout_b
                     {
                         continue;
                     }
