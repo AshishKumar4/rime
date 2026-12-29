@@ -1278,6 +1278,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             if let (Op::Gather(gather), [src, starts], [dst]) = (&node.op, &node.operands[..], &node.results[..])
                 && !hosted.contains(dst)
                 && !hosted.contains(src)
+                && !order_dependent.contains(starts)
             {
                 let (src, starts, dst) = (*src, *starts, *dst);
                 let proj = projection(gather, &program.values[src], &program.values[dst]);
@@ -1291,14 +1292,10 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     None
                 };
                 if proj.is_some() || const_g.is_some() {
-                    let fenced_src = fence_discarded_order(
-                        program, &mut kept, src, &[starts], &mut hosted, &mut order_dependent,
-                        &pure_operands, &mut barrier_peers, &mut gather_memo,
-                    );
                     let dst_dims = program.values[dst].dims.clone();
                     if let Some(dims) = proj {
-                        let (op, operand) = project_gather(&mut program.values, fenced_src, &dst_dims, dims, &mut kept);
-                        if operand != fenced_src {
+                        let (op, operand) = project_gather(&mut program.values, src, &dst_dims, dims, &mut kept);
+                        if operand != src {
                             let reshaped = kept.last().expect("project_gather pushed reshape");
                             mark_order_dependent(reshaped, &mut order_dependent);
                             record_order_edges(reshaped, program, &mut pure_operands, &mut barrier_peers);
@@ -1309,20 +1306,20 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         let stride = vec![1; start.len()];
                         if dims == dst_dims && window.iter().copied().eq(0..dst_dims.len()) {
                             node.op = Op::Slice { start, stride };
-                            node.operands = vec![fenced_src];
+                            node.operands = vec![src];
                         } else {
                             let el = program.values[dst].element;
                             let sliced_val = program.values.len();
                             program.values.push(Shape { element: el, dims });
                             let sl_node = Node {
                                 op: Op::Slice { start: start.clone(), stride: stride.clone() },
-                                operands: vec![fenced_src],
+                                operands: vec![src],
                                 results: vec![sliced_val],
                                 captures: Vec::new(),
                             };
                             mark_order_dependent(&sl_node, &mut order_dependent);
                             record_order_edges(&sl_node, program, &mut pure_operands, &mut barrier_peers);
-                            slices.insert(sliced_val, (fenced_src, start, stride));
+                            slices.insert(sliced_val, (src, start, stride));
                             kept.push(sl_node);
                             let (op, operand) =
                                 project_gather(&mut program.values, sliced_val, &dst_dims, window, &mut kept);
