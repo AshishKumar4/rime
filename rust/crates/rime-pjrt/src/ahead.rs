@@ -18,7 +18,7 @@
 //! to share or not.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use rime_graph::Memory;
 
@@ -228,14 +228,28 @@ fn replay(
     again
 }
 
-fn splice(steps: &mut Vec<Step>, mut more: Insertions, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> bool {
-    let is_any = !more.is_empty();
+fn splice(steps: &mut Vec<Step>, more: Insertions, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> bool {
+    splice_with_removed(steps, more, &HashSet::new(), tensors, memory)
+}
+
+fn splice_with_removed(
+    steps: &mut Vec<Step>,
+    mut more: Insertions,
+    removed: &HashSet<usize>,
+    tensors: &mut Vec<Tensor>,
+    memory: &mut Vec<Memory>,
+) -> bool {
+    let is_any = !more.is_empty() || !removed.is_empty();
     for (nth, mut step) in std::mem::take(steps).into_iter().enumerate() {
         if let Some((again, mut names)) = more.remove(&nth) {
             steps.extend(again);
-            rename(&mut step, &mut names, tensors, memory);
+            if !removed.contains(&nth) {
+                rename(&mut step, &mut names, tensors, memory);
+            }
         }
-        steps.push(step);
+        if !removed.contains(&nth) {
+            steps.push(step);
+        }
     }
     is_any
 }

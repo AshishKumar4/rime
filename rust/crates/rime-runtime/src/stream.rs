@@ -284,7 +284,7 @@ impl Stream {
             return Err(INVALID_CONTEXT.into());
         }
         self.release_finished()?;
-        let finished = context.new_event_with_flags(None)?;
+        let finished = context.new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING))?;
         let buffers = buffers.into_iter();
         let mut leases = Vec::with_capacity(buffers.size_hint().0);
         for (storage, written) in buffers {

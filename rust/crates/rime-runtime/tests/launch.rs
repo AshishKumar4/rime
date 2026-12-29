@@ -2244,3 +2244,30 @@ fn stand_in_allocation_ooms_preserve_host_device_and_vmm_rollback() {
     drop((graph, src, dst));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn graph_fill_nodes_support_4_2_and_1_byte_aligned_spans() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // Pre-fill a 32-byte buffer with 0xA5 sentinel bytes, then zero three disjoint sub-spans
+    // exercising 4-byte (`offset=4, len=8`), 2-byte (`offset=14, len=6`), and 1-byte
+    // (`offset=21, len=5`) graph memset widths without disturbing neighboring bytes.
+    let buf = gpu.from_host(&mut stream, BufferDType::U8, &[32], &[0xA5u8; 32]).unwrap();
+    let mut step = Step::new();
+    let slot = step.tensor(&buf);
+    step.zero_part(slot, 4, 8).unwrap();
+    step.zero_part(slot, 14, 6).unwrap();
+    step.zero_part(slot, 21, 5).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    stream.replay(&mut graph).unwrap();
+    let got: Vec<u8> = buf.to_host(&mut stream).unwrap();
+    let mut want = vec![0xA5u8; 32];
+    want[4..12].fill(0);
+    want[14..20].fill(0);
+    want[21..26].fill(0);
+    assert_eq!(got, want, "4-, 2-, and 1-byte graph memsets must zero exact spans");
+    drop((graph, buf));
+    driver.assert_no_misuse();
+}
