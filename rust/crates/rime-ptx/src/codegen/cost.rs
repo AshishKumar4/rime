@@ -2685,11 +2685,12 @@ fn product_price<E>(
             add_direct_reduction(&mut work, updates, scratch, Some(v));
             (bytes / (128.0 * f64::from(v)), 0.0)
         } else {
-            // A Hopper scratch pointer cannot carry a TMA map. It takes scalar reductions unless
-            // a grouped kernel coalesces through shared memory; unaligned Blackwell scalars land here too.
-            let vector = req.kind.is_tgmm() && hopper.is_some();
+            // A Hopper scratch pointer cannot carry a TMA map; both dense `Launch::Sums` and
+            // grouped TGMM coalesce 16B `red.global.add.v4.f32` through the reserved SMEM box.
+            let vector = (req.kind.is_tgmm() || req.kind.is_dense()) && hopper.is_some();
             if vector {
                 work.quad_reductions += updates / 512.0;
+                work.shared_bytes += 2.0 * updates;
                 work.control += updates / 16.0;
                 work.l2_bytes += 2.0 * updates - scratch;
             } else {
@@ -3115,7 +3116,9 @@ fn rank_dense_gemm_tiles_pass(
             }
             return false;
         }
-        if (req.requested_tile_m == 0 && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
+        if (req.requested_tile_m == 0
+            && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)
+            && plan.tile_m > tile_rows)
             || (req.requested_tile_m == 0
                 && matches!(
                     req.kind,
@@ -3265,7 +3268,7 @@ fn rank_dense_gemm_tiles_pass(
                 vec![64, 128]
             };
             if can_cluster && req.requested_tile_m == 0 {
-                if part_rows_only {
+                if tile_rows >= 256 || part_rows_only {
                     ms.push(256);
                 } else {
                     has_part_rows = true;
