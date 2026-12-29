@@ -8030,23 +8030,27 @@ mod tests {
         }
     }
 
+    fn encode_row_io(vals: &[f32], dt: ReductionIoDType) -> Vec<u8> {
+        match dt {
+            ReductionIoDType::F32 => f32_bytes(vals),
+            ReductionIoDType::Bf16 => bf16_bytes(vals),
+            ReductionIoDType::F16 => vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
+        }
+    }
+
+    fn quant_row_io(v: f32, dt: ReductionIoDType) -> f32 {
+        match dt {
+            ReductionIoDType::F32 => v,
+            ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
+            ReductionIoDType::F16 => f16_to_f32(f32_to_f16(v)),
+        }
+    }
+
     #[test]
     fn gather_row_vectorized_matches_scalar_across_mixed_dtypes_routes_and_alignment() {
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
-        let encode_io = |vals: &[f32], dt: ReductionIoDType| -> Vec<u8> {
-            match dt {
-                ReductionIoDType::F32 => f32_bytes(vals),
-                ReductionIoDType::Bf16 => bf16_bytes(vals),
-                ReductionIoDType::F16 => vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
-            }
-        };
-        let quant_io = |v: f32, dt: ReductionIoDType| -> f32 {
-            match dt {
-                ReductionIoDType::F32 => v,
-                ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
-                ReductionIoDType::F16 => f16_to_f32(f32_to_f16(v)),
-            }
-        };
+        let encode_io = encode_row_io;
+        let quant_io = quant_row_io;
 
         // 1. `GatherSum`: aligned 128-bit `v4` vs misaligned-buffer scalar fallback across
         //    uniform BF16/F16 (`routes=8`/`12` hoisted, `routes=32` & `512t` `routes=8` looped),
@@ -8315,6 +8319,274 @@ mod tests {
             let misaligned = run_gather_dot(&k, &cancel_row, &tbl, &cancel_ag, 1, 1, 4, routes, 4);
             assert_eq!(aligned, misaligned, "gather_dot cancellation alignment drift (routes={routes})");
             assert_eq!(read_f32s(&aligned), vec![0.0f32; routes]);
+        }
+    }
+
+    #[test]
+    fn mixed_sources_vectorized_matches_scalar_and_cancellation() {
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let encode_io = encode_row_io;
+        let quant_io = quant_row_io;
+
+        // Distinct thread counts & q_stage_cols emit distinct entry symbols.
+        let mk_spec = |threads_per_block, row_width_hint| MixedSourcesSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            kind: MixedSourcesKind::Anchored,
+            sources: 3,
+            scaled: true,
+            has_known: true,
+            has_valid: true,
+            shifted: true,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block,
+            row_width_hint,
+        };
+        let tbl_opts = MixedSourcesOptions {
+            backward: false,
+            last_partial: false,
+            emit_stream: false,
+            table_rows: 4,
+            want_dweights: false,
+        };
+        assert_ne!(
+            emit_mixed_sources_ptx_with_options(mk_spec(64, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
+            emit_mixed_sources_ptx_with_options(mk_spec(256, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
+        );
+        assert_ne!(
+            emit_mixed_sources_ptx_with_options(mk_spec(64, 0), tbl_opts, b200).unwrap().module.kernels[0].name,
+            emit_mixed_sources_ptx_with_options(mk_spec(64, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
+        );
+
+        // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
+        //    fallback across BF16/F16/F32, Anchored/Mixture, shifted/unshifted, last_partial,
+        //    emit_stream, and table-folded + `want_dweights`: every output buffer must be bitwise equal.
+        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols) in &[
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize),
+            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12),
+            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16),
+        ] {
+            let rows = 2usize;
+            let n_src = 3usize;
+            let exp_n = if last_partial { n_src - 1 } else { n_src };
+            let r_tbl = if table_rows > 0 { table_rows as usize } else { rows };
+            let is_anch = matches!(kind, MixedSourcesKind::Anchored);
+            let has_state = shifted || last_partial;
+            let out_eb = if shifted { io_dt.element_bytes() as usize } else { 4 };
+            let io_eb = io_dt.element_bytes() as usize;
+
+            let srcs: Vec<f32> = (0..rows * exp_n * cols)
+                .map(|i| quant_io((((i * 7 + 3) % 19) as f32 - 9.0) * 0.25, io_dt))
+                .collect();
+            let weights: Vec<f32> = (0..rows * r_tbl).map(|i| if i % 3 == 0 { 0.0 } else { 0.25 * ((i % 5) as f32 + 1.0) }).collect();
+            let q: Vec<f32> = (0..r_tbl * cols).map(|i| (((i * 5 + 1) % 17) as f32 - 8.0) * 0.125).collect();
+            let starts: Vec<f32> = (0..n_src).map(|i| 0.2 + 0.15 * (i as f32)).collect();
+            let bias: Vec<f32> = (0..r_tbl * n_src * cols).map(|i| (((i * 3 + 2) % 13) as f32 - 6.0) * 0.125).collect();
+            let known: Vec<f32> = (0..r_tbl * n_src).map(|i| 0.1 * ((i % 7) as f32 - 3.0)).collect();
+            let valid: Vec<f32> = vec![1.0, 1.0, 1.0];
+            let state: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 11 + 1) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
+            let anchor: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 13 + 5) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
+            let dout: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    let v = (((i * 9 + 4) % 17) as f32 - 8.0) * 0.125;
+                    if shifted { quant_io(v, io_dt) } else { v }
+                })
+                .collect();
+            let dstr: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    let v = (((i * 6 + 2) % 13) as f32 - 6.0) * 0.125;
+                    if shifted { quant_io(v, io_dt) } else { v }
+                })
+                .collect();
+
+            let spec = MixedSourcesSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: io_dt,
+                kind,
+                sources: n_src as u32,
+                scaled: true,
+                has_known: true,
+                has_valid: true,
+                shifted,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: cols as u32,
+            };
+            for backward in [false, true] {
+                let opts = MixedSourcesOptions {
+                    backward,
+                    last_partial,
+                    emit_stream,
+                    table_rows,
+                    want_dweights: backward && table_rows > 0,
+                };
+                let k = emit_mixed_sources_ptx_with_options(spec, opts, b200).unwrap();
+                let run_ms = |misalign_q: bool| -> Vec<Vec<u8>> {
+                    let mut params: Vec<(&str, ParamVal)> = Vec::new();
+                    let mut bufs: Vec<Vec<u8>> = Vec::new();
+                    params.push(("p_sources", ParamVal::Buf(bufs.len())));
+                    bufs.push(encode_io(&srcs, io_dt));
+                    if table_rows > 0 {
+                        params.push(("p_weights", ParamVal::Buf(bufs.len())));
+                        bufs.push(f32_bytes(&weights));
+                    }
+                    let qb = f32_bytes(&q);
+                    if misalign_q {
+                        let mut qp = vec![0u8; 4];
+                        qp.extend_from_slice(&qb);
+                        params.push(("p_query", ParamVal::BufFrom(bufs.len(), 4)));
+                        bufs.push(qp);
+                    } else {
+                        params.push(("p_query", ParamVal::Buf(bufs.len())));
+                        bufs.push(qb);
+                    }
+                    params.push(("p_starts", ParamVal::Buf(bufs.len())));
+                    bufs.push(f32_bytes(&starts));
+                    if is_anch {
+                        params.push(("p_bias", ParamVal::Buf(bufs.len())));
+                        bufs.push(f32_bytes(&bias));
+                    }
+                    params.push(("p_known", ParamVal::Buf(bufs.len())));
+                    bufs.push(f32_bytes(&known));
+                    params.push(("p_valid", ParamVal::Buf(bufs.len())));
+                    bufs.push(f32_bytes(&valid));
+                    if has_state {
+                        params.push(("p_state", ParamVal::Buf(bufs.len())));
+                        bufs.push(encode_io(&state, io_dt));
+                    }
+                    if last_partial {
+                        params.push(("p_anchor", ParamVal::Buf(bufs.len())));
+                        bufs.push(encode_io(&anchor, io_dt));
+                    }
+                    if backward {
+                        params.push(("p_dout", ParamVal::Buf(bufs.len())));
+                        bufs.push(if shifted { encode_io(&dout, io_dt) } else { f32_bytes(&dout) });
+                        if emit_stream {
+                            params.push(("p_dstream", ParamVal::Buf(bufs.len())));
+                            bufs.push(if shifted { encode_io(&dstr, io_dt) } else { f32_bytes(&dstr) });
+                        }
+                    }
+                    let ret_start = bufs.len();
+                    let grid_x = if backward && table_rows > 0 { 2u32 } else { rows as u32 };
+                    if !backward {
+                        params.push(("p_out", ParamVal::Buf(bufs.len())));
+                        bufs.push(vec![0u8; rows * cols * out_eb]);
+                        if emit_stream {
+                            params.push(("p_stream_out", ParamVal::Buf(bufs.len())));
+                            bufs.push(vec![0u8; rows * cols * out_eb]);
+                        }
+                    } else {
+                        params.push(("p_dsources", ParamVal::Buf(bufs.len())));
+                        bufs.push(vec![0u8; rows * exp_n * cols * io_eb]);
+                        params.push(("p_dquery", ParamVal::Buf(bufs.len())));
+                        bufs.push(vec![0u8; (if table_rows > 0 { grid_x as usize * r_tbl } else { rows }) * cols * 4]);
+                        params.push(("p_dstarts", ParamVal::Buf(bufs.len())));
+                        bufs.push(vec![0u8; rows * n_src * 4]);
+                        if is_anch {
+                            params.push(("p_dbias", ParamVal::Buf(bufs.len())));
+                            bufs.push(vec![0u8; (if table_rows > 0 { grid_x as usize * r_tbl } else { rows }) * n_src * cols * 4]);
+                        }
+                        params.push(("p_dknown", ParamVal::Buf(bufs.len())));
+                        bufs.push(vec![0u8; rows * n_src * 4]);
+                        if has_state {
+                            params.push(("p_dstate", ParamVal::Buf(bufs.len())));
+                            bufs.push(vec![0u8; rows * cols * io_eb]);
+                        }
+                        if last_partial {
+                            params.push(("p_danchor", ParamVal::Buf(bufs.len())));
+                            bufs.push(vec![0u8; rows * cols * io_eb]);
+                        }
+                        if opts.want_dweights {
+                            params.push(("p_dweights", ParamVal::Buf(bufs.len())));
+                            bufs.push(vec![0u8; rows * r_tbl * 4]);
+                        }
+                    }
+                    params.push(("p_rows", ParamVal::U32(rows as u32)));
+                    params.push(("p_cols", ParamVal::U32(cols as u32)));
+                    if table_rows > 0 {
+                        params.push(("p_weight_rows", ParamVal::U32(rows as u32)));
+                    }
+                    params.push(("p_eps", ParamVal::F32(1e-6)));
+                    let res = run_ptx_grid(&k.ptx_text, [grid_x, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
+                    res.buffers[ret_start..].to_vec()
+                };
+                assert_eq!(
+                    run_ms(false),
+                    run_ms(true),
+                    "mixed_sources vec vs scalar mismatch (io={io_dt:?}, kind={kind:?}, bwd={backward}, tbl={table_rows})"
+                );
+            }
+        }
+
+        // 2. FP32 cancellation witness (`cols = 4`, `v = [64, 1, -64, 0]`, `q = [64, 2^-12, 64, 0]`):
+        //    aligned `v4.f32` and misaligned `BufFrom(4)` preserve identical 4-element chunk grouping.
+        let c_src = f32_bytes(&[64.0, 1.0, -64.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
+        let c_q = f32_bytes(&[64.0, 2.0f32.powi(-12), 64.0, 0.0]);
+        let c_st = f32_bytes(&[0.5, 0.5]);
+        let c_do = f32_bytes(&[1.0, -0.5, 0.25, 0.75]);
+        let c_spec = MixedSourcesSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            kind: MixedSourcesKind::Mixture,
+            sources: 2,
+            scaled: true,
+            has_known: false,
+            has_valid: false,
+            shifted: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 4,
+        };
+        for backward in [false, true] {
+            let k = emit_mixed_sources_ptx_with_options(
+                c_spec,
+                MixedSourcesOptions { backward, ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            let run_c = |misalign: bool| {
+                let (qp, qb) = if misalign {
+                    let mut p = vec![0u8; 4];
+                    p.extend_from_slice(&c_q);
+                    (ParamVal::BufFrom(1, 4), p)
+                } else {
+                    (ParamVal::Buf(1), c_q.clone())
+                };
+                let mut params = vec![
+                    ("p_sources", ParamVal::Buf(0)),
+                    ("p_query", qp),
+                    ("p_starts", ParamVal::Buf(2)),
+                ];
+                let mut bufs = vec![c_src.clone(), qb, c_st.clone()];
+                let ret_start = if !backward {
+                    params.push(("p_out", ParamVal::Buf(3)));
+                    bufs.push(vec![0u8; 16]);
+                    3
+                } else {
+                    params.push(("p_dout", ParamVal::Buf(3)));
+                    bufs.push(c_do.clone());
+                    params.push(("p_dsources", ParamVal::Buf(4)));
+                    bufs.push(vec![0u8; 32]);
+                    params.push(("p_dquery", ParamVal::Buf(5)));
+                    bufs.push(vec![0u8; 16]);
+                    params.push(("p_dstarts", ParamVal::Buf(6)));
+                    bufs.push(vec![0u8; 8]);
+                    4
+                };
+                params.extend([
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(4)),
+                    ("p_eps", ParamVal::F32(1e-6)),
+                ]);
+                run_ptx_grid(&k.ptx_text, [1, 1], k.threads_per_block, k.smem_bytes, &params, bufs).buffers
+                    [ret_start..]
+                    .to_vec()
+            };
+            assert_eq!(run_c(false), run_c(true), "mixed_sources cancellation alignment drift (bwd={backward})");
         }
     }
 }

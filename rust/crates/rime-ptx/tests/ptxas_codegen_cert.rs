@@ -54,13 +54,14 @@ use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
     GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
-    RowChainSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
-    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
+    MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp,
+    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec,
+    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
-    emit_router_ptx, emit_row_chain_ptx, emit_row_norm_bwd_ptx,
+    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_stream_mix_ptx,
+    emit_mixed_sources_ptx_with_options, emit_router_ptx, emit_row_chain_ptx,
+    emit_row_norm_bwd_ptx,
     emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
@@ -2611,7 +2612,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         .unwrap();
         check_clean_cubin("rows_rms_gate_first_fp32_stage", &gf_rms, sm, &gf_rms.module.kernels[0].name, ptxas, &scratch, &mut report);
 
-        let ms = emit_mixed_sources_ptx(MixedSourcesSpec {
+        let ms_base = MixedSourcesSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             kind: MixedSourcesKind::Anchored,
@@ -2624,17 +2625,48 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             uses_pdl: pdl,
             threads_per_block: 0,
             row_width_hint: 2560,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "rows_mixed_sources_anchored",
-            &ms,
-            sm,
-            &ms.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+        };
+        for (tag, spec, opts) in [
+            ("rows_mixed_sources_anchored", ms_base, MixedSourcesOptions::default()),
+            (
+                "rows_mixed_sources_anchored_512t",
+                MixedSourcesSpec { threads_per_block: 512, row_width_hint: 4096, ..ms_base },
+                MixedSourcesOptions::default(),
+            ),
+            (
+                "rows_mixed_sources_bwd_part_str",
+                ms_base,
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: true,
+                    emit_stream: true,
+                    table_rows: 0,
+                    want_dweights: false,
+                },
+            ),
+            (
+                "rows_mixed_sources_table_bwd_dw",
+                ms_base,
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: true,
+                    emit_stream: true,
+                    table_rows: 6,
+                    want_dweights: true,
+                },
+            ),
+        ] {
+            let ms = emit_mixed_sources_ptx_with_options(spec, opts, row_facts).unwrap();
+            check_clean_cubin(
+                tag,
+                &ms,
+                sm,
+                &ms.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         // 4. Router + GatherSum + GatherDot.
         let rt = emit_router_ptx(RouterSpec {
