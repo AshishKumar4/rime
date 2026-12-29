@@ -3390,8 +3390,9 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
                     (b, s)
                 }
                 "expanding_broadcast_ancestor_no_hoist" => {
-                    // Reads param `x` directly (2 KiB slice <= 100 KB) so only the 1 MiB expanding
-                    // broadcast exceeds `sent_at_start`.
+                    // Reads param `x` directly (2 KiB slice <= 100 KB) and pins the 1 MiB
+                    // expanding broadcast to `sh1` so `ReduceMax(b)` emits a second `AllReduce(Max)`
+                    // whose only oversized ancestor is the expanding broadcast itself.
                     let row = m.op(
                         0,
                         Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
@@ -3399,7 +3400,8 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
                         (Element::S32, &[1, 1024]),
                     );
                     let row_1d = m.op(0, Op::Reshape, &[row], (Element::S32, &[1024]));
-                    let b = m.op(0, Op::Broadcast { dims: vec![1] }, &[row_1d], (Element::S32, &[512, 1024]));
+                    let b_raw = m.op(0, Op::Broadcast { dims: vec![1] }, &[row_1d], (Element::S32, &[512, 1024]));
+                    let b = m.op(0, Op::Constrain(sh1.clone()), &[b_raw], (Element::S32, &[512, 1024]));
                     let s = m.reduce(0, b, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
                     (b, s)
                 }
