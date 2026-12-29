@@ -1455,6 +1455,125 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         assert!(!rep.attrs.iter().any(|(k, _)| k == "b_layout"));
     }
 
+    // 1f. Batched `Bias` + `BiasResidualAdd` (narrowed BF16) + dead-intermediate `Bias` in-place
+    //     `accumulate=true, inplace=true` compile cleanly through Stage 4 with exact `output_aliases`.
+    {
+        for (mode, expect_ep, expect_alias) in [
+            ("bias_bf16", "bias", None),
+            ("bias_res_bf16", "bias_residual", None),
+            ("bias_inplace_acc", "bias", Some(3u32)),
+        ] {
+            let mut g = Graph::default();
+            let a = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [4, 64, 128]));
+            let b = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [4, 96, 128]));
+            let bias = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [4, 96]));
+            let bbc = add_node(&mut g, Op::Broadcast { dims: vec![0, 2] }, vec![bias], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+            let dot = dot_3d(&mut g, a, b, [4, 64, 96], 2, 2);
+            let biased = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dot, bbc], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+            let out = match mode {
+                "bias_bf16" => add_node(&mut g, Op::Convert, vec![biased], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0],
+                "bias_res_bf16" => {
+                    let res = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [4, 64, 96]));
+                    let rw = add_node(&mut g, Op::Convert, vec![res], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![biased, rw], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                "bias_inplace_acc" => {
+                    let p3 = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [4, 64, 96]));
+                    let dead = add_node(&mut g, Op::Unary(UnaryOp::Neg), vec![p3], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0];
+                    let rw = add_node(&mut g, Op::Convert, vec![dead], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![biased, rw], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                _ => unreachable!(),
+            };
+            g.outputs = vec![out];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect(mode);
+            let [rep] = &plan.replacements[..] else { panic!("{mode}: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            assert_eq!(
+                planned.output_aliases,
+                expect_alias.map_or_else(Vec::new, |op| vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: op }])
+            );
+            compile_admitted_replacement(target, rep);
+        }
+    }
+
+    // 1g. Batched activations (`UnaryOp::Silu` + dead in-place `accumulate`, `Gelu`, `ReluSq`)
+    //     and `rime.syrk` (`accumulate=true` out-of-place & dead in-place) all admit and compile.
+    {
+        for (mode, expect_ep) in [("silu_acc", "silu"), ("gelu", "gelu"), ("relu_sq", "relu_sq")] {
+            let mut g = Graph::default();
+            let a = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [4, 64, 128]));
+            let b = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [4, 96, 128]));
+            let dot = dot_3d(&mut g, a, b, [4, 64, 96], 2, 2);
+            let out = match mode {
+                "silu_acc" => {
+                    let act = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![dot], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let p2 = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [4, 64, 96]));
+                    let dead = add_node(&mut g, Op::Unary(UnaryOp::Neg), vec![p2], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0];
+                    let acc_f32 = add_node(&mut g, Op::Convert, vec![dead], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![act, acc_f32], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                "gelu" => {
+                    let act = add_node(&mut g, Op::Unary(UnaryOp::GeluTanh), vec![dot], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![act], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                "relu_sq" => {
+                    let c0 = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+                    let z = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![c0], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let relu = add_node(&mut g, Op::Binary(BinaryOp::Max), vec![dot, z], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sq = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![relu, relu], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sq], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                _ => unreachable!(),
+            };
+            g.outputs = vec![out];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect(mode);
+            let [rep] = &plan.replacements[..] else { panic!("{mode}: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
+            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            if mode == "silu_acc" {
+                assert_eq!(planned.output_aliases, vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: 2 }]);
+            } else {
+                assert!(planned.output_aliases.is_empty());
+            }
+            compile_admitted_replacement(target, rep);
+        }
+
+        for dead_acc in [false, true] {
+            let mut g = Graph::default();
+            let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [4, 64, 128]));
+            let p1 = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [4, 64, 64]));
+            let acc_bf = if dead_acc {
+                add_node(&mut g, Op::Unary(UnaryOp::Neg), vec![p1], vec![Shape::new(FusionDtype::Bf16, [4, 64, 64])])[0]
+            } else {
+                p1
+            };
+            let dot = dot_3d(&mut g, x, x, [4, 64, 64], 2, 2);
+            let acc_f32 = add_node(&mut g, Op::Convert, vec![acc_bf], vec![Shape::new(FusionDtype::F32, [4, 64, 64])])[0];
+            let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dot, acc_f32], vec![Shape::new(FusionDtype::F32, [4, 64, 64])])[0];
+            let out = add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 64])])[0];
+            g.outputs = vec![out];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect("syrk accumulate");
+            let [rep] = &plan.replacements[..] else { panic!("syrk accumulate: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.syrk");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+            assert_eq!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)), dead_acc);
+            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            assert_eq!(
+                planned.output_aliases,
+                if dead_acc { vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: 1 }] } else { Vec::new() }
+            );
+            compile_admitted_replacement(target, rep);
+        }
+    }
+
     // 2a. Existing `rime.grouped_gmm(gather_mode="gathered_rows", first=true, epilogue="swiglu")`
     //     absorbs FP32->BF16 weight cast into `prologue_b` while preserving `swiglu`, `gather`, `first`.
     {
