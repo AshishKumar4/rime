@@ -11,6 +11,13 @@ const TARGETS: [TargetSm; 6] =
 
 /// Runs the kernel for `loops` on buffers that start `shift` bytes past an aligned address. Outputs start as `0xa5`.
 fn run(loops: &Loops, inputs: &[Vec<u8>], shift: u64) -> Vec<Vec<u8>> {
+    let out_slots = loops.outputs.len() - loops.in_place.len();
+    run_shifted(loops, inputs, &vec![shift; inputs.len() + out_slots])
+}
+
+/// Runs `loops` on `inputs` with an independent byte alignment shift per buffer (`inputs` followed
+/// by non-aliased `outputs`), verifying all targets emit cleanly.
+fn run_shifted(loops: &Loops, inputs: &[Vec<u8>], shifts: &[u64]) -> Vec<Vec<u8>> {
     let kernel = emit(loops, TargetSm::Sm103a).expect("a kernel");
     for target in TARGETS {
         emit(loops, target).expect("a kernel");
@@ -24,18 +31,35 @@ fn run(loops: &Loops, inputs: &[Vec<u8>], shift: u64) -> Vec<Vec<u8>> {
             memory.push(vec![0xa5; (output.count * output.ty.bytes()) as usize]);
         }
     }
-    launch(&kernel, &places, &mut memory, shift);
+    assert_eq!(shifts.len(), memory.len(), "one alignment shift per distinct buffer");
+    launch_shifted(&kernel, &places, &mut memory, shifts);
     (0..loops.outputs.len()).map(|nth| memory[places[&format!("out{nth}")]].clone()).collect()
 }
 
 /// Runs all of `kernel`, whose parameters are the buffers `places` names, on `memory`.
 fn launch(kernel: &GeneratedKernel, places: &HashMap<String, usize>, memory: &mut [Vec<u8>], shift: u64) {
-    let first = shift as usize;
-    let arguments: Vec<(&str, Argument)> =
-        places.iter().map(|(name, buffer)| (name.as_str(), Argument::Buffer { buffer: *buffer, first })).collect();
-    let shifted = memory.iter().map(|bytes| [vec![0xa5; first], bytes.clone()].concat()).collect();
+    launch_shifted(kernel, places, memory, &vec![shift; memory.len()]);
+}
+
+fn launch_shifted(
+    kernel: &GeneratedKernel,
+    places: &HashMap<String, usize>,
+    memory: &mut [Vec<u8>],
+    shifts: &[u64],
+) {
+    let arguments: Vec<(&str, Argument)> = places
+        .iter()
+        .map(|(name, &buffer)| (name.as_str(), Argument::Buffer { buffer, first: shifts[buffer] as usize }))
+        .collect();
+    let shifted = memory
+        .iter()
+        .zip(shifts)
+        .map(|(bytes, &shift)| [vec![0xa5; shift as usize], bytes.clone()].concat())
+        .collect();
     let run = numbers::launch(kernel, &arguments, shifted).unwrap_or_else(|why| panic!("{why}"));
-    memory.iter_mut().zip(run.buffers).for_each(|(bytes, after)| bytes.copy_from_slice(&after[first..]));
+    for ((bytes, after), &shift) in memory.iter_mut().zip(run.buffers).zip(shifts) {
+        bytes.copy_from_slice(&after[shift as usize..]);
+    }
 }
 
 fn floats(vals: &[f32]) -> Vec<u8> {
@@ -2231,10 +2255,14 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             }
         }
 
+        // Dyadic fixture whose squared terms (`0.25, 1.0, 2.25, 4.0`) sum identically in FP32
+        // regardless of warp-vector vs scalar reduction order, proving exact raw-byte parity across
+        // aligned and independently misaligned (`x`-only, `w`-only, `y`-only, and all-shifted) runs.
+        let dyadic = [-1.5f32, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, -2.0];
         let x_f: Vec<f32> = (0..(rows * cols) as usize)
-            .map(|i| (((i * 7) % 31) as f32 - 15.0) * 0.125)
+            .map(|i| dyadic[(i * 7 + i / cols as usize) % dyadic.len()])
             .collect();
-        let w_f: Vec<f32> = (0..cols as usize).map(|i| 0.5 + (i % 13) as f32 * 0.0625).collect();
+        let w_f: Vec<f32> = (0..cols as usize).map(|i| 0.5 + (i % 8) as f32 * 0.125).collect();
         let (x_bytes, w_bytes) = if io_ty == Ty::Bf16 {
             (to_bf16(&x_f), to_bf16(&w_f))
         } else {
@@ -2261,41 +2289,61 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
                 want[r * cols as usize + c] = quant(xv * inv * wv);
             }
         }
-        for shift in SHIFTS {
-            let out = run(&rms, &[x_bytes.clone(), w_bytes.clone()], shift);
-            let got: Vec<f32> = if io_ty == Ty::Bf16 {
-                out[0]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&c| from_bf16(u16::from_le_bytes(c)))
-                    .collect()
-            } else {
-                out[0].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
-            };
-            let rel = if io_ty == Ty::Bf16 { 1e-2 } else { 1e-4 };
-            for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
-                let tol = rel * w.abs().max(1.0);
-                assert!(
-                    (g - w).abs() <= tol,
-                    "{io_ty:?} D={cols} msq={save_msq} shift={shift} idx={idx}: got {g}, want {w}"
-                );
+        // Shift by natural element alignment (`2` for BF16, `4` for F32) so 4-, 8-, and 16-byte
+        // vector paths are genuinely misaligned and exercise the scalar fallback when any one of
+        // `x`, `w`, or `y` is offset independently.
+        let mis = io_ty.bytes();
+        let mut shift_cases: Vec<Vec<u64>> = vec![
+            vec![0, 0, 0],
+            vec![mis, 0, 0],
+            vec![0, mis, 0],
+            vec![0, 0, mis],
+            vec![mis, mis, mis],
+        ];
+        if save_msq {
+            for case in &mut shift_cases {
+                case.push(0);
             }
-            if save_msq {
-                let got_msq: Vec<f32> =
-                    out[1].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
-                for (r, (&g, &w)) in got_msq.iter().zip(&want_msq).enumerate() {
-                    assert!(
-                        (g - w).abs() <= 1e-4 * w.abs().max(1.0),
-                        "msq row={r} shift={shift}: got {g}, want {w}"
-                    );
-                }
+            shift_cases.push(vec![mis, mis, mis, 4]);
+        }
+        let baseline = run_shifted(&rms, &[x_bytes.clone(), w_bytes.clone()], &shift_cases[0]);
+        for shifts in &shift_cases[1..] {
+            let out = run_shifted(&rms, &[x_bytes.clone(), w_bytes.clone()], shifts);
+            assert_eq!(
+                out, baseline,
+                "{io_ty:?} D={cols} msq={save_msq} shifts={shifts:?}: aligned and misaligned runs must match bit-for-bit"
+            );
+        }
+        let got: Vec<f32> = if io_ty == Ty::Bf16 {
+            baseline[0]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| from_bf16(u16::from_le_bytes(c)))
+                .collect()
+        } else {
+            baseline[0].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+        };
+        let rel = if io_ty == Ty::Bf16 { 1e-2 } else { 1e-4 };
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            let tol = rel * w.abs().max(1.0);
+            assert!(
+                (g - w).abs() <= tol,
+                "{io_ty:?} D={cols} msq={save_msq} idx={idx}: got {g}, want {w}"
+            );
+        }
+        if save_msq {
+            let got_msq: Vec<f32> =
+                baseline[1].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            for (r, (&g, &w)) in got_msq.iter().zip(&want_msq).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "exact dyadic msq row={r}: got {g}, want {w}");
             }
         }
     }
 
     // 2. Non-coalescable transposed `[16, 17, 4]` and `[16, 17, 12]` BF16 loops vectorize to
-    //    8-byte `ld.global.v2.b32` / `st.global.v2.b32` instead of falling back to scalar.
+    //    8-byte `ld.global.v2.b32` / `st.global.v2.b32` and match bit-for-bit across aligned and
+    //    2-byte misaligned input/output offsets (genuinely exercising the scalar fallback).
     for inner in [4u64, 12u64] {
         let count = (16 * 17 * inner) as usize;
         let part = Part {
@@ -2334,9 +2382,9 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
                 }
             }
         }
-        for shift in SHIFTS {
-            let out = run(&loops, std::slice::from_ref(&src_bytes), shift);
-            assert_eq!(out[0], want_bytes, "[16, 17, {inner}] BF16 8-byte vector loop at shift={shift}");
+        for shifts in [[0u64, 0], [2, 0], [0, 2], [2, 2]] {
+            let out = run_shifted(&loops, std::slice::from_ref(&src_bytes), &shifts);
+            assert_eq!(out[0], want_bytes, "[16, 17, {inner}] BF16 vector/scalar parity at shifts={shifts:?}");
         }
     }
 }
