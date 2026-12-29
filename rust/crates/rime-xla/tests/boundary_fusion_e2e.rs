@@ -2070,12 +2070,13 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         compile_admitted_replacement(target, rep);
     }
 
-    // 4. `requested_splits=2` BF16 `rime.grouped_tgmm` under default CM02 (`use_cost_gate=true`):
-    //    bare, in-place accumulate, and prologue-only paths must all plan and price as 2-launch
-    //    split-K pairs (`sums` + `finish`).
+    // 4. `requested_splits=2` `rime.grouped_tgmm` under default CM02 (`use_cost_gate=true`):
+    //    bare, hooked epilogue, native paired accumulate, and prologue-only paths must all plan
+    //    and price as 2-launch split-K pairs (`sums` + `finish`).
     {
         let cm02 = RewriteOptions::default();
-        // 4a. In-place accumulate (`dW_acc += dW`) on `requested_splits=2` BF16 TGMM.
+        // 4a. BF16 `dw + acc` preserves BF16 rounding before add via `hook` + `inplace_side=0`
+        //     on a 2-launch split-K pair (never silently turning BF16 into native pre-round accumulate).
         let mut g = Graph::default();
         let dy = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [1024, 256]));
         let x = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [1024, 512]));
@@ -2095,17 +2096,50 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         g.outputs = vec![sum];
 
         let plan = rewrite_graph_admitted(&g, target, &cm02)
-            .expect("requested_splits=2 BF16 tgmm + inplace accumulate under CM02");
+            .expect("requested_splits=2 BF16 tgmm + hooked inplace_side under CM02");
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert!(rep.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)));
         assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
-        assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
-        assert!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "inplace_side" && *v == AttrVal::I64(0)));
+        assert!(!rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
         assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(dy), Some(x), Some(off), Some(acc)]);
         assert_eq!(compile_admitted_replacement(target, rep).len(), 2, "BF16 split-K TGMM must emit sums + finish pair");
 
-        // 4b. Prologue-only (`Convert(dY_f32 -> Bf16)`) on `requested_splits=2` BF16 TGMM under CM02.
+        // 4b. Native paired `accumulate=true, inplace=true` on `F32` dW + `has_a_tensor_scale=true`
+        //     + `requested_splits=2` under CM02 (`epilogue_scales.any()` pairs both bare and acc).
+        let mut ga = Graph::default();
+        let dy_a = add_param(&mut ga, 0, Shape::new(FusionDtype::Bf16, [1024, 256]));
+        let x_a = add_param(&mut ga, 1, Shape::new(FusionDtype::Bf16, [1024, 512]));
+        let off_a = add_param(&mut ga, 2, Shape::new(FusionDtype::S32, [5]));
+        let a_ts = add_param(&mut ga, 3, Shape::new(FusionDtype::F32, [1]));
+        let acc_a = add_param(&mut ga, 4, Shape::new(FusionDtype::F32, [4, 256, 512]));
+        let dw_a = add_tgmm(
+            &mut ga,
+            vec![
+                ("requested_splits".into(), AttrVal::I64(2)),
+                ("has_a_tensor_scale".into(), AttrVal::Bool(true)),
+            ],
+            vec![dy_a, x_a, off_a, a_ts],
+            FusionDtype::F32,
+            [4, 256, 512],
+        );
+        let sum_a = add_node(&mut ga, Op::Binary(BinaryOp::Add), vec![dw_a, acc_a], vec![Shape::new(FusionDtype::F32, [4, 256, 512])])[0];
+        ga.outputs = vec![sum_a];
+
+        let plan_a = rewrite_graph_admitted(&ga, target, &cm02)
+            .expect("requested_splits=2 F32 scaled tgmm + native paired accumulate under CM02");
+        assert_eq!(plan_a.replacements.len(), 1);
+        let rep_a = &plan_a.replacements[0];
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)));
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "has_a_tensor_scale" && *v == AttrVal::Bool(true)));
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+        assert_eq!(rep_a.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(dy_a), Some(x_a), Some(off_a), Some(a_ts), Some(acc_a)]);
+        assert_eq!(compile_admitted_replacement(target, rep_a).len(), 2, "scaled F32 split-K TGMM accumulate must emit sums + finish pair");
+
+        // 4c. Prologue-only (`Convert(dY_f32 -> Bf16)`) on `requested_splits=2` BF16 TGMM under CM02.
         let mut gp = Graph::default();
         let dy_f32 = add_param(&mut gp, 0, Shape::new(FusionDtype::F32, [1024, 256]));
         let x_bf = add_param(&mut gp, 1, Shape::new(FusionDtype::Bf16, [1024, 128]));

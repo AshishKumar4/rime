@@ -2908,17 +2908,35 @@ fn shape_to_buffer_contract(shape: &crate::ir::Shape) -> Option<BufferContract> 
     Some(BufferContract { dtype, rank: shape.dims.len() as u8, dims })
 }
 
-enum PlannedGemm {
-    Single(PlannedGemmKernel),
-    Pair(Box<SplitPair<PlannedGemmKernel>>),
+struct PlannedPairFinish {
+    finish: PlannedGemmKernel,
+    sums_operands: Vec<u32>,
+    finish_operands: Vec<u32>,
+}
+
+struct PlannedGemm {
+    launch: PlannedGemmKernel,
+    pair: Option<Box<PlannedPairFinish>>,
 }
 
 impl PlannedGemm {
-    fn into_launch(self) -> (PlannedGemmKernel, bool) {
-        match self {
-            Self::Single(k) => (k, false),
-            Self::Pair(pair) => (pair.sums, true),
+    fn single(launch: PlannedGemmKernel) -> Self {
+        Self { launch, pair: None }
+    }
+
+    fn from_pair(pair: SplitPair<PlannedGemmKernel>) -> Self {
+        Self {
+            launch: pair.sums,
+            pair: Some(Box::new(PlannedPairFinish {
+                finish: pair.finish,
+                sums_operands: pair.sums_operands,
+                finish_operands: pair.finish_operands,
+            })),
         }
+    }
+
+    fn into_launch(self) -> (PlannedGemmKernel, bool) {
+        (self.launch, self.pair.is_some())
     }
 
     /// Validates an existing composite `node`'s operands and results directly against the planned
@@ -2942,31 +2960,30 @@ impl PlannedGemm {
             return false;
         };
         let sm = target.target_sm;
-        match self {
-            Self::Single(k) => k.formal_abi.eval_launch(sm, &args, &rets, &[], Some(&[])).is_ok(),
-            Self::Pair(pair) => {
-                let mut covered = vec![false; args.len()];
-                let mut select = |indices: &[u32]| -> Option<Vec<BufferContract>> {
-                    indices
-                        .iter()
-                        .map(|&i| {
-                            let slot = usize::try_from(i).ok()?;
-                            let buf = *args.get(slot)?;
-                            covered[slot] = true;
-                            Some(buf)
-                        })
-                        .collect()
-                };
-                let Some(sums_args) = select(&pair.sums_operands) else {
-                    return false;
-                };
-                let Some(finish_args) = select(&pair.finish_operands) else {
-                    return false;
-                };
-                covered.into_iter().all(|c| c)
-                    && pair.sums.formal_abi.eval_launch(sm, &sums_args, &[], &[], Some(&[])).is_ok()
-                    && pair.finish.formal_abi.eval_launch(sm, &finish_args, &rets, &[], Some(&[])).is_ok()
-            }
+        if let Some(pair) = &self.pair {
+            let mut covered = vec![false; args.len()];
+            let mut select = |indices: &[u32]| -> Option<Vec<BufferContract>> {
+                indices
+                    .iter()
+                    .map(|&i| {
+                        let slot = usize::try_from(i).ok()?;
+                        let buf = *args.get(slot)?;
+                        covered[slot] = true;
+                        Some(buf)
+                    })
+                    .collect()
+            };
+            let Some(sums_args) = select(&pair.sums_operands) else {
+                return false;
+            };
+            let Some(finish_args) = select(&pair.finish_operands) else {
+                return false;
+            };
+            covered.into_iter().all(|c| c)
+                && self.launch.formal_abi.eval_launch(sm, &sums_args, &[], &[], Some(&[])).is_ok()
+                && pair.finish.formal_abi.eval_launch(sm, &finish_args, &rets, &[], Some(&[])).is_ok()
+        } else {
+            self.launch.formal_abi.eval_launch(sm, &args, &rets, &[], Some(&[])).is_ok()
         }
     }
 }
@@ -3782,7 +3799,7 @@ fn plan_gemm_launch_full(
                 gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
             )
             .ok()
-            .map(PlannedGemm::Single)
+            .map(PlannedGemm::single)
         }
         GemmKernelKind::GroupedTgmm => {
             let gspec = GroupedGemmSpec {
@@ -3791,8 +3808,8 @@ fn plan_gemm_launch_full(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_grouped_tgmm_pair(gspec, target, hooks) {
-                Ok(Some(pair)) => Some(PlannedGemm::Pair(Box::new(pair))),
-                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(PlannedGemm::Single),
+                Ok(Some(pair)) => Some(PlannedGemm::from_pair(pair)),
+                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(PlannedGemm::single),
                 Err(_) => None,
             }
         }
@@ -3803,8 +3820,8 @@ fn plan_gemm_launch_full(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_stage4_gemm_pair(dense_spec, target, hooks) {
-                Ok(Some(pair)) => Some(PlannedGemm::Pair(Box::new(pair))),
-                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(PlannedGemm::Single),
+                Ok(Some(pair)) => Some(PlannedGemm::from_pair(pair)),
+                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(PlannedGemm::single),
                 Err(_) => None,
             }
         }
