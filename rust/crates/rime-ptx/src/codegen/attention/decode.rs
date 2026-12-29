@@ -767,22 +767,23 @@ fn emit_paged_kv_row(
 
 /// Live 32-bit register budget inside the striped `L_KV_LOOP`: `%f_ro` output accumulators, optional
 /// `%f_rq` query cache, per-head `m`/`l`/`dot`/`al`/`p` banks, prefetched `K`/`V` + unpack scratch,
-/// and loop/address scalars.
+/// and loop/address scalars (calibrated to `ptxas` 168 regs on `sm_80` BF16 GQA8 paged+softcap).
 const fn striped_live_regs(g_blk: u32, vec_elems: u32, hold_q: bool) -> u32 {
     let o_regs = g_blk * vec_elems;
     let q_regs = if hold_q { o_regs } else { 0 };
-    o_regs + q_regs + 5 * g_blk + vec_elems + 44
+    o_regs + q_regs + 5 * g_blk + vec_elems + 56
 }
 
 /// Vectorized `LDG.E.128` KV-once GQA-packed FlashDecoding kernel (`g_blk = plan.gqa_group_tile`
 /// query heads staged once into SMEM, streaming each K/V token ONCE per `g_blk` heads).
 ///
 /// When `K` and `V` are 16-byte aligned, each key needs at most 32 lanes (`D <= 256` in 16-bit,
-/// `D <= 128` in FP32), and `striped_live_regs` fits within the 3-CTA/SM per-thread register budget,
-/// keys are striped across `subwarps = threads / sub_lanes` independent subwarps (P1-7): all 128
-/// lanes stay active, dot products reduce via in-warp `shfl.sync.bfly.b32` with ZERO CTA barriers
-/// inside the KV loop, `O` accumulates in registers, `Q` stays register-resident when `Q + O` fits
-/// the same budget (else 16B-vectorized `ld.shared.v4.f32`), and subwarps merge once after `L_KV_DONE`.
+/// `D <= 128` in FP32), and `striped_live_regs` fits within the launch-occupancy register ceiling
+/// (`MIN_CTAS = 2`), keys are striped across `subwarps = threads / sub_lanes` independent subwarps
+/// (P1-7): all 128 lanes stay active, dot products reduce via in-warp `shfl.sync.bfly.b32` with ZERO
+/// CTA barriers inside the KV loop, `O` accumulates in registers, `Q` stays register-resident when
+/// `Q + O` fits the higher `MIN_CTAS + 1` occupancy ceiling (else 16B-vectorized `ld.shared.v4.f32`),
+/// and subwarps merge once after `L_KV_DONE`.
 fn build_vec_gqa_decode_kernel(
     spec: FlashDecodeSpec,
     plan: AttentionLaunchPlan,
@@ -791,6 +792,7 @@ fn build_vec_gqa_decode_kernel(
     params: Vec<PtxParam>,
     is_direct: bool,
 ) -> PtxKernel {
+    const MIN_CTAS: u32 = 2;
     let req = spec.req;
     let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
@@ -812,15 +814,16 @@ fn build_vec_gqa_decode_kernel(
     let n_vec_v = dv / vec_elems;
     let min_sub_lanes = (threads / 16).max(1);
     let sub_lanes = n_vec_k.max(n_vec_v).max(min_sub_lanes).next_power_of_two();
-    let reg_budget = (facts.block_registers / (3 * threads)).min(facts.thread_registers);
+    let launch_reg_budget = (facts.block_registers / (MIN_CTAS * threads)).min(facts.thread_registers);
+    let q_reg_budget = (facts.block_registers / ((MIN_CTAS + 1) * threads)).min(facts.thread_registers);
     let striped = vec_k
         && vec_v
         && sub_lanes <= 32
         && threads.is_multiple_of(sub_lanes)
         && threads / sub_lanes >= 2
-        && striped_live_regs(g_blk, vec_elems, false) <= reg_budget;
+        && striped_live_regs(g_blk, vec_elems, false) <= launch_reg_budget;
     let subwarps = if striped { threads / sub_lanes } else { 1 };
-    let q_in_regs = striped && striped_live_regs(g_blk, vec_elems, true) <= reg_budget;
+    let q_in_regs = striped && striped_live_regs(g_blk, vec_elems, true) <= q_reg_budget;
     let q_smem_off: u32 = 128;
     let q_head_stride_bytes: u32 = dqk * 4;
     let o_smem_off: u32 = q_smem_off + g_blk * q_head_stride_bytes;
@@ -1471,7 +1474,7 @@ fn build_vec_gqa_decode_kernel(
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
-            minnctapersm: Some(2),
+            minnctapersm: Some(MIN_CTAS),
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_dec".into()),

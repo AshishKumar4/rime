@@ -4687,12 +4687,15 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
     }
-    // Striped decode Q-in-register budget boundaries (BF16 GQA4 and F32 GQA8 with softcap/sinks/spans).
+    // Striped decode O/Q register-budget boundaries (BF16 GQA4 & F32 GQA8 Q-in-regs, F32 GQA16 striped O).
     for (tag, sm, io_dtype, mma_dtype, hq, hkv, d) in [
         ("attn_decode_direct_bf16_gqa4_qreg_sm80", TargetSm::Sm80, ReductionIoDType::Bf16, MmaDType::Bf16, 8u32, 2u32, 128u32),
         ("attn_decode_direct_f32_gqa8_qreg_sm80", TargetSm::Sm80, ReductionIoDType::F32, MmaDType::Tf32, 16, 2, 128),
+        ("attn_decode_direct_f32_gqa16_striped_sm80", TargetSm::Sm80, ReductionIoDType::F32, MmaDType::Tf32, 32, 2, 128),
+        ("attn_decode_direct_bf16_gqa14_striped_sm80", TargetSm::Sm80, ReductionIoDType::Bf16, MmaDType::Bf16, 28, 2, 128),
         ("attn_decode_direct_bf16_gqa4_qreg_sm100a", TargetSm::Sm100a, ReductionIoDType::Bf16, MmaDType::Bf16, 8, 2, 128),
         ("attn_decode_direct_f32_gqa8_qreg_sm100a", TargetSm::Sm100a, ReductionIoDType::F32, MmaDType::Tf32, 16, 2, 128),
+        ("attn_decode_direct_f32_gqa16_striped_sm100a", TargetSm::Sm100a, ReductionIoDType::F32, MmaDType::Tf32, 32, 2, 128),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
