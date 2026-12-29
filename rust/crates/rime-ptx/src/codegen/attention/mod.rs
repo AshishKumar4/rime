@@ -3167,6 +3167,16 @@ fn fused_softmax_scale(spec: &AttentionCodegenSpec) -> bool {
         && !spec.surface.fill
 }
 
+/// Whether 2-row forward softmax has register headroom for 2-way independent `max.f32`/`add.f32`
+/// accumulators: `s_groups >= 16` (`block_kv >= 128`) already holds 64 live score accumulators, so
+/// heavy-surface (`bias`/`fill`/`spans.bits`/multi-run) kernels sit at the 255-reg ceiling and keep 1-way.
+fn two_row_two_way_ilp(spec: &AttentionCodegenSpec, s_groups: u32) -> bool {
+    !(s_groups >= 16
+        && (spec.surface.bias.is_some()
+            || spec.surface.fill
+            || spec.surface.spans.is_some_and(|s| s.bits || s.runs > 1)))
+}
+
 fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_groups: u32) {
     emit_two_row_scores_cached(body, spec, s_groups, None);
 }
@@ -3178,14 +3188,19 @@ fn emit_two_row_scores_cached(
     cached_kids: Option<&str>,
 ) {
     let fused_scale = fused_softmax_scale(spec);
+    let two_way = two_row_two_way_ilp(spec, s_groups);
     body.extend([
         "// Full-tile 2-row online softmax (row0 = %r_q_tok, row1 = %r_q_tok1).".into(),
         "shl.b32 %r_kv_col, %r_col_lane, 1;".into(),
         "mov.f32 %f_row_max0, 0fFF800000;".into(),
-        "mov.f32 %f_m0_new, 0fFF800000;".into(),
         "mov.f32 %f_row_max1, 0fFF800000;".into(),
-        "mov.f32 %f_m1_new, 0fFF800000;".into(),
     ]);
+    if two_way {
+        body.extend([
+            "mov.f32 %f_m0_new, 0fFF800000;".into(),
+            "mov.f32 %f_m1_new, 0fFF800000;".into(),
+        ]);
+    }
     if fused_scale {
         // When runtime `scale_log2e <= 0`, prescale raw scores once before masking so `scale == 0` never forms
         // `(-inf) * 0 = NaN` and negative scales maximize scaled logits; positive scales skip in 1 uniform branch.
@@ -3225,18 +3240,22 @@ fn emit_two_row_scores_cached(
                     base_col * 4
                 ));
             }
+            let (odd_max0, odd_max1) = if two_way {
+                ("%f_m0_new", "%f_m1_new")
+            } else {
+                ("%f_row_max0", "%f_row_max1")
+            };
             for (col_delta, top_r, bot_r, max0, max1) in [
                 (0u32, r0, r0 + 2, "%f_row_max0", "%f_row_max1"),
-                (1u32, r0 + 1, r0 + 3, "%f_m0_new", "%f_m1_new"),
+                (1u32, r0 + 1, r0 + 3, odd_max0, odd_max1),
             ] {
                 let col_off = base_col + col_delta;
                 if needs_kv_tok {
-                    if g == 0 && col_delta == 0 {
-                        body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
-                    } else if col_delta == 1 {
-                        body.push("add.u32 %r_kv_tok, %r_kv_tok, 1;".into());
-                    } else {
-                        body.push("add.u32 %r_kv_tok, %r_kv_tok, 7;".into());
+                    // Derive `%r_kv_tok` from loop-invariant `(%r_kv, %r_kv_col)` rather than an incremental
+                    // chain so `ptxas` can rematerialize it across global `key_ids`/`bias` loads without spilling.
+                    body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
+                    if col_off > 0 {
+                        body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
                     }
                 }
                 if cut {
@@ -3272,10 +3291,6 @@ fn emit_two_row_scores_cached(
                     body.push(format!("max.f32 {max_reg}, {max_reg}, %f_s{s_idx};"));
                 }
             }
-            if s_groups >= 16 && (g & 3) == 3 && g + 1 < s_groups {
-                // Bound `ptxas` live-temporary hoisting across 16 unrolled groups (`block_kv >= 128`).
-                body.push("bar.warp.sync 0xffffffff;".into());
-            }
         }
     };
     let cached_doc_whole = cached_kids.is_some() && spec.surface.spans.is_some_and(|s| s.ids && !s.bits);
@@ -3298,10 +3313,12 @@ fn emit_two_row_scores_cached(
     } else {
         score(body, true);
     }
-    body.extend([
-        "max.f32 %f_row_max0, %f_row_max0, %f_m0_new;".into(),
-        "max.f32 %f_row_max1, %f_row_max1, %f_m1_new;".into(),
-    ]);
+    if two_way {
+        body.extend([
+            "max.f32 %f_row_max0, %f_row_max0, %f_m0_new;".into(),
+            "max.f32 %f_row_max1, %f_row_max1, %f_m1_new;".into(),
+        ]);
+    }
     for row_max in ["%f_row_max0", "%f_row_max1"] {
         for delta in [2u32, 1u32] {
             body.push(format!("mov.b32 %b_shfl_in, {row_max};"));
@@ -3412,12 +3429,22 @@ fn emit_two_row_softmax_cached(
             "selp.f32 %f_m1_new, 0f00000000, %f_m1, %p_all_masked1;".into(),
         ]);
     }
+    let two_way = two_row_two_way_ilp(spec, s_groups);
     body.extend([
         "mov.f32 %f_row_sum0, 0f00000000;".into(),
-        "mov.f32 %f_row_max0, 0f00000000;".into(),
         "mov.f32 %f_row_sum1, 0f00000000;".into(),
-        "mov.f32 %f_row_max1, 0f00000000;".into(),
     ]);
+    if two_way {
+        body.extend([
+            "mov.f32 %f_row_max0, 0f00000000;".into(),
+            "mov.f32 %f_row_max1, 0f00000000;".into(),
+        ]);
+    }
+    let (odd_sum0, odd_sum1) = if two_way {
+        ("%f_row_max0", "%f_row_max1")
+    } else {
+        ("%f_row_sum0", "%f_row_sum1")
+    };
     for g in 0..s_groups {
         let r0 = g * 4;
         for (m_sub, regs) in [("%f_m0_new", [r0, r0 + 1]), ("%f_m1_new", [r0 + 2, r0 + 3])] {
@@ -3434,34 +3461,28 @@ fn emit_two_row_softmax_cached(
         }
         body.extend([
             format!("add.f32 %f_row_sum0, %f_row_sum0, %f_s{r0};"),
-            format!("add.f32 %f_row_max0, %f_row_max0, %f_s{};", r0 + 1),
+            format!("add.f32 {odd_sum0}, {odd_sum0}, %f_s{};", r0 + 1),
             format!("add.f32 %f_row_sum1, %f_row_sum1, %f_s{};", r0 + 2),
-            format!("add.f32 %f_row_max1, %f_row_max1, %f_s{};", r0 + 3),
+            format!("add.f32 {odd_sum1}, {odd_sum1}, %f_s{};", r0 + 3),
         ]);
         // The values take what the dropout keeps; the sums, every probability.
         if spec.surface.dropout.is_some() {
             for col_delta in 0..2u32 {
-                if g == 0 && col_delta == 0 {
-                    body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
-                } else if col_delta == 1 {
-                    body.push("add.u32 %r_kv_tok, %r_kv_tok, 1;".into());
-                } else {
-                    body.push("add.u32 %r_kv_tok, %r_kv_tok, 7;".into());
-                }
+                body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
+                body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {};", g * 8 + col_delta));
                 for (slot, r) in [("0", r0 + col_delta), ("1", r0 + 2 + col_delta)] {
                     surface::emit_drop(body, spec, slot, "%r_kv_tok");
                     body.push(format!("mul.f32 %f_s{r}, %f_s{r}, %f_drop;"));
                 }
             }
         }
-        if s_groups >= 16 && (g & 3) == 3 && g + 1 < s_groups {
-            body.push("bar.warp.sync 0xffffffff;".into());
-        }
     }
-    body.extend([
-        "add.f32 %f_row_sum0, %f_row_sum0, %f_row_max0;".into(),
-        "add.f32 %f_row_sum1, %f_row_sum1, %f_row_max1;".into(),
-    ]);
+    if two_way {
+        body.extend([
+            "add.f32 %f_row_sum0, %f_row_sum0, %f_row_max0;".into(),
+            "add.f32 %f_row_sum1, %f_row_sum1, %f_row_max1;".into(),
+        ]);
+    }
     // Keep lane-local row sums inside the KV loop (`alpha` is uniform across each 4-lane row);
     // `emit_quad_sum_reduce` finalizes the 4-lane butterfly reduction once in the epilogue.
     body.extend([
