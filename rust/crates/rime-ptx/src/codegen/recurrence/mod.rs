@@ -145,21 +145,7 @@ pub fn select_recurrence_tile(
             MmaDType::Tf32 => ReductionIoDType::F32,
             _ => return Err(RecurrencePlanError::UnsupportedDTypeOnTarget),
         };
-        let spec = ChunkRecurrenceBwdSpec {
-            target_sm: facts.target_sm,
-            io_dtype,
-            requested_key_heads: 0,
-            requested_chunks: 0,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            wide: false,
-            own: false,
-            req,
-        };
+        let spec = ChunkRecurrenceBwdSpec::plain(facts.target_sm, io_dtype, req);
         plan(spec, facts)?.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)
     };
     match req.kind {
@@ -1936,7 +1922,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     token_tape: false,
-                    score_tape: false,
+                    score_tape: false, key_tape: false, query_tape: false,
                     wide: false,
                     own: false,
                     req: dqdh_req,
@@ -2012,23 +1998,17 @@ mod tests {
                 near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dV_new"), &dv_new, &ref_dv_new, 2e-2);
 
                 let k2 = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
-                    target_sm: sm,
-                    io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
-                    reads: false,
-                    slots: ChunkSlots::NONE,
-                    gated: false,
-                    readout: ChunkReadout::After,
-                    token_tape: false,
-                    score_tape: false,
-                    wide: false,
-                    own: false,
-                    req: RecurrencePlanRequest {
-                        kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                        has_state_out: false,
-                        ..dqdh_req
-                    },
+                    ..ChunkRecurrenceBwdSpec::plain(
+                        sm,
+                        ReductionIoDType::Bf16,
+                        RecurrencePlanRequest {
+                            kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                            has_state_out: false,
+                            ..dqdh_req
+                        },
+                    )
                 })
                 .unwrap();
                 let k2_params = tabled(vec![
@@ -2196,43 +2176,31 @@ mod tests {
                 }
                 ref_dg_w[i] = std::f64::consts::LN_2 * s;
             }
-            let kw = emit_recurrence_chunk_bwd_wy_key_ptx(
-                ChunkRecurrenceBwdSpec {
-                    target_sm: TargetSm::Sm103a,
-                    io_dtype: ReductionIoDType::Bf16,
-                    requested_key_heads: 0,
-                    requested_chunks: 0,
-                    reads: false,
-                    slots: ChunkSlots::NONE,
-                    gated: false,
-                    readout: ChunkReadout::After,
-                    token_tape: false,
-                    score_tape: false,
-                    wide: false,
-                    own: false,
-                    req: RecurrencePlanRequest {
-                        kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                        dtype: MmaDType::Bf16,
-                        decay: DecayKind::PerHead,
-                        delta_rule: false,
-                        batch: 1,
-                        seq_len: t_w as u32,
-                        num_heads: 1,
-                        key_dim: dk_w as u32,
-                        value_dim: dv_w as u32,
-                        conv_width: 0,
-                        has_skip: false,
-                        has_state_in: false,
-                        has_state_out: false,
-                        has_silu: false,
-                        has_bias: false,
-                        accurate: true,
-                        uses_pdl: false,
-                        requested_chunk_size: c_w as u32,
-                        requested_value_block: dv_w as u32,
-                    },
+            let kw = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec::plain(
+                TargetSm::Sm103a,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                    dtype: MmaDType::Bf16,
+                    decay: DecayKind::PerHead,
+                    delta_rule: false,
+                    batch: 1,
+                    seq_len: t_w as u32,
+                    num_heads: 1,
+                    key_dim: dk_w as u32,
+                    value_dim: dv_w as u32,
+                    conv_width: 0,
+                    has_skip: false,
+                    has_state_in: false,
+                    has_state_out: false,
+                    has_silu: false,
+                    has_bias: false,
+                    accurate: true,
+                    uses_pdl: false,
+                    requested_chunk_size: c_w as u32,
+                    requested_value_block: dv_w as u32,
                 },
-            )
+            ))
             .unwrap();
             // A tcgen05 part's chunked launches take warp tensor cores (`chunk_facts`), no tensor memory.
             assert_eq!(kw.tmem_columns, 0);
@@ -2328,20 +2296,12 @@ mod tests {
                 let (q, k, w, dout, v_new) = (rows(n, dk, 1, t), rows(n, dk, 2, t), rows(n, dk, 3, t),
                                               rows(n, dv, 4, t), rows(n, dv, 7, t));
                 let g = exponents(n);
-                let spec = |kind| ChunkRecurrenceBwdSpec {
-                    target_sm: sm,
-                    io_dtype: ReductionIoDType::Bf16,
-                    requested_key_heads: 0,
-                    requested_chunks: 0,
-                    reads: false,
-                    slots: ChunkSlots::NONE,
-                    gated: false,
-                    readout: ChunkReadout::After,
-                    token_tape: false,
-                    score_tape: false,
-                    wide: false,
-                    own: false,
-                    req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
+                let spec = |kind| {
+                    ChunkRecurrenceBwdSpec::plain(
+                        sm,
+                        ReductionIoDType::Bf16,
+                        RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
+                    )
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
                 let first_params = [
@@ -2581,20 +2541,10 @@ mod tests {
             RecurrenceKernelKind::ChunkBwdDqDh,
             RecurrenceKernelKind::ChunkBwdWyKey,
         ] {
-            let spec = ChunkRecurrenceBwdSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                requested_key_heads: 0,
-                requested_chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                req: RecurrencePlanRequest {
+            let spec = ChunkRecurrenceBwdSpec::plain(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest {
                     kind,
                     seq_len: 128,
                     has_skip: false,
@@ -2602,7 +2552,7 @@ mod tests {
                     has_state_out: matches!(kind, RecurrenceKernelKind::ChunkBwdDqDh),
                     ..base_step_req
                 },
-            };
+            );
             let (planned, emitted) = match kind {
                 RecurrenceKernelKind::ChunkBwdDqDh => (
                     plan_recurrence_chunk_bwd_dq_dh_with_facts(spec, facts).unwrap(),
@@ -2732,21 +2682,7 @@ mod tests {
                 requested_chunk_size: 64,
                 requested_value_block: value_block,
             };
-            let spec = ChunkRecurrenceBwdSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                requested_key_heads: 0,
-                requested_chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                req,
-            };
+            let spec = ChunkRecurrenceBwdSpec::plain(sm, ReductionIoDType::Bf16, req);
             let facts = chunk_facts(NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
             // The stripe and value block its launch plans (`plan_chunk_bwd_wy_key_internal`'s).
             let planned = select_recurrence_tile(req, facts).unwrap();
@@ -2825,7 +2761,7 @@ mod tests {
             let base_spec = |req: RecurrencePlanRequest| ChunkRecurrenceBwdSpec {
                 target_sm: TargetSm::Sm90a, io_dtype: ReductionIoDType::Bf16, requested_key_heads: 0,
                 requested_chunks: 0, reads: false, slots: ChunkSlots::NONE, gated: false,
-                readout: ChunkReadout::After, token_tape: false, score_tape: false, wide: false, own: false, req,
+                readout: ChunkReadout::After, token_tape: false, score_tape: false, key_tape: false, query_tape: false, wide: false, own: false, req,
             };
             for decay in [DecayKind::PerKeyDim, DecayKind::PerHead] {
                 let req = RecurrencePlanRequest { decay, ..base_req };
