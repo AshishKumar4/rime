@@ -14,8 +14,7 @@ use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
 use rime_facts::quote::{quote, rank_key, sku_of};
 use rime_facts::work::{
-    Chain, PricedTarget, Work, launch_seconds, launch_seconds_with_grid, launch_seconds_with_slots,
-    mode_work_field,
+    Chain, PricedTarget, Work, launch_seconds, launch_seconds_with_grid, mode_work_field,
     multiplied, nvfp4_product_depths, units,
 };
 
@@ -7294,6 +7293,7 @@ mod tests {
         GemmEpilogue, GemmGatherMode, GemmOutputDType, derive_gemm_plan,
     };
     use rime_facts::TargetSm;
+    use rime_facts::work::launch_seconds_with_slots;
 
     fn request(m: u32, n: u32, k: u32) -> GemmPlanRequest {
         GemmPlanRequest {
