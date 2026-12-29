@@ -3315,4 +3315,105 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         ];
         assert_eq!(run(&dev, &inputs), run(&host, &inputs), "cross-epoch scheduled execution must match host");
     }
+
+    // 8. `Frame::join` ancestor-only exchange coalescing:
+    //    (a) Unrelated layer-1 `1 MiB` activation declared between two small `AllReduce(Max)` ops
+    //        stays after layer 0's `Op::Barrier` while the 4-byte scalar ancestor still coalesces
+    //        into 1 `AllReduce(Max)`, sharing the `1 MiB` workspace buffer;
+    //    (b) An `Op::Barrier`-gated `AllReduce(Max)` refuses to hoist the barrier across `ar0` (2 ops);
+    //    (c) A `1 MiB` ancestor exceeding `sent_at_start` (`100 KB` on a 10 GB/s link) refuses to
+    //        hoist across `ar0` (2 `AllReduce(Max)` ops, sharing the `1 MiB` workspace buffer).
+    {
+        let scalar_rep = over2(vec![]);
+        let words = |v: Vec<i32>| -> Vec<u8> { v.into_iter().flat_map(i32::to_le_bytes).collect() };
+        let max_reduces = |dev: &Compiled| {
+            dev.steps
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        &s.action,
+                        Action::Exchange(what, _) | Action::Peer(what, _)
+                            if what.kind == Kind::AllReduce(Binary::Maximum)
+                    )
+                })
+                .count()
+        };
+        let one_mib = 512u64 * 512 * 4;
+        let opts = Options { partitions: 2, ..Options::default() };
+
+        for case in ["unrelated_stays_late", "barrier_gated_no_hoist", "oversized_ancestor_no_hoist"] {
+            let mut m = Maker::new(207333);
+            let x = m.param(Element::S32, &[128, 1024]);
+            let s0_in = m.param(Element::S32, &[2, 1]);
+            let s1_in = m.param(Element::S32, &[2, 1]);
+            let c1 = m.splat(0, Element::S32, &[128, 1024], 1);
+            let c2 = m.splat(0, Element::S32, &[128, 1024], 2);
+            let c3 = m.splat(0, Element::S32, &[128, 1024], 3);
+            let c4 = m.splat(0, Element::S32, &[128, 1024], 4);
+            let sc0 = m.reduce(0, s0_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+            let ar0 = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc0], (Element::S32, &[]));
+            let x1 = m.op(0, Op::Binary(Binary::Add), &[x, c1], (Element::S32, &[128, 1024]));
+            let x2 = m.op(0, Op::Binary(Binary::Add), &[x, c2], (Element::S32, &[128, 1024]));
+            let big0 = m.op(0, Op::Concatenate { dim: 0 }, &[x1, x2, x1, x2], (Element::S32, &[512, 1024]));
+            let red0 = m.reduce(0, big0, &[0, 1], Binary::Add, 0);
+            let red0_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[red0], (Element::S32, &[]));
+            let y0 = m.op(0, Op::Binary(Binary::Add), &[red0_r, ar0], (Element::S32, &[]));
+            let y0_bar = m.value(Element::S32, &[]);
+            m.node(0, Op::Barrier, &[y0], vec![y0_bar]);
+
+            // Layer 1's 1 MiB activation does not depend on `ar0` or `y0_bar`.
+            let x3 = m.op(0, Op::Binary(Binary::Add), &[x, c3], (Element::S32, &[128, 1024]));
+            let x4 = m.op(0, Op::Binary(Binary::Add), &[x, c4], (Element::S32, &[128, 1024]));
+            let big1 = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4, x3, x4], (Element::S32, &[512, 1024]));
+            let sc1_src = match case {
+                "unrelated_stays_late" => m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN)),
+                "barrier_gated_no_hoist" => {
+                    let raw = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+                    let fenced = m.value(Element::S32, &[]);
+                    m.node(0, Op::Barrier, &[raw], vec![fenced]);
+                    fenced
+                }
+                "oversized_ancestor_no_hoist" => {
+                    m.reduce(0, big1, &[0, 1], Binary::Maximum, i64::from(i32::MIN))
+                }
+                _ => unreachable!(),
+            };
+            let ar1 = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc1_src], (Element::S32, &[]));
+            let b_y0 = m.op(0, Op::Broadcast { dims: Vec::new() }, &[y0_bar], (Element::S32, &[512, 1024]));
+            let mix1 = m.op(0, Op::Binary(Binary::Add), &[big1, b_y0], (Element::S32, &[512, 1024]));
+            let red1 = m.reduce(0, mix1, &[0, 1], Binary::Add, 0);
+            let red1_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[red1], (Element::S32, &[]));
+            let y1 = m.op(0, Op::Binary(Binary::Add), &[red1_r, ar1], (Element::S32, &[]));
+
+            let mut prog = m.returns(&[y0_bar, y1]);
+            prog.partitions = 2;
+            prog.links = vec![(vec![0, 1], 1e10)]; // sent_at_start = 100 KB < 1 MiB
+            prog.functions[0].params[0].sharding = Some(sh1.clone());
+            prog.functions[0].params[1].sharding = Some(sh0.clone());
+            prog.functions[0].params[2].sharding = Some(sh0.clone());
+            prog.functions[0].results[0] = Some(scalar_rep.clone());
+            prog.functions[0].results[1] = Some(scalar_rep.clone());
+
+            let dev = compile(prog.clone(), &opts, &dev2).expect("compile Frame::join case");
+            let host = compile(prog, &opts, &Target::default()).expect("compile Frame::join host");
+            let want_max = if case == "unrelated_stays_late" { 1 } else { 2 };
+            assert_eq!(
+                max_reduces(&dev),
+                want_max,
+                "{case}: unexpected AllReduce(Max) count"
+            );
+            assert!(
+                dev.workspace >= one_mib && dev.workspace < 2 * one_mib,
+                "{case}: big0 and big1 must share workspace instead of overlapping, got ws={} B",
+                dev.workspace
+            );
+            let x0_bytes = words((0i32..128 * 512).map(|i| (i % 7) - 3).collect());
+            let x1_bytes = words((0i32..128 * 512).map(|i| (i % 5) + 1).collect());
+            let inputs = vec![
+                vec![x0_bytes, words(vec![3]), words(vec![5])],
+                vec![x1_bytes, words(vec![9]), words(vec![1])],
+            ];
+            assert_eq!(run(&dev, &inputs), run(&host, &inputs), "{case}: device must match host");
+        }
+    }
 }

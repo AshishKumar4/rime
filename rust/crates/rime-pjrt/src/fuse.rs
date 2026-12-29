@@ -1006,7 +1006,7 @@ impl Fuser<'_> {
             let mut fences = *fence_prefix.last().unwrap();
             match item {
                 Ok(own) => {
-                    if is_fence(own) {
+                    if own.is_fence() {
                         fences += 1;
                     }
                     if !matches!(own.doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
@@ -1269,18 +1269,6 @@ pub(crate) fn try_update_work(
 
 /// Side-effecting, collective, host-transfer, control-flow, token-ordering, or barrier work that
 /// loops must not reorder across.
-fn is_fence(work: &Work) -> bool {
-    matches!(
-        work.doing,
-        Doing::Exchange(_)
-            | Doing::Agreed { .. }
-            | Doing::Loop { .. }
-            | Doing::Choose { .. }
-            | Doing::Transfer { .. }
-            | Doing::Node(Node { op: Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. }, .. })
-    ) || (matches!(work.doing, Doing::Zero) && !work.reads.is_empty())
-}
-
 /// True data/in-place hazard between `before` and `next` (without alias targets).
 fn data_waits(before: &Work, next: &Work, views: &Views, program: &Program) -> bool {
     let overlaps_any = |a: &[Value], b: &[Value]| {
@@ -1319,7 +1307,7 @@ fn last_alias_reader(
     }
     let mut last = None;
     for (j, later) in work.iter().enumerate().skip(index + 1) {
-        if is_fence(later) {
+        if later.is_fence() {
             break;
         }
         if later
@@ -1416,7 +1404,7 @@ fn copack_alias_siblings(
             if !targets.is_empty() {
                 let mut merged = false;
                 for p in (0..i).rev() {
-                    if is_fence(&work[p]) {
+                    if work[p].is_fence() {
                         break;
                     }
                     let reads_target = work[p]
@@ -1467,7 +1455,7 @@ fn defer_alias_writers(
     for _ in 0..max_moves {
         let mut moved_any = false;
         for i in (0..work.len()).rev() {
-            if is_fence(&work[i]) {
+            if work[i].is_fence() {
                 continue;
             }
             let Some(j) = last_alias_reader(&work, i, alias_of, views, program) else {
@@ -1536,7 +1524,7 @@ fn consumer_fence_epoch(
     let mut fences = 0usize;
     for w in work {
         fence_before.push(fences);
-        if is_fence(w) {
+        if w.is_fence() {
             fences += 1;
         }
     }
@@ -1554,7 +1542,7 @@ fn consumer_fence_epoch(
     let result_roots: HashSet<Value> = results.iter().map(|&r| views.viewed(r).0).collect();
     let mut epoch = vec![total_fences; n];
     for idx in (0..n).rev() {
-        if is_fence(&work[idx]) {
+        if work[idx].is_fence() {
             epoch[idx] = fence_before[idx];
             continue;
         }
@@ -1606,7 +1594,7 @@ fn beside(
             let mut hoist_zeros: Vec<usize> = Vec::new();
             for at in (0..joined.len()).rev() {
                 let (before, before_epoch) = (&joined[at].0, joined[at].1);
-                if is_fence(before)
+                if before.is_fence()
                     || hoist_zeros.iter().any(|&z| data_waits(before, &joined[z].0, views, program))
                 {
                     break;
