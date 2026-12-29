@@ -90,10 +90,92 @@ impl ApartState {
     }
 }
 
-struct ParentCtx<'a> {
-    body: usize,
-    remaining: &'a [(Node, usize)],
-    same: &'a HashMap<Value, Value>,
+enum StackUse {
+    Slices(BTreeSet<u64>),
+    Other,
+}
+
+/// Tracks remaining users and body results for a single body during `write_out` so
+/// `builds_sliced_stacks` queries stay `O(1)` per stack loop even across lazy `same` merges.
+struct BodyUses {
+    results: HashSet<Value>,
+    uses: HashMap<Value, StackUse>,
+}
+
+impl BodyUses {
+    fn build(body: &Body, values: &[Shape]) -> Self {
+        let mut this = Self {
+            results: body.results.iter().copied().collect(),
+            uses: HashMap::new(),
+        };
+        for node in &body.nodes {
+            this.record_node(node, values);
+        }
+        this
+    }
+
+    fn record_node(&mut self, node: &Node, values: &[Shape]) {
+        for &v in &node.captures {
+            self.uses.insert(v, StackUse::Other);
+        }
+        if let (Op::Slice { start, stride }, [src]) = (&node.op, node.operands.as_slice()) {
+            let src_dims = &values[*src].dims;
+            let out_dims = &values[node.results[0]].dims;
+            let valid = !src_dims.is_empty()
+                && stride.iter().all(|&s| s == 1)
+                && (1..src_dims.len()).all(|d| start[d] == 0 && out_dims[d] == src_dims[d]);
+            if valid {
+                match self.uses.entry(*src) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if let StackUse::Slices(set) = e.get_mut() {
+                            set.insert(start[0]);
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(StackUse::Slices(BTreeSet::from([start[0]])));
+                    }
+                }
+                return;
+            }
+        }
+        for &v in &node.operands {
+            self.uses.insert(v, StackUse::Other);
+        }
+    }
+
+    fn merge_same(&mut self, new_same: &[(Value, Value)]) {
+        for &(old, new) in new_same {
+            if old == new {
+                continue;
+            }
+            if self.results.remove(&old) {
+                self.results.insert(new);
+            }
+            let Some(moved) = self.uses.remove(&old) else {
+                continue;
+            };
+            match (self.uses.get_mut(&new), moved) {
+                (Some(StackUse::Other), _) => {}
+                (Some(StackUse::Slices(dst)), StackUse::Slices(src)) => dst.extend(src),
+                (Some(slot), StackUse::Other) => *slot = StackUse::Other,
+                (None, moved) => {
+                    self.uses.insert(new, moved);
+                }
+            }
+        }
+    }
+
+    fn unpacked_by_at_least(&self, value: Value, turns: u64) -> bool {
+        if self.results.contains(&value) {
+            return false;
+        }
+        matches!(self.uses.get(&value), Some(StackUse::Slices(distinct)) if distinct.len() as u64 >= turns)
+    }
+}
+
+struct Unrolled {
+    nodes: Vec<Node>,
+    same: Vec<(Value, Value)>,
 }
 
 fn resolve_same(same: &HashMap<Value, Value>, mut value: Value) -> Value {
@@ -124,6 +206,7 @@ pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<
         if !seen.insert(at) {
             continue;
         }
+        let mut body_uses = BodyUses::build(&local.program.bodies[at], &local.program.values);
         let mut todo: Vec<(Node, usize)> = std::mem::take(&mut local.program.bodies[at].nodes)
             .into_iter()
             .rev()
@@ -141,15 +224,13 @@ pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<
                 }
             }
             if matches!(node.op, Op::While { .. })
-                && let Some((written, new_same)) = unroll(
-                    local,
-                    ParentCtx { body: at, remaining: &todo, same: &same },
-                    &node,
-                    viewable,
-                    &mut copier,
-                    &mut state,
-                )
+                && let Some(Unrolled { nodes: written, same: new_same }) =
+                    unroll(local, &body_uses, &node, viewable, &mut copier, &mut state)
             {
+                body_uses.merge_same(&new_same);
+                for n in &written {
+                    body_uses.record_node(n, &local.program.values);
+                }
                 same.extend(new_same);
                 let cur_epoch = same.len();
                 todo.extend(written.into_iter().rev().map(|n| (n, cur_epoch)));
@@ -366,7 +447,7 @@ fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
 /// each slice directly to its turn's producer and eliminates the entire intermediate stack buffer.
 fn builds_sliced_stacks(
     program: &Program,
-    parent: &ParentCtx<'_>,
+    uses: &BodyUses,
     node: &Node,
     turn: &Body,
     counter: usize,
@@ -383,7 +464,6 @@ fn builds_sliced_stacks(
     }
     let made: HashMap<Value, &Node> =
         turn.nodes.iter().flat_map(|n| n.results.iter().map(move |&at| (at, n))).collect();
-    let parent_results = &program.bodies[parent.body].results;
     for (slot, (&arg, &res_in_turn)) in turn.args.iter().zip(&turn.results).enumerate() {
         let res = node.results[slot];
         let res_shape = &program.values[res];
@@ -401,51 +481,25 @@ fn builds_sliced_stacks(
         {
             continue;
         }
-        if parent_results.iter().any(|&r| resolve_same(parent.same, r) == res) {
-            continue;
-        }
-        let mut distinct = BTreeSet::new();
-        let mut all_slices = true;
-        for (user, _) in parent.remaining {
-            if user.captures.iter().any(|&v| resolve_same(parent.same, v) == res) {
-                all_slices = false;
-                break;
-            }
-            if !user.operands.iter().any(|&v| resolve_same(parent.same, v) == res) {
-                continue;
-            }
-            let (Op::Slice { start, stride }, [src]) = (&user.op, user.operands.as_slice()) else {
-                all_slices = false;
-                break;
-            };
-            let out_dims = &program.values[user.results[0]].dims;
-            let full_inner = (1..res_shape.dims.len())
-                .all(|d| start[d] == 0 && out_dims[d] == res_shape.dims[d]);
-            if resolve_same(parent.same, *src) != res || !stride.iter().all(|&s| s == 1) || !full_inner {
-                all_slices = false;
-                break;
-            }
-            distinct.insert(start[0]);
-        }
-        if all_slices && distinct.len() as u64 >= turns {
+        if uses.unpacked_by_at_least(res, turns) {
             return true;
         }
     }
     false
 }
 
-/// Writes out `node` (an `Op::While` inside `parent.body`), turn by turn, if its turns take layers
-/// of one of `viewable` or build stacks that the parent unpacks statically, returning the unrolled
-/// nodes and `(old_result, final_state_val)` renamings. The bodies within copies of its turn are
-/// as those they are copies of in whether all devices agree on them.
+/// Writes out `node` (an `Op::While`), turn by turn, if its turns take layers of one of `viewable`
+/// or build stacks that the parent unpacks statically, returning the unrolled nodes and
+/// `(old_result, final_state_val)` renamings. The bodies within copies of its turn are as those
+/// they are copies of in whether all devices agree on them.
 fn unroll(
     local: &mut Local,
-    parent: ParentCtx<'_>,
+    uses: &BodyUses,
     node: &Node,
     viewable: &HashSet<Value>,
     copier: &mut Copier,
     state: &mut ApartState,
-) -> Option<(Vec<Node>, Vec<(Value, Value)>)> {
+) -> Option<Unrolled> {
     let program = &local.program;
     let Op::While { condition, body } = node.op else {
         return None;
@@ -454,7 +508,7 @@ fn unroll(
     let turn = &program.bodies[body];
     if turns != 1
         && !takes_layers(program, node, turn, slot, viewable, state)
-        && !builds_sliced_stacks(program, &parent, node, turn, slot, u64::from(turns))
+        && !builds_sliced_stacks(program, uses, node, turn, slot, u64::from(turns))
     {
         return None;
     }
@@ -473,13 +527,6 @@ fn unroll(
         if !bodies.is_empty() {
             crate::program::populate_captures(program, &mut nodes, &bodies);
         }
-        if !state.hosted.is_empty() {
-            for (&old, &new) in &names {
-                if state.hosted.contains(&old) {
-                    state.hosted.insert(new);
-                }
-            }
-        }
         shared.extend(bodies.into_iter().filter(|(of, _)| local.shared.contains(of)).map(|(_, new)| new));
         written.extend(nodes);
         state_vals = results.iter().map(|of| names.get(of).copied().unwrap_or(*of)).collect();
@@ -488,5 +535,5 @@ fn unroll(
     let new_bodies = prev_bodies..program.bodies.len();
     state.ingest(program, &written, new_bodies);
     local.shared.extend(shared);
-    Some((written, new_same))
+    Some(Unrolled { nodes: written, same: new_same })
 }

@@ -707,39 +707,168 @@ pub(crate) fn finish(
     place(local, main, views, (hosted, stacks), (target, loops.as_ref()), fingerprint)
 }
 
-/// Inverted indices over a single `Frame` used by `Placer::settle` and `Placer::update_parts`
-/// to avoid `O(|work|)` scans per settled value or overlap query.
+type ReadSlot = (usize, usize);
+type SpanMap<T> = BTreeMap<(u64, u64), T>;
+
+struct ReadBucket {
+    start: u64,
+    end: u64,
+    /// `(wi, slot)` reads in ascending `wi` order.
+    reads: Vec<ReadSlot>,
+}
+
+#[derive(Default)]
+struct BaseReads {
+    /// Whole-base reads (`start == 0 && len >= base_bytes`), in ascending `wi` order.
+    whole: Vec<ReadSlot>,
+    /// Strict sub-slice reads (`0 < len < base_bytes`), sorted by `(start, end)`.
+    slices: Vec<ReadBucket>,
+    /// `prefix_max_end[i] = max_{j <= i} slices[j].end`.
+    prefix_max_end: Vec<u64>,
+}
+
+impl BaseReads {
+    fn has_overlap_from(&self, at: u64, end: u64, from_wi: usize, allow: &impl Fn(usize, usize) -> bool) -> bool {
+        let p = self.whole.partition_point(|&(wi, _)| wi < from_wi);
+        if self.whole[p..].iter().any(|&(wi, slot)| allow(wi, slot)) {
+            return true;
+        }
+        let mut i = self.slices.partition_point(|b| b.start < end);
+        while i > 0 {
+            i -= 1;
+            if self.prefix_max_end[i] <= at {
+                break;
+            }
+            if self.slices[i].end > at {
+                let rs = &self.slices[i].reads;
+                let rp = rs.partition_point(|&(wi, _)| wi < from_wi);
+                if rs[rp..].iter().any(|&(wi, slot)| allow(wi, slot)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct BaseResults {
+    whole: bool,
+    slices: Vec<(u64, u64)>,
+    prefix_max_end: Vec<u64>,
+}
+
+impl BaseResults {
+    fn overlaps(&self, at: u64, end: u64) -> bool {
+        if self.whole {
+            return true;
+        }
+        let mut i = self.slices.partition_point(|&(s, _)| s < end);
+        while i > 0 {
+            i -= 1;
+            if self.prefix_max_end[i] <= at {
+                break;
+            }
+            if self.slices[i].1 > at {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Inverted `(time, byte-interval)` indices over a single `Frame` used by `Placer::settle` and
+/// `Placer::update_parts` so both per-value lookup and disjoint-slice overlap queries are `O(log N)`.
 struct FrameUseIndex {
     /// First work index in `frame.work` that writes each `Value`.
     writer_of: HashMap<Value, usize>,
-    /// Result values grouped by their `Views::viewed` base value: `(result, start_byte, len_bytes)`.
-    result_views: HashMap<Value, Vec<(Value, u64, u64)>>,
-    /// Work reads grouped by their `Views::viewed` base value, in ascending `wi` order:
-    /// `(wi, read_slot, read_value, start_byte, len_bytes)`.
-    base_reads: HashMap<Value, Vec<(usize, usize, Value, u64, u64)>>,
+    /// Non-empty result intervals grouped by their `Views::viewed` base value.
+    result_views: HashMap<Value, BaseResults>,
+    /// Non-empty work reads grouped by base value and byte interval, ordered by `wi`.
+    base_reads: HashMap<Value, BaseReads>,
+    /// Exact zero-byte results and reads (which only overlap identically numbered values).
+    zero_results: HashSet<Value>,
+    zero_reads: HashMap<Value, Vec<ReadSlot>>,
 }
 
 impl FrameUseIndex {
     fn build(frame: &Frame, views: &Views, program: &Program) -> Self {
         let mut writer_of = HashMap::with_capacity(frame.work.len());
-        let mut base_reads: HashMap<Value, Vec<(usize, usize, Value, u64, u64)>> = HashMap::new();
+        let mut whole_reads: HashMap<Value, Vec<ReadSlot>> = HashMap::new();
+        let mut slice_reads: HashMap<Value, SpanMap<Vec<ReadSlot>>> = HashMap::new();
+        let mut zero_reads: HashMap<Value, Vec<ReadSlot>> = HashMap::new();
         for (wi, work) in frame.work.iter().enumerate() {
             for &v in &work.writes {
                 writer_of.entry(v).or_insert(wi);
             }
-            for (ri, &v) in work.reads.iter().enumerate() {
-                let (base, start) = views.viewed(v);
-                let len = program.values[v].bytes() as u64;
-                base_reads.entry(base).or_default().push((wi, ri, v, start, len));
+            for (slot, &value) in work.reads.iter().enumerate() {
+                let len = program.values[value].bytes() as u64;
+                if len == 0 {
+                    zero_reads.entry(value).or_default().push((wi, slot));
+                    continue;
+                }
+                let (base, start) = views.viewed(value);
+                let base_bytes = program.values[base].bytes() as u64;
+                if start == 0 && len >= base_bytes {
+                    whole_reads.entry(base).or_default().push((wi, slot));
+                } else {
+                    slice_reads.entry(base).or_default().entry((start, start + len)).or_default().push((wi, slot));
+                }
             }
         }
-        let mut result_views: HashMap<Value, Vec<(Value, u64, u64)>> = HashMap::new();
-        for &r in &frame.results {
-            let (base, start) = views.viewed(r);
-            let len = program.values[r].bytes() as u64;
-            result_views.entry(base).or_default().push((r, start, len));
+        let mut base_reads: HashMap<Value, BaseReads> = HashMap::with_capacity(whole_reads.len().max(slice_reads.len()));
+        for (base, whole) in whole_reads {
+            base_reads.entry(base).or_default().whole = whole;
         }
-        Self { writer_of, result_views, base_reads }
+        for (base, map) in slice_reads {
+            let entry = base_reads.entry(base).or_default();
+            entry.slices.reserve(map.len());
+            entry.prefix_max_end.reserve(map.len());
+            let mut max_end = 0u64;
+            for ((start, end), reads) in map {
+                max_end = max_end.max(end);
+                entry.slices.push(ReadBucket { start, end, reads });
+                entry.prefix_max_end.push(max_end);
+            }
+        }
+
+        let mut whole_results: HashSet<Value> = HashSet::new();
+        let mut slice_results: HashMap<Value, BTreeSet<(u64, u64)>> = HashMap::new();
+        let mut zero_results: HashSet<Value> = HashSet::new();
+        for &value in &frame.results {
+            let len = program.values[value].bytes() as u64;
+            if len == 0 {
+                zero_results.insert(value);
+                continue;
+            }
+            let (base, start) = views.viewed(value);
+            let base_bytes = program.values[base].bytes() as u64;
+            if start == 0 && len >= base_bytes {
+                whole_results.insert(base);
+            } else {
+                slice_results.entry(base).or_default().insert((start, start + len));
+            }
+        }
+        let mut result_views: HashMap<Value, BaseResults> =
+            HashMap::with_capacity(whole_results.len().max(slice_results.len()));
+        for base in whole_results {
+            result_views.entry(base).or_default().whole = true;
+        }
+        for (base, set) in slice_results {
+            let entry = result_views.entry(base).or_default();
+            if entry.whole {
+                continue;
+            }
+            entry.slices.reserve(set.len());
+            entry.prefix_max_end.reserve(set.len());
+            let mut max_end = 0u64;
+            for (start, end) in set {
+                max_end = max_end.max(end);
+                entry.slices.push((start, end));
+                entry.prefix_max_end.push(max_end);
+            }
+        }
+        Self { writer_of, result_views, base_reads, zero_results, zero_reads }
     }
 
     fn has_overlapping_use(
@@ -750,20 +879,25 @@ impl FrameUseIndex {
         from_wi: usize,
         allow: impl Fn(usize, usize) -> bool,
     ) -> bool {
-        let (base, at) = views.viewed(value);
         let len = program.values[value].bytes() as u64;
-        if self.result_views.get(&base).is_some_and(|rs| {
-            rs.iter().any(|&(r, start, r_len)| r == value || rime_graph::overlap(start, r_len, at, len))
-        }) {
+        if len == 0 {
+            if self.zero_results.contains(&value) {
+                return true;
+            }
+            let Some(rs) = self.zero_reads.get(&value) else {
+                return false;
+            };
+            let p = rs.partition_point(|&(wi, _)| wi < from_wi);
+            return rs[p..].iter().any(|&(wi, slot)| allow(wi, slot));
+        }
+        let (base, at) = views.viewed(value);
+        let end = at + len;
+        if self.result_views.get(&base).is_some_and(|rs| rs.overlaps(at, end)) {
             return true;
         }
-        let Some(reads) = self.base_reads.get(&base) else {
-            return false;
-        };
-        let start = reads.partition_point(|&(wi, ..)| wi < from_wi);
-        reads[start..].iter().any(|&(wi, ri, r, r_start, r_len)| {
-            allow(wi, ri) && (r == value || rime_graph::overlap(r_start, r_len, at, len))
-        })
+        self.base_reads
+            .get(&base)
+            .is_some_and(|br| br.has_overlap_from(at, end, from_wi, &allow))
     }
 
     /// Whether nothing in `frame` needs `value` after its work number `nth`, itself or a view of it.
@@ -787,92 +921,48 @@ impl FrameUseIndex {
     }
 }
 
-fn push_sorted(vec: &mut Vec<usize>, wi: usize) {
-    if vec.last() != Some(&wi) {
-        vec.push(wi);
-    }
+#[derive(Clone, Copy)]
+enum LoadedBy {
+    One(usize),
+    Many,
 }
 
-fn merge_sorted(dst: &mut Vec<usize>, src: Vec<usize>) {
-    if src.is_empty() {
-        return;
-    }
-    if dst.is_empty() {
-        *dst = src;
-        return;
-    }
-    let mut merged = Vec::with_capacity(dst.len() + src.len());
-    let (mut i, mut j) = (0, 0);
-    while i < dst.len() && j < src.len() {
-        let next = match dst[i].cmp(&src[j]) {
-            std::cmp::Ordering::Less => {
-                let v = dst[i];
-                i += 1;
-                v
-            }
-            std::cmp::Ordering::Greater => {
-                let v = src[j];
-                j += 1;
-                v
-            }
-            std::cmp::Ordering::Equal => {
-                let v = dst[i];
-                i += 1;
-                j += 1;
-                v
-            }
-        };
-        merged.push(next);
-    }
-    merged.extend_from_slice(&dst[i..]);
-    merged.extend_from_slice(&src[j..]);
-    *dst = merged;
-}
-
-/// Inverted indices maintained incrementally by `Placer::direct_parts`.
+/// Frame-local inverted indices maintained incrementally by `Placer::direct_parts`.
 struct DirectIndex {
-    /// Tensors that already parent a materialized `Tensor.within` view or an unmaterialized
-    /// `Views.within` entry.
-    within_parents: HashSet<usize>,
     /// Root tensors referenced by `frame.results`.
     result_roots: HashSet<usize>,
-    /// Reverse map of `Placer::of`: settled tensor -> all `Value`s mapped to it.
-    values_of: HashMap<usize, Vec<Value>>,
-    /// Sorted, deduplicated work indices writing / reading / touching each root tensor.
-    root_writes: HashMap<usize, Vec<usize>>,
-    root_reads: HashMap<usize, Vec<usize>>,
-    root_touches: HashMap<usize, Vec<usize>>,
+    /// Ordered work indices writing / reading / touching each root tensor.
+    root_writes: HashMap<usize, BTreeSet<usize>>,
+    root_reads: HashMap<usize, BTreeSet<usize>>,
+    root_touches: HashMap<usize, BTreeSet<usize>>,
+    /// Ordered work indices with opaque (Barrier/Loop/Choose) or whole-root interval touches.
+    root_whole: HashMap<usize, BTreeSet<usize>>,
+    /// Ordered work indices with strict sub-slice touches `(off, end)` per root tensor.
+    root_slices: HashMap<usize, SpanMap<BTreeSet<usize>>>,
+    /// Maximum sub-slice length `end - off` currently indexed in `root_slices[root]`.
+    root_max_slice: HashMap<usize, u64>,
 }
 
 impl DirectIndex {
     fn build(placer: &Placer<'_>, frame: &Frame) -> (Self, HashSet<Value>, HashMap<Value, usize>) {
-        let mut within_parents = HashSet::new();
-        for t in &placer.tensors {
-            if let Some((r, _)) = t.within {
-                within_parents.insert(r);
-            }
-        }
-        for &(base, _) in placer.views.within.values() {
-            if let Some(&t) = placer.of.get(&placer.views.viewed(base).0) {
-                within_parents.insert(t);
-            }
-        }
         let mut result_roots = HashSet::with_capacity(frame.results.len());
         for &r in &frame.results {
             if let Some((root, _, _)) = placer.value_interval(r) {
                 result_roots.insert(root);
             }
         }
-        let mut values_of: HashMap<usize, Vec<Value>> = HashMap::with_capacity(placer.of.len());
-        for (&v, &t) in &placer.of {
-            values_of.entry(t).or_default().push(v);
-        }
         let track_fresh = !placer.stacks.fresh.is_empty();
         let mut loop_writes = HashSet::new();
         let mut last_val_writer = HashMap::new();
-        let mut root_writes: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut root_reads: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut root_touches: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut this = Self {
+            result_roots,
+            root_writes: HashMap::new(),
+            root_reads: HashMap::new(),
+            root_touches: HashMap::new(),
+            root_whole: HashMap::new(),
+            root_slices: HashMap::new(),
+            root_max_slice: HashMap::new(),
+        };
         for (wi, w) in frame.work.iter().enumerate() {
             if track_fresh {
                 if matches!(w.doing, Doing::Loop { .. }) {
@@ -884,22 +974,38 @@ impl DirectIndex {
             }
             for &v in &w.writes {
                 if let Some((r, _, _)) = placer.value_interval(v) {
-                    push_sorted(root_writes.entry(r).or_default(), wi);
-                    push_sorted(root_touches.entry(r).or_default(), wi);
+                    this.root_writes.entry(r).or_default().insert(wi);
+                    this.root_touches.entry(r).or_default().insert(wi);
                 }
             }
             for &v in &w.reads {
                 if let Some((r, _, _)) = placer.value_interval(v) {
-                    push_sorted(root_reads.entry(r).or_default(), wi);
-                    push_sorted(root_touches.entry(r).or_default(), wi);
+                    this.root_reads.entry(r).or_default().insert(wi);
+                    this.root_touches.entry(r).or_default().insert(wi);
                 }
             }
+            placer.visit_work_intervals(w, None, true, true, |r, span| {
+                let root_bytes = placer.tensors[r].shape.bytes() as u64;
+                this.record_interval(r, wi, span, root_bytes);
+            });
         }
-        (
-            Self { within_parents, result_roots, values_of, root_writes, root_reads, root_touches },
-            loop_writes,
-            last_val_writer,
-        )
+        (this, loop_writes, last_val_writer)
+    }
+
+    fn record_interval(&mut self, root: usize, wi: usize, span: Option<(u64, u64)>, root_bytes: u64) {
+        match span {
+            None => {
+                self.root_whole.entry(root).or_default().insert(wi);
+            }
+            Some((_, 0)) => {}
+            Some((_, len)) if len >= root_bytes => {
+                self.root_whole.entry(root).or_default().insert(wi);
+            }
+            Some((off, len)) => {
+                self.root_slices.entry(root).or_default().entry((off, off + len)).or_default().insert(wi);
+                self.root_max_slice.entry(root).and_modify(|m| *m = (*m).max(len)).or_insert(len);
+            }
+        }
     }
 
     fn first_touch(&self, root: usize) -> Option<usize> {
@@ -907,37 +1013,74 @@ impl DirectIndex {
     }
 
     fn touches_root(&self, wi: usize, root: usize) -> bool {
-        self.root_touches.get(&root).is_some_and(|ts| ts.binary_search(&wi).is_ok())
+        self.root_touches.get(&root).is_some_and(|ts| ts.contains(&wi))
     }
 
-    fn touches_in(&self, root: usize, lo: usize, hi: usize) -> &[usize] {
+    fn any_whole_in(&self, root: usize, lo: usize, hi: usize, mut pred: impl FnMut(usize) -> bool) -> bool {
+        lo <= hi
+            && self
+                .root_whole
+                .get(&root)
+                .is_some_and(|ws| ws.range(lo..=hi).copied().any(&mut pred))
+    }
+
+    fn any_interval_touch_in(
+        &self,
+        root: usize,
+        lo: usize,
+        hi: usize,
+        (slice_off, slice_len): (u64, u64),
+        mut pred: impl FnMut(usize) -> bool,
+    ) -> bool {
         if lo > hi {
-            return &[];
+            return false;
         }
-        let Some(ts) = self.root_touches.get(&root) else {
-            return &[];
+        if self.any_whole_in(root, lo, hi, &mut pred) {
+            return true;
+        }
+        let (Some(slices), Some(&max_len)) = (self.root_slices.get(&root), self.root_max_slice.get(&root)) else {
+            return false;
         };
-        let start = ts.partition_point(|&wi| wi < lo);
-        let end = ts[start..].partition_point(|&wi| wi <= hi) + start;
-        &ts[start..end]
+        let slice_end = slice_off.saturating_add(slice_len);
+        let min_off = slice_off.saturating_sub(max_len.saturating_sub(1));
+        for (&(off, end), wis) in slices.range((min_off, 0)..(slice_end, 0)) {
+            if end > slice_off && off < slice_end && wis.range(lo..=hi).copied().any(&mut pred) {
+                return true;
+            }
+        }
+        false
     }
 
-    fn redirect(&mut self, tmp: usize, view: usize, root_dst: usize, of: &mut HashMap<Value, usize>) {
-        self.within_parents.insert(root_dst);
-        if let Some(vals) = self.values_of.remove(&tmp) {
-            for &v in &vals {
-                of.insert(v, view);
-            }
-            self.values_of.insert(view, vals);
-        }
+    fn redirect(
+        &mut self,
+        tmp: usize,
+        root_dst: usize,
+        (slice_off, slice_len): (u64, u64),
+        root_bytes: u64,
+        frame: &Frame,
+    ) {
         if let Some(ws) = self.root_writes.remove(&tmp) {
-            merge_sorted(self.root_writes.entry(root_dst).or_default(), ws);
+            self.root_writes.entry(root_dst).or_default().extend(ws);
         }
         if let Some(rs) = self.root_reads.remove(&tmp) {
-            merge_sorted(self.root_reads.entry(root_dst).or_default(), rs);
+            self.root_reads.entry(root_dst).or_default().extend(rs);
         }
+        self.root_whole.remove(&tmp);
+        self.root_slices.remove(&tmp);
+        self.root_max_slice.remove(&tmp);
         if let Some(ts) = self.root_touches.remove(&tmp) {
-            merge_sorted(self.root_touches.entry(root_dst).or_default(), ts);
+            for &wi in &ts {
+                let span = if matches!(
+                    frame.work[wi].doing,
+                    Doing::Node(Node { op: Op::Barrier, .. }) | Doing::Loop { .. } | Doing::Choose { .. }
+                ) {
+                    None
+                } else {
+                    Some((slice_off, slice_len))
+                };
+                self.record_interval(root_dst, wi, span, root_bytes);
+            }
+            self.root_touches.entry(root_dst).or_default().extend(ts);
         }
     }
 }
@@ -948,9 +1091,15 @@ struct Placer<'p> {
     device: Option<&'p LoopTarget>,
     target: &'p Target,
     views: Views,
+    /// Base values referenced by `views.within`, computed once per program.
+    views_within_bases: HashSet<Value>,
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
+    /// Reverse index of `of`: tensor -> values currently bound to it.
+    values_of: HashMap<usize, Vec<Value>>,
+    /// Tensors that already parent a materialized `Tensor.within` view.
+    within_parents: HashSet<usize>,
     /// Tensors that loops have for the time of a turn.
     inside: BTreeSet<usize>,
     /// Values in the host's memory (`spaces`), and the tensors that the caller gives.
@@ -1000,6 +1149,41 @@ impl Placer<'_> {
         tensor
     }
 
+    fn bind(&mut self, value: Value, tensor: usize) {
+        if let Some(prev) = self.of.insert(value, tensor) {
+            if prev == tensor {
+                return;
+            }
+            if let Some(list) = self.values_of.get_mut(&prev) {
+                list.retain(|&v| v != value);
+                if list.is_empty() {
+                    self.values_of.remove(&prev);
+                }
+            }
+        }
+        self.values_of.entry(tensor).or_default().push(value);
+    }
+
+    fn set_within(&mut self, tensor: usize, root: usize, offset: u64) {
+        self.tensors[tensor].within = Some((root, offset));
+        self.within_parents.insert(root);
+    }
+
+    fn redirect_of(&mut self, tmp: usize, view: usize) {
+        if let Some(vals) = self.values_of.remove(&tmp) {
+            for &v in &vals {
+                self.of.insert(v, view);
+            }
+            self.values_of.entry(view).or_default().extend(vals);
+        }
+    }
+
+    fn has_views_within_child(&self, tensor: usize) -> bool {
+        self.values_of
+            .get(&tensor)
+            .is_some_and(|vs| vs.iter().any(|v| self.views_within_bases.contains(v)))
+    }
+
     /// The tensor that `value` is in. One of no bytes is computed by nothing.
     fn tensor(&mut self, value: Value) -> usize {
         let value = self.views.is(value);
@@ -1013,15 +1197,15 @@ impl Placer<'_> {
             }
             let shape = self.program.values[value].clone();
             let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
-            self.tensors[tensor].within = Some((of, from));
-            self.of.insert(value, tensor);
+            self.set_within(tensor, of, from);
+            self.bind(value, tensor);
             return tensor;
         }
         if let Some(&tensor) = self.of.get(&value) {
             return tensor;
         }
         let tensor = self.fresh(value);
-        self.of.insert(value, tensor);
+        self.bind(value, tensor);
         tensor
     }
 
@@ -1062,7 +1246,7 @@ impl Placer<'_> {
             {
                 break;
             }
-            self.of.insert(value, tensor);
+            self.bind(value, tensor);
             let work = &frame.work[nth];
             let from = work.updates().into_iter().find(|(to, _)| work.writes[*to] == value);
             next = from.map(|(_, from)| self.views.is(work.reads[from]));
@@ -1099,15 +1283,30 @@ impl Placer<'_> {
         // One that is written out more than once has new tensors each time, including elided
         // `within` / `same` views rooted in any value redefined by this frame.
         let redefined: HashSet<Value> = frame.work.iter().flat_map(|work| &work.writes).copied().collect();
-        self.of.retain(|value, _| {
-            let root = self.views.viewed(*value).0;
-            !redefined.contains(value) && !redefined.contains(&root)
-        });
+        if !redefined.is_empty() && !self.of.is_empty() {
+            let mut dropped = Vec::new();
+            self.of.retain(|&value, &mut tensor| {
+                let root = self.views.viewed(value).0;
+                let keep = !redefined.contains(&value) && !redefined.contains(&root);
+                if !keep {
+                    dropped.push((value, tensor));
+                }
+                keep
+            });
+            for (value, tensor) in dropped {
+                if let Some(list) = self.values_of.get_mut(&tensor) {
+                    list.retain(|&v| v != value);
+                    if list.is_empty() {
+                        self.values_of.remove(&tensor);
+                    }
+                }
+            }
+        }
         for (value, constant) in frame.constants() {
             let shape = self.program.values[value].clone();
             let tensor = self.add(&shape, Some(constant), Memory::Elsewhere, Space::Device);
             self.tensors[tensor].origin = self.program.origins.get(&value).cloned();
-            self.of.insert(value, tensor);
+            self.bind(value, tensor);
         }
     }
 
@@ -1192,7 +1391,7 @@ impl Placer<'_> {
                     for (chain, old) in layers {
                         let view = self.tensor(old);
                         for value in chain {
-                            self.of.insert(value, view);
+                            self.bind(value, view);
                             if let Some(&w) = index.writer_of.get(&value) {
                                 last_writer.entry(view).and_modify(|hi| *hi = (*hi).max(w)).or_insert(w);
                             }
@@ -1255,6 +1454,27 @@ impl Placer<'_> {
         if self.device.is_none() {
             return HashMap::new();
         }
+        let mut candidates_by_work: Vec<(usize, Vec<AssemblyCandidate>)> = Vec::new();
+        for nth in (0..frame.work.len()).rev() {
+            let Doing::Loops(loops) = &frame.work[nth].doing else { continue };
+            let updates = frame.work[nth].updates();
+            let candidates: Vec<AssemblyCandidate> = frame.work[nth]
+                .writes
+                .iter()
+                .enumerate()
+                .filter_map(|(output, &result)| {
+                    let prior = updates.iter().find_map(|&(out, input)| (output == out).then_some(input));
+                    let parts = crate::fuse::assembled(loops, output, prior)?;
+                    Some((output, result, prior, parts))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                candidates_by_work.push((nth, candidates));
+            }
+        }
+        if candidates_by_work.is_empty() {
+            return HashMap::new();
+        }
         let (mut index, loop_writes, last_val_writer) = DirectIndex::build(self, frame);
         let mut fresh_roots: HashMap<usize, usize> = HashMap::new();
         for (&first_val, &tail_val) in &self.stacks.fresh {
@@ -1278,21 +1498,45 @@ impl Placer<'_> {
         // is redirected into `within(root_dst, ...)` and precedes the seed prior to hoisting.
         let mut seed_zero_of: HashMap<usize, Option<usize>> = HashMap::new();
 
-        for nth in (0..frame.work.len()).rev() {
-            let updates = frame.work[nth].updates();
-            let candidates: Vec<AssemblyCandidate> = {
-                let Doing::Loops(loops) = &frame.work[nth].doing else { continue };
-                frame.work[nth]
-                    .writes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(output, &result)| {
-                        let prior = updates.iter().find_map(|&(out, input)| (output == out).then_some(input));
-                        let parts = crate::fuse::assembled(loops, output, prior)?;
-                        Some((output, result, prior, parts))
-                    })
-                    .collect()
-            };
+        for (nth, candidates) in candidates_by_work {
+            let mut nth_read_roots: HashMap<usize, usize> = HashMap::with_capacity(frame.work[nth].reads.len());
+            for &v in &frame.work[nth].reads {
+                if let Some((root, _, _)) = self.value_interval(v) {
+                    *nth_read_roots.entry(root).or_insert(0) += 1;
+                }
+            }
+            let mut nth_write_roots: HashMap<usize, usize> = HashMap::with_capacity(frame.work[nth].writes.len());
+            for &v in &frame.work[nth].writes {
+                if let Some(&t) = self.of.get(&self.views.is(v)) {
+                    *nth_write_roots.entry(Tensor::root(&self.tensors, t)).or_insert(0) += 1;
+                }
+            }
+            let mut input_outputs: HashMap<usize, LoadedBy> = HashMap::new();
+            if let Doing::Loops(loops) = &frame.work[nth].doing {
+                for part in &loops.parts {
+                    let mut part_out = None;
+                    for s in &part.stores {
+                        part_out = Some(match part_out {
+                            None => LoadedBy::One(s.output),
+                            Some(LoadedBy::One(o)) if o == s.output => LoadedBy::One(o),
+                            Some(_) => LoadedBy::Many,
+                        });
+                    }
+                    let Some(kind) = part_out else { continue };
+                    for n in &part.nodes {
+                        if let rime_xla::loops::Node::Load { input, .. } = *n {
+                            input_outputs
+                                .entry(input)
+                                .and_modify(|cur| {
+                                    if !matches!((*cur, kind), (LoadedBy::One(a), LoadedBy::One(b)) if a == b) {
+                                        *cur = LoadedBy::Many;
+                                    }
+                                })
+                                .or_insert(kind);
+                        }
+                    }
+                }
+            }
             for (output, result, prior, parts) in candidates {
                 let Some(&dst) = self.of.get(&result) else { continue };
                 let (root_dst, base_off) = self.tensors[dst].within.unwrap_or((dst, 0));
@@ -1333,7 +1577,8 @@ impl Placer<'_> {
                         || self.tensors[tmp].within.is_some()
                         || self.tensors[tmp].space != Space::Device
                         || !seen_tmps.insert(tmp)
-                        || index.within_parents.contains(&tmp)
+                        || self.within_parents.contains(&tmp)
+                        || self.has_views_within_child(tmp)
                         || index.result_roots.contains(&tmp)
                     {
                         ok = false;
@@ -1348,35 +1593,29 @@ impl Placer<'_> {
                         ok = false;
                         break;
                     }
-                    let writes_tmp_at_nth = index
-                        .root_writes
-                        .get(&tmp)
-                        .is_some_and(|ws| ws.binary_search(&nth).is_ok());
-                    let reads_tmp_elsewhere_at_nth = frame.work[nth].reads.iter().enumerate().any(|(ri, &v)| {
-                        ri != input_idx && self.value_interval(v).is_some_and(|(root, _, _)| root == tmp)
-                    });
+                    let writes_tmp_at_nth = index.root_writes.get(&tmp).is_some_and(|ws| ws.contains(&nth));
+                    let reads_tmp_elsewhere_at_nth = nth_read_roots.get(&tmp).copied().unwrap_or(0) > 1;
                     if writes_tmp_at_nth || reads_tmp_elsewhere_at_nth {
                         ok = false;
                         break;
                     }
-                    let writers = index.root_writes.get(&tmp).map(Vec::as_slice).unwrap_or(&[]);
                     // If another surviving output of `work[nth]` (fused via `beside`) also loads
                     // `reads[input_idx]`, record `nth` as an active reader of `tmp` so hazard and
                     // zero-seed checks account for the surviving read of `view_k`.
-                    let shared_in_nth = match &frame.work[nth].doing {
-                        Doing::Loops(loops) => loops.parts.iter().any(|part| {
-                            part.stores.iter().any(|s| s.output != output)
-                                && part.nodes.iter().any(|n| {
-                                    matches!(n, rime_xla::loops::Node::Load { input, .. } if *input == input_idx)
-                                })
-                        }),
-                        _ => false,
+                    let shared_in_nth = match input_outputs.get(&input_idx) {
+                        Some(LoadedBy::Many) => true,
+                        Some(LoadedBy::One(o)) => *o != output,
+                        None => false,
                     };
-                    if writers.len() != 1 || writers[0] >= nth {
+                    let Some(writers) = index.root_writes.get(&tmp).filter(|ws| ws.len() == 1) else {
+                        ok = false;
+                        break;
+                    };
+                    let writer = *writers.first().expect("single writer");
+                    if writer >= nth {
                         ok = false;
                         break;
                     }
-                    let writer = writers[0];
                     let single_write_slot = frame.work[writer]
                         .writes
                         .iter()
@@ -1405,35 +1644,26 @@ impl Placer<'_> {
                         ok = false;
                         break;
                     }
-                    let readers = index.root_reads.get(&tmp).map(Vec::as_slice).unwrap_or(&[]);
+                    let readers = index.root_reads.get(&tmp);
                     if std::iter::once(writer)
-                        .chain(readers.iter().copied().filter(|&wi| wi != nth))
+                        .chain(
+                            readers
+                                .into_iter()
+                                .flat_map(|rs| rs.iter().copied())
+                                .filter(|&wi| wi != nth),
+                        )
                         .any(|u| !seen_users.insert(u) || index.touches_root(u, root_dst))
                     {
                         ok = false;
                         break;
                     }
                     let mut last_user = readers
-                        .iter()
-                        .copied()
-                        .rev()
-                        .find(|&wi| wi != nth)
+                        .and_then(|rs| rs.iter().copied().rev().find(|&wi| wi != nth))
                         .unwrap_or(writer);
                     if shared_in_nth {
                         last_user = last_user.max(nth);
                         // If `work[nth]` has another output touching `root_dst`, forbid sharing.
-                        let other_touches_root = frame.work[nth]
-                            .writes
-                            .iter()
-                            .enumerate()
-                            .any(|(oi, &v)| {
-                                oi != output
-                                    && self
-                                        .of
-                                        .get(&self.views.is(v))
-                                        .is_some_and(|&t| Tensor::root(&self.tensors, t) == root_dst)
-                            });
-                        if other_touches_root {
+                        if nth_write_roots.get(&root_dst).copied().unwrap_or(0) > 1 {
                             ok = false;
                             break;
                         }
@@ -1452,9 +1682,7 @@ impl Placer<'_> {
                     if index.first_touch(root_dst).is_some_and(|first| first <= max_writer)
                         || pieces.iter().any(|&(tmp, _, _, writer, _)| {
                             index.root_reads.get(&tmp).is_some_and(|rs| {
-                                rs.iter()
-                                    .take_while(|&&wi| wi <= max_writer)
-                                    .any(|&wi| wi != writer && wi != nth)
+                                rs.range(..=max_writer).any(|&wi| wi != writer && wi != nth)
                             })
                         })
                     {
@@ -1463,13 +1691,13 @@ impl Placer<'_> {
                 }
                 for &(_, slice_off, slice_len, writer, last_user) in &pieces {
                     let span_end = last_user.max(nth);
-                    if index.touches_in(root_dst, writer, span_end).iter().any(|&wi| {
+                    if index.any_whole_in(root_dst, writer, span_end, |wi| {
                         matches!(frame.work[wi].doing, Doing::Loop { .. } | Doing::Choose { .. })
                     }) {
                         ok = false;
                         break;
                     }
-                    if index.touches_in(root_dst, writer, nth - 1).iter().any(|&wi| {
+                    if index.any_interval_touch_in(root_dst, writer, nth - 1, (slice_off, slice_len), |wi| {
                         Some(wi) != seed_zero
                             && self.work_touches_root_interval(
                                 &frame.work[wi],
@@ -1482,7 +1710,7 @@ impl Placer<'_> {
                         ok = false;
                         break;
                     }
-                    if index.touches_in(root_dst, nth + 1, last_user).iter().any(|&wi| {
+                    if index.any_interval_touch_in(root_dst, nth + 1, last_user, (slice_off, slice_len), |wi| {
                         self.work_touches_root_interval(
                             &frame.work[wi],
                             root_dst,
@@ -1498,11 +1726,15 @@ impl Placer<'_> {
                 if !ok {
                     continue;
                 }
-                for &(tmp, slice_off, _, _, _) in &pieces {
+                for &(tmp, slice_off, slice_len, _, _) in &pieces {
                     let shape = self.tensors[tmp].shape.clone();
                     let view = self.add(&shape, None, Memory::Elsewhere, Space::Device);
-                    self.tensors[view].within = Some((root_dst, slice_off));
-                    index.redirect(tmp, view, root_dst, &mut self.of);
+                    self.set_within(view, root_dst, slice_off);
+                    self.redirect_of(tmp, view);
+                    index.redirect(tmp, root_dst, (slice_off, slice_len), root_bytes, frame);
+                    if let Some(c) = nth_read_roots.remove(&tmp) {
+                        *nth_read_roots.entry(root_dst).or_insert(0) += c;
+                    }
                 }
                 placed.insert(result);
                 if seed_zero.is_some_and(|z| min_writer < z) {
@@ -1605,54 +1837,78 @@ impl Placer<'_> {
         Some((root, base_off + view_off, len))
     }
 
-    fn work_touches_root(&self, work: &Work, root: usize) -> bool {
-        work.reads.iter().chain(&work.writes).any(|&v| {
-            self.value_interval(v).is_some_and(|(r, _, _)| r == root)
-        })
-    }
-
-    fn work_touches_root_interval(
+    /// Visits every effective `(root, Option<(off, len)>)` interval accessed by `work` (`None`
+    /// denotes an opaque whole-root `Barrier`, `Loop`, or `Choose` touch). Single source of truth
+    /// shared by `DirectIndex::build` and `work_touches_root_interval`.
+    fn visit_work_intervals(
         &self,
         work: &Work,
-        root: usize,
-        (slice_off, slice_len): (u64, u64),
+        filter_root: Option<usize>,
         include_reads: bool,
         include_barriers: bool,
-    ) -> bool {
-        if matches!(work.doing, Doing::Node(Node { op: Op::Barrier, .. })) {
-            return include_barriers && self.work_touches_root(work, root);
-        }
-        if matches!(work.doing, Doing::Loop { .. } | Doing::Choose { .. }) {
-            return self.work_touches_root(work, root);
+        mut emit: impl FnMut(usize, Option<(u64, u64)>),
+    ) {
+        let opaque = match &work.doing {
+            Doing::Node(Node { op: Op::Barrier, .. }) => {
+                if !include_barriers {
+                    return;
+                }
+                true
+            }
+            Doing::Loop { .. } | Doing::Choose { .. } => true,
+            _ => false,
+        };
+        if opaque {
+            for &v in work.reads.iter().chain(&work.writes) {
+                if let Some((r, _, _)) = self.value_interval(v)
+                    && filter_root.is_none_or(|want| r == want)
+                {
+                    emit(r, None);
+                }
+            }
+            return;
         }
         let updates = work.updates();
         if include_reads {
+            let loaded_inputs: Option<HashSet<usize>> = if let Doing::Loops(loops) = &work.doing
+                && !updates.is_empty()
+            {
+                Some(
+                    loops
+                        .parts
+                        .iter()
+                        .flat_map(|p| &p.nodes)
+                        .filter_map(|n| match *n {
+                            rime_xla::loops::Node::Load { input, .. } => Some(input),
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
             for (ri, &v) in work.reads.iter().enumerate() {
                 let Some((r, off, len)) = self.value_interval(v) else { continue };
-                if r != root {
+                if filter_root.is_some_and(|want| r != want) {
                     continue;
                 }
                 // An in-place alias pass-through whose input is already in the destination tensor
                 // (no implicit `Step::copy`) and is never loaded does not read bytes.
-                if let Doing::Loops(loops) = &work.doing
+                if let Some(loaded) = &loaded_inputs
+                    && !loaded.contains(&ri)
                     && let Some(&t) = self.of.get(&self.views.is(v))
                     && updates.iter().any(|&(oi, input)| {
                         input == ri && self.of.get(&self.views.is(work.writes[oi])) == Some(&t)
                     })
-                    && !loops.parts.iter().flat_map(|p| &p.nodes).any(|n| {
-                        matches!(n, rime_xla::loops::Node::Load { input, .. } if *input == ri)
-                    })
                 {
                     continue;
                 }
-                if rime_graph::overlap(off, len, slice_off, slice_len) {
-                    return true;
-                }
+                emit(r, Some((off, len)));
             }
         }
         for (oi, &v) in work.writes.iter().enumerate() {
             let Some((r, off, len)) = self.value_interval(v) else { continue };
-            if r != root {
+            if filter_root.is_some_and(|want| r != want) {
                 continue;
             }
             if let Doing::Loops(loops) = &work.doing
@@ -1665,22 +1921,31 @@ impl Placer<'_> {
                 if in_place_prior
                     && let Some(parts) = crate::fuse::assembled(loops, oi, prior)
                 {
-                    let any_hit = parts.iter().any(|&(in_idx, p_off)| {
+                    for (in_idx, p_off) in parts {
                         let p_val = self.views.is(work.reads[in_idx]);
                         let p_len = self.program.values[p_val].bytes() as u64;
-                        rime_graph::overlap(off + p_off, p_len, slice_off, slice_len)
-                    });
-                    if any_hit {
-                        return true;
+                        emit(r, Some((off + p_off, p_len)));
                     }
                     continue;
                 }
             }
-            if rime_graph::overlap(off, len, slice_off, slice_len) {
-                return true;
-            }
+            emit(r, Some((off, len)));
         }
-        false
+    }
+
+    fn work_touches_root_interval(
+        &self,
+        work: &Work,
+        root: usize,
+        (slice_off, slice_len): (u64, u64),
+        include_reads: bool,
+        include_barriers: bool,
+    ) -> bool {
+        let mut hit = false;
+        self.visit_work_intervals(work, Some(root), include_reads, include_barriers, |_, span| {
+            hit |= span.is_none_or(|(off, len)| rime_graph::overlap(off, len, slice_off, slice_len));
+        });
+        hit
     }
 
     /// The steps that `frame` is once those of its results that can be computed in `goals` are settled there.
@@ -1908,7 +2173,9 @@ impl Placer<'_> {
     }
 
     fn start(&mut self, args: &[Value], state: &[usize]) {
-        self.of.extend(args.iter().copied().zip(state.iter().copied()));
+        for (&arg, &tensor) in args.iter().zip(state) {
+            self.bind(arg, tensor);
+        }
     }
 
     /// A loop of `body`, whose state is in `state`.
@@ -2267,14 +2534,18 @@ fn place(
     fingerprint: String,
 ) -> Result<Compiled, Error> {
     let Local { program, inputs: input_splits, outputs: output_splits, speeds, .. } = local;
+    let views_within_bases: HashSet<Value> = views.within.values().map(|&(base, _)| views.viewed(base).0).collect();
     let mut placer = Placer {
         program: &program,
         device,
         target,
         views,
+        views_within_bases,
         tensors: Vec::new(),
         memory: Vec::new(),
         of: HashMap::new(),
+        values_of: HashMap::new(),
+        within_parents: HashSet::new(),
         inside: BTreeSet::new(),
         hosted,
         stacks,
@@ -2282,7 +2553,7 @@ fn place(
     };
     for (param, own) in main.args.iter().zip(&program.main().params) {
         let tensor = placer.add(&program.values[*param], None, Memory::Elsewhere, own.space);
-        placer.of.insert(*param, tensor);
+        placer.bind(*param, tensor);
         placer.given.insert(tensor);
     }
     let inputs: Vec<usize> = main.args.iter().map(|param| placer.of[param]).collect();
@@ -2290,7 +2561,7 @@ fn place(
     placer.open(&main);
     let index = FrameUseIndex::build(&main, &placer.views, placer.program);
     let mut alias_for = vec![None; main.results.len()];
-    let mut donors_by_key: HashMap<(usize, Space), Vec<usize>> = HashMap::new();
+    let mut donors_by_key: HashMap<(usize, Space), BTreeSet<usize>> = HashMap::new();
     for (param_idx, own) in program.main().params.iter().enumerate() {
         if let Some(res_idx) = own.alias
             && let Some(slot) = alias_for.get_mut(res_idx)
@@ -2301,7 +2572,7 @@ fn place(
             donors_by_key
                 .entry((program.values[main.args[param_idx]].bytes(), own.space))
                 .or_default()
-                .push(param_idx);
+                .insert(param_idx);
         }
     }
     let mut goals = Vec::with_capacity(main.results.len());
@@ -2322,8 +2593,13 @@ fn place(
         let taken = alias.filter(&mut takes).or_else(|| {
             donors_by_key
                 .get(&(bytes, space))
-                .and_then(|list| list.iter().copied().find(|param| aliases[*param].is_none() && takes(param)))
+                .and_then(|set| set.iter().copied().find(|param| takes(param)))
         });
+        if let Some(param) = taken
+            && let Some(set) = donors_by_key.get_mut(&(bytes, space))
+        {
+            set.remove(&param);
+        }
         goals.push(match taken {
             Some(param) => {
                 aliases[param] = Some(nth);

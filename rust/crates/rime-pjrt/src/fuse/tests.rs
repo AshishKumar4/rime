@@ -10268,4 +10268,62 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "all 9 DUS slices and 3 Concatenate pieces must write directly into bank within views"
         );
     }
+    {
+        // (c) Mixed-placement witness: a 1-turn counted loop taking a device-computed bank `x`
+        //     and returning `Place(PinnedHost, arg)` must NOT poison `x` as pinned-host during
+        //     unrolling, so a subsequent 2-turn hardware-product scan slicing `x` still unrolls.
+        let mut m = Maker::new(207458);
+        let raw_bank = m.param(Element::Bf16, &[2, 64, 64]);
+        let x0 = m.param(Element::Bf16, &[64, 64]);
+        let bank = m.op(0, Op::Unary(Unary::Negate), &[raw_bank], (Element::Bf16, &[2, 64, 64]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+
+        let c1 = m.body(&[z0, bank]);
+        let c1_i = m.program.bodies[c1].args[0];
+        let c1_lim = m.splat(c1, Element::S32, &[], 1);
+        let c1_p = m.op(c1, Op::Compare(Compare::Lt), &[c1_i, c1_lim], (Element::Pred, &[]));
+        m.program.bodies[c1].results = vec![c1_p];
+
+        let b1 = m.body(&[z0, bank]);
+        let [b1_i, b1_arg] = m.program.bodies[b1].args[..] else { unreachable!() };
+        let b1_one = m.splat(b1, Element::S32, &[], 1);
+        let b1_next = m.op(b1, Op::Binary(Binary::Add), &[b1_i, b1_one], (Element::S32, &[]));
+        let b1_host = m.op(b1, Op::Place(Space::PinnedHost), &[b1_arg], (Element::Bf16, &[2, 64, 64]));
+        m.program.bodies[b1].results = vec![b1_next, b1_host];
+
+        let r1_i = m.value(Element::S32, &[]);
+        let r1_host = m.value(Element::Bf16, &[2, 64, 64]);
+        m.node(0, Op::While { condition: c1, body: b1 }, &[z0, bank], vec![r1_i, r1_host]);
+        let r1_dev = m.op(0, Op::Place(Space::Device), &[r1_host], (Element::Bf16, &[2, 64, 64]));
+
+        let c2 = m.body(&[z0, x0]);
+        let c2_i = m.program.bodies[c2].args[0];
+        let c2_lim = m.splat(c2, Element::S32, &[], 2);
+        let c2_p = m.op(c2, Op::Compare(Compare::Lt), &[c2_i, c2_lim], (Element::Pred, &[]));
+        m.program.bodies[c2].results = vec![c2_p];
+
+        let b2 = m.body(&[z0, x0]);
+        let [b2_i, b2_x] = m.program.bodies[b2].args[..] else { unreachable!() };
+        let b2_z = m.splat(b2, Element::S32, &[], 0);
+        let b2_one = m.splat(b2, Element::S32, &[], 1);
+        let w_sl = m.op(b2, Op::DynamicSlice, &[bank, b2_i, b2_z, b2_z], (Element::Bf16, &[1, 64, 64]));
+        let w_2d = m.op(b2, Op::Reshape, &[w_sl], (Element::Bf16, &[64, 64]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+        let y_f32 = m.op(b2, Op::Dot(dot), &[b2_x, w_2d], (Element::F32, &[64, 64]));
+        let y_bf16 = m.op(b2, Op::Convert, &[y_f32], (Element::Bf16, &[64, 64]));
+        let b2_next = m.op(b2, Op::Binary(Binary::Add), &[b2_i, b2_one], (Element::S32, &[]));
+        m.program.bodies[b2].results = vec![b2_next, y_bf16];
+
+        let r2_i = m.value(Element::S32, &[]);
+        let r2_x = m.value(Element::Bf16, &[64, 64]);
+        m.node(0, Op::While { condition: c2, body: b2 }, &[z0, x0], vec![r2_i, r2_x]);
+
+        let prog = m.returns(&[r2_x, r1_dev]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert!(
+            !dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "unrolling mixed-placement 1-turn loop must keep caller device bank unhosted so the 2-turn Dot scan unrolls"
+        );
+    }
 }

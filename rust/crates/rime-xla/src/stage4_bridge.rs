@@ -60,7 +60,7 @@ where
     let weights: Vec<usize> = items.iter().map(weight).collect();
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| weights[b].cmp(&weights[a]));
-    let mut results: Vec<Option<Result<V, E>>> = if workers <= 1 {
+    let results: Vec<Option<Result<V, E>>> = if workers <= 1 {
         let mut results: Vec<Option<Result<V, E>>> = (0..items.len()).map(|_| None).collect();
         let mut first_err = usize::MAX;
         for idx in order {
