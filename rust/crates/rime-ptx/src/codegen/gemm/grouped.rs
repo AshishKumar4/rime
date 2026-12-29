@@ -4157,7 +4157,7 @@ pub fn plan_grouped_gmm_called(
     };
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
-    let bs_tag = if is_block_scaled_in || is_weight_only {
+    let bs_tag = if !matches!(req.scale_mode, GemmScaleMode::None) {
         format!("_{}", req.scale_mode.tag())
     } else {
         String::new()
@@ -4195,7 +4195,7 @@ pub fn plan_grouped_gmm_called(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4215,6 +4215,7 @@ pub fn plan_grouped_gmm_called(
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol(
@@ -6529,7 +6530,7 @@ fn plan_grouped_tgmm_internal(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6551,6 +6552,7 @@ fn plan_grouped_tgmm_internal(
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol(

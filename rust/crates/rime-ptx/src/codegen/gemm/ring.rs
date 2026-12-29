@@ -4224,12 +4224,13 @@ fn build_ws_tcgen05_kernel(
         // exact `0.0` into plane `%r_sp` without waiting on TMEM, so scratch requires no memset.
         body.push("@!%p_kempty bra L_EP_NONEMPTY;".into());
         body.push("@!%p_row_ok bra L_EP_NEXT;".into());
-        let z_chunk = derive_drain_chunk_cols_capped(plan.tile_n, 16);
+        let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+        let z_chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16);
         let z_regs: Vec<String> = (0..z_chunk).map(|c| format!("%f{c}")).collect();
         for r in &z_regs {
             body.push(format!("mov.f32 {r}, 0f00000000;"));
         }
-        let z_chunks = plan.tile_n / z_chunk;
+        let z_chunks = ep_tile_n / z_chunk;
         for ch in 0..z_chunks {
             body.push(format!("add.u32 %r_gcol, %r_dcol, {};", ch * z_chunk));
             emit_coalesced_row_stores(
