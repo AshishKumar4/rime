@@ -1141,26 +1141,37 @@ pub(crate) enum TmaCopy<'a> {
     ReduceAdd,
 }
 
-/// Prepares `bar_reg` for a TMA load batch: when `paired`, CTA 0 arrives with `2 * tx_bytes` on its local mbarrier
-/// while CTA 1 remaps `bar_reg` to CTA 0 via `mapa.shared::cluster.u32` so both CTAs' `.cta_group::2.shared::cluster`
-/// TMA loads complete CTA 0's mbarrier directly.
+/// Prepares `bar_reg` for a TMA load batch expecting `tx_expr` bytes (already doubled when `paired`):
+/// on `paired`, CTA 0 arrives with `expect_tx` on its local mbarrier while CTA 1 remaps `bar_reg` to
+/// CTA 0 via `mapa.shared::cluster.u32` so both CTAs' `.cta_group::2.shared::cluster` TMA loads
+/// complete CTA 0's mbarrier directly.
+pub(crate) fn emit_tma_expect_tx_expr(
+    body: &mut Vec<String>,
+    bar_reg: &str,
+    tx_expr: &str,
+    paired: bool,
+) {
+    if paired {
+        body.push(format!(
+            "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_expr};"
+        ));
+        body.push(format!("@!%p_leader mapa.shared::cluster.u32 {bar_reg}, {bar_reg}, 0;"));
+    } else {
+        body.push(format!(
+            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_expr};"
+        ));
+    }
+}
+
+/// Convenience wrapper over [`emit_tma_expect_tx_expr`] for compile-time per-CTA byte counts.
 pub(crate) fn emit_tma_expect_tx(
     body: &mut Vec<String>,
     bar_reg: &str,
     tx_bytes: u32,
     paired: bool,
 ) {
-    if paired {
-        body.push(format!(
-            "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {};",
-            tx_bytes * 2
-        ));
-        body.push(format!("@!%p_leader mapa.shared::cluster.u32 {bar_reg}, {bar_reg}, 0;"));
-    } else {
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_bytes};"
-        ));
-    }
+    let total = if paired { tx_bytes * 2 } else { tx_bytes };
+    emit_tma_expect_tx_expr(body, bar_reg, &total.to_string(), paired);
 }
 
 /// Wraps a single-lane TMA issue batch (`mbarrier.arrive.expect_tx` + its copies, or bulk reductions + commit/wait)

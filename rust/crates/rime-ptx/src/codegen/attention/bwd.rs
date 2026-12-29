@@ -1300,6 +1300,18 @@ enum TileWalkOrder {
     ReverseCausal,
 }
 
+impl TileWalkOrder {
+    fn of(spec: &AttentionCodegenSpec) -> Self {
+        if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
+            Self::CyclicFull
+        } else if spec.walk_mask() == AttentionMask::Causal {
+            Self::ReverseCausal
+        } else {
+            Self::Forward
+        }
+    }
+}
+
 fn emit_tile_origin_order(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -1890,13 +1902,7 @@ fn emit_query_ring(
         && !spec.surface.deterministic
         && spec.surface.spans.is_none()
     {
-        if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
-            TileWalkOrder::CyclicFull
-        } else if spec.walk_mask() == AttentionMask::Causal {
-            TileWalkOrder::ReverseCausal
-        } else {
-            TileWalkOrder::Forward
-        }
+        TileWalkOrder::of(spec)
     } else {
         TileWalkOrder::Forward
     };
@@ -4698,13 +4704,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     let q_col_bar_off = do_col_bar_off + 8;
     let tmem_slot_off = 128u32;
     let slots_off = 136u32;
-    let walk_order = if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
-        TileWalkOrder::CyclicFull
-    } else if spec.walk_mask() == AttentionMask::Causal {
-        TileWalkOrder::ReverseCausal
-    } else {
-        TileWalkOrder::Forward
-    };
+    let walk_order = TileWalkOrder::of(spec);
 
     // Derive exact SMEM offsets via `rime_cute::SmemStorage` (matching `plan::bwd_pair_smem_bytes`).
     let mut smem = SmemStorage::new(1024).expect("1024-byte alignment");
@@ -12441,13 +12441,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         // 2-group invariant (`Q_{t+1}` committed after `P_t`, `dO_{t+1}` committed after `dQ_st`), needing only 4
         // `bar.sync 0` per step with zero `cp.async` SMEM contention during `S_t`.
         let stage_stride = ring_a + ring_b;
-        let walk_order = if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
-            TileWalkOrder::CyclicFull
-        } else if spec.walk_mask() == AttentionMask::Causal {
-            TileWalkOrder::ReverseCausal
-        } else {
-            TileWalkOrder::Forward
-        };
+        let walk_order = TileWalkOrder::of(spec);
         let n_cols_s = spec.block_kv / grid.cols;
         let s_g_count = n_cols_s / 8;
         let s_half = n_cols_s / 2;

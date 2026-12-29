@@ -68,8 +68,8 @@ use crate::codegen::legalize::{
 };
 use crate::codegen::tma::{
     TmaCopy, TmaDataType, check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr,
-    emit_tma_expect_tx, emit_tma_tile_atoms_copy, emit_tma_tile_atoms_offset,
-    target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
+    emit_tma_expect_tx, emit_tma_expect_tx_expr, emit_tma_tile_atoms_copy,
+    emit_tma_tile_atoms_offset, target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
 };
 use surface::Side;
 
@@ -4129,23 +4129,25 @@ fn emit_key_sources(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
-/// Maximum pages per tile prefetched into registers ahead of an empty-stage mbarrier wait.
-const MAX_PREFETCH_PAGES: u32 = 8;
+/// Base live scalar registers held across empty-stage waits by a TMA paged-decode loader warp.
+const LOADER_LIVE_REGS: u32 = 24;
 
 /// Pre-wait page-table prefetch mode for a TMA key/value tile of `rows` rows from a paged cache.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyPagePrefetch {
-    /// Unpaged, gathered, or exceeds `MAX_PREFETCH_PAGES` pages per tile.
+    /// Unpaged or gathered cache.
     None,
     /// `pages.size > rows`: carry `%r_kv_page` across consecutive sub-tiles in the same clamped page.
     CarrySinglePage,
     /// `pages.size == rows`: prefetch the tile's single page entry into `%r_kv_page` before empty-wait.
     SinglePage,
-    /// `pages.size < rows` (`2..=MAX_PREFETCH_PAGES`): batch-prefetch `%r_kv_pg0..n` before empty-wait.
-    MultiPage(u32),
+    /// `pages.size < rows`: batch-prefetch the first `prefetched` pages (`1..=rows/per`, bounded by the loader
+    /// warp's actual register budget) into `%r_kv_pg0..prefetched` ahead of empty-wait, streaming any remaining
+    /// pages via `%r_kv_pidx + page` while the prefetched TMA boxes are already in flight.
+    MultiPage { prefetched: u32 },
 }
 
-fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32) -> KeyPagePrefetch {
+fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32, loader_regs: u32) -> KeyPagePrefetch {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return KeyPagePrefetch::None;
     };
@@ -4156,10 +4158,9 @@ fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32) -> KeyPagePref
     let n_pages = rows / per;
     if n_pages == 1 {
         if pages.size > rows { KeyPagePrefetch::CarrySinglePage } else { KeyPagePrefetch::SinglePage }
-    } else if n_pages <= MAX_PREFETCH_PAGES {
-        KeyPagePrefetch::MultiPage(n_pages)
     } else {
-        KeyPagePrefetch::None
+        let bank = loader_regs.saturating_sub(LOADER_LIVE_REGS).max(1);
+        KeyPagePrefetch::MultiPage { prefetched: n_pages.min(bank) }
     }
 }
 
@@ -4173,18 +4174,19 @@ fn emit_key_tile_prefetch(body: &mut Vec<String>, spec: &AttentionCodegenSpec, k
     match mode {
         KeyPagePrefetch::None => {}
         KeyPagePrefetch::CarrySinglePage => surface::emit_key_place_cached(body, spec, kv),
-        KeyPagePrefetch::SinglePage => surface::emit_key_place_into(body, spec, kv, "%r_kv_page", true),
-        KeyPagePrefetch::MultiPage(n) => surface::emit_key_place_pages_batch(body, spec, kv, n),
+        KeyPagePrefetch::SinglePage => surface::emit_key_place(body, spec, kv),
+        KeyPagePrefetch::MultiPage { prefetched } => surface::emit_key_place_pages_batch(body, spec, kv, prefetched),
     }
 }
 
 /// The registers that loading a cache's keys takes beyond those of a kernel, which has `has` already: a row gather's
-/// (`emit_key_gather`, where the keys gather or no TMA loads them) and a tile of several pages' (`emit_key_tile`).
-fn key_load_registers(spec: &AttentionCodegenSpec, has: &[&str]) -> Vec<PtxRegDecl> {
+/// (`emit_key_gather`, where the keys gather or no TMA loads them) and a tile of several pages' (`emit_key_tile`),
+/// matching the exact `page_prefetch` bank selected for the emitter's loader register budget.
+fn key_load_registers(spec: &AttentionCodegenSpec, page_prefetch: KeyPagePrefetch, has: &[&str]) -> Vec<PtxRegDecl> {
     let pages = spec.surface.cache.and_then(|cache| cache.pages);
     let gathers = spec.gathers_keys() || !target_supports_tma(spec.target_sm);
     let (mut u32s, mut u64s, mut preds) = (Vec::new(), Vec::new(), Vec::new());
-    let mut pg_u32s: Vec<String> = Vec::new();
+    let mut decls = Vec::new();
     if gathers {
         u32s.extend(["%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%r_cp_lim"]);
         u64s.extend(["%rd_k", "%rd_v", "%rd_ptr", "%rd_tmp"]);
@@ -4196,34 +4198,22 @@ fn key_load_registers(spec: &AttentionCodegenSpec, has: &[&str]) -> Vec<PtxRegDe
         if pages.is_some_and(|pages| pages.size < spec.block_kv) {
             u32s.extend(["%r_kv_at", "%r_kv_dst"]);
         }
-        if matches!(
-            spec.tile_family(),
-            Ok((NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma, _))
-        ) {
-            match key_tile_page_prefetch(spec, spec.block_kv) {
-                KeyPagePrefetch::CarrySinglePage => {
-                    u32s.extend(["%r_kv_pidx", "%r_kv_pidx_cur"]);
-                    preds.push("%p_pg_miss");
-                }
-                KeyPagePrefetch::MultiPage(n) => {
-                    u32s.push("%r_kv_pidx");
-                    pg_u32s.extend((0..n).map(|p| format!("%r_kv_pg{p}")));
-                }
-                KeyPagePrefetch::None | KeyPagePrefetch::SinglePage => {}
+        match page_prefetch {
+            KeyPagePrefetch::CarrySinglePage => {
+                u32s.extend(["%r_kv_pidx", "%r_kv_pidx_cur"]);
+                preds.push("%p_pg_miss");
             }
+            KeyPagePrefetch::MultiPage { prefetched } => {
+                u32s.push("%r_kv_pidx");
+                decls.push(PtxRegDecl::bank(PtxType::U32, "%r_kv_pg", prefetched));
+            }
+            KeyPagePrefetch::None | KeyPagePrefetch::SinglePage => {}
         }
     }
-    let mut decls = Vec::new();
     for (ty, names) in [(PtxType::U32, u32s), (PtxType::U64, u64s), (PtxType::Pred, preds)] {
         let names: Vec<&str> = names.into_iter().filter(|name| !has.contains(name)).collect();
         if !names.is_empty() {
             decls.push(PtxRegDecl::named(ty, &names));
-        }
-    }
-    if !pg_u32s.is_empty() {
-        let names: Vec<&str> = pg_u32s.iter().map(String::as_str).filter(|name| !has.contains(name)).collect();
-        if !names.is_empty() {
-            decls.push(PtxRegDecl::named(PtxType::U32, &names));
         }
     }
     // A cache of codes' gather and conversion (`codes`).
@@ -4362,7 +4352,11 @@ fn emit_key_tile_with_mode(
                 (at, "%r_kv_page".to_string())
             }
             KeyPagePrefetch::CarrySinglePage | KeyPagePrefetch::SinglePage => (kv.to_string(), "%r_kv_page".to_string()),
-            KeyPagePrefetch::MultiPage(_) => (kv.to_string(), format!("%r_kv_pg{page}")),
+            KeyPagePrefetch::MultiPage { prefetched } if page < prefetched => (kv.to_string(), format!("%r_kv_pg{page}")),
+            KeyPagePrefetch::MultiPage { .. } => {
+                surface::emit_key_place_page_offset(body, page, "%r_kv_page");
+                (kv.to_string(), "%r_kv_page".to_string())
+            }
         };
         emit_tma_tile_atoms_offset(
             body,
@@ -5721,6 +5715,12 @@ fn build_blackwell_tcgen05_attn_kernel(
     // warpgroups meet without it: what it leaves behind are products the softmax waits for.
     let idle_warps = if persistent { 0 } else { threads_per_block / 32 - load_warp - 2 };
     let registers = blackwell_fwd_setmaxnreg(persistent, two_cta_resident, consumers, threads_per_block);
+    let loader_regs = registers.map_or(255, |(fewer, _)| fewer);
+    let page_prefetch = if persistent || (!pair && !gathers && !fwd_sparse_meta && codes.is_none()) {
+        key_tile_page_prefetch(spec, spec.block_kv, loader_regs)
+    } else {
+        KeyPagePrefetch::None
+    };
     let role_exit = if registers.is_some() { "L_ROLE_EXIT" } else { "L_REJOIN" };
     let meet = if registers.is_some() { format!("bar.sync 1, {};", 128 * consumers) } else { "bar.sync 0;".into() };
     body.extend([
@@ -6344,7 +6344,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                             (addr_reg, tmap_reg): (&str, &str),
                             (cols, swz): (u32, SwizzleMode),
                             rows_pair: (u32, u32)| {
-            let page_prefetch = key_tile_page_prefetch(spec, rows_pair.1);
+            debug_assert_eq!(rows_pair.1, spec.block_kv);
             body.push(format!("L_LOAD_{tag}_START:"));
             surface::emit_persistent_batch_prefetch_init(body, spec, true);
             body.push(format!("L_LOAD_{tag}_BATCH:"));
@@ -6475,11 +6475,6 @@ fn build_blackwell_tcgen05_attn_kernel(
             emit_query_tile_copy(body, spec, "%r_q_addr", "%r_q_cta_base", "%r_load_bar", local_q, pair);
         });
     }
-    let page_prefetch = if !pair && !gathers && !fwd_sparse_meta && codes.is_none() {
-        key_tile_page_prefetch(spec, spec.block_kv)
-    } else {
-        KeyPagePrefetch::None
-    };
     // The loader walks on the walk's coordinate `load_walk`, its tile's keys at `%r_load_kv`.
     body.extend([
         format!("mov.u32 {load_walk}, %r_kv;"),
@@ -6730,18 +6725,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
         }
         if rounds {
-            if pair {
-                body.extend([
-                    format!("selp.u32 %r_peak_tx, {}, {}, %p_peak;", k_tile_bytes * 2, kv_tx_bytes * 2),
-                    "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_load_bar], %r_peak_tx;".into(),
-                    "@!%p_leader mapa.shared::cluster.u32 %r_load_bar, %r_load_bar, 0;".into(),
-                ]);
-            } else {
-                body.extend([
-                    format!("selp.u32 %r_peak_tx, {k_tile_bytes}, {kv_tx_bytes}, %p_peak;"),
-                    "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_load_bar], %r_peak_tx;".into(),
-                ]);
-            }
+            let scale = if pair { 2 } else { 1 };
+            body.push(format!(
+                "selp.u32 %r_peak_tx, {}, {}, %p_peak;",
+                k_tile_bytes * scale,
+                kv_tx_bytes * scale
+            ));
+            emit_tma_expect_tx_expr(&mut body, "%r_load_bar", "%r_peak_tx", pair);
         } else {
             emit_tma_expect_tx(&mut body, "%r_load_bar", kv_tx_bytes, pair);
         }
@@ -7784,7 +7774,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         let terms: Vec<String> = ["%r_kb_at".to_string(), "%r_kb_col".into()].into_iter().chain((0..spec.bit_words()).map(|w| format!("%r_kb{w}"))).collect();
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &terms.iter().map(String::as_str).collect::<Vec<_>>()));
     }
-    reg_decls.extend(key_load_registers(spec, &[preds.as_slice(), u32s.as_slice(), u64s.as_slice()].concat()));
+    reg_decls.extend(key_load_registers(
+        spec,
+        page_prefetch,
+        &[preds.as_slice(), u32s.as_slice(), u64s.as_slice()].concat(),
+    ));
     reg_decls.extend(value_part_registers(spec));
     reg_decls.extend(packed_q_tail_registers(spec));
     reg_decls.extend(empty_fwd_registers(fast_empty));
@@ -8158,7 +8152,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
     }
     let hopper_page_prefetch = if !gathers && !cache_fwd_key_ids && codes.is_none() {
-        key_tile_page_prefetch(spec, spec.block_kv)
+        key_tile_page_prefetch(spec, spec.block_kv, prod_dec_regs)
     } else {
         KeyPagePrefetch::None
     };
@@ -8931,7 +8925,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, vec![
+        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, hopper_page_prefetch, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -10008,7 +10002,7 @@ fn build_mma_sync_attn_kernel(
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_ring_registers([surface::surface_registers(spec, &["0", "1"]), value_part_registers(spec), packed_q_tail_registers(spec), key_load_registers(spec, &[
+        reg_decls: with_ring_registers([surface::surface_registers(spec, &["0", "1"]), value_part_registers(spec), packed_q_tail_registers(spec), key_load_registers(spec, KeyPagePrefetch::None, &[
             "%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%rd_k", "%rd_v", "%rd_ptr",
             "%rd_tmp", "%p_cp_done", "%p_cp_in",
         ]), (spec.packed_heads > 1).then(|| PtxRegDecl::named(PtxType::U32, &["%r_g_head"])).into_iter().collect(),
@@ -11081,6 +11075,30 @@ pub(crate) mod tests {
     use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::ir::audit_kernel_ir;
 
+    fn assert_paired_tma_direct(kernel: &PtxKernel, context: &str) {
+        let stmts = kernel.body.stmts().unwrap();
+        assert!(
+            stmts.iter().any(|s| matches!(
+                s,
+                crate::codegen::inst::PtxStmt::Op {
+                    inst: crate::codegen::inst::PtxInst::TmaLoad { cta_group_2: true, .. },
+                    ..
+                }
+            )),
+            "{context}: expected direct cta_group::2 paired TMA load"
+        );
+        assert!(
+            stmts.iter().any(|s| matches!(
+                s,
+                crate::codegen::inst::PtxStmt::Op {
+                    inst: crate::codegen::inst::PtxInst::MapaCluster { bits64: false, .. },
+                    ..
+                }
+            )),
+            "{context}: expected mapa.shared::cluster.u32 peer barrier remap"
+        );
+    }
+
     #[test]
     fn emits_and_audits_attention_across_all_nvidia_families() {
         let cases = [
@@ -11287,27 +11305,7 @@ pub(crate) mod tests {
             };
             let emitted = emit_attention_ptx(&in_key).unwrap();
             if pair {
-                let stmts = emitted.module.kernels[0].body.stmts().unwrap();
-                assert!(
-                    stmts.iter().any(|s| matches!(
-                        s,
-                        crate::codegen::inst::PtxStmt::Op {
-                            inst: crate::codegen::inst::PtxInst::TmaLoad { cta_group_2: true, .. },
-                            ..
-                        }
-                    )),
-                    "pair fwd must emit direct cta_group::2 paired TMA loads"
-                );
-                assert!(
-                    stmts.iter().any(|s| matches!(
-                        s,
-                        crate::codegen::inst::PtxStmt::Op {
-                            inst: crate::codegen::inst::PtxInst::MapaCluster { bits64: false, .. },
-                            ..
-                        }
-                    )),
-                    "pair fwd must remap peer mbarrier via mapa.shared::cluster.u32"
-                );
+                assert_paired_tma_direct(&emitted.module.kernels[0], "pair fwd");
             }
         }
     }
@@ -15081,19 +15079,21 @@ pub(crate) mod tests {
         );
         emit_attention_ptx(&bw_band).expect("Blackwell vectorized Bias::Band forward must certify");
 
-        // Persistent Blackwell `tcgen05` decode (paged single/multi/carry-page, sourced & unpaged, Full & Causal)
+        // Persistent Blackwell `tcgen05` decode (paged single/multi/carry/16-page, sourced & unpaged, Full & Causal)
         // certifies multi-item prefetch and handoff cleanly.
-        for (tag, pages, sources, mask, heads, gqa, hd, stages) in [
-            ("paged_full", Some(Pages { size: 64, head_major: true }), false, AttentionMask::Full, 32u32, 4u32, 128u32, 3u32),
-            ("paged128_carry", Some(Pages { size: 128, head_major: true }), false, AttentionMask::Full, 32, 4, 128, 3),
-            ("paged16_batch", Some(Pages { size: 16, head_major: true }), false, AttentionMask::Full, 32, 4, 128, 3),
-            ("paged_causal", Some(Pages { size: 64, head_major: true }), false, AttentionMask::Causal, 32, 4, 128, 3),
-            ("sourced_full", None, true, AttentionMask::Full, 32, 4, 128, 3),
-            ("unpaged_full", None, false, AttentionMask::Full, 32, 4, 128, 3),
-            ("win1_pack64", None, false, AttentionMask::SlidingWindow { window_size: 1 }, 64, 64, 128, 3),
-            ("st32_d16", None, false, AttentionMask::Full, 32, 4, 16, 32),
+        for (tag, bkv, pages, sources, mask, heads, gqa, hd, stages) in [
+            ("paged_full", 64u32, Some(Pages { size: 64, head_major: true }), false, AttentionMask::Full, 32u32, 4u32, 128u32, 3u32),
+            ("paged128_carry", 64, Some(Pages { size: 128, head_major: true }), false, AttentionMask::Full, 32, 4, 128, 3),
+            ("paged16_batch", 64, Some(Pages { size: 16, head_major: true }), false, AttentionMask::Full, 32, 4, 128, 3),
+            ("paged8_bkv128_16pg", 128, Some(Pages { size: 8, head_major: true }), false, AttentionMask::Full, 32, 4, 128, 3),
+            ("paged_causal", 64, Some(Pages { size: 64, head_major: true }), false, AttentionMask::Causal, 32, 4, 128, 3),
+            ("sourced_full", 64, None, true, AttentionMask::Full, 32, 4, 128, 3),
+            ("unpaged_full", 64, None, false, AttentionMask::Full, 32, 4, 128, 3),
+            ("win1_pack64", 64, None, false, AttentionMask::SlidingWindow { window_size: 1 }, 64, 64, 128, 3),
+            ("st32_d16", 64, None, false, AttentionMask::Full, 32, 4, 16, 32),
         ] {
             let pdec = AttentionCodegenSpec {
+                block_kv: bkv,
                 head_dim: hd,
                 value_dim: hd,
                 gqa_ratio: gqa,
@@ -15115,6 +15115,12 @@ pub(crate) mod tests {
                 )
             };
             let emitted = emit_attention_ptx(&pdec).unwrap_or_else(|e| panic!("persistent decode {tag}: {e}"));
+            if tag == "paged8_bkv128_16pg" {
+                let has_pg16 = emitted.module.kernels[0].reg_decls.iter().any(|decl| {
+                    matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 16)
+                });
+                assert!(has_pg16, "128-row tile with page_size=8 must prefetch all 16 pages without falling back");
+            }
             if tag == "st32_d16" {
                 assert!(emitted.smem_bytes >= 135_168, "st=32 persistent header must reserve >=2 KiB");
             }
@@ -15139,6 +15145,42 @@ pub(crate) mod tests {
                 emitted.formal_abi.grid_rules[1],
                 crate::codegen::abi::GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, max: 2, .. }
             ));
+        }
+
+        // Hopper 256-row paged tile with `page_size=8` (32 pages > 16-reg producer bank on `setmaxnreg 40`)
+        // partitions cleanly into 16 pre-wait prefetched pages + 16 streamed pages and certifies cleanly.
+        {
+            let h_stream = AttentionCodegenSpec {
+                block_kv: 256,
+                head_dim: 64,
+                value_dim: 64,
+                gqa_ratio: 4,
+                stages: 2,
+                swizzle: SwizzleMode::B128,
+                packed_heads: 4,
+                ..bshd_fwd(
+                    "rime_test_hopper_paged8_bkv256_32pg".into(),
+                    TargetSm::Sm90a,
+                    64,
+                    AttentionMask::Full,
+                    AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        cache: Some(KeyCache {
+                            pages: Some(Pages { size: 8, head_major: true }),
+                            sources: false,
+                            partials: false,
+                            codes: None,
+                        }),
+                        ..AttentionSurface::default()
+                    },
+                )
+            };
+            let h_em = emit_attention_ptx(&h_stream).expect("Hopper 32-page partitioned prefetch must certify");
+            let has_pg16 = h_em.module.kernels[0].reg_decls.iter().any(|decl| {
+                matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 16)
+            });
+            assert!(has_pg16, "Hopper 32-page tile on setmaxnreg 40 must partition into 16 prefetched + 16 streamed pages");
         }
 
         // Blackwell `cta_group::2` Layout B (`M=128`) 128x128 single-pass backward certifies for D=128 and D=256
@@ -15189,26 +15231,7 @@ pub(crate) mod tests {
                 )),
                 "pair bwd {tag}: expected cta_group::2 tcgen05.mma"
             );
-            assert!(
-                pair_stmts.iter().any(|s| matches!(
-                    s,
-                    crate::codegen::inst::PtxStmt::Op {
-                        inst: crate::codegen::inst::PtxInst::TmaLoad { cta_group_2: true, .. },
-                        ..
-                    }
-                )),
-                "pair bwd {tag}: expected direct cta_group::2 paired TMA load"
-            );
-            assert!(
-                pair_stmts.iter().any(|s| matches!(
-                    s,
-                    crate::codegen::inst::PtxStmt::Op {
-                        inst: crate::codegen::inst::PtxInst::MapaCluster { bits64: false, .. },
-                        ..
-                    }
-                )),
-                "pair bwd {tag}: expected mapa.shared::cluster.u32 peer barrier remap"
-            );
+            assert_paired_tma_direct(&emitted.module.kernels[0], &format!("pair bwd {tag}"));
             assert!(
                 pair_stmts.iter().any(|s| matches!(
                     s,

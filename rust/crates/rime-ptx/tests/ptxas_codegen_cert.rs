@@ -1141,21 +1141,27 @@ ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
-        for (ptag, pages, sources) in [
-            ("attn_fwd_persistent_pg128_sm100a", Some(Pages { size: 128, head_major: true }), false),
-            ("attn_fwd_persistent_pg16_sm100a", Some(Pages { size: 16, head_major: true }), false),
-            ("attn_fwd_persistent_sourced_sm100a", None, true),
+        for (ptag, sm, bkv, pages, sources, persistent_ctas) in [
+            ("attn_fwd_persistent_pg128_sm100a", TargetSm::Sm100a, 64u32, Some(Pages { size: 128, head_major: true }), false, 2u32),
+            ("attn_fwd_persistent_pg16_sm100a", TargetSm::Sm100a, 64, Some(Pages { size: 16, head_major: true }), false, 2),
+            ("attn_fwd_persistent_pg8_bkv128_sm100a", TargetSm::Sm100a, 128, Some(Pages { size: 8, head_major: true }), false, 2),
+            ("attn_fwd_nonpersist_pg8_bkv128_sm100a", TargetSm::Sm100a, 128, Some(Pages { size: 8, head_major: true }), false, 0),
+            ("attn_fwd_persistent_sourced_sm100a", TargetSm::Sm100a, 64, None, true, 2),
+            ("attn_fwd_pg8_bkv128_sm90a", TargetSm::Sm90a, 128, Some(Pages { size: 8, head_major: true }), false, 0),
         ] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
             let pspec = AttentionCodegenSpec {
                 symbol: format!("rime_{ptag}"),
-                target_sm: TargetSm::Sm100a,
+                target_sm: sm,
                 direction: AttentionDirection::Forward,
                 dtype: MmaDType::Bf16,
                 block_q: 64,
-                block_kv: 64,
+                block_kv: bkv,
                 head_dim: 128,
                 value_dim: 128,
-                stages: 3,
+                stages: if sm == TargetSm::Sm90a { 2 } else { 3 },
                 cluster_ctas: 1,
                 allow_nonportable_cluster: false,
                 uses_cta_group_2: false,
@@ -1168,14 +1174,14 @@ ptxas: &Path, version: Version) -> Report {
                     layout: AttentionLayout::Bshd,
                     heads: 32,
                     cache: Some(KeyCache { pages, sources, partials: false, codes: None }),
-                    persistent_batch_ctas: 2,
+                    persistent_batch_ctas: persistent_ctas,
                     ..AttentionSurface::default()
                 },
                 kv_splits: 1,
                 packed_heads: 4,
             };
             let pgen = emit_attention_ptx(&pspec).unwrap_or_else(|e| panic!("emit {ptag}: {e}"));
-            check_clean_cubin(ptag, &pgen, TargetSm::Sm100a, &pspec.symbol, ptxas, &scratch, &mut report);
+            check_clean_cubin(ptag, &pgen, sm, &pspec.symbol, ptxas, &scratch, &mut report);
         }
     }
 

@@ -3427,18 +3427,19 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             }
             assert_near(&format!("Blackwell decode {tag} out"), got_o, &want_o, 2e-2);
         };
-        for &(tag, pg, max_pg, pool, persistent_ctas, lens_h) in &[
-            ("pg64", 64usize, 5usize, 16usize, 2u32, [0i32, 37, 0, 195, 64, 260, 13]),
-            ("pg128_carry", 128, 3, 12, 2, [0, 195, 64, 260, 0, 128, 300]),
-            ("pg16_batch", 16, 17, 24, 2, [0, 37, 0, 195, 64, 260, 13]),
-            ("pg128_nonpersist", 128, 3, 12, 0, [0, 195, 64, 260, 0, 128, 300]),
+        for &(tag, bkv, pg, max_pg, pool, persistent_ctas, lens_h) in &[
+            ("pg64", 64u32, 64usize, 5usize, 16usize, 2u32, [0i32, 37, 0, 195, 64, 260, 13]),
+            ("pg128_carry", 64, 128, 3, 12, 2, [0, 195, 64, 260, 0, 128, 300]),
+            ("pg16_batch", 64, 16, 17, 24, 2, [0, 37, 0, 195, 64, 260, 13]),
+            ("pg8_bkv128_16pg", 128, 8, 33, 40, 2, [0, 37, 0, 195, 128, 260, 13]),
+            ("pg128_nonpersist", 64, 128, 3, 12, 0, [0, 195, 64, 260, 0, 128, 300]),
         ] {
             let k_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 23 + 11) % 15) as f32 - 7.0) * 0.05).collect();
             let v_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 29 + 5) % 13) as f32 - 6.0) * 0.05).collect();
             let pt_h: Vec<i32> = (0..b * max_pg).map(|i| ((i * 5 + 3) % pool) as i32).collect();
             let spec = make_fwd(
                 &format!("rime_test_bw_paged_decode_{tag}"),
-                [64, 64, d as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
+                [64, bkv, d as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
                 AttentionMask::Full,
                 SwizzleMode::B128,
                 AttentionSurface {
@@ -3527,7 +3528,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         let (bw, hqw, hkvw, skvw) = (6usize, 64usize, 1usize, 64usize);
         let qw_h: Vec<f32> = (0..bw * hqw * d).map(|i| (((i * 29 + 5) % 17) as f32 - 8.0) * 0.05).collect();
         let kw_h: Vec<f32> = (0..bw * skvw * hkvw * d).map(|i| (((i * 19 + 3) % 15) as f32 - 7.0) * 0.05).collect();
-        let vw_h: Vec<f32> = (0..bw * skvw * hkvw * d).map(|i| (((i * 13 + 7) % 13) as f32 - 6.0) * 0.05).collect();
+        let vw_h: Vec<f32> = (0..bw * skvw * hkvw * d).map(|i| (((i * 11 + 7) % 13) as f32 - 6.0) * 0.05).collect();
         let klw_h = [0i32, 17, 0, 5, 64, 1];
         let spec_w1 = AttentionCodegenSpec {
             symbol: "rime_bw_persistent_decode_win1_pack64".into(),

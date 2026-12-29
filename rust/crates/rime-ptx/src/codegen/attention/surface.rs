@@ -1484,12 +1484,6 @@ pub(super) fn key_tile_rows_placed<'a>(
     }
 }
 
-/// The coordinates of the rows of a tile of keys from key `row` on, in a forward's tensor map of keys or values
-/// (`emit_key_place` puts a cache's page in place first).
-pub(super) fn key_tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str) -> TileRows<'a> {
-    key_tile_rows_placed(spec, row, "%r_kv_page", "%r_kv_in")
-}
-
 /// Keys a forward's tensor map loads at once: a page's where a tile of keys takes several, else the tile.
 pub(super) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
     match spec.surface.cache {
@@ -1498,46 +1492,31 @@ pub(super) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
     }
 }
 
-/// Splits key index `kv` into logical page index `page_dst` and within-page offset `%r_kv_in` (when `emit_within`).
-fn emit_page_divmod(body: &mut Vec<String>, size: u32, kv: &str, page_dst: &str, emit_within: bool) {
+/// Splits key index `kv` into logical page index `page_dst` and within-page offset `%r_kv_in`.
+fn emit_page_divmod(body: &mut Vec<String>, size: u32, kv: &str, page_dst: &str) {
     if size.is_power_of_two() {
         body.push(format!("shr.u32 {page_dst}, {kv}, {};", size.trailing_zeros()));
-        if emit_within {
-            body.push(format!("and.b32 %r_kv_in, {kv}, {};", size - 1));
-        }
+        body.push(format!("and.b32 %r_kv_in, {kv}, {};", size - 1));
     } else {
         body.push(format!("div.u32 {page_dst}, {kv}, {size};"));
-        if emit_within {
-            body.push(format!("rem.u32 %r_kv_in, {kv}, {size};"));
-        }
+        body.push(format!("rem.u32 %r_kv_in, {kv}, {size};"));
     }
 }
 
-/// Emits where the keys from key `kv` on lie in a pool of pages into `dst_page` (and `%r_kv_in` when `emit_within`).
-pub(super) fn emit_key_place_into(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    kv: &str,
-    dst_page: &str,
-    emit_within: bool,
-) {
+/// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows_placed` and `emit_key_row_address`:
+/// the page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
+pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
-    emit_page_divmod(body, pages.size, kv, dst_page, emit_within);
+    emit_page_divmod(body, pages.size, kv, "%r_kv_page");
     // A tile past the row's keys may reach past its table, whose last entry stands in (its keys stay hidden).
     body.extend([
-        format!("min.u32 {dst_page}, {dst_page}, %r_table_last;"),
-        format!("mul.wide.u32 %rd_sf, {dst_page}, 4;"),
+        "min.u32 %r_kv_page, %r_kv_page, %r_table_last;".into(),
+        "mul.wide.u32 %rd_sf, %r_kv_page, 4;".into(),
         "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
-        format!("ld.global.u32 {dst_page}, [%rd_sf];"),
+        "ld.global.u32 %r_kv_page, [%rd_sf];".into(),
     ]);
-}
-
-/// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows` and `emit_key_row_address`: the
-/// page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
-pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
-    emit_key_place_into(body, spec, kv, "%r_kv_page", true);
 }
 
 /// Initializes the same-page cache (`%r_kv_pidx_cur` sentinel and `%r_kv_page`) before a paged tile loop.
@@ -1554,7 +1533,7 @@ pub(super) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCode
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
-    emit_page_divmod(body, pages.size, kv, "%r_kv_pidx", true);
+    emit_page_divmod(body, pages.size, kv, "%r_kv_pidx");
     body.extend([
         "min.u32 %r_kv_pidx, %r_kv_pidx, %r_table_last;".into(),
         "setp.ne.u32 %p_pg_miss, %r_kv_pidx, %r_kv_pidx_cur;".into(),
@@ -1565,33 +1544,38 @@ pub(super) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCode
     ]);
 }
 
-/// Batch-prefetches `n_pages` (`>= 2`) consecutive clamped page-table entries starting at key `kv` into
-/// `%r_kv_pg0..n_pages`, computing `%r_kv_in` once (`(kv + p * page_size) % page_size == kv % page_size`).
+/// Loads clamped page-table entry `min(%r_kv_pidx + page_off, %r_table_last)` into `dst` (after
+/// `emit_page_divmod` initialized `%r_kv_pidx` and `%r_kv_in`).
+pub(super) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: u32, dst: &str) {
+    if page_off == 0 {
+        body.push(format!("min.u32 {dst}, %r_kv_pidx, %r_table_last;"));
+    } else {
+        body.extend([
+            format!("add.u32 {dst}, %r_kv_pidx, {page_off};"),
+            format!("min.u32 {dst}, {dst}, %r_table_last;"),
+        ]);
+    }
+    body.extend([
+        format!("mul.wide.u32 %rd_sf, {dst}, 4;"),
+        "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
+        format!("ld.global.u32 {dst}, [%rd_sf];"),
+    ]);
+}
+
+/// Batch-prefetches `prefetched` (`>= 1`) consecutive clamped page-table entries starting at key `kv` into
+/// `%r_kv_pg0..prefetched`, computing `%r_kv_pidx` and `%r_kv_in` once (`(kv + p * page_size) % page_size == kv % page_size`).
 pub(super) fn emit_key_place_pages_batch(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     kv: &str,
-    n_pages: u32,
+    prefetched: u32,
 ) {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
-    emit_page_divmod(body, pages.size, kv, "%r_kv_pidx", true);
-    for page in 0..n_pages {
-        let dst = format!("%r_kv_pg{page}");
-        if page == 0 {
-            body.push(format!("min.u32 {dst}, %r_kv_pidx, %r_table_last;"));
-        } else {
-            body.extend([
-                format!("add.u32 {dst}, %r_kv_pidx, {page};"),
-                format!("min.u32 {dst}, {dst}, %r_table_last;"),
-            ]);
-        }
-        body.extend([
-            format!("mul.wide.u32 %rd_sf, {dst}, 4;"),
-            "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
-            format!("ld.global.u32 {dst}, [%rd_sf];"),
-        ]);
+    emit_page_divmod(body, pages.size, kv, "%r_kv_pidx");
+    for page in 0..prefetched {
+        emit_key_place_page_offset(body, page, &format!("%r_kv_pg{page}"));
     }
 }
 
