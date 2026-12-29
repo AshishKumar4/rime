@@ -651,7 +651,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 ("epilogue".into(), AttrValue::Str("bias".into())),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 1,
+            expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -682,8 +682,8 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             results: vec![tensor(Dtype::F32, &[4, 128, 128])],
             attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             has_inplace_accumulator: false,
-            // `dY`'s rows load as an MN-major TMA tile; the threads copy the gathered `X`'s a piece at a time.
-            expect_tma: 1,
+            // `dY`'s rows load as a 2D MN-major TMA tile; gathered `X` loads via 2D `tile::gather4` TMA.
+            expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![

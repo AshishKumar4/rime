@@ -940,6 +940,20 @@ structure codegen.gemm.plan.GemmRows where
   a_raw : codegen.gemm.plan.RawOperand
   b_raw : codegen.gemm.plan.RawOperand
 
+/-- [rime_ptx::codegen::gemm::plan::WeightOnlyTcgen05Layout]
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
+    Visibility: public -/
+structure codegen.gemm.plan.WeightOnlyTcgen05Layout where
+  ep_rows : Std.U32
+  ep_rel : Std.U32
+  mbar_rel : Std.U32
+  prefix_rel : Std.U32
+  gath_rel : Std.U32
+  trailer_bytes : Std.U32
+  packed_stages : Std.U32
+  packed_slot_bytes : Std.U32
+  packed_ring_bytes : Std.U32
+
 /-- [rime_ptx::codegen::ir::Tcgen05Shape]
     Source: 'crates/rime-ptx/src/codegen/ir.rs'
     Visibility: public -/

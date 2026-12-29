@@ -1729,8 +1729,8 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])],
                     );
                     g.outputs = vec![out[0]];
-                    // GroupedGmm runs CM02 tile search, so split-norm + grouped_gmm wins the cost
-                    // gate on single-N-tile `n = 128` over `16384` rows on B300.
+                    // With CM02 tile search on `grouped_gmm`, single-N-tile `[16384, 1024] @ [4, 1024, 128]`
+                    // beats standalone `row_norm_fwd` + TMA `grouped_gmm` and fuses cleanly under the cost gate.
                     let p = assert_all_plan_and_compile(
                         "experts",
                         &g,
@@ -1793,58 +1793,64 @@ mod tests {
 
         // (ii) HC `GatedResidual` fan-out: `row_norm_fwd(residual="injected", weight_offset=true,
         // weight_period=4)` -> shared reshape `[2048, 2048] -> [512, 8192]` feeding BOTH
-        // `down+inject` `rime.gemm` (`N=260`, 2 N-tiles) AND `rime.gated_read`: splitting the
-        // `[2048, 2048]` BF16 norm write out of HBM beats the split-K bare GEMM + replay cost.
-        let mut hcg = Graph::default();
-        let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
-        let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
-        let (_, hc_br) = hcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
-        let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
-        let (_, hc_dw) = hcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, 260])]);
-        let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
-        let (hc_norm_id, hc_norm) = hcg.push_node(
-            Op::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                    ("residual".into(), AttrVal::Str("injected".into())),
-                    ("weight_offset".into(), AttrVal::Bool(true)),
-                    ("weight_period".into(), AttrVal::I64(4)),
-                    ("inject_group_size".into(), AttrVal::I64(4)),
-                    ("eps".into(), AttrVal::F64(1e-6)),
+        // `down+inject` `rime.gemm` AND `rime.gated_read`:
+        // - Single-N-tile `N=128` wins the cost gate (2x total norm replay beats writing `[2048, 2048]`).
+        // - Two-N-tile `N=260` replays the norm 3x and drops `down` off B300 2-CTA Layout B, so the
+        //   cost gate declines while `use_cost_gate=false` still plans and compiles all 3 kernels.
+        let build_hc_fwd = |down_n: u64| {
+            let mut hcg = Graph::default();
+            let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
+            let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
+            let (_, hc_br) = hcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
+            let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
+            let (_, hc_dw) = hcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, down_n])]);
+            let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+            let (hc_norm_id, hc_norm) = hcg.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("residual".into(), AttrVal::Str("injected".into())),
+                        ("weight_offset".into(), AttrVal::Bool(true)),
+                        ("weight_period".into(), AttrVal::I64(4)),
+                        ("inject_group_size".into(), AttrVal::I64(4)),
+                        ("eps".into(), AttrVal::F64(1e-6)),
+                    ],
+                },
+                vec![hc_x[0], hc_w[0], hc_br[0], hc_inj[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                    Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                    Shape::new(FusionDtype::F32, [2048]),
                 ],
-            },
-            vec![hc_x[0], hc_w[0], hc_br[0], hc_inj[0]],
-            vec![
-                Shape::new(FusionDtype::Bf16, [2048, 2048]),
-                Shape::new(FusionDtype::Bf16, [2048, 2048]),
-                Shape::new(FusionDtype::F32, [2048]),
-            ],
-        );
-        let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
-        let (hc_down_id, hc_down) = hcg.push_node(
-            Op::Composite {
-                name: "rime.gemm".into(),
-                version: 1,
-                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-            },
-            vec![hc_flat[0], hc_dw[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 260])],
-        );
-        let (hc_read_id, hc_read) = hcg.push_node(
-            Op::Composite {
-                name: "rime.gated_read".into(),
-                version: 1,
-                attrs: vec![
-                    ("ways".into(), AttrVal::I64(4)),
-                    ("backward".into(), AttrVal::Bool(false)),
-                ],
-            },
-            vec![hc_up[0], hc_flat[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
-        );
-        hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
+            );
+            let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+            let (hc_down_id, hc_down) = hcg.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                },
+                vec![hc_flat[0], hc_dw[0]],
+                vec![Shape::new(FusionDtype::Bf16, [512, down_n])],
+            );
+            let (hc_read_id, hc_read) = hcg.push_node(
+                Op::Composite {
+                    name: "rime.gated_read".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("ways".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(false)),
+                    ],
+                },
+                vec![hc_up[0], hc_flat[0]],
+                vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
+            );
+            hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
+            (hcg, hc_norm_id, hc_down_id, hc_read_id)
+        };
+        let (hcg, hc_norm_id, hc_down_id, hc_read_id) = build_hc_fwd(128);
         let hc_plan = assert_all_plan_and_compile(
             "hc_fwd",
             &hcg,
@@ -1859,6 +1865,14 @@ mod tests {
         assert!(hc_read_rep.attrs.iter().any(|(k, _)| k == "streams_prologue"));
         assert!(hc_down_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
         assert!(hc_read_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
+        let (hcg_wide, _, _, _) = build_hc_fwd(260);
+        let hc_wide_plan = assert_all_plan_and_compile_declined(
+            "hc_fwd_2ntile",
+            &hcg_wide,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
+            &[],
+        );
+        assert_eq!(hc_wide_plan.replacements.len(), 3);
 
         // (iib) Training HC fan-out (real `[2048, 2048] -> [512, 8192]` width matching `hc_fwd`
         // above) with backward `rime.gated_read` and weight-gradient `rime.grouped_tgmm`
@@ -1985,7 +1999,13 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
+        // Single-M-tile (`M=128`) `[512, 128]^T @ [512, 1024]` reads `[512, 1024]` once with zero
+        // replay, so absorbing `row_norm_fwd` into `grouped_tgmm` `prologue_b` wins the cost gate.
+        let tb_plan = assert_all_plan_and_compile(
+            "tgmm_prologue_b",
+            &tbg,
+            &["rime.row_norm_fwd", "rime.grouped_tgmm"],
+        );
         assert_eq!(tb_plan.replacements.len(), 2);
         let _ = rep_by_anchor(&tb_plan, tb_norm_id, "rime.row_norm_fwd");
         assert!(rep_by_anchor(&tb_plan, tb_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_b"));
@@ -2429,16 +2449,17 @@ mod tests {
             assert!(db_g1 > 0.0 && db_g64 > 0.0 && db_g64 <= db_g1 * 2.0,
                 "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
 
-            // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
-            let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
+            // Split-K pair sums with hooked A and gathered B (`GatheredSteps`) keep hooked A off
+            // TMA (`uses_tma == false`) while unhooked gathered B uses hardware `TMA gather4` (`b_uses_tma == true`).
+            let req_pair = GemmPlanRequest { groups: 1, ..make_req(128, GemmGatherMode::GatheredSteps) };
             let pair = plan_grouped_tgmm_pair(
                 make_spec(req_pair),
                 facts,
                 Hooks { epilogue: Some(&ep), a: Some(read_a), b: None },
             )
             .unwrap()
-            .expect("GatheredSteps M=4096 N=K=128 G=4 epilogue auto-splits into pair");
-            assert!(!pair.sums.launch_plan.unwrap().uses_tma && !pair.sums.launch_plan.unwrap().b_uses_tma);
+            .expect("GatheredSteps M=4096 N=K=128 G=1 epilogue auto-splits into pair");
+            assert!(!pair.sums.launch_plan.unwrap().uses_tma && pair.sums.launch_plan.unwrap().b_uses_tma);
 
             // Deterministic split pinning must pin BOTH bare and fused (no fictitious bare pair):
             // an omitted `requested_splits` under `deterministic=true` must produce the exact same

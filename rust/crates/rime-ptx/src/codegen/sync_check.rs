@@ -190,28 +190,115 @@ fn expected_bytes(
             _ => continue,
         };
         let template = ws_side(side);
-        let span = matched(stmts, &template)?;
-        let moved = transaction_bytes(stmts, span, box_bytes).map_err(|why| format!("{}: {why}", template.name))?;
-        if moved != u64::from(*expected) {
-            return Err(format!("{}: its loads move {moved} bytes, its producer expects {expected}", template.name));
+        let (loop_start, loop_end, issue_span) = matched_with_issue(stmts, &template)?;
+        let span = issue_span.unwrap_or((loop_start, loop_end));
+        let (rank0, rank1) =
+            transaction_bytes(stmts, loop_start, span, template.cluster_peer.is_some(), box_bytes)
+                .map_err(|why| format!("{}: {why}", template.name))?;
+        let want = u64::from(*expected);
+        if rank0 != want || rank1 != want {
+            return Err(format!(
+                "{}: its loads move ({rank0}, {rank1}) bytes across cluster ranks, its producer expects {expected}",
+                template.name,
+            ));
         }
     }
     Ok(())
 }
 
-/// The bytes the TMA loads within `span` bring its slot, each its map's box (`box_bytes` of the parameter it was read
-/// from, at the load's dimensionality).
+/// Walks the strictly-forward CFG of a cluster TMA issue `span` for one CTA rank (`is_leader`),
+/// returning `(index_in_span, is_multicast)` for every TMA load actually executed by that rank.
+/// Rejects backward or out-of-span branches, predicated non-branch instructions, unexpected
+/// predicates, and multicast loads using any mask register other than `%rh_mcast`.
+fn cluster_rank_loads(span: &[PtxStmt], is_leader: bool) -> Result<Vec<(usize, bool)>, String> {
+    let label_pos = |name: &str| span.iter().position(|s| matches!(s, PtxStmt::Label(l) if l == name));
+    let mut loads = Vec::new();
+    let mut pc = 0usize;
+    while pc < span.len() {
+        match &span[pc] {
+            PtxStmt::Label(_) => pc += 1,
+            PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { target } }
+                if g.pred.as_str() == "%p_leader" =>
+            {
+                let dest = label_pos(target)
+                    .filter(|&p| p > pc)
+                    .ok_or_else(|| format!("cluster TMA branch `{target}` must jump strictly forward inside issue span"))?;
+                let taken = if g.negated { !is_leader } else { is_leader };
+                pc = if taken { dest } else { pc + 1 };
+            }
+            PtxStmt::Op { guard: None, inst: PtxInst::Bra { target } } => {
+                let dest = label_pos(target)
+                    .filter(|&p| p > pc)
+                    .ok_or_else(|| format!("cluster TMA branch `{target}` must jump strictly forward inside issue span"))?;
+                pc = dest;
+            }
+            PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. }) => {
+                if let PtxInst::TmaLoad { peers, .. } = inst {
+                    let is_mcast = match peers {
+                        Some(Operand::Reg(r)) if r.as_str() == "%rh_mcast" => true,
+                        Some(_) => return Err("cluster TMA multicast load must use %rh_mcast".into()),
+                        None => false,
+                    };
+                    loads.push((pc, is_mcast));
+                }
+                pc += 1;
+            }
+            stmt => return Err(format!("unexpected `{stmt}` inside cluster TMA issue")),
+        }
+    }
+    Ok(loads)
+}
+
+/// The bytes the TMA loads within `span` bring each rank's slot `(rank0, rank1)`, each its map's
+/// box (`box_bytes` of the parameter it was read from, at the load's dimensionality). For a cluster
+/// multicast producer, walks the forward CFG independently for rank 0 (`is_leader = true`) and
+/// rank 1 (`is_leader = false`): unicast loads contribute to their issuing rank only, while
+/// `%rh_mcast` multicast loads contribute to both ranks, ignoring unreachable dead instructions.
 fn transaction_bytes(
     stmts: &[PtxStmt],
+    loop_start: usize,
     (start, end): (usize, usize),
+    cluster_mcast: bool,
     box_bytes: &dyn Fn(&str, usize) -> Result<u64, String>,
-) -> Result<u64, String> {
-    stmts[start..=end].iter().try_fold(0u64, |moved, stmt| {
-        let PtxStmt::Op { inst: PtxInst::TmaLoad { map, coords, .. }, .. } = stmt else { return Ok(moved) };
-        let param = map_parameter(stmts, start, map.as_str())?;
-        let bytes = box_bytes(&param, coords.len())?;
-        moved.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())
-    })
+) -> Result<(u64, u64), String> {
+    let load_bytes = |stmt: &PtxStmt| -> Result<u64, String> {
+        let PtxStmt::Op { inst: PtxInst::TmaLoad { map, coords, gather4, .. }, .. } = stmt else {
+            return Ok(0);
+        };
+        let param = map_parameter(stmts, loop_start, map.as_str())?;
+        let dim = if *gather4 { 2 } else { coords.len() };
+        let mut bytes = box_bytes(&param, dim)?;
+        if *gather4 {
+            bytes = bytes.checked_mul(4).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
+        }
+        Ok(bytes)
+    };
+    if !cluster_mcast {
+        let moved = stmts[start..=end].iter().try_fold(0u64, |acc, stmt| {
+            acc.checked_add(load_bytes(stmt)?).ok_or_else(|| "its loads' bytes overflow".to_owned())
+        })?;
+        return Ok((moved, moved));
+    }
+    let span = &stmts[start..=end];
+    let r0_loads = cluster_rank_loads(span, true)?;
+    let r1_loads = cluster_rank_loads(span, false)?;
+    let mut r0_bytes = 0u64;
+    let mut r1_bytes = 0u64;
+    for (idx, is_mcast) in r0_loads {
+        let bytes = load_bytes(&span[idx])?;
+        r0_bytes = r0_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
+        if is_mcast {
+            r1_bytes = r1_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
+        }
+    }
+    for (idx, is_mcast) in r1_loads {
+        let bytes = load_bytes(&span[idx])?;
+        r1_bytes = r1_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
+        if is_mcast {
+            r0_bytes = r0_bytes.checked_add(bytes).ok_or_else(|| "its loads' bytes overflow".to_owned())?;
+        }
+    }
+    Ok((r0_bytes, r1_bytes))
 }
 
 /// The parameter the tensor map in `register` was read from, for a producer whose loop starts at `start`: the
@@ -413,14 +500,15 @@ fn ws_side(side: &WsSide) -> Template {
     let free = |at: &str, guard: &str| -> Vec<String> {
         vec![format!("{guard}add.u32 %r_fbar, {empty}, {at};"), format!("{guard}{arrive} [%r_fbar];")]
     };
-    // Per-warpgroup arrival freeing a WGMMA slot at `at` under `pred` (and leader CTA's when non-leader in a cluster).
+    // Per-warpgroup arrival freeing a WGMMA slot at `at` under `pred` (and cluster peer's when in a 2-CTA cluster).
     let free_wgmma = |at: &str, pred: &str| -> Vec<String> {
         let mut out = vec![format!("@{pred} add.u32 %r_fbar, {empty}, {at};"), format!("@{pred} {arrive} [%r_fbar];")];
         if let Some(peer) = cluster_peer.as_deref() {
-            out.push(format!("and.pred %p_peer_rel, {pred}, %p_nonleader;"));
-            out.push("@%p_peer_rel cvt.u64.u32 %rd_pbar, %r_fbar;".into());
-            out.push(format!("@%p_peer_rel mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
-            out.push("@%p_peer_rel mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
+            out.push(format!("@{pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
+            out.push(format!("@{pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+            out.push(format!(
+                "@{pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+            ));
         }
         out
     };
@@ -765,11 +853,10 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
         }
     }
     // A 2-CTA cluster side reads `%r_rank = %cluster_ctarank`, `%p_leader = (%r_rank == 0)`,
-    // `%p_nonleader = (%r_rank != 0)`, `%r_peer = %r_rank ^ 1`, and `%rh_mcast = 3`, each set once before the side
+    // `%r_peer = %r_rank ^ 1`, and `%rh_mcast = 3`, each set once before the side
     // and never bypassed or overwritten.
     let rank_def = stmt_of("mov.u32 %r_rank, %cluster_ctarank;");
     let leader_def = stmt_of("setp.eq.u32 %p_leader, %r_rank, 0;");
-    let nonleader_def = stmt_of("setp.ne.u32 %p_nonleader, %r_rank, 0;");
     let peer_def = stmt_of("xor.b32 %r_peer, %r_rank, 1;");
     let mcast_def = stmt_of("mov.u16 %rh_mcast, 3;");
     for (template, &(start, _)) in templates.iter().zip(&spans) {
@@ -784,13 +871,12 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
         };
         let valid = check_once("%r_rank", &rank_def).is_some_and(|rk| {
             check_once("%p_leader", &leader_def).is_some_and(|ld| rk < ld)
-                && check_once("%p_nonleader", &nonleader_def).is_some_and(|nl| rk < nl)
                 && check_once("%r_peer", &peer_def).is_some_and(|pr| rk < pr)
                 && check_once("%rh_mcast", &mcast_def).is_some()
         });
         if !valid {
             return Err(format!(
-                "{}: cluster multicast registers (%r_rank, %p_leader, %p_nonleader, %r_peer, %rh_mcast) are not set once before the side",
+                "{}: cluster multicast registers (%r_rank, %p_leader, %r_peer, %rh_mcast) are not set once before the side",
                 template.name
             ));
         }
@@ -810,6 +896,16 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
 /// Where `template` stands in `stmts`, its first statement to its last, once each of its statements is matched exactly
 /// in order and each caller's stage between them is inert ([`inert`]); or why it is not there.
 fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), String> {
+    let (start, end, _) = matched_with_issue(stmts, template)?;
+    Ok((start, end))
+}
+
+/// Like [`matched`], also returning the inclusive `(issue_start, issue_end)` slice of the template's
+/// TMA `Item::Issue { loads: true, .. }` stage when present.
+fn matched_with_issue(
+    stmts: &[PtxStmt],
+    template: &Template,
+) -> Result<(usize, usize, Option<(usize, usize)>), String> {
     let name = &template.name;
     // Anchored at its first label, which is the kernel's only one of that name.
     let label_of = |item: &Item| match item {
@@ -830,6 +926,7 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
     };
     let start = at.checked_sub(first_label.unwrap_or(0)).ok_or_else(|| format!("{name}: it starts before the kernel"))?;
     let mut q = start;
+    let mut issue_span = None;
     for (i, item) in template.items.iter().enumerate() {
         match item {
             Item::Stmt(expected) => {
@@ -846,11 +943,14 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
                 let until = (q..stmts.len()).find(|&j| stmts[j] == **next).ok_or_else(|| format!("{name}: `{next}` never printed"))?;
                 inert(&stmts[q..until], item, &template.inputs)
                     .map_err(|why| format!("{name}: {why}"))?;
+                if matches!(item, Item::Issue { loads: true, .. }) && q < until {
+                    issue_span = Some((q, until - 1));
+                }
                 q = until;
             }
         }
     }
-    Ok((start, q - 1))
+    Ok((start, q - 1, issue_span))
 }
 
 /// Whether a caller's stage (`span`, an `Issue` or a `Compute`) is inert to its ring: it writes none of the ring's
@@ -867,46 +967,13 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
                 return Err("its producer's loads are not unconditional, straight through and at least one".into());
             }
         } else {
-            // Unicast A loads run straight through, followed by one leader-only `@!%p_leader bra <own_label>;`
-            // block of straight-through multicast B loads (`peers = %rh_mcast`) ending at `<own_label>:`.
-            let mut in_mcast = false;
-            let mut mcast_target: Option<&str> = None;
-            let mut mcast_blocks = 0usize;
-            let mut mcast_loads = 0usize;
-            for stmt in span {
-                match stmt {
-                    PtxStmt::Label(label) => {
-                        if in_mcast && mcast_target == Some(label.as_str()) {
-                            in_mcast = false;
-                            mcast_target = None;
-                        } else {
-                            return Err(format!("unexpected label `{label}` inside cluster TMA issue"));
-                        }
-                    }
-                    PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { target } }
-                        if g.negated && g.pred.as_str() == "%p_leader" && !in_mcast && own(target) =>
-                    {
-                        in_mcast = true;
-                        mcast_target = Some(target.as_str());
-                        mcast_blocks += 1;
-                    }
-                    PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. }) => {
-                        if let PtxInst::TmaLoad { peers, .. } = inst {
-                            if in_mcast {
-                                if !matches!(peers, Some(Operand::Reg(r)) if r.as_str() == "%rh_mcast") {
-                                    return Err("cluster leader TMA load must multicast with %rh_mcast".into());
-                                }
-                                mcast_loads += 1;
-                            } else if peers.is_some() {
-                                return Err("non-leader TMA load must be unicast".into());
-                            }
-                        }
-                    }
-                    _ => return Err(format!("unexpected `{stmt}` inside cluster TMA issue")),
-                }
-            }
-            if in_mcast || mcast_blocks != 1 || mcast_loads == 0 {
-                return Err("cluster TMA issue requires exactly one leader-only multicast B block".into());
+            // Walk the forward CFG independently for both cluster ranks so unreachable multicast
+            // loads (e.g. skipped by an unconditional jump) never satisfy `inert`.
+            let r0 = cluster_rank_loads(span, true)?;
+            let r1 = cluster_rank_loads(span, false)?;
+            let mcast_loads = r0.iter().chain(r1.iter()).filter(|&&(_, is_mcast)| is_mcast).count();
+            if mcast_loads == 0 {
+                return Err("cluster TMA issue requires at least one reached %rh_mcast multicast B load".into());
             }
         }
     }
@@ -1661,7 +1728,6 @@ mod tests {
                 "setp.lt.u32 %p_rel, %r_twg, 1;".to_owned(),
                 "mov.u32 %r_rank, %cluster_ctarank;".to_owned(),
                 "setp.eq.u32 %p_leader, %r_rank, 0;".to_owned(),
-                "setp.ne.u32 %p_nonleader, %r_rank, 0;".to_owned(),
                 "xor.b32 %r_peer, %r_rank, 1;".to_owned(),
                 "mov.u16 %rh_mcast, 3;".to_owned(),
                 "@%p_prod bra L_PROD;".to_owned(),
@@ -1696,7 +1762,46 @@ mod tests {
         refused(&no_mcast, &r1, "cluster ring without leader multicast B block");
         let (wrong_mask, r2) = make(true, true);
         refused(&wrong_mask, &r2, "cluster ring with wrong multicast mask register");
-        let no_peer_arrive = without_nth(&good, "@%p_peer_rel mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_peer;", 0);
+        let no_peer_arrive = without_nth(&good, "@%p_held mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_peer;", 0);
         refused(&no_peer_arrive, &rings, "cluster consumer missing peer mapa arrive");
+        // Unreachable multicast B load skipped by an unconditional forward jump deadlocks both ranks
+        // and must be rejected by both `check_rings` and `expected_bytes`.
+        let mut dead_mcast = good.clone();
+        let after_leader = dead_mcast
+            .iter()
+            .position(|s| *s == stmt("@!%p_leader bra L_MCAST_B_DONE;"))
+            .expect("leader guard")
+            + 1;
+        dead_mcast.insert(after_leader, stmt("bra L_MCAST_B_DONE;"));
+        refused(&dead_mcast, &rings, "deadlocking unreachable multicast B load");
+        let map_setup = parsed(&[
+            "mov.u64 %rd_map, tmap_a;".to_owned(),
+            "cvta.param.u64 %rd_map, %rd_map;".to_owned(),
+            "mov.u64 %rd_tmap_b, tmap_b;".to_owned(),
+            "cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".to_owned(),
+        ]);
+        let mut with_maps = map_setup.clone();
+        with_maps.extend(good.clone());
+        let boxes = |param: &str, _dim: usize| Ok(if param == "tmap_a" { 4096 } else { 4096 });
+        expected_bytes(&with_maps, &rings, &boxes).expect("reachable unicast + multicast bytes match 8192");
+        let mut dead_with_maps = map_setup;
+        dead_with_maps.extend(dead_mcast);
+        assert!(
+            expected_bytes(&dead_with_maps, &rings, &boxes).is_err(),
+            "unreachable multicast B load must fail expected_bytes for both ranks"
+        );
+        // Independently verify `transaction_bytes` counts only the 4096 B unicast load on each rank
+        // when the multicast B load is bypassed by `bra L_MCAST_B_DONE;`.
+        let issue_start = dead_with_maps.iter().position(|s| *s == stmt(TMA_LOAD)).expect("unicast load");
+        let issue_end = dead_with_maps
+            .iter()
+            .position(|s| *s == stmt("L_MCAST_B_DONE:"))
+            .expect("mcast done label");
+        let prod_start = dead_with_maps.iter().position(|s| *s == stmt("L_PK:")).expect("prod loop");
+        assert_eq!(
+            transaction_bytes(&dead_with_maps, prod_start, (issue_start, issue_end), true, &boxes).unwrap(),
+            (4096, 4096),
+            "unreachable multicast B load must not contribute bytes to either rank"
+        );
     }
 }

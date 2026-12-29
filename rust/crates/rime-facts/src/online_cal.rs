@@ -834,11 +834,11 @@ mod tests {
         let profile = NodeSiliconProfile::from_probe(&probe).unwrap();
         let dram_launch = LaunchFeatureInput {
             work: Work { device_bytes: 1.0e9, ..Work::default() },
-            programs: 148, resident: 1, warps: 8.0, live_regs: 64.0, shared_bytes_cta: 0,
+            programs: 148, resident: 1, warps: 8.0, live_regs: 64.0, shared_bytes_cta: 0, wave_slots: None,
         };
         let tensor_launch = LaunchFeatureInput {
             work: Work { flops: 1.0e14, ..Work::default() },
-            programs: 148, resident: 1, warps: 8.0, live_regs: 64.0, shared_bytes_cta: 0,
+            programs: 148, resident: 1, warps: 8.0, live_regs: 64.0, shared_bytes_cta: 0, wave_slots: None,
         };
         let (_, dram_f) = extract_residual_features("b300", &[dram_launch], None, None).unwrap();
         let (_, tensor_f) = extract_residual_features("b300", &[tensor_launch], None, None).unwrap();

@@ -686,19 +686,18 @@ pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<S
 pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
-    (b_kn, b_parts): (bool, u8),
+    layout: (bool, u8),
     reads: GemmReads,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    derive_gemm_plan_for_layout_with_dest(req, facts, (b_kn, b_parts), reads, false)
+    derive_gemm_plan_for_layout_cluster(req, facts, layout, reads, 0)
 }
 
-/// As [`derive_gemm_plan_for_layout`], with `scratch = true` for `Launch::Sums` scratch outputs.
-pub(crate) fn derive_gemm_plan_for_layout_with_dest(
+pub fn derive_gemm_plan_for_layout_cluster(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     (b_kn, b_parts): (bool, u8),
     reads: GemmReads,
-    scratch: bool,
+    requested_cluster: u32,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
         && (req.dtype.is_block_scaled_fp4()
@@ -724,7 +723,7 @@ pub(crate) fn derive_gemm_plan_for_layout_with_dest(
     } else {
         reads
     };
-    let plan = super::plan::derive_gemm_plan_for_b_with_dest(req, facts, b_kn, reads, scratch)?;
+    let plan = super::plan::derive_gemm_plan_for_b_cluster(req, facts, b_kn, reads, requested_cluster)?;
     let b_kn_swz = if b_kn { gemm_kn_b_swizzle(req, plan) } else { None };
     let (tma_box_m, tma_box_n) = super::plan::derive_gemm_tma_box_mn(plan, req.epilogue);
     if plan.uses_tma {
@@ -861,6 +860,228 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("L_KMASK_DONE_{tag}:"));
 }
 
+/// Cluster delivery mode for TMA bulk tensor loads (`cp.async.bulk.tensor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmaLoadCluster<'a> {
+    /// Standard single-CTA load onto local `shared::cta` mbarrier.
+    Local,
+    /// Leader-only cluster multicast load onto `.shared::cluster` mbarriers matching `mask`.
+    Multicast(&'a str),
+    /// Symmetric 2-CTA peer-sliced cluster multicast (each CTA rank loads half of B and multicasts
+    /// its slice to both CTAs via `mask`, doubling TMA issue bandwidth).
+    PeerSlicedMulticast { mask: &'a str, rank: &'a str },
+    /// Blackwell `cta_group::2` direct-arrive load onto partner-leader `shared::cluster` mbarrier
+    /// (PTX §9.7.10.28.5.3; eliminates `pfull_bars` software relay).
+    Paired2Cta,
+    /// Blackwell 4-CTA `2x2` `cta_group::2` peer-sliced A-multicast: each N-peer (`npeer ∈ {0,1}`)
+    /// loads its disjoint `local_m / 2` half of A and multicasts it across both pairs (`a_mask`,
+    /// `0x5 << (rank & 1)`), while B loads unicast per pair (`Paired2Cta`).
+    Paired2CtaPeerSlicedA { a_mask: &'a str, npeer: &'a str },
+}
+
+impl<'a> TmaLoadCluster<'a> {
+    pub fn scope_tail(self) -> (&'static str, String) {
+        match self {
+            Self::Local => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
+            Self::Multicast(mask) | Self::PeerSlicedMulticast { mask, .. } => (
+                "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
+                format!(", {mask}"),
+            ),
+            Self::Paired2Cta => (
+                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes",
+                String::new(),
+            ),
+            Self::Paired2CtaPeerSlicedA { a_mask, .. } => (
+                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster",
+                format!(", {a_mask}"),
+            ),
+        }
+    }
+
+    pub fn gather4_scope(self) -> &'static str {
+        match self {
+            Self::Paired2Cta => {
+                "shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
+            }
+            _ => "shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes",
+        }
+    }
+}
+
+/// Scratch registers used by `emit_gather4_load_indices` and `emit_tma_gather4_atoms`.
+pub(crate) fn gather4_registers() -> [PtxRegDecl; 3] {
+    [
+        PtxRegDecl::named(PtxType::Pred, &["%p_g4"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_g4_buf", "%r_g4_ptr", "%r_g4_dst", "%r_g4_q", "%r_g4_col",
+                "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3",
+                "%r_g4_r", "%r_g4_v", "%r_g4_t",
+            ],
+        ),
+        PtxRegDecl::named(PtxType::U64, &["%rd_g4_p"]),
+    ]
+}
+
+/// Cooperatively loads `rows` (`rows % 4 == 0`) gather indices across all 32 lanes of one warp
+/// from `gather_ptr[base_row .. row_lim]` into 16B-aligned SMEM `gbuf_reg[0..4*rows]`, clamping
+/// rows `>= row_lim` and indices `< 0` or `>= m_src` to `-1` (`0xffffffff`, hardware zero-fill),
+/// followed by `bar.warp.sync 0xffffffff`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_gather4_load_indices(
+    body: &mut Vec<String>,
+    rows: u32,
+    base_row_offset: u32,
+    (base_row, row_lim): (&str, &str),
+    (gather_ptr, m_src): (&str, &str),
+    gbuf_reg: &str,
+    tag: &str,
+) {
+    debug_assert!(rows > 0 && rows.is_multiple_of(4));
+    body.push("shl.b32 %r_g4_ptr, %r_lane, 2;".into());
+    body.push(format!("add.u32 %r_g4_ptr, {gbuf_reg}, %r_g4_ptr;"));
+    let rounds = rows.div_ceil(32);
+    for round in 0..rounds {
+        let base_off = round * 32;
+        if round == 0 {
+            body.push("mov.u32 %r_g4_r, %r_lane;".into());
+        } else {
+            body.push(format!("add.u32 %r_g4_r, %r_lane, {base_off};"));
+        }
+        let partial = (round + 1) * 32 > rows;
+        if partial {
+            body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {rows};"));
+            body.push(format!("@!%p_g4 bra L_G4I_SKIP_{tag}_{round};"));
+        }
+        if base_row_offset > 0 {
+            body.push(format!("add.u32 %r_g4_r, %r_g4_r, {base_row_offset};"));
+        }
+        body.push(format!("add.u32 %r_g4_r, {base_row}, %r_g4_r;"));
+        body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {row_lim};"));
+        body.push("mov.u32 %r_g4_v, 0xffffffff;".into());
+        body.push(format!("@!%p_g4 bra L_G4I_ST_{tag}_{round};"));
+        body.push("mul.wide.u32 %rd_g4_p, %r_g4_r, 4;".into());
+        body.push(format!("add.u64 %rd_g4_p, {gather_ptr}, %rd_g4_p;"));
+        body.push("ld.global.u32 %r_g4_t, [%rd_g4_p];".into());
+        body.push(format!("setp.lt.u32 %p_g4, %r_g4_t, {m_src};"));
+        body.push("@%p_g4 mov.u32 %r_g4_v, %r_g4_t;".into());
+        body.push(format!("L_G4I_ST_{tag}_{round}:"));
+        let smem_off = round * 128;
+        if smem_off == 0 {
+            body.push("st.shared.u32 [%r_g4_ptr], %r_g4_v;".into());
+        } else {
+            body.push(format!("st.shared.u32 [%r_g4_ptr + {smem_off}], %r_g4_v;"));
+        }
+        if partial {
+            body.push(format!("L_G4I_SKIP_{tag}_{round}:"));
+        }
+    }
+    body.push("bar.warp.sync 0xffffffff;".into());
+}
+
+/// Emits Blackwell `cp.async.bulk.tensor.2d...tile::gather4` loads (lane 0) for `rows` gathered
+/// rows × `inner_cols` columns from 2D tensor map `map_reg` (`box_dim = [atom_elems, 1]`) into
+/// swizzled SMEM atoms at `dst_base_reg`, reading 4 row indices per iteration via 16B-aligned
+/// `ld.shared.v4.u32` from `gbuf_reg`. Preserves `col_reg`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_tma_gather4_atoms(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    swizzle: SwizzleMode,
+    inner_cols: u32,
+    (chunk_rows, total_rows, row_offset): (u32, u32, u32),
+    map_reg: &str,
+    dst_base_reg: &str,
+    col_reg: &str,
+    bar_reg: &str,
+    gbuf_reg: &str,
+    cluster: TmaLoadCluster<'_>,
+    tag: &str,
+) {
+    let inner_bytes = dtype.checked_tile_bytes(inner_cols).unwrap_or(0);
+    let atom_bytes = tma_atom_bytes(dtype, swizzle, inner_cols);
+    debug_assert!(
+        atom_bytes >= 32
+            && chunk_rows > 0
+            && chunk_rows.is_multiple_of(4)
+            && row_offset.is_multiple_of(4)
+            && row_offset + chunk_rows <= total_rows
+    );
+    let num_atoms = inner_bytes.checked_div(atom_bytes).unwrap_or(1).max(1);
+    let inner_tma_elems = if dtype.is_block_scaled_fp4() {
+        inner_cols / 2
+    } else {
+        inner_cols
+    };
+    let atom_elems = inner_tma_elems / num_atoms;
+    let atom_plane_bytes = total_rows * atom_bytes;
+    let quartet_bytes = 4 * atom_bytes;
+    let num_quartets = chunk_rows / 4;
+    let scope = cluster.gather4_scope();
+
+    body.push(format!("mov.u32 %r_g4_ptr, {gbuf_reg};"));
+    let row_off_bytes = row_offset * atom_bytes;
+    if row_off_bytes == 0 {
+        body.push(format!("mov.u32 %r_g4_dst, {dst_base_reg};"));
+    } else {
+        body.push(format!("add.u32 %r_g4_dst, {dst_base_reg}, {row_off_bytes};"));
+    }
+    body.push("mov.u32 %r_g4_q, 0;".into());
+    body.push(format!("L_G4_Q_{tag}:"));
+    body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
+    for atom in 0..num_atoms {
+        let col_use = if atom == 0 {
+            col_reg
+        } else {
+            body.push(format!("add.u32 %r_g4_col, {col_reg}, {};", atom * atom_elems));
+            "%r_g4_col"
+        };
+        let atom_off = atom * atom_plane_bytes;
+        let dst = if atom_off == 0 {
+            "[%r_g4_dst]".to_string()
+        } else {
+            format!("[%r_g4_dst + {atom_off}]")
+        };
+        body.push(format!(
+            "cp.async.bulk.tensor.2d.{scope} {dst}, [{map_reg}, {{{col_use}, %r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}}], [{bar_reg}];"
+        ));
+    }
+    body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
+    body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
+    body.push("add.u32 %r_g4_q, %r_g4_q, 1;".into());
+    body.push(format!("setp.lt.u32 %p_g4, %r_g4_q, {num_quartets};"));
+    body.push(format!("@%p_g4 bra L_G4_Q_{tag};"));
+}
+
+/// Whether Hopper `2×1` cluster B-multicast can symmetrically peer-slice B across both CTAs
+/// (`Rank 0` loads the first half / gate, `Rank 1` loads the second half / up).
+pub fn hopper_mcast_b_peer_sliced(
+    dtype: MmaDType,
+    b_kn_swz: Option<SwizzleMode>,
+    rows_b: u32,
+    swiglu_b_segments: u32,
+) -> bool {
+    if swiglu_b_segments == 2 {
+        return true;
+    }
+    if swiglu_b_segments != 0 {
+        return false;
+    }
+    if let Some(b_swz) = b_kn_swz {
+        let elem_bytes = match dtype {
+            MmaDType::Tf32 => 4u32,
+            MmaDType::Bf16 | MmaDType::F16 => 2u32,
+            _ => 1u32,
+        };
+        let b_atom_bytes = tma_atom_bytes(dtype, b_swz, rows_b);
+        let b_seg_atoms = (rows_b * elem_bytes).checked_div(b_atom_bytes).unwrap_or(1).max(1);
+        b_seg_atoms >= 2 && b_seg_atoms.is_multiple_of(2)
+    } else {
+        rows_b >= 16 && rows_b.is_multiple_of(2)
+    }
+}
+
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /
 /// `W[G, K, N]` into SMEM `[b_base_reg ..]` as contiguous N-swizzle atoms (gate atoms followed by
 /// up atoms when `is_gated`, sharing uniform stride `LBO = tile_k * b_atom_bytes`).
@@ -869,6 +1090,85 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 /// can run A's K-atom TMA loop immediately afterward. A gated pair's values are read from `up_map` at
 /// `up_cols` columns past the gates' (the same B's `ldo`, or none of the values' own map where B lies in
 /// two parts).
+/// Geometry of N-minor (`b_kn`) B TMA swizzle atoms shared by `emit_tma_kn_b_atoms` and
+/// interleaved A/B emission in `persistent::emit_tma_2d_atoms_stage4`.
+pub(crate) struct KnTmaBAtoms {
+    pub(crate) b_seg_atoms: u32,
+    pub(crate) b_atom_elems: u32,
+    pub(crate) b_atom_smem_bytes: u32,
+    pub(crate) segments: u32,
+}
+
+impl KnTmaBAtoms {
+    pub(crate) fn new(dtype: MmaDType, b_swz: SwizzleMode, tile_k: u32, rows_b: u32, is_gated: bool) -> Self {
+        let elem_bytes = match dtype {
+            MmaDType::Tf32 => 4u32,
+            MmaDType::Bf16 | MmaDType::F16 => 2u32,
+            _ => 1u32,
+        };
+        let seg_n = if is_gated { rows_b / 2 } else { rows_b };
+        let b_atom_bytes = tma_atom_bytes(dtype, b_swz, seg_n);
+        let b_seg_atoms = (seg_n * elem_bytes).checked_div(b_atom_bytes).unwrap_or(1).max(1);
+        let b_atom_elems = b_atom_bytes / elem_bytes;
+        let b_atom_smem_bytes = tile_k * b_atom_bytes;
+        let segments = if is_gated { 2u32 } else { 1u32 };
+        Self { b_seg_atoms, b_atom_elems, b_atom_smem_bytes, segments }
+    }
+
+    pub(crate) fn total_atoms(&self) -> u32 {
+        self.segments * self.b_seg_atoms
+    }
+
+    /// Emits the `idx`-th N-minor B TMA atom (`0..self.total_atoms()`), advancing `%r_bcol_u`
+    /// along each segment so callers can interleave A and B TMA atoms cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_one(
+        &self,
+        body: &mut Vec<String>,
+        idx: u32,
+        tmap_reg: &str,
+        b_base_reg: &str,
+        n_reg: &str,
+        k_reg: &str,
+        g_reg: Option<&str>,
+        (up_map, up_cols): (&str, &str),
+        bar_reg: &str,
+        cluster: TmaLoadCluster<'_>,
+    ) {
+        let seg = idx / self.b_seg_atoms;
+        let atom = idx % self.b_seg_atoms;
+        let map = if seg == 0 { tmap_reg } else { up_map };
+        if atom == 0 {
+            if seg == 0 {
+                body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
+            } else {
+                body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_cols};"));
+            }
+        } else {
+            body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", self.b_atom_elems));
+        }
+        let off = idx * self.b_atom_smem_bytes;
+        let dst = if off == 0 {
+            format!("[{b_base_reg}]")
+        } else {
+            format!("[{b_base_reg} + {off}]")
+        };
+        let (scope, tail) = cluster.scope_tail();
+        let (dim, coords) = if let Some(g) = g_reg {
+            ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
+        } else {
+            ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
+        };
+        body.push(format!(
+            "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
+        ));
+    }
+}
+
+/// Emits N-minor (`b_kn`) B TMA swizzle atoms (`b_seg_atoms` per segment across `n_reg`), leaving
+/// `k_reg` unchanged so a caller can run A's K-atom TMA loop beside it. A gated pair's values are
+/// read from `up_map` at `up_cols` columns past the gates' (the same B's `ldo`, or none of the
+/// values' own map where B lies in two parts).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_tma_kn_b_atoms(
     body: &mut Vec<String>,
@@ -884,48 +1184,62 @@ pub fn emit_tma_kn_b_atoms(
     (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
-    mcast_mask: Option<&str>,
+    cluster: TmaLoadCluster<'_>,
 ) {
-    let elem_bytes = match dtype {
-        MmaDType::Tf32 => 4u32,
-        MmaDType::Bf16 | MmaDType::F16 => 2u32,
-        _ => 1u32,
-    };
-    let seg_n = if is_gated { rows_b / 2 } else { rows_b };
-    let b_atom_bytes = tma_atom_bytes(dtype, b_swz, seg_n);
-    let b_seg_atoms = (seg_n * elem_bytes).checked_div(b_atom_bytes).unwrap_or(1).max(1);
-    let b_atom_elems = b_atom_bytes / elem_bytes;
-    let b_atom_smem_bytes = tile_k * b_atom_bytes;
-    let segments = if is_gated { 2u32 } else { 1u32 };
-
-    for seg in 0..segments {
-        let map = if seg == 0 { tmap_reg } else { up_map };
-        if seg == 0 {
-            body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
+    let kn = KnTmaBAtoms::new(dtype, b_swz, tile_k, rows_b, is_gated);
+    let (scope, tail) = cluster.scope_tail();
+    let emit_atom = |body: &mut Vec<String>, base_reg: &str, off: u32, map: &str| {
+        let dst = if off == 0 { format!("[{base_reg}]") } else { format!("[{base_reg} + {off}]") };
+        let (dim, coords) = if let Some(g) = g_reg {
+            ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
         } else {
+            ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
+        };
+        body.push(format!(
+            "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
+        ));
+    };
+
+    if let TmaLoadCluster::PeerSlicedMulticast { rank, .. } = cluster {
+        if is_gated {
+            // Rank 0 multicasts gate (`seg = 0`), Rank 1 multicasts up (`seg = 1`).
+            body.push("@!%p_leader bra L_MCAST_B_UP;".into());
+            body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
+            for atom in 0..kn.b_seg_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", kn.b_atom_elems));
+                }
+                emit_atom(body, b_base_reg, atom * kn.b_atom_smem_bytes, tmap_reg);
+            }
+            body.push("bra L_MCAST_B_DONE;".into());
+            body.push("L_MCAST_B_UP:".into());
             body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_cols};"));
+            for atom in 0..kn.b_seg_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", kn.b_atom_elems));
+                }
+                emit_atom(body, b_base_reg, (kn.b_seg_atoms + atom) * kn.b_atom_smem_bytes, up_map);
+            }
+            body.push("L_MCAST_B_DONE:".into());
+            return;
         }
-        for atom in 0..b_seg_atoms {
+        let half_atoms = kn.b_seg_atoms / 2;
+        body.push(format!("mad.lo.u32 %r_bcol_u, {rank}, {}, {n_reg};", half_atoms * kn.b_atom_elems));
+        body.push(format!(
+            "mad.lo.u32 %r_bbase_m, {rank}, {}, {b_base_reg};",
+            half_atoms * kn.b_atom_smem_bytes
+        ));
+        for atom in 0..half_atoms {
             if atom > 0 {
-                body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
+                body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", kn.b_atom_elems));
             }
-            let off = (seg * b_seg_atoms + atom) * b_atom_smem_bytes;
-            let dst = if off == 0 { format!("[{b_base_reg}]") } else { format!("[{b_base_reg} + {off}]") };
-            let (dim, coords) = if let Some(g) = g_reg {
-                ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
-            } else {
-                ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
-            };
-            if let Some(mask) = mcast_mask {
-                body.push(format!(
-                    "cp.async.bulk.tensor.{dim}.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {dst}, [{map}, {coords}], [{bar_reg}], {mask};"
-                ));
-            } else {
-                body.push(format!(
-                    "cp.async.bulk.tensor.{dim}.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {coords}], [{bar_reg}];"
-                ));
-            }
+            emit_atom(body, "%r_bbase_m", atom * kn.b_atom_smem_bytes, tmap_reg);
         }
+        return;
+    }
+
+    for idx in 0..kn.total_atoms() {
+        kn.emit_one(body, idx, tmap_reg, b_base_reg, n_reg, k_reg, g_reg, (up_map, up_cols), bar_reg, cluster);
     }
 }
 
@@ -1295,10 +1609,34 @@ pub enum StageLayout {
     Rows,
     /// The tensor cores' core matrices: 8 rows of 16 bytes together (LBO 128, SBO eight rows).
     CoreMatrix,
-    /// Each row whole after the last, its 16-byte pieces swizzled by its row (piece `p` of row `r` at piece
-    /// `p ^ (r & mask)`): the same piece of eight rows in eight distinct banks where a row holds eight pieces or
-    /// more, as `ldmatrix.trans` reads an N-minor B (`NMinorB`).
-    Swizzled { mask: u32 },
+    /// Each row whole after the last, its 16-byte pieces swizzled by its row:
+    /// byte offset `off ^= (row << row_shl) & byte_mask` (matching `recurrence/chunk_bwd.rs::bank_bits`),
+    /// placing the same piece of eight rows in eight distinct 16-byte bank groups for every `row_bytes`
+    /// divisible by 32 (including 32B/64B pitches and `NMinorB` `ldmatrix.trans`).
+    Swizzled { row_shl: u32, byte_mask: u32 },
+}
+
+impl StageLayout {
+    /// Bank-conflict-free SMEM row swizzle for any `row_bytes` divisible by 16:
+    /// - `16B`: already hits all 8 bank groups across 8 rows (`Rows`)
+    /// - `32B` (`sector_bits=1`): `row_shl = 2, byte_mask = 0x10` (`(r >> 2) & 1`)
+    /// - `64B`/`192B` (`sector_bits=2`): `row_shl = 3, byte_mask = 0x30` (`(r >> 1) & 3`)
+    /// - `128B`/`256B`/`384B`/`512B` (`sector_bits=3`): `row_shl = 4, byte_mask = 0x70` (`r & 7`)
+    pub(crate) const fn swizzled(row_bytes: u32) -> Self {
+        if !row_bytes.is_multiple_of(16) || row_bytes == 0 {
+            return Self::Rows;
+        }
+        let sector_bits = (row_bytes / 16).trailing_zeros();
+        let bits = if sector_bits > 3 { 3 } else { sector_bits };
+        if bits == 0 {
+            Self::Rows
+        } else {
+            Self::Swizzled {
+                row_shl: bits + 1,
+                byte_mask: ((1u32 << bits) - 1) << 4,
+            }
+        }
+    }
 }
 
 /// Copies the row-major tile `[tile_rows, tile_k]` from global memory to `[sbase + smem_off .. +total_bytes]` in shared
@@ -1331,21 +1669,23 @@ pub fn emit_stage_rowmajor_tile_to_smem(
 }
 
 /// Bank-conflict-free SMEM swizzle for non-TMA `mma.sync` row-major stages:
-/// returns `(StageLayout::Swizzled { mask }, shift)` for power-of-two `row_bytes ∈ {32, 64, 128, 256}`,
-/// else `(StageLayout::Rows, 0)`. Matches [`emit_mma_sync_row_swizzle`] bit-for-bit.
+/// returns `(StageLayout::Swizzled { row_shl, byte_mask }, offset_shr)` for power-of-two
+/// `row_bytes ∈ {32, 64, 128, 256}`, else `(StageLayout::Rows, 0)`. Matches [`emit_mma_sync_row_swizzle`] bit-for-bit.
 pub(crate) const fn mma_sync_row_swizzle(row_bytes: u32) -> (StageLayout, u32) {
     match row_bytes {
-        32 => (StageLayout::Swizzled { mask: 1 }, 1),
-        64 => (StageLayout::Swizzled { mask: 3 }, 2),
-        128 => (StageLayout::Swizzled { mask: 7 }, 3),
-        256 => (StageLayout::Swizzled { mask: 7 }, 4),
+        32 | 64 | 128 | 256 => match StageLayout::swizzled(row_bytes) {
+            layout @ StageLayout::Swizzled { row_shl, .. } => {
+                (layout, row_bytes.trailing_zeros() - row_shl)
+            }
+            _ => (StageLayout::Rows, 0),
+        },
         _ => (StageLayout::Rows, 0),
     }
 }
 
 /// Applies the inverse SMEM swizzle on `offset` for `ldmatrix` in `mma.sync` kernels:
 /// TMA operands use [`emit_tma_swizzle`]; non-TMA `StageLayout::Swizzled` operands apply
-/// `offset ^= ((offset >> shift) & (mask << 4))`.
+/// `offset ^= ((offset >> shift) & byte_mask)`.
 pub(crate) fn emit_mma_sync_row_swizzle(
     body: &mut Vec<String>,
     offset: &str,
@@ -1356,9 +1696,9 @@ pub(crate) fn emit_mma_sync_row_swizzle(
 ) {
     if uses_tma {
         crate::codegen::tma::emit_tma_swizzle(body, offset, tmp, tma_swizzle);
-    } else if let (StageLayout::Swizzled { mask }, shift) = row_layout {
+    } else if let (StageLayout::Swizzled { byte_mask, .. }, shift) = row_layout {
         body.push(format!("shr.u32 {tmp}, {offset}, {shift};"));
-        body.push(format!("and.b32 {tmp}, {tmp}, {};", mask << 4));
+        body.push(format!("and.b32 {tmp}, {tmp}, {byte_mask};"));
         body.push(format!("xor.b32 {offset}, {offset}, {tmp};"));
     }
 }
@@ -1440,11 +1780,11 @@ pub(crate) fn emit_stage_rows(
                 body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
                 body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
             }
-            if let StageLayout::Swizzled { mask } = layout {
-                // A row's pieces swizzled by its row (`StageLayout::Swizzled`): `off` with its piece's low bits
-                // flipped by the row's, the row still whole after the last.
-                body.push(format!("and.b32 %r_dst, %r_lr, {mask};"));
-                body.push("shl.b32 %r_dst, %r_dst, 4;".into());
+            if let StageLayout::Swizzled { row_shl, byte_mask } = layout {
+                // Bank-conflict-free row swizzle (`off ^ ((row << row_shl) & byte_mask)`):
+                // keeps each 16B piece inside its own row while spreading 8 rows across 8 bank groups.
+                body.push(format!("shl.b32 %r_dst, %r_lr, {row_shl};"));
+                body.push(format!("and.b32 %r_dst, %r_dst, {byte_mask};"));
                 body.push("xor.b32 %r_dst, %r_dst, %r_off;".into());
                 body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
                 if smem_off > 0 {
@@ -1647,105 +1987,6 @@ pub(crate) fn emit_stage_cached_gathered_rows(
     body.push(format!("L_STG_DONE_{tag}:"));
 }
 
-/// Coalesced `SwizzleMode::B128` gathered-A stager for Blackwell `tcgen05` when `row_bytes` is a
-/// multiple of 128 bytes: groups of 8 consecutive lanes load one contiguous 128-byte cache line per
-/// row (`src_row` fetched once across all 128 B atoms) and write zero-bank-conflict `B128`-swizzled
-/// SMEM directly matching `tcgen05.mma` `SwizzleMode::B128`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_stage_cached_gathered_rows_b128(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    (tile_rows, tile_k): (u32, u32),
-    threads: u32,
-    sbase: &str,
-    gptr: &str,
-    (k_bytes, k_off): (&str, &str),
-    (rows, valid_bytes): (&str, &str),
-    aligned: &str,
-    tag: &str,
-) {
-    let (elem_bytes, ty, elem, zero) = match dtype {
-        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
-        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
-    };
-    let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
-    assert!(
-        row_bytes > 0 && row_bytes.is_multiple_of(128) && tile_rows.is_multiple_of(8) && threads.is_multiple_of(8),
-        "B128 gathered-A stage requires 128B row multiple and 8-row/8-lane alignment ({tile_rows}x{row_bytes}, t={threads})"
-    );
-    let n_atoms = row_bytes / 128;
-    let atom_stride = tile_rows * 128;
-    let row_step = threads / 8;
-    let dst_step = row_step * 128;
-
-    if row_bytes.is_power_of_two() {
-        body.push(format!("shr.u32 %r_ep_rb, {valid_bytes}, {};", row_bytes.trailing_zeros()));
-    } else {
-        body.push(format!("div.u32 %r_ep_rb, {valid_bytes}, {row_bytes};"));
-    }
-    body.push("shr.u32 %r_off, %r_tid, 3;".into());
-    body.push("setp.ge.u32 %p_v, %r_off, %r_ep_rb;".into());
-    body.push(format!("@%p_v bra L_B128_DONE_{tag};"));
-    body.push("and.b32 %r_ep_gv, %r_tid, 7;".into());
-    body.push("xor.b32 %r_tmp, %r_ep_gv, %r_off;".into());
-    body.push("and.b32 %r_tmp, %r_tmp, 7;".into());
-    body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
-    body.push("shl.b32 %r_dst, %r_off, 7;".into());
-    body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-    body.push(format!("add.u32 %r_dst, %r_dst, {sbase};"));
-    body.push("shl.b32 %r_ep_gv, %r_ep_gv, 4;".into());
-    body.push(format!("@!{aligned} bra L_B128_SCAL_{tag};"));
-    for whole in [true, false] {
-        let walk = if whole { format!("L_B128_VEC_{tag}") } else { format!("L_B128_SCAL_{tag}") };
-        if !whole {
-            body.push(format!("bra L_B128_DONE_{tag};"));
-        }
-        body.push(format!("{walk}:"));
-        body.push("shl.b32 %r_remk, %r_off, 2;".into());
-        body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
-        body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
-        body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
-        body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
-        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
-        body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-        for atom in 0..n_atoms {
-            if atom == 0 {
-                body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
-            } else {
-                body.push("add.u32 %r_lc, %r_lc, 128;".into());
-            }
-            body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-            body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
-            body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
-            body.push("min.u32 %r_remk, %r_remk, 16;".into());
-            body.push("selp.u32 %r_remk, %r_remk, 0, %p_v;".into());
-            body.push("selp.u32 %r_tmp, %r_lc, 0, %p_v;".into());
-            body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
-            body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
-            let dst_off = atom * atom_stride;
-            if whole {
-                body.push(format!(
-                    "cp.async.cg.shared.global {}, [%rd_st_tmp], 16, %r_remk;",
-                    at("%r_dst", dst_off)
-                ));
-            } else {
-                for byte in (0..16).step_by(elem_bytes as usize) {
-                    body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
-                    body.push(format!("mov.{zero} {elem}, 0;"));
-                    body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_st_tmp", byte)));
-                    body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", dst_off + byte)));
-                }
-            }
-        }
-        body.push(format!("add.u32 %r_off, %r_off, {row_step};"));
-        body.push(format!("add.u32 %r_dst, %r_dst, {dst_step};"));
-        body.push("setp.lt.u32 %p_v, %r_off, %r_ep_rb;".into());
-        body.push(format!("@%p_v bra {walk};"));
-    }
-    body.push(format!("L_B128_DONE_{tag}:"));
-}
-
 /// Writes the rows of a gathered operand's tile once (`emit_stage_cached_gathered_rows` reads them each K step) to
 /// `rows` in shared memory, `threads` threads each its share: entry `i` the row at `base_row + i` of the gather table
 /// (`gather_ptr`) where it is below `row_lim` and names a row below `m_src` (`TileRowSource::Gathered`'s), else
@@ -1826,7 +2067,8 @@ impl NMinorB {
     pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool, b_read: bool) -> Option<Self> {
         let mma_sync =
             matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma);
-        let warp_n = (plan.tile_n / 2).max(8);
+        let (_, warps_n) = crate::codegen::gemm::plan::mma_sync_warp_grid(plan.tile_m, plan.tile_n, plan.warpgroups);
+        let warp_n = (plan.tile_n / warps_n).max(8);
         (b_kn
             && mma_sync
             && !plan.b_uses_tma
@@ -1846,10 +2088,9 @@ impl NMinorB {
         self.tile_n * 2
     }
 
-    /// The row bits a piece is swizzled by: the largest of eight a row's pieces hold whole runs of.
-    const fn mask(self) -> u32 {
-        let run = (self.row_bytes() / 16).isolate_lowest_one();
-        (if run > 8 { 8 } else { run }) - 1
+    /// Bank-conflict-free SMEM row swizzle matching `emit_stage_rows`.
+    const fn layout(self) -> StageLayout {
+        StageLayout::swizzled(self.row_bytes())
     }
 
     /// Registers the stage uses beside the kernel's.
@@ -1883,7 +2124,7 @@ impl NMinorB {
             gptr,
             ("%r_nb_row", "%r_nb_col"),
             TileRowSource::Direct { base_row: k_start, row_lim: k },
-            StageLayout::Swizzled { mask: self.mask() },
+            self.layout(),
             if self.aligned { Copies::Either } else { Copies::Elements },
             tag,
         );
@@ -1893,7 +2134,18 @@ impl NMinorB {
     /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
     pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
         body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
-        body.push(format!("and.b32 %r_nb_lx, %r_nb_lk, {};", self.mask()));
+        match self.layout() {
+            StageLayout::Swizzled { row_shl, byte_mask } => {
+                let row_shift = 4 - row_shl;
+                if row_shift > 0 {
+                    body.push(format!("shr.u32 %r_nb_lx, %r_nb_lk, {row_shift};"));
+                    body.push(format!("and.b32 %r_nb_lx, %r_nb_lx, {};", byte_mask >> 4));
+                } else {
+                    body.push(format!("and.b32 %r_nb_lx, %r_nb_lk, {};", byte_mask >> 4));
+                }
+            }
+            _ => body.push("mov.u32 %r_nb_lx, 0;".into()),
+        }
         body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
         body.push(format!("mul.lo.u32 %r_nb_wp, {warp_col}, {};", self.warp_n / 8));
     }
@@ -2700,4 +2952,54 @@ pub fn emit_gelu_f32(
         body.push(format!("fma.rn.f32 {sd}, %f_hk_t0, %f_hk_t1, %f_hk_sig;"));
     }
     body.push(format!("mul.f32 {dst}, {src}, %f_hk_sig;"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StageLayout, mma_sync_row_swizzle};
+
+    #[test]
+    fn non_tma_row_swizzle_is_bank_conflict_free_and_self_inverse() {
+        for row_bytes in [16u32, 32, 64, 128, 192, 256, 384, 512] {
+            let layout = StageLayout::swizzled(row_bytes);
+            let pieces = row_bytes / 16;
+            for piece in 0..pieces {
+                let mut banks = [false; 8];
+                for row in 0..16u32 {
+                    let raw = row * row_bytes + piece * 16;
+                    let swizzled = match layout {
+                        StageLayout::Swizzled { row_shl, byte_mask } => {
+                            raw ^ ((row << row_shl) & byte_mask)
+                        }
+                        StageLayout::Rows => raw,
+                        StageLayout::CoreMatrix => unreachable!(),
+                    };
+                    // Stays inside the same row and 16B-aligned.
+                    assert_eq!(swizzled / row_bytes, row, "row_bytes={row_bytes} row={row} piece={piece}");
+                    assert_eq!(swizzled % 16, 0);
+                    // Producer and offset-based reader (`mma_sync_row_swizzle`) agree bit-for-bit.
+                    if matches!(row_bytes, 32 | 64 | 128 | 256) {
+                        let (r_layout, shift) = mma_sync_row_swizzle(row_bytes);
+                        assert_eq!(r_layout, layout);
+                        if let StageLayout::Swizzled { byte_mask, .. } = r_layout {
+                            let reader = raw ^ ((raw >> shift) & byte_mask);
+                            assert_eq!(reader, swizzled, "row_bytes={row_bytes} row={row} piece={piece}");
+                            let inv = swizzled ^ ((swizzled >> shift) & byte_mask);
+                            assert_eq!(inv, raw, "row_bytes={row_bytes} row={row} piece={piece}");
+                        }
+                    }
+                    // Each 8-row `ldmatrix` half hits 8 distinct 16B bank groups (0..8).
+                    if row < 8 {
+                        let bank_group = ((swizzled / 16) % 8) as usize;
+                        assert!(
+                            !banks[bank_group],
+                            "bank conflict at row_bytes={row_bytes} piece={piece} row={row} group={bank_group}",
+                        );
+                        banks[bank_group] = true;
+                    }
+                }
+                assert!(banks.iter().all(|&b| b), "row_bytes={row_bytes} piece={piece} missed banks");
+            }
+        }
+    }
 }

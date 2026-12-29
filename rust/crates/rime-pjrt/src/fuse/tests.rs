@@ -2157,18 +2157,12 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         let program = maker.returns(&[y]);
         let (compiled, found, want) = both_on(&program, &mut maker.random, b200_148);
         near(&found, &want, &compiled);
-        let names: BTreeSet<String> = compiled
-            .steps
-            .iter()
-            .filter_map(|step| match &step.action {
-                Action::Launch(kernel) => Some(kernel.name.clone()),
-                _ => None,
-            })
-            .collect();
+        let expected = if expect_loops { vec!["loops"] } else { vec!["rime.gemm"] };
         assert_eq!(
-            names == loops,
-            expect_loops,
-            "explicit={explicit:?} expected loops={expect_loops}, got {names:?}"
+            launch_names(&compiled),
+            expected,
+            "explicit={explicit:?} expected {expected:?}, got {:?}",
+            launch_names(&compiled)
         );
     }
 }
@@ -5080,9 +5074,9 @@ fn narrowed_composite_epilogue_and_split_guard() {
         assert_eq!(compiled.workspace, 0);
     }
 
-    // 3. Split-eligible deep-K `[8192, 128]^T × [8192, 128] -> f32 -> bf16`: auto mode preserves
-    // split-K wide TGMM + standalone cast (`2` launches), while `deterministic = true` (`splits == 1`)
-    // narrows into 1 `bf16` TGMM launch.
+    // 3. Split-eligible deep-K `[8192, 128]^T × [8192, 128] -> f32 -> bf16`: auto mode narrows
+    // directly into native 2-launch BF16 TGMM Split-K (`Sums` + `Finish`, zero standalone `loops`
+    // cast), while `deterministic = true` (`splits == 1`) narrows into 1 `bf16` TGMM launch.
     {
         let mut maker = Maker::new(207351);
         let a = maker.param(Element::Bf16, &[8192, 128]);
@@ -5094,7 +5088,7 @@ fn narrowed_composite_epilogue_and_split_guard() {
         let auto = compile(prog.clone(), &Options::default(), &h100).expect("auto deep-K");
         let det = compile(prog, &Options { deterministic: true, ..Options::default() }, &h100)
             .expect("det deep-K");
-        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM, "loops"]);
+        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM, COMPOSITE_GROUPED_TGMM]);
         assert_eq!(launch_names(&det), vec![COMPOSITE_GROUPED_TGMM]);
         assert_eq!(det.workspace, 0);
     }

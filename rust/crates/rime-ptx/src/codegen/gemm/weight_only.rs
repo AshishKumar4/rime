@@ -39,7 +39,7 @@ use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
 use crate::codegen::hooks::Coordinate;
 use crate::codegen::hooks::emit::Run;
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmScaleMode,
+    GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     WEIGHT_ONLY_TMEM_TURNS, weight_only_tcgen05_resolved_layout, weight_only_tcgen05_stage_layout,
 };
 use crate::codegen::ir::{
@@ -91,11 +91,8 @@ impl WeightOnlyCuteLayout {
     /// Full byte layout matching a planned `GemmLaunchPlan`, derived from the exact same
     /// `weight_only_tcgen05_{stage,trailer,packed_ring}` owners called by `plan_weight_only_gmm`.
     pub(crate) fn from_plan(
+        req: GemmPlanRequest,
         plan: GemmLaunchPlan,
-        scale_mode: GemmScaleMode,
-        req_k: u32,
-        dtype: MmaDType,
-        groups: u32,
         facts: NvidiaTargetFacts,
     ) -> Self {
         let (w_off, x_off, stage_stride_bytes, atom_bytes) =
@@ -105,7 +102,7 @@ impl WeightOnlyCuteLayout {
         debug_assert_eq!(plan.tmem_turns, WEIGHT_ONLY_TMEM_TURNS);
         let swizzle = if plan.tile_k >= 64 { SwizzleMode::B128 } else { SwizzleMode::B64 };
         debug_assert_eq!(swizzle, plan.swizzle);
-        let op_ty = match dtype {
+        let op_ty = match req.dtype {
             MmaDType::F16 => MmaOperandType::F16,
             _ => MmaOperandType::Bf16,
         };
@@ -120,53 +117,39 @@ impl WeightOnlyCuteLayout {
             Some(plan.tmem_columns)
         );
         let ring_bytes = plan.stages * stage_stride_bytes;
-        let (
-            ep_rows,
-            ep_rel,
-            mbar_rel,
-            prefix_rel,
-            gath_rel,
-            trailer_bytes,
-            packed_stages,
-            packed_slot_bytes,
-            packed_ring_bytes,
-        ) = weight_only_tcgen05_resolved_layout(
-            scale_mode,
-            req_k,
-            plan.tile_m,
-            plan.tile_n,
-            plan.tile_k,
+        let resolved = weight_only_tcgen05_resolved_layout(
+            req,
+            (plan.tile_m, plan.tile_n, plan.tile_k),
             plan.stages,
             stage_stride_bytes,
-            groups,
             facts,
         )
         .expect("planned tcgen05 weight-only trailer fits SMEM");
-        let ep_off = ring_bytes + ep_rel;
-        let full_bars_off = ring_bytes + mbar_rel;
+        let ep_off = ring_bytes + resolved.ep_rel;
+        let full_bars_off = ring_bytes + resolved.mbar_rel;
         let empty_bars_off = full_bars_off + plan.stages * 8;
         let tfull_bars_off = empty_bars_off + plan.stages * 8;
         let tempty_bars_off = tfull_bars_off + WEIGHT_ONLY_TMEM_TURNS * 8;
         let taddr_off = tempty_bars_off + WEIGHT_ONLY_TMEM_TURNS * 8;
-        let prefix_off = ring_bytes + prefix_rel;
-        let gath_off = ring_bytes + gath_rel;
-        let base_smem = ring_bytes + trailer_bytes;
+        let prefix_off = ring_bytes + resolved.prefix_rel;
+        let gath_off = ring_bytes + resolved.gath_rel;
+        let base_smem = ring_bytes + resolved.trailer_bytes;
         let packed_off = base_smem;
-        let smem_bytes = base_smem + packed_ring_bytes;
+        let smem_bytes = base_smem + resolved.packed_ring_bytes;
         debug_assert_eq!(smem_bytes, plan.smem_bytes);
         Self {
             tile_m: plan.tile_m,
             tile_n: plan.tile_n,
             tile_k: plan.tile_k,
             stages: plan.stages,
-            groups,
+            groups: req.groups,
             swizzle,
             atom_bytes,
             w_off,
             x_off,
             stage_stride_bytes,
             ep_off,
-            ep_rows,
+            ep_rows: resolved.ep_rows,
             full_bars_off,
             empty_bars_off,
             tfull_bars_off,
@@ -175,8 +158,8 @@ impl WeightOnlyCuteLayout {
             prefix_off,
             gath_off,
             packed_off,
-            packed_stages,
-            packed_slot_bytes,
+            packed_stages: resolved.packed_stages,
+            packed_slot_bytes: resolved.packed_slot_bytes,
             smem_bytes,
             tmem_turns: WEIGHT_ONLY_TMEM_TURNS,
             tmem_columns: plan.tmem_columns,
@@ -458,12 +441,7 @@ fn emit_role_tile_exit(body: &mut Vec<String>, role: &str, active_ctas: u32) {
     body.push(format!("bra L_{role}_PTILE;"));
 }
 
-/// Weight-only Blackwell `tcgen05` loader+decoder thread count (shared by `weight_only.rs` and `cost.rs`).
-pub(crate) const fn weight_only_copier_threads(threads_per_block: u32) -> u32 {
-    threads_per_block.saturating_sub(192)
-}
-
-/// Emits wrap-free ceiling tile counts `%r_tn = ceil(%r_ldo / out_tile_n)` and `%r_kt = ceil(%r_K / tile_k)`.
+/// Emits wrap-free `u32` tile counts `%r_tn = ceil(%r_ldo / out_tile_n)` and `%r_kt = ceil(%r_K / tile_k)`.
 pub(crate) fn emit_wo_tile_counts(body: &mut Vec<String>, out_tile_n: u32, tile_k: u32) {
     emit_pos_ceil_div_u32(body, "%r_tn", "%r_ldo", out_tile_n);
     emit_pos_ceil_div_u32(body, "%r_kt", "%r_K", tile_k);
@@ -498,7 +476,7 @@ pub(crate) fn build_tcgen05_weight_only(
     let is_gated = req.epilogue.is_gated_packed();
     let parted = spec.b_parts == 2;
     let is_bf16 = matches!(req.dtype, MmaDType::Bf16);
-    let layout = WeightOnlyCuteLayout::from_plan(plan, req.scale_mode, req.k, req.dtype, req.groups, facts);
+    let layout = WeightOnlyCuteLayout::from_plan(req, plan, facts);
     let tile_m = layout.tile_m;
     let tile_n = layout.tile_n;
     let tile_k = layout.tile_k;
@@ -520,7 +498,7 @@ pub(crate) fn build_tcgen05_weight_only(
         layout.smem_bytes,
         plan.threads_per_block,
     );
-    let w_warps = weight_only_copier_threads(plan.threads_per_block) / 32;
+    let w_warps = (plan.threads_per_block - 192) / 32;
     let full_arrivals = 32 + w_warps * 32;
 
     let mut body = Vec::with_capacity(1024);

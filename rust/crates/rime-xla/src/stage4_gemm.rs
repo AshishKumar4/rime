@@ -2919,8 +2919,8 @@ mod tests {
             );
         }
         // Verify the 3 B300 TMA-count cases matching `ptxas_xla_cert`:
-        // saturated KN unsplit (pinned tile_m=256) -> 3 TMA, tiny 256^3 bias+residual -> 2 TMA,
-        // tiny 256^3 MXFP8 -> 2 TMA (and 128x64 pinned MXFP8 -> 3 TMA).
+        // saturated KN unsplit (pinned tile_m=256) -> 3 TMA, 256^3 bias+residual -> 3 TMA
+        // (BF16 B128 64-col TMA store epilogue), tiny 256^3 MXFP8 -> 2 TMA (and 128x64 pinned MXFP8 -> 3 TMA).
         let (_, kn_res) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             b300,
@@ -2947,7 +2947,7 @@ mod tests {
             vec![("epilogue".into(), AttrValue::Str("bias_residual_add".into()))],
             false,
         );
-        assert_eq!(br_res.tma_descriptors.len(), 2);
+        assert_eq!(br_res.tma_descriptors.len(), 3);
         let mx_ops = vec![
             tensor(Dtype::F8E4M3Fn, &[256, 256], false),
             tensor(Dtype::F8E4M3Fn, &[256, 256], false),
@@ -3179,10 +3179,12 @@ mod tests {
             false,
         );
         assert!(gmm.entry_symbol.contains("rime_gmm_bf16"));
-        // Upgraded Blackwell `gmm` (`GatheredRows`) loads W[G, N, K] via rank-3 hardware TMA!
-        assert_eq!(gmm.tma_descriptors.len(), 1);
-        assert_eq!(gmm.tma_descriptors[0].rank, 3);
-        assert_eq!(gmm.tma_descriptors[0].buffer_index, 1);
+        // Upgraded Blackwell `gmm` (`GatheredRows`) loads A via 2D `tile::gather4` TMA and W[G, N, K] via rank-3 TMA!
+        assert_eq!(gmm.tma_descriptors.len(), 2);
+        assert_eq!(gmm.tma_descriptors[0].rank, 2);
+        assert_eq!(gmm.tma_descriptors[0].buffer_index, 0);
+        assert_eq!(gmm.tma_descriptors[1].rank, 3);
+        assert_eq!(gmm.tma_descriptors[1].buffer_index, 1);
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(8)));
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(384)));
 
@@ -3205,7 +3207,10 @@ mod tests {
             b300,
             tgmm_ops.clone(),
             vec![tensor(Dtype::F32, &[4, 128, 128], false)],
-            vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("requested_splits".into(), AttrValue::I64(32)),
+            ],
             false,
         );
         let dec_tgmm_f32 = Stage4GemmPlan::decode(&tgmm_f32_plan.backend_config).unwrap();
@@ -3230,6 +3235,7 @@ mod tests {
             vec![
                 ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
                 ("accumulate".into(), AttrValue::Bool(true)),
+                ("requested_splits".into(), AttrValue::I64(32)),
             ],
             false,
         );
@@ -3329,12 +3335,17 @@ mod tests {
             assert!(tgmm_both.arg_bindings.contains(&KernelArgBinding::ScalarU32(rows)), "{rows}");
         }
 
+        // BF16 `requested_splits=1` -> single-launch `sp1` overwrite directly into `[4, 128, 128]`;
+        // unpinned deep-M BF16 and explicit `requested_splits=4` compile as 2-launch `Sums + Finish`.
         let (tgmm_bf16_plan, tgmm_bf16_launches) = plan_and_compile_launches(
             COMPOSITE_GROUPED_TGMM,
             b300,
             tgmm_ops.clone(),
             vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
-            vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("requested_splits".into(), AttrValue::I64(1)),
+            ],
             false,
         );
         let dec_tgmm_bf16 = Stage4GemmPlan::decode(&tgmm_bf16_plan.backend_config).unwrap();
@@ -3356,6 +3367,33 @@ mod tests {
         );
         assert!(tgmm_bf16_sp1.entry_symbol.starts_with("rime_tgmm_bf16_"));
         assert!(tgmm_bf16_sp1.zeroed_output_indices.is_empty());
+
+        let (_, tgmm_bf16_auto_launches) = plan_and_compile_launches(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            tgmm_ops.clone(),
+            vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
+            vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            false,
+        );
+        assert_eq!(tgmm_bf16_auto_launches.len(), 2);
+
+        let (tgmm_bf16_sp4_plan, tgmm_bf16_sp4_launches) = plan_and_compile_launches(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            tgmm_ops.clone(),
+            vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("requested_splits".into(), AttrValue::I64(4)),
+            ],
+            false,
+        );
+        let dec_tgmm_bf16_sp4 = Stage4GemmPlan::decode(&tgmm_bf16_sp4_plan.backend_config).unwrap();
+        assert_eq!(dec_tgmm_bf16_sp4.req.output_dtype, GemmOutputDType::Bf16);
+        assert_eq!(tgmm_bf16_sp4_launches.len(), 2, "multi-split BF16 TGMM compiles as Sums->Finish pair");
+        assert!(tgmm_bf16_sp4_launches[0].entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert!(tgmm_bf16_sp4_launches[1].entry_symbol.contains("finish"));
 
         // Skinny BLOCK_M=16 weight-only MXFP8 grouped_gmm (`scale_mode="mxfp8_w"`).
         let (wmx_plan, wmx) = plan_and_compile(
@@ -3452,7 +3490,7 @@ mod tests {
 
         // Raw U8 two-result pair disambiguates MXFP8 (`[M, N]`) vs packed NVFP4 (`[M, N/2]`),
         // declining cleanly on unrecognized widths rather than misclassifying MXFP8 as NVFP4.
-        let (u8_mxfp8_plan, _) = plan_and_compile(
+        let (u8_mxfp8_plan, u8_mxfp8_launches) = plan_and_compile_launches(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -3466,6 +3504,7 @@ mod tests {
             Vec::new(),
             false,
         );
+        assert!(!u8_mxfp8_launches.is_empty());
         assert_eq!(
             Stage4GemmPlan::decode(&u8_mxfp8_plan.backend_config)
                 .unwrap()
