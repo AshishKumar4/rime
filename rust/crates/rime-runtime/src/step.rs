@@ -909,8 +909,11 @@ impl Step {
             let dtype = [BufferDType::U8, BufferDType::U16, BufferDType::U32, BufferDType::U64][(kind & 3) as usize];
             self.require_alignment(slot, dtype)?;
         }
-        // The result holds the output where no rows land, and the others write theirs into it.
-        let received = self.receiver(slots[5]);
+        // Remote ranks write directly into a peer-published fixed address, so multi-rank sends
+        // stage into runtime-owned memory when `result` can relocate. Local sends (`among.is_none()`,
+        // including `land_rows` and single-rank `ragged_all_to_all`) patch `result` directly on
+        // every replay and write straight into `slots[5]`.
+        let received = if among.is_some() { self.receiver(slots[5]) } else { slots[5] };
         self.deliver(slots[1], received);
         let mut accesses = vec![read(slots[0]), read(slots[2]), read(slots[3]), read(slots[4]), update(received)];
         // Its devices wait for each other, as in a collective, so it comes in their order.

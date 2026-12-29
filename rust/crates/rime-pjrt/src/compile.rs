@@ -10,7 +10,7 @@
 
 mod stacks;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -60,6 +60,8 @@ pub struct Target {
     pub peers: BTreeSet<(i64, i64)>,
     /// Bytes of memory that a program can have on each, with its arguments and results. `None` where nobody has to care.
     pub memory: Option<u64>,
+    /// Per-global-device available memory budget in bytes (falls back to `memory` when absent).
+    pub device_memory: BTreeMap<i64, u64>,
     /// What its compiles found of Rime's kernels, which the next compile for it takes again; not what it is.
     pub kernels: Kernels,
 }
@@ -291,8 +293,47 @@ impl Target {
             topology,
             peers,
             memory,
+            device_memory: BTreeMap::new(),
             kernels: Kernels::default(),
         })
+    }
+
+    /// Available memory budget for one global device id, falling back to `self.memory`.
+    pub(crate) fn memory_of(&self, device: i64) -> Option<u64> {
+        self.device_memory.get(&device).copied().or(self.memory)
+    }
+
+    /// The global devices assigned to a program with `partitions` partitions under `requested`.
+    pub(crate) fn assigned_devices<'a>(&'a self, partitions: u32, requested: &'a [i64]) -> &'a [i64] {
+        if requested.is_empty() {
+            &self.devices[..self.devices.len().min(partitions as usize)]
+        } else {
+            requested
+        }
+    }
+
+    /// Minimum memory budget across `assigned` global device ids and the limiting local device
+    /// ordinal (or `-1` if no local assigned device attains the global minimum).
+    pub(crate) fn memory_for(&self, assigned: &[i64]) -> (Option<u64>, i64) {
+        let mut limit: Option<u64> = None;
+        let mut limiting_local: Option<(u64, i64)> = None;
+        for &id in assigned {
+            let Some(bytes) = self.memory_of(id) else {
+                continue;
+            };
+            limit = Some(limit.map_or(bytes, |cur| cur.min(bytes)));
+            if let Ok(ord) = self.topology.local(id) {
+                let ord = ord as i64;
+                if limiting_local.is_none_or(|(best, best_ord)| bytes < best || (bytes == best && ord < best_ord)) {
+                    limiting_local = Some((bytes, ord));
+                }
+            }
+        }
+        let limit = limit.or(self.memory);
+        let ordinal = limiting_local
+            .filter(|&(bytes, _)| Some(bytes) == limit)
+            .map_or(-1, |(_, ord)| ord);
+        (limit, ordinal)
     }
 
     /// All ranks in a direct group must be able to address each
@@ -491,24 +532,17 @@ pub enum Until {
 /// Compiles `program` for `target`.
 pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
     fit(&program, options)?;
-    let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
+    let assigned = target.assigned_devices(program.partitions, &options.devices);
+    let (limit, device_ordinal) = target.memory_for(assigned);
+    let fits = |compiled: &Compiled| limit.is_none_or(|most| compiled.bytes() <= most);
     let mut least: Option<u64> = None;
     let found = each_way(&program, options, target, &mut |compiled| {
         least = Some(least.map_or(compiled.bytes(), |least| least.min(compiled.bytes())));
         fits(&compiled).then_some(compiled)
     })?;
     // What does not fit fails where it is compiled, as it would where it ran, and says by how much.
-    let (least, most) = (least.unwrap_or_default(), target.memory.unwrap_or_default());
+    let (least, most) = (least.unwrap_or_default(), limit.unwrap_or_default());
     found.ok_or_else(|| {
-        let assigned = if options.devices.is_empty() {
-            &target.devices[..target.devices.len().min(program.partitions as usize)]
-        } else {
-            &options.devices[..]
-        };
-        let device_ordinal = assigned
-            .iter()
-            .find_map(|&id| target.topology.local(id).ok().map(|ord| ord as i64))
-            .unwrap_or(-1);
         Error::exhausted_memory(
             format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"),
             device_ordinal,
@@ -557,8 +591,14 @@ fn each_way(
     take: &mut dyn FnMut(Compiled) -> Option<Compiled>,
 ) -> Result<Option<Compiled>, Error> {
     let fingerprint = to_hex(&fingerprint(program, options, target));
-    let ordered = (!options.devices.is_empty()).then(|| Target { devices: options.devices.clone(), ..target.clone() });
-    let target = ordered.as_ref().unwrap_or(target);
+    let assigned = target.assigned_devices(program.partitions, &options.devices);
+    let (limit, _) = target.memory_for(assigned);
+    let narrowed = (assigned != target.devices.as_slice() || limit != target.memory).then(|| Target {
+        devices: assigned.to_vec(),
+        memory: limit,
+        ..target.clone()
+    });
+    let target = narrowed.as_ref().unwrap_or(target);
     for hoist in [true, false] {
         let local = partition(program, options, target, hoist)?;
         let hoists = local.hoists;
@@ -770,8 +810,16 @@ impl Placer<'_> {
             let Some(nth) = made.filter(|_| there && !self.of.contains_key(&value)) else {
                 break;
             };
-            let exchanged = matches!(frame.work[nth].doing, Doing::Exchange(_) | Doing::Agreed { .. });
-            if exchanged && self.is_given(tensor) {
+            let fixed_result = match &frame.work[nth].doing {
+                Doing::Agreed { .. } => true,
+                Doing::Exchange(what) if what.kind == Kind::RaggedAllToAll => {
+                    what.groups.iter().any(|group| group.len() > 1)
+                        && self.target.connected(&self.target.devices, what)
+                }
+                Doing::Exchange(_) => true,
+                _ => false,
+            };
+            if fixed_result && self.is_given(tensor) {
                 break;
             }
             if let Some(old) = old

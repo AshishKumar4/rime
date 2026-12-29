@@ -297,11 +297,17 @@ impl Cuda {
         }
         // The actual available memory after each primary context was opened.
         let memory = devices.iter().map(|device| device.limit).min();
+        let device_memory = devices
+            .iter()
+            .enumerate()
+            .map(|(ordinal, device)| (ordinal as i64, device.limit))
+            .collect();
         let mut target = Target {
             device: Some(first),
             model: devices[0].kind.clone(),
             devices: (0..count as i64).collect(),
             memory,
+            device_memory,
             ..Target::default()
         };
         for (src, from) in devices.iter().enumerate() {
@@ -349,7 +355,7 @@ impl Backend for Cuda {
         let device = self.device(device)?;
         let ws = device.gpu.workspace_memory();
         let held = device.gpu.pool_held().map_err(failed)?;
-        let limit = self.target.memory.unwrap_or(device.limit);
+        let limit = device.limit;
         let pool = Some((held.reserved, held.reserved_most));
         let reserved =
             (device.gpu.has_shared_workspace() || ws.peak_mapped > 0).then_some((ws.mapped, ws.peak_mapped));

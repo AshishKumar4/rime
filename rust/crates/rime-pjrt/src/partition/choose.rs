@@ -124,6 +124,9 @@ pub(super) struct Site {
 struct Flow {
     from: (usize, Held),
     to: (usize, Held),
+    /// Whether the resharding exchange may execute in `from`'s defining scope (`true`) or must
+    /// run in `to`'s own scope after a barrier (`false`).
+    hoistable: bool,
 }
 
 impl Class {
@@ -361,7 +364,12 @@ impl Layout {
 
     fn flow(&mut self, from: usize, to: usize) {
         let none = Held::whole(self.classes[from].shape.dims.len());
-        self.flows.push(Flow { from: (from, none.clone()), to: (to, none) });
+        self.flows.push(Flow { from: (from, none.clone()), to: (to, none), hoistable: true });
+    }
+
+    fn fenced_flow(&mut self, from: usize, to: usize) {
+        let none = Held::whole(self.classes[from].shape.dims.len());
+        self.flows.push(Flow { from: (from, none.clone()), to: (to, none), hoistable: false });
     }
 
     /// A native SPMD tensor is a different logical value on ranks
@@ -473,7 +481,7 @@ impl Layout {
             }
         }
         // What a device has of its own on one side is a part of the tensor on the other.
-        for Flow { from: (from, before), to: (to, after) } in &self.flows {
+        for Flow { from: (from, before), to: (to, after), .. } in &self.flows {
             for (class, own) in [(*to, before), (*from, after)] {
                 let dims = own.dims.iter().enumerate();
                 open.extend(dims.flat_map(|(dim, axes)| axes.iter().map(move |axis| (class, At::Dim(dim), *axis))));
@@ -739,8 +747,12 @@ impl Layout {
             }
             overs.push(all);
         }
-        for Flow { from: (from, before), to: (to, after) } in &self.flows {
-            let times = self.classes[*from].times.min(self.classes[*to].times);
+        for Flow { from: (from, before), to: (to, after), hoistable } in &self.flows {
+            let times = if *hoistable {
+                self.classes[*from].times.min(self.classes[*to].times)
+            } else {
+                self.classes[*to].times
+            };
             let bytes = self.classes[*from].shape.bytes() as f64 * costs.grid.count(&before.dims.concat()) as f64;
             let cost = |a: usize, b: usize| {
                 times * costs.exchange(bytes, &held[*from][a].inside(before), &held[*to][b].inside(after))
@@ -926,10 +938,11 @@ impl Reader<'_> {
                 Op::Barrier => {
                     // A scheduling fence carries each operand independently with its own sharding
                     // and unreduced shares, avoiding the single-factor-per-axis site constraint.
+                    // Any resharding runs after the barrier in its own scope, never hoisted ahead.
                     for (&operand, &result) in node.operands.iter().zip(&node.results) {
                         let from = layout.class(program, operand, barred, times);
                         let to = layout.class(program, result, barred, times);
-                        layout.flow(from, to);
+                        layout.fenced_flow(from, to);
                     }
                 }
                 Op::Manual { body, inputs, outputs, manual } => {
@@ -942,7 +955,7 @@ impl Reader<'_> {
                         let to = layout.class(program, *arg, &inner, times);
                         layout.give(to, sharding, self.grid, manual)?;
                         let none = Held::whole(sharding.dims.len());
-                        layout.flows.push(Flow { from: (from, none), to: (to, given(sharding)) });
+                        layout.flows.push(Flow { from: (from, none), to: (to, given(sharding)), hoistable: true });
                     }
                     self.body(layout, *body, &inner, times)?;
                     for ((value, result), sharding) in results.iter().zip(&node.results).zip(outputs) {
@@ -954,7 +967,7 @@ impl Reader<'_> {
                         layout.flow(from, said);
                         layout.said.entry(*result).or_insert(said);
                         let none = Held::whole(sharding.dims.len());
-                        layout.flows.push(Flow { from: (said, given(sharding)), to: (to, none) });
+                        layout.flows.push(Flow { from: (said, given(sharding)), to: (to, none), hoistable: true });
                     }
                 }
                 _ => self.site(layout, (of, nth), node, barred, times),

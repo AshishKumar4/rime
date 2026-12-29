@@ -33,7 +33,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 /// What the bytes say they are.
 const DOMAIN: &str = "rime.pjrt.executable";
 const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
-const TOPOLOGY_FORMAT: u32 = 1;
+const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
 const FORMAT: u32 = 20;
@@ -200,6 +200,8 @@ pub(crate) fn write_topology(
     let peers: Vec<(i64, i64)> = target.peers.iter().copied().collect();
     list(&peers, &mut out)?;
     target.memory.put(&mut out)?;
+    let device_memory: Vec<(i64, u64)> = target.device_memory.iter().map(|(&k, &v)| (k, v)).collect();
+    list(&device_memory, &mut out)?;
     Ok(out.bytes)
 }
 
@@ -229,6 +231,7 @@ pub(crate) fn read_topology(bytes: &[u8]) -> Result<(String, String, crate::comp
     let owners: Vec<crate::cluster::Location> = from.field("owners")?;
     let peers: Vec<(i64, i64)> = from.field("peers")?;
     let memory: Option<u64> = from.field("memory")?;
+    let device_memory: Vec<(i64, u64)> = from.field("device_memory")?;
     if from.at != bytes.len() {
         return Err(Error::invalid(format!("{} bytes follow the serialized topology", bytes.len() - from.at)));
     }
@@ -239,6 +242,7 @@ pub(crate) fn read_topology(bytes: &[u8]) -> Result<(String, String, crate::comp
         topology: crate::cluster::Topology::with_owners(process, owners),
         peers: peers.into_iter().collect(),
         memory,
+        device_memory: device_memory.into_iter().collect(),
         kernels: crate::kernel::Kernels::default(),
     };
     Ok((name, platform_version, target))
@@ -602,7 +606,7 @@ variants!(ArchSuffix { 0 => Base, 1 => Accelerated });
 use crate::cluster::{Answer, Location, Node as Process, Question};
 use crate::exchange::Message;
 fields!(Location { process, ordinal, partition });
-fields!(Process { process, partition, count, model, device, memory, links, build, host, namespace, addresses });
+fields!(Process { process, partition, count, model, device, memory, device_memory, links, build, host, namespace, addresses });
 fields!(Question { session, owners, ticket, rank, message });
 fields!(Answer { ticket, values, error, lost });
 variants!(Message {

@@ -346,7 +346,7 @@ impl TopologyHandle {
                 .topology
                 .location(id)
                 .ok_or_else(|| Error::invalid(format!("no device {id}")))?;
-            let (capability, attrs) = device_attributes_for(&target, location);
+            let (capability, attrs) = device_attributes_for(&target, id, location);
             let device = DeviceHandle {
                 client: None,
                 id,
@@ -410,11 +410,11 @@ fn named_attr(
 }
 
 /// Builds the `PJRT_NamedValue` attribute list and backing capability string for one device.
-fn device_attributes_for(target: &Target, location: Location) -> (String, Vec<PJRT_NamedValue>) {
+fn device_attributes_for(target: &Target, device_id: i64, location: Location) -> (String, Vec<PJRT_NamedValue>) {
     let dev = target.device.as_ref();
     let capability = dev.map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
     let mut attrs = attributes(dev, &capability);
-    if let Some(bytes) = target.memory.filter(|&b| b > 0).and_then(|b| i64::try_from(b).ok()) {
+    if let Some(bytes) = target.memory_of(device_id).filter(|&b| b > 0).and_then(|b| i64::try_from(b).ok()) {
         attrs.push(named_attr(
             "memory_bytes",
             PJRT_NamedValue_kInt64,
@@ -659,7 +659,7 @@ impl ClientHandle {
             });
             let text = format!("{}:{id}", handle.topology.name);
             let client = Arc::clone(&handle.client);
-            let (capability, attributes) = device_attributes_for(handle.client.backend().target(), location);
+            let (capability, attributes) = device_attributes_for(handle.client.backend().target(), *id, location);
             let device = DeviceHandle {
                 client: Some(client),
                 id: *id,
