@@ -4021,11 +4021,12 @@ private theorem derive_blackwell_dc_tile_cluster_spec
             · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
           · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
     rintro ⟨facts1, mcast_4_ok⟩ ⟨hfacts1, hm4⟩
-    dsimp only at hfacts1 hm4 ⊢
+    dsimp only at hfacts1 hm4
     subst hfacts1
+    show (if mcast_4_ok = true then _ else _) ⦃ _ ⦄
     cases mcast_4_ok
-    · rw [ite_eq_right Bool.false_ne_true]; exact (WP.spec_ok _).mpr trivial
-    · rw [ite_eq_left rfl]
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]
       exact hfinish 2#u32 4#u32 (Or.inr rfl) (by decide) (by decide) (fun h => absurd (hm4 rfl) h)
   rw [ite_eq_right hrc4]
   by_cases hrc2 : requested_cluster = 2#u32
