@@ -8737,10 +8737,11 @@ mod tests {
         use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
 
         // 1. `MhcStreamMix` forward (`emit_squares=true`) with misaligned pointer fallback (`BufFrom(0, 4)`)
-        //    on cancellation values `[64.0, 2^-10, 1.0, 0.0]` (`squares = [4096, 2^-20, 1, 0]`):
-        //    sequential lane order gives `(((4096 + 2^-20) + 1) + 0) == 4097.0` (2^-20 lost at 4096),
-        //    whereas unaligned scalar-per-thread butterfly would differ; aligned (v4) and misaligned must
-        //    both stay safe (zero misaligned access) and produce bit-exact identical outputs and squares.
+        //    on cancellation values `[64.0, 1/64, 1/64, 1/64]` (`squares = [4096, 2^-12, 2^-12, 2^-12]`,
+        //    stream 1 all zero): sequential lane RN stays at `4096.0` (each `+ 2^-12` is an exact tie
+        //    to even at `ULP(4096) = 2^-11`), whereas the old 1-lane-per-thread butterfly pairs
+        //    `(4096 + 2^-12) + (2^-12 + 2^-12) == 4096 + 2^-11`. Both aligned (`v4`) and misaligned
+        //    must stay safe (zero misaligned access) and produce bit-exact `4096.0`.
         let (rows, cols, streams) = (2usize, 4usize, 2usize);
         let mix_spec = MhcStreamMixSpec {
             target_sm: TargetSm::Sm103a,
@@ -8761,7 +8762,7 @@ mod tests {
         .unwrap();
         // Identity mix M = I, rate = 0 => out == lanes.
         let lanes: Vec<f32> = vec![
-            64.0, 2.0f32.powi(-10), 1.0, 0.0,
+            64.0, 1.0 / 64.0, 1.0 / 64.0, 1.0 / 64.0,
             0.0, 0.0, 0.0, 0.0,
             0.25, -0.5, 0.75, 1.0,
             -0.25, 0.5, -0.75, -1.0,
@@ -8807,7 +8808,7 @@ mod tests {
         assert_eq!(out_al, out_mb, "mhc_stream_mix misaligned p_branch output mismatch");
         assert_eq!(sq_al, sq_mi, "mhc_stream_mix misaligned p_lanes squares order drift");
         assert_eq!(sq_al, sq_mb, "mhc_stream_mix misaligned p_branch squares order drift");
-        assert_eq!(sq_al[0], 4097.0f32, "expected exact sequential square sum 4097.0 on row 0");
+        assert_eq!(sq_al[0], 4096.0f32, "expected exact sequential square sum 4096.0 (vs butterfly 4096+2^-11) on row 0");
 
         // 1b. Non-multiple width (`cols = 5`, `S = 2`, `emit_squares = true`): stream 0 starts
         //     16-byte aligned (coalesced v4 store on cols 0..4 + scalar tail at col 4) while stream 1
