@@ -2438,19 +2438,24 @@ mod tests {
             }
         }
 
-        // Also cover BF16 linear (multi-tile `L_TC_LOOP` with `grid.y = 1` over 64x64) and F16
-        // mixed tiled/linear + `has_live=true` (128x128) against single-orientation emitters.
+        // Also cover non-square BF16 linear (`64x96`, `ntr=2 != ntc=3`, multi-tile `L_TC_LOOP`
+        // with `grid.y = 1` and distinct per-(row,col)-block power-of-two scales to catch any
+        // swapped strides or misordered scales) and F16 mixed tiled/linear + `has_live=true`.
         for &(io_dt, rows, cols, gy, tiled_r, tiled_c, live_opt) in &[
-            (ReductionIoDType::Bf16, 64usize, 64usize, 1u32, false, false, None),
+            (ReductionIoDType::Bf16, 64usize, 96usize, 1u32, false, false, None),
             (ReductionIoDType::F16, 128, 128, 4, true, false, Some(73i32)),
         ] {
             let vals: Vec<f32> = (0..rows * cols)
                 .map(|i| {
-                    let v = (((i * 29 + 7) % 89) as f32 - 44.0) * 0.0625;
+                    let ri = i / cols;
+                    let ci = i % cols;
+                    let blk_scale = 2.0f32.powi((((ri / 32) * 3 + (ci / 32)) % 6) as i32 - 2);
+                    let row_scale = 2.0f32.powi((ri % 4) as i32 - 1);
+                    let base = ((((i * 29 + 7) % 89) as f32 - 44.0) * 0.0625) * blk_scale * row_scale;
                     match io_dt {
-                        ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
-                        ReductionIoDType::F16 => f16_to_f32(f32_to_f16(v)),
-                        ReductionIoDType::F32 => v,
+                        ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(base)),
+                        ReductionIoDType::F16 => f16_to_f32(f32_to_f16(base)),
+                        ReductionIoDType::F32 => base,
                     }
                 })
                 .collect();
