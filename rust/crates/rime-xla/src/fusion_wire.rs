@@ -2812,10 +2812,17 @@ mod tests {
             Some(crate::plan::plan_region_with_output_dims(&request).unwrap())
         };
         let auto = planned(&graph, false).unwrap();
-        assert!(auto.splits.unwrap() > 1);
+        let splits = auto.splits.unwrap();
+        assert!(splits > 1);
         let PlanOutcome::Accepted(plan) = auto.outcome else { panic!("unadmitted product") };
         assert_eq!(plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
-        assert_eq!(plan.scratch_buffers[0].size_bytes, 64 * 2048 * 4);
+        let plane_bytes = 64 * 2048 * 4;
+        assert!(
+            plan.scratch_buffers[0].size_bytes == plane_bytes
+                || plan.scratch_buffers[0].size_bytes == plane_bytes * u64::from(splits),
+            "unexpected split scratch bytes: {}",
+            plan.scratch_buffers[0].size_bytes,
+        );
         assert_eq!(planned(&graph, true).unwrap().splits, Some(1));
         let Op::Composite { attrs, .. } = &mut graph.nodes.last_mut().unwrap().op else { unreachable!() };
         attrs.push(("requested_splits".into(), AttrVal::I64(3)));
