@@ -1786,29 +1786,26 @@ pub(crate) fn fragment_read_scaled_e2m1(
     }
 }
 
-/// How many half-steps (`1` or `2`) of one fragment row share a single held-node evaluation
-/// (`read.hooked.hold` + `emit_scaled_e2m1_scale`) in [`emit_read_fragment`] (shared with `cost.rs`).
+/// Whether a fixed-step fragment row of `halves_per_row` half-steps shares one held-node
+/// evaluation (`read.hooked.hold` + `emit_scaled_e2m1_scale`) across all halves belonging to
+/// the same packing group (shared by [`emit_read_fragment`] and `cost.rs`).
 pub(crate) fn fragment_read_group_hoist(
     stored: Stored,
     placed: MmaDType,
-    tile_k: u32,
-    program: &Program,
+    fixed: bool,
+    halves_per_row: u32,
+    hooked: &Hooked<'_>,
     held: &[bool],
-) -> u32 {
-    let per_reg = 4 / element_bytes(placed);
-    let half = 4 * per_reg;
+) -> bool {
+    let half = 4 * (4 / element_bytes(placed));
+    let span = halves_per_row * half;
     match stored {
-        Stored::Packed(packing)
-            if fragment_read_is_fixed(stored, placed, tile_k)
-                && packing.group >= 2 * half
-                && packing.group.is_multiple_of(2 * half)
-                && Hooked::of(program, Role::A)
-                    .held(Run { along: Coordinate::Col, length: packing.group as u16 })
-                    == held =>
-        {
-            2
+        Stored::Packed(packing) if fixed && halves_per_row > 1 => {
+            packing.group >= span
+                && packing.group.is_multiple_of(span)
+                && hooked.held(Run { along: Coordinate::Col, length: packing.group as u16 }) == held
         }
-        _ => 1,
+        _ => false,
     }
 }
 
@@ -1881,14 +1878,8 @@ pub(crate) fn emit_read_fragment(
         body.push(format!("selp.u32 %r_fr_in{j}, 1, 0, %p_r_in;"));
     }
     let halves_per_row = (regs.len() as u32) / fragment_rows;
-    let group_hoist = match read.stored {
-        Stored::Packed(packing) if fixed => {
-            packing.group >= halves_per_row * half
-                && packing.group.is_multiple_of(halves_per_row * half)
-                && read.hooked.held(Run { along: Coordinate::Col, length: packing.group as u16 }) == held
-        }
-        _ => false,
-    };
+    let group_hoist =
+        fragment_read_group_hoist(read.stored, placed, fixed, halves_per_row, &read.hooked, &held);
     for j in 0..fragment_rows {
         body.push(format!("mov.u32 %r_lr, %r_fr_row{j};"));
         body.push(format!("setp.ne.u32 %p_r_in, %r_fr_in{j}, 0;"));
@@ -2588,7 +2579,7 @@ pub(crate) fn test_nvfp4_read_program(
     group_cols: u16,
     grouped: bool,
     const_scale: Option<f32>,
-    div_256: bool,
+    scale_mul: Option<f32>,
 ) -> Program {
     use crate::codegen::hooks::{Axis, Bits, Builder, Compare, Convert, Dtype, Index, Kind};
     let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
@@ -2627,11 +2618,12 @@ pub(crate) fn test_nvfp4_read_program(
                 )
                 .unwrap();
             let raw = b.read(s).unwrap();
-            if div_256 {
-                let inv = b.constant(1.0 / 256.0).unwrap();
-                b.binary(Binary::Mul, raw, inv).unwrap()
-            } else {
-                raw
+            match scale_mul {
+                Some(by) => {
+                    let k = b.constant(by).unwrap();
+                    b.binary(Binary::Mul, raw, k).unwrap()
+                }
+                None => raw,
             }
         }
     };
@@ -3104,7 +3096,7 @@ mod tests {
             -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
         ];
         for scale_val in [1.0f32, 256.0f32] {
-            let prog = test_nvfp4_read_program(16, false, Some(scale_val), false);
+            let prog = test_nvfp4_read_program(16, false, Some(scale_val), None);
             let bytes = packed(interleaved);
             let tile_k = 64u32;
             let rows = 64u32;

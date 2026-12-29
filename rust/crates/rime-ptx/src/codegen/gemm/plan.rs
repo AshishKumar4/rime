@@ -2343,10 +2343,9 @@ fn derive_plan_splits_and_ctas(
 ) -> Result<(u32, u32), GemmPlanError> {
     let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
     let may_split = gemm_splits_k(req, exec_family);
-    let pays = may_split && (req.kind.is_tgmm() || k_tiles >= 2);
     let splits = if req.requested_splits > 0 {
         req.requested_splits
-    } else if pays {
+    } else if may_split {
         // Each group has its own share of the rows a `tgmm` sums over.
         let steps = if req.groups > 1 { (k_tiles - 1) / req.groups + 1 } else { k_tiles };
         let wave = blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas);

@@ -483,39 +483,8 @@ mod tests {
     /// `nvfp4_natural`'s weights, each scale times `by` where given (Dew's decoded values, which owe 2^8):
     /// `e2m1(code) * (scale * by)`.
     fn nvfp4_scaled(grouped: bool, by: Option<f32>) -> (Packing, crate::codegen::hooks::Program) {
-        use crate::codegen::hooks::{Axis, Binary, Bits, Builder, Compare, Convert, Dtype, Index, Kind};
-        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
-        let code = b.lane(0).unwrap();
-        let [one, seven, eight, twenty_two, twenty_three, twenty_eight, bias, zero] =
-            [1, 7, 8, 22, 23, 28, 126, 0].map(|value| b.integer(value).unwrap());
-        let magnitude = b.bits(Bits::And, code, seven).unwrap();
-        let sign = b.bits(Bits::And, code, eight).unwrap();
-        let sign = b.bits(Bits::Shl, sign, twenty_eight).unwrap();
-        let exponent = b.bits(Bits::Shr, magnitude, one).unwrap();
-        let exponent = b.bits(Bits::Add, exponent, bias).unwrap();
-        let exponent = b.bits(Bits::Shl, exponent, twenty_three).unwrap();
-        let mantissa = b.bits(Bits::And, magnitude, one).unwrap();
-        let mantissa = b.bits(Bits::Shl, mantissa, twenty_two).unwrap();
-        let normal = b.bits(Bits::Or, exponent, mantissa).unwrap();
-        let is_zero = b.compare(Compare::Eq, magnitude, zero).unwrap();
-        let half = b.integer(0x3F00_0000).unwrap();
-        let small = b.select(is_zero, zero, half).unwrap();
-        let below = b.compare(Compare::Le, magnitude, one).unwrap();
-        let unsigned = b.select(below, small, normal).unwrap();
-        let bits = b.bits(Bits::Or, unsigned, sign).unwrap();
-        let value = b.convert(Convert::FromBits, bits).unwrap();
-        let scale = b.side(Dtype::F8E4M3, Index { group: grouped, row: Axis::EACH, col: Axis::Block(16) }).unwrap();
-        let scale = match by {
-            Some(by) => {
-                let by = b.constant(by).unwrap();
-                b.binary(Binary::Mul, scale, by).unwrap()
-            }
-            None => scale,
-        };
-        let scaled = b.binary(Binary::Mul, value, scale).unwrap();
-        b.output(scaled, Dtype::Bf16).unwrap();
         let packing = Packing { group: 16, words: 2, planes: [Some(Plane { bits: 4, words: 1, offset: 0 }), None] };
-        (packing, b.finish().unwrap())
+        (packing, super::staging::test_nvfp4_read_program(16, grouped, None, by))
     }
 
     /// `codes` (an E2M1 code a byte, rows of whole words' depths) packed as `nvfp4_natural` lays them.
@@ -17038,8 +17007,7 @@ mod tests {
         };
 
         // Canonical NVFP4 read hook (`g16 w2 p4.1.0`, E4M3 block scale per 16 depths).
-        let nvfp4_prog = super::staging::test_nvfp4_read_program(16, false, None, false);
-        let packing = Packing::parse("g16 w2 p4.1.0").unwrap();
+        let (packing, nvfp4_prog) = nvfp4_natural(false);
         let read_b = Read { stored: Stored::Packed(packing), program: &nvfp4_prog };
         let hooks = Hooks { b: Some(read_b), ..Hooks::default() };
         let e2m1_lut: [f32; 16] = [
@@ -17084,9 +17052,6 @@ mod tests {
             k: hk as u32,
             persistent: true,
             uses_pdl: false,
-            requested_tile_m: 64,
-            requested_tile_n: 64,
-            requested_tile_k: 64,
             ..base_stage4_req()
         };
         let hspec = Stage4GemmSpec {

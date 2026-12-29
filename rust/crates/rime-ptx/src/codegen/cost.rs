@@ -1787,13 +1787,17 @@ fn gemm_work(
                 stored
                     .zip(hook_read)
                     .map_or((None, 1u32), |(s, r)| {
-                        let held = Hooked::of(r.program, Role::A).held(Run {
+                        let hooked = Hooked::of(r.program, Role::A);
+                        let held = hooked.held(Run {
                             along: Coordinate::Col,
                             length: per_reg as u16,
                         });
+                        let hoist = u32::from(fragment_read_group_hoist(
+                            s, req.dtype, true, 2, &hooked, &held,
+                        )) + 1;
                         (
                             fragment_read_scaled_e2m1(s, req.dtype, plan.tile_k, r.program, &held),
-                            fragment_read_group_hoist(s, req.dtype, plan.tile_k, r.program, &held),
+                            hoist,
                         )
                     })
             } else {
@@ -10086,7 +10090,7 @@ mod tests {
     #[test]
     fn packed_read_pricing_keeps_weight_only_ahead_across_ampere_hopper_and_blackwell() {
         use crate::codegen::gemm::hooked::Packing;
-        use crate::codegen::hooks::{Axis, Bits, Builder, Compare, Convert, Index, Kind};
+        use crate::codegen::hooks::{Axis, Builder, Index};
 
         let a10 = NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm86).unwrap();
         let mxfp8_prog = {
@@ -10104,7 +10108,7 @@ mod tests {
             b.finish().unwrap()
         };
         let build_nvfp4_prog = |group: u16| {
-            crate::codegen::gemm::staging::test_nvfp4_read_program(group, true, None, true)
+            crate::codegen::gemm::staging::test_nvfp4_read_program(group, true, None, Some(1.0 / 256.0))
         };
         let nvfp4_prog = build_nvfp4_prog(16);
         let mxfp8_read = Read { stored: Stored::Elements(MmaDType::F8E4M3), program: &mxfp8_prog };
@@ -10525,7 +10529,7 @@ mod tests {
         //     `1024x512` at M=1..64) while plain dense BF16 at `k_tiles = 4` keeps `splits == 1`
         //     via CM02 split-vs-unsplit competition; A10 NVFP4 grouped prefill crosses over to
         //     decoded BF16 while decode stays in-place.
-        let dense_nv_prog = crate::codegen::gemm::staging::test_nvfp4_read_program(16, false, None, true);
+        let dense_nv_prog = crate::codegen::gemm::staging::test_nvfp4_read_program(16, false, None, Some(1.0 / 256.0));
         let dense_nv_read = Read { stored: Stored::Packed(nvfp4_packing), program: &dense_nv_prog };
         let dense_nv_hooks = Hooks { b: Some(dense_nv_read), ..Hooks::default() };
         for (m, n, k) in [(64u32, 768u32, 2048u32), (64, 512, 1024)] {
