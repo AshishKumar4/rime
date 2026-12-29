@@ -1582,15 +1582,21 @@ struct WasAEpilogueCfg {
     parted: bool,
 }
 
+/// Whether an epilogue hook program forces scalar stores in `emit_tcgen05_was_a_epilogue_and_tail`
+/// (any extra output or row-summed output).
+pub(crate) fn hook_blocks_was_a_vec16(program: Option<&crate::codegen::hooks::Program>) -> bool {
+    program.is_some_and(|p| p.outputs().len() > 1 || p.sums_rows())
+}
+
 /// Whether `emit_tcgen05_was_a_epilogue_and_tail` emits its 16-byte vectorized store path
 /// (subject to runtime output-stride alignment and full `out_tile_n` bounds).
 pub(crate) fn was_a_epilogue_supports_vec16(
     req: GemmPlanRequest,
     has_b_column_scales: bool,
-    inline_stores: bool,
+    blocks_vec16: bool,
 ) -> bool {
     let is_gated = req.epilogue.is_gated_packed();
-    !inline_stores
+    !blocks_vec16
         && !has_b_column_scales
         && !req.accumulate
         && (matches!(req.epilogue, GemmEpilogue::Plain) || is_gated)
@@ -1683,13 +1689,10 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     let ep_passes = tile_m / ep_rows;
     let ep_ptrs = (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr);
     let sums_rows = hooked.as_ref().is_some_and(|h| h.program.sums_rows());
-    let inline_stores = hooked
-        .as_ref()
-        .is_some_and(|h| h.program.outputs().len() > 1 || h.program.sums_rows());
     let can_vec16 = was_a_epilogue_supports_vec16(
         req,
         spec.epilogue_scales.has_b_column_scales,
-        inline_stores,
+        hook_blocks_was_a_vec16(hooked.as_ref().map(|h| h.program)),
     );
     for ep_pass in 0..ep_passes {
         let m_base = ep_pass * ep_rows;

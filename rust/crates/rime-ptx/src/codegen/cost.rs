@@ -322,6 +322,7 @@ pub(crate) struct EpiloguePriceInfo {
     pub has_input_scales: bool,
     pub has_epilogue_hook: bool,
     pub has_inline_stores: bool,
+    pub blocks_was_a_vec16: bool,
     pub pure_residual_side: Option<GemmOutputDType>,
     pub is_scattered: bool,
 }
@@ -352,11 +353,14 @@ impl EpiloguePriceInfo {
         };
         let has_inline_stores = Hooks { epilogue: epilogue_hook, ..Hooks::default() }
             .epilogue_has_inline_stores();
+        let blocks_was_a_vec16 =
+            crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(epilogue_hook);
         Self {
             has_b_col_scales: epilogue_scales.has_b_column_scales,
             has_input_scales: epilogue_scales.has_input_scales(),
             has_epilogue_hook: epilogue_hook.is_some(),
             has_inline_stores,
+            blocks_was_a_vec16,
             pure_residual_side,
             is_scattered,
         }
@@ -374,6 +378,7 @@ pub(crate) struct DrainMode {
     pub(crate) coalesced_res: bool,
     pub(crate) inline_stores: bool,
     pub(crate) has_b_col_scales: bool,
+    pub(crate) blocks_was_a_vec16: bool,
     pub(crate) residual_side: Option<GemmOutputDType>,
     pub(crate) residual_vec_fallback: bool,
 }
@@ -431,7 +436,7 @@ fn blackwell_drain_kind(
             && crate::codegen::gemm::weight_only::was_a_epilogue_supports_vec16(
                 *req,
                 drain.has_b_col_scales,
-                drain.inline_stores,
+                drain.blocks_was_a_vec16,
             )
             && (u64::from(out_n) * u64::from(elem_bytes)).is_multiple_of(16);
         let (vec_bytes, full_n_cols, partial_n_cols) = if can_vec16 && out_tile_n > 0 {
@@ -2944,6 +2949,9 @@ fn product_price<E>(
         coalesced_res,
         inline_stores: !pair && (ep_info.has_inline_stores || hooks.epilogue_has_inline_stores()),
         has_b_col_scales: !pair && ep_info.has_b_col_scales,
+        blocks_was_a_vec16: !pair
+            && (ep_info.blocks_was_a_vec16
+                || crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue)),
         residual_side: (!pair).then_some(ep_info.pure_residual_side).flatten(),
         residual_vec_fallback: !pair
             && !ep_info.has_input_scales
