@@ -1983,7 +1983,7 @@ fn radix_sort_keys_descending_and_stability() {
                 }
                 for chunk in row_keys.chunks(to as usize) {
                     let mut sorted = chunk.to_vec();
-                    sorted.sort_by(|a, b| f32_ord(b.0).cmp(&f32_ord(a.0)));
+                    sorted.sort_by_key(|a| std::cmp::Reverse(f32_ord(a.0)));
                     for &(bits, idx) in sorted.iter().take(keep as usize) {
                         want_k.extend_from_slice(&bits.to_le_bytes());
                         want_v.extend_from_slice(&idx.to_le_bytes());
@@ -2028,7 +2028,7 @@ fn radix_sort_keys_descending_and_stability() {
                     k_in.extend_from_slice(&bits.to_le_bytes());
                     v_in.extend_from_slice(&idx.to_le_bytes());
                 }
-                row.sort_by(|a, b| bf16_ord(b.0).cmp(&bf16_ord(a.0)));
+                row.sort_by_key(|a| std::cmp::Reverse(bf16_ord(a.0)));
                 for &(bits, idx) in row.iter().take(keep as usize) {
                     want_k.extend_from_slice(&bits.to_le_bytes());
                     want_v.extend_from_slice(&idx.to_le_bytes());
@@ -2048,15 +2048,18 @@ fn radix_sort_keys_descending_and_stability() {
         }
 
         // Oversized multi-run grid exceeding `BLOCK/32 * CUDA_MAX_GRID_X` grows warps up to the
-        // hardware `max_threads_per_block` ceiling (e.g. `10` warps = `320` threads on 1024-thread SM).
+        // hardware `max_threads_per_block` ceiling (e.g. `10` warps = `320` threads on 1024-thread SM),
+        // keeping each buffer under the PTX auditor's `1 << 40` slot (`10 * 2^31 * 33 B = 660 GiB`)
+        // while still exercising 64-bit addressing (`> i32::MAX`) and multi-step (`to = 64`) warp sort.
         let huge_runs = 10 * u64::from(crate::codegen::abi::CUDA_MAX_GRID_X);
+        let of_wide_u8 = [Ty::U8, Ty::U8];
         let k_wide_grid = emit_sort(
             &Sort {
-                of: of_f32.to_vec(),
+                of: of_wide_u8.to_vec(),
                 lines: huge_runs,
-                length: 256,
-                pass: Pass { from: 1, to: 256, keep: 8 },
-                before: before_desc,
+                length: 33,
+                pass: Pass { from: 1, to: 64, keep: 8 },
+                before: lesser(&of_wide_u8),
             },
             &sm90a,
         )

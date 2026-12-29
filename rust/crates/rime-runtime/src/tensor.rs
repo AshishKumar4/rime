@@ -11,6 +11,8 @@ struct HostPtr(*const u8);
 // (`PinnedMemory`), which is allocated with `CU_MEMHOSTALLOC_PORTABLE` and remains valid
 // across threads for the entire lifetime of `Tensor::storage`.
 unsafe impl Send for HostPtr {}
+// SAFETY: Shared references to `HostPtr` only read the raw pointer value; every dereference
+// synchronizes the stream and acquires a read lease on `Tensor::storage` first.
 unsafe impl Sync for HostPtr {}
 
 /// Device memory with the element type and shape a kernel's ABI is checked against.

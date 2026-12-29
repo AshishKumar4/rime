@@ -215,7 +215,7 @@ pub(super) fn keep_one_max_to(facts: &NvidiaTargetFacts) -> Option<u64> {
     } else {
         1
     };
-    Some((max_warps * 32 * OWN).min((u16::MAX as u64 + 1) / 2))
+    Some((max_warps * 32 * OWN).min((u16::MAX as u64).div_ceil(2)))
 }
 
 /// Plans zero-SMEM `keep == 1`, zero-SMEM subgroup/warp register bitonic (`2 <= to < 32 * OWN`),
@@ -261,8 +261,7 @@ pub(super) fn plan_bitonic(
     // Zero-SMEM, zero-barrier subgroup/warp register bitonic sort for `2 <= to < 32 * OWN` (any
     // `from < to`, including initial 8..256-expert MoE `top_k` routing and Stage 2 `top_k` merges,
     // without requiring legacy SMEM `tile(bytes, facts)`).
-    if to >= 2
-        && to < 32 * OWN
+    if (2..32 * OWN).contains(&to)
         && let Some(threads) = pack_subgroup_threads(runs, to.min(32), max_block_threads, max_grid)
     {
         return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, mode: BitonicMode::Warp });
