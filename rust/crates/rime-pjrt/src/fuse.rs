@@ -3505,12 +3505,18 @@ impl Writer<'_> {
         let mut nodes = Nodes::default();
         let fold = fold.map(|OpenFold { dims, inits, next, joined, then }| {
             let inits: Vec<usize> = inits.iter().map(|init| self.element(&mut nodes, &known, init)).collect();
-            for (at, made) in &known.0 {
-                let node = match made {
-                    Made::Held(nth) => loops::Node::Held(*nth),
-                    Made::Beside(nth) => loops::Node::Beside(*nth),
-                    _ => continue,
-                };
+            let mut fold_inputs: Vec<((u8, usize), &At)> = known
+                .0
+                .iter()
+                .filter_map(|(at, made)| match *made {
+                    Made::Held(nth) => Some(((0u8, nth), at)),
+                    Made::Beside(nth) => Some(((1u8, nth), at)),
+                    _ => None,
+                })
+                .collect();
+            fold_inputs.sort_unstable_by_key(|&(key, at)| (key, at.0));
+            for ((kind, nth), at) in fold_inputs {
+                let node = if kind == 0 { loops::Node::Held(nth) } else { loops::Node::Beside(nth) };
                 let node = nodes.add(node);
                 nodes.of.insert(at.clone(), node);
             }

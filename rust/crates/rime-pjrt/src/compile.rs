@@ -1440,10 +1440,10 @@ impl Placer<'_> {
     /// bank's settled storage, eliminating both the temporary slice buffer and the copy launch.
     /// Returns `(min_work, max_work, require_seed)` for each root tensor whose surviving writers
     /// form a complete straight-line assembly eligible for `Assembly::elide`.
-    fn direct_parts(&mut self, frame: &mut Frame) -> HashMap<usize, (usize, usize, bool)> {
+    fn direct_parts(&mut self, frame: &mut Frame) -> BTreeMap<usize, (usize, usize, bool)> {
         type AssemblyCandidate = (usize, Value, Option<usize>, Vec<(usize, u64)>);
         if self.device.is_none() {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let mut candidates_by_work: Vec<(usize, Vec<AssemblyCandidate>)> = Vec::new();
         for nth in (0..frame.work.len()).rev() {
@@ -1464,7 +1464,7 @@ impl Placer<'_> {
             }
         }
         if candidates_by_work.is_empty() {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let (mut index, loop_writes, last_val_writer) = DirectIndex::build(self, frame);
         let mut fresh_roots: HashMap<usize, usize> = HashMap::new();
@@ -1739,7 +1739,7 @@ impl Placer<'_> {
             }
         }
         if placed.is_empty() {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let mut tagged: Vec<(usize, Work)> = frame.work.drain(..).enumerate().collect();
         tagged.retain_mut(|(_, work)| crate::fuse::omit_assembled(work, &placed));
@@ -1787,7 +1787,7 @@ impl Placer<'_> {
                 tagged = rebuilt;
             }
         }
-        let mut out = HashMap::new();
+        let mut out = BTreeMap::new();
         if !redirected_roots.is_empty() {
             for (wi, &(orig_wi, ref w)) in tagged.iter().enumerate() {
                 let pure_zero_root = (matches!(w.doing, Doing::Zero)
