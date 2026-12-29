@@ -75,7 +75,10 @@ impl CodeStage {
 /// The registers the gather and the conversion of a cache of codes take beyond a forward's.
 pub(super) fn code_registers() -> Vec<PtxRegDecl> {
     vec![
-        PtxRegDecl::named(PtxType::Pred, &["%p_cc", "%p_cc_in", "%p_cc_lo", "%p_cc_hi", "%p_cc_pending", "%p_cc_pend_refill"]),
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &["%p_cc", "%p_cc_in", "%p_cc_lo", "%p_cc_hi", "%p_cc_al_k", "%p_cc_al_v", "%p_cc_pending", "%p_cc_pend_refill"],
+        ),
         PtxRegDecl::named(
             PtxType::U32,
             &["%r_cc", "%r_cc_row", "%r_cc_col", "%r_cc_tmp", "%r_cc_dst", "%r_cc_e", "%r_cc_b", "%r_cc_x", "%r_cc_stage"],
@@ -87,7 +90,7 @@ pub(super) fn code_registers() -> Vec<PtxRegDecl> {
         PtxRegDecl::named(PtxType::B32, &["%b_cc_h2"]),
         PtxRegDecl::named(PtxType::B16, &["%h_cc0", "%h_cc1", "%h_cc2", "%h_cc3"]),
         PtxRegDecl::named(PtxType::F32, &["%f_cc0", "%f_cc1", "%f_cc2", "%f_cc_s"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_cc", "%rd_cc_scales"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_cc", "%rd_cc_scales", "%rd_cc_vscales"]),
     ]
 }
 
@@ -112,71 +115,178 @@ pub(super) fn emit_code_gather(
         body.push(format!("add.u32 %r_cc_stage, {base}, {values};"));
         super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v".into(), dv), &cute_row_layout(dv, rows), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
     }
-    // The scales of each row: a key's and a value's, each head-major whatever the codes' layout.
-    for (param, at, bytes, what) in
-        [("ptr_key_code_scales", stage.key_scales, stage.key_scale_bytes, "K"), ("ptr_value_code_scales", stage.value_scales, stage.value_scale_bytes, "V")]
-    {
+    // Fused K+V scale gather: shares `emit_key_place` (halving paged table loads) and the 64-bit token index
+    // across keys and values, with CTA-uniform base-alignment checks preserving 1-byte ABI starts for `Block32`.
+    let block32_vec_align = |at: u32, bytes: u32, row_bytes: u32| -> u32 {
+        for align in [8u32, 4, 2] {
+            if at.is_multiple_of(align) && bytes.is_multiple_of(align) && row_bytes.is_multiple_of(align) {
+                return align;
+            }
+        }
+        1
+    };
+    let k_row_bytes = match stage.codes.scales {
+        CodeScales::Token => 4,
+        CodeScales::Block32 => hd / 32,
+    };
+    let v_row_bytes = match stage.codes.scales {
+        CodeScales::Token => 4,
+        CodeScales::Block32 => (if spec.surface.values_in_key { hd } else { dv }) / 32,
+    };
+    let k_align = if stage.codes.scales == CodeScales::Block32 {
+        block32_vec_align(stage.key_scales, stage.key_scale_bytes, k_row_bytes)
+    } else {
+        4
+    };
+    let v_align = if stage.codes.scales == CodeScales::Block32 {
+        block32_vec_align(stage.value_scales, stage.value_scale_bytes, v_row_bytes)
+    } else {
+        4
+    };
+    body.extend([
+        "ld.param.u64 %rd_cc_scales, [ptr_key_code_scales];".into(),
+        "cvta.to.global.u64 %rd_cc_scales, %rd_cc_scales;".into(),
+        "ld.param.u64 %rd_cc_vscales, [ptr_value_code_scales];".into(),
+        "cvta.to.global.u64 %rd_cc_vscales, %rd_cc_vscales;".into(),
+    ]);
+    if stage.codes.scales == CodeScales::Block32 {
+        for (base_reg, align, pred) in [("%rd_cc_scales", k_align, "%p_cc_al_k"), ("%rd_cc_vscales", v_align, "%p_cc_al_v")] {
+            if align > 1 {
+                body.extend([
+                    format!("cvt.u32.u64 %r_cc_tmp, {base_reg};"),
+                    format!("and.b32 %r_cc_tmp, %r_cc_tmp, {};", align - 1),
+                    format!("setp.eq.u32 {pred}, %r_cc_tmp, 0;"),
+                ]);
+            }
+        }
+    }
+    body.extend([
+        format!("mov.u32 %r_cc, {lane};"),
+        format!("L_CS_{tag}:"),
+        format!("setp.ge.u32 %p_cc, %r_cc, {rows};"),
+        format!("@%p_cc bra L_CS_DONE_{tag};"),
+        format!("add.u32 %r_cc_row, {kv}, %r_cc;"),
+        "setp.lt.u32 %p_cc_in, %r_cc_row, %r_seq_kv;".into(),
+        "selp.u32 %r_cc_row, %r_cc_row, 0, %p_cc_in;".into(),
+    ]);
+    surface::emit_key_place(body, spec, "%r_cc_row");
+    if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
+        // A page outside the pool reads nothing.
         body.extend([
-            format!("ld.param.u64 %rd_cc_scales, [{param}];"),
-            "cvta.to.global.u64 %rd_cc_scales, %rd_cc_scales;".into(),
-            format!("mov.u32 %r_cc, {lane};"),
-            format!("L_CS_{tag}_{what}:"),
-            format!("setp.ge.u32 %p_cc, %r_cc, {rows};"),
-            format!("@%p_cc bra L_CS_DONE_{tag}_{what};"),
-            format!("add.u32 %r_cc_row, {kv}, %r_cc;"),
-            "setp.lt.u32 %p_cc_in, %r_cc_row, %r_seq_kv;".into(),
-            "selp.u32 %r_cc_row, %r_cc_row, 0, %p_cc_in;".into(),
+            "setp.lt.u32 %p_cc_lo, %r_kv_page, %r_pool_pages;".into(),
+            "and.pred %p_cc_in, %p_cc_in, %p_cc_lo;".into(),
+            "selp.u32 %r_kv_page, %r_kv_page, 0, %p_cc_in;".into(),
         ]);
-        surface::emit_key_place(body, spec, "%r_cc_row");
-        if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
-            // A page outside the pool reads nothing.
+    }
+    emit_scale_token_index(body, spec, "%rd_cc", "%r_cc_row");
+    for (base_reg, at, bytes, row_bytes, align, align_pred, what) in [
+        ("%rd_cc_scales", stage.key_scales, stage.key_scale_bytes, k_row_bytes, k_align, "%p_cc_al_k", "K"),
+        ("%rd_cc_vscales", stage.value_scales, stage.value_scale_bytes, v_row_bytes, v_align, "%p_cc_al_v", "V"),
+    ] {
+        if row_bytes == 1 {
+            body.push(format!("add.u64 %rd_sf, %rd_cc, {base_reg};"));
+        } else if row_bytes.is_power_of_two() {
             body.extend([
-                "setp.lt.u32 %p_cc_lo, %r_kv_page, %r_pool_pages;".into(),
-                "and.pred %p_cc_in, %p_cc_in, %p_cc_lo;".into(),
-                "selp.u32 %r_kv_page, %r_kv_page, 0, %p_cc_in;".into(),
+                format!("shl.b64 %rd_sf, %rd_cc, {};", row_bytes.trailing_zeros()),
+                format!("add.u64 %rd_sf, %rd_sf, {base_reg};"),
+            ]);
+        } else {
+            body.extend([
+                format!("mul.lo.u64 %rd_sf, %rd_cc, {row_bytes};"),
+                format!("add.u64 %rd_sf, %rd_sf, {base_reg};"),
             ]);
         }
-        // Of the operand's rows, this one's: a value in the keys has its key's scales, the keys' every column's.
-        let row_bytes = match stage.codes.scales {
-            CodeScales::Token => 4,
-            CodeScales::Block32 => (if what == "V" && spec.surface.values_in_key { hd } else if what == "V" { dv } else { hd }) / 32,
-        };
-        emit_scale_address(body, spec, ("%rd_cc", "%rd_cc_scales"), "%r_cc_row", row_bytes);
         body.push(format!("mad.lo.u32 %r_cc_dst, %r_cc, {bytes}, {base};"));
         body.push(format!("add.u32 %r_cc_dst, %r_cc_dst, {at};"));
         match stage.codes.scales {
             CodeScales::Token => body.extend([
                 "mov.b32 %r_cc_x, 0;".into(),
-                "@%p_cc_in ld.global.b32 %r_cc_x, [%rd_cc];".into(),
+                "@%p_cc_in ld.global.b32 %r_cc_x, [%rd_sf];".into(),
                 "st.shared.b32 [%r_cc_dst], %r_cc_x;".into(),
             ]),
             CodeScales::Block32 => {
-                for j in 0..bytes {
-                    body.extend([
-                        // An exponent of 127 is 1: a row past the keys reads as codes of 0 at scale 1.
-                        "mov.b32 %r_cc_x, 127;".into(),
-                        format!("@%p_cc_in ld.global.u8 %r_cc_x, [%rd_cc + {j}];"),
-                        format!("st.shared.u8 [%r_cc_dst + {j}], %r_cc_x;"),
-                    ]);
+                // An exponent of 127 (`0x7F`) is scale 1: rows past the keys read as codes of 0 at scale 1.
+                let emit_bytes = |body: &mut Vec<String>| {
+                    for j in 0..bytes {
+                        body.extend([
+                            "mov.b32 %r_cc_x, 127;".into(),
+                            format!("@%p_cc_in ld.global.u8 %r_cc_x, [%rd_sf + {j}];"),
+                            format!("st.shared.u8 [%r_cc_dst + {j}], %r_cc_x;"),
+                        ]);
+                    }
+                };
+                if align == 1 {
+                    emit_bytes(body);
+                } else {
+                    let (unal, done) = (format!("L_CS_UNAL_{tag}_{what}"), format!("L_CS_ALDONE_{tag}_{what}"));
+                    body.push(format!("@!{align_pred} bra {unal};"));
+                    match align {
+                        8 => {
+                            for off in (0..bytes).step_by(8) {
+                                body.extend([
+                                    "mov.b32 %r_cv0, 0x7F7F7F7F;".into(),
+                                    "mov.b32 %r_cv1, 0x7F7F7F7F;".into(),
+                                    format!("@%p_cc_in ld.global.v2.b32 {{%r_cv0, %r_cv1}}, [%rd_sf + {off}];"),
+                                    format!("st.shared.v2.b32 [%r_cc_dst + {off}], {{%r_cv0, %r_cv1}};"),
+                                ]);
+                            }
+                        }
+                        4 => {
+                            for off in (0..bytes).step_by(4) {
+                                body.extend([
+                                    "mov.b32 %r_cc_x, 0x7F7F7F7F;".into(),
+                                    format!("@%p_cc_in ld.global.b32 %r_cc_x, [%rd_sf + {off}];"),
+                                    format!("st.shared.b32 [%r_cc_dst + {off}], %r_cc_x;"),
+                                ]);
+                            }
+                        }
+                        2 => {
+                            for off in (0..bytes).step_by(2) {
+                                body.extend([
+                                    "mov.b16 %h_cc0, 0x7F7F;".into(),
+                                    format!("@%p_cc_in ld.global.b16 %h_cc0, [%rd_sf + {off}];"),
+                                    format!("st.shared.b16 [%r_cc_dst + {off}], %h_cc0;"),
+                                ]);
+                            }
+                        }
+                        _ => unreachable!("handled above"),
+                    }
+                    body.extend([format!("bra {done};"), format!("{unal}:")]);
+                    emit_bytes(body);
+                    body.push(format!("{done}:"));
                 }
             }
         }
-        body.extend([format!("add.u32 %r_cc, %r_cc, {lanes};"), format!("bra L_CS_{tag}_{what};"), format!("L_CS_DONE_{tag}_{what}:")]);
     }
+    body.extend([format!("add.u32 %r_cc, %r_cc, {lanes};"), format!("bra L_CS_{tag};"), format!("L_CS_DONE_{tag}:")]);
 }
 
-/// Emits `dst = base +` the place of key `kv`'s scales in a cache's scale operand (rows of `row_bytes`), head-major:
+/// Emits `dst =` the flat 64-bit token index of key `kv` in a cache's scale operand, head-major:
 /// `[Hkv, P, size]` of a pool (its page and offset as `emit_key_place` found them, run first), `[R, Hkv, Skv]` of rows.
-fn emit_scale_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (dst, base): (&str, &str), kv: &str, row_bytes: u32) {
+fn emit_scale_token_index(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, kv: &str) {
     match spec.surface.cache.and_then(|cache| cache.pages) {
-        Some(pages) => body.extend([
-            format!("mul.wide.u32 {dst}, %r_kv_head, %r_pool_pages;"),
-            "cvt.u64.u32 %rd_sf, %r_kv_page;".into(),
-            format!("add.u64 {dst}, {dst}, %rd_sf;"),
-            format!("mul.lo.u64 {dst}, {dst}, {};", pages.size),
-            "cvt.u64.u32 %rd_sf, %r_kv_in;".into(),
-            format!("add.u64 {dst}, {dst}, %rd_sf;"),
-        ]),
+        Some(pages) => {
+            body.extend([
+                format!("mul.wide.u32 {dst}, %r_kv_head, %r_pool_pages;"),
+                "cvt.u64.u32 %rd_sf, %r_kv_page;".into(),
+                format!("add.u64 {dst}, {dst}, %rd_sf;"),
+            ]);
+            if pages.size == 1 {
+                // `page_size == 1`: `%r_kv_in == 0`, so token index is already `kv_head * pool_pages + kv_page`.
+            } else if pages.size.is_power_of_two() {
+                body.extend([
+                    format!("shl.b64 {dst}, {dst}, {};", pages.size.trailing_zeros()),
+                    "cvt.u64.u32 %rd_sf, %r_kv_in;".into(),
+                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
+                ]);
+            } else {
+                body.extend([
+                    format!("mul.lo.u64 {dst}, {dst}, {};", pages.size),
+                    "cvt.u64.u32 %rd_sf, %r_kv_in;".into(),
+                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
+                ]);
+            }
+        }
         None => {
             // The key head's row of the cache the batch row reads: its own (`%r_bid_kv`), or of the row `sources` names
             // (`%r_kv_batch`, which in `[BH, S, D]` is the key head's already).
@@ -192,7 +302,25 @@ fn emit_scale_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (dst,
             body.extend([format!("cvt.u64.u32 %rd_sf, {kv};"), format!("add.u64 {dst}, {dst}, %rd_sf;")]);
         }
     }
-    body.extend([format!("mul.lo.u64 {dst}, {dst}, {row_bytes};"), format!("add.u64 {dst}, {dst}, {base};")]);
+}
+
+/// Whether `composed` places the second 16-byte half of every 32-byte-aligned column pair (`col * 32 + 16`)
+/// at `(first_half_addr) ^ 16` (true when every swizzle source bit is `>= 5` and tile bases are 32B-aligned).
+fn can_xor16_second_half(composed: &ComposedLayout) -> bool {
+    let Ok(flat) = composed.layout.flatten() else { return false };
+    let swz = composed.swizzle;
+    let swz_ok = swz.bits() == 0 || (swz.base() >= 4 && swz.shift() >= 1);
+    if !swz_ok {
+        return false;
+    }
+    if flat.modes.len() == 3 {
+        let atom_bytes = flat.modes[0].shape as u32;
+        let atom_stride = flat.modes[1].stride as u32;
+        atom_bytes >= 32 && atom_bytes.is_multiple_of(32) && atom_stride.is_multiple_of(32)
+    } else {
+        let row_bytes = flat.modes[0].shape as u32;
+        row_bytes.is_multiple_of(32)
+    }
 }
 
 /// Emits the conversion of a stage of codes that has landed (its group done and the converting threads met) into the
@@ -230,8 +358,19 @@ pub(super) fn emit_code_convert(
             format!("L_CC_{tag}_{what}:"),
             format!("setp.ge.u32 %p_cc, %r_cc, {};", rows * chunks),
             format!("@%p_cc bra L_CC_DONE_{tag}_{what};"),
-            format!("div.u32 %r_cc_row, %r_cc, {chunks};"),
-            format!("rem.u32 %r_cc_col, %r_cc, {chunks};"),
+        ]);
+        if chunks.is_power_of_two() {
+            body.extend([
+                format!("shr.u32 %r_cc_row, %r_cc, {};", chunks.trailing_zeros()),
+                format!("and.b32 %r_cc_col, %r_cc, {};", chunks - 1),
+            ]);
+        } else {
+            body.extend([
+                format!("div.u32 %r_cc_row, %r_cc, {chunks};"),
+                format!("rem.u32 %r_cc_col, %r_cc, {chunks};"),
+            ]);
+        }
+        body.extend([
             // The 16 codes.
             format!("mad.lo.u32 %r_cc_x, %r_cc_row, {pitch}, {base};"),
             format!("add.u32 %r_cc_x, %r_cc_x, {codes_at};"),
@@ -251,12 +390,16 @@ pub(super) fn emit_code_convert(
             CodeScales::Token => body.push("ld.shared.f32 %f_cc_s, [%r_cc_x];".into()),
             CodeScales::Block32 => {
                 // The block of 32 of the 16 codes' first column, past the part's first (a multiple of 16 too).
-                body.push("shl.b32 %r_cc_tmp, %r_cc_col, 4;".into());
                 if part_codes {
-                    body.push("add.u32 %r_cc_tmp, %r_cc_tmp, %r_vpart_col;".into());
+                    body.extend([
+                        "shl.b32 %r_cc_tmp, %r_cc_col, 4;".into(),
+                        "add.u32 %r_cc_tmp, %r_cc_tmp, %r_vpart_col;".into(),
+                        "shr.u32 %r_cc_tmp, %r_cc_tmp, 5;".into(),
+                    ]);
+                } else {
+                    body.push("shr.u32 %r_cc_tmp, %r_cc_col, 1;".into());
                 }
                 body.extend([
-                    "shr.u32 %r_cc_tmp, %r_cc_tmp, 5;".into(),
                     "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
                     "ld.shared.u8 %r_cc_e, [%r_cc_x];".into(),
                     // `2^(e - 127)`: the exponent field, but the smallest (a subnormal's) and NaN at 0xFF.
@@ -269,7 +412,11 @@ pub(super) fn emit_code_convert(
                 ]);
             }
         }
+        let hw_fp8 = matches!(stage.codes.kind, CodeKind::E4m3 | CodeKind::E5m2) && fp8_converts(spec.target_sm);
         for word in 0..4 {
+            if hw_fp8 {
+                body.push(format!("mov.b32 {{%h_cc0, %h_cc1}}, %r_cv{word};"));
+            }
             for pair in 0..2 {
                 emit_code_pair(body, spec, stage.codes.kind, (word, pair));
                 body.extend([
@@ -284,11 +431,21 @@ pub(super) fn emit_code_convert(
             }
         }
         // The 32 bytes they take in the tile, where a gather of the queries' type would have put them.
-        for half in 0..2u32 {
-            body.extend(["shl.b32 %r_cc_tmp, %r_cc_col, 5;".into(), format!("add.u32 %r_cc_tmp, %r_cc_tmp, {};", half * 16)]);
+        if can_xor16_second_half(layout) {
+            body.push("shl.b32 %r_cc_tmp, %r_cc_col, 5;".into());
             emit_composed_place(body, layout, ("%r_cc_dst", dst), ("%r_cc_row", "%r_cc_tmp", "%r_cc_x"));
-            let w = half * 4;
-            body.push(format!("st.shared.v4.b32 [%r_cc_dst], {{%r_co{w}, %r_co{}, %r_co{}, %r_co{}}};", w + 1, w + 2, w + 3));
+            body.extend([
+                "st.shared.v4.b32 [%r_cc_dst], {%r_co0, %r_co1, %r_co2, %r_co3};".into(),
+                "xor.b32 %r_cc_dst, %r_cc_dst, 16;".into(),
+                "st.shared.v4.b32 [%r_cc_dst], {%r_co4, %r_co5, %r_co6, %r_co7};".into(),
+            ]);
+        } else {
+            for half in 0..2u32 {
+                body.extend(["shl.b32 %r_cc_tmp, %r_cc_col, 5;".into(), format!("add.u32 %r_cc_tmp, %r_cc_tmp, {};", half * 16)]);
+                emit_composed_place(body, layout, ("%r_cc_dst", dst), ("%r_cc_row", "%r_cc_tmp", "%r_cc_x"));
+                let w = half * 4;
+                body.push(format!("st.shared.v4.b32 [%r_cc_dst], {{%r_co{w}, %r_co{}, %r_co{}, %r_co{}}};", w + 1, w + 2, w + 3));
+            }
         }
         body.extend([format!("add.u32 %r_cc, %r_cc, {lanes};"), format!("bra L_CC_{tag}_{what};"), format!("L_CC_DONE_{tag}_{what}:")]);
     }
@@ -312,7 +469,6 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
         CodeKind::E4m3 | CodeKind::E5m2 if fp8_converts(spec.target_sm) => {
             let fp8 = if kind == CodeKind::E4m3 { "e4m3" } else { "e5m2" };
             body.extend([
-                format!("mov.b32 {{%h_cc0, %h_cc1}}, {src};"),
                 format!("cvt.rn.f16x2.{fp8}x2 %b_cc_h2, %h_cc{pair};"),
                 "mov.b32 {%h_cc2, %h_cc3}, %b_cc_h2;".into(),
                 "cvt.f32.f16 %f_cc0, %h_cc2;".into(),

@@ -2282,7 +2282,8 @@ fn what_is_made_of_a_fold_is_made_where_it_is_folded() {
     let program = maker.returns(&[y]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
-    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert_eq!(compiled.workspace, 0, "dead intermediate fold output tanh must be elided");
     near(&found, &want, &compiled);
 }
 
@@ -2312,13 +2313,10 @@ fn a_rows_norm_and_what_is_divided_by_it_are_one_launch() {
     near(&found, &want, &compiled);
 }
 
-/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
-/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
-#[test]
-fn a_softmax_is_two_launches() {
-    let mut maker = Maker::new(5);
-    let x = maker.param(Element::F32, &[16, 300]);
-    let of = (Element::F32, &[16, 300][..]);
+fn softmax_program(rows: u64, cols: u64, seed: u64) -> (Program, Random) {
+    let mut maker = Maker::new(seed);
+    let x = maker.param(Element::F32, &[rows, cols]);
+    let of = (Element::F32, &[rows, cols][..]);
     let largest = maker.reduce(0, x, &[1], Binary::Maximum, -1_000_000);
     let largest = maker.op(0, Op::Broadcast { dims: vec![0] }, &[largest], of);
     let less = maker.op(0, Op::Binary(Binary::Subtract), &[x, largest], of);
@@ -2326,8 +2324,15 @@ fn a_softmax_is_two_launches() {
     let sums = maker.reduce(0, exps, &[1], Binary::Add, 0);
     let sums = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], of);
     let y = maker.op(0, Op::Binary(Binary::Divide), &[exps, sums], of);
-    let program = maker.returns(&[y]);
-    let (compiled, found, want) = both(&program, &mut maker.random);
+    (maker.returns(&[y]), maker.random)
+}
+
+/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
+/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
+#[test]
+fn a_softmax_is_two_launches() {
+    let (program, mut random) = softmax_program(16, 300, 5);
+    let (compiled, found, want) = both(&program, &mut random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
     assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
     near(&found, &want, &compiled);
@@ -3827,6 +3832,60 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
             let tol = if is_f32 { 5e-2 * e.abs().max(1.0) } else { 2e-2 * e.abs().max(1.0) };
             assert!((g - e).abs() <= tol, "output {out_idx}[{i}]: got {g} want {e}");
         }
+    }
+}
+
+#[test]
+fn pjrt_fusion_adapter_preserves_gather_and_reverse_for_severed_side_cost_gate() {
+    let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
+    for (kind, expect_hooked) in [("gather", false), ("reverse", false), ("param", true)] {
+        let mut m = Maker::new(41);
+        let a = m.param(Element::Bf16, &[128, 32]);
+        let b = m.param(Element::Bf16, &[32, 256]);
+        let dot_op = Op::Dot(Dot { contract: vec![(1, 0)], ..Dot::default() });
+        let dot = m.op(0, dot_op, &[a, b], (Element::F32, &[128, 256]));
+        let make_side = |m: &mut Maker| match kind {
+            "gather" => {
+                let tbl = m.param(Element::F32, &[4, 256]);
+                let idx = m.param(Element::S32, &[128]);
+                let g = Gather {
+                    from: vec![
+                        Along { start: Some(0), at: None, size: 1 },
+                        Along { start: None, at: Some(1), size: 256 },
+                    ],
+                    starts: vec![Some(0)],
+                };
+                m.op(0, Op::Gather(g), &[tbl, idx], (Element::F32, &[128, 256]))
+            }
+            "reverse" => {
+                let src = m.param(Element::F32, &[128, 256]);
+                m.op(0, Op::Reverse { dims: vec![0] }, &[src], (Element::F32, &[128, 256]))
+            }
+            "param" => m.param(Element::F32, &[128, 256]),
+            _ => unreachable!(),
+        };
+        let s0 = make_side(&mut m);
+        let s1 = make_side(&mut m);
+        let add0 = m.op(0, Op::Binary(Binary::Add), &[dot, s0], (Element::F32, &[128, 256]));
+        let add1 = m.op(0, Op::Binary(Binary::Add), &[add0, s1], (Element::F32, &[128, 256]));
+        let out = m.op(0, Op::Convert, &[add1], (Element::Bf16, &[128, 256]));
+        let mut prog = m.returns(&[out]);
+        crate::fusion::recognize(&mut prog, &device, false).unwrap();
+        let gemm = prog
+            .body_of(prog.main)
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.gemm" => Some(c),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected recognized rime.gemm for kind={kind}"));
+        let has_hook = gemm.attrs.iter().any(|(k, _)| k == "hook");
+        assert_eq!(
+            has_hook, expect_hooked,
+            "PJRT fusion adapter hook gate mismatch for kind={kind}: {:?}",
+            gemm.attrs
+        );
     }
 }
 
@@ -7476,49 +7535,54 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
         let keep_bc = la.beside(lb_bc, &[0]);
         assert_eq!(keep_bc.parts.len(), 2, "Bitcast(Load) pure copy part must stay separate for assembly elision");
 
-        // Alignment-sensitive mixed-width pair: `[1024, 12]` F32 `x + bias[12]` (vectorizes at 4)
-        // beside BF16 `x - bias[12]` (12 % 8 != 0, scalar) must NOT merge and force F32 scalar.
-        let mdims = vec![1024, 12];
-        let mat = rime_xla::loops::Index::ravel(&[rime_xla::loops::Index::dim(0), rime_xla::loops::Index::dim(1)], &mdims);
-        let bias_at = rime_xla::loops::Index::dim(1);
-        let bx = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 1024 * 12 };
-        let bbias = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 12 };
-        let bbf = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::Bf16, count: 1024 * 12 };
-        let lf32 = rime_xla::loops::Loops {
-            inputs: vec![bx, bbias],
-            outputs: vec![bx],
-            parts: vec![rime_xla::loops::Part {
-                dims: mdims.clone(),
-                nodes: vec![
-                    rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
-                    rime_xla::loops::Node::Load { input: 1, at: bias_at.clone() },
-                    rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Add, 0, 1),
-                ],
-                fold: None,
-                stores: vec![rime_xla::loops::Store { output: 0, at: mat.clone(), of: 2, when: None, by: None, unique: false }],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
+        // Alignment-sensitive mixed-width pairs:
+        // - `[1024, 12]` F32 (`lanes = 4`, 16B `v4.b32`) + BF16 (`lanes = 4`, 8B `v2.b32`) NOW
+        //   merge into 1 part without degrading F32 vectorization;
+        // - `[1024, 6]` F32 (`lanes = 2`, 8B `v2.b32`) + U8 (`6 % 4 != 0`, cannot store even 4B
+        //   `b32`) must stay separate so F32 does not drop to scalar.
+        let make_pair = |cols: u64, out_ty: rime_xla::loops::Ty| {
+            let mdims = vec![1024, cols];
+            let mat = rime_xla::loops::Index::ravel(&[rime_xla::loops::Index::dim(0), rime_xla::loops::Index::dim(1)], &mdims);
+            let bias_at = rime_xla::loops::Index::dim(1);
+            let bx = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 1024 * cols };
+            let bbias = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: cols };
+            let lf32 = rime_xla::loops::Loops {
+                inputs: vec![bx, bbias],
+                outputs: vec![bx],
+                parts: vec![rime_xla::loops::Part {
+                    dims: mdims.clone(),
+                    nodes: vec![
+                        rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
+                        rime_xla::loops::Node::Load { input: 1, at: bias_at.clone() },
+                        rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Add, 0, 1),
+                    ],
+                    fold: None,
+                    stores: vec![rime_xla::loops::Store { output: 0, at: mat.clone(), of: 2, when: None, by: None, unique: false }],
+                }],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            };
+            let lother = rime_xla::loops::Loops {
+                inputs: vec![bx, bbias],
+                outputs: vec![rime_xla::loops::Buffer { ty: out_ty, count: 1024 * cols }],
+                parts: vec![rime_xla::loops::Part {
+                    dims: mdims,
+                    nodes: vec![
+                        rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
+                        rime_xla::loops::Node::Load { input: 1, at: bias_at },
+                        rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Subtract, 0, 1),
+                        rime_xla::loops::Node::Convert(out_ty, 2),
+                    ],
+                    fold: None,
+                    stores: vec![rime_xla::loops::Store { output: 0, at: mat, of: 3, when: None, by: None, unique: false }],
+                }],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            };
+            lf32.beside(lother, &[0, 1])
         };
-        let lbf16 = rime_xla::loops::Loops {
-            inputs: vec![bx, bbias],
-            outputs: vec![bbf],
-            parts: vec![rime_xla::loops::Part {
-                dims: mdims,
-                nodes: vec![
-                    rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
-                    rime_xla::loops::Node::Load { input: 1, at: bias_at },
-                    rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Subtract, 0, 1),
-                    rime_xla::loops::Node::Convert(rime_xla::loops::Ty::Bf16, 2),
-                ],
-                fold: None,
-                stores: vec![rime_xla::loops::Store { output: 0, at: mat, of: 3, when: None, by: None, unique: false }],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        };
-        let keep_vec = lf32.beside(lbf16, &[0, 1]);
-        assert_eq!(keep_vec.parts.len(), 2, "[1024,12] F32+BF16 with broadcast bias must stay separate to keep F32 vectorization");
+        assert_eq!(make_pair(12, rime_xla::loops::Ty::Bf16).parts.len(), 1, "[1024,12] F32+BF16 both vectorize at lanes=4 (16B+8B) and merge");
+        assert_eq!(make_pair(6, rime_xla::loops::Ty::U8).parts.len(), 2, "[1024,6] F32+U8 with broadcast bias must stay separate to keep F32 lanes=2");
     }
 
     // 1b. Broadcast SFU gates (`F32 Logistic` and `Bf16 Exp` on `[128, 32]` expanded to
@@ -11102,8 +11166,16 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
         let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let hosted = crate::spaces::hosted(&local.program).expect("hosted");
         let mut fresh = HashMap::new();
-        let main = crate::frames::frames(&mut local, (&b300, false), &mut without, &mut declined, &mut refused)
-            .expect("frames");
+        let main = crate::frames::frames(
+            &mut local,
+            &hosted,
+            Some(loop_target.parallelism()),
+            (&b300, false),
+            &mut without,
+            &mut declined,
+            &mut refused,
+        )
+        .expect("frames");
         let viewable: HashSet<Value> = main.args.iter().copied().collect();
         let constants = crate::flat::constants(&local.program);
         let aliases: Vec<(Value, Value)> = donated
@@ -11464,4 +11536,446 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
         run(&nhost, &vec![ninputs]),
         "5-way split and 3-way unaligned root must match Host bit-for-bit"
     );
+}
+
+#[test]
+fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300_target = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
+    let opts = Options::default();
+    let launch_ptxs = |compiled: &Compiled| -> Vec<String> {
+        compiled
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::Launch(k) => Some(k.launches.iter().map(|l| l.code.ptx.clone()).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+
+    // 1. Strided QKV head norm exceeding `resident / WARP`: on 1-SM B200 (`resident = 2048`,
+    //    `resident / 32 = 64` rows), `[16, 48, 128]` sliced into Q (`512` rows > 64) + K (`128`
+    //    rows > 64) must stay warp-shared (`shfl.sync`) and fuse both norms into ONE single launch.
+    let build_head_norm = |batch: u64, seed: u64| {
+        let mut maker = Maker::new(seed);
+        let qkv = maker.param(Element::F32, &[batch, 48, 128]);
+        let norm_heads = |maker: &mut Maker, first: u64, heads: u64| {
+            let x = maker.op(
+                0,
+                Op::Slice { start: vec![0, first, 0], stride: vec![1, 1, 1] },
+                &[qkv],
+                (Element::F32, &[batch, heads, 128]),
+            );
+            let sq = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], (Element::F32, &[batch, heads, 128]));
+            let sum = maker.reduce(0, sq, &[2], Binary::Add, 0);
+            let eps = maker.splat(0, Element::F32, &[batch, heads], 1);
+            let denom = maker.op(0, Op::Binary(Binary::Add), &[sum, eps], (Element::F32, &[batch, heads]));
+            let inv = maker.op(0, Op::Unary(Unary::Rsqrt), &[denom], (Element::F32, &[batch, heads]));
+            let bcast = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[inv], (Element::F32, &[batch, heads, 128]));
+            maker.op(0, Op::Binary(Binary::Multiply), &[x, bcast], (Element::F32, &[batch, heads, 128]))
+        };
+        let q = norm_heads(&mut maker, 0, 32);
+        let k = norm_heads(&mut maker, 32, 8);
+        (maker.returns(&[q, k]), maker.random)
+    };
+    let (hn_small, mut rng_hn) = build_head_norm(16, 31);
+    let (c_hn, f_hn, w_hn) = both_on(&hn_small, &mut rng_hn, one_sm);
+    let ptx_hn = launch_ptxs(&c_hn);
+    assert_eq!(ptx_hn.len(), 1, "strided Q+K head norm above resident/32 must fuse into 1 launch");
+    assert!(ptx_hn[0].contains("shfl.sync"), "coalesced large-grid head norm must use warp-shared fold");
+    near(&f_hn, &w_hn, &c_hn);
+
+    // Real 148-SM B300 prefill shape: `[4160, 48, 128]` -> `133,120` Q rows + `33,280` K rows
+    // (`>> 303,104 / 32 = 9,472`) must compile to 1 single warp-shared launch.
+    let (hn_b300, _) = build_head_norm(4160, 32);
+    let c_hn_b300 = compile(hn_b300, &opts, &b300_target).expect("compile B300 prefill head norm");
+    let ptx_hn_b300 = launch_ptxs(&c_hn_b300);
+    assert_eq!(ptx_hn_b300.len(), 1, "B300 4160-token Q+K head norm must fuse into 1 launch");
+    assert!(ptx_hn_b300[0].contains("shfl.sync"), "B300 4160-token head norm must be warp-shared");
+
+    // 2. Coalesced 2D trailing fold `[128, 4, 32]` reduced over `[1, 2]` + broadcast shift on
+    //    1-SM B200 (`128 > 64`) must coalesce `[4, 32] -> 128`, stay warp-shared, and fuse to 1 launch.
+    let mut m2d = Maker::new(33);
+    let x2d = m2d.param(Element::S32, &[128, 4, 32]);
+    let s2d = m2d.reduce(0, x2d, &[1, 2], Binary::Add, 0);
+    let b2d = m2d.op(0, Op::Broadcast { dims: vec![0] }, &[s2d], (Element::S32, &[128, 4, 32]));
+    let y2d = m2d.op(0, Op::Binary(Binary::Subtract), &[x2d, b2d], (Element::S32, &[128, 4, 32]));
+    let p2d = m2d.returns(&[y2d]);
+    let (c2d, f2d, w2d) = both_on(&p2d, &mut m2d.random, one_sm);
+    let ptx2d = launch_ptxs(&c2d);
+    assert_eq!(ptx2d.len(), 1, "coalesced 2D trailing fold above resident/32 must fuse into 1 launch");
+    assert!(ptx2d[0].contains("shfl.sync"), "coalesced 2D trailing fold must be warp-shared");
+    assert_eq!(f2d, w2d);
+
+    // 3. Large-row Softmax above `resident / 32` stays 2 warp-shared launches (not 4 uncoalesced):
+    //    verified with Host parity on 1-SM B200 (`[128, 256]`) and offline on 148-SM B300 (`[16384, 256]`).
+    let (sm_1sm, mut rng_sm) = softmax_program(128, 256, 34);
+    let (c_sm, f_sm, w_sm) = both_on(&sm_1sm, &mut rng_sm, one_sm);
+    let ptx_sm = launch_ptxs(&c_sm);
+    assert_eq!(ptx_sm.len(), 2, "1-SM [128, 256] softmax must stay 2 launches (not 4)");
+    assert!(ptx_sm.iter().all(|p| p.contains("shfl.sync")), "both softmax launches must be warp-shared");
+    near(&f_sm, &w_sm, &c_sm);
+
+    let (sm_b300, _) = softmax_program(16_384, 256, 35);
+    let c_sm_b300 = compile(sm_b300, &opts, &b300_target).expect("compile B300 16k softmax");
+    let ptx_sm_b300 = launch_ptxs(&c_sm_b300);
+    assert_eq!(ptx_sm_b300.len(), 2, "B300 [16384, 256] softmax must stay 2 launches (not 4)");
+    assert!(ptx_sm_b300.iter().all(|p| p.contains("shfl.sync")));
+
+    // 4. Negative controls on 1-SM B200 (`steps = 128 > 64`):
+    //    - Column reduction (`[128, 128]` reduced over dim 0, `across == true`) keeps 1 thread/col.
+    //    - Non-contiguous 2D fold (`[33, 128, 32]` reduced over `[0, 2]` so outer fold dim `33`
+    //      has stride `4096` and beats inner `32` in `shared_fold_axis`) stays unshared.
+    let mut m_col = Maker::new(36);
+    let x_col = m_col.param(Element::S32, &[128, 128]);
+    let r_col = m_col.reduce(0, x_col, &[0], Binary::Add, 0);
+    let p_col = m_col.returns(&[r_col]);
+    let (c_col, f_col, w_col) = both_on(&p_col, &mut m_col.random, one_sm);
+    assert!(
+        launch_ptxs(&c_col).iter().all(|p| !p.contains("shfl.sync")),
+        "coalesced column reduction must stay 1 thread/col without warp shuffle"
+    );
+    assert_eq!(f_col, w_col);
+
+    let mut m_str = Maker::new(37);
+    let x_str = m_str.param(Element::S32, &[33, 128, 32]);
+    let r_str = m_str.reduce(0, x_str, &[0, 2], Binary::Add, 0);
+    let p_str = m_str.returns(&[r_str]);
+    let (c_str, f_str, w_str) = both_on(&p_str, &mut m_str.random, one_sm);
+    assert!(
+        launch_ptxs(&c_str).iter().all(|p| !p.contains("shfl.sync")),
+        "non-coalesced outer fold dim > inner dim must stay unshared above resident/32"
+    );
+    assert_eq!(f_str, w_str);
+
+    // Coalesced outer fold group (`[8, 8]` -> `64 > 32`) in `[8, 8, 128, 32]` reduced on
+    // `[0, 1, 3]` would be picked by `shared_fold_axis` with stride `128 * 32`; must stay unshared.
+    let mut m_grp = Maker::new(38);
+    let x_grp = m_grp.param(Element::S32, &[8, 8, 128, 32]);
+    let r_grp = m_grp.reduce(0, x_grp, &[0, 1, 3], Binary::Add, 0);
+    let p_grp = m_grp.returns(&[r_grp]);
+    let (c_grp, f_grp, w_grp) = both_on(&p_grp, &mut m_grp.random, one_sm);
+    assert!(
+        launch_ptxs(&c_grp).iter().all(|p| !p.contains("shfl.sync")),
+        "coalesced outer fold group [8,8]->64 > inner 32 must stay unshared above resident/32"
+    );
+    assert_eq!(f_grp, w_grp);
+
+    // 5. Non-neutral initializers across warp-shared standalone, fused-then, dynamic-init,
+    //    split-stage, and multi-output tuple reductions must apply the initializer exactly once.
+    // 5a. Standalone warp-shared S32 Add(init=3) on [128, 32] (above resident/32 = 64).
+    let mut m_add = Maker::new(39);
+    let x_add = m_add.param(Element::S32, &[128, 32]);
+    let r_add = m_add.reduce(0, x_add, &[1], Binary::Add, 3);
+    let p_add = m_add.returns(&[r_add]);
+    let (c_add, f_add, w_add) = both_on(&p_add, &mut m_add.random, one_sm);
+    let ptx_add = launch_ptxs(&c_add);
+    assert_eq!(ptx_add.len(), 1);
+    assert!(ptx_add[0].contains("shfl.sync"), "[128, 32] S32 Add(init=3) must be warp-shared");
+    assert_eq!(f_add, w_add, "warp-shared Add(init=3) must match Host once-initialized sum");
+
+    // 5b. Fused-then warp-shared S32 Add(init=3), Multiply(init=2 on odd inputs), and Xor(init=7).
+    let mut m_then = Maker::new(40);
+    let x_t = m_then.param(Element::S32, &[128, 32]);
+    let r_t = m_then.reduce(0, x_t, &[1], Binary::Add, 3);
+    let b_t = m_then.op(0, Op::Broadcast { dims: vec![0] }, &[r_t], (Element::S32, &[128, 32]));
+    let y_t = m_then.op(0, Op::Binary(Binary::Add), &[x_t, b_t], (Element::S32, &[128, 32]));
+    let one_s32 = m_then.splat(0, Element::S32, &[128, 32], 1);
+    let x_odd = m_then.op(0, Op::Binary(Binary::Or), &[x_t, one_s32], (Element::S32, &[128, 32]));
+    let r_mul = m_then.reduce(0, x_odd, &[1], Binary::Multiply, 2);
+    let r_xor = m_then.reduce(0, x_t, &[1], Binary::Xor, 7);
+    let p_then = m_then.returns(&[y_t, r_mul, r_xor]);
+    let (c_then, f_then, w_then) = both_on(&p_then, &mut m_then.random, one_sm);
+    let ptx_then = launch_ptxs(&c_then);
+    assert_eq!(ptx_then.len(), 1, "fused-then Add(3) + Multiply(2) + Xor(7) must pack into 1 launch");
+    assert!(ptx_then[0].contains("shfl.sync"));
+    assert_eq!(f_then, w_then, "fused-then Add(3), Multiply(2), and Xor(7) must match Host");
+
+    // 5c. Runtime dynamic scalar initializer fused into a warp-shared F32 row fold + then epilogue.
+    let mut m_dyn = Maker::new(41);
+    let x_dyn = m_dyn.param(Element::F32, &[128, 64]);
+    let init_dyn = m_dyn.param(Element::F32, &[]);
+    let add_f32 = m_dyn.combine(Element::F32, Binary::Add);
+    let r_dyn = m_dyn.op(0, Op::Reduce { dims: vec![1], body: add_f32 }, &[x_dyn, init_dyn], (Element::F32, &[128]));
+    let b_dyn = m_dyn.op(0, Op::Broadcast { dims: vec![0] }, &[r_dyn], (Element::F32, &[128, 64]));
+    let y_dyn = m_dyn.op(0, Op::Binary(Binary::Subtract), &[x_dyn, b_dyn], (Element::F32, &[128, 64]));
+    let p_dyn = m_dyn.returns(&[y_dyn]);
+    let (c_dyn, f_dyn, w_dyn) = both_on(&p_dyn, &mut m_dyn.random, one_sm);
+    let ptx_dyn = launch_ptxs(&c_dyn);
+    assert_eq!(ptx_dyn.len(), 1, "dynamic-init row fold + then must fuse into 1 launch");
+    assert!(ptx_dyn[0].contains("shfl.sync"));
+    near(&f_dyn, &w_dyn, &c_dyn);
+
+    // 5d. Multi-stage split reduction (`count = 66000 > limit = 4096` -> 62 pieces of 1056 +
+    //     1 remainder of 528 on 1-SM B200, exceeding `FOLD = 1024` so Stage 1 stays a separate
+    //     warp-shared launch and Stage 2 folds 63 pieces warp-shared) with non-neutral Add(3)
+    //     standalone and Add(5) fused into a consumer, plus multi-output tuple (Add(3), Max(-100)).
+    let mut m_split = Maker::new(42);
+    let x_sp = m_split.param(Element::S32, &[1, 66_000]);
+    let r_sp = m_split.reduce(0, x_sp, &[1], Binary::Add, 3);
+    let x_sp2 = m_split.param(Element::S32, &[1, 66_000]);
+    let bias = m_split.param(Element::S32, &[1]);
+    let r_sp2 = m_split.reduce(0, x_sp2, &[1], Binary::Add, 5);
+    let y_sp2 = m_split.op(0, Op::Binary(Binary::Add), &[r_sp2, bias], (Element::S32, &[1]));
+    let p_split = m_split.returns(&[r_sp, y_sp2]);
+    let (c_split, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
+    let ptx_split = launch_ptxs(&c_split);
+    assert!(ptx_split.len() >= 2, "[1, 66000] on 1-SM B200 must execute multi-stage split");
+    assert!(ptx_split.iter().all(|p| p.contains("shfl.sync")), "both split stages must be warp-shared");
+    assert_eq!(f_split, w_split, "split-stage Add(3) standalone & Add(5) fused must apply init once");
+
+    let mut m_tup = Maker::new(43);
+    let xt0 = m_tup.param(Element::S32, &[128, 32]);
+    let xt1 = m_tup.param(Element::S32, &[128, 32]);
+    let init_s = m_tup.splat(0, Element::S32, &[], 3);
+    let init_m = m_tup.splat(0, Element::S32, &[], -100);
+    let tbody = m_tup.body(&[init_s, init_m, init_s, init_m]);
+    let [h0, h1, e0, e1] = m_tup.program.bodies[tbody].args[..] else { unreachable!() };
+    let n0 = m_tup.op(tbody, Op::Binary(Binary::Add), &[h0, e0], (Element::S32, &[]));
+    let n1 = m_tup.op(tbody, Op::Binary(Binary::Maximum), &[h1, e1], (Element::S32, &[]));
+    m_tup.program.bodies[tbody].results = vec![n0, n1];
+    let r_sum = m_tup.value(Element::S32, &[128]);
+    let r_max = m_tup.value(Element::S32, &[128]);
+    m_tup.node(0, Op::Reduce { dims: vec![1], body: tbody }, &[xt0, xt1, init_s, init_m], vec![r_sum, r_max]);
+    let p_tup = m_tup.returns(&[r_sum, r_max]);
+    let (c_tup, f_tup, w_tup) = both_on(&p_tup, &mut m_tup.random, one_sm);
+    let ptx_tup = launch_ptxs(&c_tup);
+    assert_eq!(ptx_tup.len(), 1);
+    assert!(ptx_tup[0].contains("shfl.sync"));
+    assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
+}
+
+/// Plain `rime.row_norm_fwd` on a sole-use non-contiguous row-contiguous `Op::Slice` (such as
+/// Qwen3 QK-norm sliced from fused `[tokens, 6144]` QKV) inlines into warp-shared `FoldCache`
+/// `rime_loops`, eliminating the strided copy kernel + temp buffer and packing Q-norm and K-norm
+/// into one single launch, while contiguous/multi-use/accurate/unaligned calls stay on `rime.row_norm_fwd`.
+#[test]
+fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
+    use crate::program::Setting;
+
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300_target = Target::cuda_offline("b300:1", &[]).expect("B300 target");
+    let opts = Options::default();
+    fn launch_ptxs(compiled: &Compiled) -> Vec<&str> {
+        compiled
+            .steps
+            .iter()
+            .flat_map(|s| match &s.action {
+                Action::Launch(k) => k.launches.iter().map(|l| l.code.ptx.as_str()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    // 1. Qwen3-style fused QKV `[tokens, 6144]` BF16 -> strided Q `[tokens*32, 128]` + K `[tokens*8, 128]`
+    //    both calling `rime.row_norm_fwd` (inference: msq dead; training: msq live).
+    let build_qkv_qk_norm = |tokens: u64, training: bool, seed: u64| -> (Program, Random) {
+        let mut m = Maker::new(seed);
+        let qkv = m.param(Element::Bf16, &[tokens, 6144]);
+        let w_dt = if training { Element::Bf16 } else { Element::F32 };
+        let wq = m.param(w_dt, &[128]);
+        let wk = m.param(w_dt, &[128]);
+        let q_sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[qkv],
+            (Element::Bf16, &[tokens, 4096]),
+        );
+        let q_2d = m.op(0, Op::Reshape, &[q_sl], (Element::Bf16, &[tokens * 32, 128]));
+        let q_comp = row_norm_fwd_composite(&mut m, (tokens * 32, 128), q_2d, wq, training);
+        let yq = m.value(Element::Bf16, &[tokens * 32, 128]);
+        let msq_q = m.value(Element::F32, &[tokens * 32]);
+        m.node(0, Op::Composite(q_comp), &[q_2d, wq], vec![yq, msq_q]);
+
+        let k_sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 4096], stride: vec![1, 1] },
+            &[qkv],
+            (Element::Bf16, &[tokens, 1024]),
+        );
+        let k_2d = m.op(0, Op::Reshape, &[k_sl], (Element::Bf16, &[tokens * 8, 128]));
+        let k_comp = row_norm_fwd_composite(&mut m, (tokens * 8, 128), k_2d, wk, training);
+        let yk = m.value(Element::Bf16, &[tokens * 8, 128]);
+        let msq_k = m.value(Element::F32, &[tokens * 8]);
+        m.node(0, Op::Composite(k_comp), &[k_2d, wk], vec![yk, msq_k]);
+
+        let rets: Vec<Value> = if training { vec![yq, msq_q, yk, msq_k] } else { vec![yq, yk] };
+        (m.returns(&rets), m.random)
+    };
+
+    // 1a & 1b. Both inference (msq dead) and training (msq live, fused via
+    //          `fuse_fold_into_consumers` with lane-0 `emit_stores_once` + `FoldCache` replay)
+    //          inline Q-norm + K-norm and pack into 1 single warp-shared loops launch (0 copy!),
+    //          verified on 1-SM B200 Host parity and 148-SM B300 `4160`-token real admission shape.
+    for (label, training, seed) in [("inference", false, 61u64), ("training", true, 63)] {
+        let (prog_1sm, mut rng) = build_qkv_qk_norm(16, training, seed);
+        let (c_1sm, f_1sm, w_1sm) = both_on(&prog_1sm, &mut rng, one_sm);
+        assert_eq!(launch_names(&c_1sm), vec!["loops"], "{label} strided Q+K row_norm_fwd must pack into 1 loops launch");
+        let ptx_1sm = launch_ptxs(&c_1sm)[0];
+        assert!(ptx_1sm.contains("shfl.sync") && ptx_1sm.contains("ld.global.v2.b32"), "{label} must use warp fold + v2");
+        near(&f_1sm, &w_1sm, &c_1sm);
+
+        let (prog_b300, _) = build_qkv_qk_norm(4160, training, seed + 1);
+        let c_b300 = compile(prog_b300, &opts, &b300_target)
+            .unwrap_or_else(|e| panic!("compile B300 4160-token {label} Q+K norm: {e}"));
+        assert_eq!(launch_names(&c_b300), vec!["loops"], "B300 4160-token {label} Q+K norm must be 1 loops launch");
+        assert!(launch_ptxs(&c_b300)[0].contains("shfl.sync"));
+    }
+
+    // 1c. `fuse_fold_into_consumers` respects `Op::Barrier` fences and shifted-row reads without
+    //     miscompiling or losing Host parity: `msq` crosses a barrier before `y` reads it.
+    {
+        let mut m = Maker::new(69);
+        let x = m.param(Element::Bf16, &[16, 128]);
+        let x32 = m.op(0, Op::Convert, &[x], (Element::F32, &[16, 128]));
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[x32, x32], (Element::F32, &[16, 128]));
+        let sum = m.reduce(0, sq, &[1], Binary::Add, 0);
+        let fenced = m.op(0, Op::Barrier, &[sum], (Element::F32, &[16]));
+        let bcast = m.op(0, Op::Broadcast { dims: vec![0] }, &[fenced], (Element::F32, &[16, 128]));
+        let y = m.op(0, Op::Binary(Binary::Add), &[x32, bcast], (Element::F32, &[16, 128]));
+        let p = m.returns(&[y, fenced]);
+        let (c, f, w) = both_on(&p, &mut m.random, one_sm);
+        assert_eq!(launch_names(&c).len(), 2, "Op::Barrier must prevent fold-into-consumer merge");
+        near(&f, &w, &c);
+    }
+
+    // 2. Negative controls: contiguous full input, ALIGN-aligned dim-0 slice, multi-use slice,
+    //    `accurate=true`, odd outer stride `[16, 129]`, and singleton-from-wider `[4, 128, 1]`
+    //    from `[4, 256, 2]` must all stay on `rime.row_norm_fwd`.
+    let check_stays_row_norm = |label: &str, prog: Program| {
+        let compiled = compile(prog, &opts, &b300_target).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let names = launch_names(&compiled);
+        assert!(names.contains(&"rime.row_norm_fwd"), "{label} must stay on rime.row_norm_fwd, got {names:?}");
+    };
+
+    // 2a. Contiguous full input.
+    {
+        let mut m = Maker::new(64);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let comp = row_norm_fwd_composite(&mut m, (128, 128), x, w, false);
+        let y = m.value(Element::Bf16, &[128, 128]);
+        let msq = m.value(Element::F32, &[128]);
+        m.node(0, Op::Composite(comp), &[x, w], vec![y, msq]);
+        check_stays_row_norm("contiguous full input", m.returns(&[y]));
+    }
+    // 2b. Contiguous ALIGN-aligned dim-0 slice (`offset = 2*128*2 = 512 B % 256 == 0`).
+    {
+        let mut m = Maker::new(65);
+        let x = m.param(Element::Bf16, &[8, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![2, 0], stride: vec![1, 1] }, &[x], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("aligned contiguous dim-0 slice", m.returns(&[y]));
+    }
+    // 2c. Multi-use strided slice (`sl` also returned directly).
+    {
+        let mut m = Maker::new(66);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("multi-use strided slice", m.returns(&[y, sl]));
+    }
+    // 2d. `accurate = true` on strided slice.
+    {
+        let mut m = Maker::new(67);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.push(("accurate".into(), Setting::Bool(true)));
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("accurate=true strided slice", m.returns(&[y]));
+    }
+    // 2e. Odd outer stride (`129 * 2 = 258 B`, not 4-byte aligned).
+    {
+        let mut m = Maker::new(68);
+        let qkv = m.param(Element::Bf16, &[16, 129]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("odd outer stride slice", m.returns(&[y]));
+    }
+    // 2f. Singleton trailing slice out of wider dim (`[4, 256, 2] -> [4, 128, 1] -> [4, 128]` has stride 2).
+    {
+        let mut m = Maker::new(69);
+        let src = m.param(Element::Bf16, &[4, 256, 2]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[src],
+            (Element::Bf16, &[4, 128, 1]),
+        );
+        let r = m.op(0, Op::Reshape, &[sl], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), r, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
+        check_stays_row_norm("non-unit stride via trailing singleton slice", m.returns(&[y]));
+    }
+    // 2g. Contiguous 3D slice `[2, 8, 128]` -> `[1, 4, 128]` starting `[1, 2, 0]` (`offset = 2560 B % 256 == 0`).
+    {
+        let mut m = Maker::new(70);
+        let src = m.param(Element::Bf16, &[2, 8, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![1, 2, 0], stride: vec![1, 1, 1] },
+            &[src],
+            (Element::Bf16, &[1, 4, 128]),
+        );
+        let r = m.op(0, Op::Reshape, &[sl], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), r, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
+        check_stays_row_norm("contiguous 3D ALIGN-aligned slice", m.returns(&[y]));
+    }
+    // 2h. Explicit launch overrides (`threads_per_block`, `uses_pdl`) on a strided slice stay on `rime.row_norm_fwd`.
+    for (label, attr) in [
+        ("explicit threads_per_block override", ("threads_per_block", Setting::Integer(256))),
+        ("explicit uses_pdl override", ("uses_pdl", Setting::Bool(true))),
+    ] {
+        let mut m = Maker::new(71);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.push((attr.0.into(), attr.1));
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm(label, m.returns(&[y]));
+    }
+    // 2i. Malformed `rime.row_norm_fwd` (missing required `kind` attr) on a strided slice is still declined.
+    {
+        let mut m = Maker::new(72);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.retain(|(k, _)| k != "kind");
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        assert!(
+            compile(m.returns(&[y]), &opts, &b300_target).is_err(),
+            "missing required kind attr on strided rime.row_norm_fwd must still be declined by Stage 4"
+        );
+    }
 }

@@ -2075,6 +2075,19 @@ mod tests {
         //         multiple private full-tile terms — both F32 and BF16 widened via `Convert(F32)`
         //         peeled by `resolve_side_index` — must NOT fuse the `Add` chain into a hooked
         //         `rime.gemm` that forces XLA to materialize all terms simultaneously in DRAM.
+        let assert_ungated_hooks_gemm = |g: &Graph, label: &str| {
+            let ungated = rewrite_graph(
+                g,
+                sm103_facts(),
+                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+            );
+            assert!(
+                ungated.replacements.iter().any(|r| {
+                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
+                }),
+                "ungated rewrite must reach epilogue hooking ({label}): {ungated:?}"
+            );
+        };
         for widen_bf16_terms in [false, true] {
             let mut g = Graph::default();
             let (_, low) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 32])]);
@@ -2104,17 +2117,7 @@ mod tests {
             let (_, out) = g.push_node(Op::Convert, vec![acc], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             g.outputs = vec![out[0]];
             // With cost gate off, the 8-term epilogue actually reaches hooking (non-vacuous witness).
-            let ungated = rewrite_graph(
-                &g,
-                sm103_facts(),
-                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-            );
-            assert!(
-                ungated.replacements.iter().any(|r| {
-                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
-                }),
-                "ungated rewrite must reach epilogue hooking on the 8-term chain (widen={widen_bf16_terms}): {ungated:?}"
-            );
+            assert_ungated_hooks_gemm(&g, &format!("8-term chain widen={widen_bf16_terms}"));
             // With cost gate on, CM02 declines the severed-side hook and retains the bare GEMM.
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(
@@ -2126,6 +2129,127 @@ mod tests {
             assert!(
                 !plan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"),
                 "CM02 must decline hooking an epilogue that severs 8 private full-tile terms into DRAM (widen={widen_bf16_terms}): {plan:?}"
+            );
+        }
+        //     (h) Severed private loop-fusable producers (`gather`, `dynamic-slice`, `pad`,
+        //         `reverse`, non-identity `Slice`, multi-input `Concatenate`, `Iota`) must count
+        //         as severed sides instead of crediting an eliminated kernel launch, while
+        //         direct parameters and zero-copy views (identity `Slice`, 1-nonempty-input
+        //         `Concatenate`) still fuse under the cost gate.
+        for (kind, expect_hooked) in [
+            ("gather", false),
+            ("dynamic-slice", false),
+            ("pad", false),
+            ("reverse", false),
+            ("slice", false),
+            ("concat", false),
+            ("iota", false),
+            ("identity_slice_over_gather", false),
+            ("identity_slice", true),
+            ("singleton_concat", true),
+            ("param", true),
+        ] {
+            let mut g = Graph::default();
+            let (_, low) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 32])]);
+            let (_, b_m) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [32, 256])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![low[0], b_m[0]],
+                vec![Shape::new(Dtype::F32, [128, 256])],
+            );
+            let mut next_param = 2u32;
+            let mut make_side = |g: &mut Graph| -> ValueId {
+                let mut param = |dims: &[u64], dt: Dtype| {
+                    let id = next_param;
+                    next_param += 1;
+                    g.push_node(Op::Parameter(id), vec![], vec![Shape::new(dt, dims)]).1[0]
+                };
+                match kind {
+                    "gather" => {
+                        let tbl = param(&[4, 256], Dtype::F32);
+                        let idx = param(&[128], Dtype::S32);
+                        let raw = g.push_node(
+                            Op::Opaque { opcode: "gather".into() },
+                            vec![tbl, idx],
+                            vec![Shape::new(Dtype::F32, [128, 1, 256])],
+                        ).1[0];
+                        g.push_node(Op::Reshape, vec![raw], vec![Shape::new(Dtype::F32, [128, 256])]).1[0]
+                    }
+                    "dynamic-slice" | "pad" | "reverse" => {
+                        let src = param(&[128, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Opaque { opcode: kind.into() },
+                            vec![src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "slice" => {
+                        let src = param(&[256, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
+                            vec![src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "concat" => {
+                        let p0 = param(&[64, 256], Dtype::F32);
+                        let p1 = param(&[64, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Concatenate { dim: 0 },
+                            vec![p0, p1],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "iota" => g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(Dtype::F32, [128, 256])]).1[0],
+                    "identity_slice_over_gather" => {
+                        let tbl = param(&[4, 256], Dtype::F32);
+                        let idx = param(&[128], Dtype::S32);
+                        let raw = g.push_node(
+                            Op::Opaque { opcode: "gather".into() },
+                            vec![tbl, idx],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0];
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
+                            vec![raw],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "identity_slice" => {
+                        let src = param(&[128, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
+                            vec![src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "singleton_concat" => {
+                        let empty = param(&[0, 256], Dtype::F32);
+                        let src = param(&[128, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Concatenate { dim: 0 },
+                            vec![empty, src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "param" => param(&[128, 256], Dtype::F32),
+                    _ => unreachable!(),
+                }
+            };
+            let s0 = make_side(&mut g);
+            let s1 = make_side(&mut g);
+            let (_, add0) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], s0], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, add1) = g.push_node(Op::Binary(BinaryOp::Add), vec![add0[0], s1], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, out) = g.push_node(Op::Convert, vec![add1[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            g.outputs = vec![out[0]];
+            // Non-vacuous check: ungated rewrite always attaches the epilogue hook.
+            assert_ungated_hooks_gemm(&g, &format!("kind={kind}"));
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1, "kind={kind}: {plan:?}");
+            let has_hook = plan.replacements[0].attrs.iter().any(|(k, _)| k == "hook");
+            assert_eq!(
+                has_hook, expect_hooked,
+                "cost-gated epilogue hooking mismatch for kind={kind}: {plan:?}"
             );
         }
     }

@@ -53,14 +53,15 @@ use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
-    RowChainSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
-    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
-    emit_block_quantize_ptx, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
-    emit_gated_read_ptx_with_facts, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
-    emit_router_ptx, emit_row_chain_ptx, emit_row_norm_bwd_ptx,
+    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixOptions, MhcStreamMixSpec,
+    MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode,
+    RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
+    RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
+    TopKMaskSpec, emit_block_quantize_ptx, emit_block_quantize_ptx_with_options,
+    emit_chunked_prefix_scan_ptx, emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
+    emit_mhc_stream_mix_ptx_with_options, emit_mixed_sources_ptx_with_options, emit_router_ptx,
+    emit_row_chain_ptx, emit_row_norm_bwd_ptx,
     emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
@@ -2324,6 +2325,14 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             ("rows_single_reg_rmsnorm_fwd_2048", emit_row_norm_fwd_ptx(single_reg_rms).unwrap()),
             ("rows_wpr2_ungated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_ungated_rms).unwrap()),
             ("rows_wpr2_gated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_gated_rms).unwrap()),
+            (
+                "rows_wpr16_ungated_rmsnorm_fwd_128",
+                emit_row_norm_fwd_ptx(RowNormSpec { threads_per_block: 512, ..wpr2_ungated_rms }).unwrap(),
+            ),
+            (
+                "rows_wpr16_gated_rmsnorm_fwd_128",
+                emit_row_norm_fwd_ptx(RowNormSpec { threads_per_block: 512, ..wpr2_gated_rms }).unwrap(),
+            ),
         ] {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
@@ -2374,6 +2383,15 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         };
         for (tag, g) in [
             ("rows_hooked_rmsnorm_fwd_wpr128", emit_row_norm_fwd_ptx_with_operands(wpr2_ungated_rms, hooked_fwd_ops, row_facts).unwrap()),
+            (
+                "rows_hooked_rmsnorm_fwd_wpr512",
+                emit_row_norm_fwd_ptx_with_operands(
+                    RowNormSpec { threads_per_block: 512, ..wpr2_ungated_rms },
+                    hooked_fwd_ops,
+                    row_facts,
+                )
+                .unwrap(),
+            ),
             ("rows_hooked_rmsnorm_fwd_sr2048", emit_row_norm_fwd_ptx_with_operands(single_reg_rms, hooked_fwd_ops, row_facts).unwrap()),
             ("rows_hooked_rmsnorm_bwd_wpr128", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_wpr128, hooked_bwd_1out, row_facts).unwrap()),
             ("rows_hooked_rmsnorm_bwd_sr2048", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr2048, hooked_bwd_1out, row_facts).unwrap()),
@@ -2382,19 +2400,22 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
-        for (tag, backward, has_other, dt) in [
-            ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_other_bf16", true, true, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_f16", true, false, ReductionIoDType::F16),
-            ("rows_gated_read_bwd_f32", true, true, ReductionIoDType::F32),
+        for (tag, backward, has_other, io_dt, up_dt, out_dt) in [
+            ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_other_bf16", true, true, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_f16", true, false, ReductionIoDType::F16, ReductionIoDType::F16, ReductionIoDType::F16),
+            ("rows_gated_read_bwd_f32", true, true, ReductionIoDType::F32, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_f32_bf16_fwd", false, false, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_f32_bf16_bwd", true, true, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_bf16_f16_bwd", true, false, ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::Bf16),
         ] {
             let g = emit_gated_read_ptx_with_facts(
                 GatedReadSpec {
                     target_sm: sm,
-                    io_dtype: dt,
-                    up_dtype: dt,
-                    out_dtype: dt,
+                    io_dtype: io_dt,
+                    up_dtype: up_dt,
+                    out_dtype: out_dt,
                     ways: 4,
                     run_cols: 0,
                     backward,
@@ -2410,6 +2431,121 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
+        {
+            use rime_ptx::codegen::hooks::{
+                Axis as HookAxis, Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype,
+                Index as HookIndex,
+            };
+            let gr_pro = {
+                let mut b = HookBuilder::new(1);
+                let l0 = b.lane(0).unwrap();
+                let sc = b.side(HookDtype::F32, HookIndex::COL).unwrap();
+                let y = b.binary(HookBinary::Mul, l0, sc).unwrap();
+                b.output(y, HookDtype::F32).unwrap();
+                b.finish().unwrap()
+            };
+            let gr_cot = {
+                let mut b = HookBuilder::new(4);
+                let side = b
+                    .declare(
+                        HookDtype::Bf16,
+                        HookIndex { group: false, row: HookAxis::EACH, col: HookAxis::Parts(4) },
+                    )
+                    .unwrap();
+                for s in 0..4u16 {
+                    let ls = b.lane(s as u8).unwrap();
+                    let rs = b.entry(side, s).unwrap();
+                    let sum = b.binary(HookBinary::Add, ls, rs).unwrap();
+                    b.output(sum, HookDtype::Bf16).unwrap();
+                }
+                b.finish().unwrap()
+            };
+            let gr_hook_base = GatedReadSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                up_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                ways: 4,
+                run_cols: 0,
+                backward: false,
+                has_other: false,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 2048,
+            };
+            for (tag, spec, hooks) in [
+                (
+                    "rows_gated_read_fwd_pro_bf16",
+                    gr_hook_base,
+                    GatedReadHooks { streams_prologue: Some(&gr_pro), cotangent: None },
+                ),
+                (
+                    "rows_gated_read_bwd_cot_parted_bf16",
+                    GatedReadSpec { backward: true, has_other: true, ..gr_hook_base },
+                    GatedReadHooks {
+                        streams_prologue: Some(&gr_pro),
+                        cotangent: Some((&gr_cot, &[CollapsedHookOut::Parted(HookDtype::Bf16)])),
+                    },
+                ),
+            ] {
+                let g = emit_gated_read_ptx_with_facts(spec, hooks, row_facts).unwrap();
+                check_clean_cubin(tag, &g, sm, &g.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+            // Vectorized `rime.row_map` (3 BF16 element sides + hoisted `U8` row mask -> 2 BF16
+            // `Row` outputs, matching MoE SwiGLU backward).
+            let rm_prog = {
+                use rime_ptx::codegen::hooks::{Compare as HookCompare, Unary as HookUnary};
+                let mut b = HookBuilder::new(0);
+                let g = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let u = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let dy = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let act = b.side(HookDtype::U8, HookIndex::ROW).unwrap();
+                let zero_u = b.integer(0).unwrap();
+                let live = b.compare(HookCompare::Ne, act, zero_u).unwrap();
+                let zero = b.constant(0.0).unwrap();
+                let one = b.constant(1.0).unwrap();
+                let sig = b.unary(HookUnary::Sigmoid, g).unwrap();
+                let silu = b.binary(HookBinary::Mul, g, sig).unwrap();
+                let one_m_sig = b.binary(HookBinary::Sub, one, sig).unwrap();
+                let g_oms = b.binary(HookBinary::Mul, g, one_m_sig).unwrap();
+                let one_p = b.binary(HookBinary::Add, one, g_oms).unwrap();
+                let dsilu = b.binary(HookBinary::Mul, sig, one_p).unwrap();
+                let dy_u = b.binary(HookBinary::Mul, dy, u).unwrap();
+                let du = b.binary(HookBinary::Mul, dy, silu).unwrap();
+                let dg = b.binary(HookBinary::Mul, dy_u, dsilu).unwrap();
+                let du_m = b.select(live, du, zero).unwrap();
+                let dg_m = b.select(live, dg, zero).unwrap();
+                b.output(dg_m, HookDtype::Bf16).unwrap();
+                b.output(du_m, HookDtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let rm_g = rime_ptx::codegen::rows::emit_row_map_ptx_with_facts(
+                rime_ptx::codegen::rows::RowMapSpec {
+                    target_sm: sm,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 128,
+                    row_width_hint: 2048,
+                },
+                &rm_prog,
+                &[
+                    rime_ptx::codegen::rows::RowMapOut::Row(HookDtype::Bf16),
+                    rime_ptx::codegen::rows::RowMapOut::Row(HookDtype::Bf16),
+                ],
+                row_facts,
+            )
+            .unwrap();
+            check_clean_cubin(
+                "rows_row_map_swiglu_bwd_bf16",
+                &rm_g,
+                sm,
+                &rm_g.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
         }
 
         let ln_inj = RowNormSpec {
@@ -2531,23 +2667,28 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        for (tag, branch_dtype, backward) in [
-            ("rows_memblend_fwd", ReductionIoDType::Bf16, false),
-            ("rows_memblend_bwd", ReductionIoDType::Bf16, true),
-            ("rows_memblend_f32br_fwd", ReductionIoDType::F32, false),
-            ("rows_memblend_f32br_bwd", ReductionIoDType::F32, true),
+        for (tag, kind, branch_dtype, backward, emit_squares) in [
+            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false),
+            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false),
+            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false),
+            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, true, false),
+            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, false, true),
         ] {
-            let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                branch_dtype,
-                kind: StreamMixKind::MemoryBlend,
-                streams: 4,
-                backward,
-                uses_pdl: pdl,
-                threads_per_block: 0,
-                row_width_hint: 2560,
-            })
+            let g = emit_mhc_stream_mix_ptx_with_options(
+                MhcStreamMixSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype,
+                    kind,
+                    streams: 4,
+                    backward,
+                    uses_pdl: pdl,
+                    threads_per_block: 0,
+                    row_width_hint: 2560,
+                },
+                MhcStreamMixOptions { emit_squares },
+                row_facts,
+            )
             .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
@@ -2625,7 +2766,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         .unwrap();
         check_clean_cubin("rows_rms_gate_first_fp32_stage", &gf_rms, sm, &gf_rms.module.kernels[0].name, ptxas, &scratch, &mut report);
 
-        let ms = emit_mixed_sources_ptx(MixedSourcesSpec {
+        let ms_base = MixedSourcesSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             kind: MixedSourcesKind::Anchored,
@@ -2638,17 +2779,79 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             uses_pdl: pdl,
             threads_per_block: 0,
             row_width_hint: 2560,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "rows_mixed_sources_anchored",
-            &ms,
-            sm,
-            &ms.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+        };
+        for (tag, spec, opts) in [
+            ("rows_mixed_sources_anchored", ms_base, MixedSourcesOptions::default()),
+            (
+                "rows_mixed_sources_anchored_512t",
+                MixedSourcesSpec { threads_per_block: 512, row_width_hint: 4096, ..ms_base },
+                MixedSourcesOptions::default(),
+            ),
+            (
+                "rows_mixed_sources_fwd_1024t_part_str",
+                MixedSourcesSpec { threads_per_block: 1024, row_width_hint: 4096, ..ms_base },
+                MixedSourcesOptions {
+                    backward: false,
+                    last_partial: true,
+                    emit_stream: true,
+                    table_rows: 0,
+                    want_dweights: false,
+                },
+            ),
+            (
+                "rows_mixed_sources_bwd_part_str",
+                ms_base,
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: true,
+                    emit_stream: true,
+                    table_rows: 0,
+                    want_dweights: false,
+                },
+            ),
+            (
+                "rows_mixed_sources_table_bwd_dw",
+                ms_base,
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: true,
+                    emit_stream: true,
+                    table_rows: 6,
+                    want_dweights: true,
+                },
+            ),
+            (
+                "rows_mixed_sources_table_bwd_512t",
+                MixedSourcesSpec {
+                    kind: MixedSourcesKind::Mixture,
+                    sources: 2,
+                    shifted: false,
+                    has_known: false,
+                    has_valid: false,
+                    threads_per_block: 512,
+                    row_width_hint: 2048,
+                    ..ms_base
+                },
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: false,
+                    emit_stream: false,
+                    table_rows: 4,
+                    want_dweights: false,
+                },
+            ),
+        ] {
+            let ms = emit_mixed_sources_ptx_with_options(spec, opts, row_facts).unwrap();
+            check_clean_cubin(
+                tag,
+                &ms,
+                sm,
+                &ms.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         // 4. Router + GatherSum + GatherDot.
         let rt = emit_router_ptx(RouterSpec {
@@ -2689,26 +2892,27 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
-        for (tag, kind, routes, hw, hi, tpb) in [
-            ("rows_gather_sum_k8", GatherRowKind::GatherSum, 8u32, true, true, 128u32),
-            ("rows_gather_dot_k8", GatherRowKind::GatherDot, 8u32, false, false, 128u32),
-            ("rows_gather_sum_k64_1w", GatherRowKind::GatherSum, 64u32, true, false, 32u32),
+        for (tag, kind, out_dt, routes, hw, hi, tpb, width) in [
+            ("rows_gather_sum_k8", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2560u32),
+            ("rows_gather_sum_k16_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 16u32, true, true, 256u32, 4096u32),
+            ("rows_gather_sum_k8_f32out_512t", GatherRowKind::GatherSum, ReductionIoDType::F32, 8u32, true, true, 512u32, 4096u32),
+            ("rows_gather_sum_k4_512t", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 4u32, true, true, 512u32, 4096u32),
+            ("rows_gather_dot_k12_64t", GatherRowKind::GatherDot, ReductionIoDType::F32, 12u32, false, false, 64u32, 2560u32),
+            ("rows_gather_dot_k8", GatherRowKind::GatherDot, ReductionIoDType::F32, 8u32, false, false, 128u32, 2560u32),
+            ("rows_gather_dot_k16", GatherRowKind::GatherDot, ReductionIoDType::F32, 16u32, false, false, 128u32, 2560u32),
+            ("rows_gather_sum_k64_1w", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 64u32, true, false, 32u32, 2560u32),
         ] {
             let g = emit_gather_row_ptx(GatherRowSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
-                out_dtype: if matches!(kind, GatherRowKind::GatherDot) {
-                    ReductionIoDType::F32
-                } else {
-                    ReductionIoDType::Bf16
-                },
+                out_dtype: out_dt,
                 kind,
                 routes,
                 has_weights: hw,
                 has_initial: hi,
                 uses_pdl: pdl,
                 threads_per_block: tpb,
-                row_width_hint: 2560,
+                row_width_hint: width,
             })
             .unwrap();
             check_clean_cubin(
@@ -2723,24 +2927,29 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         }
 
         // 5. Block-scaled quantization: MXFP8 on sm_89+, NVFP4 on sm_100a/sm_103a/sm_120a.
+        let bq_base = BlockQuantizeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: pdl,
+            threads_per_block: 128,
+        };
         if !matches!(sm, TargetSm::Sm80) {
             let mx = emit_block_quantize_ptx(BlockQuantizeSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                format: BlockQuantFormat::MxFp8,
-                transpose: false,
-                tiled_scales: true,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: false,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
                 fused_gated_swiglu: true,
                 keep_activation: true,
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: 128,
+                ..bq_base
             })
             .unwrap();
             check_clean_cubin(
@@ -2752,25 +2961,56 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            for (tag, threads) in [
+                ("rows_mxfp8_transposed_tiled_128t", 128u32),
+                ("rows_mxfp8_transposed_tiled_256t", 256u32),
+            ] {
+                let mx_tr = emit_block_quantize_ptx(BlockQuantizeSpec {
+                    transpose: true,
+                    threads_per_block: threads,
+                    ..bq_base
+                })
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &mx_tr,
+                    sm,
+                    &mx_tr.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+            for (tag, io_dt, tiled_r, tiled_c, has_live) in [
+                ("rows_mxfp8_dual_bf16_tiled", ReductionIoDType::Bf16, true, true, false),
+                ("rows_mxfp8_dual_f32_linear", ReductionIoDType::F32, false, false, false),
+                ("rows_mxfp8_dual_f16_live", ReductionIoDType::F16, true, false, true),
+            ] {
+                let dual = emit_block_quantize_ptx(BlockQuantizeSpec {
+                    io_dtype: io_dt,
+                    tiled_scales: tiled_r,
+                    dual_orientation: true,
+                    tiled_scales_col: tiled_c,
+                    has_live,
+                    ..bq_base
+                })
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &dual,
+                    sm,
+                    &dual.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
         }
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
             let fp4 = emit_block_quantize_ptx(BlockQuantizeSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
                 format: BlockQuantFormat::NvFp4,
                 transpose: true,
-                tiled_scales: true,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: false,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
-                fused_gated_swiglu: false,
-                keep_activation: false,
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: 128,
+                ..bq_base
             })
             .unwrap();
             check_clean_cubin(
@@ -2788,22 +3028,13 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             ] {
                 let fp4_sl = emit_block_quantize_ptx_with_options(
                     BlockQuantizeSpec {
-                        target_sm: sm,
                         io_dtype: ReductionIoDType::F32,
                         format: BlockQuantFormat::NvFp4,
                         transpose,
-                        tiled_scales: true,
-                        dual_orientation: false,
-                        tiled_scales_col: false,
-                        batched: false,
                         has_live: true,
-                        rounded_to: None,
                         dynamic_tensor_scale: true,
-                        fused_gated_swiglu: false,
-                        keep_activation: false,
                         accurate,
-                        uses_pdl: pdl,
-                        threads_per_block: 128,
+                        ..bq_base
                     },
                     BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
                     NvidiaTargetFacts::for_sm(sm).unwrap(),
@@ -5228,17 +5459,27 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
         let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
-        let f32_linear = |kind, gated, dk, dv| {
+        let f32_linear = |kind, gated, dk, dv, accurate: bool| {
             let mut s = linear(tabled(kind, gated));
             s.io_dtype = ReductionIoDType::F32;
+            s.gated = gated && matches!(kind, ChunkState);
             s.req.dtype = MmaDType::Tf32;
             s.req.key_dim = dk;
             s.req.value_dim = dv;
+            s.req.accurate = accurate;
             s.requested_chunks = 0;
             s
         };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
+            ("rec_s4_chunk_bwd_dq_dh_wide_lin", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                wide: true,
+                ..linear(tabled(ChunkBwdDqDh, false))
+            })),
+            ("rec_s4_chunk_bwd_dq_dh_wide_delta", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                wide: true,
+                ..tabled(ChunkBwdDqDh, false)
+            })),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
             ("rec_s4_chunk_fwd_wu_table", emit_recurrence_chunk_fwd_wu_ptx(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
@@ -5281,19 +5522,31 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_bwd_wy_key_taped_pkd",
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
             ("rec_s4_chunk_fwd_h_f32_linear",
-             emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64))),
+             emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64, false))),
             ("rec_s4_chunk_fwd_o_f32_dk256",
-             emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64))),
+             emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64, false))),
             ("rec_s4_chunk_bwd_dq_dh_f32_dk256",
-             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64))),
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64, false))),
             ("rec_s4_chunk_bwd_dq_dh_f32_dk64_dv128",
-             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128))),
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128, false))),
             ("rec_s4_chunk_bwd_wy_key_f32_dk256",
-             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64))),
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64, false))),
             ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv32",
-             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32))),
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32, false))),
+            ("rec_s4_chunk_fwd_h_f32_acc",
+             emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64, true))),
+            ("rec_s4_chunk_fwd_o_f32_acc_dk256",
+             emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64, true))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_acc_dk256",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64, true))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_acc_dk64_dv128",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128, true))),
+            ("rec_s4_chunk_bwd_wy_key_f32_acc_dk256",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64, true))),
+            ("rec_s4_chunk_bwd_wy_key_f32_acc_dk128_dv32",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32, true))),
             ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv128",
-             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128))),
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128, false))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -5337,55 +5590,93 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
         }
 
-        let rch_k = emit_row_chain_ptx(
-            RowChainSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                out_dtype: ReductionIoDType::Bf16,
-                reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
-                num_sides: 2,
-                num_aux_outs: 1,
-                eps_bits: 1e-6f32.to_bits(),
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: 0,
-                row_width_hint: 2560,
-            },
-            &[RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)],
-            &[RowChainOp::Silu, RowChainOp::MulSide(1)],
-        )
-        .unwrap();
-        check_clean_cubin(
-            "rows_s4_chain_rmsnorm_silu_mul",
-            &rch_k,
-            sm,
-            &rch_k.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-
-        let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
+        let rch_base = RowChainSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
-            top_k: 100,
-            emit_indices: true,
-            emit_values: true,
-            has_keep: false,
-            mask_output: false,
+            out_dtype: ReductionIoDType::Bf16,
+            reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
+            num_sides: 0,
+            num_aux_outs: 0,
+            eps_bits: 1e-6f32.to_bits(),
+            accurate: false,
             uses_pdl: pdl,
             threads_per_block: 0,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "rows_s4_top_k_mask_k100",
-            &tkm_k,
-            sm,
-            &tkm_k.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+            row_width_hint: 2560,
+        };
+        for (tag, spec, pre, post) in [
+            (
+                "rows_s4_chain_rmsnorm_silu_mul",
+                RowChainSpec { num_sides: 2, num_aux_outs: 1, ..rch_base },
+                &[RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)][..],
+                &[RowChainOp::Silu, RowChainOp::MulSide(1)][..],
+            ),
+            (
+                "rows_s4_chain_ln_f32_bf16_stream",
+                RowChainSpec {
+                    io_dtype: ReductionIoDType::F32,
+                    reduce: RowChainReduce::LayerNorm { has_weight: true, has_bias: true },
+                    num_sides: 1,
+                    eps_bits: 1e-5f32.to_bits(),
+                    accurate: true,
+                    threads_per_block: 256,
+                    row_width_hint: 0,
+                    ..rch_base
+                },
+                &[RowChainOp::SubSide(0)][..],
+                &[RowChainOp::PreSubRed, RowChainOp::Gelu][..],
+            ),
+            (
+                "rows_s4_chain_softmax_bf16_f32_512t",
+                RowChainSpec {
+                    out_dtype: ReductionIoDType::F32,
+                    reduce: RowChainReduce::Softmax,
+                    threads_per_block: 512,
+                    row_width_hint: 4096,
+                    ..rch_base
+                },
+                &[][..],
+                &[][..],
+            ),
+        ] {
+            let rch_k = emit_row_chain_ptx(spec, pre, post).unwrap();
+            check_clean_cubin(
+                tag,
+                &rch_k,
+                sm,
+                &rch_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
+
+        for (tag, top_k, emit_iv, has_keep, mask_output) in [
+            ("rows_s4_top_k_mask_k100", 100u32, true, false, false),
+            ("rows_s4_topk_radix_masked_bf16", 128u32, false, true, false),
+            ("rows_s4_topk_radix_mask_u8", 128u32, false, true, true),
+        ] {
+            let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                top_k,
+                emit_indices: emit_iv,
+                emit_values: emit_iv,
+                has_keep,
+                mask_output,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+            })
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &tkm_k,
+                sm,
+                &tkm_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         for (tag, op, excl, rev, chunked) in [
             ("rows_s4_prefix_scan_add_rev", PrefixScanOp::Add, true, true, true),

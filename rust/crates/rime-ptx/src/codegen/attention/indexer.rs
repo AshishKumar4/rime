@@ -2908,37 +2908,40 @@ mod tests {
 
     #[test]
     fn indexer_scores_dense_paged_decode_unaligned_and_streaming_match_f64() {
+        let sel_of = |backend, block_m, block_k, k_chunk| {
+            Some(IndexerSelectedLayout { backend, block_m, block_k, k_chunk, k_resident: true })
+        };
         let cases = [
             // Dense BF16 prefill with live skip + chunk < total_keys + per-row offsets (incl. negative & live skip).
-            ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 3u32, 20u32, 4u32, 32u32, 160u32, 140u32, None, true, &[-2i32, 12, 155][..]),
+            ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 3u32, 20u32, 4u32, 32u32, 160u32, 140u32, None, true, &[-2i32, 12, 155][..], sel_of(IndexerBackend::MmaSync, 32, 64, 32)),
             // Native Blackwell `tcgen05` K-resident (`S=72`, `H=4`, `D=128`, B128 atom-major swizzle, live + per-row offsets).
-            ("tc5_bf16_kres_d128_h4", TargetSm::Sm103a, MmaDType::Bf16, 3, 72, 4, 128, 160, 140, None, true, &[-1, 6, 155]),
+            ("tc5_bf16_kres_d128_h4", TargetSm::Sm103a, MmaDType::Bf16, 3, 72, 4, 128, 160, 140, None, true, &[-1, 6, 155], sel_of(IndexerBackend::BlackwellTcgen05, 128, 128, 128)),
             // Native Blackwell `tcgen05` single-head (`H=1`, `D=64`, chunk not multiple of 4 -> scalar epilogue).
-            ("tc5_f16_kres_d64_h1", TargetSm::Sm100a, MmaDType::F16, 1, 64, 1, 64, 70, 67, None, false, &[]),
+            ("tc5_f16_kres_d64_h1", TargetSm::Sm100a, MmaDType::F16, 1, 64, 1, 64, 70, 67, None, false, &[], None),
             // Native Blackwell `tcgen05` 2-stage streaming (`D=528`, TMA Q + paged pool, per-row offsets).
-            ("tc5_bf16_stream_d528_pg", TargetSm::Sm103a, MmaDType::Bf16, 2, 64, 3, 528, 80, 72, Some((2u32, 16u32)), true, &[4, 18]),
+            ("tc5_bf16_stream_d528_pg", TargetSm::Sm103a, MmaDType::Bf16, 2, 64, 3, 528, 80, 72, Some((2u32, 16u32)), true, &[4, 18], None),
             // Native Blackwell `tcgen05` unaligned width (`D=20`, non-TMA zero-padded `u16` staging).
-            ("tc5_bf16_unaligned_d20", TargetSm::Sm103a, MmaDType::Bf16, 1, 64, 2, 20, 40, 40, None, false, &[]),
+            ("tc5_bf16_unaligned_d20", TargetSm::Sm103a, MmaDType::Bf16, 1, 64, 2, 20, 40, 40, None, false, &[], None),
             // Native Hopper `wgmma` K-resident (`S=72`, `H=4`, `D=128`, 2 consumer WGs, paged pool, per-row offsets).
-            ("wgmma_bf16_kres_d128_pg", TargetSm::Sm90a, MmaDType::Bf16, 2, 72, 4, 128, 144, 136, Some((4, 32)), true, &[4, 18]),
+            ("wgmma_bf16_kres_d128_pg", TargetSm::Sm90a, MmaDType::Bf16, 2, 72, 4, 128, 144, 136, Some((4, 32)), true, &[4, 18], sel_of(IndexerBackend::HopperWgmma, 128, 128, 128)),
             // Native Hopper `wgmma` single-head + streaming (`D=528`, `H=2`).
-            ("wgmma_f16_stream_d528_h2", TargetSm::Sm90a, MmaDType::F16, 1, 64, 2, 528, 70, 68, None, false, &[]),
+            ("wgmma_f16_stream_d528_h2", TargetSm::Sm90a, MmaDType::F16, 1, 64, 2, 528, 70, 68, None, false, &[], None),
             // Head-packed F16 decode (S=1, H=6 <= 16) over paged pool (`size % per == 0`, per=2, size=32 -> 16 entries/page), per-row offsets.
-            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 3, 1, 6, 32, 72, 64, Some((2u32, 32u32)), true, &[-2, 4, 70]),
+            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 3, 1, 6, 32, 72, 64, Some((2u32, 32u32)), true, &[-2, 4, 70], sel_of(IndexerBackend::MmaSync, 16, 64, 32)),
             // Head-packed BF16 decode with H=20 (> 16, 2-stage Q ring) + boundary-split pow2 page (`per=6, size=16`, 3 entries/page) + unaligned D=20.
-            ("decode_bf16_h20_d20_split_pow2", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some((6, 16)), false, &[]),
+            ("decode_bf16_h20_d20_split_pow2", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some((6, 16)), false, &[], None),
             // Boundary-split non-pow2 page (`per=4, size=15`, 4 entries/page -> exercises 64-bit `div.u64`/`rem.u64` + `shr.u32`), broadcast offset.
-            ("decode_bf16_split_nonpow2", TargetSm::Sm100a, MmaDType::Bf16, 2, 1, 4, 32, 30, 30, Some((4, 15)), true, &[3]),
+            ("decode_bf16_split_nonpow2", TargetSm::Sm100a, MmaDType::Bf16, 2, 1, 4, 32, 30, 30, Some((4, 15)), true, &[3], None),
             // QSA `D=320, H=16` on `Sm103a`: K-resident beats streaming with no artificial width cap.
-            ("qsa_bf16_d320_h16", TargetSm::Sm103a, MmaDType::Bf16, 1, 2, 16, 320, 16, 16, None, false, &[]),
+            ("qsa_bf16_d320_h16", TargetSm::Sm103a, MmaDType::Bf16, 1, 2, 16, 320, 16, 16, None, false, &[], None),
             // Hardware SMEM exhaustion on `Sm89` (`101,376 B`, `D=528`): falls back to 2-stage streaming cleanly.
-            ("stream_bf16_d528_l4", TargetSm::Sm89, MmaDType::Bf16, 1, 4, 2, 528, 66, 66, None, false, &[]),
+            ("stream_bf16_d528_l4", TargetSm::Sm89, MmaDType::Bf16, 1, 4, 2, 528, 66, 66, None, false, &[], None),
             // Dense S32 negative broadcast offset (`offset=-1, chunk=2`): column 0 must score exact 0.0, column 1 reads key 0.
-            ("dense_bf16_neg_off", TargetSm::Sm100a, MmaDType::Bf16, 1, 2, 2, 16, 4, 2, None, false, &[-1]),
+            ("dense_bf16_neg_off", TargetSm::Sm100a, MmaDType::Bf16, 1, 2, 2, 16, 4, 2, None, false, &[-1], None),
             // Odd-chunk `MmaSync` with live-skipped row (exercises scalar zero-out and scalar Table-139 epilogue).
-            ("dense_bf16_odd_chunk", TargetSm::Sm80, MmaDType::Bf16, 2, 16, 2, 16, 20, 15, None, true, &[0, 18]),
+            ("dense_bf16_odd_chunk", TargetSm::Sm80, MmaDType::Bf16, 2, 16, 2, 16, 20, 15, None, true, &[0, 18], None),
         ];
-        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offsets) in &cases {
+        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offsets, explicit_sel) in &cases {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let paged = page_cfg.map(|(per, size)| {
                 let page_size = size.div_ceil(per);
@@ -3027,19 +3030,29 @@ mod tests {
             }
             let out_idx = buffers.len();
             let out_bytes = (rows * queries * chunk * 4) as usize;
-            let firsts: &[usize] = if has_live && chunk.is_multiple_of(4) && width <= 128 {
-                &[0, 4, 8]
-            } else {
-                &[0]
-            };
-            for &first in firsts {
+            let sel_emitted = explicit_sel.map(|sel| {
+                let sk = emit_indexer_scores_ptx_for_selection(spec, facts, sel)
+                    .unwrap_or_else(|e| panic!("{tag} ({sel:?}): {e:?}"));
+                assert_eq!(
+                    sk.formal_abi.starts.rets[0], 4,
+                    "{tag} ({sel:?}): F32 output must accept 4-byte-aligned views"
+                );
+                sk
+            });
+            let mut runs: Vec<(&GeneratedKernel, usize)> = vec![(&emitted, 0)];
+            if let Some(ref sk) = sel_emitted {
+                runs.push((sk, 4));
+                runs.push((sk, 8));
+            }
+            for (run_kernel, first) in runs {
                 let mut run_args = args.clone();
+                run_args[0] = q_arg(run_kernel, spec);
                 let mut run_bufs = buffers.clone();
                 run_args.push(("p_out", Argument::Buffer { buffer: out_idx, first }));
                 run_bufs.push(vec![0xabu8; first + out_bytes]);
                 run_args.push(("scale", Argument::Word(u64::from(scale.to_bits()))));
 
-                let outcome = numbers::launch(&emitted, &run_args, run_bufs)
+                let outcome = numbers::launch(run_kernel, &run_args, run_bufs)
                     .unwrap_or_else(|e| panic!("{tag} (first={first}): {e}"));
                 assert!(
                     outcome.buffers[out_idx][..first].iter().all(|&b| b == 0xab),

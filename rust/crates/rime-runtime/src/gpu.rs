@@ -510,24 +510,21 @@ impl Gpu {
         Ok(())
     }
 
-    /// Ordinary pinned tensors and control words start at zero (`zero == true`). Transfer
-    /// scratch and `pinned_from_host` overwrite all bytes before being read.
-    fn pinned_memory(
+    /// Allocates a fresh portable, device-mapped pinned host buffer via `cuMemHostAlloc`.
+    fn alloc_pinned_memory(
         context: &Arc<Context>,
         bytes: usize,
         pool: Weak<Transfers>,
         zero: bool,
     ) -> Result<Arc<PinnedMemory>, RuntimeError> {
-        if let Some(cache) = pool.upgrade() {
-            let mut free = cache.free.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, buffers)) = free.range_mut(bytes..).find(|(_, buffers)| !buffers.is_empty()) {
-                let mut buffer = buffers.pop().expect("a nonempty size class");
-                buffer.pool = pool;
-                return Ok(Arc::new(buffer));
-            }
-        }
         context.bind_to_thread()?;
-        let mut memory = PinnedMemory { host: std::ptr::null_mut(), address: 0, bytes, context: context.clone(), pool: Weak::new() };
+        let mut memory = PinnedMemory {
+            host: std::ptr::null_mut(),
+            address: 0,
+            bytes,
+            context: context.clone(),
+            pool: Weak::new(),
+        };
         let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
         // SAFETY: the context is current, and the driver writes one pointer.
         unsafe { sys::cuMemHostAlloc(&mut memory.host, bytes, flags) }
@@ -542,6 +539,22 @@ impl Gpu {
         }
         memory.pool = pool;
         Ok(Arc::new(memory))
+    }
+
+    /// Ordinary pinned tensors and control words start at zero (`zero == true`). Transfer
+    /// scratch and `pinned_from_host` overwrite all bytes before being read.
+    fn pinned_memory(
+        context: &Arc<Context>,
+        bytes: usize,
+        pool: Weak<Transfers>,
+        zero: bool,
+    ) -> Result<Arc<PinnedMemory>, RuntimeError> {
+        if let Some(cache) = pool.upgrade()
+            && let Some(cached) = cache.take_cached_or_idle_slab(bytes..=usize::MAX, context, pool.clone())
+        {
+            return Ok(cached);
+        }
+        Self::alloc_pinned_memory(context, bytes, pool, zero)
     }
 
     /// Memory `stream` has yet to allocate. The caller writes it on `stream` before anyone sees it,
@@ -827,12 +840,89 @@ impl Drop for PooledEvent {
     }
 }
 
+/// Cache-line alignment for slices inside a pinned H2D upload slab so concurrent CPU writes
+/// and in-flight DMA reads never share a cache line.
+const UPLOAD_SLAB_ALIGN: usize = 64;
+/// Size of one pinned bump slab for small back-to-back H2D uploads (amortizes `cuMemHostAlloc`
+/// across up to 1,024 small uploads without hijacking larger transfer buffers).
+const UPLOAD_SLAB_BYTES: usize = 64 * 1024;
+
 #[derive(Default, Debug)]
 pub(crate) struct Transfers {
     free: Mutex<BTreeMap<usize, Vec<PinnedMemory>>>,
+    slab: Mutex<Option<ActiveSlab>>,
+}
+
+#[derive(Debug)]
+struct ActiveSlab {
+    memory: Arc<PinnedMemory>,
+    offset: usize,
+}
+
+/// Exclusive sub-slice of a pinned host buffer for one async H2D upload.
+pub(crate) struct UploadSlice {
+    memory: Arc<PinnedMemory>,
+    offset: usize,
+    len: usize,
+}
+
+impl UploadSlice {
+    pub(crate) fn upload(self, stream: &mut Stream, to: &Tensor, data: &[u8]) -> Result<(), RuntimeError> {
+        if data.len() != to.storage().len_bytes() || data.len() != self.len {
+            return Err(RuntimeError::Outside {
+                at: 0,
+                len: data.len(),
+                bytes: self.len.min(to.storage().len_bytes()),
+            });
+        }
+        // SAFETY: `self.offset + self.len <= self.memory.bytes` and this `UploadSlice` owns
+        // `[self.offset, self.offset + self.len)` exclusively on a 64-byte-aligned span disjoint
+        // from every other live slice in `self.memory`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.memory.host.cast::<u8>().add(self.offset),
+                data.len(),
+            );
+        }
+        copy_slice_to(self.memory, self.offset, stream, to)
+    }
 }
 
 impl Transfers {
+    fn take_cached_in(
+        &self,
+        range: std::ops::RangeInclusive<usize>,
+        pool: Weak<Transfers>,
+    ) -> Option<Arc<PinnedMemory>> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, buffers) = free.range_mut(range).find(|(_, buffers)| !buffers.is_empty())?;
+        let mut buffer = buffers.pop().expect("a nonempty size class");
+        buffer.pool = pool;
+        Some(Arc::new(buffer))
+    }
+
+    /// Reuses a cached buffer from `self.free`, or lends an idle uniquely owned active upload
+    /// slab (`Arc::strong_count == 1`) so D2H transfers never pin a duplicate buffer or OOM
+    /// while an idle slab sits unused.
+    fn take_cached_or_idle_slab(
+        &self,
+        range: std::ops::RangeInclusive<usize>,
+        context: &Arc<Context>,
+        pool: Weak<Transfers>,
+    ) -> Option<Arc<PinnedMemory>> {
+        if let Some(cached) = self.take_cached_in(range.clone(), pool) {
+            return Some(cached);
+        }
+        let mut guard = self.slab.lock().unwrap_or_else(PoisonError::into_inner);
+        let can_lend = guard.as_ref().is_some_and(|active| {
+            range.contains(&active.memory.bytes)
+                && Arc::ptr_eq(&active.memory.context, context)
+                && Arc::strong_count(&active.memory) == 1
+        });
+        can_lend.then(|| guard.take().expect("checked").memory)
+    }
+
     pub(crate) fn take(self: &Arc<Self>, context: &Arc<Context>, bytes: usize) -> Result<Staging, RuntimeError> {
         // Growing requests with one live transfer hold less than twice
         // the largest size class across all smaller classes together.
@@ -840,6 +930,72 @@ impl Transfers {
             dtype: BufferDType::U8, dims: vec![bytes as u64],
         })?;
         Staging::new(context, capacity, Arc::downgrade(self))
+    }
+
+    /// Acquires an exclusive pinned slice for an H2D upload. Small uploads (`<= 32 KiB`) bump-pack
+    /// into a reusable `64 KiB` pinned slab on 64-byte boundaries so bursts of concurrent small
+    /// uploads avoid repeated `cuMemHostAlloc` driver calls.
+    pub(crate) fn upload_slice(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+        bytes: usize,
+    ) -> Result<UploadSlice, RuntimeError> {
+        if bytes == 0 {
+            return Err(RuntimeError::Shape { dtype: BufferDType::U8, dims: vec![0] });
+        }
+        if bytes > UPLOAD_SLAB_BYTES / 2 {
+            let capacity = bytes.checked_next_power_of_two().ok_or(RuntimeError::Shape {
+                dtype: BufferDType::U8, dims: vec![bytes as u64],
+            })?;
+            let memory = Gpu::pinned_memory(context, capacity, Arc::downgrade(self), false)?;
+            return Ok(UploadSlice { memory, offset: 0, len: bytes });
+        }
+        let stride = bytes.next_multiple_of(UPLOAD_SLAB_ALIGN);
+        let mut old_slab = None;
+        let slice = {
+            let mut guard = self.slab.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(active) = guard.as_mut()
+                && Arc::ptr_eq(&active.memory.context, context)
+            {
+                // When only `self.slab` holds the Arc, every prior submission from this slab has
+                // retired, so rewinding to 0 reuses the hot pinned slab with zero allocations.
+                if Arc::strong_count(&active.memory) == 1 {
+                    active.offset = 0;
+                }
+                if active.offset + stride <= active.memory.bytes {
+                    let offset = active.offset;
+                    active.offset += stride;
+                    return Ok(UploadSlice { memory: Arc::clone(&active.memory), offset, len: bytes });
+                }
+            }
+            let pool = Arc::downgrade(self);
+            if let Some(cached) = self.take_cached_in(bytes..=UPLOAD_SLAB_BYTES, pool.clone()) {
+                if cached.bytes >= stride * 2 && Arc::ptr_eq(&cached.context, context) {
+                    let memory = Arc::clone(&cached);
+                    old_slab = guard.replace(ActiveSlab { memory: cached, offset: stride });
+                    UploadSlice { memory, offset: 0, len: bytes }
+                } else {
+                    UploadSlice { memory: cached, offset: 0, len: bytes }
+                }
+            } else {
+                match Gpu::alloc_pinned_memory(context, UPLOAD_SLAB_BYTES, pool.clone(), false) {
+                    Ok(fresh) => {
+                        let memory = Arc::clone(&fresh);
+                        old_slab = guard.replace(ActiveSlab { memory: fresh, offset: stride });
+                        UploadSlice { memory, offset: 0, len: bytes }
+                    }
+                    Err(err @ RuntimeError::OutOfMemory { .. }) => {
+                        let Some(fallback) = self.take_cached_in(bytes..=usize::MAX, pool) else {
+                            return Err(err);
+                        };
+                        UploadSlice { memory: fallback, offset: 0, len: bytes }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        drop(old_slab);
+        Ok(slice)
     }
 }
 
@@ -878,6 +1034,28 @@ pub struct Staging {
     memory: Arc<PinnedMemory>,
 }
 
+fn copy_slice_to(
+    memory: Arc<PinnedMemory>,
+    offset: usize,
+    stream: &mut Stream,
+    to: &Tensor,
+) -> Result<(), RuntimeError> {
+    let storage = to.storage();
+    let bytes = storage.len_bytes();
+    debug_assert!(offset.checked_add(bytes).is_some_and(|end| end <= memory.bytes));
+    // SAFETY: `offset + bytes <= memory.bytes` and `[offset, offset + bytes)` is exclusively
+    // owned by this upload and disjoint from every other live slice in `memory`.
+    let host = unsafe { memory.host.cast::<u8>().add(offset).cast::<c_void>() };
+    stream.submit(storage.context(), [(storage, true)], memory, |raw| {
+        // SAFETY: the caller filled these bytes. The submission retains
+        // the host allocation and the destination until the copy is over.
+        unsafe {
+            sys::cuMemcpyHtoDAsync_v2(storage.cu_deviceptr(), host, bytes, raw.cu_stream())
+        }
+        .result()
+    })
+}
+
 impl Staging {
     fn new(context: &Arc<Context>, bytes: usize, pool: Weak<Transfers>) -> Result<Self, RuntimeError> {
         let zero = pool.strong_count() == 0;
@@ -903,14 +1081,7 @@ impl Staging {
     }
 
     fn copy_to(&self, stream: &mut Stream, to: &Tensor) -> Result<(), RuntimeError> {
-        let storage = to.storage();
-        stream.submit(storage.context(), [(storage, true)], self.memory.clone(), |raw| {
-            // SAFETY: the caller filled these bytes. The submission retains
-            // the host allocation and the destination until the copy is over.
-            unsafe {
-                sys::cuMemcpyHtoDAsync_v2(storage.cu_deviceptr(), self.host(), storage.len_bytes(), raw.cu_stream())
-            }.result()
-        })
+        copy_slice_to(self.memory.clone(), 0, stream, to)
     }
 
     pub(crate) fn host(&self) -> *mut c_void {

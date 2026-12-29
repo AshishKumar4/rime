@@ -828,6 +828,11 @@ fn build_vec_gqa_decode_kernel(
     let q_head_stride_bytes: u32 = dqk * 4;
     let o_smem_off: u32 = q_smem_off + g_blk * q_head_stride_bytes;
     let o_head_stride_bytes: u32 = dv * 4;
+    let o_smem_aligned16 = o_smem_off.is_multiple_of(16) && o_head_stride_bytes.is_multiple_of(16);
+    let out_elem_bytes = if is_direct { elem_bytes } else { 4 };
+    let out_vec_elems = if is_direct { vec_elems } else { 4 };
+    let out_dtype = if is_direct { spec.io_dtype } else { ReductionIoDType::F32 };
+    let vec_out = vec_v && dv.is_multiple_of(out_vec_elems);
 
     let mut body = Vec::with_capacity(480);
     body.push(
@@ -839,6 +844,15 @@ fn build_vec_gqa_decode_kernel(
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
     body.push(format!("add.u32 %r_q_base, %r_smem_base, {q_smem_off};"));
     body.push(format!("add.u32 %r_o_base, %r_smem_base, {o_smem_off};"));
+    if vec_out {
+        // CTA-uniform 16B base alignment check preserves element-width `formal_abi.starts.rets[0]`
+        // while enabling 16B `st.global.v4.{b32,f32}` on every 16B-aligned output buffer.
+        body.extend([
+            "cvt.u32.u64 %r_tmp, %rd_po;".into(),
+            "and.b32 %r_tmp, %r_tmp, 15;".into(),
+            "setp.eq.u32 %p_o_al, %r_tmp, 0;".into(),
+        ]);
+    }
     if striped {
         let sub_shift = sub_lanes.trailing_zeros();
         let sub_mask = sub_lanes - 1;
@@ -921,6 +935,21 @@ fn build_vec_gqa_decode_kernel(
             for u in 0..vec_elems {
                 body.push(format!("mov.f32 %f_ro{}, 0f00000000;", g * vec_elems + u));
             }
+        } else if o_smem_aligned16 {
+            body.extend([
+                "mov.f32 %f_ov, 0f00000000;".into(),
+                "mov.u32 %r_d, %r_tid;".into(),
+                format!("L_ZO_{g}:"),
+                format!("setp.ge.u32 %p_ddone, %r_d, {};", dv / 4),
+                format!("@%p_ddone bra L_ZOE_{g};"),
+                "shl.b32 %r_soff, %r_d, 4;".into(),
+                format!("add.u32 %r_saddr, %r_o_base, {o_goff};"),
+                "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+                "st.shared.v4.f32 [%r_saddr], {%f_ov, %f_ov, %f_ov, %f_ov};".into(),
+                format!("add.u32 %r_d, %r_d, {threads};"),
+                format!("bra L_ZO_{g};"),
+                format!("L_ZOE_{g}:"),
+            ]);
         } else {
             body.push("mov.u32 %r_d, %r_tid;".into());
             body.push(format!("L_ZO_{g}:"));
@@ -961,6 +990,75 @@ fn build_vec_gqa_decode_kernel(
             "mov.u32 %r_phys_pg, 0;".into(),
         ]);
     }
+
+    // Shared epilogue helpers used by both the striped and non-striped paths:
+    // 1. Compute `%f_invl`, store `%f_lse` from thread 0, and compute `%rd_orow` for head `g`.
+    let emit_head_lse_and_orow = |body: &mut Vec<String>, g: u32| {
+        body.extend([
+            format!("add.u32 %r_gi, %r_gbase, {g};"),
+            format!("mad.lo.u32 %r_hq, %r_hkv, {gqa}, %r_gi;"),
+            format!("setp.gt.f32 %p_pos, %f_l{g}, 0f00000000;"),
+            format!("selp.f32 %f_den, %f_l{g}, 0f3f800000, %p_pos;"),
+            if req.accurate {
+                "div.rn.f32 %f_invl, 0f3f800000, %f_den;".into()
+            } else {
+                "rcp.approx.ftz.f32 %f_invl, %f_den;".into()
+            },
+            "selp.f32 %f_invl, %f_invl, 0f00000000, %p_pos;".into(),
+            "lg2.approx.f32 %f_tmp, %f_den;".into(),
+            format!("add.f32 %f_lse, %f_m{g}, %f_tmp;"),
+            "selp.f32 %f_lse, %f_lse, 0fff800000, %p_pos;".into(),
+            format!("mad.lo.u32 %r_bh, %r_b, {h_q}, %r_hq;"),
+        ]);
+        if is_direct {
+            emit_row(body, "%r_bh", &[("%r_Sq", "%r_qi")]);
+        } else {
+            emit_row(body, "%r_bh", &[("%r_Sq", "%r_qi"), (&splits.to_string(), "%r_sp")]);
+        }
+        body.extend([
+            "setp.eq.u32 %p_t0, %r_tid, 0;".into(),
+            format!("@!%p_t0 bra L_SLSE_{g};"),
+        ]);
+        emit_row_address(body, "%rd_ptr", "%rd_plse", 4);
+        body.extend([
+            "st.global.f32 [%rd_ptr], %f_lse;".into(),
+            format!("L_SLSE_{g}:"),
+        ]);
+        if is_direct {
+            emit_row(body, "%r_b", &[("%r_Sq", "%r_qi"), (&h_q.to_string(), "%r_hq")]);
+            emit_row_address(body, "%rd_orow", "%rd_po", u64::from(dv * elem_bytes));
+        } else {
+            emit_row_address(body, "%rd_orow", "%rd_po", u64::from(dv * 4));
+        }
+    };
+    // 2. Alignment-guarded 16B `st.global.v4.{b32,f32}` of `%f_u0..out_vec_elems` at `%rd_orow + %r_d * 16`.
+    let emit_vec_o_store = |body: &mut Vec<String>, tag: &str| {
+        body.extend([
+            "mul.wide.u32 %rd_off, %r_d, 16;".into(),
+            "add.u64 %rd_ptr, %rd_orow, %rd_off;".into(),
+            format!("@!%p_o_al bra L_STO_SCAL_{tag};"),
+        ]);
+        match out_dtype {
+            ReductionIoDType::F32 => {
+                body.push("st.global.v4.f32 [%rd_ptr], {%f_u0, %f_u1, %f_u2, %f_u3};".into());
+            }
+            ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+                let half = if matches!(out_dtype, ReductionIoDType::Bf16) { "bf16x2" } else { "f16x2" };
+                for k in 0..4u32 {
+                    body.push(format!("cvt.rn.{half}.f32 %r_v{k}, %f_u{}, %f_u{};", 2 * k + 1, 2 * k));
+                }
+                body.push("st.global.v4.b32 [%rd_ptr], {%r_v0, %r_v1, %r_v2, %r_v3};".into());
+            }
+        }
+        body.extend([format!("bra L_STO_END_{tag};"), format!("L_STO_SCAL_{tag}:")]);
+        for u in 0..out_vec_elems {
+            if u > 0 {
+                body.push(format!("add.u64 %rd_ptr, %rd_ptr, {out_elem_bytes};"));
+            }
+            emit_scalar_store_from_f32(body, "%rd_ptr", &format!("%f_u{u}"), out_dtype);
+        }
+        body.push(format!("L_STO_END_{tag}:"));
+    };
 
     if striped {
         if q_in_regs {
@@ -1099,38 +1197,31 @@ fn build_vec_gqa_decode_kernel(
             "L_KV_DONE:".into(),
         ]);
 
-        // 2d. Merge the `subwarps` partial `(m_g, l_g, %f_ro)` accumulators once per head via the existing SMEM budget.
-        for g in 0..g_blk {
-            let o_goff = g * o_head_stride_bytes;
+        // 2d. Parallel warp-butterfly `(m, l)` combine + in-warp subwarp `O` butterfly + parallel `v4.f32`
+        // cross-warp reduction directly into vectorized global stores (replaces `g_blk * subwarps` serialized barriers).
+        // Stage batched `(m, l)` in `%r_o_base` (disjoint from `%r_q_base`, which `L_KV_LOOP` still reads until
+        // the first `bar.sync 0` below), falling back to the disjoint 128B header at `%r_smem_base` for `dv < 2*subwarps`.
+        let batch_ml = subwarps * 2 <= dv;
+        let emit_ml_and_inwarp_o = |body: &mut Vec<String>, g: u32, ml_base_reg: &str, ml_off: u32| {
             body.extend([
-                format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
-                format!("@!%p_gok bra L_MRG_SKIP_{g};"),
-                "shl.b32 %r_soff, %r_sub, 3;".into(),
-                "add.u32 %r_saddr, %r_smem_base, %r_soff;".into(),
-                format!("@%p_sl0 st.shared.f32 [%r_saddr], %f_m{g};"),
-                format!("@%p_sl0 st.shared.f32 [%r_saddr + 4], %f_l{g};"),
-                "bar.sync 0;".into(),
-                "mov.f32 %f_mnew, 0fff800000;".into(),
+                "mov.f32 %f_tmp, 0fff800000;".into(),
+                "mov.f32 %f_ov, 0f00000000;".into(),
+                format!("setp.lt.u32 %p_tmp, %r_lane, {subwarps};"),
+                "shl.b32 %r_soff, %r_lane, 3;".into(),
+                format!("add.u32 %r_saddr, {ml_base_reg}, {ml_off};"),
+                "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+                "@%p_tmp ld.shared.v2.f32 {%f_tmp, %f_ov}, [%r_saddr];".into(),
             ]);
-            for s in 0..subwarps {
-                body.extend([
-                    format!("ld.shared.f32 %f_tmp, [%r_smem_base + {}];", s * 8),
-                    "max.f32 %f_mnew, %f_mnew, %f_tmp;".into(),
-                ]);
-            }
-            body.push("mov.f32 %f_den, 0f00000000;".into());
-            for s in 0..subwarps {
-                body.extend([
-                    format!("ld.shared.f32 %f_tmp, [%r_smem_base + {}];", s * 8),
-                    format!("ld.shared.f32 %f_ov, [%r_smem_base + {}];", s * 8 + 4),
-                    "setp.gt.f32 %p_pos, %f_ov, 0f00000000;".into(),
-                    "sub.f32 %f_tmp, %f_tmp, %f_mnew;".into(),
-                    "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
-                    format!("{ex2} %f_tmp, %f_tmp;"),
-                    "selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_pos;".into(),
-                    "fma.rn.f32 %f_den, %f_ov, %f_tmp, %f_den;".into(),
-                ]);
-            }
+            emit_warp_reduce_f32(body, "%f_tmp", "%f_mnew", ReduceOp::Max);
+            body.extend([
+                "setp.gt.f32 %p_pos, %f_ov, 0f00000000;".into(),
+                "sub.f32 %f_tmp, %f_tmp, %f_mnew;".into(),
+                "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
+                format!("{ex2} %f_tmp, %f_tmp;"),
+                "selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_pos;".into(),
+                "mul.f32 %f_ov, %f_ov, %f_tmp;".into(),
+            ]);
+            emit_warp_reduce_f32(body, "%f_ov", "%f_den", ReduceOp::Sum);
             body.extend([
                 format!("setp.gt.f32 %p_pos, %f_l{g}, 0f00000000;"),
                 format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"),
@@ -1144,33 +1235,214 @@ fn build_vec_gqa_decode_kernel(
                 let ro = format!("%f_ro{}", g * vec_elems + u);
                 body.push(format!("mul.f32 {ro}, {ro}, %f_tmp;"));
             }
+            // Collapse `32 / sub_lanes` subwarps inside each warp via `shfl.sync.bfly.b32` (zero SMEM, zero barriers).
+            let mut stride = 16u32;
+            while stride >= sub_lanes {
+                for u in 0..vec_elems {
+                    let ro = format!("%f_ro{}", g * vec_elems + u);
+                    body.extend([
+                        format!("mov.b32 %b_shfl_in, {ro};"),
+                        format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {stride}, 31, 0xffffffff;"),
+                        "mov.b32 %f_shfl, %b_shfl_out;".into(),
+                        format!("add.f32 {ro}, {ro}, %f_shfl;"),
+                    ]);
+                }
+                stride /= 2;
+            }
+        };
+        if batch_ml {
+            body.push("shl.b32 %r_soff, %r_sub, 3;".into());
+            for g in 0..g_blk {
+                let ml_off = g * subwarps * 8;
+                body.extend([
+                    format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                    "and.pred %p_tmp, %p_sl0, %p_gok;".into(),
+                    format!("add.u32 %r_saddr, %r_o_base, {ml_off};"),
+                    "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+                    format!("@%p_tmp st.shared.v2.f32 [%r_saddr], {{%f_m{g}, %f_l{g}}};"),
+                ]);
+            }
+            // Orders all warps' `(m, l)` stores into `%r_o_base` AND confirms all `L_KV_LOOP` reads of `%r_q_base` finished.
+            body.push("bar.sync 0;".into());
+            for g in 0..g_blk {
+                body.extend([
+                    format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                    format!("@!%p_gok bra L_ML_SKIP_{g};"),
+                ]);
+                emit_ml_and_inwarp_o(&mut body, g, "%r_o_base", g * subwarps * 8);
+                body.push(format!("L_ML_SKIP_{g}:"));
+            }
+            // Protect all warps' `(m, l)` reads before reusing `[%r_q_base .. +g_blk*(dqk+dv)*4)` for cross-warp `O` staging.
+            body.push("bar.sync 0;".into());
+        } else {
+            for g in 0..g_blk {
+                if g > 0 {
+                    body.push("bar.sync 0;".into());
+                }
+                body.extend([
+                    format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                    "and.pred %p_tmp, %p_sl0, %p_gok;".into(),
+                    "shl.b32 %r_soff, %r_sub, 3;".into(),
+                    "add.u32 %r_saddr, %r_smem_base, %r_soff;".into(),
+                    format!("@%p_tmp st.shared.v2.f32 [%r_saddr], {{%f_m{g}, %f_l{g}}};"),
+                    "bar.sync 0;".into(),
+                    format!("@!%p_gok bra L_ML_SKIP_{g};"),
+                ]);
+                emit_ml_and_inwarp_o(&mut body, g, "%r_smem_base", 0);
+                body.push(format!("L_ML_SKIP_{g}:"));
+            }
+        }
+
+        // Cross-warp `O` combine + direct vectorized global output store reusing `[%r_q_base .. +workspace_bytes)`.
+        let emit_store_ro_v4 = |body: &mut Vec<String>, g: u32| {
+            for u in (0..vec_elems).step_by(4) {
+                let b = g * vec_elems + u;
+                body.push(format!(
+                    "st.shared.v4.f32 [%r_saddr + {}], {{%f_ro{b}, %f_ro{}, %f_ro{}, %f_ro{}}};",
+                    u * 4, b + 1, b + 2, b + 3,
+                ));
+            }
+        };
+        let emit_reduce_and_store_from_slots = |body: &mut Vec<String>, g: u32, slot_base: u32, active_warps: u32| {
+            let n_out_vecs = dv / out_vec_elems;
             body.extend([
-                format!("mul.lo.u32 %r_soff, %r_slane, {};", vec_elems * 4),
-                format!("add.u32 %r_saddr, %r_o_base, {o_goff};"),
+                format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                format!("@!%p_gok bra L_ST_SKIP_{g};"),
+            ]);
+            emit_head_lse_and_orow(body, g);
+            body.extend([
+                "mov.u32 %r_d, %r_tid;".into(),
+                format!("L_STO_{g}:"),
+                format!("setp.ge.u32 %p_ddone, %r_d, {n_out_vecs};"),
+                format!("@%p_ddone bra L_ST_SKIP_{g};"),
+                format!("mul.lo.u32 %r_soff, %r_d, {};", out_vec_elems * 4),
+                format!("add.u32 %r_saddr, %r_q_base, {slot_base};"),
                 "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
             ]);
-            for s in 0..subwarps {
+            for h in 0..(out_vec_elems / 4) {
+                let u0 = h * 4;
+                let h_off = h * 16;
+                body.push(format!(
+                    "ld.shared.v4.f32 {{%f_u{u0}, %f_u{}, %f_u{}, %f_u{}}}, [%r_saddr + {h_off}];",
+                    u0 + 1, u0 + 2, u0 + 3,
+                ));
+                for w in 1..active_warps {
+                    let w_off = w * dv * 4 + h_off;
+                    body.extend([
+                        format!("ld.shared.v4.f32 {{%f_ov, %f_ov1, %f_ov2, %f_ov3}}, [%r_saddr + {w_off}];"),
+                        format!("add.f32 %f_u{u0}, %f_u{u0}, %f_ov;"),
+                        format!("add.f32 %f_u{}, %f_u{}, %f_ov1;", u0 + 1, u0 + 1),
+                        format!("add.f32 %f_u{}, %f_u{}, %f_ov2;", u0 + 2, u0 + 2),
+                        format!("add.f32 %f_u{}, %f_u{}, %f_ov3;", u0 + 3, u0 + 3),
+                    ]);
+                }
+                for j in 0..4u32 {
+                    body.push(format!("mul.f32 %f_u{}, %f_u{}, %f_invl;", u0 + j, u0 + j));
+                }
+            }
+            emit_vec_o_store(body, &format!("S_{g}"));
+            body.extend([
+                format!("add.u32 %r_d, %r_d, {threads};"),
+                format!("bra L_STO_{g};"),
+                format!("L_ST_SKIP_{g}:"),
+            ]);
+        };
+        let o_warp_slots = (g_blk * (dqk + dv)) / dv;
+        if o_warp_slots >= warps {
+            let heads_per_batch = (o_warp_slots / warps).min(g_blk);
+            let mut batch_start = 0u32;
+            while batch_start < g_blk {
+                let batch_end = (batch_start + heads_per_batch).min(g_blk);
+                if batch_start > 0 {
+                    body.push("bar.sync 0;".into());
+                }
+                body.push(format!("mul.lo.u32 %r_soff, %r_lane, {};", vec_elems * 4));
+                for (slot_idx, g) in (batch_start..batch_end).enumerate() {
+                    let slot_base = (slot_idx as u32) * warps * dv * 4;
+                    body.extend([
+                        format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                        format!("setp.lt.u32 %p_tmp, %r_lane, {n_vec_v};"),
+                        "and.pred %p_tmp, %p_tmp, %p_gok;".into(),
+                        format!("@!%p_tmp bra L_WS_{g};"),
+                        format!("mad.lo.u32 %r_saddr, %r_warp, {}, %r_q_base;", dv * 4),
+                        format!("add.u32 %r_saddr, %r_saddr, {slot_base};"),
+                        "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+                    ]);
+                    emit_store_ro_v4(&mut body, g);
+                    body.push(format!("L_WS_{g}:"));
+                }
+                body.push("bar.sync 0;".into());
+                for (slot_idx, g) in (batch_start..batch_end).enumerate() {
+                    let slot_base = (slot_idx as u32) * warps * dv * 4;
+                    emit_reduce_and_store_from_slots(&mut body, g, slot_base, warps);
+                }
+                batch_start = batch_end;
+            }
+        } else {
+            let emit_warp_slot_guard = |body: &mut Vec<String>, g: u32, lo: u32, hi: u32, skip_lbl: &str| {
+                body.push(format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"));
+                if lo > 0 {
+                    body.extend([
+                        format!("setp.ge.u32 %p_tmp, %r_warp, {lo};"),
+                        format!("setp.lt.u32 %p_w0, %r_warp, {hi};"),
+                        "and.pred %p_tmp, %p_tmp, %p_w0;".into(),
+                    ]);
+                } else {
+                    body.push(format!("setp.lt.u32 %p_tmp, %r_warp, {hi};"));
+                }
                 body.extend([
-                    format!("setp.eq.u32 %p_tmp, %r_sub, {s};"),
-                    "and.pred %p_tmp, %p_tmp, %p_vok;".into(),
-                    format!("@!%p_tmp bra L_MRGO_{g}_{s};"),
+                    format!("setp.lt.u32 %p_w0, %r_lane, {n_vec_v};"),
+                    "and.pred %p_tmp, %p_tmp, %p_w0;".into(),
+                    "and.pred %p_tmp, %p_tmp, %p_gok;".into(),
+                    format!("@!%p_tmp bra {skip_lbl};"),
                 ]);
-                for u in 0..vec_elems {
-                    let uoff = u * 4;
-                    let ro = format!("%f_ro{}", g * vec_elems + u);
-                    if s == 0 {
-                        body.push(format!("st.shared.f32 [%r_saddr + {uoff}], {ro};"));
-                    } else {
+                let slot_reg = if lo > 0 {
+                    body.push(format!("sub.u32 %r_tmp, %r_warp, {lo};"));
+                    "%r_tmp"
+                } else {
+                    "%r_warp"
+                };
+                body.extend([
+                    format!("mad.lo.u32 %r_saddr, {slot_reg}, {}, %r_q_base;", dv * 4),
+                    "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+                ]);
+            };
+            for g in 0..g_blk {
+                if g > 0 {
+                    body.push("bar.sync 0;".into());
+                }
+                body.push(format!("mul.lo.u32 %r_soff, %r_lane, {};", vec_elems * 4));
+                let mut active = warps;
+                let mut round = 0u32;
+                while active > o_warp_slots {
+                    let step = (active / 2).min(o_warp_slots);
+                    let src_lo = active - step;
+                    let dst_lo = src_lo - step;
+                    let (tw, tr) = (format!("L_TW_{g}_{round}"), format!("L_TR_{g}_{round}"));
+                    emit_warp_slot_guard(&mut body, g, src_lo, active, &tw);
+                    emit_store_ro_v4(&mut body, g);
+                    body.extend([format!("{tw}:"), "bar.sync 0;".into()]);
+                    emit_warp_slot_guard(&mut body, g, dst_lo, src_lo, &tr);
+                    for u in (0..vec_elems).step_by(4) {
+                        let b = g * vec_elems + u;
                         body.extend([
-                            format!("ld.shared.f32 %f_ov, [%r_saddr + {uoff}];"),
-                            format!("add.f32 %f_ov, %f_ov, {ro};"),
-                            format!("st.shared.f32 [%r_saddr + {uoff}], %f_ov;"),
+                            format!("ld.shared.v4.f32 {{%f_ov, %f_ov1, %f_ov2, %f_ov3}}, [%r_saddr + {}];", u * 4),
+                            format!("add.f32 %f_ro{b}, %f_ro{b}, %f_ov;"),
+                            format!("add.f32 %f_ro{}, %f_ro{}, %f_ov1;", b + 1, b + 1),
+                            format!("add.f32 %f_ro{}, %f_ro{}, %f_ov2;", b + 2, b + 2),
+                            format!("add.f32 %f_ro{}, %f_ro{}, %f_ov3;", b + 3, b + 3),
                         ]);
                     }
+                    body.extend([format!("{tr}:"), "bar.sync 0;".into()]);
+                    active -= step;
+                    round += 1;
                 }
-                body.extend([format!("L_MRGO_{g}_{s}:"), "bar.sync 0;".into()]);
+                let ws = format!("L_WS_{g}");
+                emit_warp_slot_guard(&mut body, g, 0, active, &ws);
+                emit_store_ro_v4(&mut body, g);
+                body.extend([format!("{ws}:"), "bar.sync 0;".into()]);
+                emit_reduce_and_store_from_slots(&mut body, g, 0, active);
             }
-            body.push(format!("L_MRG_SKIP_{g}:"));
         }
     } else {
     // 2. SINGLE KV loop over `[kstart, kend)` reading K and V ONCE for all `g_cur` query heads!
@@ -1209,10 +1481,15 @@ fn build_vec_gqa_decode_kernel(
             body.push(format!("@!%p_gok bra L_DK_SKIP_{g};"));
             body.push(format!("add.u32 %r_saddr, %r_q_base, {q_goff};"));
             body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-            for u in 0..vec_elems {
+            for u in (0..vec_elems).step_by(4) {
                 let uoff = u * 4;
-                body.push(format!("ld.shared.f32 %f_qv, [%r_saddr + {uoff}];"));
-                body.push(format!("fma.rn.f32 %f_dot{g}, %f_qv, %f_u{u}, %f_dot{g};"));
+                body.extend([
+                    format!("ld.shared.v4.f32 {{%f_ov, %f_ov1, %f_ov2, %f_ov3}}, [%r_saddr + {uoff}];"),
+                    format!("fma.rn.f32 %f_dot{g}, %f_ov, %f_u{u}, %f_dot{g};"),
+                    format!("fma.rn.f32 %f_dot{g}, %f_ov1, %f_u{}, %f_dot{g};", u + 1),
+                    format!("fma.rn.f32 %f_dot{g}, %f_ov2, %f_u{}, %f_dot{g};", u + 2),
+                    format!("fma.rn.f32 %f_dot{g}, %f_ov3, %f_u{}, %f_dot{g};", u + 3),
+                ]);
             }
             body.push(format!("L_DK_SKIP_{g}:"));
         }
@@ -1287,12 +1564,30 @@ fn build_vec_gqa_decode_kernel(
             body.push(format!("@!%p_gok bra L_DV_SKIP_{g};"));
             body.push(format!("add.u32 %r_saddr, %r_o_base, {o_goff};"));
             body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-            for u in 0..vec_elems {
-                let uoff = u * 4;
-                body.push(format!("ld.shared.f32 %f_ov, [%r_saddr + {uoff}];"));
-                body.push(format!("mul.f32 %f_ov, %f_ov, %f_al{g};"));
-                body.push(format!("fma.rn.f32 %f_ov, %f_p{g}, %f_u{u}, %f_ov;"));
-                body.push(format!("st.shared.f32 [%r_saddr + {uoff}], %f_ov;"));
+            if o_smem_aligned16 {
+                for u in (0..vec_elems).step_by(4) {
+                    let uoff = u * 4;
+                    body.extend([
+                        format!("ld.shared.v4.f32 {{%f_ov, %f_ov1, %f_ov2, %f_ov3}}, [%r_saddr + {uoff}];"),
+                        format!("mul.f32 %f_ov, %f_ov, %f_al{g};"),
+                        format!("mul.f32 %f_ov1, %f_ov1, %f_al{g};"),
+                        format!("mul.f32 %f_ov2, %f_ov2, %f_al{g};"),
+                        format!("mul.f32 %f_ov3, %f_ov3, %f_al{g};"),
+                        format!("fma.rn.f32 %f_ov, %f_p{g}, %f_u{u}, %f_ov;"),
+                        format!("fma.rn.f32 %f_ov1, %f_p{g}, %f_u{}, %f_ov1;", u + 1),
+                        format!("fma.rn.f32 %f_ov2, %f_p{g}, %f_u{}, %f_ov2;", u + 2),
+                        format!("fma.rn.f32 %f_ov3, %f_p{g}, %f_u{}, %f_ov3;", u + 3),
+                        format!("st.shared.v4.f32 [%r_saddr + {uoff}], {{%f_ov, %f_ov1, %f_ov2, %f_ov3}};"),
+                    ]);
+                }
+            } else {
+                for u in 0..vec_elems {
+                    let uoff = u * 4;
+                    body.push(format!("ld.shared.f32 %f_ov, [%r_saddr + {uoff}];"));
+                    body.push(format!("mul.f32 %f_ov, %f_ov, %f_al{g};"));
+                    body.push(format!("fma.rn.f32 %f_ov, %f_p{g}, %f_u{u}, %f_ov;"));
+                    body.push(format!("st.shared.f32 [%r_saddr + {uoff}], %f_ov;"));
+                }
             }
             body.push(format!("L_DV_SKIP_{g}:"));
         }
@@ -1329,75 +1624,58 @@ fn build_vec_gqa_decode_kernel(
     body.push("add.u32 %r_k, %r_k, 1;".into());
     body.push("bra L_KV_LOOP;".into());
 
-    // 3. Normalize & store each of the `g_cur` heads (FP32 partial OR fused direct narrow out).
+    // 3. Non-striped epilogue: normalize & store each of the `g_cur` heads (vectorized 16B when `vec_out`).
     body.push("L_KV_DONE:".into());
-    }
     for g in 0..g_blk {
         let o_goff = g * o_head_stride_bytes;
         body.push(format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"));
         body.push(format!("@!%p_gok bra L_ST_SKIP_{g};"));
-        body.push(format!("add.u32 %r_gi, %r_gbase, {g};"));
-        body.push(format!("mad.lo.u32 %r_hq, %r_hkv, {gqa}, %r_gi;"));
-        body.push(format!("setp.gt.f32 %p_pos, %f_l{g}, 0f00000000;"));
-        body.push(format!("selp.f32 %f_den, %f_l{g}, 0f3f800000, %p_pos;"));
-        if req.accurate {
-            body.push("div.rn.f32 %f_invl, 0f3f800000, %f_den;".into());
+        emit_head_lse_and_orow(&mut body, g);
+        if vec_out && o_smem_aligned16 {
+            let n_out_vecs = dv / out_vec_elems;
+            body.extend([
+                "mov.u32 %r_d, %r_tid;".into(),
+                format!("L_STO_{g}:"),
+                format!("setp.ge.u32 %p_ddone, %r_d, {n_out_vecs};"),
+                format!("@%p_ddone bra L_ST_SKIP_{g};"),
+                format!("mul.lo.u32 %r_soff, %r_d, {};", out_vec_elems * 4),
+                format!("add.u32 %r_saddr, %r_o_base, {o_goff};"),
+                "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+            ]);
+            for h in 0..(out_vec_elems / 4) {
+                let u0 = h * 4;
+                body.push(format!(
+                    "ld.shared.v4.f32 {{%f_u{u0}, %f_u{}, %f_u{}, %f_u{}}}, [%r_saddr + {}];",
+                    u0 + 1, u0 + 2, u0 + 3, h * 16,
+                ));
+                for j in 0..4u32 {
+                    body.push(format!("mul.f32 %f_u{}, %f_u{}, %f_invl;", u0 + j, u0 + j));
+                }
+            }
+            emit_vec_o_store(&mut body, &format!("N_{g}"));
+            body.extend([
+                format!("add.u32 %r_d, %r_d, {threads};"),
+                format!("bra L_STO_{g};"),
+            ]);
         } else {
-            body.push("rcp.approx.ftz.f32 %f_invl, %f_den;".into());
-        }
-        body.push("selp.f32 %f_invl, %f_invl, 0f00000000, %p_pos;".into());
-        body.push("lg2.approx.f32 %f_tmp, %f_den;".into());
-        body.push(format!("add.f32 %f_lse, %f_m{g}, %f_tmp;"));
-        body.push("selp.f32 %f_lse, %f_lse, 0fff800000, %p_pos;".into());
-
-        body.push(format!("mad.lo.u32 %r_bh, %r_b, {h_q}, %r_hq;"));
-        if is_direct {
-            emit_row(&mut body, "%r_bh", &[("%r_Sq", "%r_qi")]);
-            body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-            body.push(format!("@!%p_t0 bra L_SLSE_{g};"));
-            emit_row_address(&mut body, "%rd_ptr", "%rd_plse", 4);
-            body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
-            body.push(format!("L_SLSE_{g}:"));
-            emit_row(&mut body, "%r_b", &[("%r_Sq", "%r_qi"), (&h_q.to_string(), "%r_hq")]);
-            emit_row_address(&mut body, "%rd_orow", "%rd_po", u64::from(dv * elem_bytes));
-            body.push("mov.u32 %r_d, %r_tid;".into());
-            body.push(format!("L_STO_{g}:"));
-            body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
-            body.push(format!("@%p_ddone bra L_ST_SKIP_{g};"));
-            body.push("shl.b32 %r_soff, %r_d, 2;".into());
-            body.push(format!("add.u32 %r_saddr, %r_o_base, {o_goff};"));
-            body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_ov, [%r_saddr];".into());
-            body.push("mul.f32 %f_ov, %f_ov, %f_invl;".into());
-            body.push(format!("mul.wide.u32 %rd_off, %r_d, {elem_bytes};"));
-            body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_ov", spec.io_dtype);
-            body.push(format!("add.u32 %r_d, %r_d, {threads};"));
-            body.push(format!("bra L_STO_{g};"));
-        } else {
-            emit_row(&mut body, "%r_bh", &[("%r_Sq", "%r_qi"), (&splits.to_string(), "%r_sp")]);
-            body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-            body.push(format!("@!%p_t0 bra L_SLSE_{g};"));
-            emit_row_address(&mut body, "%rd_ptr", "%rd_plse", 4);
-            body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
-            body.push(format!("L_SLSE_{g}:"));
-            emit_row_address(&mut body, "%rd_orow", "%rd_po", u64::from(dv * 4));
-            body.push("mov.u32 %r_d, %r_tid;".into());
-            body.push(format!("L_STO_{g}:"));
-            body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
-            body.push(format!("@%p_ddone bra L_ST_SKIP_{g};"));
-            body.push("shl.b32 %r_soff, %r_d, 2;".into());
-            body.push(format!("add.u32 %r_saddr, %r_o_base, {o_goff};"));
-            body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_ov, [%r_saddr];".into());
-            body.push("mul.f32 %f_ov, %f_ov, %f_invl;".into());
-            body.push("mul.wide.u32 %rd_off, %r_d, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_ov;".into());
-            body.push(format!("add.u32 %r_d, %r_d, {threads};"));
-            body.push(format!("bra L_STO_{g};"));
+            body.extend([
+                "mov.u32 %r_d, %r_tid;".into(),
+                format!("L_STO_{g}:"),
+                format!("setp.ge.u32 %p_ddone, %r_d, {dv};"),
+                format!("@%p_ddone bra L_ST_SKIP_{g};"),
+                "shl.b32 %r_soff, %r_d, 2;".into(),
+                format!("add.u32 %r_saddr, %r_o_base, {o_goff};"),
+                "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+                "ld.shared.f32 %f_ov, [%r_saddr];".into(),
+                "mul.f32 %f_ov, %f_ov, %f_invl;".into(),
+                format!("mul.wide.u32 %rd_off, %r_d, {out_elem_bytes};"),
+                "add.u64 %rd_ptr, %rd_orow, %rd_off;".into(),
+            ]);
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_ov", out_dtype);
+            body.extend([format!("add.u32 %r_d, %r_d, {threads};"), format!("bra L_STO_{g};")]);
         }
         body.push(format!("L_ST_SKIP_{g}:"));
+    }
     }
     body.push("bar.sync 0;".into());
     body.push(format!("add.u32 %r_gbase, %r_gbase, {g_blk};"));
@@ -1412,7 +1690,7 @@ fn build_vec_gqa_decode_kernel(
             &[
                 "%p_oob", "%p_tmp", "%p_gdone", "%p_gok", "%p_ddone", "%p_sp0", "%p_kdone",
                 "%p_pos", "%p_t0", "%p_lane0", "%p_w0", "%p_inw", "%p_kok", "%p_vok", "%p_sl0",
-                "%p_kval",
+                "%p_kval", "%p_o_al",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
@@ -1450,8 +1728,9 @@ fn build_vec_gqa_decode_kernel(
             PtxType::F32,
             &[
                 "%f_scale", "%f_cap", "%f_cap_log2e", "%f_scale_inv_cap", "%f_v", "%f_qv", "%f_kv",
-                "%f_score", "%f_tmp", "%f_mnew", "%f_ov", "%f_vv", "%f_den", "%f_invl", "%f_lse",
-                "%f_shfl", "%f_wacc", "%f_sc_z", "%f_sc_e", "%f_sc_den", "%f_t",
+                "%f_score", "%f_tmp", "%f_mnew", "%f_ov", "%f_ov1", "%f_ov2", "%f_ov3", "%f_vv",
+                "%f_den", "%f_invl", "%f_lse", "%f_shfl", "%f_wacc", "%f_sc_z", "%f_sc_e",
+                "%f_sc_den", "%f_t",
             ],
         ),
     ];
@@ -2035,14 +2314,9 @@ mod plan_only_tests {
         );
     }
 
-    #[test]
-    fn planned_decode_matches_emitted_and_honors_facts() {
-        let sm = TargetSm::Sm100a;
-        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-        let other_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
-
-        let base_req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::DecodeSplitKv,
+    fn base_decode_req(kind: AttentionScheduleKind, requested_splits: u32) -> AttentionPlanRequest {
+        AttentionPlanRequest {
+            kind,
             dtype: MmaDType::Bf16,
             batch: 2,
             seq_q: 1,
@@ -2061,13 +2335,22 @@ mod plan_only_tests {
             requested_block_q: 0,
             requested_block_kv: 0,
             requested_stages: 0,
-            requested_splits: 2,
+            requested_splits,
             keeps_probabilities: false,
             staged_key_bytes: 0,
             values_in_key: false,
             makes: crate::codegen::attention::GRADIENTS_MADE,
             split_grads: false,
-        };
+        }
+    }
+
+    #[test]
+    fn planned_decode_matches_emitted_and_honors_facts() {
+        let sm = TargetSm::Sm100a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let other_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+
+        let base_req = base_decode_req(AttentionScheduleKind::DecodeSplitKv, 2);
         let split_spec = FlashDecodeSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
@@ -2136,5 +2419,226 @@ mod plan_only_tests {
         tiny_facts.max_smem_bytes = 256;
         assert!(plan_flash_decode_split_kv_with_facts(split_spec, tiny_facts).is_err());
         assert!(emit_flash_decode_split_kv_ptx_with_facts(split_spec, tiny_facts).is_err());
+    }
+
+    #[test]
+    fn parallel_decode_epilogue_and_vec_stores_match_f64_across_striped_tree_mla_and_shifted_outputs() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
+            run_ptx_grid_3d, s32_bytes,
+        };
+        use crate::codegen::tma::{BufferContract, KernelParamBinding};
+
+        let sm = TargetSm::Sm100a;
+        let base_req = AttentionPlanRequest {
+            mask: AttentionMask::Full,
+            ..base_decode_req(AttentionScheduleKind::DecodeDirect, 1)
+        };
+        struct DecodeCase<'a> {
+            tag: &'a str,
+            kind: AttentionScheduleKind,
+            io_dtype: ReductionIoDType,
+            batch: usize,
+            hq: usize,
+            dqk: usize,
+            dv: usize,
+            splits: usize,
+            kv_lens: &'a [i32],
+            shift_bytes: usize,
+        }
+        // 1. Striped GQA=8 D=128 BF16 Direct (2 batches of 4 heads, 2nd batch item empty KV=0, +2B shifted output).
+        // 2. Striped MHA (g_blk=1 -> o_warp_slots < warps tree reduce) D=64 F32 SplitKv (splits=2, +4B shifted output).
+        // 3. Non-striped MLA 576/512 GQA=2 BF16 Direct (v4.f32 SMEM L_ZO/L_DOT/L_ACC_V + 16B store, +2B shifted output).
+        let cases = [
+            DecodeCase { tag: "striped_gqa8_d128_bf16_direct", kind: AttentionScheduleKind::DecodeDirect, io_dtype: ReductionIoDType::Bf16, batch: 2, hq: 8, dqk: 128, dv: 128, splits: 1, kv_lens: &[25, 0], shift_bytes: 2 },
+            DecodeCase { tag: "striped_mha_d64_f32_split2", kind: AttentionScheduleKind::DecodeSplitKv, io_dtype: ReductionIoDType::F32, batch: 1, hq: 1, dqk: 64, dv: 64, splits: 2, kv_lens: &[19], shift_bytes: 4 },
+            DecodeCase { tag: "mla_576_512_bf16_direct", kind: AttentionScheduleKind::DecodeDirect, io_dtype: ReductionIoDType::Bf16, batch: 1, hq: 2, dqk: 576, dv: 512, splits: 1, kv_lens: &[7], shift_bytes: 2 },
+        ];
+        for DecodeCase { tag, kind, io_dtype, batch, hq, dqk, dv, splits, kv_lens, shift_bytes } in cases {
+            let is_direct = matches!(kind, AttentionScheduleKind::DecodeDirect);
+            let kv_cap = kv_lens.iter().copied().max().unwrap_or(1).max(1) as usize;
+            let spec = FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype,
+                kv_head_major_pages: false,
+                has_spans: false,
+                req: AttentionPlanRequest {
+                    kind,
+                    dtype: io_dtype.to_mma_dtype(),
+                    batch: batch as u32,
+                    seq_q: 1,
+                    seq_kv: kv_cap as u32,
+                    num_q_heads: hq as u32,
+                    num_kv_heads: 1,
+                    head_dim: dqk as u32,
+                    value_dim: dv as u32,
+                    requested_splits: splits as u32,
+                    ..base_req
+                },
+            };
+            let emitted = if is_direct {
+                emit_flash_decode_direct_ptx(spec)
+            } else {
+                emit_flash_decode_split_kv_ptx(spec)
+            }
+            .unwrap_or_else(|e| panic!("{tag}: {e}"));
+            let out_elem = if is_direct { io_dtype.element_bytes() as u8 } else { 4u8 };
+            assert_eq!(emitted.formal_abi.starts.rets[0], out_elem, "{tag}: output ABI start must stay {out_elem}B");
+
+            let quant = |x: f32| match io_dtype {
+                ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(x)),
+                ReductionIoDType::F32 => x,
+                ReductionIoDType::F16 => unreachable!(),
+            };
+            let to_bytes = |vals: &[f32]| match io_dtype {
+                ReductionIoDType::Bf16 => bf16_bytes(vals),
+                ReductionIoDType::F32 => f32_bytes(vals),
+                ReductionIoDType::F16 => unreachable!(),
+            };
+            let q: Vec<f32> = (0..batch * hq * dqk)
+                .map(|i| quant((((i * 7 + 3) % 13) as f32 - 6.0) * 0.09))
+                .collect();
+            let k: Vec<f32> = (0..batch * kv_cap * dqk)
+                .map(|i| quant((((i * 5 + 1) % 11) as f32 - 5.0) * 0.08))
+                .collect();
+            let v: Vec<f32> = (0..batch * kv_cap * dv)
+                .map(|i| quant((((i * 11 + 2) % 15) as f32 - 7.0) * 0.07))
+                .collect();
+            let scale = 1.0 / (dqk as f64).sqrt();
+            let scale_log2e = (scale * std::f64::consts::LOG2_E) as f32;
+
+            let io_buf = io_to_buffer_dtype(io_dtype);
+            let ret0_contract = if is_direct {
+                BufferContract { dtype: io_buf, rank: 4, dims: [batch as u64, 1, hq as u64, dv as u64, 1] }
+            } else {
+                BufferContract { dtype: BufferDType::F32, rank: 4, dims: [(batch * hq) as u64, 1, splits as u64, dv as u64, 1] }
+            };
+            let ret1_contract = if is_direct {
+                BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, hq as u64, 1, 1, 1] }
+            } else {
+                BufferContract { dtype: BufferDType::F32, rank: 3, dims: [(batch * hq) as u64, 1, splits as u64, 1, 1] }
+            };
+            let launch = emitted
+                .formal_abi
+                .eval_launch(
+                    sm,
+                    &[
+                        BufferContract { dtype: io_buf, rank: 4, dims: [batch as u64, 1, hq as u64, dqk as u64, 1] },
+                        BufferContract { dtype: io_buf, rank: 4, dims: [batch as u64, kv_cap as u64, 1, dqk as u64, 1] },
+                        BufferContract { dtype: io_buf, rank: 4, dims: [batch as u64, kv_cap as u64, 1, dv as u64, 1] },
+                        BufferContract { dtype: BufferDType::S32, rank: 1, dims: [batch as u64, 1, 1, 1, 1] },
+                    ],
+                    &[ret0_contract, ret1_contract],
+                    &[
+                        KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits()),
+                        KernelParamBinding::ScalarF32Bits(0.0f32.to_bits()),
+                    ],
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{tag} eval_launch: {e}"));
+
+            // Exact FP64 truth per `(b, h, sp)`.
+            let mut ref_o = vec![0.0f64; batch * hq * splits * dv];
+            let mut ref_lse = vec![f64::NEG_INFINITY; batch * hq * splits];
+            for (b, &kv_len_i32) in kv_lens.iter().enumerate() {
+                let kv_len = kv_len_i32.max(0) as usize;
+                let sp_sz = kv_len.div_ceil(splits);
+                for h in 0..hq {
+                    let q_row = &q[(b * hq + h) * dqk..(b * hq + h + 1) * dqk];
+                    for sp in 0..splits {
+                        let k0 = (sp * sp_sz).min(kv_len);
+                        let k1 = (k0 + sp_sz).min(kv_len);
+                        if k0 >= k1 {
+                            continue;
+                        }
+                        let mut scores = Vec::with_capacity(k1 - k0);
+                        let mut peak = f64::NEG_INFINITY;
+                        for ki in k0..k1 {
+                            let k_row = &k[(b * kv_cap + ki) * dqk..(b * kv_cap + ki + 1) * dqk];
+                            let dot: f64 = q_row.iter().zip(k_row).map(|(&qv, &kv)| f64::from(qv) * f64::from(kv)).sum();
+                            let s = dot * scale * std::f64::consts::LOG2_E;
+                            scores.push(s);
+                            peak = peak.max(s);
+                        }
+                        let exps: Vec<f64> = scores.iter().map(|&s| (s - peak).exp2()).collect();
+                        let denom: f64 = exps.iter().sum();
+                        let lse_idx = (b * hq + h) * splits + sp;
+                        ref_lse[lse_idx] = peak + denom.log2();
+                        let out_row = &mut ref_o[lse_idx * dv..(lse_idx + 1) * dv];
+                        for (off, &ev) in exps.iter().enumerate() {
+                            let p = ev / denom;
+                            let v_row = &v[(b * kv_cap + k0 + off) * dv..(b * kv_cap + k0 + off + 1) * dv];
+                            for (dst, &vv) in out_row.iter_mut().zip(v_row) {
+                                *dst += p * f64::from(vv);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let out_elems = batch * hq * splits * dv;
+            let out_nbytes = out_elems * usize::from(out_elem);
+            let mut raw_outs: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+            for (idx, shift) in [0usize, shift_bytes].into_iter().enumerate() {
+                let mut o_buf = vec![0xFFu8; shift];
+                o_buf.extend(std::iter::repeat_n(0xAAu8, out_nbytes));
+                let bufs = vec![
+                    to_bytes(&q),
+                    to_bytes(&k),
+                    to_bytes(&v),
+                    s32_bytes(kv_lens),
+                    o_buf,
+                    vec![0xAAu8; batch * hq * splits * 4],
+                ];
+                let o_param = if shift == 0 { ParamVal::Buf(4) } else { ParamVal::BufFrom(4, shift) };
+                let params = [
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_kv_lens", ParamVal::Buf(3)),
+                    ("p_po", o_param),
+                    ("p_plse", ParamVal::Buf(5)),
+                    ("p_batch", ParamVal::U32(batch as u32)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                    ("p_kv_stride", ParamVal::U32(kv_cap as u32)),
+                    ("p_max_pages", ParamVal::U32(0)),
+                    ("p_num_pages", ParamVal::U32(batch as u32)),
+                    ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                    ("p_softcap", ParamVal::F32(0.0)),
+                ];
+                let res = run_ptx_grid_3d(
+                    &emitted.ptx_text,
+                    launch.grid(),
+                    emitted.threads_per_block,
+                    emitted.smem_bytes,
+                    &params,
+                    bufs,
+                );
+                assert!(res.buffers[4][..shift].iter().all(|&b| b == 0xFF), "{tag} shift={shift}: overwrote prefix guard");
+                let payload = res.buffers[4][shift..].to_vec();
+                let got_o = if is_direct && matches!(io_dtype, ReductionIoDType::Bf16) {
+                    read_bf16s(&payload)
+                } else {
+                    read_f32s(&payload)
+                };
+                let got_lse = read_f32s(&res.buffers[5]);
+                assert_eq!(got_o.len(), ref_o.len());
+                assert_eq!(got_lse.len(), ref_lse.len());
+                let tol = if matches!(io_dtype, ReductionIoDType::Bf16) { 2e-2 } else { 1e-4 };
+                for (i, (&g, &r)) in got_o.iter().zip(&ref_o).enumerate() {
+                    assert!(g.is_finite(), "{tag} shift={shift} O[{i}] non-finite: {g}");
+                    assert!((f64::from(g) - r).abs() < tol * r.abs().max(1.0), "{tag} shift={shift} O[{i}] got={g} ref={r}");
+                }
+                for (i, (&g, &r)) in got_lse.iter().zip(&ref_lse).enumerate() {
+                    if r.is_infinite() {
+                        assert!(g.is_infinite() && g.is_sign_negative(), "{tag} shift={shift} LSE[{i}] expected -inf got {g}");
+                    } else {
+                        assert!(g.is_finite() && (f64::from(g) - r).abs() < 2e-3, "{tag} shift={shift} LSE[{i}] got={g} ref={r}");
+                    }
+                }
+                raw_outs[idx] = payload;
+            }
+            assert_eq!(raw_outs[0], raw_outs[1], "{tag}: aligned 16B store and shifted scalar fallback must match bit-for-bit");
+        }
     }
 }

@@ -1984,7 +1984,7 @@ fn build_stage4_hopper_wgmma(
         emit_zeroed_a_rows(&mut body, &plan, atom_bytes, atoms, a_rows, consumer_threads);
     }
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
+    let a_cwg_reg = crate::codegen::ir::emit_hopper_cwg_a_offset(&mut body, consumer_wgs, cwg_a_stride_bytes);
     if let Some(ep) = tma_ep.or(sums_smem_ep) {
         if consumer_wgs > 1 {
             body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());
@@ -2061,7 +2061,7 @@ fn build_stage4_hopper_wgmma(
             })
             .collect();
         crate::codegen::ir::emit_smem_desc_steps(
-            body, "%r_sbase", Some("%r_cwg_a"), (desc_template, desc_b_template), &offsets, |body, _, da, db| {
+            body, "%r_sbase", a_cwg_reg, (desc_template, desc_b_template), &offsets, |body, _, da, db| {
                 body.push(format_hopper_wgmma_ss_inst_major(
                     req.dtype, wgmma_n, wk, &acc_list, da, db, (false, b_kn_swz.is_some()),
                 ));

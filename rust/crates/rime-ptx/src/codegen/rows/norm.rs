@@ -210,6 +210,7 @@ pub const fn derive_row_norm_fwd_plan(
         plan.launch.cache_tier = RowCacheTier::Streaming;
         plan.launch.min_cta_per_sm = if plan.launch.threads_per_block <= 512
             && plan.launch.threads_per_block * 2 <= facts.resident_threads
+            && !(opts.has_epilogue_hook && plan.launch.threads_per_block >= 512)
         {
             2u32
         } else {
