@@ -48,8 +48,6 @@ struct Cut {
     readers: Vec<usize>,
     /// Proposal in which this cut first contributes to a live peak.
     proposal: Option<usize>,
-    /// True once a subsuming cut moves this cut's producer inside its own chain.
-    subsumed: bool,
 }
 
 impl Cut {
@@ -59,6 +57,7 @@ impl Cut {
 }
 
 pub(crate) struct Releases {
+    base_spans: Vec<LiveSpan>,
     problem: RematProblem,
     cuts: Vec<Cut>,
     children: Vec<(usize, Self)>,
@@ -565,9 +564,9 @@ impl Releases {
                 anchor,
                 readers,
                 proposal: None,
-                subsumed: false,
             });
         }
+        let base_spans = spans.clone();
         let problem = RematProblem { spans, units, dependencies: Vec::new(), memory_budget_bytes: 0 };
         let mut children = Vec::new();
         for (nth, step) in steps.iter().enumerate() {
@@ -576,27 +575,23 @@ impl Releases {
                 if !child.cuts.is_empty() || !child.children.is_empty() { children.push((nth, child)); }
             }
         }
-        Ok(Self { problem, cuts, children })
+        Ok(Self { base_spans, problem, cuts, children })
     }
 
     /// At each live peak solve the covering knapsack over all eligible chain variants, retaining
     /// the least work for each distinct byte total and discarding variants whose replay-point
-    /// scratch + extensions would create a spike at or above the current peak.
+    /// scratch + extensions (or spans restored by subsumption) would peak at or above `peak_bytes`.
     pub(crate) fn advance(&mut self, short: u64, proposal: usize) -> Result<bool, Error> {
         let mut changed = false;
         if !self.cuts.is_empty() {
-            let mut dropped: Vec<_> = self
-                .cuts
-                .iter()
-                .map(|cut| cut.proposal.is_some() || cut.subsumed)
-                .collect();
+            let (rebuilt, mut dropped) =
+                build_problem_for(&self.base_spans, &self.cuts, &active_since(&self.cuts, 0));
+            self.problem = rebuilt;
             let mut peak = evaluate_peak(&self.problem, &dropped)
                 .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")))?;
             let target = peak.peak_bytes.saturating_sub(short);
             while peak.peak_bytes > target {
-                let selected = select_cover_variants(
-                    &self.problem,
-                    &self.cuts,
+                let selected = self.select_cover_variants(
                     &dropped,
                     peak.peak_time,
                     peak.peak_bytes - target,
@@ -611,41 +606,13 @@ impl Releases {
                     if all_subsumed.contains(&i) {
                         continue;
                     }
-                    dropped[i] = true;
                     self.cuts[i].active_variant = v_idx;
                     self.cuts[i].proposal = Some(proposal);
-                    let defer = self.cuts[i].defer;
-                    let replay_finish = self.cuts[i].replay_finish;
-                    let variant = &self.cuts[i].variants[v_idx];
-                    self.problem.units[i] = variant.unit.clone();
-                    for &si in &variant.moved_spans {
-                        self.problem.spans[si].bytes = 0;
-                    }
-                    let subsumed = variant.subsumed_cuts.clone();
-                    if defer {
-                        // A deferred producer no longer allocates at its original birth; replace
-                        // its kept outputs with replay-only spans starting at `replay_finish`.
-                        for &si in &self.cuts[i].kept_spans {
-                            let span = &mut self.problem.spans[si];
-                            span.start = replay_finish;
-                            span.forward_end = span.end;
-                            span.recompute_start = span.end;
-                            span.remat_unit = None;
-                        }
-                    }
-                    for sub in subsumed {
-                        dropped[sub] = true;
-                        self.cuts[sub].subsumed = true;
-                        self.problem.units[sub] = RematUnit {
-                            recompute_cost: 0.0,
-                            recompute_scratch: None,
-                            required_when_dropped: Vec::new(),
-                        };
-                        for &si in &self.cuts[sub].kept_spans {
-                            self.problem.spans[si].bytes = 0;
-                        }
-                    }
                 }
+                let (rebuilt, next_dropped) =
+                    build_problem_for(&self.base_spans, &self.cuts, &active_since(&self.cuts, 0));
+                self.problem = rebuilt;
+                dropped = next_dropped;
                 changed = true;
                 peak = evaluate_peak(&self.problem, &dropped)
                     .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")))?;
@@ -668,29 +635,13 @@ impl Releases {
             own.extend(added.filter(|&i| matches!(memory[i], Memory::Workspace { .. })));
         }
         let first = tensors.len();
-        let raw_active: Vec<&Cut> = self
-            .cuts
-            .iter()
-            .filter(|cut| cut.proposal.is_some_and(|p| p >= since))
+        let active: Vec<&Cut> = active_since(&self.cuts, since)
+            .into_iter()
+            .map(|(i, _)| &self.cuts[i])
             .collect();
-        if raw_active.is_empty() {
+        if active.is_empty() {
             return first..tensors.len();
         }
-        // Skip cuts whose producer is already moved inside a subsuming active cut's chain.
-        let subsumed_producers: HashSet<usize> = raw_active
-            .iter()
-            .flat_map(|cut| {
-                cut.active()
-                    .moved
-                    .iter()
-                    .copied()
-                    .filter(move |&s| s != cut.producer)
-            })
-            .collect();
-        let active: Vec<&Cut> = raw_active
-            .into_iter()
-            .filter(|cut| !subsumed_producers.contains(&cut.producer))
-            .collect();
         let mut more = Insertions::new();
         let mut removed = HashSet::new();
         let mut emitted_chains: HashMap<usize, Vec<(usize, Step)>> = HashMap::new();
@@ -1191,101 +1142,245 @@ fn solve_cover(
     Some(CoverPlan { saved: saving as u64, cost, max_replay, selected })
 }
 
-fn select_cover_variants(
-    problem: &RematProblem,
-    cuts: &[Cut],
-    dropped: &[bool],
-    at: u32,
-    short: u64,
-    peak_bytes: u64,
-) -> Vec<(usize, usize)> {
-    let mut base = base_slots_at(problem, Some(cuts), dropped, at);
-    let mut candidate_cuts: BTreeSet<usize> = base.freed.keys().copied().collect();
-    for (cut_idx, cut) in cuts.iter().enumerate() {
-        if dropped[cut_idx] {
-            continue;
-        }
-        for variant in &cut.variants {
-            for &si in &variant.moved_spans {
-                if let Some(group) = live_moved_group(&base, &problem.spans[si], at) {
-                    base.released.insert(group);
-                    candidate_cuts.insert(cut_idx);
-                }
-            }
-        }
-    }
-
-    let mut cut_options = Vec::with_capacity(candidate_cuts.len());
-    for cut_idx in candidate_cuts {
-        let cut = &cuts[cut_idx];
-        let (groups, scratch) = live_state_at(problem, dropped, cut.replay_start, Some(cut_idx));
-        let base_total = groups.values().copied().fold(scratch, u64::saturating_add);
-        let mut variants = Vec::with_capacity(cut.variants.len());
-        for (v_idx, variant) in cut.variants.iter().enumerate() {
-            let replay_peak = variant_replay_peak(&groups, base_total, &cut.kept_groups, variant);
-            if replay_peak >= peak_bytes {
-                continue;
-            }
-            let mut affected: Affected = base
-                .freed
-                .get(&cut_idx)
-                .into_iter()
-                .flatten()
-                .map(|&id| (id, false))
-                .collect();
-            for &si in &variant.moved_spans {
-                if let Some(group) = live_moved_group(&base, &problem.spans[si], at) {
-                    affected.push((group, false));
-                }
-            }
-            if affected.is_empty() {
-                continue;
-            }
-            push_required_affected(&mut base, &variant.unit, at, &mut affected);
-            variants.push(VariantOption {
-                variant: v_idx,
-                cost: variant.unit.recompute_cost,
-                replay_peak,
-                affected,
-            });
-        }
-        if !variants.is_empty() {
-            cut_options.push(CutOptions { cut: cut_idx, variants });
-        }
-    }
-
-    let target = peak_bytes.saturating_sub(short);
-    let needed = i128::from(short);
-    let mut best = solve_cover(&base.live, &base.bytes, &cut_options, needed, Some(target));
-    let mut best_peak = best
-        .as_ref()
-        .map_or(peak_bytes, |plan| peak_bytes.saturating_sub(plan.saved).max(plan.max_replay));
-    if best_peak > target {
-        let mut replay_cap = best_peak.saturating_sub(1);
-        while replay_cap > target
-            && cut_options
+/// Filters `active` `(cut_idx, variant_idx)` pairs down to cuts not subsumed by another active
+/// cut's `moved` set, shared by both `advance` (problem rebuild) and `install`.
+fn surviving_active(cuts: &[Cut], active: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let subsumed_producers: HashSet<usize> = active
+        .iter()
+        .flat_map(|&(i, v_idx)| {
+            let producer = cuts[i].producer;
+            cuts[i].variants[v_idx]
+                .moved
                 .iter()
-                .any(|c| c.variants.iter().any(|v| v.replay_peak > target && v.replay_peak <= replay_cap))
-        {
-            let Some(cand) = solve_cover(&base.live, &base.bytes, &cut_options, needed, Some(replay_cap)) else {
-                break;
+                .copied()
+                .filter(move |&s| s != producer)
+        })
+        .collect();
+    active
+        .iter()
+        .copied()
+        .filter(|&(i, _)| !subsumed_producers.contains(&cuts[i].producer))
+        .collect()
+}
+
+fn active_since(cuts: &[Cut], since: usize) -> Vec<(usize, usize)> {
+    let raw: Vec<(usize, usize)> = cuts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cut)| cut.proposal.is_some_and(|p| p >= since).then_some((i, cut.active_variant)))
+        .collect();
+    surviving_active(cuts, &raw)
+}
+
+/// Rebuilds the exact `RematProblem` and `dropped` mask from immutable `base_spans` and the
+/// surviving subset of `active`, ensuring spans moved only by a superseded cut are restored.
+fn build_problem_for(
+    base_spans: &[LiveSpan],
+    cuts: &[Cut],
+    active: &[(usize, usize)],
+) -> (RematProblem, Vec<bool>) {
+    let mut spans = base_spans.to_vec();
+    let mut units: Vec<RematUnit> = cuts.iter().map(|c| c.variants[0].unit.clone()).collect();
+    let mut dropped = vec![false; cuts.len()];
+    for (i, v_idx) in surviving_active(cuts, active) {
+        dropped[i] = true;
+        let cut = &cuts[i];
+        let variant = &cut.variants[v_idx];
+        units[i] = variant.unit.clone();
+        for &si in &variant.moved_spans {
+            spans[si].bytes = 0;
+        }
+        if cut.defer {
+            // A deferred producer no longer allocates at its original birth; replace its kept
+            // outputs with replay-only spans starting at `replay_finish`.
+            for &si in &cut.kept_spans {
+                let span = &mut spans[si];
+                span.start = cut.replay_finish;
+                span.forward_end = span.end;
+                span.recompute_start = span.end;
+                span.remat_unit = None;
+            }
+        }
+        for &sub in &variant.subsumed_cuts {
+            dropped[sub] = true;
+            units[sub] = RematUnit {
+                recompute_cost: 0.0,
+                recompute_scratch: None,
+                required_when_dropped: Vec::new(),
             };
-            let max_replay = cand.max_replay;
-            let peak_after_cut = peak_bytes.saturating_sub(cand.saved);
-            let cand_peak = peak_after_cut.max(max_replay);
-            if cand_peak < best_peak
-                || (cand_peak == best_peak && best.as_ref().is_none_or(|b| cand.cost < b.cost))
-            {
-                best_peak = cand_peak;
-                best = Some(cand);
-            }
-            if max_replay <= peak_after_cut || max_replay <= target {
-                break;
-            }
-            replay_cap = max_replay.saturating_sub(1);
         }
     }
-    best.map_or_else(Vec::new, |plan| plan.selected)
+    (RematProblem { spans, units, dependencies: Vec::new(), memory_budget_bytes: 0 }, dropped)
+}
+
+impl Releases {
+    fn select_cover_variants(
+        &self,
+        dropped: &[bool],
+        at: u32,
+        short: u64,
+        peak_bytes: u64,
+    ) -> Vec<(usize, usize)> {
+        let mut base = base_slots_at(&self.problem, Some(&self.cuts), dropped, at);
+        let mut candidate_cuts: BTreeSet<usize> = base.freed.keys().copied().collect();
+        for (cut_idx, cut) in self.cuts.iter().enumerate() {
+            if dropped[cut_idx] {
+                continue;
+            }
+            for variant in &cut.variants {
+                for &si in &variant.moved_spans {
+                    if let Some(group) = live_moved_group(&base, &self.problem.spans[si], at) {
+                        base.released.insert(group);
+                        candidate_cuts.insert(cut_idx);
+                    }
+                }
+            }
+        }
+
+        let active_now = active_since(&self.cuts, 0);
+        let active_map: HashMap<usize, usize> = active_now.iter().copied().collect();
+        let mut cut_options = Vec::with_capacity(candidate_cuts.len());
+        for cut_idx in candidate_cuts {
+            let cut = &self.cuts[cut_idx];
+            let (groups, scratch) = live_state_at(&self.problem, dropped, cut.replay_start, Some(cut_idx));
+            let base_total = groups.values().copied().fold(scratch, u64::saturating_add);
+            let mut variants = Vec::with_capacity(cut.variants.len());
+            for (v_idx, variant) in cut.variants.iter().enumerate() {
+                let subsumed_active: Vec<usize> = variant
+                    .subsumed_cuts
+                    .iter()
+                    .copied()
+                    .filter(|sub| active_map.contains_key(sub))
+                    .collect();
+                let mut restored_at_peak: Vec<(u32, u64)> = Vec::new();
+                let replay_peak = if subsumed_active.is_empty() {
+                    variant_replay_peak(&groups, base_total, &cut.kept_groups, variant)
+                } else {
+                    // Re-evaluate both replay ticks and any spans restored by un-moving an
+                    // ancestor of an already-active subsumed cut from immutable `base_spans`.
+                    let mut temp_active = active_now.clone();
+                    temp_active.push((cut_idx, v_idx));
+                    let (temp_problem, temp_dropped) =
+                        build_problem_for(&self.base_spans, &self.cuts, &temp_active);
+                    let start_tick = cut.replay_finish + 1 - variant.chain.len() as u32;
+                    let mut peak = 0u64;
+                    for t in start_tick..=cut.replay_finish {
+                        let (g, sc) = live_state_at(&temp_problem, &temp_dropped, t, None);
+                        peak = peak.max(g.values().copied().fold(sc, u64::saturating_add));
+                    }
+                    let new_moved: HashSet<usize> = variant.moved_spans.iter().copied().collect();
+                    let mut check_ticks = BTreeSet::new();
+                    for sub in subsumed_active {
+                        for &si in &self.cuts[sub].variants[active_map[&sub]].moved_spans {
+                            if new_moved.contains(&si) {
+                                continue;
+                            }
+                            let rs = &self.base_spans[si];
+                            if rs.bytes == 0 {
+                                continue;
+                            }
+                            if rs.start <= at && at < rs.end {
+                                restored_at_peak.push((rs.storage_group, rs.bytes));
+                            }
+                            if rs.start != at {
+                                check_ticks.insert(rs.start);
+                            }
+                            for sp in &temp_problem.spans {
+                                if sp.bytes > 0 && rs.start <= sp.start && sp.start < rs.end && sp.start != at {
+                                    check_ticks.insert(sp.start);
+                                }
+                            }
+                            for (u, unit) in temp_problem.units.iter().enumerate() {
+                                if !temp_dropped[u] {
+                                    continue;
+                                }
+                                for &(_, s, _, b) in &unit.required_when_dropped {
+                                    if b > 0 && rs.start <= s && s < rs.end && s != at {
+                                        check_ticks.insert(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for t in check_ticks {
+                        let (g, sc) = live_state_at(&temp_problem, &temp_dropped, t, None);
+                        peak = peak.max(g.values().copied().fold(sc, u64::saturating_add));
+                    }
+                    peak
+                };
+                if replay_peak >= peak_bytes {
+                    continue;
+                }
+                let mut affected: Affected = base
+                    .freed
+                    .get(&cut_idx)
+                    .into_iter()
+                    .flatten()
+                    .map(|&id| (id, false))
+                    .collect();
+                for &si in &variant.moved_spans {
+                    if let Some(group) = live_moved_group(&base, &self.problem.spans[si], at) {
+                        affected.push((group, false));
+                    }
+                }
+                if affected.is_empty() {
+                    continue;
+                }
+                push_required_affected(&mut base, &variant.unit, at, &mut affected);
+                for (group, bytes) in restored_at_peak {
+                    if !base.extended.contains(&group) {
+                        base.bytes
+                            .entry(group)
+                            .and_modify(|cur| *cur = (*cur).max(i128::from(bytes)))
+                            .or_insert(i128::from(bytes));
+                        affected.push((group, true));
+                    }
+                }
+                variants.push(VariantOption {
+                    variant: v_idx,
+                    cost: variant.unit.recompute_cost,
+                    replay_peak,
+                    affected,
+                });
+            }
+            if !variants.is_empty() {
+                cut_options.push(CutOptions { cut: cut_idx, variants });
+            }
+        }
+
+        let target = peak_bytes.saturating_sub(short);
+        let needed = i128::from(short);
+        let mut best = solve_cover(&base.live, &base.bytes, &cut_options, needed, Some(target));
+        let mut best_peak = best
+            .as_ref()
+            .map_or(peak_bytes, |plan| peak_bytes.saturating_sub(plan.saved).max(plan.max_replay));
+        if best_peak > target {
+            let mut replay_cap = best_peak.saturating_sub(1);
+            while replay_cap > target
+                && cut_options
+                    .iter()
+                    .any(|c| c.variants.iter().any(|v| v.replay_peak > target && v.replay_peak <= replay_cap))
+            {
+                let Some(cand) = solve_cover(&base.live, &base.bytes, &cut_options, needed, Some(replay_cap)) else {
+                    break;
+                };
+                let max_replay = cand.max_replay;
+                let peak_after_cut = peak_bytes.saturating_sub(cand.saved);
+                let cand_peak = peak_after_cut.max(max_replay);
+                if cand_peak < best_peak
+                    || (cand_peak == best_peak && best.as_ref().is_none_or(|b| cand.cost < b.cost))
+                {
+                    best_peak = cand_peak;
+                    best = Some(cand);
+                }
+                if max_replay <= peak_after_cut || max_replay <= target {
+                    break;
+                }
+                replay_cap = max_replay.saturating_sub(1);
+            }
+        }
+        best.map_or_else(Vec::new, |plan| plan.selected)
+    }
 }
 
 #[cfg(test)]
@@ -2049,15 +2144,76 @@ mod tests {
             assert_eq!(b_cut.proposal, Some(0));
             assert_eq!(d_cut.proposal, None);
             assert!(rel.advance(2 << 20, 1).expect("proposal 1 picks D subsuming B"));
-            let b_cut = rel.cuts.iter().find(|c| c.producer == 1).expect("B cut");
-            let d_cut = rel.cuts.iter().find(|c| c.producer == 7).expect("D cut");
-            assert!(b_cut.subsumed, "proposal 1 must mark B subsumed");
-            assert_eq!(d_cut.proposal, Some(1));
+            let surviving: Vec<usize> = active_since(&rel.cuts, 0)
+                .into_iter()
+                .map(|(i, _)| rel.cuts[i].producer)
+                .collect();
+            assert_eq!(surviving, vec![7], "proposal 1 must coalesce B under surviving cut D");
             for since in [0usize, 1] {
                 let (mut s, mut t, mut m) = (s0.clone(), t0.clone(), m0.clone());
                 rel.install(&mut s, &mut t, &mut m, since);
                 check_subsumed_installed(&s, &t, &m, 1);
             }
+        }
+        // 10c: subsumption with previously moved ancestor (`U (1 MiB) + unused scratch (2 MiB)`
+        //      beside `X (20 MiB)`): iteration 1 moves `[U, B]` at `X+U+scratch = 23 MiB`;
+        //      iteration 2 at `Y(19)+A(2) = 21 MiB` must reject `[B, A, M, C, D]` (which would
+        //      restore `U+scratch` to `23 MiB`) and pick `[U, B, A, M, C, D]`, achieving `20 MiB`.
+        {
+            let specs_u = [
+                (4096, false),    // t0 = ext
+                (20 << 20, true), // t1 = X
+                (1 << 20, true),  // t2 = U
+                (2 << 20, true),  // t3 = U unused scratch
+                (4096, false),    // t4 = drain_x out
+                (2 << 20, true),  // t5 = B(U)
+                (19 << 20, true), // t6 = Y
+                (2 << 20, true),  // t7 = A
+                (4096, false),    // t8 = drain_y out
+                (3 << 20, true),  // t9 = M
+                (5 << 20, true),  // t10 = C(B, A)
+                (4096, false),    // t11 = fwd_m out
+                (8 << 20, true),  // t12 = D(C, M)
+                (1 << 20, true),  // t13 = anc
+                (4096, false),    // t14 = late out
+            ];
+            let (mut tu, mut mu): (Vec<_>, Vec<_>) = specs_u.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
+            let mut su = vec![
+                launch_step("sub_x", vec![0], vec![1]),
+                launch_step("sub_u", vec![0], vec![2, 3]),
+                launch_step("sub_drain_x", vec![1], vec![4]),
+                launch_step("sub_b", vec![2], vec![5]),
+                launch_step("sub_y", vec![0], vec![6]),
+                launch_step("sub_a", vec![0], vec![7]),
+                launch_step("sub_drain_y", vec![6], vec![8]),
+                launch_step("sub_m", vec![0], vec![9]),
+                launch_step("sub_c", vec![5, 7], vec![10]),
+                launch_step("sub_fwd_m", vec![9], vec![11]),
+                launch_step("sub_d", vec![10, 9], vec![12]),
+                launch_step("sub_anc", vec![0], vec![13]),
+                launch_step("sub_late", vec![12, 13], vec![14]),
+            ];
+            let mut rel = Releases::new(&su, &tu, &mu, &speeds).expect("subsumed restored-ancestor releases");
+            assert_eq!(rel.cuts.len(), 2, "only B (step 3) and D (step 10) must be cuts");
+            let before = evaluate_peak(&rel.problem, &[false, false]).expect("before 10c peak");
+            assert_eq!(before.peak_bytes, 23 << 20);
+            assert!(rel.advance(3 << 20, 0).expect("advance 10c cuts 23 -> 20 MiB"));
+            let surviving = active_since(&rel.cuts, 0);
+            assert_eq!(surviving.len(), 1);
+            let (d_idx, d_var) = surviving[0];
+            assert_eq!(rel.cuts[d_idx].producer, 10);
+            assert_eq!(
+                rel.cuts[d_idx].variants[d_var].chain,
+                vec![1, 3, 5, 7, 8, 10],
+                "D must select the U-inclusive chain [U, B, A, M, C, D] so U+scratch stay moved"
+            );
+            rel.install(&mut su, &mut tu, &mut mu, 0);
+            assert_eq!(
+                su.iter().filter(|st| matches!(&st.action, Action::Launch(k) if k.name == "sub_u")).count(),
+                1,
+                "sub_u must stay moved once, not restored beside X"
+            );
+            check_subsumed_installed(&su, &tu, &mu, 1);
         }
     }
 }
