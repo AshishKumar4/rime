@@ -66,7 +66,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec,
+    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec,
     RecurrenceKernelKind, RecurrencePlanRequest,
     RecurrenceStepSpec, select_recurrence_tile, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,

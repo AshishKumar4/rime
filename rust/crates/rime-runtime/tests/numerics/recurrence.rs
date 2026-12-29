@@ -2,7 +2,7 @@
 
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
+    ChunkRecurrenceBwdSpec, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
