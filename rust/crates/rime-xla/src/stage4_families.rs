@@ -2694,6 +2694,7 @@ fn build_family_plan(
                                         split_grads: surface.split_grads,
                                         ordered_band: surface.orders_band_grads(),
                                         max_smem_bytes: facts.max_smem_bytes,
+                                        swizzle: sw,
                                     })
                                 };
                                 let Ok(res) = resources else {

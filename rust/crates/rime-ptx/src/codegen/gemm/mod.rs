@@ -16608,6 +16608,146 @@ mod tests {
             }
         }
     }
+
+    /// Behavioral PTX-interpreter float64 parity witness for Blackwell Phase-B coalesced `ResidualAdd`
+    /// covering both `GemmEpilogue::ResidualAdd` and `PureResidualAdd` epilogue hooks (`_add_base`
+    /// F32/BF16, LoRA `base + scale * acc` BF16/F16, and non-16B-aligned odd-N fallback).
+    #[test]
+    fn blackwell_coalesced_residual_behavioral_ptx_eval() {
+        use crate::codegen::hooks::{Binary, Dtype, Index, Node, Output, Program, Side};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
+            run_ptx_grid,
+        };
+
+        let draw = |n: usize, salt: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 11 + salt * 7 + 3) % 19) as f32 - 9.0) * 0.125)))
+                .collect()
+        };
+        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        facts.multiprocessors = 2;
+
+        // Build pure residual-add hooks: plain `Lane(0) + Side(0)` (`_add_base`) and scaled LoRA `Side(0) + 0.25 * Round(Lane(0))`.
+        let make_hook = |dt: Dtype, scale: Option<f32>, round_lane: bool| -> Program {
+            let mut nodes = vec![Node::Lane(0), Node::Side(0)];
+            let mut cur = crate::codegen::hooks::Value::new(0);
+            if round_lane {
+                nodes.push(Node::Round(dt, cur));
+                cur = crate::codegen::hooks::Value::new(nodes.len() - 1);
+            }
+            if let Some(s) = scale {
+                nodes.push(Node::Constant(s.to_bits()));
+                let sc = crate::codegen::hooks::Value::new(nodes.len() - 1);
+                nodes.push(Node::Binary(Binary::Mul, cur, sc));
+                cur = crate::codegen::hooks::Value::new(nodes.len() - 1);
+            }
+            nodes.push(Node::Binary(Binary::Add, cur, crate::codegen::hooks::Value::new(1)));
+            let add_v = crate::codegen::hooks::Value::new(nodes.len() - 1);
+            Program::new(
+                1,
+                vec![Side { dtype: dt, index: Index::ELEMENT }],
+                nodes,
+                vec![Output { value: add_v, dtype: dt, summed: None }],
+            )
+            .unwrap()
+        };
+
+        let hook_add_bf16 = make_hook(Dtype::Bf16, None, false);
+        let hook_lora_bf16 = make_hook(Dtype::Bf16, Some(0.25), true);
+        let hook_add_f32 = make_hook(Dtype::F32, None, false);
+        assert!(Hooked::is_pure_residual_add_program(&hook_add_bf16, GemmOutputDType::Bf16));
+        assert!(Hooked::is_pure_residual_add_program(&hook_lora_bf16, GemmOutputDType::Bf16));
+        assert!(Hooked::is_pure_residual_add_program(&hook_add_f32, GemmOutputDType::F32));
+
+        for (label, m, n, k, out_dt, ep, hook_opt, scale) in [
+            ("res_enum_bf16_128x128", 128usize, 128usize, 64usize, GemmOutputDType::Bf16, GemmEpilogue::ResidualAdd, None, 1.0f32),
+            ("hook_add_bf16_128x128", 128, 128, 64, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_add_bf16), 1.0),
+            ("hook_lora_bf16_128x128", 128, 128, 64, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_lora_bf16), 0.25),
+            ("hook_add_f32_128x128", 128, 128, 64, GemmOutputDType::F32, GemmEpilogue::Plain, Some(&hook_add_f32), 1.0),
+            ("hook_odd_n130_bf16", 128, 130, 64, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_add_bf16), 1.0),
+        ] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: out_dt,
+                epilogue: ep,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 2,
+                requested_splits: 1,
+                persistent: true,
+                ..GemmPlanRequest::default()
+            };
+            let spec = PersistentGemmSpec {
+                symbol: format!("rime_test_{label}"),
+                target_sm: TargetSm::Sm103a,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: EpilogueScales::default(),
+            };
+            let hooks = Hooks { epilogue: hook_opt, ..Hooks::NONE };
+            let plan = derive_gemm_plan_with_facts(req, facts).unwrap();
+            assert!(ring::blackwell_uses_coalesced_residual(
+                req, plan, plan.exec_family(), hooks.epilogue, false, false, false
+            ));
+            let kernel = emit_persistent_gemm_ptx_with_facts_and_hooks(&spec, facts, hooks).unwrap();
+            assert!(
+                !kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
+                "{label}: coalesced residual must disable TMA store epilogue"
+            );
+            let a = draw(m * k, 1);
+            let b = draw(n * k, 2);
+            let res_in = draw(m * n, 3);
+            let make_tma = |buf: usize, rows: u32, cols: u32, param: &str| {
+                let idx = kernel.module.kernels[0].params.iter().position(|p| p.name == param).unwrap();
+                let exp = kernel.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == idx).unwrap();
+                ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d {
+                        buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: 2,
+                    }),
+                    exp.swizzle,
+                )
+            };
+            let out_eb = out_dt.element_bytes() as usize;
+            let res_bytes = if out_dt == GemmOutputDType::F32 { f32_bytes(&res_in) } else { bf16_bytes(&res_in) };
+            let res_param_name = if hook_opt.is_some() { "p_ep_side_0" } else { "p_residual" };
+            let run = run_ptx_grid(
+                &kernel.ptx_text,
+                [plan.active_ctas, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &[
+                    ("tmap_a", make_tma(0, m as u32, k as u32, "tmap_a")),
+                    ("tmap_b", make_tma(1, n as u32, k as u32, "tmap_b")),
+                    ("p_out", ParamVal::Buf(2)),
+                    (res_param_name, ParamVal::Buf(3)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * out_eb], res_bytes],
+            );
+            let got = if out_dt == GemmOutputDType::F32 {
+                read_f32s(&run.buffers[2])
+            } else {
+                read_bf16s(&run.buffers[2])
+            };
+            for r in [0, 1, 31, 63, 64, 127] {
+                for c in [0, 1, 7, 15, 31, 63, n - 2, n - 1] {
+                    let dot: f64 = (0..k).map(|p| f64::from(a[r * k + p]) * f64::from(b[c * k + p])).sum();
+                    let want = dot * f64::from(scale) + f64::from(res_in[r * n + c]);
+                    let err = (f64::from(got[r * n + c]) - want).abs();
+                    assert!(err <= 3e-2f64.max(want.abs() * 2e-2), "{label} ({r},{c}) got={} want={want}", got[r * n + c]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]

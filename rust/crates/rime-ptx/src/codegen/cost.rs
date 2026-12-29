@@ -279,6 +279,7 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
 struct DrainMode {
     elem_ops: bool,
     scratch: bool,
+    coalesced_res: bool,
 }
 
 /// Whether a Hopper `wgmma` schedule emits `WsRing::consume_wgmma_read` (`wgmma.wait_group 0` per
@@ -326,8 +327,37 @@ fn blackwell_drain_kind(
         family,
         drain.elem_ops,
         drain.scratch,
+        drain.coalesced_res,
     ) {
         return Some(BlackwellDrainKind::TmaStore(ep));
+    }
+    if drain.coalesced_res {
+        let local_m = plan.tile_m / cta_div;
+        let layout_b = crate::codegen::gemm::plan::blackwell_is_layout_b(family, plan.tile_m, cta_div);
+        let ep_rows = if layout_b { 128 } else { local_m };
+        let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+        let base_off = plan
+            .stage_stride_bytes
+            .saturating_mul(plan.stages)
+            .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+        let ep_slack = plan.smem_bytes.saturating_sub(base_off);
+        let avail = if matches!(req.kind, GemmKernelKind::GroupedGmm)
+            && crate::codegen::gemm::plan::blackwell_gmm_uses_prefix(*req, *plan)
+        {
+            crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                *req, family, plan.tile_m, plan.tile_n, cta_div, plan.splits, ep_slack, false,
+            )
+            .2
+        } else {
+            ep_slack
+        };
+        let res_rb = crate::codegen::gemm::ring::blackwell_coalesced_residual_row_bytes(
+            avail, ep_rows, ep_tile_n,
+        );
+        if res_rb > 0 {
+            let sub_bytes = (res_rb / 4).saturating_mul(req.output_dtype.element_bytes());
+            return Some(BlackwellDrainKind::SmemCoalesced(sub_bytes));
+        }
     }
     let base_off = plan
         .stage_stride_bytes
@@ -429,7 +459,35 @@ fn gemm_chains(
             && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
             && !req.output_dtype.is_block_quant()
         {
-            let base_off = plan
+            if drain.coalesced_res {
+        let local_m = plan.tile_m / cta_div;
+        let layout_b = crate::codegen::gemm::plan::blackwell_is_layout_b(family, plan.tile_m, cta_div);
+        let ep_rows = if layout_b { 128 } else { local_m };
+        let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+        let base_off = plan
+            .stage_stride_bytes
+            .saturating_mul(plan.stages)
+            .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+        let ep_slack = plan.smem_bytes.saturating_sub(base_off);
+        let avail = if matches!(req.kind, GemmKernelKind::GroupedGmm)
+            && crate::codegen::gemm::plan::blackwell_gmm_uses_prefix(*req, *plan)
+        {
+            crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                *req, family, plan.tile_m, plan.tile_n, cta_div, plan.splits, ep_slack, false,
+            )
+            .2
+        } else {
+            ep_slack
+        };
+        let res_rb = crate::codegen::gemm::ring::blackwell_coalesced_residual_row_bytes(
+            avail, ep_rows, ep_tile_n,
+        );
+        if res_rb > 0 {
+            let sub_bytes = (res_rb / 4).saturating_mul(req.output_dtype.element_bytes());
+            return Some(BlackwellDrainKind::SmemCoalesced(sub_bytes));
+        }
+    }
+    let base_off = plan
                 .stage_stride_bytes
                 .saturating_mul(plan.stages)
                 .saturating_add(gemm_stage_trailer_bytes(plan.stages));
@@ -2483,7 +2541,21 @@ fn product_price<E>(
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let product = if pair { req.fp32_sums() } else { *req };
-    let drain = DrainMode { elem_ops: !pair && (ep_elem_ops || hooks.epilogue.is_some()), scratch: pair };
+    let coalesced_res = !pair
+        && crate::codegen::gemm::ring::blackwell_uses_coalesced_residual(
+            product,
+            *plan,
+            plan.exec_family(),
+            hooks.epilogue,
+            ep_elem_ops,
+            plan.splits > 1 && product.kind.is_dense(),
+            false,
+        );
+    let drain = DrainMode {
+        elem_ops: !pair && (ep_elem_ops || hooks.epilogue.is_some()),
+        scratch: pair,
+        coalesced_res,
+    };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
         &product,
         plan,
@@ -4230,27 +4302,46 @@ fn backward_attention_work_with_grid(
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let grad_elem = if req.split_grads { 4.0 } else { element };
     let is_bw = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let unified_dkv_128 = !plan.uses_cta_group_2
+        && crate::codegen::attention::plan::unified_dkv_128_bwd(
+            plan.family,
+            true,
+            walks_keys,
+            req.dtype,
+            plan.block_q,
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            makes.key_grads,
+            crate::codegen::attention::plan::makes_gradients(makes),
+            makes.adds_query_grads,
+            plan.stages,
+            req.split_grads,
+            makes.ordered_band,
+            plan.swizzle,
+        );
     // On Blackwell `tcgen05.mma.cta_group::1`, `M < 128` executes at half tensor-core width and
-    // leaves half of the 128 softmax threads idle.
+    // leaves half of the 128 softmax threads idle (`unified_dkv_128` transposes `dK^T`/`dV^T` to `M=128`).
     let q_mma_mult = if is_bw && plan.block_q < 128 { 2.0 } else { 1.0 };
-    let kv_mma_mult = if is_bw && plan.block_kv < 128 { 2.0 } else { 1.0 };
+    let kv_mma_mult = if is_bw && plan.block_kv < 128 && !unified_dkv_128 { 2.0 } else { 1.0 };
     let q_sfu_mult = if is_bw && plan.block_q < 128 { 2.0 } else { 1.0 };
-    let split_bf16_128 = crate::codegen::attention::plan::split_bf16_128_bwd(
-        plan.family,
-        true,
-        walks_keys,
-        req.dtype,
-        plan.block_q,
-        plan.block_kv,
-        plan.head_dim,
-        plan.value_dim,
-        makes.key_grads,
-        crate::codegen::attention::plan::makes_gradients(makes),
-        makes.adds_query_grads,
-        plan.stages,
-        req.split_grads,
-        makes.ordered_band,
-    );
+    let split_bf16_128 = !unified_dkv_128
+        && crate::codegen::attention::plan::split_bf16_128_bwd(
+            plan.family,
+            true,
+            walks_keys,
+            req.dtype,
+            plan.block_q,
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            makes.key_grads,
+            crate::codegen::attention::plan::makes_gradients(makes),
+            makes.adds_query_grads,
+            plan.stages,
+            req.split_grads,
+            makes.ordered_band,
+        );
     let dq_tmem_ds = walks_keys
         && crate::codegen::attention::plan::dq_packs_ds_in_tmem(
             plan.family,
@@ -4273,6 +4364,7 @@ fn backward_attention_work_with_grid(
     let blackwell_split = !walks_keys
         && is_bw
         && !plan.uses_cta_group_2
+        && !unified_dkv_128
         && crate::codegen::attention::plan::splits_key_tile(
             plan.block_kv,
             plan.head_dim,
@@ -4517,7 +4609,7 @@ fn backward_attention_work_with_grid(
     // Ping-pong `split_bf16_128` (`dK` buf_q<->buf_do + `dV` TMEM double-buf S), asymmetric `dq_asym`
     // (`2*K + 1*V`), and `cta_group::2` pair backward (`dO_{t+1}`/`Q_{t+1}` split refill overlapped behind
     // `dK`/`dQ`/`dQ` drain at `stages=1`) overlap TMA copies with compute despite `plan.stages == 1`.
-    let eff_stages = if split_bf16_128 || dq_asym || blackwell_pair { plan.stages.max(2) } else { plan.stages };
+    let eff_stages = if unified_dkv_128 || split_bf16_128 || dq_asym || blackwell_pair { plan.stages.max(2) } else { plan.stages };
     let ring = (tiles.iter().copied().max().unwrap_or(0) * gqa).min(u64::from(eff_stages));
     let chain_copies = longest * chain_walks;
     let chain_stage_bytes = if blackwell_pair { 0.5 * pair_stage_l2_mult * stage_bytes } else { stage_bytes };
@@ -4664,8 +4756,27 @@ fn attention_launch_entries_with_grid(
                     };
                     i64::from(req.seq_q.div_ceil(tile_tokens)) * i64::from(req.batch) * head_programs
                 } else {
+                    let unified_dkv_128 = !plan.uses_cta_group_2
+                        && crate::codegen::attention::plan::unified_dkv_128_bwd(
+                            plan.family,
+                            true,
+                            false,
+                            req.dtype,
+                            plan.block_q,
+                            plan.block_kv,
+                            plan.head_dim,
+                            plan.value_dim,
+                            req.makes.key_grads,
+                            crate::codegen::attention::plan::makes_gradients(req.makes),
+                            req.makes.adds_query_grads,
+                            plan.stages,
+                            req.split_grads,
+                            req.makes.ordered_band,
+                            plan.swizzle,
+                        );
                     let split_ctas = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
                         && !plan.uses_cta_group_2
+                        && !unified_dkv_128
                         && crate::codegen::attention::plan::splits_key_tile(
                             plan.block_kv,
                             plan.head_dim,
@@ -10021,7 +10132,7 @@ mod tests {
             ..request(512, 260, 8192)
         };
         let rem260_plan = crate::codegen::gemm::plan::derive_gemm_plan(rem260_req.fp32_sums(), b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true }), Some(BlackwellDrainKind::SmemCoalesced(128))));
+        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, coalesced_res: false }), Some(BlackwellDrainKind::SmemCoalesced(128))));
         let rem260_w = priced_work(&rem260_req, &rem260_plan, &b300, true);
         let rem260_u = 512.0 * 260.0 * 4.0 * 4.0;
         assert!((rem260_w.global_reductions - (rem260_u * (4.0 / 260.0)) / 128.0).abs() < 1e-6);

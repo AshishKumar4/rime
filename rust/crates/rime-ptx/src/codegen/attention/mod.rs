@@ -36,7 +36,7 @@ pub use plan::{
     grad_dtype, halves_tiled,
     output_delta_resources, passes_take,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
-    CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
+    CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile, unified_dkv_128_bwd,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio,
     decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward, tensor_cores_take_decode,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
@@ -429,10 +429,37 @@ impl AttentionCodegenSpec {
         }
     }
 
+    /// Whether this spec uses the 1-CTA Blackwell unified transposed `dK^T`/`dV^T` (`128x64`, `M=128`, `D > 192`)
+    /// pipeline (`unified_dkv_128_bwd`), eliminating split CTAs and duplicate `S`/softmax work.
+    pub(super) fn is_unified_dkv_128(&self) -> bool {
+        let Ok((family, _)) = self.tile_family() else {
+            return false;
+        };
+        !self.uses_cta_group_2
+            && unified_dkv_128_bwd(
+                family,
+                self.is_backward(),
+                self.walks_keys(),
+                self.dtype,
+                self.block_q,
+                self.block_kv,
+                self.head_cols(),
+                self.value_cols(),
+                self.makes_key_grads(),
+                !self.surface.delta,
+                bwd::walk_adds_dq(self),
+                self.stages,
+                self.surface.split_grads,
+                self.surface.orders_band_grads(),
+                self.swizzle,
+            )
+    }
+
     /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
-    /// other `dK` and `dQ`. A backward of the queries alone or a `cta_group::2` pair holds neither split.
+    /// other `dK` and `dQ`. A backward of the queries alone, a `cta_group::2` pair, or `unified_dkv_128` holds neither split.
     pub(super) fn splits_key_gradients(&self) -> bool {
         !self.uses_cta_group_2
+            && !self.is_unified_dkv_128()
             && splits_key_tile(self.block_kv, self.head_cols(), self.value_cols(), self.makes_key_grads())
     }
 
@@ -507,14 +534,15 @@ impl AttentionCodegenSpec {
 
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
     pub(super) fn owns_probabilities(&self) -> bool {
-        owns_probability_tile(
-            NvidiaIsaFamily::BlackwellTcgen05Tmem,
-            self.block_kv,
-            self.head_cols(),
-            self.value_cols(),
-            self.makes_key_grads(),
-            self.surface.keeps_probabilities(),
-        )
+        !self.is_unified_dkv_128()
+            && owns_probability_tile(
+                NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                self.block_kv,
+                self.head_cols(),
+                self.value_cols(),
+                self.makes_key_grads(),
+                self.surface.keeps_probabilities(),
+            )
     }
 
     /// The parts of the value head's columns that a forward's CTAs split (`plan::value_parts`), each multiplying the
@@ -738,9 +766,10 @@ impl AttentionCodegenSpec {
             split_grads: self.surface.split_grads,
             ordered_band: is_bwd && !self.walks_keys() && self.surface.orders_band_grads(),
             max_smem_bytes: facts.max_smem_bytes.saturating_sub(hopper_hdr_extra),
+            swizzle: self.swizzle,
         })
         .map_err(|err| self.plan_error(err))?;
-        if is_blackwell_dc && let Some(single) = self.single_visit() {
+        if is_blackwell_dc && !self.is_unified_dkv_128() && let Some(single) = self.single_visit() {
             res.tmem_columns = single.columns;
         }
         if self.persistent_decode() {
@@ -12032,9 +12061,10 @@ pub(crate) mod tests {
             let dkv_k = emit_attention_ptx(&dkv_spec).unwrap_or_else(|e| panic!("emit s128 sq={sq}: {e}"));
             assert!(dkv_k.smem_bytes <= 230_400, "s128 smem {}", dkv_k.smem_bytes);
             assert_eq!(dkv_k.tmem_columns, 512);
+            let dkv_grid_x = (if dkv_spec.splits_key_gradients() { 2 } else { 1 }) * skv.div_ceil(64) as u32;
             let dkv_res = run_ptx_grid_3d(
                 &dkv_k.ptx_text,
-                [2 * skv.div_ceil(64) as u32, hkv as u32, 1],
+                [dkv_grid_x, hkv as u32, 1],
                 dkv_k.threads_per_block,
                 dkv_k.smem_bytes,
                 &[
@@ -12198,9 +12228,10 @@ pub(crate) mod tests {
                 packed_heads: 1,
             };
             let dkv_k = emit_attention_ptx(&dkv_spec).expect("emit multi-chunk s128");
+            let dkv_grid_x = (if dkv_spec.splits_key_gradients() { 2 } else { 1 }) * skv.div_ceil(64) as u32;
             let dkv_res = run_ptx_grid_3d(
                 &dkv_k.ptx_text,
-                [2 * skv.div_ceil(64) as u32, 1, 1],
+                [dkv_grid_x, 1, 1],
                 dkv_k.threads_per_block,
                 dkv_k.smem_bytes,
                 &[
@@ -12248,6 +12279,178 @@ pub(crate) mod tests {
                     assert!(
                         err < 2e-2 * w.abs().max(1.0),
                         "s128 multi-chunk skip_bits {name}[{i}] got={g} ref={w} err={err}"
+                    );
+                }
+            }
+        }
+
+        // --- (a3) `unified_dkv_128_bwd` key-RoPE (split-half trailing + interleaved leading) + `gqa_splits = 2` ---
+        for &(interleaved, trailing, rotary_dim, gqa_splits) in &[
+            (false, true, 128u32, 1u32),
+            (true, false, 128u32, 2u32),
+        ] {
+            let (sq, skv, hd, vd, hkv, gqa) = (128usize, 64usize, 256usize, 256usize, 1usize, 2usize);
+            let hq = hkv * gqa;
+            let scale = 1.0 / (hd as f64).sqrt();
+            let scale_log2e = (scale * log2e) as f32;
+            let q = fill(hq * sq * hd, 11, 0.04);
+            let k = fill(hkv * skv * hd, 13, 0.04);
+            let v = fill(hkv * skv * vd, 15, 0.05);
+            let d_o = fill(hq * sq * vd, 17, 0.05);
+            let half_r = (rotary_dim / 2) as usize;
+            let mut k_cos = vec![0.0f32; skv * half_r];
+            let mut k_sin = vec![0.0f32; skv * half_r];
+            for ki in 0..skv {
+                for r in 0..half_r {
+                    let th = ((ki * 3 + r) as f64) * 0.07;
+                    k_cos[ki * half_r + r] = th.cos() as f32;
+                    k_sin[ki * half_r + r] = th.sin() as f32;
+                }
+            }
+            let mut lse = vec![0.0f32; hq * sq];
+            let mut d_row = vec![0.0f32; hq * sq];
+            let mut ref_dk = vec![0.0f64; hkv * skv * hd];
+            let mut ref_dv = vec![0.0f64; hkv * skv * vd];
+            for h in 0..hq {
+                let kh = h / gqa;
+                for qi in 0..sq {
+                    let mut logits = vec![f64::NEG_INFINITY; skv];
+                    let mut peak = f64::NEG_INFINITY;
+                    for ki in 0..=qi.min(skv - 1) {
+                        let mut acc = 0.0f64;
+                        for d in 0..hd {
+                            acc += f64::from(q[(h * sq + qi) * hd + d]) * f64::from(k[(kh * skv + ki) * hd + d]);
+                        }
+                        let s = acc * scale;
+                        logits[ki] = s;
+                        peak = peak.max(s);
+                    }
+                    let mut sum_e = 0.0f64;
+                    let mut probs = vec![0.0f64; skv];
+                    for ki in 0..skv {
+                        if logits[ki].is_finite() {
+                            let e = (logits[ki] - peak).exp();
+                            probs[ki] = e;
+                            sum_e += e;
+                        }
+                    }
+                    lse[h * sq + qi] = ((peak + sum_e.ln()) * log2e) as f32;
+                    let mut out_q = vec![0.0f64; vd];
+                    for ki in 0..skv {
+                        probs[ki] /= sum_e;
+                        for d in 0..vd {
+                            out_q[d] += probs[ki] * f64::from(v[(kh * skv + ki) * vd + d]);
+                        }
+                    }
+                    let mut d_val = 0.0f64;
+                    for d in 0..vd {
+                        d_val += out_q[d] * f64::from(d_o[(h * sq + qi) * vd + d]);
+                    }
+                    d_row[h * sq + qi] = d_val as f32;
+                    for ki in 0..skv {
+                        let p = probs[ki];
+                        if p == 0.0 { continue; }
+                        let mut dp = 0.0f64;
+                        for d in 0..vd {
+                            dp += f64::from(d_o[(h * sq + qi) * vd + d]) * f64::from(v[(kh * skv + ki) * vd + d]);
+                        }
+                        let ds = p * (dp - d_val) * scale;
+                        for d in 0..hd {
+                            ref_dk[(kh * skv + ki) * hd + d] += ds * f64::from(q[(h * sq + qi) * hd + d]);
+                        }
+                        for d in 0..vd {
+                            ref_dv[(kh * skv + ki) * vd + d] += p * f64::from(d_o[(h * sq + qi) * vd + d]);
+                        }
+                    }
+                }
+            }
+            let first = if trailing { hd - rotary_dim as usize } else { 0 };
+            for ki in 0..skv {
+                let row = &mut ref_dk[ki * hd..(ki + 1) * hd];
+                for r in 0..half_r {
+                    let c = f64::from(k_cos[ki * half_r + r]);
+                    let s = f64::from(k_sin[ki * half_r + r]);
+                    let (i0, i1) = if interleaved { (first + 2 * r, first + 2 * r + 1) } else { (first + r, first + half_r + r) };
+                    let (x0, x1) = (row[i0], row[i1]);
+                    row[i0] = x0 * c + x1 * s;
+                    row[i1] = -x0 * s + x1 * c;
+                }
+            }
+            let dkv_spec = AttentionCodegenSpec {
+                symbol: format!("rime_test_u128_rope_{interleaved}_{gqa_splits}"),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv: 64,
+                head_dim: hd as u32,
+                value_dim: vd as u32,
+                stages: 1,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: gqa as u32,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    heads: hq as u32,
+                    separate_dq: true,
+                    gqa_splits,
+                    rope_pullback: Some(surface::RopePullback {
+                        rope: surface::Rope { rotary_dim, interleaved, trailing, per_head: false },
+                        query: false,
+                        key: true,
+                    }),
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            assert!(dkv_spec.is_unified_dkv_128() && !dkv_spec.splits_key_gradients());
+            let dkv_k = emit_attention_ptx(&dkv_spec).unwrap();
+            let dkv_res = run_ptx_grid_3d(
+                &dkv_k.ptx_text,
+                [1, (hkv as u32) * gqa_splits, 1],
+                dkv_k.threads_per_block,
+                dkv_k.smem_bytes,
+                &[
+                    ("tmap_q", tma_16(0, hq, sq, hd, 128)),
+                    ("tmap_k", tma_16(1, hkv, skv, hd, 64)),
+                    ("tmap_v", tma_16(2, hkv, skv, vd, 64)),
+                    ("tmap_do", tma_16(3, hq, sq, vd, 128)),
+                    ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_d_row", ParamVal::Buf(5)),
+                    ("ptr_dk", ParamVal::Buf(6)),
+                    ("ptr_dv", ParamVal::Buf(7)),
+                    ("ptr_key_cos", ParamVal::Buf(8)),
+                    ("ptr_key_sin", ParamVal::Buf(9)),
+                    ("seq_q", ParamVal::U32(sq as u32)),
+                    ("seq_kv", ParamVal::U32(skv as u32)),
+                    ("scale_log2e", ParamVal::F32(scale_log2e)),
+                ],
+                vec![
+                    bf16_bytes(&q),
+                    bf16_bytes(&k),
+                    bf16_bytes(&v),
+                    bf16_bytes(&d_o),
+                    f32_bytes(&lse),
+                    f32_bytes(&d_row),
+                    vec![0u8; hkv * skv * hd * 4],
+                    vec![0u8; hkv * skv * vd * 4],
+                    f32_bytes(&k_cos),
+                    f32_bytes(&k_sin),
+                ],
+            );
+            let got_dk = read_f32s(&dkv_res.buffers[6]);
+            let got_dv = read_f32s(&dkv_res.buffers[7]);
+            for (name, got, want) in [("dK", &got_dk, &ref_dk), ("dV", &got_dv, &ref_dv)] {
+                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                    let err = (f64::from(g) - w).abs();
+                    assert!(
+                        err < 2e-2 * w.abs().max(1.0),
+                        "u128 rope({interleaved},{trailing}) split={gqa_splits} {name}[{i}] got={g} ref={w} err={err}"
                     );
                 }
             }

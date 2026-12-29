@@ -140,15 +140,17 @@ fn hopper_tma_epilogue(
 
 /// Shared Blackwell `tcgen05` 2D TMA epilogue geometry for pricing (`cost.rs`) and emission.
 /// `has_elem_ops` reflects per-element epilogue work (`has_b_column_scales || hooks.epilogue.is_some()`),
-/// and `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`).
+/// `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`), and `coalesced_res`
+/// disables TMA when warp-local SMEM executes a pure Phase-B coalesced residual add.
 pub(crate) fn blackwell_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     has_elem_ops: bool,
     scratch: bool,
+    coalesced_res: bool,
 ) -> Option<BlackwellTmaEpilogue> {
-    if scratch {
+    if scratch || coalesced_res {
         return None;
     }
     blackwell_tma_epilogue_inner(req, has_elem_ops, plan, exec_family)
@@ -164,12 +166,23 @@ fn blackwell_tma_epilogue(
     hooks: Hooks<'_>,
     launch: Launch,
 ) -> Option<BlackwellTmaEpilogue> {
+    let coalesced_res = launch == Launch::Whole
+        && super::ring::blackwell_uses_coalesced_residual(
+            spec.req,
+            plan,
+            exec_family,
+            hooks.epilogue,
+            spec.epilogue_scales.has_b_column_scales,
+            spec.req.kind.is_dense() && plan.splits > 1,
+            false,
+        );
     blackwell_smem_epilogue(
         spec.req,
         plan,
         exec_family,
         spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
         launch != Launch::Whole,
+        coalesced_res,
     )
 }
 

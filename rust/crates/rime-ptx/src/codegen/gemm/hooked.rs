@@ -17,7 +17,7 @@ use crate::codegen::hooks::emit::{
     KEPT, Run, SUM, Site, col_vector_sides, defect, emit_load_col_side_vec, emit_store,
     emit_stored_address, emit_where, emit_where_preloaded, held_over, register,
 };
-use crate::codegen::hooks::{Dtype, Extent, Kind, Program, Value};
+use crate::codegen::hooks::{Binary, Dtype, Extent, Index, Kind, Node, Program, Value};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
@@ -551,6 +551,17 @@ pub struct Hooked<'a> {
     pub role: Role,
 }
 
+/// Structured match for a pure single-output elementwise residual add `term(Lane(0)) + Side(0)`
+/// where `Side(0)` is an `[rows, cols]` buffer matching `out_dtype` (`F32`/`Bf16`/`F16`), allowing
+/// optional pre-scale rounding, scalar constant scale, and pre-add rounding (covering `ResidualAdd`,
+/// `_add_base`, Stage-5 fused `base + gemm`, and LoRA `base + scale * (low @ B)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PureResidualAdd {
+    pub round_lane_before_scale: Option<Dtype>,
+    pub lane_scale_bits: Option<u32>,
+    pub round_term_before_add: Option<Dtype>,
+}
+
 impl<'a> Hooked<'a> {
     pub fn of(program: &'a Program, role: Role) -> Self {
         Self { program, role }
@@ -838,6 +849,111 @@ impl<'a> Hooked<'a> {
             }
         }
         outputs[0].clone()
+    }
+
+    /// Whether `program` is a pure single-output elementwise residual add `term(Lane(0)) + Side(0)`
+    /// (with optional `Round(F32/Bf16/F16)` and scalar constant scale on `Lane(0)`), reading one
+    /// `[rows, cols]` side buffer of `out_dtype` (`F32`/`Bf16`/`F16`). Shared across `ring.rs`,
+    /// `persistent.rs`, and `cost.rs`.
+    pub fn pure_residual_add_program(
+        program: &Program,
+        out_dtype: GemmOutputDType,
+    ) -> Option<PureResidualAdd> {
+        let want = match out_dtype {
+            GemmOutputDType::F32 => Dtype::F32,
+            GemmOutputDType::Bf16 => Dtype::Bf16,
+            GemmOutputDType::F16 => Dtype::F16,
+            _ => return None,
+        };
+        if program.lanes() != 1 || program.sides().len() != 1 || program.outputs().len() != 1 {
+            return None;
+        }
+        let side = program.sides()[0];
+        let out = program.outputs()[0];
+        if side.index != Index::ELEMENT
+            || side.dtype != want
+            || out.summed.is_some()
+            || out.dtype != want
+        {
+            return None;
+        }
+        let nodes = program.nodes();
+        let mut root = out.value;
+        if let Node::Round(dt, inner) = nodes[root.index()] {
+            if dt != want {
+                return None;
+            }
+            root = inner;
+        }
+        let Node::Binary(Binary::Add, a, b) = nodes[root.index()] else {
+            return None;
+        };
+        let is_side0 = |v: Value| match nodes[v.index()] {
+            Node::Side(0) => true,
+            Node::Round(dt, inner) if dt == want => matches!(nodes[inner.index()], Node::Side(0)),
+            _ => false,
+        };
+        let lane_term = if is_side0(a) {
+            b
+        } else if is_side0(b) {
+            a
+        } else {
+            return None;
+        };
+        let mut cur = lane_term;
+        let mut round_term_before_add = None;
+        if let Node::Round(dt, inner) = nodes[cur.index()] {
+            if !matches!(dt, Dtype::F32 | Dtype::Bf16 | Dtype::F16) {
+                return None;
+            }
+            round_term_before_add = Some(dt);
+            cur = inner;
+        }
+        let mut lane_scale_bits = None;
+        if let Node::Binary(Binary::Mul, x, y) = nodes[cur.index()] {
+            match (nodes[x.index()], nodes[y.index()]) {
+                (Node::Constant(bits), _) => {
+                    lane_scale_bits = Some(bits);
+                    cur = y;
+                }
+                (_, Node::Constant(bits)) => {
+                    lane_scale_bits = Some(bits);
+                    cur = x;
+                }
+                _ => return None,
+            }
+        }
+        let mut round_lane_before_scale = None;
+        if let Node::Round(dt, inner) = nodes[cur.index()] {
+            if !matches!(dt, Dtype::F32 | Dtype::Bf16 | Dtype::F16) {
+                return None;
+            }
+            round_lane_before_scale = Some(dt);
+            cur = inner;
+        }
+        if !matches!(nodes[cur.index()], Node::Lane(0)) {
+            return None;
+        }
+        Some(PureResidualAdd {
+            round_lane_before_scale,
+            lane_scale_bits,
+            round_term_before_add,
+        })
+    }
+
+    /// Whether `program` is a pure elementwise residual add (`pure_residual_add_program`).
+    pub fn is_pure_residual_add_program(program: &Program, out_dtype: GemmOutputDType) -> bool {
+        Self::pure_residual_add_program(program, out_dtype).is_some()
+    }
+
+    /// The underlying elementwise program.
+    pub const fn program(&self) -> &'a Program {
+        self.program
+    }
+
+    /// Whether this epilogue program is a pure elementwise residual add (`is_pure_residual_add_program`).
+    pub fn is_pure_residual_add(&self, out_dtype: GemmOutputDType) -> bool {
+        Self::is_pure_residual_add_program(self.program, out_dtype)
     }
 
     /// Whether this epilogue program performs pure register ALU (zero side memory loads) and

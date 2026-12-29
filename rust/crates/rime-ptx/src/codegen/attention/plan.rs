@@ -233,6 +233,8 @@ pub struct PrefillTileConfig {
     /// Target opt-in shared-memory budget available to this CTA (excluding any extra backward skip/bias header),
     /// used to decide whether optional Hopper dedicated `dQ` staging fits or falls back to stage reuse.
     pub max_smem_bytes: u32,
+    /// SMEM swizzle mode (`None` disables `unified_dkv_128_bwd` atom half-splitting).
+    pub swizzle: SwizzleMode,
 }
 
 /// The type of the output gradient's tiles in a call of `dtype`: fp32 words, as TF32's, where it arrives in fp32
@@ -459,6 +461,22 @@ fn bwd_tail_smem(
         cfg.value_dim,
         cfg.key_grads,
         cfg.keeps_probabilities,
+    ) && !unified_dkv_128_bwd(
+        cfg.family,
+        cfg.is_bwd,
+        cfg.walks_keys,
+        cfg.dtype,
+        local_q,
+        cfg.block_kv,
+        cfg.head_dim,
+        cfg.value_dim,
+        cfg.key_grads,
+        cfg.query_grads,
+        cfg.adds_query_grads,
+        cfg.stages,
+        cfg.split_grads,
+        cfg.ordered_band,
+        cfg.swizzle,
     ) {
         smem_reserve(smem, 1, p_bytes)?
     } else {
@@ -1929,6 +1947,45 @@ pub const fn dq_asym_staged(
         && dq_packs_ds_in_tmem(family, dtype, block_kv, head_dim)
 }
 
+/// Whether Blackwell 1-CTA `BackwardDkvDq` (`D > 192, <= 256`, `128x64`, `stages = 1`, swizzled
+/// `BF16`/`FP8`) uses the unified single-CTA transposed `dK^T`/`dV^T` pipeline (`4` full-width `M=128`
+/// `tcgen05` matmuls in 512 TMEM cols + `225 KiB` BF16 / `113 KiB` FP8 SMEM, zero duplicate `S`/softmax
+/// and half the grid CTAs compared to `split_bf16_128_bwd`).
+#[allow(clippy::too_many_arguments)]
+pub const fn unified_dkv_128_bwd(
+    family: NvidiaIsaFamily,
+    is_bwd: bool,
+    walks_keys: bool,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    key_grads: bool,
+    query_grads: bool,
+    adds_query_grads: bool,
+    stages: u32,
+    split_grads: bool,
+    ordered_band: bool,
+    swizzle: SwizzleMode,
+) -> bool {
+    is_bwd
+        && !walks_keys
+        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(dtype, MmaDType::Bf16 | MmaDType::F8E4M3 | MmaDType::F8E5M2)
+        && !matches!(swizzle, SwizzleMode::None)
+        && stages == 1
+        && !split_grads
+        && !ordered_band
+        && key_grads
+        && query_grads
+        && !adds_query_grads
+        && block_q == 128
+        && block_kv == 64
+        && head_dim == 256
+        && value_dim == 256
+}
+
 /// Whether Blackwell split-CTA backward (`dK` and `dV` in separate CTAs) uses the `128x64` BF16/FP8
 /// pipeline for `D > 192` (`dK`: zero-bubble `buf_q <-> buf_do` ping-pong + fused `x16` `S+dP -> dS` in
 /// `<= 209 KiB`; `dV`: mid-softmax TMEM double-buffered `S_0`/`S_1` in `<= 177 KiB`), keeping all 128
@@ -2015,7 +2072,31 @@ fn compute_prefill_smem_for_cfg(
     };
     let base = smem_cursor_1024()?;
     let base = smem_reserve(base, 1, bwd_hdr_raw)?;
-    let smem = if split_bf16_128_bwd(
+    let smem = if unified_dkv_128_bwd(
+        cfg.family,
+        cfg.is_bwd,
+        cfg.walks_keys,
+        cfg.dtype,
+        local_q,
+        cfg.block_kv,
+        cfg.head_dim,
+        cfg.value_dim,
+        cfg.key_grads,
+        cfg.query_grads,
+        cfg.adds_query_grads,
+        cfg.stages,
+        cfg.split_grads,
+        cfg.ordered_band,
+        cfg.swizzle,
+    ) {
+        let s = smem_reserve_pair(base, k_aligned, v_aligned)?;
+        let s = smem_reserve_pair(s, q_bytes, do_bytes)?;
+        let main = smem_reserve(s, 2, p_bytes)?;
+        // Epilogue stages both transposed FP32 `[64, 260]` slabs (`dK`, `dV`) before releasing TMEM
+        // (`ReleaseBeforeStore`) so zero global stores precede `tcgen05.dealloc` in both BF16 and FP8.
+        let ep = smem_reserve(base, 2, 64 * 260 * 4)?;
+        smem_overlay(main, ep)?
+    } else if split_bf16_128_bwd(
         cfg.family,
         cfg.is_bwd,
         cfg.walks_keys,
@@ -2371,6 +2452,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
             split_grads,
             ordered_band: is_bwd && makes.ordered_band,
             max_smem_bytes: facts.max_smem_bytes,
+            swizzle: derive_gemm_swizzle(facts.family, dtype, head_dim),
         })?
     };
     if !is_bwd {
