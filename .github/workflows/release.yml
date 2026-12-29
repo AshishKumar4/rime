@@ -70,7 +70,7 @@ jobs:
     needs: verify-version
     # Those ci.yml's jobs ask for, skipped here or not.
     permissions:
-      actions: read
+      actions: write
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
