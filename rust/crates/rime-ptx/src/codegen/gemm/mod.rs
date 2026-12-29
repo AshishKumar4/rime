@@ -16953,6 +16953,243 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hopper_tgmm_coalesced_f32_accumulate_pure_hooks_and_distinct_acc_symbols() {
+        use crate::codegen::gemm::hooked::Hooks;
+        use crate::codegen::hooks::{Binary, Builder, Coordinate, Dtype as HookDtype};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid};
+
+        let mut sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        sm90.multiprocessors = 4;
+
+        // 1. Distinct `kernel_name` between `accumulate=false` and `accumulate=true` on both
+        //    `GroupedTgmm` and `GroupedGmm` (prevents kernel-cache symbol collisions).
+        let base_tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 128,
+            n: 64,
+            k: 64,
+            groups: 2,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            requested_stages: 2,
+            requested_splits: 1,
+        };
+        let make_tgmm_spec = |req| GroupedGemmSpec {
+            target_sm: TargetSm::Sm90a,
+            req,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let plain_tgmm = plan_grouped_tgmm_with_facts(make_tgmm_spec(base_tgmm_req), sm90).unwrap();
+        let acc_tgmm = plan_grouped_tgmm_with_facts(
+            make_tgmm_spec(GemmPlanRequest { accumulate: true, ..base_tgmm_req }),
+            sm90,
+        )
+        .unwrap();
+        assert_ne!(
+            plain_tgmm.kernel_name, acc_tgmm.kernel_name,
+            "GroupedTgmm accumulate=false and accumulate=true must not share a kernel symbol"
+        );
+        let base_gmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            ..base_tgmm_req
+        };
+        let plain_gmm = plan_grouped_gmm_with_facts(make_tgmm_spec(base_gmm_req), sm90).unwrap();
+        let acc_gmm = plan_grouped_gmm_with_facts(
+            make_tgmm_spec(GemmPlanRequest { accumulate: true, ..base_gmm_req }),
+            sm90,
+        )
+        .unwrap();
+        assert_ne!(
+            plain_gmm.kernel_name, acc_gmm.kernel_name,
+            "GroupedGmm accumulate=false and accumulate=true must not share a kernel symbol"
+        );
+
+        // 2. Hopper F32 `accumulate=true` (`splits=1`) coalesced 16B `ld/add/st.global.v4.f32`
+        //    plus unaligned scalar fallback (`K=70`: even rows 16B-aligned with 2-elem tail,
+        //    odd rows 8B-aligned hitting scalar path), tested both aliased and disjoint.
+        for (k_cols, aliased) in [(64usize, true), (64usize, false), (70usize, true), (70usize, false)] {
+            let (g_cnt, m_tok, n_rows) = (2usize, 128usize, 64usize);
+            let req = GemmPlanRequest {
+                m: m_tok as u32,
+                n: n_rows as u32,
+                k: k_cols as u32,
+                groups: g_cnt as u32,
+                accumulate: true,
+                ..base_tgmm_req
+            };
+            let spec = make_tgmm_spec(req);
+            let planned = plan_grouped_tgmm_with_facts(spec, sm90).unwrap();
+            let lp = planned.launch_plan.unwrap();
+            let kern = emit_grouped_tgmm_ptx_with_facts(spec, sm90).unwrap();
+            let dy: Vec<f32> = (0..m_tok * n_rows).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.25).collect();
+            let x: Vec<f32> = (0..m_tok * k_cols).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.25).collect();
+            let acc_in: Vec<f32> = (0..g_cnt * n_rows * k_cols).map(|i| ((i * 11 + 5) % 17) as f32 * 0.25 - 2.0).collect();
+            let offs = [0i32, 64, m_tok as i32];
+            let offs_bytes: Vec<u8> = offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let out_buf = if aliased { 3 } else { 4 };
+            let mut bufs = vec![bf16_bytes(&dy), bf16_bytes(&x), offs_bytes, f32_bytes(&acc_in)];
+            if !aliased {
+                bufs.push(vec![0u8; g_cnt * n_rows * k_cols * 4]);
+            }
+            let a_param = if kern.params.iter().any(|p| p.name == "tmap_a") {
+                ("tmap_a", tma_in_bound(&kern, 0, 0, m_tok as u32, n_rows as u32, 2))
+            } else {
+                ("p_dy", ParamVal::Buf(0))
+            };
+            let b_param = if kern.params.iter().any(|p| p.name == "tmap_b") {
+                ("tmap_b", tma_in_bound(&kern, 1, 1, m_tok as u32, k_cols as u32, 2))
+            } else {
+                ("p_x", ParamVal::Buf(1))
+            };
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [lp.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    a_param,
+                    b_param,
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_acc_in", ParamVal::Buf(3)),
+                    ("p_dw", ParamVal::Buf(out_buf)),
+                    ("p_groups", ParamVal::U32(g_cnt as u32)),
+                    ("p_n", ParamVal::U32(n_rows as u32)),
+                    ("p_k", ParamVal::U32(k_cols as u32)),
+                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(m_tok as u32)),
+                ],
+                bufs,
+            );
+            let got = read_f32s(&res.buffers[out_buf]);
+            for (grp, win) in offs.windows(2).enumerate() {
+                for r in 0..n_rows {
+                    for c in 0..k_cols {
+                        let dot: f32 = (win[0] as usize..win[1] as usize)
+                            .map(|t| dy[t * n_rows + r] * x[t * k_cols + c])
+                            .sum();
+                        let idx = (grp * n_rows + r) * k_cols + c;
+                        let want = dot + acc_in[idx];
+                        assert!(
+                            (got[idx] - want).abs() <= 1e-2,
+                            "Hopper TGMM acc k={k_cols} aliased={aliased} g={grp} ({r},{c}): got {} want {want}",
+                            got[idx]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Hopper pure single-output hooks: (a) coordinate-free `Round(Bf16)` -> F32 and
+        //    (b) coordinate-reading `Lane(0) + 0.25 * Row + 0.125 * Col` -> F32, proving exact
+        //    numerics without per-element bounds branches on both paths.
+        let round_prog = {
+            let mut b = Builder::new(1);
+            let l = b.lane(0).unwrap();
+            let r = b.round(HookDtype::Bf16, l).unwrap();
+            b.output(r, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let coord_prog = {
+            let mut b = Builder::new(1);
+            let l = b.lane(0).unwrap();
+            let row = b.coordinate(Coordinate::Row).unwrap();
+            let col = b.coordinate(Coordinate::Col).unwrap();
+            let c_r = b.constant(0.25).unwrap();
+            let c_c = b.constant(0.125).unwrap();
+            let tr = b.binary(Binary::Mul, row, c_r).unwrap();
+            let tc = b.binary(Binary::Mul, col, c_c).unwrap();
+            let s1 = b.binary(Binary::Add, l, tr).unwrap();
+            let s2 = b.binary(Binary::Add, s1, tc).unwrap();
+            b.output(s2, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        for (with_coords, prog) in [(false, &round_prog), (true, &coord_prog)] {
+            let (m_tok, n_rows, k_cols) = (64usize, 64usize, 64usize);
+            let req = GemmPlanRequest {
+                m: m_tok as u32,
+                n: n_rows as u32,
+                k: k_cols as u32,
+                groups: 1,
+                ..base_tgmm_req
+            };
+            let spec = make_tgmm_spec(req);
+            let hooks = Hooks { epilogue: Some(prog), a: None, b: None };
+            let planned = plan_grouped_tgmm_called(spec, sm90, hooks).unwrap();
+            let lp = planned.launch_plan.unwrap();
+            let kern = emit_grouped_tgmm_ptx_called(spec, sm90, hooks).unwrap();
+            // Craft BF16-exact inputs whose FP32 sum is NOT BF16-exact (`1.0 + 2^-9` on t=0..1)
+            // so `Round(Bf16)` produces a bit-exact distinct result from identity.
+            let mut dy = vec![0.0f32; m_tok * n_rows];
+            let mut x = vec![0.0f32; m_tok * k_cols];
+            for r in 0..n_rows {
+                dy[r] = 1.0 + ((r % 5) as f32) * 0.25;
+                dy[n_rows + r] = 2.0f32.powi(-9);
+                dy[2 * n_rows + r] = ((r % 7) as f32 - 3.0) * 0.5;
+            }
+            for c in 0..k_cols {
+                x[c] = 1.0;
+                x[k_cols + c] = 1.0 + ((c % 3) as f32);
+                x[2 * k_cols + c] = ((c % 5) as f32 - 2.0) * 0.25;
+            }
+            let offs_bytes: Vec<u8> = [0i32, m_tok as i32].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [lp.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("tmap_a", tma_in_bound(&kern, 0, 0, m_tok as u32, n_rows as u32, 2)),
+                    ("tmap_b", tma_in_bound(&kern, 1, 1, m_tok as u32, k_cols as u32, 2)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_dw", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(1)),
+                    ("p_n", ParamVal::U32(n_rows as u32)),
+                    ("p_k", ParamVal::U32(k_cols as u32)),
+                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(m_tok as u32)),
+                ],
+                vec![bf16_bytes(&dy), bf16_bytes(&x), offs_bytes, vec![0u8; n_rows * k_cols * 4]],
+            );
+            let got = read_f32s(&res.buffers[3]);
+            for r in 0..n_rows {
+                for c in 0..k_cols {
+                    let dot: f32 = (0..m_tok).map(|t| dy[t * n_rows + r] * x[t * k_cols + c]).sum();
+                    let want = if with_coords {
+                        dot + 0.25 * (r as f32) + 0.125 * (c as f32)
+                    } else {
+                        let bits = dot.to_bits();
+                        let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                        f32::from_bits(round & 0xffff_0000)
+                    };
+                    let idx = r * k_cols + c;
+                    assert_eq!(
+                        got[idx].to_bits(),
+                        want.to_bits(),
+                        "Hopper TGMM pure hook coords={with_coords} ({r},{c}): got {} want {want}",
+                        got[idx]
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
