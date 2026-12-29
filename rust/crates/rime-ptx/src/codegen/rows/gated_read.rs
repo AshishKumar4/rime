@@ -24,7 +24,8 @@ use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
     CollapsedHookOut, CollapsedHooks, OUTPUT_REG, RowAbiTables, RowHookRole, check_param_budget,
     declare_collapsed_cotangent_outputs, declare_sides, emit_load_output_ptrs, emit_load_side_ptrs,
-    emit_program_at, emit_store_parted_output, emit_store_row_output, hooks_symbol_tag,
+    emit_pack_hook_out_elem, emit_program_at, emit_store_parted_output, emit_store_row_output,
+    emit_vec_store_b32, hook_out_io_dtype, hooks_symbol_tag, target_thread_reg_budget,
     validate_collapsed_hooks, validate_row_program,
 };
 use crate::codegen::rows::plan::{
@@ -98,15 +99,6 @@ pub struct GatedReadPriceOpts {
     pub cotangent_narrow_convs_per_elem: u32,
 }
 
-pub(crate) const fn hook_out_io_dtype(dt: crate::codegen::hooks::Dtype) -> Option<ReductionIoDType> {
-    match dt {
-        crate::codegen::hooks::Dtype::Bf16 => Some(ReductionIoDType::Bf16),
-        crate::codegen::hooks::Dtype::F16 => Some(ReductionIoDType::F16),
-        crate::codegen::hooks::Dtype::F32 => Some(ReductionIoDType::F32),
-        _ => None,
-    }
-}
-
 impl GatedReadHooks<'_> {
     pub(crate) const fn has_any(&self) -> bool {
         self.streams_prologue.is_some() || self.cotangent.is_some()
@@ -150,22 +142,13 @@ impl GatedReadHooks<'_> {
     }
 }
 
-/// Hardware-derived packed-register budget for vectorized `cotangent` outputs at `threads`
-/// targeting 2 CTAs/SM for `threads <= 512` (`block_registers / (threads * target_cta)`).
 const fn gated_read_packed_reg_budget(
     opts: GatedReadPriceOpts,
     threads: u32,
     facts: NvidiaTargetFacts,
 ) -> u32 {
-    let target_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
-    let denom = threads.saturating_mul(target_cta);
-    let per_thread = if denom > 0 {
-        let by_block = facts.block_registers / denom;
-        if by_block < facts.thread_registers { by_block } else { facts.thread_registers }
-    } else {
-        facts.thread_registers
-    };
-    per_thread.saturating_sub(48u32.saturating_add(opts.cotangent_narrow_out_slots))
+    target_thread_reg_budget(threads, facts)
+        .saturating_sub(48u32.saturating_add(opts.cotangent_narrow_out_slots))
 }
 
 /// Compile-time vector width (`4` or `8` for contiguous BF16/F16/F32 forward/backward, including
@@ -667,11 +650,7 @@ pub fn emit_gated_read_ptx_with_facts(
             }
         };
         let emit_vec_st_b32 = |body: &mut Vec<String>, ptr: &str, pfx: &str, dt: ReductionIoDType| {
-            match (vec_elems * dt.element_bytes()) / 4 {
-                4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
-                2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
-                other => unreachable!("unsupported gated_read vector word count: {other}"),
-            }
+            emit_vec_store_b32(body, ptr, pfx, vec_elems, dt);
         };
         let emit_unpack_vec = |body: &mut Vec<String>, r_pfx: &str, f_pfx: &str, dt: ReductionIoDType| {
             match dt {
@@ -905,26 +884,7 @@ pub fn emit_gated_read_ptx_with_facts(
                     spec.accurate,
                 );
                 for (slot_idx, (&dt, hreg)) in cot_slot_dts.iter().zip(&hook_regs).enumerate() {
-                    match dt {
-                        ReductionIoDType::F32 => {
-                            body.push(format!("mov.b32 %r_ho{slot_idx}_{e}, {hreg};"));
-                        }
-                        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                            if (e & 1) == 0 {
-                                body.push(format!("mov.f32 %f_ho_ev{slot_idx}, {hreg};"));
-                            } else {
-                                let pack = if matches!(dt, ReductionIoDType::Bf16) {
-                                    "cvt.rn.bf16x2.f32"
-                                } else {
-                                    "cvt.rn.f16x2.f32"
-                                };
-                                body.push(format!(
-                                    "{pack} %r_ho{slot_idx}_{}, {hreg}, %f_ho_ev{slot_idx};",
-                                    e / 2
-                                ));
-                            }
-                        }
-                    }
+                    emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);
                 }
             }
             let mut cursor = 0usize;

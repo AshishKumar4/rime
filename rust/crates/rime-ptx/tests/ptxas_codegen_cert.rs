@@ -2476,6 +2476,53 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 let g = emit_gated_read_ptx_with_facts(spec, hooks, row_facts).unwrap();
                 check_clean_cubin(tag, &g, sm, &g.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
+            // Vectorized `rime.row_map` (3 BF16 element sides + hoisted `U8` row mask -> 2 BF16
+            // `Row` outputs, matching MoE SwiGLU backward).
+            let rm_prog = {
+                use rime_ptx::codegen::hooks::{Compare as HookCompare, Unary as HookUnary};
+                let mut b = HookBuilder::new(0);
+                let g = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let u = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let dy = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let act = b.side(HookDtype::U8, HookIndex::ROW).unwrap();
+                let zero_u = b.integer(0).unwrap();
+                let live = b.compare(HookCompare::Ne, act, zero_u).unwrap();
+                let zero = b.constant(0.0).unwrap();
+                let sig = b.unary(HookUnary::Sigmoid, g).unwrap();
+                let silu = b.binary(HookBinary::Mul, g, sig).unwrap();
+                let du = b.binary(HookBinary::Mul, dy, silu).unwrap();
+                let dg = b.binary(HookBinary::Mul, dy, u).unwrap();
+                let du_m = b.select(live, du, zero).unwrap();
+                let dg_m = b.select(live, dg, zero).unwrap();
+                b.output(dg_m, HookDtype::Bf16).unwrap();
+                b.output(du_m, HookDtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let rm_g = rime_ptx::codegen::rows::emit_row_map_ptx_with_facts(
+                rime_ptx::codegen::rows::RowMapSpec {
+                    target_sm: sm,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 128,
+                    row_width_hint: 2048,
+                },
+                &rm_prog,
+                &[
+                    rime_ptx::codegen::rows::RowMapOut::Row(HookDtype::Bf16),
+                    rime_ptx::codegen::rows::RowMapOut::Row(HookDtype::Bf16),
+                ],
+                row_facts,
+            )
+            .unwrap();
+            check_clean_cubin(
+                "rows_row_map_swiglu_bwd_bf16",
+                &rm_g,
+                sm,
+                &rm_g.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
         }
 
         let ln_inj = RowNormSpec {
