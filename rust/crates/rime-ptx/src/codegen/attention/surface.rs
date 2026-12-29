@@ -1545,9 +1545,9 @@ pub(super) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCode
 }
 
 /// Loads clamped page-table entry `min(%r_kv_pidx + page_off, %r_table_last)` into `dst` (after
-/// `emit_page_divmod` initialized `%r_kv_pidx` and `%r_kv_in`).
-pub(super) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: u32, dst: &str) {
-    if page_off == 0 {
+/// `emit_page_divmod` initialized `%r_kv_pidx` and `%r_kv_in`). `page_off` may be an immediate or register.
+pub(super) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: &str, dst: &str) {
+    if page_off == "0" {
         body.push(format!("min.u32 {dst}, %r_kv_pidx, %r_table_last;"));
     } else {
         body.extend([
@@ -1575,7 +1575,7 @@ pub(super) fn emit_key_place_pages_batch(
     };
     emit_page_divmod(body, pages.size, kv, "%r_kv_pidx");
     for page in 0..prefetched {
-        emit_key_place_page_offset(body, page, &format!("%r_kv_pg{page}"));
+        emit_key_place_page_offset(body, &page.to_string(), &format!("%r_kv_pg{page}"));
     }
 }
 

@@ -4218,6 +4218,10 @@ fn key_load_registers(spec: &AttentionCodegenSpec, page_prefetch: KeyPagePrefetc
             KeyPagePrefetch::MultiPage { prefetched } => {
                 u32s.push("%r_kv_pidx");
                 decls.push(PtxRegDecl::bank(PtxType::U32, "%r_kv_pg", prefetched));
+                let n_pages = spec.block_kv / surface::keys_a_load(spec, spec.block_kv);
+                if prefetched < n_pages {
+                    preds.push("%p_pg_tail");
+                }
             }
             KeyPagePrefetch::None | KeyPagePrefetch::SinglePage => {}
         }
@@ -4324,7 +4328,8 @@ fn emit_query_tile(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
 
 /// Loads a tile of keys or values by TMA into `dst` (atoms of `pitch` rows, `rows` of them loaded, `inner` columns from
 /// `col` on where given), completing on `bar` (paired `cta_group::2.shared::cluster` when `paired`): from key `kv` on,
-/// consuming pre-wait prefetched page IDs when `prefetch != KeyPagePrefetch::None`.
+/// consuming pre-wait prefetched page IDs when `prefetch != KeyPagePrefetch::None` and rolling any tail pages beyond the
+/// loader's register budget in a `.pragma "nounroll"` loop labeled `L_PG_TAIL_{tag}`.
 #[allow(clippy::too_many_arguments)]
 fn emit_key_tile_with_mode(
     body: &mut Vec<String>,
@@ -4336,50 +4341,81 @@ fn emit_key_tile_with_mode(
     col: Option<(&str, &str)>,
     paired: bool,
     prefetch: KeyPagePrefetch,
+    tag: &str,
 ) {
     let per = surface::keys_a_load(spec, rows);
+    let n_pages = rows / per;
     let (col_base, col_tmp) = col.map_or((None, ""), |(base, tmp)| (Some(base), tmp));
     let atom_bytes = tma_atom_bytes(spec.dtype, swizzle, inner);
     let copy = if paired { TmaCopy::PairedLoad(bar) } else { TmaCopy::Load(bar) };
     let outer = if per == rows { crate::codegen::recurrence::plan::tma_outer_box_dim(rows) } else { per };
-    for page in 0..rows / per {
-        let to = if page == 0 {
-            dst.to_string()
-        } else {
-            body.push(format!("add.u32 %r_kv_dst, {dst}, {};", page * per * atom_bytes));
-            "%r_kv_dst".to_string()
-        };
-        let (at_row, page_reg) = match prefetch {
-            KeyPagePrefetch::None => {
-                let at = if page == 0 {
-                    kv.to_string()
-                } else {
-                    body.push(format!("add.u32 %r_kv_at, {kv}, {};", page * per));
-                    "%r_kv_at".to_string()
-                };
-                surface::emit_key_place(body, spec, &at);
-                (at, "%r_kv_page".to_string())
-            }
-            KeyPagePrefetch::CarrySinglePage | KeyPagePrefetch::SinglePage => (kv.to_string(), "%r_kv_page".to_string()),
-            KeyPagePrefetch::MultiPage { prefetched } if page < prefetched => (kv.to_string(), format!("%r_kv_pg{page}")),
-            KeyPagePrefetch::MultiPage { .. } => {
-                surface::emit_key_place_page_offset(body, page, "%r_kv_page");
-                (kv.to_string(), "%r_kv_page".to_string())
-            }
-        };
+    let emit_page = |body: &mut Vec<String>, to: &str, at_row: &str, page_reg: &str| {
         emit_tma_tile_atoms_offset(
             body,
             spec.dtype,
             swizzle,
             inner,
             (pitch, per, outer),
-            &to,
+            to,
             tmap,
             col_base,
             col_tmp,
-            surface::key_tile_rows_placed(spec, &at_row, &page_reg, "%r_kv_in"),
+            surface::key_tile_rows_placed(spec, at_row, page_reg, "%r_kv_in"),
             copy,
         );
+    };
+    if let KeyPagePrefetch::MultiPage { prefetched } = prefetch {
+        let hoisted = n_pages.min(prefetched);
+        let step_bytes = per * atom_bytes;
+        for page in 0..hoisted {
+            let to = if page == 0 {
+                dst.to_string()
+            } else {
+                body.push(format!("add.u32 %r_kv_dst, {dst}, {};", page * step_bytes));
+                "%r_kv_dst".to_string()
+            };
+            emit_page(body, &to, kv, &format!("%r_kv_pg{page}"));
+        }
+        if hoisted < n_pages {
+            // Keep streamed tail pages in a rolled loop so ptxas does not hoist parallel global
+            // page-table loads across a 40-register setmaxnreg producer warpgroup.
+            body.extend([
+                format!("mov.u32 %r_kv_at, {hoisted};"),
+                format!("add.u32 %r_kv_dst, {dst}, {};", hoisted * step_bytes),
+                format!("L_PG_TAIL_{tag}:"),
+                ".pragma \"nounroll\";".into(),
+            ]);
+            surface::emit_key_place_page_offset(body, "%r_kv_at", "%r_kv_page");
+            emit_page(body, "%r_kv_dst", kv, "%r_kv_page");
+            body.extend([
+                format!("add.u32 %r_kv_dst, %r_kv_dst, {step_bytes};"),
+                "add.u32 %r_kv_at, %r_kv_at, 1;".into(),
+                format!("setp.lt.u32 %p_pg_tail, %r_kv_at, {n_pages};"),
+                format!("@%p_pg_tail bra L_PG_TAIL_{tag};"),
+            ]);
+        }
+        return;
+    }
+    for page in 0..n_pages {
+        let to = if page == 0 {
+            dst.to_string()
+        } else {
+            body.push(format!("add.u32 %r_kv_dst, {dst}, {};", page * per * atom_bytes));
+            "%r_kv_dst".to_string()
+        };
+        let at_row = if prefetch == KeyPagePrefetch::None {
+            let at = if page == 0 {
+                kv.to_string()
+            } else {
+                body.push(format!("add.u32 %r_kv_at, {kv}, {};", page * per));
+                "%r_kv_at".to_string()
+            };
+            surface::emit_key_place(body, spec, &at);
+            at
+        } else {
+            kv.to_string()
+        };
+        emit_page(body, &to, &at_row, "%r_kv_page");
     }
 }
 
@@ -4394,7 +4430,7 @@ fn emit_key_tile(
     kv: &str,
     col: Option<(&str, &str)>,
 ) {
-    emit_key_tile_with_mode(body, spec, (dst, tmap, bar), (inner, swizzle), (pitch, rows), kv, col, false, KeyPagePrefetch::None);
+    emit_key_tile_with_mode(body, spec, (dst, tmap, bar), (inner, swizzle), (pitch, rows), kv, col, false, KeyPagePrefetch::None, "");
 }
 
 /// Builds a `rime_cute::ComposedLayout` for a shared-memory matrix tile:
@@ -6398,6 +6434,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 None,
                 false,
                 page_prefetch,
+                tag,
             );
             body.extend([
                 format!("add.u32 %r_load_kv, %r_load_kv, {};", spec.block_kv),
@@ -6518,6 +6555,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 v_cols,
                 pair,
                 page_prefetch,
+                "V",
             );
         } else {
             let v_box = if spec.surface.values_in_key { local_kv } else { spec.block_kv };
@@ -6547,6 +6585,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             None,
             pair,
             page_prefetch,
+            "K",
         );
     };
     body.extend([
@@ -8344,7 +8383,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         }
     } else if values_ring {
         body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_kv_bar], {kv_tile_bytes};"));
-        emit_key_tile_with_mode(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None, false, hopper_page_prefetch);
+        emit_key_tile_with_mode(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None, false, hopper_page_prefetch, "HK");
     } else {
         if rounds {
             body.extend([
@@ -8357,7 +8396,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                 kv_tile_bytes + v_tile_bytes
             ));
         }
-        emit_key_tile_with_mode(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None, false, hopper_page_prefetch);
+        emit_key_tile_with_mode(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None, false, hopper_page_prefetch, "HK");
     }
     // The values of a ring of their own wait for their stage apart from the keys; a tile of the first walk has none, and
     // its stage's values' barrier completes bare, so that both rings take every tile.
@@ -8388,7 +8427,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             emit_key_gather(&mut body, spec, ("%r_v_addr", v_src, v_row_bytes), &v_layout, ("%r_kv", spec.block_kv), ("%r_lane", 32), "H_V");
         } else {
             body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_vfull_bar], {v_tile_bytes};"));
-            emit_key_tile_with_mode(&mut body, spec, ("%r_v_addr", "%rd_tmap_v", "%r_vfull_bar"), (part, v_swz), (spec.block_kv, spec.block_kv), "%r_kv", values_columns(spec), false, hopper_page_prefetch);
+            emit_key_tile_with_mode(&mut body, spec, ("%r_v_addr", "%rd_tmap_v", "%r_vfull_bar"), (part, v_swz), (spec.block_kv, spec.block_kv), "%r_kv", values_columns(spec), false, hopper_page_prefetch, "HV");
         }
     } else if rounds {
         body.push("@%p_peak bra L_H_PROD_NEXT;".into());
@@ -8406,7 +8445,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "H_V",
         );
     } else {
-        emit_key_tile_with_mode(&mut body, spec, ("%r_v_addr", "%rd_tmap_v", "%r_kv_bar"), (part, v_swz), (spec.block_kv, spec.block_kv), "%r_kv", values_columns(spec), false, hopper_page_prefetch);
+        emit_key_tile_with_mode(&mut body, spec, ("%r_v_addr", "%rd_tmap_v", "%r_kv_bar"), (part, v_swz), (spec.block_kv, spec.block_kv), "%r_kv", values_columns(spec), false, hopper_page_prefetch, "HV");
     }
     body.push("L_H_PROD_NEXT:".into());
     if gathers && codes.is_none() {
@@ -11146,11 +11185,7 @@ pub(crate) mod tests {
         }
         let hoisted_pages = distinct_hoisted.len() as u32;
         let want_hoisted = n_pages.min(max_bank);
-        assert_eq!(
-            prefetched_tmas + streamed_tmas,
-            n_pages * atoms_per_page,
-            "{context}: must emit TMA loads for all {n_pages} pages across both K and V"
-        );
+        let want_streamed_tmas = if hoisted_pages < n_pages { atoms_per_page } else { 0 };
         assert_eq!(
             hoisted_pages, want_hoisted,
             "{context}: hoisted page operands must match derived register-budget partition"
@@ -11161,9 +11196,8 @@ pub(crate) mod tests {
             "{context}: every hoisted page operand must feed all K/V atoms"
         );
         assert_eq!(
-            streamed_tmas,
-            (n_pages - hoisted_pages) * atoms_per_page,
-            "{context}: remaining pages beyond register budget must stream through %r_kv_page"
+            streamed_tmas, want_streamed_tmas,
+            "{context}: remaining pages beyond register budget must stream through a rolled %r_kv_page tail loop"
         );
     }
 
@@ -15215,19 +15249,19 @@ pub(crate) mod tests {
             ));
         }
 
-        // Hopper 256-row paged tile with `page_size=8` (32 pages > producer register bank on `setmaxnreg 40`)
-        // partitions cleanly into budget-derived hoisted pages + streamed tail pages across all 32 K + 32 V loads.
+        // Hopper 192-row BF16 paged tile with `page_size=8` (24 pages > 20-reg producer bank on `setmaxnreg 40`)
+        // partitions cleanly into budget-derived hoisted pages + a rolled `.pragma "nounroll"` tail loop.
         {
             let h_stream = AttentionCodegenSpec {
-                block_kv: 256,
+                block_kv: 192,
                 head_dim: 64,
-                value_dim: 64,
+                value_dim: 32,
                 gqa_ratio: 4,
                 stages: 2,
                 swizzle: SwizzleMode::B128,
                 packed_heads: 4,
                 ..bshd_fwd(
-                    "rime_test_hopper_paged8_bkv256_32pg".into(),
+                    "rime_test_hopper_paged8_bkv192_24pg".into(),
                     TargetSm::Sm90a,
                     64,
                     AttentionMask::Full,
@@ -15244,12 +15278,12 @@ pub(crate) mod tests {
                     },
                 )
             };
-            let h_em = emit_attention_ptx(&h_stream).expect("Hopper 32-page partitioned prefetch must certify");
+            let h_em = emit_attention_ptx(&h_stream).expect("Hopper 24-page partitioned prefetch must certify");
             let prod_regs = hopper_setmaxnreg_budgets(h_em.threads_per_block / 128, 1).0;
-            let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, 64, 0, 2);
+            let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, 32, 0, 2);
             let max_bank = prod_regs.saturating_sub(loader_live_regs(false, values_ring, false, false)).max(1);
-            assert!(max_bank > 8 && max_bank < 32, "Hopper 32-page tile must exercise partitioned prefetch + tail stream");
-            assert_partitioned_paged_tma(&h_em.module.kernels[0], 32, 2, max_bank, "Hopper 32-page");
+            assert!(max_bank > 8 && max_bank < 24, "Hopper 24-page tile must exercise partitioned prefetch + tail stream");
+            assert_partitioned_paged_tma(&h_em.module.kernels[0], 24, 2, max_bank, "Hopper 24-page");
         }
 
         // Blackwell `cta_group::2` Layout B (`M=128`) 128x128 single-pass backward certifies for D=128 and D=256

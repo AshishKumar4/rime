@@ -1145,24 +1145,24 @@ ptxas: &Path, version: Version) -> Report {
 
     // Paged/sourced pre-wait prefetch and register-budget-partitioned multi-page (>8 pages, including 16-page
     // and 32-page tiles on 40-reg `setmaxnreg` producers) across Hopper and Blackwell.
-    for (ptag, sm, bkv, hd, stages, pages, sources, persistent_ctas) in [
-        ("attn_fwd_persistent_pg128_sm100a", TargetSm::Sm100a, 64u32, 128u32, 3u32, Some(Pages { size: 128, head_major: true }), false, 2u32),
-        ("attn_fwd_persistent_pg16_sm100a", TargetSm::Sm100a, 64, 128, 3, Some(Pages { size: 16, head_major: true }), false, 2),
-        ("attn_fwd_persistent_pg8_bkv128_sm100a", TargetSm::Sm100a, 128, 128, 3, Some(Pages { size: 8, head_major: true }), false, 2),
-        ("attn_fwd_persistent_pg8_bkv256_sm100a", TargetSm::Sm100a, 256, 64, 3, Some(Pages { size: 8, head_major: true }), false, 2),
-        ("attn_fwd_nonpersist_pg8_bkv128_sm100a", TargetSm::Sm100a, 128, 128, 3, Some(Pages { size: 8, head_major: true }), false, 0),
-        ("attn_fwd_persistent_sourced_sm100a", TargetSm::Sm100a, 64, 128, 3, None, true, 2),
-        ("attn_fwd_pg8_bkv128_sm90a", TargetSm::Sm90a, 128, 128, 2, Some(Pages { size: 8, head_major: true }), false, 0),
-        ("attn_fwd_pg8_bkv256_32pg_sm90a", TargetSm::Sm90a, 256, 64, 2, Some(Pages { size: 8, head_major: true }), false, 0),
+    for (ptag, sm, dtype, swz, bkv, hd, dv, stages, pages, sources, persistent_ctas) in [
+        ("attn_fwd_persistent_pg128_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 64u32, 128u32, 128u32, 3u32, Some(Pages { size: 128, head_major: true }), false, 2u32),
+        ("attn_fwd_persistent_pg16_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 64, 128, 128, 3, Some(Pages { size: 16, head_major: true }), false, 2),
+        ("attn_fwd_persistent_pg8_bkv128_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 3, Some(Pages { size: 8, head_major: true }), false, 2),
+        ("attn_fwd_persistent_pg8_bkv256_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 256, 64, 64, 3, Some(Pages { size: 8, head_major: true }), false, 2),
+        ("attn_fwd_nonpersist_pg8_bkv128_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 3, Some(Pages { size: 8, head_major: true }), false, 0),
+        ("attn_fwd_persistent_sourced_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 64, 128, 128, 3, None, true, 2),
+        ("attn_fwd_pg8_bkv128_sm90a", TargetSm::Sm90a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 2, Some(Pages { size: 8, head_major: true }), false, 0),
+        ("attn_fwd_pg8_bkv192_24pg_sm90a", TargetSm::Sm90a, MmaDType::Bf16, SwizzleMode::B128, 192, 64, 32, 2, Some(Pages { size: 8, head_major: true }), false, 0),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
         let pspec = AttentionCodegenSpec {
             symbol: format!("rime_{ptag}"), target_sm: sm, direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16, block_q: 64, block_kv: bkv, head_dim: hd, value_dim: hd, stages,
+            dtype, block_q: 64, block_kv: bkv, head_dim: hd, value_dim: dv, stages,
             cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
-            mask: AttentionMask::Full, softcap: false, gqa_ratio: 4, swizzle: SwizzleMode::B128,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 4, swizzle: swz,
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd, heads: 32,
                 cache: Some(KeyCache { pages, sources, partials: false, codes: None }),
