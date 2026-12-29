@@ -4642,7 +4642,7 @@ mod tests {
         let scratch_race_of = |a: &FormalKernelAbi, body: &str| {
             let k = make_kernel(body);
             let buf = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [512, 1, 1, 1, 1] };
-            let cert = a.eval_launch(&[buf], &[buf], &[], None).unwrap();
+            let cert = a.eval_launch(TargetSm::Sm90a, &[buf], &[buf], &[], None).unwrap();
             let mut launch = build_launch(&k, a, TargetSm::Sm90a, &[buf], &[buf], &cert, None, 0).unwrap();
             launch.track_scratch_races = true;
             let prog = Program::lower(k.body.stmts().unwrap()).unwrap();
