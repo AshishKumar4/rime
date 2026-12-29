@@ -2216,41 +2216,47 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
     //    store), D = 256 (v4.b32 x 32 lanes), and F32 D = 64/128 (v2.b32 / v4.b32 x 32 lanes):
     //    verify aligned path reads `x` ONCE (`FoldCache` hit in `then`) and matches exact oracle
     //    across all `SHIFTS` (both aligned vector fast path and misaligned scalar fallback).
-    for (cols, io_ty, expected_words, save_msq) in [
-        (64u64, Ty::Bf16, 1usize, false),
-        (128, Ty::Bf16, 2, false),
-        (128, Ty::Bf16, 2, true),
-        (256, Ty::Bf16, 4, false),
-        (64, Ty::F32, 2, false),
-        (128, Ty::F32, 4, false),
+    for (cols, io_ty, expected_words, expected_turns, save_msq) in [
+        (64u64, Ty::Bf16, 1usize, 1usize, false),
+        (128, Ty::Bf16, 2, 1, false),
+        (128, Ty::Bf16, 2, 1, true),
+        (256, Ty::Bf16, 4, 1, false),
+        (512, Ty::Bf16, 4, 2, false),
+        (1024, Ty::Bf16, 4, 4, false),
+        (64, Ty::F32, 2, 1, false),
+        (128, Ty::F32, 4, 1, false),
+        (256, Ty::F32, 4, 2, false),
+        (512, Ty::F32, 4, 4, false),
     ] {
-        let rows = 16u64;
+        let rows = if cols >= 512 { 4u64 } else { 16u64 };
         let rms = build_rmsnorm(rows, cols, io_ty, save_msq);
         for target in TARGETS {
             let (loads, stores) = count_global_mem(&rms, target);
+            let want_loads = 2 * expected_turns; // `x` once per turn in fold + `w` once per turn in then
             if io_ty == Ty::Bf16 {
                 assert_eq!(
                     loads,
-                    vec![expected_words, expected_words],
-                    "{target:?} BF16 D={cols} msq={save_msq}: aligned path must load x once + w once at {expected_words}x b32, got {loads:?}"
+                    vec![expected_words; want_loads],
+                    "{target:?} BF16 D={cols} msq={save_msq}: aligned path must load x once + w once across {expected_turns} unrolled turns at {expected_words}x b32, got {loads:?}"
                 );
                 assert_eq!(
                     stores.iter().filter(|&&w| w == expected_words).count(),
-                    1,
-                    "{target:?} BF16 D={cols} msq={save_msq}: aligned path must emit 1 store of {expected_words}x b32, got {stores:?}"
+                    expected_turns,
+                    "{target:?} BF16 D={cols} msq={save_msq}: aligned path must emit {expected_turns} store(s) of {expected_words}x b32, got {stores:?}"
                 );
             } else {
                 // F32 scalar fallback also emits width-1 `b32` loads/stores; the vector fast path
-                // emits strictly 2 vector loads (`x` once + `w` once) and 1 vector store.
+                // emits strictly `2 * expected_turns` vector loads (`x` once + `w` once per turn)
+                // and `expected_turns` vector stores.
                 assert_eq!(
                     loads.iter().filter(|&&w| w == expected_words).count(),
-                    2,
-                    "{target:?} F32 D={cols}: aligned path must emit exactly 2 vector loads (x once + w once), got {loads:?}"
+                    want_loads,
+                    "{target:?} F32 D={cols}: aligned path must emit {want_loads} vector loads (x once + w once per turn), got {loads:?}"
                 );
                 assert_eq!(
                     stores.iter().filter(|&&w| w == expected_words).count(),
-                    1,
-                    "{target:?} F32 D={cols}: aligned path must emit 1 vector store, got {stores:?}"
+                    expected_turns,
+                    "{target:?} F32 D={cols}: aligned path must emit {expected_turns} vector store(s), got {stores:?}"
                 );
             }
         }
