@@ -723,7 +723,9 @@ fn gemm_chains(
                 };
                 fenced += steps * f64::from(rows) * (stored + placed);
             } else if gathered {
-                settles = true;
+                if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+                    settles = true;
+                }
                 fenced += steps * f64::from(rows) * placed;
             }
         }
@@ -3355,7 +3357,10 @@ fn product_price<E>(
         let busiest_total = total_clusters
             .div_ceil(cluster_wave)
             .saturating_mul(first_wave.div_ceil(eff_clusters));
-        let busiest_full = total_full.div_ceil(eff_clusters).min(busiest_total);
+        // N-tiles repeat periodically every `tiles_n` tiles (1 partial tail per `tiles_n`), so a
+        // CTA stepping `busiest_total` tiles hits at least `busiest_total / tiles_n` partial tiles.
+        let min_rem = busiest_total / tiles_n;
+        let busiest_full = busiest_total.saturating_sub(min_rem).min(total_full);
         let busiest_rem = busiest_total.saturating_sub(busiest_full);
         let mean_cols = f64::from(product.n) / (tiles_n as f64);
         let busiest_cols =

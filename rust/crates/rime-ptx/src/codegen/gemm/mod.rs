@@ -12124,7 +12124,20 @@ mod tests {
                     scatter: false,
                 };
                 let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
-                assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, req_tk));
+                assert!(matches!(pplan.tile_m, 16 | 32), "unexpected parted tile_m: {}", pplan.tile_m);
+                assert_eq!((pplan.tile_n, pplan.tile_k), (128, req_tk));
+                let pplan_m16 = plan_grouped_gmm_called(
+                    GroupedGemmSpec {
+                        req: GemmPlanRequest { requested_tile_m: 16, ..preq },
+                        ..pspec
+                    },
+                    facts,
+                    pcall,
+                )
+                .unwrap()
+                .launch_plan
+                .unwrap();
+                assert_eq!((pplan_m16.tile_m, pplan_m16.tile_n, pplan_m16.tile_k), (16, 128, req_tk));
                 let (_, p_packed) = super::plan::weight_only_tcgen05_plan_ep_and_packed(preq, pplan, facts);
                 let pkern = emit_grouped_gmm_ptx_called(pspec, facts, pcall).unwrap();
                 if p_packed >= 2 {
