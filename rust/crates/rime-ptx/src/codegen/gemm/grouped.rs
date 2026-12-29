@@ -4213,9 +4213,9 @@ pub fn plan_grouped_gmm_called(
         &spec_key,
     );
 
-    let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, facts, b_kn_swz, call)?;
+    let abi = build_gmm_abi_and_params(spec, plan, facts, b_kn_swz, call)?;
     Ok(PlannedGemmKernel::for_plan(
-        spec.target_sm, isa_plan, plan, b_kn_swz, formal_abi, kernel_name, params,
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
     ))
 }
 

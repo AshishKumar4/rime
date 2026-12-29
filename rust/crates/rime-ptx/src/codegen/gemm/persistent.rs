@@ -3808,9 +3808,9 @@ fn plan_dense(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
     Ok(PlannedGemmKernel::for_plan(
-        spec.target_sm, isa_plan, plan, b_kn_swz, formal_abi, kernel_name, params,
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
     ))
 }
 
@@ -3849,11 +3849,10 @@ pub(crate) fn emit_stage4_gemm_with_cluster_for_test(
     )?;
     let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) =
-        build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
     let planned = PlannedGemmKernel::for_plan(
-        spec.target_sm, isa_plan, plan, b_kn_swz, formal_abi,
-        format!("rime_gemm_test_cl{requested_cluster}"), params,
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz,
+        format!("rime_gemm_test_cl{requested_cluster}"), abi,
     );
     let kernel = emit_dense(spec, facts, hooks, planned)?;
     Ok((plan, kernel))
