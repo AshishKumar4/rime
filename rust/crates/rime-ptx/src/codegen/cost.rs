@@ -76,7 +76,7 @@ use crate::codegen::rows::row_map::RowMapSpec;
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count,
 /// cached per `(target_sm, multiprocessors)` so tile ranking never rebuilds `PricedTarget` per candidate.
 #[cfg(not(miri))]
-pub(crate) fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
+pub fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
     static TARGETS: std::sync::LazyLock<
         crate::codegen::cache::Cache<(rime_facts::TargetSm, u32), std::sync::Arc<PricedTarget>, ()>,
     > = std::sync::LazyLock::new(crate::codegen::cache::Cache::default);
@@ -89,7 +89,7 @@ pub(crate) fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<
 }
 
 #[cfg(miri)]
-pub(crate) fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
+pub fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
     let unavailable = |_| IsaLegalityError::CatalogFactUnavailable;
     let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
     spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);
@@ -192,6 +192,29 @@ where
         .map(|(w, g, regs)| (w.clone(), *g, *regs, g.0, None, 1.0))
         .collect();
     score_launches_with_features(facts, family, &expanded, scorer)
+}
+
+fn zero_fill_launch(bytes: f64, facts: &NvidiaTargetFacts) -> (Work, LaunchGeometry, u32) {
+    let zero_threads = 256u32.min(facts.max_threads_per_block).max(32);
+    let zero_resident = i64::from((facts.resident_threads / zero_threads).max(1));
+    let zero_programs = (bytes / f64::from(zero_threads * 16)).ceil().max(1.0) as i64;
+    let zero_work = Work {
+        device_bytes: bytes,
+        l2_bytes: bytes,
+        kernels: 1.0,
+        ..Work::default()
+    };
+    (zero_work, (zero_programs, zero_resident, zero_threads, 0), 0)
+}
+
+/// Hardware physics runtime quote in seconds for clearing `size_bytes` on `facts`' device,
+/// sharing the exact 256-thread / 16-byte clear geometry with [`zero_fill_launch`].
+pub fn zero_fill_seconds(size_bytes: u64, facts: &NvidiaTargetFacts, priced: &PricedTarget) -> f64 {
+    if size_bytes == 0 {
+        return 0.0;
+    }
+    let (work, (programs, resident, threads, _), _) = zero_fill_launch(size_bytes as f64, facts);
+    launch_seconds(&work, programs, priced, resident, f64::from(threads) / 32.0, None)
 }
 
 fn score_launch<F, E>(
@@ -3668,6 +3691,9 @@ pub struct AttentionCostSurface {
     /// Backward carries surface features that opt out of the `sm_80` 2-fragment Q-stationary fast path
     /// (`attention::bwd::mma_sync_bwd_q2f_surface_ok`).
     pub has_mma_sync_bwd_q2f_extras: bool,
+    /// Caller-side backward contract omits `dQ_zeros` (`attention::caller_two_passes`), so a one-pass
+    /// atomic-`dQ` launch declares `zeroed_ret_indices[0]` and pays a pre-launch `dQ` zero-fill.
+    pub caller_two_passes: bool,
 }
 
 impl AttentionCostSurface {
@@ -3689,6 +3715,7 @@ impl AttentionCostSurface {
             has_key_rope: surface.rope_pullback.is_some_and(|b| b.key),
             has_mma_sync_surface_extras: !crate::codegen::attention::mma_sync_fwd_surface_ok(surface),
             has_mma_sync_bwd_q2f_extras: !crate::codegen::attention::bwd::mma_sync_bwd_q2f_surface_ok(surface),
+            caller_two_passes: crate::codegen::attention::caller_two_passes(surface),
         }
     }
 }
@@ -4760,8 +4787,15 @@ fn backward_attention_work_with_grid(
             ..waited
         },
     }];
+    // Mirror `attention/mod.rs:2081-2088` `zeroed_ret_indices`: pre-launch zero-fill for atomic `dQ` when
+    // the caller contract omits `dQ_zeros` (`caller_two_passes`) plus split `dK`/`dV` once when `gqa_splits > 1`.
+    let zero_dq_bytes = if !walks_keys && makes.query_grads && makes.adds_query_grads && surface.caller_two_passes {
+        dq_tensor_bytes
+    } else {
+        0.0
+    };
     let zero_dkv_bytes = if !walks_keys && gqa_splits > 1 { dk_dv_writes } else { 0.0 };
-    Some((work, zero_dkv_bytes))
+    Some((work, zero_dq_bytes + zero_dkv_bytes))
 }
 
 #[cfg(test)]
@@ -4976,16 +5010,8 @@ fn attention_launch_entries_with_grid(
     let _ = live_regs;
     let main_launch = (work, (programs, resident, threads_override, smem_bytes), 0, feature_programs, serial, issue_ilp);
     if zero_dkv_bytes > 0.0 {
-        let zero_threads = 256u32;
-        let zero_resident = i64::from((facts.resident_threads / zero_threads).max(1));
-        let zero_programs = (zero_dkv_bytes / f64::from(zero_threads * 16)).ceil().max(1.0) as i64;
-        let zero_work = Work {
-            device_bytes: zero_dkv_bytes,
-            l2_bytes: zero_dkv_bytes,
-            kernels: 1.0,
-            ..Work::default()
-        };
-        Ok(Some(vec![(zero_work, (zero_programs, zero_resident, zero_threads, 0), 0, zero_programs, None, 1.0), main_launch]))
+        let (zero_work, zero_geom, zero_regs) = zero_fill_launch(zero_dkv_bytes, facts);
+        Ok(Some(vec![(zero_work, zero_geom, zero_regs, zero_geom.0, None, 1.0), main_launch]))
     } else {
         Ok(Some(vec![main_launch]))
     }
@@ -5444,6 +5470,11 @@ pub enum RowPriceSpec {
     },
     TopKMask(TopKMaskSpec),
     ChunkedPrefixScan(ChunkedPrefixScanSpec),
+    ChannelScan {
+        spec: ChunkedPrefixScanSpec,
+        terms: crate::codegen::rows::scan::ScanTerms,
+        channels: u32,
+    },
 }
 
 impl RowPriceSpec {
@@ -5463,7 +5494,7 @@ impl RowPriceSpec {
             Self::RowChain(spec) => spec.threads_per_block,
             Self::RowMap { spec, .. } => spec.threads_per_block,
             Self::TopKMask(spec) => spec.threads_per_block,
-            Self::ChunkedPrefixScan(spec) => spec.threads_per_block,
+            Self::ChunkedPrefixScan(spec) | Self::ChannelScan { spec, .. } => spec.threads_per_block,
         }
     }
 
@@ -5520,6 +5551,11 @@ impl RowPriceSpec {
             Self::ChunkedPrefixScan(spec) => {
                 Self::ChunkedPrefixScan(ChunkedPrefixScanSpec { threads_per_block: threads, ..spec })
             }
+            Self::ChannelScan { spec, terms, channels } => Self::ChannelScan {
+                spec: ChunkedPrefixScanSpec { threads_per_block: threads, ..spec },
+                terms,
+                channels,
+            },
         }
     }
 }
@@ -6278,11 +6314,20 @@ fn row_launch_work(
             let warp_grp = router_warp_grouped(spec, opts, plan.warps_per_block, cols);
             let group_smem = plan.total_smem_bytes.saturating_sub(base_total_smem);
             // Reads `p_logits` (`elems * 4`) + optional bias (`c * 4`), writes `p_scores` (`elems * 4`),
-            // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts`.
+            // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts` (atomic multi-row
+            // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch; non-atomic
+            // single-row writes `c * 4` in place plus `r * k * 4`).
+            let counts_bytes = if !spec.emit_counts {
+                0.0
+            } else if opts.atomic_counts {
+                r * k * 8.0
+            } else {
+                c * 4.0 + r * k * 4.0
+            };
             let device_bytes = elems * 8.0
                 + if opts.has_bias { c * 4.0 } else { 0.0 }
                 + r * k * 8.0
-                + if spec.emit_counts { c * 4.0 + r * k * 8.0 } else { 0.0 };
+                + counts_bytes;
             let cached = warp_grp || u64::from(cols) <= u64::from(plan.threads_per_block) * 8;
             let l2_reread = if cached {
                 0.0
@@ -6429,14 +6474,26 @@ fn row_launch_work(
             let plan = validate_top_k_mask_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let out_elem = if spec.mask_output { 1.0 } else { elem };
+            let keep_elem = if spec.has_keep { 1.0 } else { 0.0 };
             let k = f64::from(spec.top_k);
             let radix = !spec.emit_indices && !spec.emit_values;
             let passes = if radix { 4.0 } else { k + 1.0 };
-            let device_bytes = elems * (elem + out_elem + if spec.has_keep { 1.0 } else { 0.0 })
-                + r * k * (if spec.emit_indices { 4.0 } else { 0.0 } + if spec.emit_values { 4.0 } else { 0.0 });
+            let in_read = elems * (elem + keep_elem);
+            let device_bytes = in_read
+                + elems * out_elem
+                + r * k * (if spec.emit_indices { 4.0 } else { 0.0 } + if spec.emit_values { elem } else { 0.0 });
+            // Selection caches `in`/`keep` in registers when `cols <= 8 * threads` (`scan.rs:212-216`),
+            // reading once; wider rows scan global memory across all `k` rounds plus Pass 2 (`k + 1` reads).
+            let extra_l2_reads = if radix {
+                3.0 * elems * elem
+            } else if cols <= 8 * plan.threads_per_block {
+                0.0
+            } else {
+                k * in_read
+            };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes + if radix { 3.0 * elems * elem } else { elems * elem * k.min(4.0) },
+                l2_bytes: device_bytes + extra_l2_reads,
                 shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes)
                     + if radix {
                         r * f64::from(crate::codegen::rows::TOPK_RADIX_WORKSPACE_BYTES) * 3.0
@@ -6460,7 +6517,7 @@ fn row_launch_work(
             } else {
                 1.0
             };
-            let tile_elems = plan.threads_per_block * 4;
+            let tile_elems = plan.threads_per_block * crate::codegen::rows::scan::SCAN_ITEMS_PER_THREAD;
             let chunks = cols.div_ceil(tile_elems).min(65_535);
             let programs = i64::from(rows) * i64::from(chunks);
             let device_bytes = elems * 4.0 * elem_words * 2.0
@@ -6478,6 +6535,40 @@ fn row_launch_work(
             };
             let live_regs = if matches!(spec.op, crate::codegen::rows::plan::PrefixScanOp::Affine) { 56 } else { 44 };
             Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
+        }
+        RowPriceSpec::ChannelScan { spec, terms, channels } => {
+            let warps = crate::codegen::rows::plan::derive_row_warps(0, false, spec.threads_per_block, *facts)?;
+            let threads = warps * 32;
+            let lanes = u32::from(terms.vec_lanes());
+            let tile_elems = threads * crate::codegen::rows::scan::SCAN_ITEMS_PER_THREAD;
+            let gx = channels.div_ceil(threads * lanes).max(1);
+            let gy = cols.div_ceil(tile_elems).clamp(1, 65_535);
+            let gz = rows.clamp(1, 65_535);
+            let programs = i64::from(gx) * i64::from(gy) * i64::from(gz);
+            let affine = matches!(spec.op, crate::codegen::rows::plan::PrefixScanOp::Affine);
+            let elem_words = if affine { 2.0 } else { 1.0 };
+            let c = f64::from(channels);
+            let total_elems = elems * c;
+            let chunks_l = f64::from(cols.div_ceil(tile_elems));
+            let boundary_bytes = f64::from(rows) * chunks_l * c * 4.0 * elem_words;
+            let mask_bytes = if terms.masked { elems * 4.0 } else { 0.0 };
+            let device_bytes = total_elems * 4.0 * elem_words * 2.0
+                + if terms.addend { total_elems * 4.0 } else { 0.0 }
+                + mask_bytes
+                + if spec.emit_chunk_totals { boundary_bytes } else { 0.0 }
+                + if spec.has_carry_in { boundary_bytes } else { 0.0 };
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes + mask_bytes * f64::from(gx - 1),
+                operations: total_elems
+                    * (3.0 * elem_words
+                        + if terms.addend { 1.0 } else { 0.0 }
+                        + if terms.masked { 1.0 } else { 0.0 }),
+                kernels: 1.0,
+                ..Work::default()
+            };
+            let live_regs = if affine { 56 } else { 44 };
+            Ok((work, programs, threads, 0, live_regs))
         }
     }
 }
@@ -6499,8 +6590,16 @@ pub fn row_plan_seconds(
     };
     let (work, programs, threads, shared, live_regs) = row_launch_work(resolved, rows, cols, facts)?;
     let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
-    score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, quote)
-        .map_err(RowSpecError::Legalize)
+    let main = (work, (programs, resident, threads, shared), live_regs);
+    if let RowPriceSpec::Router(router_spec, router_opts) = resolved
+        && router_spec.emit_counts
+        && router_opts.atomic_counts
+    {
+        let clear = zero_fill_launch(f64::from(cols) * 4.0, facts);
+        score_launches(facts, "rows", &[clear, main], quote).map_err(RowSpecError::Legalize)
+    } else {
+        score_launches(facts, "rows", &[main], quote).map_err(RowSpecError::Legalize)
+    }
 }
 
 /// Resolves any unpinned (`threads_per_block == 0`) row spec to its emitted thread count via
@@ -6555,7 +6654,7 @@ fn row_candidate_warps(
             .collect(),
         // `ChunkedPrefixScan` restarts its prefix every `4 * threads_per_block`, so changing
         // `threads_per_block` alters the mathematical chunk boundaries; keep its planned tile.
-        RowPriceSpec::ChunkedPrefixScan(_) => Vec::new(),
+        RowPriceSpec::ChunkedPrefixScan(_) | RowPriceSpec::ChannelScan { .. } => Vec::new(),
         RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
             if row_norm_fwd_warp_per_row(rn, opts) =>
         {
@@ -7983,9 +8082,18 @@ mod tests {
         assert_eq!(w_cached.exponentials, 1024.0 * (1024.0 + 8.0));
         assert_eq!(w_cached.l2_bytes, w_cached.device_bytes);
         assert!(w_uncached.l2_bytes > w_uncached.device_bytes * 4.0);
+        // Atomic router counts (`zeroed_ret_indices=[3]`) charge a separate pre-launch `p_counts` clear
+        // launch, unlike single-row in-kernel zeroing (`atomic_counts=false`).
+        let rt_cnt = RouterSpec { emit_counts: true, ..rt };
+        let rt_in_kernel = RowPriceSpec::Router(rt_cnt, RouterOptions::default());
+        let rt_atomic = RowPriceSpec::Router(rt_cnt, RouterOptions { atomic_counts: true, ..RouterOptions::default() });
+        let sec_in_kernel = row_plan_seconds(rt_in_kernel, 1, 256, &sm103).unwrap();
+        let sec_atomic = row_plan_seconds(rt_atomic, 1, 256, &sm103).unwrap();
+        assert!(sec_atomic > sec_in_kernel, "atomic_counts clear launch ({sec_atomic}) must exceed in-kernel ({sec_in_kernel})");
 
-        // 4. ChunkedPrefixScan preserves its default 256-thread (1024-elem) chunk boundary on cols=2048.
-        let scan = RowPriceSpec::ChunkedPrefixScan(ChunkedPrefixScanSpec {
+        // 4. ChunkedPrefixScan preserves its default 256-thread (1024-elem) chunk boundary on cols=2048,
+        //    and ChannelScan models its 3D `(channels, chunks, rows)` grid with 0 SMEM/shuffles + addend/mask.
+        let scan_spec = ChunkedPrefixScanSpec {
             target_sm: TargetSm::Sm103a,
             op: crate::codegen::rows::plan::PrefixScanOp::Add,
             exclusive: false,
@@ -7994,8 +8102,83 @@ mod tests {
             has_carry_in: false,
             uses_pdl: false,
             threads_per_block: 0,
-        });
+        };
+        let scan = RowPriceSpec::ChunkedPrefixScan(scan_spec);
         assert_eq!(cheapest_row_spec(scan, 16, 2048, &sm103).unwrap().requested_threads(), 256);
+        let ch_terms = crate::codegen::rows::scan::ScanTerms::new(1.0, true, true).unwrap().for_channels(3072);
+        let (ch_work, ch_programs, ch_threads, ch_smem, _) = row_launch_work(
+            RowPriceSpec::ChannelScan {
+                spec: ChunkedPrefixScanSpec { threads_per_block: 256, ..scan_spec },
+                terms: ch_terms,
+                channels: 3072,
+            },
+            64,
+            1024,
+            &sm103,
+        )
+        .unwrap();
+        assert_eq!((ch_programs, ch_threads, ch_smem), (192, 256, 0));
+        assert_eq!((ch_work.shared_bytes, ch_work.shuffles, ch_work.whole_reductions), (0.0, 0.0, 0.0));
+        let mask_b = 64.0 * 1024.0 * 4.0;
+        assert_eq!(ch_work.device_bytes, 64.0 * 1024.0 * 3072.0 * 12.0 + mask_b);
+        assert_eq!(ch_work.l2_bytes, ch_work.device_bytes + 2.0 * mask_b);
+
+        // 4b. TopKMask selection: narrow `emit_values` uses `io_dtype` bytes, register cache reads once when
+        //     `cols <= 8 * threads`, and wider rows read `k + 1` passes (uncapped).
+        let topk_sel = RowPriceSpec::TopKMask(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            top_k: 8,
+            emit_indices: true,
+            emit_values: true,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 256,
+        });
+        let (w_tk_cached, ..) = row_launch_work(topk_sel, 4, 2048, &sm103).unwrap();
+        let (w_tk_wide, ..) = row_launch_work(topk_sel, 4, 2049, &sm103).unwrap();
+        assert_eq!(w_tk_cached.device_bytes, 4.0 * 2048.0 * 4.0 + 4.0 * 8.0 * 6.0);
+        assert_eq!(w_tk_cached.l2_bytes, w_tk_cached.device_bytes);
+        assert_eq!(w_tk_wide.l2_bytes - w_tk_wide.device_bytes, 8.0 * (4.0 * 2049.0 * 3.0));
+
+        // 4c. Attention one-pass `walk_adds_dq && caller_two_passes` charges `dQ` pre-launch zero-fill
+        //     (`zeroed_ret_indices[0]`) and sums split `dK`/`dV` clear once when `gqa_splits > 1`.
+        let bwd_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            batch: 2,
+            num_q_heads: 8,
+            num_kv_heads: 2,
+            requested_block_q: 64,
+            requested_block_kv: 64,
+            requested_stages: 2,
+            ..prefill(256, 64, AttentionMask::Causal)
+        };
+        let bwd_plan = derive_attention_plan(bwd_req, sm103).unwrap();
+        let dq_bytes = 2.0 * 8.0 * 256.0 * 64.0 * 4.0;
+        let dkv_bytes = 2.0 * 2.0 * 256.0 * 128.0 * 4.0;
+        let g_plain = attention_launch_geometry_with_grid(&bwd_req, &bwd_plan, (1, 1), AttentionCostSurface::default(), &sm103).unwrap();
+        let g_dq_clear = attention_launch_geometry_with_grid(
+            &bwd_req,
+            &bwd_plan,
+            (1, 1),
+            AttentionCostSurface { caller_two_passes: true, ..AttentionCostSurface::default() },
+            &sm103,
+        )
+        .unwrap();
+        let g_both_clear = attention_launch_geometry_with_grid(
+            &bwd_req,
+            &bwd_plan,
+            (1, 1),
+            AttentionCostSurface { caller_two_passes: true, gqa_splits: 2, ..AttentionCostSurface::default() },
+            &sm103,
+        )
+        .unwrap();
+        assert_eq!(g_plain.len(), 1);
+        assert_eq!(g_dq_clear.len(), 2);
+        assert_eq!(g_dq_clear[0].0.device_bytes, dq_bytes);
+        assert_eq!(g_both_clear.len(), 2);
+        assert_eq!(g_both_clear[0].0.device_bytes, dq_bytes + dkv_bytes);
 
         // 5. Register-bounded residency: SM103 H12 fwd Sinkhorn t=256 (192 regs -> 1 CTA/SM),
         //    TopK radix (80 regs), and backward RowNorm honors explicit fixed_ctas.

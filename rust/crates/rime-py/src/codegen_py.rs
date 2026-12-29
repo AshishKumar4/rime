@@ -5285,7 +5285,7 @@ fn codegen_plan_xla_composite<'py>(
     )?;
     let out = PyDict::new(py);
     let res = plan_region_standalone_with_output_dims(&req).map_err(map_xla_plan_error)?;
-    out.set_item("seconds", res.gemm_seconds().map_err(map_xla_plan_error)?)?;
+    out.set_item("seconds", res.plan_seconds().map_err(map_xla_plan_error)?)?;
     match res.outcome {
         PlanOutcome::Accepted(resp) => {
             out.set_item("admitted", true)?;
