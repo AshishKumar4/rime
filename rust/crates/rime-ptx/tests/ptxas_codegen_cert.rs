@@ -4814,6 +4814,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 readout: ChunkReadout::After,
                 token_tape: false,
                 score_tape: false,
+                key_tape: false,
+                query_tape: false,
                 wide: false,
                 own: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
@@ -4841,6 +4843,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             readout: ChunkReadout::After,
             token_tape: false,
             score_tape: false,
+            key_tape: false,
+            query_tape: false,
             wide: false,
             own: false,
             req: RecurrencePlanRequest {
@@ -4873,6 +4877,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             readout: ChunkReadout::After,
             token_tape: false,
             score_tape: false,
+            key_tape: false,
+            query_tape: false,
             wide: false,
             own: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
@@ -4923,6 +4929,26 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
             ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
             ("rec_s4_chunk_fwd_h_linear", emit_recurrence_chunk_fwd_h_ptx(linear(tabled(ChunkState, true)))),
+            // Pre-scaled KDA (`PerKeyDim` with `key_tape` + `query_tape` + `score_tape`) dense.
+            ("rec_s4_chunk_fwd_wu_kda_kg", emit_recurrence_chunk_fwd_wu_ptx(ChunkRecurrenceBwdSpec {
+                token_tape: false, key_tape: true, requested_chunks: 0,
+                ..taped(ChunkIntra, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_fwd_h_kda_kg", emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec {
+                key_tape: true, requested_chunks: 0,
+                req: RecurrencePlanRequest {
+                    decay: DecayKind::PerKeyDim, has_state_in: true, has_state_out: true, ..tabled(ChunkState, true).req
+                },
+                ..taped(ChunkState, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_fwd_o_kda_qg", emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                score_tape: true, query_tape: true, requested_chunks: 0,
+                ..taped(ChunkOutput, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_bwd_dqdh_kda_taped", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                score_tape: true, key_tape: true, query_tape: true, requested_chunks: 0,
+                ..taped(ChunkBwdDqDh, DecayKind::PerKeyDim)
+            })),
             ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
             ("rec_s4_chunk_fwd_h_entries", emit_recurrence_chunk_fwd_h_ptx(entered(tabled(ChunkState, true)))),
             ("rec_s4_chunk_bwd_dq_dh_entries",

@@ -151,6 +151,8 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
         readout: ChunkReadout::After,
         token_tape,
         score_tape: false,
+        key_tape: false,
+        query_tape: false,
         wide: false,
         own: false,
         req: RecurrencePlanRequest {

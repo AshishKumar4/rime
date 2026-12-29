@@ -303,6 +303,11 @@ pub struct Stage4RecurrencePlan {
     pub token_tape: bool,
     /// The output's extra score result or the reverse state's matching operand.
     pub score_tape: bool,
+    /// Pre-scaled key tape `kg = K * 2^(g_last - g)` emitted by `ChunkFwdWu` or consumed by
+    /// `ChunkFwdH`/`ChunkBwdDqDh`.
+    pub key_tape: bool,
+    /// Pre-scaled query tape `qg = Q * 2^g_q` emitted by `ChunkFwdO` or consumed by `ChunkBwdDqDh`.
+    pub query_tape: bool,
     /// The output launch's weight of each token's own write (`has_own`, its operand after the decays;
     /// `ChunkRecurrenceBwdSpec::own`); false elsewhere.
     pub own: bool,
@@ -427,6 +432,8 @@ impl Stage4RecurrencePlan {
             readout: ChunkReadout::After,
             token_tape: false,
             score_tape: false,
+            key_tape: false,
+            query_tape: false,
             wide: false,
             own: false,
             query_scale_bits: 1.0f32.to_bits(),
@@ -453,6 +460,8 @@ impl Stage4RecurrencePlan {
             wide: self.wide,
             token_tape: self.token_tape,
             score_tape: self.score_tape,
+            key_tape: self.key_tape,
+            query_tape: self.query_tape,
             own: self.own,
             req: self.to_plan_request(),
         }
@@ -888,6 +897,7 @@ impl Stage4RecurrencePlan {
             write_wire(&mut out, &self.slots.entries)?;
             out.push(pack_flags_u8(&[
                 self.gated, self.slots.independent, self.slots.turns > 0, self.token_tape, self.score_tape,
+                self.key_tape, self.query_tape,
             ]));
             if self.slots.turns > 0 {
                 write_wire(&mut out, &self.slots.turns)?;
@@ -1068,9 +1078,9 @@ impl Stage4RecurrencePlan {
         let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
         let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
         let reads = kind.chunked() && cur.read_bool()?;
-        let (slots, gated, token_tape, score_tape) = if kind.chunked() {
+        let (slots, gated, token_tape, score_tape, key_tape, query_tape) = if kind.chunked() {
             let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
-            let flags = cur.read_flags_u8(5, "chunk state")?;
+            let flags = cur.read_flags_u8(7, "chunk state")?;
             let turns = if flags & 4 == 0 {
                 0
             } else {
@@ -1080,9 +1090,9 @@ impl Stage4RecurrencePlan {
                 }
             };
             let slots = ChunkSlots { given, held, entries, turns, independent: flags & 2 != 0 };
-            (slots, flags & 1 != 0, flags & 8 != 0, flags & 16 != 0)
+            (slots, flags & 1 != 0, flags & 8 != 0, flags & 16 != 0, flags & 32 != 0, flags & 64 != 0)
         } else {
-            (ChunkSlots::NONE, false, false, false)
+            (ChunkSlots::NONE, false, false, false, false, false)
         };
         let readout = if kind.chunked() {
             let (form, ranks) = (cur.read_u8()?, cur.read_u32()?);
@@ -1188,6 +1198,8 @@ impl Stage4RecurrencePlan {
             wide,
             token_tape,
             score_tape,
+            key_tape,
+            query_tape,
             own,
             query_scale_bits,
             max_smem_bytes,
@@ -1608,6 +1620,8 @@ fn build_recurrence_plan(
         Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
             let is_wy_key = matches!(kind, Stage4RecurrenceKind::ChunkBwdWyKey);
             let score_tape = attrs.declares("score_tape") && attrs.take_bool("score_tape", false)?;
+            let key_tape = !is_wy_key && attrs.declares("key_tape") && attrs.take_bool("key_tape", false)?;
+            let query_tape = !is_wy_key && attrs.declares("query_tape") && attrs.take_bool("query_tape", false)?;
             let query_scale_bits = if is_wy_key { 1.0 } else { attrs.take_f32("q_scale", 1.0)? }.to_bits();
             let min_ops = if is_wy_key { 6 } else { 3 };
             if req.operands.len() < min_ops || req.operands[0].dims.len() != 4 || req.operands[2].dims.len() != 4 {
@@ -1671,6 +1685,8 @@ fn build_recurrence_plan(
                 readout,
                 token_tape: token_tape(kind, req),
                 score_tape,
+                key_tape,
+                query_tape,
                 query_scale_bits,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
@@ -1720,6 +1736,12 @@ fn build_recurrence_plan(
             let gated = attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
             let token_tape = token_tape(kind, req);
             let score_tape = attrs.declares("score_tape") && attrs.take_bool("score_tape", false)?;
+            let key_tape = matches!(kind, Stage4RecurrenceKind::ChunkFwdWu | Stage4RecurrenceKind::ChunkFwdH)
+                && attrs.declares("key_tape")
+                && attrs.take_bool("key_tape", false)?;
+            let query_tape = matches!(kind, Stage4RecurrenceKind::ChunkFwdO)
+                && attrs.declares("query_tape")
+                && attrs.take_bool("query_tape", false)?;
             // The output launch's output in fp32, its caller reading it wider than the tokens, and its weight of
             // each token's own write, its operand after the decays.
             let wide = attrs.declares("wide") && attrs.take_bool("wide", false)?;
@@ -1762,6 +1784,8 @@ fn build_recurrence_plan(
                 wide,
                 token_tape,
                 score_tape,
+                key_tape,
+                query_tape,
                 own,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
@@ -3038,6 +3062,91 @@ mod tests {
         }
         reverse.operands[5].dtype = Dtype::F32;
         assert!(!matches!(plan_region(&reverse), Ok(PlanOutcome::Accepted(_))));
+
+        // Keywise (`per_key_dim`) pre-scaled `key_tape` + `query_tape` + `score_tape` round-trip
+        // through RXR4 wire encoding, compile cleanly, and reject invalid combinations.
+        let g_pkd = || tensor(Dtype::F32, &[b, t, hv, d]);
+        let pkd_req = |name: &str, operands, results, state_io: bool, extra: &[(&str, AttrValue)]| {
+            let mut attrs = vec![("decay".into(), AttrValue::Str("per_key_dim".into()))];
+            if state_io {
+                attrs.push(("has_state_in".into(), AttrValue::Bool(true)));
+                attrs.push(("has_state_out".into(), AttrValue::Bool(true)));
+            }
+            attrs.extend(extra.iter().cloned());
+            RegionPlanRequest {
+                composite_name: name.into(),
+                composite_version: 1,
+                target: target(),
+                operands,
+                results,
+                attrs,
+                has_inplace_accumulator: false,
+            }
+        };
+        let kda_taped_cases = [
+            pkd_req(
+                COMPOSITE_RECURRENCE_CHUNK_WU,
+                vec![keys(), tokens(d), gates(), g_pkd()],
+                vec![tokens(d), tokens(d), tokens(64), tokens(d)],
+                false,
+                &[("key_tape", AttrValue::Bool(true))],
+            ),
+            pkd_req(
+                COMPOSITE_RECURRENCE_CHUNK_H,
+                vec![tokens(d), tokens(d), tokens(d), g_pkd(), state()],
+                vec![chunks(), tokens(d), state()],
+                true,
+                &[("key_tape", AttrValue::Bool(true))],
+            ),
+            pkd_req(
+                COMPOSITE_RECURRENCE_CHUNK_O,
+                vec![keys(), keys(), tokens(d), chunks(), g_pkd()],
+                vec![tokens(d), tokens(64), tokens(d)],
+                false,
+                &[("score_tape", AttrValue::Bool(true)), ("query_tape", AttrValue::Bool(true))],
+            ),
+            pkd_req(
+                COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+                vec![tokens(d), tokens(d), tokens(d), tokens(d), g_pkd(), tokens(64)],
+                vec![chunks(), state(), tokens(d)],
+                false,
+                &[
+                    ("delta_rule", AttrValue::Bool(true)),
+                    ("score_tape", AttrValue::Bool(true)),
+                    ("key_tape", AttrValue::Bool(true)),
+                    ("query_tape", AttrValue::Bool(true)),
+                ],
+            ),
+        ];
+        for req in &kda_taped_cases {
+            let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
+                panic!("KDA taped {} must be accepted", req.composite_name);
+            };
+            let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            compile_planned(req, &plan);
+        }
+        // Invalid tape combinations: key_tape on per_head or ChunkBwdDqDh missing query_tape.
+        let mut bad_per_head = request(
+            COMPOSITE_RECURRENCE_CHUNK_H,
+            vec![keys(), tokens(d), tokens(d), gates(), state()],
+            vec![chunks(), tokens(d), state()],
+            true,
+        );
+        bad_per_head.attrs.push(("key_tape".into(), AttrValue::Bool(true)));
+        assert!(!matches!(plan_region(&bad_per_head), Ok(PlanOutcome::Accepted(_))));
+        let bad_dqdh = pkd_req(
+            COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+            vec![tokens(d), tokens(d), tokens(d), tokens(d), g_pkd(), tokens(64)],
+            vec![chunks(), state(), tokens(d)],
+            false,
+            &[
+                ("delta_rule", AttrValue::Bool(true)),
+                ("score_tape", AttrValue::Bool(true)),
+                ("key_tape", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(!matches!(plan_region(&bad_dqdh), Ok(PlanOutcome::Accepted(_))));
 
         // The edge type alone selects compact storage. It must survive
         // serialization, compilation and an independent read of the plan.

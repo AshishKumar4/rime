@@ -67,9 +67,10 @@ fn reduce(body: &mut Vec<String>) {
 
 /// Each tile reads contiguous groups of eight keys. The four rows never cross a core matrix,
 /// so one address per side suffices for all four loads.
+#[allow(clippy::too_many_arguments)]
 fn load_side(
     body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tma_g: bool, pitch: u32,
-    (tile, origin, values, logs): (&str, &str, &str, &str), exponent: ChunkReadout,
+    (tile, origin, values, logs): (&str, &str, &str, &str), exponent: ChunkReadout, load_logs: bool,
 ) {
     let req = spec.req;
     emit_tile_addr(body, core, tile, origin, "%r_dcb", CHUNK, pitch);
@@ -94,10 +95,12 @@ fn load_side(
         body.push(format!("ld.shared.b16 %h0, [{addr} + {offset}];"));
         emit_unpack_16_to_f32(body, &format!("{values}{i}"), req.dtype);
     }
-    for i in 0..SIDE {
-        body.push(format!("add.u32 %r_lr, {origin}, {i};"));
-        emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim, tma_g)),
-                            &[&format!("{logs}{i}")], "%r_saddr");
+    if load_logs {
+        for i in 0..SIDE {
+            body.push(format!("add.u32 %r_lr, {origin}, {i};"));
+            emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim, tma_g)),
+                                &[&format!("{logs}{i}")], "%r_saddr");
+        }
     }
 }
 
@@ -126,10 +129,47 @@ pub(super) fn pack_instruction(dtype: MmaDType) -> &'static str {
     if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" }
 }
 
-/// One warp multiplies a 16 by 16 block outside a diagonal block (two adjacent 16 by 8 key panels
-/// sharing one anchor load and one scaled query fragment). The anchor is the last log decay before
-/// its first query. Both exponents in `exp2(g_i - g_j) = exp2(g_i - anchor) exp2(anchor - g_j)` are
-/// nonpositive within a document. Only the document crossing that boundary contributes.
+/// Zeroes all 120 strictly-upper 4×4 blocks (`(col >> 2) > (row >> 2)`) of the 64×64 Gram tile in
+/// one coalesced pass across all threads, disjoint from the four lower-triangular block levels.
+fn zero_upper_blocks(body: &mut Vec<String>, core: bool, threads: u32, product: Product) {
+    body.push("mov.b32 %r_pk0, 0;".into());
+    body.push("mov.f32 %f_left0, 0f00000000;".into());
+    body.push("mov.u32 %r_i, %r_tid;".into());
+    body.push("L_ZUP:".into());
+    body.push("shr.u32 %r_lr, %r_i, 5;".into());
+    body.push("and.b32 %r_lc, %r_i, 31;".into());
+    body.push("shl.b32 %r_lc, %r_lc, 1;".into());
+    body.push("shr.u32 %r_tile_y, %r_lr, 2;".into());
+    body.push("shr.u32 %r_tile_x, %r_lc, 2;".into());
+    body.push("setp.le.u32 %p_in, %r_tile_x, %r_tile_y;".into());
+    body.push("@%p_in bra L_ZUP_NEXT;".into());
+    let zero_wide = |body: &mut Vec<String>, base: &str| {
+        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {CHUNK}, %r_lc;"));
+        body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 4, {base};"));
+        body.push("st.shared.v2.f32 [%r_saddr], {%f_left0, %f_left0};".into());
+    };
+    let zero_narrow = |body: &mut Vec<String>, base: &str| {
+        body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+        emit_tile_addr(body, core, base, "%r_lr", "%r_lcb", CHUNK, CHUNK * 2);
+        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+    };
+    match product {
+        Product::Readout => zero_narrow(body, "%r_s_addr"),
+        Product::Solve => zero_wide(body, "%r_a_addr"),
+        Product::Pullback { .. } => {
+            zero_wide(body, "%r_f1_addr");
+            zero_narrow(body, "%r_s16_addr");
+        }
+    }
+    body.push("L_ZUP_NEXT:".into());
+    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
+    body.push(format!("setp.lt.u32 %p_in, %r_i, {};", CHUNK * CHUNK / 2));
+    body.push("@%p_in bra L_ZUP;".into());
+}
+
+/// Tensor-core factored Gram blocks: the 6 lower 16×16 blocks plus the 4 lower-left 8×8 `(1,0)`
+/// blocks balanced evenly across all 4 warps (32 `mma.sync` per warp on 128 threads). Both block
+/// sizes factor `exp2(g_i - g_j) = exp2(g_i - anchor) * exp2(anchor - g_j)` at `anchor = tile_y - 1`.
 fn off_diagonal(
     body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, pitch: u32, (core, tma_g): (bool, bool), threads: u32,
     product: Product, (rows, readout, exponent): (&str, ChunkReadout, ChunkReadout),
@@ -138,18 +178,54 @@ fn off_diagonal(
     let pack = pack_instruction(req.dtype);
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let docs = documents_within(spec);
-    body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+    let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
+        emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim, tma_g)),
+                            &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
+    };
+    let load_and_scale = |body: &mut Vec<String>, tile: &str, key: bool, doc_pred: &str, slot: u32| {
+        emit_tile_addr(body, core, tile, "%r_lr", "%r_dcb", CHUNK, pitch);
+        body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
+        body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
+        emit_unpack_16_to_f32(body, "%f_left0", req.dtype);
+        body.push("mov.b16 %h0, %h1;".into());
+        emit_unpack_16_to_f32(body, "%f_left1", req.dtype);
+        if !key && exponent == ChunkReadout::Before {
+            body.push("sub.u32 %r_lr, %r_lr, 1;".into());
+        }
+        logs(body, "%r_lr", "%f_lg");
+        let (high, low) = if key { ("%f_rg", "%f_lg") } else { ("%f_lg", "%f_rg") };
+        for k in 0..2 {
+            body.push(format!("sub.f32 %f_dg, {high}{k}, {low}{k};"));
+            if docs {
+                body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, {doc_pred};"));
+                body.push(format!("selp.f32 %f_left{k}, %f_left{k}, 0f00000000, {doc_pred};"));
+            }
+            body.push(format!("{pow} %f_dg, %f_dg;"));
+            body.push(format!("mul.f32 %f_left{k}, %f_left{k}, %f_dg;"));
+        }
+        body.push(format!("{pack} %b_piece{slot}, %f_left1, %f_left0;"));
+    };
+
     body.push("and.b32 %r_part, %r_tid, 3;".into());
     body.push("shl.b32 %r_part, %r_part, 1;".into());
     body.push("shr.u32 %r_bit, %r_tid, 2;".into());
     body.push("and.b32 %r_bit, %r_bit, 7;".into());
+
+    // Level 1: 6 strictly-lower 16×16 blocks (Warps 0,1 take 2 each; Warps 2,3 take 1 each).
+    body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+    body.push("setp.ge.u32 %p_in, %r_tile, 6;".into());
+    body.push("@%p_in bra L_OUTER_DONE;".into());
     body.push("L_OUTER_TILE:".into());
-    body.push(format!("div.u32 %r_tile_y, %r_tile, {};", CHUNK / 16));
+    body.push("setp.eq.u32 %p_in, %r_tile, 0;".into());
+    body.push("setp.ge.u32 %p_pair0, %r_tile, 3;".into());
+    body.push("selp.u32 %r_tile_y, 3, 2, %p_pair0;".into());
+    body.push("selp.u32 %r_tile_y, 1, %r_tile_y, %p_in;".into());
+    body.push("sub.u32 %r_idx, %r_tile, 3;".into());
+    body.push("sub.u32 %r_tile_x, %r_tile, 1;".into());
+    body.push("selp.u32 %r_tile_x, %r_idx, %r_tile_x, %p_pair0;".into());
+    body.push("selp.u32 %r_tile_x, 0, %r_tile_x, %p_in;".into());
     body.push("shl.b32 %r_tile_y, %r_tile_y, 4;".into());
-    body.push(format!("rem.u32 %r_tile_x, %r_tile, {};", CHUNK / 16));
     body.push("shl.b32 %r_tile_x, %r_tile_x, 4;".into());
-    body.push("setp.eq.u32 %p_in, %r_tile_x, %r_tile_y;".into());
-    body.push("@%p_in bra L_OUTER_NEXT;".into());
     for i in 0..8 {
         body.push(format!("mov.f32 %f_pair{i}, 0f00000000;"));
     }
@@ -176,34 +252,7 @@ fn off_diagonal(
     if req.key_dim > 16 {
         body.push("L_OUTER_DIM:".into());
     }
-    let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
-        emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim, tma_g)),
-                            &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
-    };
-    let load_and_scale = |body: &mut Vec<String>, tile: &str, key: bool, doc_pred: &str, slot: u32| {
-        emit_tile_addr(body, core, tile, "%r_lr", "%r_dcb", CHUNK, pitch);
-        body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
-        body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
-        emit_unpack_16_to_f32(body, "%f_left0", req.dtype);
-        body.push("mov.b16 %h0, %h1;".into());
-        emit_unpack_16_to_f32(body, "%f_left1", req.dtype);
-        if !key && exponent == ChunkReadout::Before {
-            body.push("sub.u32 %r_lr, %r_lr, 1;".into());
-        }
-        logs(body, "%r_lr", "%f_lg");
-        let (high, low) = if key { ("%f_rg", "%f_lg") } else { ("%f_lg", "%f_rg") };
-        for k in 0..2 {
-            body.push(format!("sub.f32 %f_dg, {high}{k}, {low}{k};"));
-            if docs {
-                body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, {doc_pred};"));
-            }
-            body.push(format!("{pow} %f_dg, %f_dg;"));
-            body.push(format!("mul.f32 %f_left{k}, %f_left{k}, %f_dg;"));
-        }
-        body.push(format!("{pack} %b_piece{slot}, %f_left1, %f_left0;"));
-    };
     // Load anchor + scaled Q once across both 8-column key panels of the 16x16 block.
-    // Keep both anchor pairs (`%f_rg0..3`) live across panel 0 and panel 1 so anchor isn't reloaded.
     for half in 0..2 {
         body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
         body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
@@ -218,7 +267,6 @@ fn off_diagonal(
         load_and_scale(body, "%r_k_addr", true, "%p_pair2", 4 + half);
     }
     multiply_fragments_into(body, req.dtype, 0);
-    // Second 16x8 key panel reuses `%b_piece0..3` (Q) and `%f_right0..3` (anchor).
     body.push("@!%p_pair5 bra L_OUTER_PANEL1_SKIP;".into());
     for half in 0..2 {
         body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
@@ -245,10 +293,174 @@ fn off_diagonal(
             store_pair(body, spec, core, product, readout, "%r_quad_x", panel * 4 + line * 2);
         }
     }
-    body.push("L_OUTER_NEXT:".into());
     body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 32));
-    body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", (CHUNK / 16) * (CHUNK / 16)));
+    body.push("setp.lt.u32 %p_in, %r_tile, 6;".into());
     body.push("@%p_in bra L_OUTER_TILE;".into());
+    body.push("L_OUTER_DONE:".into());
+
+    // Level 2: 4 lower-left 8×8 `(1,0)` blocks inside the four diagonal 16×16 blocks.
+    // On 128 threads (4 warps), Warps 2 and 3 take 2 each so every warp executes 32 `mma.sync`s.
+    let step8 = if threads == 128 {
+        body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+        body.push("setp.lt.u32 %p_in, %r_tile, 2;".into());
+        body.push("@%p_in bra L_OFF8_DONE;".into());
+        body.push("sub.u32 %r_tile, %r_tile, 2;".into());
+        2u32
+    } else {
+        body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+        body.push("setp.ge.u32 %p_in, %r_tile, 4;".into());
+        body.push("@%p_in bra L_OFF8_DONE;".into());
+        threads / 32
+    };
+    body.push("L_OFF8_TILE:".into());
+    body.push("shl.b32 %r_tile_x, %r_tile, 4;".into());
+    body.push("add.u32 %r_tile_y, %r_tile_x, 8;".into());
+    for i in 0..4 {
+        body.push(format!("mov.f32 %f_pair{i}, 0f00000000;"));
+    }
+    emit_readout_mask(body, readout, "%p_pair4", "%r_tile_x", "%r_tile_y");
+    body.push("@!%p_pair4 bra L_OFF8_WRITE;".into());
+    body.push("sub.u32 %r_anchor, %r_tile_y, 1;".into());
+    body.push("add.u32 %r_quad_y, %r_tile_y, %r_bit;".into());
+    body.push("add.u32 %r_quad_x, %r_tile_x, %r_bit;".into());
+    if docs {
+        emit_document_first_row(body, "%r_dfirst", "%r_quad_y");
+        body.push("setp.le.u32 %p_pair0, %r_dfirst, %r_anchor;".into());
+        emit_document_first_row(body, "%r_dfirst", "%r_anchor");
+        body.push("setp.ge.u32 %p_pair2, %r_quad_x, %r_dfirst;".into());
+    }
+    body.push("mov.u32 %r_d, %r_part;".into());
+    if req.key_dim > 16 {
+        body.push("L_OFF8_DIM:".into());
+    }
+    for half in 0..2 {
+        body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
+        body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
+        logs(body, "%r_anchor", "%f_rg");
+        body.push("mov.u32 %r_lr, %r_quad_y;".into());
+        load_and_scale(body, rows, false, "%p_pair0", 2 * half);
+        body.push(format!("mov.b32 %b_piece{}, 0;", 2 * half + 1));
+        body.push("mov.u32 %r_lr, %r_quad_x;".into());
+        load_and_scale(body, "%r_k_addr", true, "%p_pair2", 4 + half);
+    }
+    multiply_fragments_into(body, req.dtype, 0);
+    if req.key_dim > 16 {
+        body.push("add.u32 %r_d, %r_d, 16;".into());
+        body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
+        body.push("@%p_in bra L_OFF8_DIM;".into());
+    }
+    body.push("L_OFF8_WRITE:".into());
+    body.push("add.u32 %r_lr, %r_tile_y, %r_bit;".into());
+    body.push("add.u32 %r_quad_x, %r_tile_x, %r_part;".into());
+    store_pair(body, spec, core, product, readout, "%r_quad_x", 0);
+    body.push(format!("add.u32 %r_tile, %r_tile, {step8};"));
+    body.push("setp.lt.u32 %p_in, %r_tile, 4;".into());
+    body.push("@%p_in bra L_OFF8_TILE;".into());
+    body.push("L_OFF8_DONE:".into());
+}
+
+/// Level 3: 8 lower-left 4×4 `(1,0)` blocks (`[q+4..q+8) × [q..q+4)`), 16 lanes each (1 wave on
+/// 128 threads), factored at `anchor = q + 3` so only 8 `ex2` execute per 16-key step.
+#[allow(clippy::too_many_arguments)]
+fn factored_4x4_blocks(
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, dk_pad: u32, (core, tma_g): (bool, bool), threads: u32,
+    product: Product, (rows, mask_kind, exponent): (&str, ChunkReadout, ChunkReadout),
+) {
+    let req = spec.req;
+    let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let docs = documents_within(spec);
+    body.push("shr.u32 %r_tile, %r_tid, 4;".into());
+    body.push("and.b32 %r_part, %r_tid, 15;".into());
+    if threads < 128 {
+        body.push("L_FACT4_TILE:".into());
+    }
+    body.push("shl.b32 %r_quad_x, %r_tile, 3;".into());
+    body.push("add.u32 %r_quad_y, %r_quad_x, 4;".into());
+    body.push("sub.u32 %r_anchor, %r_quad_y, 1;".into());
+    for p in 0..PAIRS {
+        body.push(format!("mov.f32 %f_pair{p}, 0f00000000;"));
+    }
+    emit_readout_mask(body, mask_kind, "%p_in", "%r_quad_x", "%r_quad_y");
+    body.push("@!%p_in bra L_FACT4_WRITE;".into());
+    if docs {
+        for i in 0..SIDE {
+            body.push(format!("add.u32 %r_lr, %r_quad_y, {i};"));
+            emit_document_first_row(body, "%r_dfirst", "%r_lr");
+            body.push(format!("setp.le.u32 %p_pair{i}, %r_dfirst, %r_anchor;"));
+        }
+        emit_document_first_row(body, "%r_dfirst", "%r_anchor");
+        for j in 0..SIDE {
+            body.push(format!("add.u32 %r_lc, %r_quad_x, {j};"));
+            body.push(format!("setp.ge.u32 %p_pair{}, %r_lc, %r_dfirst;", SIDE + j));
+        }
+    }
+    body.push("mov.u32 %r_d, %r_part;".into());
+    if req.key_dim > 16 {
+        body.push("L_FACT4_DIM:".into());
+    }
+    body.push("shl.b32 %r_dcb, %r_d, 1;".into());
+    emit_query_exponent(
+        body, ChunkReadout::After, "%r_anchor", Some(("%r_d", req.key_dim, tma_g)), &["%f_keep"], "%r_saddr",
+    );
+    load_side(body, spec, core, tma_g, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent, true);
+    load_side(body, spec, core, tma_g, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After, true);
+    for i in 0..SIDE {
+        body.push(format!("sub.f32 %f_dg, %f_lg{i}, %f_keep;"));
+        if docs {
+            body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_pair{i};"));
+            body.push(format!("selp.f32 %f_left{i}, %f_left{i}, 0f00000000, %p_pair{i};"));
+        }
+        body.push(format!("{pow} %f_dg, %f_dg;"));
+        body.push(format!("mul.f32 %f_left{i}, %f_left{i}, %f_dg;"));
+    }
+    for j in 0..SIDE {
+        body.push(format!("sub.f32 %f_dg, %f_keep, %f_rg{j};"));
+        if docs {
+            let pred = SIDE + j;
+            body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_pair{pred};"));
+            body.push(format!("selp.f32 %f_right{j}, %f_right{j}, 0f00000000, %p_pair{pred};"));
+        }
+        body.push(format!("{pow} %f_dg, %f_dg;"));
+        body.push(format!("mul.f32 %f_right{j}, %f_right{j}, %f_dg;"));
+    }
+    for i in 0..SIDE {
+        for j in 0..SIDE {
+            let p = i * SIDE + j;
+            body.push(format!("fma.rn.f32 %f_pair{p}, %f_left{i}, %f_right{j}, %f_pair{p};"));
+        }
+    }
+    if req.key_dim > 16 {
+        body.push("add.u32 %r_d, %r_d, 16;".into());
+        body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
+        body.push("@%p_in bra L_FACT4_DIM;".into());
+    }
+    for p in 0..PAIRS {
+        emit_exchange(body, &format!("%f_pair{p}"), "%f_tmp", 8);
+        body.push(format!("add.f32 %f_pair{p}, %f_pair{p}, %f_tmp;"));
+    }
+    reduce(body);
+    body.push("L_FACT4_WRITE:".into());
+    body.push("setp.lt.u32 %p_in, %r_part, 8;".into());
+    body.push("@!%p_in bra L_FACT4_NEXT;".into());
+    body.push("shr.u32 %r_lr, %r_part, 1;".into());
+    body.push("add.u32 %r_lr, %r_lr, %r_quad_y;".into());
+    body.push("and.b32 %r_bit, %r_part, 1;".into());
+    body.push(format!("mad.lo.u32 %r_bit, %r_bit, {STORES}, %r_quad_x;"));
+    store_pair(body, spec, core, product, mask_kind, "%r_bit", 0);
+    body.push("L_FACT4_NEXT:".into());
+    if threads < 128 {
+        body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 16));
+        body.push("setp.lt.u32 %p_in, %r_tile, 8;".into());
+        body.push("@%p_in bra L_FACT4_TILE;".into());
+    }
+}
+
+const fn diag4_pair_active(readout: ChunkReadout, i: u32, j: u32) -> bool {
+    match readout {
+        ChunkReadout::After => j <= i,
+        ChunkReadout::Before | ChunkReadout::Apart { ranks: 1 } => j < i,
+        ChunkReadout::Apart { ranks } => j / ranks < i / ranks,
+    }
 }
 
 pub(super) fn emit(
@@ -261,69 +473,93 @@ pub(super) fn emit(
             if spec.reads { "%r_r_addr" } else { "%r_k_addr" }, ChunkReadout::Before, ChunkReadout::After,
         ),
     };
+    zero_upper_blocks(body, core, threads, product);
     off_diagonal(body, spec, dk_pad * 2, (core, tma_g), threads, product, (rows, mask_kind, exponent));
-    // Four 8 by 8 quadrants for each 16 by 16 block on the diagonal.
+    factored_4x4_blocks(body, spec, dk_pad, (core, tma_g), threads, product, (rows, mask_kind, exponent));
+
+    // Level 4: 16 diagonal 4×4 triangles, 8 lanes each (1 wave on 128 threads). Only active
+    // lower-triangular pairs execute; `i == j` skips `ex2` completely (`g_i - g_i == 0`).
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-    body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+    let docs = documents_within(spec);
+    body.push("shr.u32 %r_tile, %r_tid, 3;".into());
     body.push(format!("and.b32 %r_part, %r_tid, {};", LANES - 1));
-    body.push("L_GRAM_TILE:".into());
-    body.push("shr.u32 %r_tile_y, %r_tile, 1;".into());
-    body.push("and.b32 %r_tile_x, %r_tile_y, 0xfffffffe;".into());
-    body.push("and.b32 %r_bit, %r_tile, 1;".into());
-    body.push("or.b32 %r_tile_x, %r_tile_x, %r_bit;".into());
-    body.push("shr.u32 %r_quad_y, %r_tid, 2;".into());
-    body.push("shr.u32 %r_quad_x, %r_tid, 1;".into());
-    for axis in ["x", "y"] {
-        body.push(format!("and.b32 %r_quad_{axis}, %r_quad_{axis}, {SIDE};"));
-        body.push(format!("mad.lo.u32 %r_quad_{axis}, %r_tile_{axis}, {TILE}, %r_quad_{axis};"));
+    if threads < 128 {
+        body.push("L_GRAM_TILE:".into());
     }
+    body.push("shl.b32 %r_quad_y, %r_tile, 2;".into());
+    body.push("mov.u32 %r_quad_x, %r_quad_y;".into());
     for p in 0..PAIRS {
         body.push(format!("mov.f32 %f_pair{p}, 0f00000000;"));
     }
-    // Every lane of the warp takes the same branch, including on packed rows.
-    body.push("setp.gt.u32 %p_in, %r_tile_x, %r_tile_y;".into());
-    body.push("@%p_in bra L_GRAM_WRITE;".into());
-    for i in 0..SIDE {
-        body.push(format!("add.u32 %r_lr, %r_quad_y, {i};"));
-        if documents_within(spec) {
-            emit_document_first_row(body, "%r_dfirst", "%r_lr");
+    let any_active = (0..SIDE).any(|i| (0..SIDE).any(|j| diag4_pair_active(mask_kind, i, j)));
+    if any_active {
+        if docs {
+            for i in 1..SIDE {
+                if (0..i).any(|j| diag4_pair_active(mask_kind, i, j)) {
+                    body.push(format!("add.u32 %r_lr, %r_quad_y, {i};"));
+                    emit_document_first_row(body, "%r_dfirst", "%r_lr");
+                    for j in 0..i {
+                        if diag4_pair_active(mask_kind, i, j) {
+                            body.push(format!("add.u32 %r_lc, %r_quad_x, {j};"));
+                            body.push(format!("setp.ge.u32 %p_pair{}, %r_lc, %r_dfirst;", i * SIDE + j));
+                        }
+                    }
+                }
+            }
         }
-        for j in 0..SIDE {
-            body.push(format!("add.u32 %r_lc, %r_quad_x, {j};"));
-            mask(body, spec, mask_kind, &format!("%p_pair{}", i * SIDE + j));
+        let same_logs = exponent == ChunkReadout::After;
+        let same_vals = same_logs && rows == "%r_k_addr";
+        body.push("mov.u32 %r_d, %r_part;".into());
+        body.push("L_GRAM_DIM:".into());
+        body.push("shl.b32 %r_dcb, %r_d, 1;".into());
+        load_side(body, spec, core, tma_g, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent, true);
+        if !same_vals {
+            load_side(
+                body, spec, core, tma_g, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"),
+                ChunkReadout::After, !same_logs,
+            );
         }
+        for i in 0..SIDE {
+            for j in 0..SIDE {
+                if !diag4_pair_active(mask_kind, i, j) {
+                    continue;
+                }
+                let p = i * SIDE + j;
+                let right_j = if same_vals { format!("%f_left{j}") } else { format!("%f_right{j}") };
+                if i == j {
+                    body.push(format!("fma.rn.f32 %f_pair{p}, %f_left{i}, {right_j}, %f_pair{p};"));
+                    continue;
+                }
+                let rg_j = if same_logs { format!("%f_lg{j}") } else { format!("%f_rg{j}") };
+                body.push(format!("sub.f32 %f_dg, %f_lg{i}, {rg_j};"));
+                if docs {
+                    body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_pair{p};"));
+                }
+                body.push(format!("{pow} %f_dg, %f_dg;"));
+                if docs {
+                    body.push(format!("selp.f32 %f_tmp, %f_left{i}, 0f00000000, %p_pair{p};"));
+                    body.push(format!("mul.f32 %f_tmp, %f_tmp, {right_j};"));
+                } else {
+                    body.push(format!("mul.f32 %f_tmp, %f_left{i}, {right_j};"));
+                }
+                body.push(format!("fma.rn.f32 %f_pair{p}, %f_tmp, %f_dg, %f_pair{p};"));
+            }
+        }
+        body.push(format!("add.u32 %r_d, %r_d, {LANES};"));
+        body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
+        body.push("@%p_in bra L_GRAM_DIM;".into());
+        reduce(body);
     }
-    body.push("mov.u32 %r_d, %r_part;".into());
-    body.push("L_GRAM_DIM:".into());
-    body.push("shl.b32 %r_dcb, %r_d, 1;".into());
-    load_side(body, spec, core, tma_g, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent);
-    load_side(body, spec, core, tma_g, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After);
-    for i in 0..SIDE {
-        for j in 0..SIDE {
-            let p = i * SIDE + j;
-            body.push(format!("sub.f32 %f_dg, %f_lg{i}, %f_rg{j};"));
-            body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_pair{p};"));
-            body.push(format!("{pow} %f_dg, %f_dg;"));
-            // A future key can also overflow the unweighted product. Mask its operand
-            // before multiplying, since an infinite product times a zero decay is NaN.
-            body.push(format!("selp.f32 %f_tmp, %f_left{i}, 0f00000000, %p_pair{p};"));
-            body.push(format!("mul.f32 %f_tmp, %f_tmp, %f_right{j};"));
-            body.push(format!("fma.rn.f32 %f_pair{p}, %f_tmp, %f_dg, %f_pair{p};"));
-        }
-    }
-    body.push(format!("add.u32 %r_d, %r_d, {LANES};"));
-    body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
-    body.push("@%p_in bra L_GRAM_DIM;".into());
-    reduce(body);
-    body.push("L_GRAM_WRITE:".into());
-    body.push(format!("div.u32 %r_lr, %r_part, {};", SIDE / STORES));
+    body.push("shr.u32 %r_lr, %r_part, 1;".into());
     body.push("add.u32 %r_lr, %r_lr, %r_quad_y;".into());
-    body.push(format!("rem.u32 %r_bit, %r_part, {};", SIDE / STORES));
+    body.push("and.b32 %r_bit, %r_part, 1;".into());
     body.push(format!("mad.lo.u32 %r_bit, %r_bit, {STORES}, %r_quad_x;"));
     store_pair(body, spec, core, product, mask_kind, "%r_bit", 0);
-    body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 32));
-    body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", 4 * (CHUNK / 16)));
-    body.push("@%p_in bra L_GRAM_TILE;".into());
+    if threads < 128 {
+        body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 8));
+        body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", CHUNK / 4));
+        body.push("@%p_in bra L_GRAM_TILE;".into());
+    }
 }
 
 fn store_pair(
@@ -458,8 +694,7 @@ impl GradientTile<'_> {
     fn score(&self, body: &mut Vec<String>, i: &str, j: &str, dst: &str, pair: bool) {
         match self.gradient {
             Gradient::Readout { .. } => {
-                body.push(format!("mad.lo.u32 %r_idx, {i}, {CHUNK}, {j};"));
-                body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_ds_addr;".into());
+                super::chunk_bwd::emit_f32_swizzle_off(body, "%r_saddr", "%r_ds_addr", i, j, CHUNK);
                 if pair {
                     body.push(format!("ld.shared.v2.f32 {{{dst}, %f_left1}}, [%r_saddr];"));
                 } else {
@@ -755,11 +990,10 @@ pub(super) fn pull(
     body.push("add.u32 %r_j, %r_j, 1;".into());
     body.push("setp.lt.u32 %p_ddone, %r_j, %r_dend;".into());
     body.push(format!("@%p_ddone bra L_{tag}_PAIR;"));
-    body.push("shl.b32 %r_soff, %r_i, 4;".into());
     match gradient {
         Gradient::Readout { .. } => {
             for (base, sums) in [("%r_dq_addr", ROW), ("%r_dk_addr", COLUMN)] {
-                body.push(format!("add.u32 %r_saddr, {base}, %r_soff;"));
+                super::chunk_bwd::emit_f32_swizzle_off(body, "%r_saddr", base, "%r_lr", "%r_d", stripe);
                 body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", PART.join(", ")));
                 for (part, sum) in PART.into_iter().zip(sums) {
                     body.push(format!("add.f32 {part}, {part}, {sum};"));
@@ -768,6 +1002,7 @@ pub(super) fn pull(
             }
         }
         Gradient::Solve { .. } => {
+            body.push("shl.b32 %r_soff, %r_i, 4;".into());
             body.push("setp.ge.u32 %p_in, %r_lr, %r_valid;".into());
             body.push(format!("@%p_in bra L_{tag}_NEXT;"));
             body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());

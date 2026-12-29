@@ -155,7 +155,7 @@ pub fn select_recurrence_tile(
             gated: false,
             readout: ChunkReadout::After,
             token_tape: false,
-            score_tape: false,
+            score_tape: false, key_tape: false, query_tape: false,
             wide: false,
             own: false,
             req,
@@ -1936,7 +1936,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     token_tape: false,
-                    score_tape: false,
+                    score_tape: false, key_tape: false, query_tape: false,
                     wide: false,
                     own: false,
                     req: dqdh_req,
@@ -2021,7 +2021,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     token_tape: false,
-                    score_tape: false,
+                    score_tape: false, key_tape: false, query_tape: false,
                     wide: false,
                     own: false,
                     req: RecurrencePlanRequest {
@@ -2207,7 +2207,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     token_tape: false,
-                    score_tape: false,
+                    score_tape: false, key_tape: false, query_tape: false,
                     wide: false,
                     own: false,
                     req: RecurrencePlanRequest {
@@ -2338,7 +2338,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     token_tape: false,
-                    score_tape: false,
+                    score_tape: false, key_tape: false, query_tape: false,
                     wide: false,
                     own: false,
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
@@ -2591,7 +2591,7 @@ mod tests {
                 gated: false,
                 readout: ChunkReadout::After,
                 token_tape: false,
-                score_tape: false,
+                score_tape: false, key_tape: false, query_tape: false,
                 wide: false,
                 own: false,
                 req: RecurrencePlanRequest {
@@ -2742,7 +2742,7 @@ mod tests {
                 gated: false,
                 readout: ChunkReadout::After,
                 token_tape: false,
-                score_tape: false,
+                score_tape: false, key_tape: false, query_tape: false,
                 wide: false,
                 own: false,
                 req,
@@ -2825,7 +2825,7 @@ mod tests {
             let base_spec = |req: RecurrencePlanRequest| ChunkRecurrenceBwdSpec {
                 target_sm: TargetSm::Sm90a, io_dtype: ReductionIoDType::Bf16, requested_key_heads: 0,
                 requested_chunks: 0, reads: false, slots: ChunkSlots::NONE, gated: false,
-                readout: ChunkReadout::After, token_tape: false, score_tape: false, wide: false, own: false, req,
+                readout: ChunkReadout::After, token_tape: false, score_tape: false, key_tape: false, query_tape: false, wide: false, own: false, req,
             };
             for decay in [DecayKind::PerKeyDim, DecayKind::PerHead] {
                 let req = RecurrencePlanRequest { decay, ..base_req };
